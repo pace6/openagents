@@ -206,3 +206,48 @@ def test_an_ops_key_in_the_pixel_bot_card_is_sent_to_the_right_card():
     why = asyncio.run(changbot_agent.probe("eops_abc.def"))
     assert why and "Erawan OPS card" in why
     assert "eops_" in asyncio.run(changbot_agent.probe_ops("pbc_token"))
+
+
+def _pixel_bot_answers(monkeypatch, workspace, db, answer):
+    """A Pixel Bot run in #sales whose answer is ``answer``; the wakes it queues."""
+    import asyncio
+    import time
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from app.services import cloud_agent, hermes_agent
+
+    _room(db, workspace)
+    _bot(db, workspace["id"], db.query(Channel).filter_by(name="sales").one(), "pixa", SOMCHAI, "Pixa")
+    db.commit()
+
+    async def fake_run(target, text, session_key, event_id, notes):
+        return answer
+
+    wakes = Mock()
+    monkeypatch.setattr(hermes_agent, "_run", fake_run)
+    monkeypatch.setattr(cloud_agent._cloud_executor, "submit", wakes)
+    source, metadata = _human(SOMCHAI)
+    event = {"id": "evt-1", "source": source, "target": "channel/sales", "metadata": metadata,
+             "payload": {"content": "@pixa ถามน้องกร็อกให้หน่อย"}, "timestamp": int(time.time() * 1000)}
+    cfg = SimpleNamespace(agent_name="pixa")
+    target = hermes_agent.RunTarget(root="https://gateway.test/v1", api_key="k")
+    asyncio.run(hermes_agent.invoke_run_agent(db, workspace["id"], event, cfg, 0, target))
+    return wakes
+
+
+def test_a_bot_a_pixel_bot_answer_mentions_is_woken(workspace, db, monkeypatch):
+    wakes = _pixel_bot_answers(monkeypatch, workspace, db, "@Grok ตื่นอยู่ไหม ช่วยตอบสั้น ๆ")
+
+    wakes.assert_called_once()
+    woken = wakes.call_args.args[2]
+    assert woken["source"] == "openagents:pixa"
+    assert woken["metadata"]["target_agents"] == ["grok"]
+    assert woken["metadata"]["explicit_targets"] == ["grok"]
+    assert woken["metadata"]["cloud_agent_depth"] == 1
+
+
+def test_a_pixel_bot_answer_naming_no_bot_wakes_none_by_mention(workspace, db, monkeypatch):
+    wakes = _pixel_bot_answers(monkeypatch, workspace, db, "ยอดขายเดือนนี้ 1.2 ล้าน ส่วน `@grok` ไว้ทีหลัง")
+
+    wakes.assert_not_called()

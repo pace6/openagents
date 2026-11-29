@@ -93,7 +93,9 @@ door lets in.
 
 ChatGPT dots and Grok bots can wake another bot in the same room with an
 explicit @mention in either a new post or a reply. Each mention starts a new
-addressed request, with no handoff count limit. Stopping the room still
+addressed request, with no handoff count limit. Pixel Bot, Hermes and Erawan
+OPS answers wake the room bots they @mention too (the handle in any case);
+those carry the run's depth, so `CLOUD_AGENT_MAX_DEPTH` ends a chain of them. Stopping the room still
 suppresses agent-to-agent routing until a person speaks again.
 
 ## A person's message with no @

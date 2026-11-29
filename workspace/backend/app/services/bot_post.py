@@ -137,8 +137,23 @@ def called_room_bots(db, channel, bot: str, text: str) -> list:
     members = db.execute(
         select(ChannelMember.agent_name).where(ChannelMember.channel_id == channel.id)
     ).scalars().all()
+    # Case-insensitive: a bot writes "@kokkok" for the handle KokKok.
     return [n for n in members if n != bot
-            and re.search(r"(?<![\w@])@" + re.escape(n) + r"(?![\w@-]|\.[\w-])", prose)]
+            and re.search(r"(?<![\w@])@" + re.escape(n) + r"(?![\w@-]|\.[\w-])", prose, re.IGNORECASE)]
+
+
+def called_bots_in(db, workspace_id: str, target: str, bot: str, text: str) -> list:
+    """The bots of the room ``target`` that ``text`` @-mentions; none outside a room."""
+    if not target.startswith("channel/"):
+        return []
+    channel = db.execute(
+        select(Channel).where(
+            Channel.workspace_id == workspace_id,
+            Channel.name == target.removeprefix("channel/"),
+            Channel.status == "active",
+        )
+    ).scalar_one_or_none()
+    return called_room_bots(db, channel, bot, text) if channel else []
 
 
 async def call(db, name: str, link, provider: str, args: dict) -> dict:
