@@ -366,7 +366,7 @@ _EVENTS = [{
     },
 }]
 
-# The team's knowledge base, read-only (app/services/bot_knowledge.py).
+# The team's knowledge base (app/services/bot_knowledge.py), rooms, approvals, issues and posts.
 from app.services import bot_approvals, bot_files, bot_issues, bot_knowledge, bot_post, bot_rooms  # noqa: E402
 
 _TOOLS = _TOOLS + bot_files.TOOLS + bot_rooms.TOOLS + bot_approvals.TOOLS + bot_knowledge.TOOLS + bot_issues.TOOLS + bot_post.TOOLS
@@ -377,7 +377,7 @@ _INSTRUCTIONS = (
     "workspace_read_thread, then workspace_post_reply once with the same reference. Kind \"verify\": "
     "workspace_ack with the challenge. Files attached to the message: workspace_read_file with a "
     "file_id workspace_read_thread lists. When the message needs what the team wrote down, "
-    "workspace_search_knowledge and workspace_read_knowledge with the same reference. Asked to file work, workspace_create_issue (workspace_list_boards for the boards); asked what issues there are, workspace_list_issues; asked to close, move or reassign one, workspace_update_issue. Asked to post something new in a room (not an answer to an event), workspace_post_message (workspace_list_rooms for your rooms)."
+    "workspace_search_knowledge and workspace_read_knowledge with the same reference; asked to write something down for the team, workspace_create_knowledge, or workspace_update_knowledge for an entry that already covers it (workspace_delete_knowledge only when asked to delete one). Asked to file work, workspace_create_issue (workspace_list_boards for the boards); asked what issues there are, workspace_list_issues; asked to close, move or reassign one, workspace_update_issue. Asked to post something new in a room (not an answer to an event), workspace_post_message (workspace_list_rooms for your rooms)."
 )
 
 _VERSION_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -447,7 +447,7 @@ async def handle_mcp_message(db, link: Link, message) -> Optional[dict]:
             found = _reference(db, link, args.get("reference"))
             if not found:
                 return _rpc_result(msg_id, _tool_text(grok._STALE, error=True))
-            return _rpc_result(msg_id, bot_knowledge.call(db, name, found[0], link.owner, args))
+            return _rpc_result(msg_id, await bot_knowledge.call(db, name, found[0], link.owner, args))
         if name in bot_post.NAMES:
             return _rpc_result(msg_id, await bot_post.call(db, name, link, DOTS_PROVIDER, args))
         return _rpc_error(msg_id, -32602, f"Unknown tool: {name}")

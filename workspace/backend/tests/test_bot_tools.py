@@ -78,9 +78,27 @@ def test_a_run_opens_an_issue_for_the_asker_on_a_board_it_makes(client, workspac
     assert "ขาย" in listed["text"]
 
 
+def test_a_run_writes_to_the_knowledge_base_and_reads_it_back(client, workspace, db):
+    from app.models import KnowledgeEntry
+    cfg = _team(db, workspace)
+    ref = bot_issues.run_reference(cfg, "channel/general", f"human:{ASKER}")
+    made = _post(client, {"reference": ref, "tool": "workspace_create_knowledge",
+                          "args": {"title": "วันหยุดบริษัท", "content": "หยุด 10 ถึง 13 ธันวาคม"}})
+    assert made["ok"] is True
+    db.expire_all()
+    entry = db.execute(select(KnowledgeEntry).where(KnowledgeEntry.workspace_id == workspace["id"])).scalar_one()
+    assert (entry.owner, entry.visibility) == ("openagents:nok", "public")
+    edited = _post(client, {"reference": ref, "tool": "workspace_update_knowledge",
+                            "args": {"id": entry.id, "content": "หยุด 11 ถึง 13 ธันวาคม"}})
+    assert edited["ok"] is True
+    read = _post(client, {"reference": ref, "tool": "workspace_read_knowledge", "args": {"id": entry.id}})
+    assert "หยุด 11 ถึง 13 ธันวาคม" in read["text"]
+
+
 def test_a_bot_with_the_tool_is_told_the_tool_alone_never_a_url_to_post():
     note = bot_issues.run_note("ref", tool_only=True)
     assert "workspace_issue tool" in note and "workspace_list_issues" in note and "ref" in note
+    assert "workspace_create_knowledge" in note and "workspace_update_knowledge" in note
     assert "POST" not in note and "Never curl" in note
     assert "POST" in bot_issues.run_note("ref")
 

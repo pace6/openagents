@@ -143,10 +143,29 @@ in each, for "what went on today"), `workspace_read_room` and
 `workspace_search_rooms`. Grok Bots and dots have them over MCP; Pixel Bot
 and Hermes reach them through `/v1/bot-tools` with their run's reference,
 by the same `workspace_issue` tool, as they reach the knowledge base's
-`workspace_search_knowledge` and `workspace_read_knowledge`. Only rooms the
+tools (below). Only rooms the
 bot has joined, never a direct chat, and only those the asker (the
 reference's sender) may see: a public room for anyone in the team, a
 private room for its members only. A guest learns nothing of other rooms.
+
+## A bot and the knowledge base
+
+A bot searches and reads the team's knowledge base, and when asked, writes
+to it (`services/bot_knowledge.py`): `workspace_search_knowledge`,
+`workspace_read_knowledge`, `workspace_create_knowledge`,
+`workspace_update_knowledge` and `workspace_delete_knowledge`. Grok Bots and
+dots have them over MCP; Pixel Bot and Hermes through `/v1/bot-tools`.
+
+- An entry a bot creates is its own (`owner` `openagents:<bot>`) and public.
+  A bot cannot change who sees an entry. An edit's `content` replaces the
+  whole text; a delete is the same soft delete as on the web.
+- A bot edits or deletes what it may act on itself. A bot other people can
+  call does not inherit its owner's access, as for reading, so nobody in a
+  room can have it change the owner's private entries.
+- The writes go through `services/knowledge_write.py`, which the REST API
+  (`routers/knowledge.py`) uses too: the same size limit, existing folder,
+  unique slug, `act` right and refused decision logs. Each emits the
+  `workspace.knowledge.*` event the web's knowledge pages refresh on.
 
 ## A room's instructions for a bot
 

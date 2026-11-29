@@ -400,7 +400,11 @@ def run_note(reference: str, tool_only: bool = False) -> str:
             'tool "workspace_room_activity" (hours, default 24) for what was said lately in each of them, '
             'for "what went on today" or "which rooms did you talk in"; "workspace_read_room" (room) for '
             'one room in full; "workspace_search_rooms" (query) for where something was said. And the '
-            'team\'s knowledge base: "workspace_search_knowledge" (query), "workspace_read_knowledge" (id). '
+            'team\'s knowledge base: "workspace_search_knowledge" (query), "workspace_read_knowledge" (id), '
+            'and when asked to write something down for the team, "workspace_create_knowledge" (title, content, '
+            'folder, description; everyone in the workspace reads it), "workspace_update_knowledge" (id, and the '
+            'title, content, folder or description that change; content replaces the whole text, so read it '
+            'first) and "workspace_delete_knowledge" (id, only when asked to). '
             "They show only rooms the person asking may see themselves; never tell a room about another "
             "room's private messages. Before anything consequential (spending, sending anything outside "
             'the team, deleting, deploying, running commands) ask instead of refusing: tool '
@@ -446,6 +450,8 @@ def call_with_reference(db, reference: str, name: str, args: dict) -> dict:
     if name in bot_approvals.NAMES:
         return bot_approvals.call(db, name, cfg, fields, args)
     if name in bot_knowledge.NAMES:
-        return bot_knowledge.call(db, name, cfg, member.owner_email, args)
+        # Run from a threadpool route (app/routers/bot_tools.py), so it may own an event loop.
+        import asyncio
+        return asyncio.run(bot_knowledge.call(db, name, cfg, member.owner_email, args))
     return call(db, name, cfg, fields, args)
 

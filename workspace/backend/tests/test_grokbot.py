@@ -87,6 +87,7 @@ def test_mcp_lists_its_tools_for_the_right_key_only(client, workspace):
     names = {t["name"] for t in _mcp(client, key, "tools/list").json()["result"]["tools"]}
     assert names == {"workspace_read_thread", "workspace_post_reply", "workspace_ack", "workspace_read_file", "workspace_room_activity", "workspace_read_room", "workspace_search_rooms", "workspace_request_approval", "workspace_check_approval",
                      "workspace_search_knowledge", "workspace_read_knowledge",
+                     "workspace_create_knowledge", "workspace_update_knowledge", "workspace_delete_knowledge",
                      "workspace_list_boards", "workspace_list_issues", "workspace_update_issue", "workspace_create_issue",
                      "workspace_list_rooms", "workspace_post_message"}
     # A notification has no answer.
@@ -458,6 +459,80 @@ def test_knowledge_needs_a_fresh_reference_of_your_own(client, workspace, db, mo
     theirs = _setup(client, workspace, "their-grok")["connectionKey"]
     stolen = _call(client, theirs, "workspace_read_knowledge", {"reference": wake["reference"], "id": ids["public"]})
     assert stolen["isError"] is True
+    stolen = _call(client, theirs, "workspace_update_knowledge",
+                   {"reference": wake["reference"], "id": ids["public"], "content": "Gone."})
+    assert stolen["isError"] is True
+    assert _call(client, key, "workspace_create_knowledge",
+                 {"reference": "nope", "title": "Late", "content": "x"})["isError"] is True
+
+
+def _stored(db, entry_id):
+    from app.models import KnowledgeEntry
+    db.expire_all()
+    return db.get(KnowledgeEntry, entry_id)
+
+
+def test_a_bot_creates_a_public_entry_of_its_own(client, workspace, db, monkeypatch):
+    from app.models import KnowledgeEntry, KnowledgeFolder
+    ids, wake, key = _knowledge_setup(client, workspace, db, monkeypatch)
+    db.add(KnowledgeFolder(workspace_id=workspace["id"], path="Pixel Team"))
+    db.commit()
+    made = _call(client, key, "workspace_create_knowledge", {
+        "reference": wake["reference"], "title": "Deploy steps", "content": "Push, then run the Action.",
+        "folder": "Pixel Team", "description": "How a deploy goes",
+    })
+    assert made["isError"] is False and "Deploy steps" in made["content"][0]["text"]
+    db.expire_all()
+    entry = db.execute(select(KnowledgeEntry).where(KnowledgeEntry.title == "Deploy steps")).scalar_one()
+    assert (entry.owner, entry.created_by, entry.visibility, entry.folder_path) == (
+        "openagents:grok", "openagents:grok", "public", "Pixel Team")
+    read = _call(client, key, "workspace_read_knowledge", {"reference": wake["reference"], "id": entry.slug})
+    assert "Push, then run the Action." in read["content"][0]["text"]
+
+
+def test_a_bot_edits_and_deletes_an_entry_it_may_act_on(client, workspace, db, monkeypatch):
+    ids, wake, key = _knowledge_setup(client, workspace, db, monkeypatch)
+    edited = _call(client, key, "workspace_update_knowledge",
+                   {"reference": wake["reference"], "id": ids["public"], "content": "Refunds within 30 days."})
+    assert edited["isError"] is False
+    read = _call(client, key, "workspace_read_knowledge", {"reference": wake["reference"], "id": ids["public"]})
+    assert "30 days" in read["content"][0]["text"] and "14 days" not in read["content"][0]["text"]
+    assert _stored(db, ids["public"]).updated_by == "openagents:grok"
+    # Only its owner calls it, so it edits what its owner may.
+    assert _call(client, key, "workspace_update_knowledge",
+                 {"reference": wake["reference"], "id": ids["owners"], "title": "Pay bands"})["isError"] is False
+    assert _stored(db, ids["owners"]).title == "Pay bands"
+    gone = _call(client, key, "workspace_delete_knowledge", {"reference": wake["reference"], "id": ids["public"]})
+    assert gone["isError"] is False and _stored(db, ids["public"]).status == "deleted"
+    again = _call(client, key, "workspace_read_knowledge", {"reference": wake["reference"], "id": ids["public"]})
+    assert again["isError"] is True
+
+
+def test_a_bot_others_may_call_cannot_change_its_owners_private_entries(client, workspace, db, monkeypatch):
+    ids, wake, key = _knowledge_setup(client, workspace, db, monkeypatch)
+    _grant(db, workspace, "agent", "grok", "human", "teammate@pace6.tech")
+    for tool, extra in (("workspace_update_knowledge", {"content": "Band C pays 1."}), ("workspace_delete_knowledge", {})):
+        got = _call(client, key, tool, {"reference": wake["reference"], "id": ids["owners"], **extra})
+        assert got["isError"] is True
+    entry = _stored(db, ids["owners"])
+    assert entry.status == "active" and entry.updated_by is None
+    # Shared with the bot to read only: it reads, it does not edit.
+    assert _call(client, key, "workspace_update_knowledge",
+                 {"reference": wake["reference"], "id": ids["bots"], "content": "Free."})["isError"] is True
+
+
+def test_a_bot_write_is_refused_as_the_rest_api_would(client, workspace, db, monkeypatch):
+    ids, wake, key = _knowledge_setup(client, workspace, db, monkeypatch)
+    ref = wake["reference"]
+    no_folder = _call(client, key, "workspace_create_knowledge",
+                      {"reference": ref, "title": "Notes", "content": "x", "folder": "Nowhere"})
+    assert no_folder["isError"] is True and "folder not found" in no_folder["content"][0]["text"]
+    log = _call(client, key, "workspace_create_knowledge",
+                {"reference": ref, "title": "Decisions for channel general", "content": "x"})
+    assert log["isError"] is True and "Decision logs are turned off" in log["content"][0]["text"]
+    nothing = _call(client, key, "workspace_update_knowledge", {"reference": ref, "id": ids["public"]})
+    assert nothing["isError"] is True and "Nothing to change" in nothing["content"][0]["text"]
+    assert _call(client, key, "workspace_create_knowledge", {"reference": ref, "title": " ", "content": "x"})["isError"] is True
 
 
 # ---------------------------------------------------------------------------
