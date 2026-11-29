@@ -24,7 +24,9 @@ APP=pixelteam-workspace
 URL=https://team.erawan.cloud
 ACTION="${PIXELTEAM_ACTION:-deploy}"
 RESULT="${PIXELTEAM_RESULT:-$PWD/pixelteam-deploy.json}"
-ERAWAN_CLI="${ERAWAN_CLI:-erawan}"
+# The binary's path, found before the function below takes the name `erawan`.
+ERAWAN_CLI="${ERAWAN_CLI:-$(command -v erawan || true)}"
+[ -n "$ERAWAN_CLI" ] || { echo "✗ no erawan CLI on PATH" >&2; exit 1; }
 erawan() {
   if [ -n "${PIXELTEAM_ERAWAN_PROFILE:-}" ]; then "$ERAWAN_CLI" --profile "$PIXELTEAM_ERAWAN_PROFILE" "$@"
   else "$ERAWAN_CLI" "$@"; fi
@@ -62,6 +64,7 @@ trap 'rm -rf "$TMP"' EXIT
 if [ "$ACTION" = rollback ]; then
   [ -n "${PIXELTEAM_MESSAGE:-}" ] || die "PIXELTEAM_MESSAGE: why, in Thai"
   { read -r FROM; read -r _; } < <(live)
+  case "$FROM" in ''|None) die "Cannot read $APP's live version: the token is not for its account, or the app is gone." ;; esac
   say "Rolling back $APP from v$FROM"
   erawan rollback "$APP"
   { read -r TO; read -r _; } < <(live)
@@ -104,6 +107,7 @@ PY
 
 say "Live now"
 { read -r LIVE; read -r LIVE_MSG; } < <(live)
+case "$LIVE" in ''|None) die "Cannot read $APP's live version: the token is not for its account, or the app is gone." ;; esac
 echo "  v$LIVE: $LIVE_MSG"
 PREV="$(printf '%s' "$LIVE_MSG" | sed -nE 's/.*erawan ([0-9a-f]{7,40}).*/\1/p')"
 if [ -n "$PREV" ]; then
