@@ -8,7 +8,7 @@
 # workflow_dispatch has to be on the default branch); it is always run with
 # --ref erawan, and the job runs only there.
 name: Pixel Team deploy
-run-name: "${{ inputs.action }} ${{ inputs.sha }} · ${{ inputs.message }} · ${{ inputs.request }}"
+run-name: "${{ inputs.request }} · ${{ inputs.action }} ${{ inputs.sha }} · ${{ inputs.message }}"
 
 on:
   workflow_dispatch:
