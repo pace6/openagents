@@ -183,6 +183,21 @@ def _profile_row(user) -> dict:
     }
 
 
+@router.get("/account/badge")
+def get_badge(
+    db: Session = Depends(get_db),
+    authorization: Optional[str] = Header(None),
+):
+    """The number for the app's icon: what waits for the signed-in person in all
+    their teams (services/badge.py). The app sets the icon with it when it opens
+    or after a person reads something; pushes carry the same number."""
+    user = resolve_current_user(db, authorization)
+    if not user:
+        return json_response(ResponseCode.UNAUTHORIZED, "Invalid identity token")
+    from app.services.badge import badge_for
+    return success_response({"count": badge_for(db, user.email)})
+
+
 @router.get("/account/profile")
 def get_profile(
     db: Session = Depends(get_db),

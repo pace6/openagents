@@ -53,15 +53,29 @@ from app.services.fcm_client import PushAlert, send_push
 APNS_DEVICE_TYPE = "apns"
 
 
-def send_to_devices(devices: list[DeviceToken], alert: PushAlert, data: dict) -> list[str]:
-    """Send to each device through its own transport; return the dead tokens."""
-    apns = [d.fcm_token for d in devices if (d.device_type or "") == APNS_DEVICE_TYPE]
+def send_to_devices(devices: list[DeviceToken], alert: PushAlert, data: dict, db=None) -> list[str]:
+    """Send to each device through its own transport; return the dead tokens.
+
+    With `db`, an iPhone gets the number for its app icon too: what waits for
+    the person the device belongs to (services/badge.py)."""
+    apns = [d for d in devices if (d.device_type or "") == APNS_DEVICE_TYPE]
     fcm = [d.fcm_token for d in devices if (d.device_type or "") != APNS_DEVICE_TYPE]
     dead: list[str] = []
     if fcm:
         dead += send_push(fcm, alert, data)[1]
-    if apns:
-        dead += apns_client.send_push(apns, alert, data)[1]
+    by_person: dict = {}
+    for d in apns:
+        by_person.setdefault((getattr(d, "user_email", None) or "").strip().lower(), []).append(d.fcm_token)
+    for email, tokens in by_person.items():
+        badge = None
+        if db is not None and email:
+            try:
+                from app.services.badge import badge_for
+                badge = badge_for(db, email)
+            except Exception:  # a push goes out even when the count cannot be read
+                logger.warning("push: no badge count for a device", exc_info=True)
+        dead += (apns_client.send_push(tokens, alert, data, badge=badge) if badge is not None
+                 else apns_client.send_push(tokens, alert, data))[1]
     return dead
 from app.services.message_identity import human_sender_email
 
@@ -499,7 +513,7 @@ def _fanout_impl(workspace_id: str, event: dict) -> None:
         # blocking HTTP call never touches the event loop. Do not "fix"
         # this by wrapping it in asyncio.run().
         token_strings = [t.fcm_token for t in wanted]
-        dead = send_to_devices(wanted, alert, data)
+        dead = send_to_devices(wanted, alert, data, db=db)
 
         if dead:
             _prune_dead_tokens(db, wanted, dead)
@@ -590,7 +604,7 @@ def fanout_for_notification(notification: dict) -> None:
         }
 
         token_strings = [t.fcm_token for t in wanted]
-        dead = send_to_devices(wanted, alert, data)
+        dead = send_to_devices(wanted, alert, data, db=db)
         if dead:
             _prune_dead_tokens(db, wanted, dead)
         logger.info(

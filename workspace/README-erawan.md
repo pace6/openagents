@@ -223,6 +223,15 @@ the picture. A room's `icon` (`PATCH /v1/channels/{name}`, its owner) takes
 directory. A URL not uploaded here is refused. The web draws a bot's and a
 person's value (`AgentAvatar`, `HumanAvatarFace`).
 
+## The number on the app's icon
+
+`services/badge.py`: what waits for a person in all their teams, the unread
+`mention` and `dm` notifications addressed to them plus the approval
+requests still pending that were put to them. Every iPhone push carries it
+as `aps.badge` for the device's person; `GET /v1/account/badge` gives it to
+the app, which sets the icon itself when it opens and after a person reads
+something (a push never comes to take the number down).
+
 ## Merging upstream
 
 `git fetch upstream && git merge upstream/develop` (the remote is

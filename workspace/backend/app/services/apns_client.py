@@ -81,13 +81,16 @@ def _provider_token() -> str:
         return token
 
 
-def build_payload(alert: PushAlert, data: dict) -> dict:
+def build_payload(alert: PushAlert, data: dict, badge: Optional[int] = None) -> dict:
     body = " ".join((alert.body or "").split())
     if len(body) > _BODY_MAX:
         body = body[: _BODY_MAX - 1] + "…"
     aps: dict = {"alert": {"title": alert.title, "body": body}, "sound": "default"}
     if alert.thread_id:
         aps["thread-id"] = alert.thread_id
+    if badge is not None:
+        # The number on the app's icon: what waits for this person (services/badge.py).
+        aps["badge"] = int(badge)
     return {"aps": aps, "body": {k: str(v) for k, v in (data or {}).items() if v is not None}}
 
 
@@ -116,6 +119,7 @@ def send_report(
     alert: PushAlert,
     data: dict,
     client: Optional[httpx.Client] = None,
+    badge: Optional[int] = None,
 ) -> PushSendReport:
     """Send to each APNs token; the same report shape as FCM's diagnostic."""
     if not tokens:
@@ -124,7 +128,7 @@ def send_report(
         logger.info("apns: not configured, would push to %d device(s): %s", len(tokens), alert.title)
         return PushSendReport(False, [], [], [], [])
 
-    payload = json.dumps(build_payload(alert, data), ensure_ascii=False).encode()
+    payload = json.dumps(build_payload(alert, data, badge), ensure_ascii=False).encode()
     sent: list[str] = []
     dead: list[str] = []
     failures: list[PushFailure] = []
@@ -164,10 +168,11 @@ def send_report(
     return PushSendReport(True, sent, dead, failures, ids)
 
 
-def send_push(tokens: list[str], alert: PushAlert, data: dict) -> tuple[list[str], list[str]]:
+def send_push(tokens: list[str], alert: PushAlert, data: dict,
+              badge: Optional[int] = None) -> tuple[list[str], list[str]]:
     """(sent_ok, dead), like `fcm_client.send_push`. Never raises."""
     try:
-        report = send_report(tokens, alert, data)
+        report = send_report(tokens, alert, data, badge=badge)
     except Exception:  # noqa: BLE001 — a push must never fail the request behind it
         logger.exception("apns: send failed")
         return [], []
