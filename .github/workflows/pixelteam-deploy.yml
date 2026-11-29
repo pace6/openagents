@@ -1,0 +1,94 @@
+# Deploy or roll back the Pixel Team Workspace (pixelteam-workspace on Erawan
+# Cloud). Asked for from any machine with pixel-team's
+# scripts/deploy-workspace.sh; it runs only once the founder approves it, as
+# the environment `production` requires, and only that environment holds the
+# deploy token. workspace/README-erawan.md, "Deploy".
+#
+# A copy of this file is on `develop` only so GitHub lists the workflow (a
+# workflow_dispatch has to be on the default branch); it is always run with
+# --ref erawan, and the job runs only there.
+name: Pixel Team deploy
+run-name: "${{ inputs.action }} ${{ inputs.sha }} · ${{ inputs.message }} · ${{ inputs.request }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: deploy or rollback
+        type: choice
+        options: [deploy, rollback]
+        default: deploy
+      sha:
+        description: The fork commit to deploy (the tip of erawan when it was asked for)
+        required: false
+        default: ""
+      message:
+        description: What changed (deploy) or why (rollback), in Thai
+        required: true
+      issues:
+        description: Issues named besides the commits' Issue lines, e.g. "#12 #14"
+        required: false
+        default: ""
+      unverified:
+        description: The live version was deployed by hand and a person compared it with erawan's log
+        type: boolean
+        default: false
+      request:
+        description: Who asked, and an id the asking script finds this run by
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pixelteam-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/erawan'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: erawan
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install the Erawan CLI
+        run: |
+          set -euo pipefail
+          wheel="$(curl -fsSL https://erawan.cloud/dist/latest)"
+          case "$wheel" in erawan_cli-*.whl) ;; *) echo "unexpected wheel name: $wheel"; exit 1 ;; esac
+          cd "$RUNNER_TEMP"
+          curl -fsSLo "$wheel" "https://erawan.cloud/dist/$wheel"
+          curl -fsSL https://erawan.cloud/dist/SHA256SUMS | grep -E "  $wheel\$" > sums
+          sha256sum -c sums
+          pipx install "./$wheel"
+          erawan --version
+
+      - name: ${{ inputs.action }}
+        env:
+          ERAWAN_TOKEN: ${{ secrets.ERAWAN_DEPLOY_TOKEN }}
+          ERAWAN_NO_UPDATE: "1"
+          PIXELTEAM_ACTION: ${{ inputs.action }}
+          PIXELTEAM_SHA: ${{ inputs.sha }}
+          PIXELTEAM_MESSAGE: ${{ inputs.message }}
+          PIXELTEAM_ISSUES: ${{ inputs.issues }}
+          PIXELTEAM_UNVERIFIED: ${{ inputs.unverified && '1' || '' }}
+          PIXELTEAM_RESULT: ${{ runner.temp }}/pixelteam-deploy.json
+        # From a copy: the script checks out the commit asked for, which may hold an older copy of it.
+        run: |
+          cp .github/scripts/pixelteam-deploy.sh "$RUNNER_TEMP/"
+          bash "$RUNNER_TEMP/pixelteam-deploy.sh"
+
+      - name: Result for the asking machine
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pixelteam-deploy
+          path: ${{ runner.temp }}/pixelteam-deploy.json
+          if-no-files-found: ignore
+          retention-days: 30

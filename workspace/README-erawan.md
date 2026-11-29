@@ -12,7 +12,39 @@ Pixel Team's Workspace (team.erawan.cloud) runs as one Erawan Cloud app,
 
 ## Deploy
 
-From a checkout of the `erawan` branch:
+The GitHub Action **Pixel Team deploy**
+(`.github/workflows/pixelteam-deploy.yml`, running
+`.github/scripts/pixelteam-deploy.sh`) deploys, and nothing else does. Any
+machine asks for a run with pixel-team's `scripts/deploy-workspace.sh`; the
+run waits until the founder approves it on GitHub (the environment
+`production`, whose only reviewer is the founder and which only `erawan` may
+use), then:
+
+1. checks out the commit that was asked for (the tip of `erawan` then), and
+   refuses one that is not on `erawan`;
+2. checks Alembic has one head and no id used twice;
+3. reads the live version: a live commit not in the history of the new one
+   stops it (a version deployed by hand names none: ask again with
+   `--unverified` once a person compared it with `erawan`'s log);
+4. `erawan assess`, then `erawan deploy workspace` with the message
+   `… · from pace6/openagents erawan <sha>`;
+5. waits for `/ready` and counts, in two minutes of the app's log, the
+   migrations that ran and the 500s;
+6. leaves a result (`pixelteam-deploy.json`) from which the asking machine
+   writes the deploy note, moves the issues and announces it.
+
+A rollback is the same run with `action: rollback`. The run's log is public
+(this repository is): the script prints counts from the app's log, never the
+log.
+
+The token is the environment's secret `ERAWAN_DEPLOY_TOKEN`: an Erawan
+personal token named `github-actions`, `--grant deploy --app
+pixelteam-workspace`, a year at most. The founder makes it (`erawan token
+create`) and renews it; `erawan token rm github-actions` stops every deploy at
+once. A copy of the workflow file is on `develop` only so GitHub lists it
+(a workflow_dispatch must be on the default branch): change both together.
+
+What the Action runs is, by hand, from a checkout of the `erawan` branch:
 
 ```
 cd workspace && erawan deploy . --name pixelteam-workspace
