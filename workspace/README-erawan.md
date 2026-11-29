@@ -179,6 +179,26 @@ check it works before it closes; it counts as active (`active_only`, the
 boards' counts, a bot's `workspace_list_issues`) with `open` and
 `in_progress`. A Pixel Team app built before it shows such an issue as open.
 
+## Pictures of rooms, people and bots
+
+One string each (`services/pictures.py`): `waves:<seed>` (a room's DiceBear
+Waves), `beam:<seed>` (a person's or a bot's boring-avatars beam), or the URL
+of a picture uploaded here; null draws the default from the room's name, the
+email or the agent's name. `POST /v1/pictures?network=` takes
+`{"data": "data:image/...;base64,..."}` from a member, crops the centre
+square to 256 px, writes a JPEG without metadata to the file store (table
+`pictures`, migration e104) and answers its URL,
+`<PUBLIC_URL>/v1/pictures/<id>.jpg`, served without sign-in (the id is 128
+random bits) and cached for a year, so lists carry a short URL rather than
+the picture. A room's `icon` (`PATCH /v1/channels/{name}`, its owner) takes
+`waves:<seed>`, such a URL or, as before, an emoji; a person's `avatar_url`
+(`PATCH /v1/account/profile`) also takes `beam:<seed>`; a bot's new `avatar`
+(`PATCH /v1/workspaces/{id}/members/{agent}`, its owner or an admin) takes
+`beam:<seed>` or such a URL, and comes back as `avatar` on agents in
+`/v1/discover`, the members list, room participants and the agent
+directory. A URL not uploaded here is refused. The web draws a bot's and a
+person's value (`AgentAvatar`, `HumanAvatarFace`).
+
 ## Merging upstream
 
 `git fetch upstream && git merge upstream/develop` (the remote is

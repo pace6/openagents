@@ -384,6 +384,7 @@ def list_participants(
         agents.append({
             "agent_name": name,
             "display_name": m.display_name if m else None,
+            "avatar": m.avatar if m else None,
             "owner_email": m.owner_email if m else None,
             # What kind of bot (cloud:grokbot, cloud:changbot, …): Pixel Team says what each can do.
             "agent_type": m.agent_type if m else None,
@@ -640,6 +641,7 @@ def agent_directory(
         agents.append({
             "agent_name": m.agent_name,
             "display_name": m.display_name,
+            "avatar": m.avatar,
             "agent_type": m.agent_type,
             "owner_email": owner,
             "owner_display_name": owner_names.get(owner) if owner else None,

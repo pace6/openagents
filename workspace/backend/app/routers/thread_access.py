@@ -52,7 +52,8 @@ router = APIRouter(prefix="/v1", tags=["thread-access"])
 
 class ThreadAccessPatch(BaseModel):
     network: str
-    icon: Optional[str] = Field(default=None, max_length=32)
+    # "waves:<seed>", an uploaded picture's URL, or an old emoji (services/pictures.py).
+    icon: Optional[str] = Field(default=None, max_length=300)
     visibility: Optional[str] = None
     participants_can_invite: Optional[bool] = None
     members_can_add_agents: Optional[bool] = None
@@ -115,8 +116,13 @@ def update_thread_access(
         if not ctx.viewer.is_human or not owner:
             return json_response(ResponseCode.FORBIDDEN, 'Only the thread owner can change its icon')
         icon = body.icon.strip() if body.icon else None
+        from app.services import pictures
         if icon and any(ord(c) < 32 for c in icon):
             return json_response(ResponseCode.BAD_REQUEST, 'Invalid thread icon')
+        if icon and not (pictures.WAVES.match(icon) or pictures.is_ours(db, icon, ctx.wid)
+                         or (len(icon) <= 32 and ":" not in icon and "/" not in icon)):
+            return json_response(ResponseCode.BAD_REQUEST,
+                                 'A thread icon is waves:<seed>, a picture uploaded here, or an emoji')
         ch.icon = icon or None
         changed['icon'] = ch.icon
 

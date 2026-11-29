@@ -1,4 +1,6 @@
+import Avatar from 'boring-avatars';
 import { User } from 'lucide-react';
+import { OA_PALETTE } from '@/components/agents/agent-avatar';
 import { humanColor } from '@/lib/human-color';
 import { cn } from '@/lib/utils';
 
@@ -16,7 +18,9 @@ export function HumanAvatarFace({ seed, url, onError, className }: {
 }) {
   return (
     <span className={cn('flex size-7 shrink-0 items-center justify-center overflow-hidden rounded-full', className)} style={{ backgroundColor: humanColor(seed) }} aria-hidden="true">
-      {url ? <img src={url} alt="" className="size-full object-cover" onError={onError} /> : <User className="size-3.5 text-foreground" />}
+      {url?.startsWith('beam:') && url.length > 5
+        ? <Avatar name={url.slice(5)} size="100%" variant="beam" colors={OA_PALETTE} />
+        : url ? <img src={url} alt="" className="size-full object-cover" onError={onError} /> : <User className="size-3.5 text-foreground" />}
     </span>
   );
 }

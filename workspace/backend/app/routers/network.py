@@ -576,6 +576,7 @@ def discover(
         agents.append({
             "address": f"openagents:{m.agent_name}",
             "display_name": m.display_name,
+            "avatar": m.avatar,
             "role": m.role,
             "status": status,
             "agent_type": m.agent_type,

@@ -219,10 +219,12 @@ def update_profile(
         if not avatar:
             user.avatar_url = None
         else:
-            if not (avatar.startswith("https://") or avatar.startswith("data:image/")):
+            from app.services import pictures
+            if not (avatar.startswith("https://") or avatar.startswith("data:image/")
+                    or pictures.BEAM.match(avatar)):
                 return json_response(
                     ResponseCode.BAD_REQUEST,
-                    "Avatar must be an https:// URL or a data:image/... URL",
+                    "Avatar must be beam:<seed>, an https:// URL or a data:image/... URL",
                 )
             if len(avatar) > MAX_AVATAR_URL_LENGTH:
                 return json_response(ResponseCode.BAD_REQUEST, "Avatar image is too large")

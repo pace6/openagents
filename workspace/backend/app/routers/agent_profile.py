@@ -226,6 +226,7 @@ def agent_profile(
     profile = {
         "agent_name": member.agent_name,
         "display_name": member.display_name,
+        "avatar": member.avatar,
         "agent_type": member.agent_type,
         "owner_email": _norm(member.owner_email),
         "owner_display_name": _owner_display_name(db, member.owner_email),

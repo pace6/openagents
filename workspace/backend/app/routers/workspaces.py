@@ -172,6 +172,7 @@ def _format_workspace(ws: Workspace, members: list, now: datetime, token=None, a
         agents.append({
             "agentName": m.agent_name,
             "displayName": m.display_name,
+            "avatar": m.avatar,
             "role": m.role,
             "agentType": m.agent_type,
             "status": status,
@@ -746,6 +747,8 @@ class MemberUpdateRequest(BaseModel):
     # any id is accepted — catalogs are curated suggestions). Empty string
     # clears the override back to the agent's own default.
     model: Optional[str] = None
+    # "beam:<seed>" or a picture uploaded here (services/pictures.py); "" clears.
+    avatar: Optional[str] = None
 
 
 @router.patch("/{workspace_id}/members/{agent_name}")
@@ -843,6 +846,13 @@ def update_member(
                 return json_response(ResponseCode.BAD_REQUEST, "cost_owner must be owner | workspace | requester")
             member.cost_owner = co or None
 
+    if body.avatar is not None:
+        from app.services import pictures
+        avatar = body.avatar.strip()
+        if avatar and not pictures.face_ok(db, avatar):
+            return json_response(ResponseCode.BAD_REQUEST, "A bot's picture is beam:<seed> or a picture uploaded here")
+        member.avatar = avatar or None
+
     if body.display_name is not None:
         display_name = body.display_name.strip()
         if not display_name:
@@ -917,6 +927,7 @@ def update_member(
     return success_response({
         "agentName": member.agent_name,
         "displayName": member.display_name,
+        "avatar": member.avatar,
         "description": member.description,
         "role": member.role,
         "enabledSkills": member.enabled_skills,

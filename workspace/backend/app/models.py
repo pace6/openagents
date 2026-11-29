@@ -97,6 +97,18 @@ class EventRecord(Base):
 # Materialized state tables (projections maintained by mods)
 # ---------------------------------------------------------------------------
 
+class Picture(Base):
+    """An uploaded picture for a room, a person or a bot: a 256 px JPEG in the
+    file store, served without sign-in at /v1/pictures/<id>.jpg by its
+    unguessable id (services/pictures.py, Pixel Team #31)."""
+    __tablename__ = "pictures"
+    id = Column(Text, primary_key=True)
+    workspace_id = Column(UUID(as_uuid=False), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False, index=True)
+    storage_key = Column(Text, nullable=False)
+    created_by = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=_now, server_default=text("NOW()"))
+
+
 class MessageReaction(Base):
     __tablename__ = "message_reactions"
     event_id = Column(Text, ForeignKey("events.id", ondelete="CASCADE"), primary_key=True)
@@ -148,6 +160,8 @@ class WorkspaceMember(Base):
     # Free-form label shown in UIs (any script, incl. CJK); agent_name stays
     # the ASCII identity used for mentions, routing and storage keys.
     display_name = Column(Text, nullable=True)
+    # "beam:<seed>" or an uploaded picture's URL (services/pictures.py); None draws the default.
+    avatar = Column(Text, nullable=True)
     role = Column(Text, default="member")           # master | member | observer
     agent_type = Column(Text, nullable=True)          # "claude", "openclaw", etc.
     server_host = Column(Text, nullable=True)          # hostname/IP where agent runs

@@ -1,7 +1,9 @@
 import Avatar from 'boring-avatars';
+import { useState } from 'react';
 import { cn } from '@/lib/utils';
+import { useAgentPicture } from '@/lib/agent-pictures';
 
-const OA_PALETTE = ['#6366F1', '#8B5CF6', '#06B6D4', '#10B981', '#F59E0B'];
+export const OA_PALETTE = ['#6366F1', '#8B5CF6', '#06B6D4', '#10B981', '#F59E0B'];
 
 // The built-in Yumi assistant has a fixed brand avatar instead of a generated
 // one. Its agent name is reserved/unique (provider "openagents"), so matching
@@ -16,9 +18,25 @@ interface AgentAvatarProps {
   showStatus?: boolean;
   className?: string;
   square?: boolean;
+  /** The bot's own picture ("beam:<seed>" or an https URL); looked up from the workspace when left out. */
+  avatar?: string | null;
 }
 
-export function AgentAvatar({ name, size = 28, status, showStatus = false, className, square = false }: AgentAvatarProps) {
+/** What a picture value asks for: an image, a beam from another seed, or the default. */
+export function pictureOf(value: string | null | undefined): { url: string } | { seed: string } | null {
+  if (!value) return null;
+  if (value.startsWith('beam:') && value.length > 5) return { seed: value.slice(5) };
+  if (value.startsWith('https://') || value.startsWith('data:image/')) return { url: value };
+  return null;
+}
+
+export function AgentAvatar({ name, size = 28, status, showStatus = false, className, square = false, avatar }: AgentAvatarProps) {
+  const known = useAgentPicture(name);
+  const value = avatar !== undefined ? avatar : known;
+  const [failed, setFailed] = useState<string | null>(null);
+  const picture = pictureOf(value);
+  const url = picture && 'url' in picture && picture.url !== failed ? picture.url : null;
+  const seed = picture && 'seed' in picture ? picture.seed : name;
   return (
     <div className={cn('relative shrink-0', className)} style={{ width: size, height: size }}>
       <div className={cn(square ? 'rounded-lg' : 'rounded-full', 'overflow-hidden')} style={{ width: size, height: size }}>
@@ -31,8 +49,11 @@ export function AgentAvatar({ name, size = 28, status, showStatus = false, class
             className="size-full object-cover"
             draggable={false}
           />
+        ) : url ? (
+          <img src={url} alt="" width={size} height={size} className="size-full object-cover" draggable={false}
+            onError={() => setFailed(url)} />
         ) : (
-          <Avatar name={name} size={size} variant="beam" colors={OA_PALETTE} square={square} />
+          <Avatar name={seed} size={size} variant="beam" colors={OA_PALETTE} square={square} />
         )}
       </div>
       {showStatus && (

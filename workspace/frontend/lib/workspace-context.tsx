@@ -44,6 +44,7 @@ export function keepIfSame<T>(prev: T, next: T): T {
 /** How often the discovery poll re-lists every file. */
 const FILES_POLL_INTERVAL_MS = 30_000;
 import type { ChannelVisibility } from './types'; // v1.1 M1
+import { AgentPicturesContext } from './agent-pictures';
 import type { ArtifactVisibility } from './types'; // permission model v1.1
 
 function useWorkspaceIdentity() {
@@ -378,6 +379,7 @@ export function WorkspaceProvider({
   // address. Anonymous / token-only identities are left as they are.
   const [apiReady, setApiReady] = useState(false);
   const me = useMe(apiReady ? workspaceId : null);
+  const agentPictures = useMemo(() => Object.fromEntries(agents.map(a => [a.agentName, a.avatar ?? null])), [agents]);
   const currentUser = useMemo<WorkspaceIdentity>(() => {
     const rosterName = (me?.displayName || '').trim();
     if (!identityUser.isAuthenticated || !rosterName) return identityUser;
@@ -2436,7 +2438,7 @@ export function WorkspaceProvider({
         openSessionByChannel,
       }}
     >
-      {children}
+      <AgentPicturesContext.Provider value={agentPictures}>{children}</AgentPicturesContext.Provider>
     </WorkspaceContext.Provider>
     </LiveStreamContext.Provider>
   );

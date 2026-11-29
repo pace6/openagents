@@ -15,7 +15,9 @@ def test_thread_icon_owner_only_and_reset(client, workspace, people, db):
     channel=db.execute(select(Channel).where(Channel.name=='icon-thread')).scalar_one()
     db.refresh(channel)
     assert channel.icon == '🚀'
-    assert change('mia','x'*33).status_code == 422
+    # Longer than an emoji and neither waves:<seed> nor a picture uploaded here (Pixel Team #31).
+    assert change('mia','x'*33).status_code == 400
+    assert change('mia','x'*301).status_code == 422
     assert change('mia',None).status_code == 200
     db.refresh(channel)
     assert channel.icon is None
