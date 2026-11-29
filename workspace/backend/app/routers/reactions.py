@@ -1,6 +1,6 @@
-"""Human message reactions; no message dispatch or agent triggers."""
+"""Human message reactions. One added on a bot's message wakes that bot (services/bot_reactions.py)."""
 from typing import Optional, Literal
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -23,7 +23,7 @@ class ReactionInput(BaseModel):
 
 def _is_reactable(ctx, event):
     # People react to people's messages and to bots' answers (Pixel Team's
-    # long press); a reaction is stored apart and never wakes an agent.
+    # long press). One on a bot's answer wakes that bot (set_reaction).
     return (
         event is not None
         and event.network_id == ctx.wid
@@ -79,7 +79,7 @@ def query_reactions(body: QueryInput, network: str, db: Session = Depends(get_db
     return success_response(_summary(db,ids,ctx.viewer.email))
 
 @router.put('/{event_id}')
-def set_reaction(event_id: str, body: ReactionInput, network: str, db: Session = Depends(get_db), x_workspace_token: Optional[str]=Header(None), authorization: Optional[str]=Header(None)):
+def set_reaction(event_id: str, body: ReactionInput, network: str, background_tasks: BackgroundTasks, db: Session = Depends(get_db), x_workspace_token: Optional[str]=Header(None), authorization: Optional[str]=Header(None)):
     ctx,err=_load(db,network,x_workspace_token,authorization)
     if err: return err
     if not ctx.viewer.is_human or not ctx.viewer.email or ctx.role not in ('member','admin','owner'):
@@ -90,9 +90,14 @@ def set_reaction(event_id: str, body: ReactionInput, network: str, db: Session =
         raise HTTPException(404,'Message not found')
     key=(event_id,ctx.viewer.email,body.emoji)
     existing=db.get(MessageReaction,key)
-    if body.active and not existing:
+    added = body.active and not existing
+    if added:
         db.add(MessageReaction(event_id=event_id,user_email=ctx.viewer.email,emoji=body.emoji))
     elif not body.active and existing:
         db.delete(existing)
     db.commit()
+    if added and event.source.startswith("openagents:"):
+        # The bot learns of it now, as feedback it may answer (Pixel Team #21).
+        from app.services.bot_reactions import wake
+        background_tasks.add_task(wake, str(ctx.wid), event_id, ctx.viewer.email, body.emoji)
     return success_response(_summary(db,[event_id],ctx.viewer.email)[event_id])

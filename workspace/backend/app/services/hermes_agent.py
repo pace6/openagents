@@ -211,6 +211,10 @@ async def invoke_run_agent(db, workspace_id: str, event_data: dict, cloud_config
     # the "finished without a reply" line every other agent gets.
     if not (answer or "").strip() and agent_name == config.ERAWAN_BUILDER_AGENT:
         return
+    from app.services.bot_reactions import reaction_of
+    reaction = reaction_of(event_data)
+    if reaction and not (answer or "").strip():
+        return
 
     reply = answer or f"({target.label} finished without a reply)"
     # A bot this answer @-mentions in the room is woken, as when a Grok Bot or
@@ -220,7 +224,7 @@ async def invoke_run_agent(db, workspace_id: str, event_data: dict, cloud_config
     called = called_bots_in(db, workspace_id, channel_target, agent_name, reply)
     await _post_response(
         db, workspace_id, channel_target, agent_name, reply, depth,
-        in_reply_to=event_data.get("id"),
+        in_reply_to=(reaction or {}).get("message_id") or event_data.get("id"),
         trigger_source=event_data.get("source"),
         explicit_targets=called or None,
         dispatch_room_mentions=bool(called),

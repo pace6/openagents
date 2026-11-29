@@ -104,6 +104,20 @@ close its run with one short line and repeat none of it: a Grok routine's last
 message is the notification its owner gets. The routine and subscribe prompts
 say the same, for owners who paste them again.
 
+## A reaction on a bot's message
+
+When a person adds a reaction to a bot's message, that bot is woken at once
+(`services/bot_reactions.py`, from `PUT /v1/reactions/{id}`): it is told who
+reacted with what to which of its messages, as feedback rather than a new
+request, and replies in the thread only when a reply helps; otherwise it
+answers `NO_REPLY`, which is never posted. Grok Bots and dots read it in
+`workspace_read_thread` ("A reaction to your message") and simply post
+nothing. Only bots this server runs are woken, only by a person who may call
+the bot, only when a reaction is added, and the same person's same emoji on
+the same message once a minute at most. A reaction run that fails posts no
+error in the room. Bots cannot react, so reactions never set bots answering
+each other.
+
 ## A person's message with no @
 
 In a room of several bots (or several people), a person's message that names

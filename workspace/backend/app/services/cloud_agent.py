@@ -174,6 +174,10 @@ async def _invoke_cloud_agents(workspace_id: str, event_data: dict) -> None:
                     cloud_config.provider,
                     cloud_config.model,
                 )
+                from app.services.bot_reactions import reaction_of
+                if reaction_of(event_data):
+                    # A reaction is feedback the bot may leave unanswered: no error in the room.
+                    continue
                 error_detail = str(exc)[:200] if str(exc) else "Unknown error"
                 from app.services.hermes_agent import AgentRunError
                 # An agent that words its own refusals for the people in the
@@ -984,6 +988,12 @@ async def _post_response(
     from app.pipeline_factory import pipeline
     from openagents.core.onm_events import Event
     from openagents.core.onm_mods import EventRejected, PipelineContext
+
+    from app.services.bot_reactions import NO_REPLY
+    if (content or "").strip() == NO_REPLY:
+        # The bot chose not to answer (a reaction it only took note of, bot_reactions.py).
+        logger.info("cloud_agent: %s left %s unanswered", agent_name, in_reply_to or channel_target)
+        return
 
     workspace = db.execute(select(Workspace).where(Workspace.id == workspace_id)).scalar_one_or_none()
 

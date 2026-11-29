@@ -75,3 +75,118 @@ def test_people_react_to_a_bots_answer_but_not_its_status(client,workspace,peopl
     assert client.put(f"/v1/reactions/bot-status?network={workspace['id']}",headers=_bearer('mia'),json={'emoji':'✅','active':True}).status_code==404
     # A reaction is no message: nothing new for an agent to pick up.
     assert len(db.execute(select(EventRecord).where(EventRecord.type=='workspace.message.posted')).scalars().all())==2
+
+
+# -- A reaction on a bot's message wakes that bot (Pixel Team #21) -----------
+
+def _bot_answer(db, workspace, room="react", bot="nok", text="ยอดขายเดือนนี้ 1.2 ล้าน"):
+    from app.models import CloudAgentConfig, WorkspaceMember
+    if db.get(WorkspaceMember, (workspace["id"], bot)) is None:
+        db.add(WorkspaceMember(workspace_id=workspace["id"], agent_name=bot, owner_email="adam@acme.test", status="online"))
+        db.add(CloudAgentConfig(workspace_id=workspace["id"], agent_name=bot, provider="hermes", model="hermes",
+                                api_key="k", base_url="https://hermes.test", status="active"))
+    db.add(EventRecord(id="bot-msg", network_id=workspace["id"], type="workspace.message.posted",
+                       source=f"openagents:{bot}", target=f"channel/{room}",
+                       payload={"content": text, "message_type": "chat"}, timestamp=1))
+    db.commit()
+
+
+def _woken(monkeypatch, allowed=True):
+    from unittest.mock import Mock
+
+    from app.services import access_model, bot_reactions, cloud_agent
+    wakes = Mock()
+    monkeypatch.setattr(cloud_agent._cloud_executor, "submit", wakes)
+    monkeypatch.setattr(bot_reactions, "_first_wake", lambda *a: True)
+    monkeypatch.setattr(access_model, "can_use_agent", lambda *a: allowed)
+    return wakes
+
+
+def test_a_reaction_on_a_bots_answer_wakes_that_bot_as_feedback(client, workspace, people, db, monkeypatch):
+    _create_thread(client, workspace, name="react", by="mia", visibility="public")
+    _bot_answer(db, workspace)
+    wakes = _woken(monkeypatch)
+    r = client.put(f"/v1/reactions/bot-msg?network={workspace['id']}", headers=_bearer("mia"), json={"emoji": "👀", "active": True})
+    assert r.status_code == 200, r.text
+    wakes.assert_called_once()
+    trigger = wakes.call_args.args[2]
+    assert trigger["source"] == "human:mia@acme.test" and trigger["target"] == "channel/react"
+    assert trigger["metadata"]["target_agents"] == ["nok"]
+    assert trigger["metadata"]["reaction"] == {"message_id": "bot-msg", "emoji": "👀", "by": "mia@acme.test",
+                                               "text": trigger["payload"]["content"]}
+    said = trigger["payload"]["content"]
+    assert "reacted 👀" in said and "ยอดขายเดือนนี้ 1.2 ล้าน" in said and "NO_REPLY" in said
+    # Taking it away wakes nobody.
+    client.put(f"/v1/reactions/bot-msg?network={workspace['id']}", headers=_bearer("mia"), json={"emoji": "👀", "active": False})
+    assert wakes.call_count == 1
+
+
+def test_a_reaction_by_somebody_who_may_not_call_the_bot_wakes_nobody(client, workspace, people, db, monkeypatch):
+    _create_thread(client, workspace, name="react", by="mia", visibility="public")
+    _bot_answer(db, workspace)
+    wakes = _woken(monkeypatch, allowed=False)
+    client.put(f"/v1/reactions/bot-msg?network={workspace['id']}", headers=_bearer("mia"), json={"emoji": "👍", "active": True})
+    wakes.assert_not_called()
+
+
+def test_the_same_reaction_wakes_once_a_minute():
+    from app.services import bot_reactions
+
+    class Redis:
+        def __init__(self):
+            self.keys = set()
+
+        def set(self, key, value, nx=False, ex=None):
+            if key in self.keys:
+                return None
+            self.keys.add(key)
+            return True
+
+    from app import cache
+    redis = Redis()
+    original = cache._lazy_client
+    cache._lazy_client = lambda: redis
+    try:
+        assert bot_reactions._first_wake("m", "a@x", "👍") is True
+        assert bot_reactions._first_wake("m", "a@x", "👍") is False
+        assert bot_reactions._first_wake("m", "a@x", "🎉") is True
+    finally:
+        cache._lazy_client = original
+
+
+def _run_on_reaction(client, workspace, people, db, monkeypatch, answer):
+    import asyncio
+    from types import SimpleNamespace
+
+    from app.services import bot_reactions, hermes_agent
+    _create_thread(client, workspace, name="react", by="mia", visibility="public")
+    _bot_answer(db, workspace)
+    monkeypatch.setattr(bot_reactions, "_first_wake", lambda *a: True)
+    from app.services import access_model
+    monkeypatch.setattr(access_model, "can_use_agent", lambda *a: True)
+    agent, trigger = bot_reactions.trigger_for(db, workspace["id"], db.get(EventRecord, "bot-msg"), "mia@acme.test", "👍")
+    told = []
+
+    async def fake_run(target, text, session_key, event_id, notes):
+        told.append(text)
+        return answer
+
+    monkeypatch.setattr(hermes_agent, "_run", fake_run)
+    target = hermes_agent.RunTarget(root="https://hermes.test/v1", api_key="k")
+    asyncio.run(hermes_agent.invoke_run_agent(db, workspace["id"], trigger, SimpleNamespace(agent_name=agent), 0, target))
+    db.expire_all()
+    posted = db.execute(select(EventRecord).where(EventRecord.source == "openagents:nok", EventRecord.id != "bot-msg")).scalars().all()
+    return told, posted
+
+
+def test_a_bot_that_only_takes_note_of_a_reaction_posts_nothing(client, workspace, people, db, monkeypatch):
+    told, posted = _run_on_reaction(client, workspace, people, db, monkeypatch, "NO_REPLY")
+    assert "reacted 👍" in told[0]
+    assert posted == []
+
+
+def test_a_bot_that_answers_a_reaction_answers_under_its_message(client, workspace, people, db, monkeypatch):
+    told, posted = _run_on_reaction(client, workspace, people, db, monkeypatch, "ขอบคุณครับ ตัวเลขนี้รวมภาษีแล้ว")
+    (reply,) = posted
+    assert reply.payload["content"].startswith("ขอบคุณครับ")
+    assert (reply.metadata_ or {}).get("in_reply_to") == "bot-msg"

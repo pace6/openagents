@@ -311,10 +311,14 @@ async def invoke_grokbot_agent(db, workspace_id: str, event_data: dict, cloud_co
     source = event_data.get("source") or ""
     trigger_ts = _event_order_boundary(event_data) or int(time.time() * 1000)
     agent_name = cloud_config.agent_name
-    reference = _sign("grokbot-wake", {
-        "a": cloud_config.id, "c": target, "s": source, "e": event_data.get("id"),
-        "ts": trigger_ts, "d": depth, "t": int(time.time()),
-    })
+    from app.services.bot_reactions import reaction_of
+    reaction = reaction_of(event_data)
+    fields = {"a": cloud_config.id, "c": target, "s": source, "e": event_data.get("id"),
+              "ts": trigger_ts, "d": depth, "t": int(time.time())}
+    if reaction:
+        # Feedback on the bot's own message: the thread shows it in place of a message addressed to it.
+        fields.update(e=reaction["message_id"], r=reaction["text"])
+    reference = _sign("grokbot-wake", fields)
     webhook_url, webhook_key = cloud_config.base_url, cloud_config.api_key
     # Release the DB connection for the length of the wait.
     db.rollback()
@@ -323,6 +327,8 @@ async def invoke_grokbot_agent(db, workspace_id: str, event_data: dict, cloud_co
     await _wake(webhook_url, webhook_key, {
         "schema": WAKE_SCHEMA, "kind": "message", "agent": agent_name, "reference": reference,
     })
+    if reaction:
+        return  # it may rightly leave a reaction unanswered: nothing to wait for
     if await _answered(workspace_id, agent_name, target, source, trigger_ts):
         return
     minutes = max(1, round(_REPLY_TIMEOUT / 60))
@@ -532,8 +538,11 @@ def thread_text(db, cfg, fields: dict) -> str:
         for m in history if m.get("content")
     ]
     trigger = db.get(EventRecord, fields.get("e")) if fields.get("e") else None
+    reaction = fields.get("r") if isinstance(fields.get("r"), str) else ""
     addressed = ""
-    if trigger is not None:
+    if reaction:
+        addressed = reaction
+    elif trigger is not None:
         tp = trigger.payload or {}
         addressed = f"[{speaker_label(trigger.source or '', tp)}] {tp.get('content', '')}"
     text = (
@@ -542,8 +551,9 @@ def thread_text(db, cfg, fields: dict) -> str:
     )
     if trigger is not None:
         from app.services.room_roster import safe_room_note
-        room = safe_room_note(db, cfg.workspace_id, fields["c"], cfg.agent_name,
-                              trigger.source, trigger.metadata_)
+        sender, stamp = (fields.get("s"), {"acting_for": (fields.get("s") or "").removeprefix("human:")}) \
+            if reaction else (trigger.source, trigger.metadata_)
+        room = safe_room_note(db, cfg.workspace_id, fields["c"], cfg.agent_name, sender, stamp)
         if room:
             text += "\n\n" + room
     if addressed:
@@ -553,8 +563,8 @@ def thread_text(db, cfg, fields: dict) -> str:
                                               (trigger.payload or {}).get("content", "") if trigger is not None else "")
         if knowledge:
             text += "\n\n" + knowledge
-        text += "\n\nThe message addressed to you:\n" + addressed
-        files = bot_files.files_note(db, cfg, fields)
+        text += ("\n\nA reaction to your message:\n" if reaction else "\n\nThe message addressed to you:\n") + addressed
+        files = "" if reaction else bot_files.files_note(db, cfg, fields)
         if files:
             text += "\n\n" + files
     # The tools a plugin lists are fixed when it is added: one added before the
@@ -562,7 +572,8 @@ def thread_text(db, cfg, fields: dict) -> str:
     text += ("\n\nAsked to file work as an issue: workspace_create_issue with this same reference "
              "(workspace_list_boards names the boards). If your tools have no workspace_create_issue, "
              "say that your owner has to refresh the plugin's tools (or add it again), so you get it.")
-    text += "\n\nAnswer with workspace_post_reply and this same reference."
+    text += ("\n\nIf a reply helps, post it with workspace_post_reply and this same reference; otherwise post "
+             "nothing." if reaction else "\n\nAnswer with workspace_post_reply and this same reference.")
     # The run's own last message is what the owner sees of it (a Grok routine's
     # notification, the dot's chat): it must not carry the room's members, the
     # knowledge base or these instructions (Pixel Team issue #11).

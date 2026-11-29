@@ -273,10 +273,14 @@ async def invoke_dots_agent(db, workspace_id: str, event_data: dict, cloud_confi
     source = event_data.get("source") or ""
     trigger_ts = _event_order_boundary(event_data) or int(time.time() * 1000)
     agent_name = cloud_config.agent_name
-    reference = _sign("dots-wake", {
-        "a": cloud_config.id, "c": target, "s": source, "e": event_data.get("id"),
-        "ts": trigger_ts, "d": depth, "t": int(time.time()),
-    })
+    from app.services.bot_reactions import reaction_of
+    reaction = reaction_of(event_data)
+    fields = {"a": cloud_config.id, "c": target, "s": source, "e": event_data.get("id"),
+              "ts": trigger_ts, "d": depth, "t": int(time.time())}
+    if reaction:
+        # Feedback on the dot's own message (grokbot_agent.thread_text shows it).
+        fields.update(e=reaction["message_id"], r=reaction["text"])
+    reference = _sign("dots-wake", fields)
     data = {
         "kind": "message",
         "bot": agent_name,
@@ -288,6 +292,8 @@ async def invoke_dots_agent(db, workspace_id: str, event_data: dict, cloud_confi
     await _deliver(db, cloud_config, data)
     # Release the DB connection for the length of the wait.
     db.rollback()
+    if reaction:
+        return  # it may rightly leave a reaction unanswered: nothing to wait for
     if await grok._answered(workspace_id, agent_name, target, source, trigger_ts):
         return
     minutes = max(1, round(grok._REPLY_TIMEOUT / 60))

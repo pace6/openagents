@@ -608,3 +608,35 @@ def test_a_file_not_attached_to_the_waking_message_is_refused(client, workspace,
     got = _call(client, key, "workspace_read_file", {"reference": ref, "file_id": other})
     assert got["isError"] is True and "secret" not in str(got)
     assert _call(client, key, "workspace_read_file", {"reference": "forged", "file_id": other})["isError"] is True
+
+
+def test_a_reaction_wakes_grok_which_reads_it_as_feedback_and_is_not_waited_for(client, workspace, db, monkeypatch):
+    """Pixel Team #21."""
+    _add_grok(client, workspace)
+    cfg = db.execute(select(CloudAgentConfig).where(CloudAgentConfig.agent_name == "grok")).scalar_one()
+    cfg.base_url, cfg.api_key = WEBHOOK, "crsr_abc"
+    db.commit()
+    answer = _trigger(db, workspace, content="ยอดขาย 1.2 ล้าน", source="openagents:grok")
+    trigger = {
+        "id": "reaction-1", "source": HUMAN, "target": CHANNEL, "timestamp": 2_000,
+        "payload": {"content": "Founder reacted 👍 to your message …"},
+        "metadata": {"reaction": {"message_id": answer["id"], "emoji": "👍", "by": "founder@pace6.tech",
+                                  "text": "Founder reacted 👍 to your message in this thread: \"ยอดขาย 1.2 ล้าน\""}},
+    }
+    sent = []
+
+    async def fake_wake(url, key, body):
+        sent.append(body)
+
+    async def never(*_a):
+        raise AssertionError("a reaction is not waited for")
+
+    monkeypatch.setattr(grok, "_wake", fake_wake)
+    monkeypatch.setattr(grok, "_answered", never)
+    asyncio.run(grok.invoke_grokbot_agent(db, workspace["id"], trigger, cfg, 0))
+
+    (wake,) = sent
+    key = _setup(client, workspace)["connectionKey"]
+    thread = _call(client, key, "workspace_read_thread", {"reference": wake["reference"]})["content"][0]["text"]
+    assert "A reaction to your message:\nFounder reacted 👍" in thread
+    assert "otherwise post nothing" in thread and "The message addressed to you" not in thread
