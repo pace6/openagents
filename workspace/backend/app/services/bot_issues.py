@@ -402,7 +402,12 @@ def run_note(reference: str, tool_only: bool = False) -> str:
             'one room in full; "workspace_search_rooms" (query) for where something was said. And the '
             'team\'s knowledge base: "workspace_search_knowledge" (query), "workspace_read_knowledge" (id). '
             "They show only rooms the person asking may see themselves; never tell a room about another "
-            "room's private messages. Give a tool's arguments in args, for example "
+            "room's private messages. Before anything consequential (spending, sending anything outside "
+            'the team, deleting, deploying, running commands) ask instead of refusing: tool '
+            '"workspace_request_approval" (action, kind deploy|spend|external_send|repo_read|repo_write|'
+            'data_delete|shell|other, details, risk); if it answers PENDING, tell the room you asked and end '
+            'your turn, the decision comes back as a message mentioning you; "workspace_check_approval" '
+            "(approval_id) reads one. Give a tool's arguments in args, for example "
             '{"tool": "workspace_room_activity", "args": {"hours": 24}}. '
             "The reference works for this message only."
         )
@@ -427,8 +432,9 @@ def call_with_reference(db, reference: str, name: str, args: dict) -> dict:
     """A tool for the run a reference names, if it is fresh and its bot is still in the team."""
     from app.services.grokbot_agent import _unsign
     fields = _unsign(RUN_PURPOSE, reference if isinstance(reference, str) else "", RUN_AGE)
-    from app.services import bot_knowledge, bot_rooms
-    if not fields or not isinstance(fields.get("c"), str) or name not in NAMES | bot_rooms.NAMES | bot_knowledge.NAMES:
+    from app.services import bot_approvals, bot_knowledge, bot_rooms
+    if not fields or not isinstance(fields.get("c"), str) or name not in (
+            NAMES | bot_rooms.NAMES | bot_knowledge.NAMES | bot_approvals.NAMES):
         return _text("This reference has expired or the tool is unknown. Ask again in the thread.", error=True)
     cfg = db.get(CloudAgentConfig, fields.get("a"))
     member = db.get(WorkspaceMember, (str(cfg.workspace_id), cfg.agent_name)) if cfg else None
@@ -437,6 +443,8 @@ def call_with_reference(db, reference: str, name: str, args: dict) -> dict:
     args = args if isinstance(args, dict) else {}
     if name in bot_rooms.NAMES:
         return bot_rooms.call(db, name, cfg, fields, args)
+    if name in bot_approvals.NAMES:
+        return bot_approvals.call(db, name, cfg, fields, args)
     if name in bot_knowledge.NAMES:
         return bot_knowledge.call(db, name, cfg, member.owner_email, args)
     return call(db, name, cfg, fields, args)

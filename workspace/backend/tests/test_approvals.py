@@ -706,3 +706,63 @@ class TestSpecificMemberPolicy:
         a = _request(client, workspace, kind='repo_read').json()['data']
         assert a['status'] == 'approved'
         assert a['policy_requirements'] is None
+
+
+# ---------------------------------------------------------------------------
+# A bot this server runs asks too (Pixel Team #41)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.usefixtures("configured_legacy_policies")
+class TestCloudBotAsks:
+    def _bot(self, db, workspace, monkeypatch):
+        import uuid
+        from app.config import config
+        from app.models import CloudAgentConfig
+        monkeypatch.setattr(config, "WORKSPACE_SESSION_SECRET", "test-session-secret-at-least-32-bytes")
+        cfg = CloudAgentConfig(id=str(uuid.uuid4()), workspace_id=workspace["id"], agent_name="agent-alpha",
+                               provider="changbot", model="changbot", api_key="k", status="active")
+        db.add(cfg)
+        db.commit()
+        return cfg
+
+    def _ask(self, client, cfg, workspace, tool, args):
+        from app.services import bot_issues
+        ref = bot_issues.run_reference(cfg, f"channel/{_chan(workspace)}", "human:mia@acme.test")
+        r = client.post("/v1/bot-tools", json={"reference": ref, "tool": tool, "args": args})
+        assert r.status_code == 200, r.text
+        return r.json()["data"]
+
+    def test_a_bot_asks_waits_and_is_woken_by_the_decision(self, client, workspace, db, people, monkeypatch):
+        cfg = self._bot(db, workspace, monkeypatch)
+        got = self._ask(client, cfg, workspace, "workspace_request_approval",
+                        {"action": "Email 38 customers", "kind": "external_send", "details": "incident note", "risk": "medium"})
+        assert got["ok"] is True and got["text"].startswith("PENDING") and "Do NOT go ahead" in got["text"]
+        aid = got["text"].rsplit("approval id: ", 1)[1].rstrip(")")
+        a = db.get(ApprovalRequest, aid)
+        assert a.requested_by == "agent-alpha" and a.status == "pending" and a.kind == "external_send"
+        assert self._ask(client, cfg, workspace, "workspace_check_approval", {"approval_id": aid})["text"].startswith("PENDING")
+
+        woken = []
+
+        async def fake_invoke(ws_id, event):
+            woken.append(event)
+
+        import app.services.cloud_agent as cloud_agent
+        monkeypatch.setattr(cloud_agent, "invoke_cloud_agents", fake_invoke)
+        r = client.post(f"/v1/approvals/{aid}/approve", json={"network": workspace["id"], "note": "ok"}, headers=_bearer("mia"))
+        assert r.status_code == 200, r.text
+        (event,) = woken
+        assert event["metadata"]["target_agents"] == ["agent-alpha"] and "Approved" in event["payload"]["content"]
+        assert self._ask(client, cfg, workspace, "workspace_check_approval", {"approval_id": aid})["text"].startswith("APPROVED")
+
+    def test_policy_answers_at_once_and_a_dm_cannot_ask(self, client, workspace, db, people, monkeypatch):
+        from app.services import bot_issues
+        cfg = self._bot(db, workspace, monkeypatch)
+        blocked = self._ask(client, cfg, workspace, "workspace_request_approval", {"action": "Drop the table", "kind": "data_delete"})
+        assert blocked["text"].startswith("REJECTED")
+        ref = bot_issues.run_reference(cfg, "human:mia@acme.test", "human:mia@acme.test")
+        dm = client.post("/v1/bot-tools", json={"reference": ref, "tool": "workspace_request_approval",
+                                                "args": {"action": "x", "kind": "other"}}).json()["data"]
+        assert dm["ok"] is False and "room" in dm["text"]
+        other = self._ask(client, cfg, workspace, "workspace_check_approval", {"approval_id": "nope"})
+        assert other["ok"] is False

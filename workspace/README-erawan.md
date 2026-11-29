@@ -137,6 +137,18 @@ asking the router; `@everyone` and `@ทุกคน` call the people only
 `workspace_mod._conversation_targets`). Upstream's `@all` was people only. A
 bot's `@all` wakes no bot, and a guest's wakes none either.
 
+## Bots that run here ask for approval
+
+OpenAgents' approvals (`services/approvals.py`, the team's policies, the
+"waiting for you" cards) were reachable only from the agent-connector's
+`workspace_request_approval`. The same two tools, same arguments, are now
+open to Pixel Bot and Hermes through `/v1/bot-tools` and to Grok Bots and
+dots over MCP (`services/bot_approvals.py`), in a room only. They never
+wait: a pending request answers PENDING at once, and when a person decides,
+`routers/approvals._resolve` wakes the bot with the resolution message
+(approved or rejected) so it carries on or stops. The run note tells the bot
+to ask instead of refusing.
+
 ## A reaction on a bot's message
 
 When a person adds a reaction to a bot's message, that bot is woken at once
