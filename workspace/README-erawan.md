@@ -37,7 +37,7 @@ A rollback is the same run with `action: rollback`. The run's log is public
 (this repository is): the script prints counts from the app's log, never the
 log.
 
-The token is the environment's secret `ERAWAN_DEPLOY_TOKEN`: an Erawan
+The token is the environment's secret `ERAWAN_DEPLOYMENT_TOKEN`: an Erawan
 personal token named `github-actions`, `--grant deploy --app
 pixelteam-workspace`, a year at most. The founder makes it (`erawan token
 create`) and renews it; `erawan token rm github-actions` stops every deploy at

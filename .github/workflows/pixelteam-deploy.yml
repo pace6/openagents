@@ -71,7 +71,7 @@ jobs:
 
       - name: ${{ inputs.action }}
         env:
-          ERAWAN_TOKEN: ${{ secrets.ERAWAN_DEPLOY_TOKEN }}
+          ERAWAN_TOKEN: ${{ secrets.ERAWAN_DEPLOYMENT_TOKEN }}
           ERAWAN_NO_UPDATE: "1"
           PIXELTEAM_ACTION: ${{ inputs.action }}
           PIXELTEAM_SHA: ${{ inputs.sha }}
