@@ -402,7 +402,9 @@ def run_note(reference: str, tool_only: bool = False) -> str:
             'one room in full; "workspace_search_rooms" (query) for where something was said. And the '
             'team\'s knowledge base: "workspace_search_knowledge" (query), "workspace_read_knowledge" (id). '
             "They show only rooms the person asking may see themselves; never tell a room about another "
-            "room's private messages. The reference works for this message only."
+            "room's private messages. Give a tool's arguments in args, for example "
+            '{"tool": "workspace_room_activity", "args": {"hours": 24}}. '
+            "The reference works for this message only."
         )
     return (
         "[Workspace issues] When asked to file work as an issue: with a workspace_issue tool, call it with url "
