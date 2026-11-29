@@ -15,10 +15,9 @@ Pixel Team's Workspace (team.erawan.cloud) runs as one Erawan Cloud app,
 The GitHub Action **Pixel Team deploy**
 (`.github/workflows/pixelteam-deploy.yml`, running
 `.github/scripts/pixelteam-deploy.sh`) deploys, and nothing else does. Any
-machine asks for a run with pixel-team's `scripts/deploy-workspace.sh`; the
-run waits until the founder approves it on GitHub (the environment
-`production`, whose only reviewer is the founder and which only `erawan` may
-use), then:
+machine asks for a run with pixel-team's `scripts/deploy-workspace.sh`, and
+the run (environment `production`, which holds the token and which only
+`erawan` may use; no approval since 2026-11-29, the founder's choice):
 
 1. checks out the commit that was asked for (the tip of `erawan` then), and
    refuses one that is not on `erawan`;

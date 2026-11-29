@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Deploy (or roll back) the Pixel Team Workspace, pixelteam-workspace on
-# Erawan Cloud. Run by .github/workflows/pixelteam-deploy.yml once the founder
-# approved the run (environment `production`); asked for from any machine with
+# Erawan Cloud. Run by .github/workflows/pixelteam-deploy.yml (environment
+# `production`, which holds the token); asked for from any machine with
 # pixel-team's scripts/deploy-workspace.sh, which then writes the deploy note,
 # moves the issues and announces it from the result this writes.
 #
@@ -142,7 +142,7 @@ erawan deploy workspace --name "$APP" -m "$PIXELTEAM_MESSAGE · from pace6/opena
 [ "$NEW" != "$LIVE" ] || die "Still v$LIVE after the deploy: read the build log (erawan logs --build $APP)."
 
 say "Waiting for $URL/ready (v$NEW)"
-wait_ready || die "$URL/ready does not answer: look at the logs, and ask the founder before a rollback."
+wait_ready || die "$URL/ready does not answer: look at the logs now; roll back if it does not come up."
 echo "  ready; reading the first minutes of the log (counts only: this log is public)"
 sleep 120
 erawan logs "$APP" --tail 3000 > "$TMP/log.txt" 2>&1 || true
