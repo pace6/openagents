@@ -1397,6 +1397,15 @@ async def _conversation_targets(event, channel, db, workspace, known_agents, def
     if event.metadata.get("blocked_agents"):
         return []  # Never redirect a denied explicit request to someone else.
     mentions = _explicit_human_mentions(content, known_agents)
+    # @all from a person calls every bot in the room as well as its people
+    # (Pixel Team #39); @everyone and @ทุกคน call the people only. A bot's own
+    # @all never gets here (this is a person's message): bots would wake each other.
+    from app.services.guest_links import is_guest_source
+    from app.services.people_notify import has_bots_all_mention
+    if (event.source.startswith("human:") and not is_guest_source(event.source)
+            and has_bots_all_mention(content)):
+        in_room = {p.agent_name for p in channel.participants or [] if p.agent_name != "__no_response__"}
+        mentions = list(dict.fromkeys(mentions + [n for n in known_agents if n in in_room]))
     if (channel.response_mode or "proactive") == "passive":
         return mentions
     if _addresses_people_only(event) and not mentions:

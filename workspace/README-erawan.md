@@ -128,6 +128,15 @@ the conversation in the input, and Grok Bots and dots in
 (`instructions_for`). With the flag off, none get them and the room settings
 offer none.
 
+## Everyone in a room at once
+
+A person's `@all` calls the room's people (a mention for each, so their
+icon's number) and wakes every bot in the room that person may call, without
+asking the router; `@everyone` and `@ทุกคน` call the people only
+(`people_notify.has_all_mention`, `has_bots_all_mention`, and
+`workspace_mod._conversation_targets`). Upstream's `@all` was people only. A
+bot's `@all` wakes no bot, and a guest's wakes none either.
+
 ## A reaction on a bot's message
 
 When a person adds a reaction to a bot's message, that bot is woken at once

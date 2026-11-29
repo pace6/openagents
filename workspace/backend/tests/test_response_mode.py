@@ -242,9 +242,14 @@ def test_explicit_workflow_selection_still_routes_its_step(db, multi_agent_works
 
 @pytest.mark.parametrize('mode', ['proactive', 'passive'])
 def test_all_never_invokes_agent_router(db, multi_agent_workspace, mode):
+    # Pixel Team #39: @all is the room's people and its bots, without asking
+    # the router; @everyone and @ทุกคน are its people only.
     multi_agent_workspace['channel'].response_mode = mode
+    in_room = sorted(p.agent_name for p in multi_agent_workspace['channel'].participants)
     with patch('app.mods.workspace_mod._route_with_llm', new_callable=AsyncMock) as router:
-        assert route(db, multi_agent_workspace, '@All please review') == ['__no_response__']
+        assert sorted(route(db, multi_agent_workspace, '@All please review')) == in_room
+        assert route(db, multi_agent_workspace, '@everyone please review') == ['__no_response__']
+        assert route(db, multi_agent_workspace, '@ทุกคนช่วยดู') == ['__no_response__']
         router.assert_not_called()
 
 

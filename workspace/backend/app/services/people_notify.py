@@ -17,7 +17,8 @@ Two cases produce an inbox notification addressed to one person (and, through
     `@<email>` tokens and `@<key>` tokens (display-name slug / email local
     part, see `push._workspace_human_keys`). Only people who can view the
     thread are notified — a private thread never leaks to a non-participant.
-    A standalone @all adds only joined human participants, excluding the sender.
+    A standalone @all, @everyone or @ทุกคน adds the joined human participants,
+    excluding the sender. (@all also wakes the room's bots: workspace_mod.)
 
 Best-effort: every failure is logged and swallowed; the event is already
 committed and must stay that way.
@@ -45,7 +46,15 @@ _EMAIL_MENTION_RE = re.compile(r"@([A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z
 
 
 def has_all_mention(content: str) -> bool:
-    """Match a standalone @all, never an email address or a longer handle."""
+    """Everyone in the room: a standalone @all, @everyone or @ทุกคน, never an
+    email address or a longer handle. Thai runs on without spaces, so @ทุกคน
+    may be followed by more Thai ("@ทุกคนช่วยดู")."""
+    return bool(re.search(r"(?<![\w.@+-])@(?:all|everyone)(?![\w@+-]|\.[\w])", content, re.IGNORECASE)
+                or re.search(r"(?<![\w.@+-])@ทุกคน(?![A-Za-z0-9_@+-])", content))
+
+
+def has_bots_all_mention(content: str) -> bool:
+    """@all alone (not @everyone or @ทุกคน): everyone in the room, its bots too (Pixel Team #39)."""
     return bool(re.search(r"(?<![\w.@+-])@all(?![\w@+-]|\.[\w])", content, re.IGNORECASE))
 
 

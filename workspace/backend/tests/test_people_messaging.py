@@ -477,7 +477,7 @@ def test_all_notifies_only_joined_people_without_waking_agents(client, workspace
     channel = db.query(Channel).filter_by(workspace_id=workspace['id'], name='all-ping').one()
     db.add(ChannelHumanMember(channel_id=channel.id, user_email=MIA))
     db.commit()
-    targets = _post_plain(client, workspace, channel='all-ping', by='adam', content='@All please read')
+    targets = _post_plain(client, workspace, channel='all-ping', by='adam', content='@everyone please read')
     assert not targets or targets == ['__no_response__']
     assert len(_notifs(db, recipient_email=MIA, kind='mention')) == 1
     assert not _notifs(db, recipient_email=VIC, kind='mention')
@@ -490,7 +490,35 @@ def test_all_notifies_only_joined_people_without_waking_agents(client, workspace
 @pytest.mark.parametrize('content,expected', [
     ('@all', True), ('@All hello', True), ('hello @ALL!', True), ('@all.', True),
     ('hello@all.com', False), ('@all@example.com', False), ('@all-team', False), ('@allison', False),
+    ('@everyone', True), ('@Everyone ดูหน่อย', True), ('@everyones', False),
+    ('@ทุกคน', True), ('@ทุกคนช่วยดูหน่อย', True), ('ทุกคน', False),
 ])
 def test_all_token_boundaries(content, expected):
     from app.services.people_notify import has_all_mention
     assert has_all_mention(content) is expected
+
+
+def test_all_from_a_person_wakes_every_bot_in_the_room_and_everyone_only_people(client, workspace, people, db, pushes):
+    """Pixel Team #39: @all is people and bots; @everyone and @ทุกคน are people only."""
+    _thread(client, workspace, name='all-bots', by='adam', visibility='workspace')
+    assert _post_plain(client, workspace, channel='all-bots', by='adam', content='@all อ่านหน่อย') == ['agent-alpha']
+    for content in ('@ทุกคน อ่านหน่อย', '@everyone read this'):
+        targets = _post_plain(client, workspace, channel='all-bots', by='adam', content=content)
+        assert not targets or targets == ['__no_response__']
+
+
+def test_a_bots_all_wakes_no_bot(client, workspace, people, db, pushes):
+    from app.services.people_notify import has_bots_all_mention
+    assert has_bots_all_mention('@all') and not has_bots_all_mention('@ทุกคน') and not has_bots_all_mention('@everyone')
+    _thread(client, workspace, name='bot-all', by='adam', visibility='workspace')
+
+    def bot_says(content):
+        r = client.post("/v1/events", json={
+            "type": "workspace.message.posted", "source": "openagents:agent-alpha", "target": "channel/bot-all",
+            "network": workspace["id"], "payload": {"content": content, "message_type": "chat"},
+        }, headers=_tok(workspace))
+        assert r.status_code == 200, r.text
+        return (r.json()["data"].get("metadata") or {}).get("target_agents")
+
+    # A bot's @all routes exactly as the same words without it.
+    assert bot_says("@all done") == bot_says("done")
