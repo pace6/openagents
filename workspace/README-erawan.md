@@ -138,6 +138,14 @@ message with no file of its own that follows its sender's own message with
 files in the same thread within 15 minutes takes those files (a photo, then
 "@pixa what is in it?").
 
+Grok Bots and ChatGPT dots, which reach us over MCP, have the tool
+`workspace_read_file` (`services/bot_files.py`): `workspace_read_thread`
+lists the waking message's files (the same ones, by the same rules) with a
+`file_id`, and the tool returns a photo as an MCP image (made at most 1600 px
+on its longest side) and a text file as text. It opens only those files. A
+plugin added before the tool existed has to refresh its tools to get it;
+the thread says so to the bot.
+
 ## What only the bot reads
 
 A Pixel Bot run's input used to start with lines for the bot alone (how to

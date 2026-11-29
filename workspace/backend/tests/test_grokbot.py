@@ -85,7 +85,7 @@ def test_mcp_lists_its_tools_for_the_right_key_only(client, workspace):
     r = _mcp(client, key, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
     assert r.json()["result"]["capabilities"] == {"tools": {"listChanged": False}}
     names = {t["name"] for t in _mcp(client, key, "tools/list").json()["result"]["tools"]}
-    assert names == {"workspace_read_thread", "workspace_post_reply", "workspace_ack",
+    assert names == {"workspace_read_thread", "workspace_post_reply", "workspace_ack", "workspace_read_file",
                      "workspace_search_knowledge", "workspace_read_knowledge",
                      "workspace_list_boards", "workspace_list_issues", "workspace_update_issue", "workspace_create_issue",
                      "workspace_list_rooms", "workspace_post_message"}
@@ -537,3 +537,74 @@ def test_the_setup_prompts_keep_what_the_tools_returned_out_of_the_last_message(
 
     assert "without repeating what the tools returned" in grokbot_agent.routine_prompt("Pace6", "kokkok")
     assert "without repeating what the tools returned" in dots_agent.subscribe_prompt("golf")
+
+
+# -- Files attached to the waking message (Pixel Team #30) -------------------
+
+def _photo(client, ws, name="lunch.png", size=(2400, 1200)):
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", size, (200, 30, 30)).save(buf, "PNG")
+    r = client.post("/v1/files", files={"file": (name, buf.getvalue(), "image/png")},
+                    data={"network": ws["id"]}, headers=_headers(ws))
+    assert r.status_code == 200, r.text
+    return r.json()["data"]["id"]
+
+
+def _woken_on(client, workspace, db, monkeypatch, payload):
+    _add_grok(client, workspace)
+    cfg = db.execute(select(CloudAgentConfig).where(CloudAgentConfig.agent_name == "grok")).scalar_one()
+    cfg.base_url, cfg.api_key = WEBHOOK, "crsr_abc"
+    db.commit()
+    event = _trigger(db, workspace, content=payload["content"])
+    row = db.get(EventRecord, event["id"])
+    row.payload = {**row.payload, **payload}
+    db.commit()
+    event["payload"] = row.payload
+    sent = []
+
+    async def fake_wake(url, key, body):
+        sent.append(body)
+
+    async def answered(*_a):
+        return True
+
+    monkeypatch.setattr(grok, "_wake", fake_wake)
+    monkeypatch.setattr(grok, "_answered", answered)
+    asyncio.run(grok.invoke_grokbot_agent(db, workspace["id"], event, cfg, 0))
+    return _setup(client, workspace)["connectionKey"], sent[0]["reference"]
+
+
+def test_grok_reads_the_thread_then_looks_at_the_photo_attached(client, workspace, db, monkeypatch):
+    import base64
+    import io
+
+    from PIL import Image
+
+    fid = _photo(client, workspace)
+    key, ref = _woken_on(client, workspace, db, monkeypatch, {
+        "content": "@grok ในรูปมีอะไร",
+        "attachments": [{"fileId": fid, "filename": "lunch.png", "contentType": "image/png"}],
+    })
+    thread = _call(client, key, "workspace_read_thread", {"reference": ref})["content"][0]["text"]
+    assert f"lunch.png (image/png" in thread and f"file_id: {fid}" in thread and "workspace_read_file" in thread
+
+    got = _call(client, key, "workspace_read_file", {"reference": ref, "file_id": fid})
+    assert got["isError"] is False
+    (said, image) = got["content"]
+    assert "lunch.png" in said["text"] and image["type"] == "image" and image["mimeType"] == "image/jpeg"
+    with Image.open(io.BytesIO(base64.b64decode(image["data"]))) as im:
+        assert max(im.size) == 1600  # sent smaller than the 2400 px original
+
+
+def test_a_file_not_attached_to_the_waking_message_is_refused(client, workspace, db, monkeypatch):
+    other = _photo(client, workspace, name="secret.png", size=(10, 10))
+    key, ref = _woken_on(client, workspace, db, monkeypatch, {"content": "@grok hi"})
+    thread = _call(client, key, "workspace_read_thread", {"reference": ref})["content"][0]["text"]
+    assert "workspace_read_file, this same reference" not in thread
+    got = _call(client, key, "workspace_read_file", {"reference": ref, "file_id": other})
+    assert got["isError"] is True and "secret" not in str(got)
+    assert _call(client, key, "workspace_read_file", {"reference": "forged", "file_id": other})["isError"] is True

@@ -142,7 +142,7 @@ def test_mcp_advertises_events_and_tools_for_the_right_key_only(client, workspac
     init = _mcp(client, key, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}}).json()
     assert init["result"]["capabilities"] == {"tools": {"listChanged": False}, "events": {}}
     tools = {t["name"] for t in _mcp(client, key, "tools/list").json()["result"]["tools"]}
-    assert tools == {"workspace_read_thread", "workspace_post_reply", "workspace_ack",
+    assert tools == {"workspace_read_thread", "workspace_post_reply", "workspace_ack", "workspace_read_file",
                      "workspace_search_knowledge", "workspace_read_knowledge",
                      "workspace_list_boards", "workspace_list_issues", "workspace_update_issue", "workspace_create_issue",
                      "workspace_list_rooms", "workspace_post_message"}
@@ -389,3 +389,11 @@ def test_with_two_dots_the_post_names_which(client, workspace, db):
     assert len(_posts(db, source="openagents:golf")) == 1
     other = _call(client, key, "workspace_post_message", {"bot": "someone", "room": "general", "text": "hi"})
     assert other["isError"] is True
+
+
+def test_a_dot_has_the_file_tool_and_it_holds_to_the_reference(client, workspace):
+    """Pixel Team #30: dots open a waking message's photos with workspace_read_file."""
+    _add_dot(client, workspace)
+    key = _key(_setup(client, workspace))
+    got = _call(client, key, "workspace_read_file", {"reference": "forged", "file_id": "x"})
+    assert got["isError"] is True and "Unknown tool" not in str(got)
