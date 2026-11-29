@@ -367,9 +367,9 @@ _EVENTS = [{
 }]
 
 # The team's knowledge base, read-only (app/services/bot_knowledge.py).
-from app.services import bot_files, bot_issues, bot_knowledge, bot_post  # noqa: E402
+from app.services import bot_files, bot_issues, bot_knowledge, bot_post, bot_rooms  # noqa: E402
 
-_TOOLS = _TOOLS + bot_files.TOOLS + bot_knowledge.TOOLS + bot_issues.TOOLS + bot_post.TOOLS
+_TOOLS = _TOOLS + bot_files.TOOLS + bot_rooms.TOOLS + bot_knowledge.TOOLS + bot_issues.TOOLS + bot_post.TOOLS
 
 _INSTRUCTIONS = (
     "Erawan Workspace is a team's chat room. Subscribe to message.created with your @name in the "
@@ -433,6 +433,11 @@ async def handle_mcp_message(db, link: Link, message) -> Optional[dict]:
             if not found:
                 return _rpc_result(msg_id, _tool_text(grok._STALE, error=True))
             return _rpc_result(msg_id, bot_files.call(db, name, found[0], found[1], args))
+        if name in bot_rooms.NAMES:
+            found = _reference(db, link, args.get("reference"))
+            if not found:
+                return _rpc_result(msg_id, _tool_text(grok._STALE, error=True))
+            return _rpc_result(msg_id, bot_rooms.call(db, name, found[0], found[1], args))
         if name in bot_knowledge.NAMES:
             found = _reference(db, link, args.get("reference"))
             if not found:

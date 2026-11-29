@@ -213,3 +213,75 @@ def test_a_run_moves_an_issue_to_verifying_and_it_stays_among_the_active(client,
     assert "#1 รูปไม่ถึงบอท | verifying" in active
     assert "รูปไม่ถึงบอท" in _post(client, {"reference": ref, "tool": "workspace_list_issues",
                                            "args": {"status": "verifying"}})["text"]
+
+
+# -- The rooms a bot is in (Pixel Team #34) ----------------------------------
+
+def _rooms_world(db, ws):
+    """nok is in #sales (public), #board (private, only the boss) and #lunch (public, quiet);
+    #hr is public but nok is not in it."""
+    from app.models import ChannelHumanMember, ChannelMember, EventRecord
+    cfg = _team(db, ws)
+    boss = User(email="boss@team.test")
+    db.add(boss)
+    db.flush()
+    db.add(WorkspaceMembership(workspace_id=ws["id"], user_id=boss.id, role="member"))
+    now = int(time.time() * 1000)
+    for name, title, vis, nok_in in (("sales", "ฝ่ายขาย", "public", True), ("board", "บอร์ด", "private", True),
+                                     ("lunch", "ข้าวเที่ยง", "public", True), ("hr", "HR", "public", False)):
+        ch = Channel(id=str(uuid.uuid4()), workspace_id=ws["id"], name=name, title=title, visibility=vis, status="active")
+        db.add(ch)
+        db.flush()
+        if nok_in:
+            db.add(ChannelMember(channel_id=ch.id, agent_name="nok"))
+        if name == "board":
+            db.add(ChannelHumanMember(channel_id=ch.id, user_email="boss@team.test"))
+    said = (("sales", "ยอดขายเดือนนี้ 1.2 ล้าน", 60_000), ("board", "แผนปลดพนักงานลับ", 50_000),
+            ("hr", "วันหยุดปีใหม่", 40_000), ("sales", "status line", 30_000), ("lunch", "เก่ามาก", 3 * 86_400_000))
+    for i, (room, text, ago) in enumerate(said):
+        db.add(EventRecord(id=f"m{i}", network_id=ws["id"], type="workspace.message.posted",
+                           source="human:boss@team.test", target=f"channel/{room}", timestamp=now - ago,
+                           payload={"content": text, "message_type": "status" if text == "status line" else "chat"},
+                           metadata_={}))
+    db.commit()
+    return cfg
+
+
+def _ask(client, cfg, asker, tool, args):
+    ref = bot_issues.run_reference(cfg, "channel/sales", f"human:{asker}")
+    return _post(client, {"reference": ref, "tool": tool, "args": args})
+
+
+def test_a_bot_tells_its_rooms_activity_without_a_private_room_the_asker_is_not_in(client, workspace, db):
+    cfg = _rooms_world(db, workspace)
+    got = _ask(client, cfg, ASKER, "workspace_room_activity", {})
+    assert got["ok"] is True
+    text = got["text"]
+    assert "#ฝ่ายขาย (1 messages)" in text and "ยอดขายเดือนนี้" in text
+    assert "บอร์ด" not in text and "ปลดพนักงาน" not in text      # private, and somchai is not in it
+    assert "วันหยุดปีใหม่" not in text                          # public, but nok is not in #hr
+    assert "status line" not in text and "Quiet in that time: #ข้าวเที่ยง" in text
+    boss = _ask(client, cfg, "boss@team.test", "workspace_room_activity", {})["text"]
+    assert "แผนปลดพนักงานลับ" in boss                           # the boss is in #board
+
+
+def test_a_bot_reads_one_of_its_rooms_and_searches_them(client, workspace, db):
+    cfg = _rooms_world(db, workspace)
+    room = _ask(client, cfg, ASKER, "workspace_read_room", {"room": "#ฝ่ายขาย"})
+    assert room["ok"] is True and "ยอดขายเดือนนี้" in room["text"]
+    denied = _ask(client, cfg, ASKER, "workspace_read_room", {"room": "board"})
+    assert denied["ok"] is False and "ปลดพนักงาน" not in denied["text"] and "#บอร์ด" not in denied["text"]
+    found = _ask(client, cfg, ASKER, "workspace_search_rooms", {"query": "ยอดขาย"})
+    assert "#ฝ่ายขาย" in found["text"] and "1.2 ล้าน" in found["text"]
+    assert "ปลดพนักงาน" not in _ask(client, cfg, ASKER, "workspace_search_rooms", {"query": "พนักงาน"})["text"]
+
+
+def test_a_guest_asking_learns_nothing_of_the_rooms(client, workspace, db):
+    cfg = _rooms_world(db, workspace)
+    got = _ask(client, cfg, "guest@outside.test", "workspace_room_activity", {})
+    assert "ยอดขาย" not in got["text"] and "no room" in got["text"]
+
+
+def test_the_run_note_names_the_room_tools():
+    note = bot_issues.run_note("ref", tool_only=True)
+    assert "workspace_room_activity" in note and "workspace_search_knowledge" in note

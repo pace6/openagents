@@ -104,6 +104,19 @@ close its run with one short line and repeat none of it: a Grok routine's last
 message is the notification its owner gets. The routine and subscribe prompts
 say the same, for owners who paste them again.
 
+## What a bot knows of its other rooms
+
+A bot answering in one room can look at the others it is in
+(`services/bot_rooms.py`): `workspace_room_activity` (what was said lately
+in each, for "what went on today"), `workspace_read_room` and
+`workspace_search_rooms`. Grok Bots and dots have them over MCP; Pixel Bot
+and Hermes reach them through `/v1/bot-tools` with their run's reference,
+by the same `workspace_issue` tool, as they reach the knowledge base's
+`workspace_search_knowledge` and `workspace_read_knowledge`. Only rooms the
+bot has joined, never a direct chat, and only those the asker (the
+reference's sender) may see: a public room for anyone in the team, a
+private room for its members only. A guest learns nothing of other rooms.
+
 ## A reaction on a bot's message
 
 When a person adds a reaction to a bot's message, that bot is woken at once

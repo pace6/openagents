@@ -142,7 +142,7 @@ def test_mcp_advertises_events_and_tools_for_the_right_key_only(client, workspac
     init = _mcp(client, key, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}}).json()
     assert init["result"]["capabilities"] == {"tools": {"listChanged": False}, "events": {}}
     tools = {t["name"] for t in _mcp(client, key, "tools/list").json()["result"]["tools"]}
-    assert tools == {"workspace_read_thread", "workspace_post_reply", "workspace_ack", "workspace_read_file",
+    assert tools == {"workspace_read_thread", "workspace_post_reply", "workspace_ack", "workspace_read_file", "workspace_room_activity", "workspace_read_room", "workspace_search_rooms",
                      "workspace_search_knowledge", "workspace_read_knowledge",
                      "workspace_list_boards", "workspace_list_issues", "workspace_update_issue", "workspace_create_issue",
                      "workspace_list_rooms", "workspace_post_message"}

@@ -396,7 +396,13 @@ def run_note(reference: str, tool_only: bool = False) -> str:
             'reopen it, board and create_board to move it, assignee, title); '
             '"workspace_list_boards" names the boards. Say an issue\'s number (#12) in your reply. These four '
             "are all there is (no deleting: close it instead): for anything else about issues, say so. "
-            "The reference works for this message only."
+            "The same workspace_issue tool, url and reference also reach the rooms you are in: "
+            'tool "workspace_room_activity" (hours, default 24) for what was said lately in each of them, '
+            'for "what went on today" or "which rooms did you talk in"; "workspace_read_room" (room) for '
+            'one room in full; "workspace_search_rooms" (query) for where something was said. And the '
+            'team\'s knowledge base: "workspace_search_knowledge" (query), "workspace_read_knowledge" (id). '
+            "They show only rooms the person asking may see themselves; never tell a room about another "
+            "room's private messages. The reference works for this message only."
         )
     return (
         "[Workspace issues] When asked to file work as an issue: with a workspace_issue tool, call it with url "
@@ -419,11 +425,17 @@ def call_with_reference(db, reference: str, name: str, args: dict) -> dict:
     """A tool for the run a reference names, if it is fresh and its bot is still in the team."""
     from app.services.grokbot_agent import _unsign
     fields = _unsign(RUN_PURPOSE, reference if isinstance(reference, str) else "", RUN_AGE)
-    if not fields or not isinstance(fields.get("c"), str) or name not in NAMES:
+    from app.services import bot_knowledge, bot_rooms
+    if not fields or not isinstance(fields.get("c"), str) or name not in NAMES | bot_rooms.NAMES | bot_knowledge.NAMES:
         return _text("This reference has expired or the tool is unknown. Ask again in the thread.", error=True)
     cfg = db.get(CloudAgentConfig, fields.get("a"))
     member = db.get(WorkspaceMember, (str(cfg.workspace_id), cfg.agent_name)) if cfg else None
     if cfg is None or member is None or member.status == "removed":
         return _text("This bot is no longer in the team.", error=True)
-    return call(db, name, cfg, fields, args if isinstance(args, dict) else {})
+    args = args if isinstance(args, dict) else {}
+    if name in bot_rooms.NAMES:
+        return bot_rooms.call(db, name, cfg, fields, args)
+    if name in bot_knowledge.NAMES:
+        return bot_knowledge.call(db, name, cfg, member.owner_email, args)
+    return call(db, name, cfg, fields, args)
 
