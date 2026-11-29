@@ -355,7 +355,7 @@ export const messages = {
     assignmentRunHint: 'Agent work will be prepared. Start it when you’re ready.',
     attachmentAudience: 'Attachments are shared with everyone who can view this issue.',
     searchAssignees: "Search people…", noAssignees: "No matching assignees", labelName: "Label name",
-    paused: 'Paused', assignee: 'Assignee', unassigned: 'Unassigned', labels: 'Labels', addLabel: 'Add a label', createLabel: 'Create “{label}”', removeLabel: 'Remove {label}',
+    paused: 'Paused', verifying: 'Verifying', assignee: 'Assignee', unassigned: 'Unassigned', labels: 'Labels', addLabel: 'Add a label', createLabel: 'Create “{label}”', removeLabel: 'Remove {label}',
     editHint: "Changes are shared with everyone on this issue.",
     allIssues: "All issues",
     noMatchesHint: "Try another search or change the status or assignee filter.",

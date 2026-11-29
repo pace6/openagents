@@ -91,7 +91,7 @@ function IssueWorkspace() {
   const split = view === 'list' && selected !== null;
   const [status, setStatus] = useState<IssueStatusFilter>('all');
   const activeOnly = status === 'all' || status === 'mine';
-  const boardStatuses: IssueStatus[] = activeOnly ? ['open', 'in_progress'] : [status as IssueStatus];
+  const boardStatuses: IssueStatus[] = activeOnly ? ['open', 'in_progress', 'verifying'] : [status as IssueStatus];
   const [query, setQuery] = useState('');
   const [assignee, setAssignee] = useState('');
   const { issues, setIssues, error, loading, nextOffset, setPages, reload, resetList, invalidate } = useIssueList({ status, query, assignee, boardId });

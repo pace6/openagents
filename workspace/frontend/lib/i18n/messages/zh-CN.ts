@@ -347,7 +347,7 @@ export const messages: Messages = {
     assignmentRunHint: '将准备智能体工作，您可以稍后手动启动。',
     attachmentAudience: '附件将共享给所有可以查看此议题的成员。',
     searchAssignees: "搜索成员…", noAssignees: "没有匹配的负责人", labelName: "标签名称",
-    paused: '已暂停', assignee: '负责人', unassigned: '未分配', labels: '标签', addLabel: '添加标签', createLabel: '创建「{label}」', removeLabel: '移除 {label}',
+    paused: '已暂停', verifying: '待验证', assignee: '负责人', unassigned: '未分配', labels: '标签', addLabel: '添加标签', createLabel: '创建「{label}」', removeLabel: '移除 {label}',
     editHint: "更改将与议题的所有参与者共享。",
     allIssues: "全部议题",
     noMatchesHint: "试试其他关键词，或更改状态、负责人筛选。",

@@ -41,7 +41,7 @@ export function IssueBoardColumns({ statuses, issues, card }: {
 }) {
   const t = useT();
   return (
-    <div className={cn('grid min-h-full grid-cols-1 gap-6 bg-muted/15 p-5 sm:px-8 sm:py-6', statuses.length > 1 && 'sm:grid-cols-2')}>
+    <div className={cn('grid min-h-full grid-cols-1 gap-6 bg-muted/15 p-5 sm:px-8 sm:py-6', statuses.length > 1 && 'sm:grid-cols-2', statuses.length > 2 && 'lg:grid-cols-3')}>
       {statuses.map((value) => {
         const column = issues.filter((issue) => issue.status === value);
         return (

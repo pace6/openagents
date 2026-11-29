@@ -1,5 +1,5 @@
 'use client';
-import { AlertCircle, Circle, CircleCheck, CircleDot, CirclePause } from 'lucide-react';
+import { AlertCircle, Circle, CircleCheck, CircleDot, CircleDotDashed, CirclePause } from 'lucide-react';
 import { useFormatters, useT } from '@/lib/i18n';
 import type { IssueStatus } from '@/lib/types';
 import { Alert, AlertAction, AlertDescription } from '@/components/ui/alert';
@@ -11,12 +11,13 @@ import { AgentAvatar } from '@/components/agents/agent-avatar';
 import { cn } from '@/lib/utils';
 import { WithTooltip } from '@/components/ui/with-tooltip';
 
-export const statuses: IssueStatus[] = ['open', 'in_progress', 'paused', 'closed'];
+export const statuses: IssueStatus[] = ['open', 'in_progress', 'paused', 'verifying', 'closed'];
 export const statusKeys = {
   open: 'issues.open',
   in_progress: 'issues.inProgress',
   closed: 'issues.closed',
   paused: 'issues.paused',
+  verifying: 'issues.verifying',
 } as const;
 export const authorName = (source: string) =>
   source.replace(/^(human:|openagents:)/, '');
@@ -76,7 +77,7 @@ export function StatusIcon({
   className?: string;
 }) {
   const Icon =
-    status === 'paused' ? CirclePause : status === 'closed'
+    status === 'paused' ? CirclePause : status === 'verifying' ? CircleDotDashed : status === 'closed'
       ? CircleCheck
       : status === 'in_progress'
         ? CircleDot
@@ -90,7 +91,7 @@ export function StatusIcon({
           ? 'text-muted-foreground'
           : status === 'in_progress'
             ? 'text-warning'
-            : status === 'closed'
+            : status === 'closed' || status === 'verifying'
               ? 'text-success'
               : 'text-muted-foreground',
         className,

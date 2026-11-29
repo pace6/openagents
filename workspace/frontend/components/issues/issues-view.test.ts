@@ -830,8 +830,8 @@ it('defaults to active issues and only requests inactive issues through their ta
   await act(async () => { await vi.advanceTimersByTimeAsync(250); });
   expect(mocks.api.listIssues).toHaveBeenLastCalledWith(expect.objectContaining({ activeOnly: true, status: undefined }));
   await click(host.querySelector('button[aria-label="Board view"]')!);
-  expect(Array.from(host.querySelectorAll('section h2')).map(h => h.textContent)).toEqual(['Open', 'In progress']);
-  for (const [label, status] of [['Paused', 'paused'], ['Closed', 'closed']]) {
+  expect(Array.from(host.querySelectorAll('section h2')).map(h => h.textContent)).toEqual(['Open', 'In progress', 'Verifying']);
+  for (const [label, status] of [['Paused', 'paused'], ['Verifying', 'verifying'], ['Closed', 'closed']]) {
     await click(button(label));
     await act(async () => { await vi.advanceTimersByTimeAsync(250); });
     expect(mocks.api.listIssues).toHaveBeenLastCalledWith(expect.objectContaining({ activeOnly: false, status }));

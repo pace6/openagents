@@ -200,3 +200,16 @@ def test_a_connector_agent_opens_one_with_its_token(client, workspace, db):
         "agent_name": "nok", "channel": "general", "tool": "workspace_list_boards"}).status_code == 403
     assert client.post(f"/v1/bot-tools/agent?network={workspace['id']}", headers=h, json={
         "agent_name": "ghost", "channel": "general", "tool": "workspace_list_boards"}).status_code == 404
+
+
+
+def test_a_run_moves_an_issue_to_verifying_and_it_stays_among_the_active(client, workspace, db):
+    cfg = _team(db, workspace)
+    ref = bot_issues.run_reference(cfg, "channel/general", f"human:{ASKER}")
+    _post(client, {"reference": ref, "tool": "workspace_create_issue", "args": {"title": "รูปไม่ถึงบอท"}})
+    got = _post(client, {"reference": ref, "tool": "workspace_update_issue", "args": {"number": 1, "status": "verifying"}})
+    assert got["ok"] is True and "open → verifying" in got["text"]
+    active = _post(client, {"reference": ref, "tool": "workspace_list_issues", "args": {}})["text"]
+    assert "#1 รูปไม่ถึงบอท | verifying" in active
+    assert "รูปไม่ถึงบอท" in _post(client, {"reference": ref, "tool": "workspace_list_issues",
+                                           "args": {"status": "verifying"}})["text"]

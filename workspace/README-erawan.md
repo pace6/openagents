@@ -149,6 +149,14 @@ as what the room said. When the gateway's capabilities say
 bot both and keeps the input. A gateway without it gets them in the input as
 before. Erawan OPS and Hermes runs are unchanged.
 
+## Issue statuses
+
+`open`, `in_progress`, `paused`, `verifying`, `closed`. `verifying` means
+whoever worked on it is done (pushed, deployed) and it waits for somebody to
+check it works before it closes; it counts as active (`active_only`, the
+boards' counts, a bot's `workspace_list_issues`) with `open` and
+`in_progress`. A Pixel Team app built before it shows such an issue as open.
+
 ## Merging upstream
 
 `git fetch upstream && git merge upstream/develop` (the remote is

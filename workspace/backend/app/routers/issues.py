@@ -39,7 +39,10 @@ from app.routers.network import _emit_event_blocking, _resolve_workspace
 from openagents.core.onm_events import Event
 
 router = APIRouter(prefix="/v1/issues", tags=["Issues"])
-IssueStatus = Literal["open", "in_progress", "paused", "closed"]
+IssueStatus = Literal["open", "in_progress", "paused", "verifying", "closed"]
+# Still somebody's to do: "verifying" is done by whoever worked on it and waits
+# for somebody to check it works before it closes.
+ACTIVE_STATUSES = ("open", "in_progress", "verifying")
 # The default board is implicit: issues with no board_id are on it.
 TEAM_BOARD = "team"
 
@@ -490,7 +493,7 @@ def list_issues(
     if status:
         query = query.where(Issue.status == status)
     elif active_only:
-        query = query.where(Issue.status.in_(("open", "in_progress")))
+        query = query.where(Issue.status.in_(ACTIVE_STATUSES))
     if q.strip():
         query = query.where(
             Issue.title.icontains(q.strip(), autoescape=True)
@@ -629,7 +632,7 @@ def list_issue_boards(
     viewer = _viewer(db, workspace, x_workspace_token, authorization)
     counts = dict(db.execute(
         select(Issue.board_id, func.count()).where(
-            Issue.workspace_id == workspace.id, Issue.status.in_(("open", "in_progress")),
+            Issue.workspace_id == workspace.id, Issue.status.in_(ACTIVE_STATUSES),
         ).group_by(Issue.board_id)
     ).all())
     boards = db.scalars(select(IssueBoard).where(IssueBoard.workspace_id == workspace.id)

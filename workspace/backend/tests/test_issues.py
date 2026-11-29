@@ -1202,3 +1202,17 @@ def test_admin_deletes_any_issue_and_shared_work_thread_survives(client, workspa
     db.expire_all()
     assert db.scalar(select(Channel).where(Channel.name == work)).status == 'active'
     assert [t['channel_name'] for t in detail(client, workspace, other)['threads']] == [work]
+
+
+def test_a_verifying_issue_is_still_active_until_someone_closes_it(client, workspace, two_members, db):
+    """Pixel Team: done by whoever worked on it, waiting for somebody to check it works."""
+    item = create(client, workspace, title='Photo to the bot')
+    url = path(workspace, f"/{item['id']}")
+    response = client.patch(url, headers=_bearer('ann'), json={'status': 'verifying'})
+    assert response.status_code == 200, response.text
+    assert response.json()['data']['status'] == 'verifying'
+    active = client.get(path(workspace) + '&active_only=true', headers=headers(workspace)).json()['data']['issues']
+    assert [row['id'] for row in active] == [item['id']]
+    only = client.get(path(workspace) + '&status=verifying', headers=headers(workspace)).json()['data']['issues']
+    assert [row['id'] for row in only] == [item['id']]
+    assert client.patch(url, headers=_bearer('ann'), json={'status': 'checking'}).status_code == 422

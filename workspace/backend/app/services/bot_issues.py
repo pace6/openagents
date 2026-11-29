@@ -55,8 +55,8 @@ TOOLS = [
             "properties": {
                 "reference": {"type": "string", "description": "The wake payload's reference, exactly as received."},
                 "board": {"type": "string", "description": "Only this board's issues, by name."},
-                "status": {"type": "string", "enum": ["active", "open", "in_progress", "paused", "closed", "all"],
-                           "description": "\"active\" (open and in progress) unless asked otherwise."},
+                "status": {"type": "string", "enum": ["active", "open", "in_progress", "paused", "verifying", "closed", "all"],
+                           "description": "\"active\" (open, in progress and verifying) unless asked otherwise."},
                 "assignee": {"type": "string", "description": "\"asker\" for the person who called you, a team member's email, or \"none\" for no one."},
                 "limit": {"type": "integer", "description": "How many, 20 unless asked; at most 50."},
             },
@@ -75,7 +75,7 @@ TOOLS = [
             "properties": {
                 "reference": {"type": "string", "description": "The wake payload's reference, exactly as received."},
                 "number": {"type": "integer", "description": "The issue's number (12 for #12)."},
-                "status": {"type": "string", "enum": ["open", "in_progress", "paused", "closed"]},
+                "status": {"type": "string", "enum": ["open", "in_progress", "paused", "verifying", "closed"]},
                 "board": {"type": "string", "description": "Move it to this board, by name (\"Team issues\" for the team's own)."},
                 "create_board": {"type": "boolean", "description": "Make the board when no board has this name."},
                 "assignee": {"type": "string", "description": "\"asker\" for the person who called you, a team member's email, or \"none\"."},
@@ -125,7 +125,7 @@ def list_boards(db, workspace_id: str) -> str:
     return "Boards: " + "; ".join(names)
 
 
-_STATUSES = {"open", "in_progress", "paused", "closed"}
+_STATUSES = {"open", "in_progress", "paused", "verifying", "closed"}
 
 
 def list_issues(db, workspace_id: str, args: dict, asker: str = "") -> dict:
@@ -145,11 +145,12 @@ def list_issues(db, workspace_id: str, args: dict, asker: str = "") -> dict:
     status = args.get("status") if isinstance(args.get("status"), str) else ""
     status = status.strip().lower() or "active"
     if status == "active":
-        query = query.where(Issue.status.in_(("open", "in_progress")))
+        from app.routers.issues import ACTIVE_STATUSES
+        query = query.where(Issue.status.in_(ACTIVE_STATUSES))
     elif status in _STATUSES:
         query = query.where(Issue.status == status)
     elif status != "all":
-        return _text('status is one of active, open, in_progress, paused, closed, all.', error=True)
+        return _text('status is one of active, open, in_progress, paused, verifying, closed, all.', error=True)
     wanted = args.get("assignee").strip() if isinstance(args.get("assignee"), str) else ""
     if wanted.casefold() == "none":
         query = query.where((Issue.assignee.is_(None)) | (Issue.assignee == ""))
@@ -204,7 +205,7 @@ def update_issue(db, workspace_id: str, agent_name: str, args: dict, asker: str 
 
     status = args.get("status").strip().lower() if isinstance(args.get("status"), str) else ""
     if status and status not in _STATUSES:
-        return _text("status is one of open, in_progress, paused, closed.", error=True)
+        return _text("status is one of open, in_progress, paused, verifying, closed.", error=True)
 
     wanted = args.get("assignee").strip() if isinstance(args.get("assignee"), str) else ""
     new_assignee = new_name = None
@@ -389,9 +390,9 @@ def run_note(reference: str, tool_only: bool = False) -> str:
             "[Workspace issues] Your workspace_issue tool is the only way to this Workspace's issues: call it "
             "with url " + url + " and reference " + reference + ". Never curl, fetch or script that URL; your "
             'computer cannot reach it. tool "workspace_list_issues" lists the issues (board, status '
-            'active|open|in_progress|paused|closed|all, assignee asker|<email>|none, limit); '
+            'active|open|in_progress|paused|verifying|closed|all, assignee asker|<email>|none, limit); '
             '"workspace_create_issue" opens one (title, description, board, create_board, assignee "asker"); '
-            '"workspace_update_issue" changes one by number (status open|in_progress|paused|closed to close or '
+            '"workspace_update_issue" changes one by number (status open|in_progress|paused|verifying|closed to close or '
             'reopen it, board and create_board to move it, assignee, title); '
             '"workspace_list_boards" names the boards. Say an issue\'s number (#12) in your reply. These four '
             "are all there is (no deleting: close it instead): for anything else about issues, say so. "
@@ -405,7 +406,7 @@ def run_note(reference: str, tool_only: bool = False) -> str:
         'tool "workspace_list_boards" (args {}) names the boards. "assignee": "asker" gives it to the person '
         "who asked you; leave it out for no one. Say the issue's number (#12) in your reply. "
         'To see the issues, tool "workspace_list_issues" (args {"board": "<optional>", "status": "active|open|'
-        'in_progress|paused|closed|all", "assignee": "asker|<email>|none", "limit": 20}). '
+        'in_progress|paused|verifying|closed|all", "assignee": "asker|<email>|none", "limit": 20}). '
         'To change one, tool "workspace_update_issue" (args {"number": 12, "status": "closed", "board": "...", '
         '"assignee": "...", "title": "..."}, only what changes). '
         "These four tools are all there is (no deleting: close it instead): for anything else about issues, "

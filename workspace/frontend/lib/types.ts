@@ -1664,7 +1664,8 @@ export interface AgentUsableBy {
 }
 
 // Shared team issues. Wire fields match the issue API's persisted records.
-export type IssueStatus = 'open' | 'in_progress' | 'paused' | 'closed';
+/** `verifying`: done by whoever worked on it, waiting for somebody to check it works. */
+export type IssueStatus = 'open' | 'in_progress' | 'paused' | 'verifying' | 'closed';
 export interface WorkspaceIssue {
   /** The board this issue is on; "team" is the default Team issues board. */
   board_id?: string;
