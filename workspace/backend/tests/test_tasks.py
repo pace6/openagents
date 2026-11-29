@@ -7,6 +7,8 @@ Covers the CRUD surface plus the assign flow (which spins up the hidden
 in the workspace-mod progress hook.
 """
 
+import asyncio
+
 from sqlalchemy import select
 
 from app.mods.workspace_mod import _handle_task_thread_progress
@@ -279,10 +281,10 @@ class TestProgressHook:
         row.status = "need_input"
         db.commit()
 
-        _handle_task_thread_progress(
+        asyncio.run(_handle_task_thread_progress(
             self._event(channel.name, "human:user", "Use the staging database."),
             channel, "Use the staging database.", db, ws,
-        )
+        ))
         db.commit()
 
         db.expire_all()
@@ -294,10 +296,10 @@ class TestProgressHook:
         # in_progress and the card must not crash or move.
         task, ws, channel = self._setup_assigned(client, workspace, db)
 
-        _handle_task_thread_progress(
+        asyncio.run(_handle_task_thread_progress(
             self._event(channel.name, "openagents:agent-alpha", "Still working on it."),
             channel, "Still working on it.", db, ws,
-        )
+        ))
         db.commit()
 
         db.expire_all()

@@ -1512,6 +1512,20 @@ def _anthropic_text(resp) -> str:
     )
 
 
+async def _off_loop(role, call):
+    """Run a blocking routing-model call in a thread, timed for router_health.
+
+    The model clients here are synchronous; called on the event loop they held
+    up every request the worker serves (one uvicorn worker) for as long as the
+    model took, 1 to 11 seconds for the decisions model.
+    """
+    import asyncio
+
+    from app.services import router_health
+
+    return await asyncio.to_thread(router_health.timed, role, call)
+
+
 async def _route_with_llm(
     channel, new_event: Event, db, workspace, workflow_instruction: Optional[str] = None,
     allow_human_stop: bool = False, allowed_agents: Optional[List[str]] = None,
@@ -1718,12 +1732,12 @@ async def _route_with_llm(
                 from app.services import message_router
                 if message_router.uses_decisions():
                     provider, model = "decisions", config.MESSAGE_ROUTER_MODEL
-                    raw_result = router_health.timed("message", lambda: _decide_recipient(
+                    raw_result = await _off_loop("message", lambda: _decide_recipient(
                         candidate_names, participant_lines, people_text, plan, history, sender, content))
                 else:
                     client = message_router.get_client(config.MESSAGE_ROUTER_BASE_URL, config.MESSAGE_ROUTER_API_KEY)
                     provider, model = "openai", config.MESSAGE_ROUTER_MODEL
-                    raw_result = router_health.timed("message", lambda: classify(client, provider, model, 500))
+                    raw_result = await _off_loop("message", lambda: classify(client, provider, model, 500))
                 valid_targets = {f"next:{name.lower()}" for name in candidate_names}
                 if raw_result.lower() not in {"stop", "ask"} | valid_targets:
                     raise ValueError("Classifier returned an invalid routing decision")
@@ -1739,14 +1753,14 @@ async def _route_with_llm(
                 client, provider = _get_llm_client()
                 model = _get_router_model()
                 client = client.with_options(timeout=15, max_retries=0)
-                raw_result = router_health.timed("general", lambda: classify(client, provider, model, 256))
+                raw_result = await _off_loop("general", lambda: classify(client, provider, model, 256))
                 valid_targets = {f"next:{name.lower()}" for name in candidate_names}
                 if raw_result.lower() not in {"stop", "ask"} | valid_targets:
                     raise ValueError("Router backup returned an invalid routing decision")
         else:
             client, provider = _get_llm_client()
             model = _get_router_model()
-            raw_result = router_health.timed("general", lambda: classify(client, provider, model, 256))
+            raw_result = await _off_loop("general", lambda: classify(client, provider, model, 256))
 
         # Case-insensitive keyword detection but preserve original case
         # of the agent name so we can match it against participants
@@ -1998,7 +2012,7 @@ def _notify_task_transition(task, new_status: str, db, workspace) -> None:
     )
 
 
-def _handle_task_thread_progress(event: Event, channel, content: str, db, workspace) -> None:
+async def _handle_task_thread_progress(event: Event, channel, content: str, db, workspace) -> None:
     """Move a Kanban card based on activity in its `task:<id>` thread.
 
     - The assigned agent's chat message → classify into in_progress / need_input
@@ -2032,7 +2046,9 @@ def _handle_task_thread_progress(event: Event, channel, content: str, db, worksp
                     task.status = "need_input"
                     task.position = _next_task_position(db, workspace, "need_input")
                 return
-            new_status = _classify_task_progress(task, content, db, workspace)
+            # The classifier waits on a model: off the event loop (see _off_loop).
+            import asyncio
+            new_status = await asyncio.to_thread(_classify_task_progress, task, content, db, workspace)
             if new_status != task.status:
                 task.status = new_status
                 task.position = _next_task_position(db, workspace, new_status)
@@ -2684,7 +2700,7 @@ async def _handle_message_posted(event: Event, ctx: PipelineContext) -> Optional
     # assigned agent's replies (or a human unblocking it) drive its column.
     if channel.name.startswith(TASK_CHANNEL_PREFIX):
         try:
-            _handle_task_thread_progress(event, channel, content, db, workspace)
+            await _handle_task_thread_progress(event, channel, content, db, workspace)
         except Exception as e:  # never let board bookkeeping break message flow
             logger.error("Kanban task progress hook failed: %s", e)
 

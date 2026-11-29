@@ -119,3 +119,34 @@ def test_unknown_role_and_missing_config(client, redis, monkeypatch):
 def test_metrics_store_down_never_breaks_routing(monkeypatch):
     monkeypatch.setattr(cache, '_lazy_client', lambda: None)
     assert router_health.timed('message', lambda: 'next:bot') == 'next:bot'
+
+
+def test_a_routing_call_does_not_hold_up_the_event_loop(monkeypatch):
+    """The routing model is slow (1-11 s live); other requests go on meanwhile."""
+    import asyncio
+    import time
+
+    from app.mods import workspace_mod
+    from app.services import router_health
+
+    recorded = []
+    monkeypatch.setattr(router_health, "record", lambda role, ok, ms, source="live": recorded.append((role, ok)))
+
+    async def scenario():
+        ticks = 0
+
+        async def other_requests():
+            nonlocal ticks
+            while True:
+                await asyncio.sleep(0.02)
+                ticks += 1
+
+        other = asyncio.create_task(other_requests())
+        answer = await workspace_mod._off_loop("message", lambda: time.sleep(0.3) or "next:pixa")
+        other.cancel()
+        return answer, ticks
+
+    answer, ticks = asyncio.run(scenario())
+    assert answer == "next:pixa"
+    assert ticks >= 5
+    assert recorded == [("message", True)]

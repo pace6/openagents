@@ -112,6 +112,11 @@ message's pending `routing_choice`, and "stop" wakes nobody. Without a
 routing model configured the send decides at once, as before. Pixel Team
 re-reads the room until `routing_deferred` is gone.
 
+Every call to a routing or task-card model runs in a thread
+(`workspace_mod._off_loop`, `asyncio.to_thread`): the model clients are
+synchronous, and on the event loop they held up every request of the one
+uvicorn worker for as long as the model took (1 to 11 seconds for Jev).
+
 ## Merging upstream
 
 `git fetch upstream && git merge upstream/develop` (the remote is
