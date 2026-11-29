@@ -95,6 +95,12 @@ class RunTarget:
     # looks at them, instead of only their names. ``run_files`` is this run's.
     files: bool = False
     run_files: Optional[list] = None
+    # The far side takes the lines for the bot alone (room, knowledge, how to
+    # open an issue, files' text) as "context" apart from "input" when its
+    # capabilities say "context": true, so what it keeps and shows its owner as
+    # the room's words is the room's words only (Pixel Team issue #27).
+    context_apart: bool = False
+    run_context: Optional[str] = None
 
 
 def api_base(base_url: Optional[str]) -> str:
@@ -175,18 +181,23 @@ async def invoke_run_agent(db, workspace_id: str, event_data: dict, cloud_config
             sent = run_files(db, workspace_id, event_data, max_bytes=takes["max_bytes"], max_count=takes["max_count"])
             target.run_files = list(sent.values()) or None
     files = attachments_note(db, workspace_id, event_data, sent=set(sent))
+    apart = target.context_apart and (await capabilities(target) or {}).get("context") is True
     # Release the DB connection for the length of the run (see _invoke_chat_agent).
     db.rollback()
 
     text = _compose_input(history, speaker_label(event_data.get("source") or "", payload), content)
-    if files:
-        text = text + "\n\n" + files
-    if room:
-        text = room + "\n\n" + text
-    if knowledge:
-        text = knowledge + "\n\n" + text
-    if tools:
-        text = tools + "\n\n" + text
+    if apart:
+        # What the room said goes as the input; what only the bot should read goes apart.
+        target.run_context = "\n\n".join(p for p in (tools, knowledge, room, files) if p) or None
+    else:
+        if files:
+            text = text + "\n\n" + files
+        if room:
+            text = room + "\n\n" + text
+        if knowledge:
+            text = knowledge + "\n\n" + text
+        if tools:
+            text = tools + "\n\n" + text
     session_key = f"openagents:{workspace_id}:{channel_target}"
     logger.info("hermes_agent: %s run for %s on %s in %s at %s", target.label, agent_name,
                 event_data.get("id"), channel_target, target.root)
@@ -263,6 +274,8 @@ async def _run(target: RunTarget, text: str, session_key: str,
             body["room"] = target.room
         if target.run_files:
             body["files"] = target.run_files
+        if target.run_context:
+            body["context"] = target.run_context
         r = await http.post(f"{target.root}/runs", headers=start_headers, json=body)
         if r.status_code not in (200, 201, 202):
             if target.own_errors:
@@ -416,33 +429,44 @@ async def _stop(http, target, headers, run_id) -> None:
         pass
 
 
-_FILES_CAPABILITY: dict = {}
-_FILES_CAPABILITY_TTL = 600.0
+_CAPABILITIES: dict = {}
+_CAPABILITIES_TTL = 600.0
+
+
+async def capabilities(target: RunTarget) -> Optional[dict]:
+    """The run server's capabilities ({root}/capabilities), or None when it does
+    not answer them. Asked once per ten minutes per server and key; a failure
+    never stops a run, which then goes as it always did."""
+    import hashlib
+
+    key = (target.root, hashlib.sha256(target.api_key.encode()).hexdigest())
+    hit = _CAPABILITIES.get(key)
+    if hit and time.monotonic() - hit[0] < _CAPABILITIES_TTL:
+        return hit[1]
+    caps = None
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as http:
+            r = await http.get(f"{target.root}/capabilities", headers={"Authorization": f"Bearer {target.api_key}"})
+        body = r.json() if r.status_code == 200 else None
+        caps = body if isinstance(body, dict) else None
+    except Exception:
+        logger.info("hermes_agent: %s capabilities unreadable", target.label, exc_info=True)
+        caps = None
+    _CAPABILITIES[key] = (time.monotonic(), caps)
+    return caps
 
 
 async def files_capability(target: RunTarget) -> Optional[dict]:
     """{"max_bytes", "max_count"} when the run server says it takes files with a
-    run (its capabilities' "files"), else None. Asked once per ten minutes."""
-    import hashlib
-
-    key = (target.root, hashlib.sha256(target.api_key.encode()).hexdigest())
-    hit = _FILES_CAPABILITY.get(key)
-    if hit and time.monotonic() - hit[0] < _FILES_CAPABILITY_TTL:
-        return hit[1]
-    takes = None
+    run (its capabilities' "files"), else None."""
+    files = (await capabilities(target) or {}).get("files")
+    if not isinstance(files, dict):
+        return None
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as http:
-            r = await http.get(f"{target.root}/capabilities", headers={"Authorization": f"Bearer {target.api_key}"})
-        files = (r.json() or {}).get("files") if r.status_code == 200 else None
-        if isinstance(files, dict):
-            max_bytes, max_count = int(files.get("max_bytes") or 0), int(files.get("max_count") or 0)
-            if max_bytes > 0 and max_count > 0:
-                takes = {"max_bytes": max_bytes, "max_count": max_count}
-    except Exception:  # never let the question stop the run: it goes without files
-        logger.info("hermes_agent: %s capabilities unreadable; no files with the run", target.label, exc_info=True)
-        takes = None
-    _FILES_CAPABILITY[key] = (time.monotonic(), takes)
-    return takes
+        max_bytes, max_count = int(files.get("max_bytes") or 0), int(files.get("max_count") or 0)
+    except (TypeError, ValueError):
+        return None
+    return {"max_bytes": max_bytes, "max_count": max_count} if max_bytes > 0 and max_count > 0 else None
 
 
 async def probe_root(root: str, api_key: str, label: str = "Hermes", credential: str = "key") -> Optional[str]:

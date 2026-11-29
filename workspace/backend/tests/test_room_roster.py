@@ -251,3 +251,45 @@ def test_a_pixel_bot_answer_naming_no_bot_wakes_none_by_mention(workspace, db, m
     wakes = _pixel_bot_answers(monkeypatch, workspace, db, "ยอดขายเดือนนี้ 1.2 ล้าน ส่วน `@grok` ไว้ทีหลัง")
 
     wakes.assert_not_called()
+
+
+def test_a_gateway_that_takes_context_gets_the_room_note_apart_from_the_rooms_words(workspace, db, monkeypatch):
+    """Pixel Team #27: what the gateway keeps as the room's words is the room's words only."""
+    from app.services import hermes_agent
+
+    async def caps(target):
+        return {"context": True}
+
+    monkeypatch.setattr(hermes_agent, "capabilities", caps)
+    _room(db, workspace)
+    ((url, body),) = _platform_run(monkeypatch, workspace, db, "pbc_token")
+    assert body["input"].rstrip().endswith("@nok สถานะ")
+    assert "Who is in this room" not in body["input"]
+    assert body["context"].count("Who is in this room") == 1
+
+
+def test_a_gateway_that_does_not_take_context_gets_it_in_the_input_as_before(workspace, db, monkeypatch):
+    from app.services import hermes_agent
+
+    async def caps(target):
+        return {"bot": {}}
+
+    monkeypatch.setattr(hermes_agent, "capabilities", caps)
+    _room(db, workspace)
+    ((url, body),) = _platform_run(monkeypatch, workspace, db, "pbc_token")
+    assert "Who is in this room" in body["input"] and "context" not in body
+
+
+def test_erawan_ops_keeps_its_context_in_the_input(workspace, db, monkeypatch):
+    from app.services import hermes_agent
+
+    asked = []
+
+    async def caps(target):
+        asked.append(target.label)
+        return {"context": True}
+
+    monkeypatch.setattr(hermes_agent, "capabilities", caps)
+    _room(db, workspace)
+    ((url, body),) = _platform_run(monkeypatch, workspace, db, "eops_abc.def", ops=True)
+    assert "Who is in this room" in body["input"] and "context" not in body and asked == []

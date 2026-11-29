@@ -138,6 +138,17 @@ message with no file of its own that follows its sender's own message with
 files in the same thread within 15 minutes takes those files (a photo, then
 "@pixa what is in it?").
 
+## What only the bot reads
+
+A Pixel Bot run's input used to start with lines for the bot alone (how to
+open an issue, knowledge base excerpts, who is in the room, attached files'
+text), and the gateway kept and showed that whole input to the bot's owner
+as what the room said. When the gateway's capabilities say
+`"context": true`, the run start carries those lines as `"context"` and
+`"input"` holds only the conversation and the message; the gateway gives the
+bot both and keeps the input. A gateway without it gets them in the input as
+before. Erawan OPS and Hermes runs are unchanged.
+
 ## Merging upstream
 
 `git fetch upstream && git merge upstream/develop` (the remote is

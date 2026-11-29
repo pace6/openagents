@@ -157,7 +157,7 @@ def _pixel_bot_run(monkeypatch, db, workspace, event, capabilities):
 
     from app.services import cloud_agent, hermes_agent
 
-    hermes_agent._FILES_CAPABILITY.clear()
+    hermes_agent._CAPABILITIES.clear()
     seen = {}
 
     async def fake_caps(target):
@@ -223,7 +223,7 @@ def test_the_gateways_files_capability_is_read_from_its_capabilities(monkeypatch
             return Response()
 
     monkeypatch.setattr(hermes_agent.httpx, "AsyncClient", Client)
-    hermes_agent._FILES_CAPABILITY.clear()
+    hermes_agent._CAPABILITIES.clear()
     new = hermes_agent.RunTarget(root="https://gw.test/v1/agent", api_key="a", files=True)
     old = hermes_agent.RunTarget(root="https://gw.test/v1/agent", api_key="b", files=True)
     assert asyncio.run(hermes_agent.files_capability(new)) == {"max_bytes": 1000, "max_count": 3}
