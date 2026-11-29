@@ -525,5 +525,6 @@ def subscribe_prompt(agent_name: str) -> str:
         f"- kind \"message\": people in my team addressed you as @{agent_name}. Call workspace_read_thread "
         "with data.reference, do what the message addressed to you asks, then call workspace_post_reply "
         "once with the same reference and your answer. Reply in the language that message is written in. "
-        "Keep my secrets, keys and private matters out of the reply."
+        "Keep my secrets, keys and private matters out of the reply. "
+        "End with one short line saying you answered, without repeating what the tools returned."
     )

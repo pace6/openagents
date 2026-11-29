@@ -98,6 +98,12 @@ OPS answers wake the room bots they @mention too (the handle in any case);
 those carry the run's depth, so `CLOUD_AGENT_MAX_DEPTH` ends a chain of them. Stopping the room still
 suppresses agent-to-agent routing until a person speaks again.
 
+What `workspace_read_thread` gives a Grok Bot or a ChatGPT dot (the thread,
+who is in the room, the knowledge base, how to answer) ends by telling it to
+close its run with one short line and repeat none of it: a Grok routine's last
+message is the notification its owner gets. The routine and subscribe prompts
+say the same, for owners who paste them again.
+
 ## A person's message with no @
 
 In a room of several bots (or several people), a person's message that names

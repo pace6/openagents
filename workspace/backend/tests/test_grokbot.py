@@ -304,6 +304,8 @@ def test_a_mention_wakes_grok_which_reads_the_thread_and_answers_in_it(client, w
     thread = _call(client, key, "workspace_read_thread", {"reference": wake["reference"]})
     assert thread["isError"] is False
     assert "what changed?" in thread["content"][0]["text"]
+    # Pixel Team #11: what the run read stays out of its last message (the owner's notification).
+    assert "end the run with one short line" in thread["content"][0]["text"]
 
     posted = _call(client, key, "workspace_post_reply", {"reference": wake["reference"], "text": "Three things."})
     assert posted["isError"] is False
@@ -526,3 +528,12 @@ def test_a_bot_gives_the_issue_to_the_person_who_asked(client, workspace, db, mo
 def test_issue_tools_need_a_fresh_reference(client, workspace, db, monkeypatch):
     _wake, key = _issue_setup(client, workspace, db, monkeypatch)
     assert _call(client, key, "workspace_create_issue", {"reference": "nope", "title": "x"})["isError"] is True
+
+
+
+def test_the_setup_prompts_keep_what_the_tools_returned_out_of_the_last_message():
+    """Pixel Team #11: a Grok routine's or a dot's last message is what its owner is shown."""
+    from app.services import dots_agent, grokbot_agent
+
+    assert "without repeating what the tools returned" in grokbot_agent.routine_prompt("Pace6", "kokkok")
+    assert "without repeating what the tools returned" in dots_agent.subscribe_prompt("golf")

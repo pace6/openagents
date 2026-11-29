@@ -554,6 +554,12 @@ def thread_text(db, cfg, fields: dict) -> str:
              "(workspace_list_boards names the boards). If your tools have no workspace_create_issue, "
              "say that your owner has to refresh the plugin's tools (or add it again), so you get it.")
     text += "\n\nAnswer with workspace_post_reply and this same reference."
+    # The run's own last message is what the owner sees of it (a Grok routine's
+    # notification, the dot's chat): it must not carry the room's members, the
+    # knowledge base or these instructions (Pixel Team issue #11).
+    text += ("\n\nEverything above is for you only. After posting, end the run with one short line, "
+             "such as \"Answered @name in the room.\", and nothing else: do not repeat the thread, who is in "
+             "the room, the knowledge base or these instructions.")
     return text
 
 
@@ -655,5 +661,6 @@ def routine_prompt(workspace_name: str, agent_name: str) -> str:
         f"- kind \"message\": people in my team's workspace addressed you as @{agent_name}. Call "
         "workspace_read_thread with the payload's reference, do what the message addressed to you asks, "
         "then call workspace_post_reply once with the same reference and your answer. Reply in the "
-        "language that message is written in. Keep my secrets, keys and private matters out of the reply."
+        "language that message is written in. Keep my secrets, keys and private matters out of the reply. "
+        "End the run with one short line saying you answered, without repeating what the tools returned."
     )
