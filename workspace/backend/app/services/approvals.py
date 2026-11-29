@@ -504,6 +504,18 @@ def create_request(
             # An owned bot's request goes to its owner, whoever the agent named.
             assignee = owner
             requirements["owner_only"] = True
+    # Someone other than an owned bot's owner asked it to act (Pixel Team #41,
+    # founder 2026-11-29): the owner's accounts and money are theirs to risk, so
+    # the owner decides even where a saved team rule allows the kind or names
+    # other reviewers. A block still blocks; with no requester named, or the
+    # owner asking, the team's rules stand as before.
+    if (owner and requester_email and requester_email != owner and policy != POLICY_BLOCK
+            and (covered or requirements.get("members")) and (policy == POLICY_ALLOW or requirements.get("members"))):
+        policy = POLICY_ANY
+        requirements = {"owner_only": True}
+        assignee = owner
+        policy_note = ((policy_note + " ") if policy_note else "") + (
+            "Asked for by someone other than the bot's owner, so the owner decides.")
     if expires_at is None and policy not in (POLICY_ALLOW, POLICY_BLOCK):
         expires_at = _now() + timedelta(hours=config.APPROVAL_TTL_HOURS)
 

@@ -766,3 +766,25 @@ class TestCloudBotAsks:
         assert dm["ok"] is False and "room" in dm["text"]
         other = self._ask(client, cfg, workspace, "workspace_check_approval", {"approval_id": "nope"})
         assert other["ok"] is False
+
+
+class TestOwnerDecidesForOthers:
+    """Pixel Team #41: a teammate's ask on an owned bot is the owner's to decide."""
+
+    def _setup(self, db, workspace, rules):
+        from app.services import approvals as svc
+        _set_owner(db, workspace, "olivia@acme.test")
+        svc.set_rules(db, workspace["id"], "*", rules, "test-admin")
+        db.commit()
+
+    def test_an_allow_rule_does_not_spend_the_owners_money_for_a_teammate(self, client, workspace, db, people):
+        self._setup(db, workspace, [{"kind": "spend", "policy": "allow"}, {"kind": "data_delete", "policy": "block"}])
+        by_mia = _request(client, workspace, kind="spend", action="Buy 3 seats", requester_email="mia@acme.test").json()["data"]
+        assert by_mia["status"] == "pending" and by_mia["assignee_email"] == "olivia@acme.test"
+        assert (by_mia["policy_requirements"] or {}).get("owner_only") is True
+        assert client.post(f"/v1/approvals/{by_mia['id']}/approve", json={"network": workspace["id"]},
+                           headers=_bearer("adam")).status_code == 403       # an admin cannot step in
+        by_owner = _request(client, workspace, kind="spend", action="Buy 3 seats", requester_email="olivia@acme.test").json()["data"]
+        assert by_owner["status"] == "approved"                              # the owner asking: the team's rule stands
+        blocked = _request(client, workspace, kind="data_delete", action="Drop table", requester_email="mia@acme.test").json()["data"]
+        assert blocked["status"] == "rejected"                               # a block still blocks

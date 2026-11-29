@@ -149,6 +149,12 @@ wait: a pending request answers PENDING at once, and when a person decides,
 (approved or rejected) so it carries on or stops. The run note tells the bot
 to ask instead of refusing.
 
+Who decides: an owned bot's request that pauses goes to its owner only (no
+admin steps in), as upstream has it. When someone other than the owner asked
+the bot (the request's `requester_email`), the owner decides even where a
+saved team rule would allow the kind or name other reviewers; a block still
+blocks (founder, 2026-11-29).
+
 ## A reaction on a bot's message
 
 When a person adds a reaction to a bot's message, that bot is woken at once
