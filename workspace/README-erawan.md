@@ -117,6 +117,17 @@ bot has joined, never a direct chat, and only those the asker (the
 reference's sender) may see: a public room for anyone in the team, a
 private room for its members only. A guest learns nothing of other rooms.
 
+## A room's instructions for a bot
+
+A room's settings can give each bot in it instructions of its own
+(`services/thread_collaboration.py`, behind `THREAD_COLLABORATION_ENABLED`,
+off unless set in the env). The chat path gets them in its system prompt;
+Pixel Bot gets them last in its run's `context`, Hermes and Erawan OPS above
+the conversation in the input, and Grok Bots and dots in
+`workspace_read_thread`, before the message addressed to them
+(`instructions_for`). With the flag off, none get them and the room settings
+offer none.
+
 ## A reaction on a bot's message
 
 When a person adds a reaction to a bot's message, that bot is woken at once

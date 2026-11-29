@@ -561,6 +561,10 @@ def thread_text(db, cfg, fields: dict) -> str:
         room = safe_room_note(db, cfg.workspace_id, fields["c"], cfg.agent_name, sender, stamp)
         if room:
             text += "\n\n" + room
+    from app.services.thread_collaboration import instructions_for
+    room_rules = instructions_for(db, cfg.workspace_id, fields["c"], cfg.agent_name)
+    if room_rules:
+        text += "\n\n" + room_rules
     if addressed:
         # What of the team's knowledge base bears on it, so the answer does not
         # hang on the bot choosing to search (app/services/bot_knowledge.py).

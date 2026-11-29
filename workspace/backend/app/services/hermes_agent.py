@@ -181,6 +181,9 @@ async def invoke_run_agent(db, workspace_id: str, event_data: dict, cloud_config
             sent = run_files(db, workspace_id, event_data, max_bytes=takes["max_bytes"], max_count=takes["max_count"])
             target.run_files = list(sent.values()) or None
     files = attachments_note(db, workspace_id, event_data, sent=set(sent))
+    # What the room's settings ask of this bot here (Pixel Team #35): nearest the message.
+    from app.services.thread_collaboration import instructions_for
+    room_rules = instructions_for(db, workspace_id, channel_target, agent_name)
     apart = target.context_apart and (await capabilities(target) or {}).get("context") is True
     # Release the DB connection for the length of the run (see _invoke_chat_agent).
     db.rollback()
@@ -188,10 +191,12 @@ async def invoke_run_agent(db, workspace_id: str, event_data: dict, cloud_config
     text = _compose_input(history, speaker_label(event_data.get("source") or "", payload), content)
     if apart:
         # What the room said goes as the input; what only the bot should read goes apart.
-        target.run_context = "\n\n".join(p for p in (tools, knowledge, room, files) if p) or None
+        target.run_context = "\n\n".join(p for p in (tools, knowledge, room, files, room_rules) if p) or None
     else:
         if files:
             text = text + "\n\n" + files
+        if room_rules:
+            text = room_rules + "\n\n" + text
         if room:
             text = room + "\n\n" + text
         if knowledge:

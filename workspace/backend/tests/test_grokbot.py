@@ -640,3 +640,17 @@ def test_a_reaction_wakes_grok_which_reads_it_as_feedback_and_is_not_waited_for(
     thread = _call(client, key, "workspace_read_thread", {"reference": wake["reference"]})["content"][0]["text"]
     assert "A reaction to your message:\nFounder reacted 👍" in thread
     assert "otherwise post nothing" in thread and "The message addressed to you" not in thread
+
+
+def test_grok_reads_the_rooms_instructions_for_it_in_the_thread(client, workspace, db, monkeypatch):
+    """Pixel Team #35."""
+    from app.config import config
+    from app.services.thread_collaboration import save
+
+    monkeypatch.setattr(config, "THREAD_COLLABORATION_ENABLED", True)
+    key, ref = _woken_on(client, workspace, db, monkeypatch, {"content": "@grok สรุปหน่อย"})
+    save(db, workspace["id"], CHANNEL[len("channel/"):], "grok", "ตอบเป็นภาษาไทยเสมอ", None, "founder@pace6.tech")
+    db.commit()
+    thread = _call(client, key, "workspace_read_thread", {"reference": ref})["content"][0]["text"]
+    assert "Instructions for you in this room" in thread and "ตอบเป็นภาษาไทยเสมอ" in thread
+    assert thread.index("ตอบเป็นภาษาไทยเสมอ") < thread.index("The message addressed to you")

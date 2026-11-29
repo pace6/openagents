@@ -43,6 +43,24 @@ def instruction_blocks(db, workspace_id, channel_name, targets):
     return result
 
 
+def instructions_for(db, workspace_id, channel_target, agent) -> str:
+    """The room's own instructions for one bot, as a block for a run's input or a
+    thread's text; "" when there are none, outside a room, or with the feature off.
+    The chat path gets them in its system prompt (cloud_agent); the bots that run
+    elsewhere (Pixel Bot, Hermes, Grok Bot, dots) get this block (Pixel Team #35)."""
+    from app.config import config
+    if not config.THREAD_COLLABORATION_ENABLED or not (channel_target or '').startswith('channel/'):
+        return ''
+    try:
+        text = instruction_blocks(db, workspace_id, channel_target[len('channel/'):], [agent]).get(agent, '')
+    except Exception:
+        return ''
+    if not text:
+        return ''
+    return ("Instructions for you in this room, set in the room's settings by the people who run it. "
+            "Follow them here, unless the person asking says otherwise:\n" + text[:10000])
+
+
 def apply_instructions(event, context):
     from app.config import config
     if event is None or event.type != 'workspace.message.posted':

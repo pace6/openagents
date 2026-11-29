@@ -293,3 +293,38 @@ def test_erawan_ops_keeps_its_context_in_the_input(workspace, db, monkeypatch):
     _room(db, workspace)
     ((url, body),) = _platform_run(monkeypatch, workspace, db, "eops_abc.def", ops=True)
     assert "Who is in this room" in body["input"] and "context" not in body and asked == []
+
+
+def test_the_rooms_instructions_for_a_pixel_bot_go_with_its_run(workspace, db, monkeypatch):
+    """Pixel Team #35: per-room bot instructions reach the bots that run elsewhere."""
+    from app.config import config
+    from app.services import hermes_agent
+    from app.services.thread_collaboration import save
+
+    async def caps(target):
+        return {"context": True}
+
+    monkeypatch.setattr(config, "THREAD_COLLABORATION_ENABLED", True)
+    monkeypatch.setattr(hermes_agent, "capabilities", caps)
+    _room(db, workspace)
+    save(db, workspace["id"], "sales", "nok", "ตอบเป็นข้อ ๆ ไม่เกินห้าบรรทัด", None, SOMCHAI)
+    db.commit()
+    ((url, body),) = _platform_run(monkeypatch, workspace, db, "pbc_token")
+    assert "Instructions for you in this room" in body["context"] and "ไม่เกินห้าบรรทัด" in body["context"]
+    assert body["context"].rstrip().endswith("ไม่เกินห้าบรรทัด")  # last, nearest the message
+    assert "ไม่เกินห้าบรรทัด" not in body["input"]
+
+
+def test_no_room_instructions_go_when_the_feature_is_off(workspace, db, monkeypatch):
+    from app.config import config
+    from app.services.thread_collaboration import instructions_for, save
+
+    _room(db, workspace)
+    save(db, workspace["id"], "sales", "nok", "ตอบสั้น ๆ", None, SOMCHAI)
+    db.commit()
+    monkeypatch.setattr(config, "THREAD_COLLABORATION_ENABLED", False)
+    assert instructions_for(db, workspace["id"], "channel/sales", "nok") == ""
+    monkeypatch.setattr(config, "THREAD_COLLABORATION_ENABLED", True)
+    assert "ตอบสั้น ๆ" in instructions_for(db, workspace["id"], "channel/sales", "nok")
+    assert instructions_for(db, workspace["id"], "channel/sales", "grok") == ""
+    assert instructions_for(db, workspace["id"], "human:a@b.c", "nok") == ""
