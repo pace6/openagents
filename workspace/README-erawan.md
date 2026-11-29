@@ -259,6 +259,20 @@ as `aps.badge` for the device's person; `GET /v1/account/badge` gives it to
 the app, which sets the icon itself when it opens and after a person reads
 something (a push never comes to take the number down).
 
+## Deploys and bot runs
+
+Erawan swaps the server only once the new one is ready, so requests keep
+being answered through a deploy (200 on every `/ready` during v17's). What
+a deploy used to lose is a bot run in progress: Pixel Bot, Hermes and Erawan
+OPS runs are followed by the process that started them. Now each is written
+to `pending_bot_runs` while it runs (migration e105) with a heartbeat every
+20 s; the timer loop claims any whose heartbeat is 90 s stale, polls it to
+its end on the bot's side and posts the answer once
+(`services/run_ledger.py`). One the bot's side no longer knows gets a short
+line in the room instead of silence. Grok Bots and dots post their own
+answers over MCP, so a deploy loses nothing of theirs. Live streams still
+drop and reconnect.
+
 ## Merging upstream
 
 `git fetch upstream && git merge upstream/develop` (the remote is

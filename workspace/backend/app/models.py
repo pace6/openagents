@@ -97,6 +97,23 @@ class EventRecord(Base):
 # Materialized state tables (projections maintained by mods)
 # ---------------------------------------------------------------------------
 
+class PendingBotRun(Base):
+    """A bot run this server started and is following (Pixel Bot, Hermes, Erawan
+    OPS), kept while it runs so another server can pick it up when this one
+    stops in a deploy (services/run_ledger.py, Pixel Team #43). `holder` is the
+    process following it; `heartbeat_at` moves while it does."""
+    __tablename__ = "pending_bot_runs"
+    id = Column(Text, primary_key=True)                      # the trigger's event id
+    workspace_id = Column(UUID(as_uuid=False), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False)
+    agent_name = Column(Text, nullable=False)
+    run_id = Column(Text, nullable=False)
+    trigger = Column(JSONB, nullable=False)
+    depth = Column(Integer, nullable=False, default=0, server_default="0")
+    holder = Column(Text, nullable=False)
+    heartbeat_at = Column(DateTime(timezone=True), nullable=False, index=True)
+    created_at = Column(DateTime(timezone=True), default=_now, server_default=text("NOW()"))
+
+
 class Picture(Base):
     """An uploaded picture for a room, a person or a bot: a 256 px JPEG in the
     file store, served without sign-in at /v1/pictures/<id>.jpg by its

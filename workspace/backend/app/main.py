@@ -434,6 +434,12 @@ async def _timer_loop():
         try:
             await _fire_due()
             cycle += 1
+            if cycle % 3 == 0:
+                # Bot runs whose follower stopped (a deploy): pick them up (services/run_ledger.py).
+                from app.services import run_ledger
+                from app.services.cloud_agent import _cloud_executor
+                for claimed in await asyncio.to_thread(run_ledger.claim_stale):
+                    _cloud_executor.submit(run_ledger.resume_in_worker, claimed)
             if cycle % MAINTENANCE_EVERY_N_CYCLES == 0:
                 await asyncio.to_thread(_run_maintenance)
                 await asyncio.to_thread(_run_onboarding_reminders)

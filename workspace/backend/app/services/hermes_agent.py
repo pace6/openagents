@@ -101,6 +101,8 @@ class RunTarget:
     # the room's words is the room's words only (Pixel Team issue #27).
     context_apart: bool = False
     run_context: Optional[str] = None
+    # Called with the run id once the far side took the run (run_ledger.started).
+    on_started: Optional[object] = None
 
 
 def api_base(base_url: Optional[str]) -> str:
@@ -208,9 +210,29 @@ async def invoke_run_agent(db, workspace_id: str, event_data: dict, cloud_config
                 event_data.get("id"), channel_target, target.root)
 
     notes: list[str] = []
-    answer = await _run(target, text, session_key, event_data.get("id"), notes)
+    # Written down while it runs, so another server picks it up if this one
+    # stops in a deploy (services/run_ledger.py, Pixel Team #43).
+    from app.services import run_ledger
+    trigger_id = event_data.get("id")
+
+    target.on_started = lambda run_id: run_ledger.started(workspace_id, agent_name, event_data, run_id, depth)
+    try:
+        answer = await run_ledger.heartbeat_while(trigger_id, _run(target, text, session_key, trigger_id, notes))
+    finally:
+        run_ledger.finished(trigger_id)
     if notes:
         answer = (answer + "\n\n" if answer else "") + "\n".join(notes)
+    await deliver_answer(db, workspace_id, event_data, cloud_config, depth, target, answer, [])
+
+
+async def deliver_answer(db, workspace_id: str, event_data: dict, cloud_config, depth: int,
+                         target: "RunTarget", answer: str, notes: list, picked_up: bool = False) -> None:
+    """Post a finished run's answer in the thread, as the run's follower would
+    (also for a run picked up after a restart: services/run_ledger.py)."""
+    from app.services.cloud_agent import _post_response
+
+    agent_name = cloud_config.agent_name
+    channel_target = event_data.get("target", "")
     # Erawan Builder answers a coding agent's line that is not a command with
     # nothing (Erawan's builder.team_command): nothing is posted, rather than
     # the "finished without a reply" line every other agent gets.
@@ -220,6 +242,8 @@ async def invoke_run_agent(db, workspace_id: str, event_data: dict, cloud_config
     reaction = reaction_of(event_data)
     if reaction and not (answer or "").strip():
         return
+    if picked_up and answered_already(db, workspace_id, agent_name, event_data):
+        return  # the first follower got to post it before it stopped
 
     reply = answer or f"({target.label} finished without a reply)"
     # A bot this answer @-mentions in the room is woken, as when a Grok Bot or
@@ -234,6 +258,57 @@ async def invoke_run_agent(db, workspace_id: str, event_data: dict, cloud_config
         explicit_targets=called or None,
         dispatch_room_mentions=bool(called),
     )
+
+
+def answered_already(db, workspace_id: str, agent_name: str, event_data: dict) -> bool:
+    """True when the bot already answered this trigger here (a run picked up
+    after a restart must not post a second time)."""
+    from sqlalchemy import select
+
+    from app.models import EventRecord
+    from app.services.bot_reactions import reaction_of
+    reply_to = (reaction_of(event_data) or {}).get("message_id") or event_data.get("id")
+    if not reply_to:
+        return False
+    rows = db.execute(select(EventRecord.metadata_).where(
+        EventRecord.network_id == str(workspace_id),
+        EventRecord.type == "workspace.message.posted",
+        EventRecord.source == f"openagents:{agent_name}",
+        EventRecord.target == event_data.get("target", ""),
+    ).order_by(EventRecord.timestamp.desc()).limit(100)).scalars().all()
+    return any((m or {}).get("in_reply_to") == reply_to for m in rows)
+
+
+async def post_interrupted(db, workspace_id: str, event_data: dict, cloud_config, depth: int,
+                           target: "RunTarget") -> None:
+    """A run a restart cut off and the bot's side no longer knows: say so, not silence."""
+    from app.services.cloud_agent import _post_response
+    await _post_response(
+        db, workspace_id, event_data.get("target", ""), cloud_config.agent_name,
+        f"({target.label}: งานนี้ถูกตัดระหว่างที่เซิร์ฟเวอร์อัปเดต ลองถามอีกครั้ง)", depth,
+        status_kind="error", in_reply_to=event_data.get("id"),
+        trigger_source=event_data.get("source"),
+    )
+
+
+def target_for(cloud_config) -> Optional["RunTarget"]:
+    """Where a run of this bot goes, as invoke_*_agent builds it (to pick one up)."""
+    from app.services.changbot_agent import CHANGBOT_PROVIDER, ERAWANOPS_PROVIDER, _ops_target, _pixelbot_target
+    if cloud_config.provider == CHANGBOT_PROVIDER:
+        return _pixelbot_target(cloud_config.api_key)
+    if cloud_config.provider == ERAWANOPS_PROVIDER:
+        return _ops_target(cloud_config.api_key)
+    if cloud_config.provider == HERMES_PROVIDER:
+        base = api_base(cloud_config.base_url)
+        return RunTarget(root=f"{base}/v1", api_key=cloud_config.api_key) if base else None
+    return None
+
+
+async def poll_run(target: "RunTarget", run_id: str, session_key: str):
+    """Follow a run someone else started, by polling, to its end -> (status, output, error)."""
+    headers = _headers(target, session_key)
+    async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as http:
+        return await _poll(http, target, headers, run_id, time.monotonic() + _RUN_TIMEOUT)
 
 
 def _compose_input(history: list[dict], speaker: str, content: str) -> str:
@@ -293,6 +368,8 @@ async def _run(target: RunTarget, text: str, session_key: str,
         run_id = (r.json() or {}).get("run_id")
         if not run_id:
             raise RuntimeError(f"{target.label} did not return a run id")
+        if target.on_started is not None:
+            await asyncio.to_thread(target.on_started, run_id)
 
         deltas: list[str] = []
         try:
