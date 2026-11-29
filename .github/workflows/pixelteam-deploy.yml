@@ -1,8 +1,8 @@
 # Deploy or roll back the Pixel Team Workspace (pixelteam-workspace on Erawan
 # Cloud). Asked for from any machine with pixel-team's
-# scripts/deploy-workspace.sh; it runs only once the founder approves it, as
-# the environment `production` requires, and only that environment holds the
-# deploy token. workspace/README-erawan.md, "Deploy".
+# scripts/deploy-workspace.sh. Only the environment `production` holds the
+# deploy token, and only `erawan` may use it. workspace/README-erawan.md,
+# "Deploy".
 #
 # A copy of this file is on `develop` only so GitHub lists the workflow (a
 # workflow_dispatch has to be on the default branch); it is always run with
