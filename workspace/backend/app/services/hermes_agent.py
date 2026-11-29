@@ -90,6 +90,11 @@ class RunTarget:
     # (room_roster.room_facts). Never set for a third party's bot.
     room_facts: bool = False
     room: Optional[dict] = None
+    # The far side takes a message's files with the run when its capabilities
+    # say "files" (the Pixel Bot gateway): photos go to the bot itself, which
+    # looks at them, instead of only their names. ``run_files`` is this run's.
+    files: bool = False
+    run_files: Optional[list] = None
 
 
 def api_base(base_url: Optional[str]) -> str:
@@ -162,8 +167,14 @@ async def invoke_run_agent(db, workspace_id: str, event_data: dict, cloud_config
             tools = None
     # The files attached to the message: this bot has no file tool of ours
     # (app/services/message_attachments.py).
-    from app.services.message_attachments import attachments_note
-    files = attachments_note(db, workspace_id, event_data)
+    from app.services.message_attachments import attachments_note, has_files, run_files
+    sent: dict = {}
+    if target.files and has_files(db, workspace_id, event_data):
+        takes = await files_capability(target)
+        if takes:
+            sent = run_files(db, workspace_id, event_data, max_bytes=takes["max_bytes"], max_count=takes["max_count"])
+            target.run_files = list(sent.values()) or None
+    files = attachments_note(db, workspace_id, event_data, sent=set(sent))
     # Release the DB connection for the length of the run (see _invoke_chat_agent).
     db.rollback()
 
@@ -250,6 +261,8 @@ async def _run(target: RunTarget, text: str, session_key: str,
             body["session_key"] = session_key
         if target.room_facts and target.room is not None:
             body["room"] = target.room
+        if target.run_files:
+            body["files"] = target.run_files
         r = await http.post(f"{target.root}/runs", headers=start_headers, json=body)
         if r.status_code not in (200, 201, 202):
             if target.own_errors:
@@ -401,6 +414,35 @@ async def _stop(http, target, headers, run_id) -> None:
         await http.post(f"{target.root}/runs/{run_id}/stop", headers=headers)
     except httpx.HTTPError:
         pass
+
+
+_FILES_CAPABILITY: dict = {}
+_FILES_CAPABILITY_TTL = 600.0
+
+
+async def files_capability(target: RunTarget) -> Optional[dict]:
+    """{"max_bytes", "max_count"} when the run server says it takes files with a
+    run (its capabilities' "files"), else None. Asked once per ten minutes."""
+    import hashlib
+
+    key = (target.root, hashlib.sha256(target.api_key.encode()).hexdigest())
+    hit = _FILES_CAPABILITY.get(key)
+    if hit and time.monotonic() - hit[0] < _FILES_CAPABILITY_TTL:
+        return hit[1]
+    takes = None
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as http:
+            r = await http.get(f"{target.root}/capabilities", headers={"Authorization": f"Bearer {target.api_key}"})
+        files = (r.json() or {}).get("files") if r.status_code == 200 else None
+        if isinstance(files, dict):
+            max_bytes, max_count = int(files.get("max_bytes") or 0), int(files.get("max_count") or 0)
+            if max_bytes > 0 and max_count > 0:
+                takes = {"max_bytes": max_bytes, "max_count": max_count}
+    except Exception:  # never let the question stop the run: it goes without files
+        logger.info("hermes_agent: %s capabilities unreadable; no files with the run", target.label, exc_info=True)
+        takes = None
+    _FILES_CAPABILITY[key] = (time.monotonic(), takes)
+    return takes
 
 
 async def probe_root(root: str, api_key: str, label: str = "Hermes", credential: str = "key") -> Optional[str]:

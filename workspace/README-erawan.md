@@ -117,6 +117,21 @@ Every call to a routing or task-card model runs in a thread
 synchronous, and on the event loop they held up every request of the one
 uvicorn worker for as long as the model took (1 to 11 seconds for Jev).
 
+## Photos and files to a bot
+
+A bot this server runs (Pixel Bot, Hermes, Erawan OPS, the chat path) gets a
+message's text files read into its run and other files by name only
+(`services/message_attachments.py`). The Pixel Bot gateway can take the files
+themselves: when its `GET /v1/agent/capabilities` answers
+`"files": {"max_bytes", "max_count"}` (asked once per ten minutes, and only
+for a message with files), the run start carries
+`"files": [{"name", "mime", "data": <base64>}]` for each file that is not
+text and fits, and the bot looks at them in its own home; the run's text no
+longer names those. A gateway without `files` gets names only, as before. A
+message with no file of its own that follows its sender's own message with
+files in the same thread within 15 minutes takes those files (a photo, then
+"@pixa what is in it?").
+
 ## Merging upstream
 
 `git fetch upstream && git merge upstream/develop` (the remote is
