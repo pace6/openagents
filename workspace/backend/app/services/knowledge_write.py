@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-Writing the team's knowledge base: creating, editing and deleting an entry.
+Writing the team's knowledge base: creating, editing, deleting and restoring
+an entry, and renaming or deleting a folder.
 
 The REST API (app/routers/knowledge.py) and the bots' tools
 (app/services/bot_knowledge.py) both write through here, so a bot passes the
@@ -18,7 +19,7 @@ from datetime import datetime, timezone
 from typing import Callable, Optional
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.models import KnowledgeEntry, KnowledgeFolder, Workspace
@@ -139,17 +140,22 @@ def slugify(title: str) -> str:
 
 
 def unique_slug(db: Session, workspace_id: str, base_slug: str, exclude_id: Optional[str] = None) -> str:
+    """A slug no other entry has, deleted ones included.
+
+    The table's unique (workspace_id, slug) holds for entries in the trash
+    too, so a new entry named like a deleted one used to fail with a 500.
+    The deleted entry keeps its slug, and restoring it gives it back.
+    """
     slug = base_slug
     suffix = 1
     while True:
-        query = select(KnowledgeEntry).where(
+        query = select(KnowledgeEntry.id).where(
             KnowledgeEntry.workspace_id == workspace_id,
             KnowledgeEntry.slug == slug,
-            KnowledgeEntry.status == "active",
         )
         if exclude_id:
             query = query.where(KnowledgeEntry.id != exclude_id)
-        if not db.execute(query).scalar_one_or_none():
+        if not db.execute(query.limit(1)).scalar_one_or_none():
             return slug
         suffix += 1
         slug = f"{base_slug}-{suffix}"
@@ -268,9 +274,120 @@ def delete(db: Session, ws_id: str, entry: KnowledgeEntry, viewer, *, source: st
     if not (may_act or _may_act(db, viewer, ws_id))(entry):
         raise Refused(403, "No access to this knowledge entry")
     entry.status = "deleted"
+    entry.updated_by = source
     entry.updated_at = datetime.now(timezone.utc)
     from app.services.public_shares import revoke as revoke_public_shares
     revoke_public_shares(db, "knowledge", [entry.id])
     db.commit()
     return Event(type="workspace.knowledge.deleted", source=source, target="core",
                  payload={"entry_id": entry.id, "slug": entry.slug})
+
+
+def restore(db: Session, ws_id: str, entry: KnowledgeEntry, viewer, *, source: str) -> Event:
+    """Bring a deleted entry back where it was: the restored event.
+
+    Takes the `act` right, as deleting does. Its folder, and any folder above
+    it, is made again if it has been deleted or renamed since. It keeps its
+    slug: nobody else can take a deleted entry's (unique_slug).
+    """
+    if entry.status != "deleted":
+        raise Refused(404, "Knowledge entry not in the trash")
+    if not _may_act(db, viewer, ws_id)(entry):
+        raise Refused(403, "No access to this knowledge entry")
+    parts = [p for p in (entry.folder_path or "").split("/") if p]
+    for i in range(len(parts)):
+        make_folder(db, ws_id, "/".join(parts[:i + 1]))
+    entry.status = "active"
+    entry.updated_by = source
+    entry.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    return Event(type="workspace.knowledge.restored", source=source, target="core",
+                 payload={"entry_id": entry.id, "slug": entry.slug, "title": entry.title})
+
+
+# ---------------------------------------------------------------------------
+# Folders: rename (or move) and delete. A folder is its row in
+# knowledge_folders plus the folder_path of the entries in it, so both change
+# together. Names are compared without letter case, as folder_named does.
+# ---------------------------------------------------------------------------
+
+def _under(column, path: str):
+    return or_(column == path, column.startswith(path + "/", autoescape=True))
+
+
+def _existing_folder(db: Session, ws_id: str, value: str) -> str:
+    path = folder_path(value)
+    found = folder_named(db, ws_id, path) if path else None
+    if not found:
+        raise Refused(404, "Knowledge folder not found")
+    return found
+
+
+def rename_folder(db: Session, ws_id: str, viewer, *, path: str, new_path: str, source: str):
+    """Rename or move a folder with everything in it: (its new path, entries moved, event).
+
+    Refused when another folder has the new name, letter case aside (changing
+    only the case of its own name is allowed), when the new place is inside
+    the folder itself, when the new parent does not exist, or when the caller
+    may not act on every live entry in it, private ones included. Deleted
+    entries move too, so a restore puts them back in the renamed folder.
+    """
+    old = _existing_folder(db, ws_id, path)
+    new = folder_path(new_path)
+    if not new:
+        raise Refused(400, "Enter a folder name")
+    if new == old:
+        return new, 0, None
+    if new.casefold().startswith(old.casefold() + "/"):
+        raise Refused(400, "A folder cannot move into itself")
+    db.execute(select(Workspace).where(Workspace.id == ws_id).with_for_update()).scalar_one()
+    taken = folder_named(db, ws_id, new)
+    if taken and taken.casefold() != old.casefold():
+        raise Refused(409, f'A folder named "{taken}" already exists')
+    require_folder(db, ws_id, new.rpartition("/")[0])
+
+    entries = db.execute(select(KnowledgeEntry).where(
+        KnowledgeEntry.workspace_id == ws_id, _under(KnowledgeEntry.folder_path, old))).scalars().all()
+    may_act = _may_act(db, viewer, ws_id)
+    blocked = sum(1 for e in entries if e.status == "active" and not may_act(e))
+    if blocked:
+        raise Refused(403, f"You cannot change {blocked} of the entries in this folder")
+
+    folders = db.execute(select(KnowledgeFolder).where(
+        KnowledgeFolder.workspace_id == ws_id, _under(KnowledgeFolder.path, old))).scalars().all()
+    moved = [new + f.path[len(old):] for f in folders]
+    for f in folders:
+        db.delete(f)
+    db.flush()
+    for p in moved:
+        db.add(KnowledgeFolder(workspace_id=ws_id, path=p))
+    for e in entries:
+        e.folder_path = new + e.folder_path[len(old):]
+    db.commit()
+    count = sum(1 for e in entries if e.status == "active")
+    event = Event(type="workspace.knowledge.folder_renamed", source=source, target="core",
+                  payload={"path": old, "new_path": new, "count": count})
+    return new, count, event
+
+
+def delete_folder(db: Session, ws_id: str, *, path: str, source: str):
+    """Delete an empty folder and the empty folders in it: (its path, event).
+
+    A folder with any live entry in it, at any depth and whoever can see it,
+    is refused (409): the entries are deleted one by one first (the founder's
+    choice, 2026-11-30). Entries already in the trash keep their folder_path;
+    restoring one makes the folder again.
+    """
+    old = _existing_folder(db, ws_id, path)
+    db.execute(select(Workspace).where(Workspace.id == ws_id).with_for_update()).scalar_one()
+    live = len(db.execute(select(KnowledgeEntry.id).where(
+        KnowledgeEntry.workspace_id == ws_id, KnowledgeEntry.status == "active",
+        _under(KnowledgeEntry.folder_path, old))).scalars().all())
+    if live:
+        raise Refused(409, f"The folder is not empty: it has {live} entries. Delete or move them first.")
+    for f in db.execute(select(KnowledgeFolder).where(
+            KnowledgeFolder.workspace_id == ws_id, _under(KnowledgeFolder.path, old))).scalars().all():
+        db.delete(f)
+    db.commit()
+    return old, Event(type="workspace.knowledge.folder_deleted", source=source, target="core",
+                      payload={"path": old})

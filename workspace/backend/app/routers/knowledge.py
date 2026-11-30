@@ -7,7 +7,13 @@ GET    /v1/knowledge                  List knowledge entries
 GET    /v1/knowledge/{entry_id}       Read entry with content
 GET    /v1/knowledge/by-slug/{slug}   Read entry by slug
 PUT    /v1/knowledge/{entry_id}       Update entry
-DELETE /v1/knowledge/{entry_id}       Soft-delete entry
+DELETE /v1/knowledge/{entry_id}       Soft-delete entry (to the trash)
+POST   /v1/knowledge/{entry_id}/restore   Bring an entry back from the trash
+GET    /v1/knowledge?status=deleted   The trash
+GET    /v1/knowledge-folders          List folders
+POST   /v1/knowledge-folders          Create a folder
+PATCH  /v1/knowledge-folders          Rename or move a folder
+DELETE /v1/knowledge-folders          Delete an empty folder
 """
 
 import logging
@@ -91,6 +97,18 @@ class CreateKnowledgeFolderRequest(BaseModel):
     path: str
 
 
+class RenameKnowledgeFolderRequest(BaseModel):
+    network: str
+    path: str
+    new_path: str
+    source: Optional[str] = "human:user"
+
+
+class RestoreKnowledgeRequest(BaseModel):
+    network: str
+    source: Optional[str] = "human:user"
+
+
 @router.get("/knowledge-folders")
 def list_knowledge_folders(network: str = Query(...), db: Session = Depends(get_db),
     x_workspace_token: Optional[str] = Header(None), authorization: Optional[str] = Header(None)):
@@ -120,6 +138,55 @@ def create_knowledge_folder(body: CreateKnowledgeFolderRequest, db: Session = De
         return _refused(r)
     db.commit()
     return success_response({"path": path})
+
+
+def _member_workspace(db, network, token, authorization):
+    """(workspace, None) for a member of the team (not a viewer), or (None, the error)."""
+    workspace = _resolve_workspace(db, network)
+    if not workspace:
+        return None, json_response(ResponseCode.NOT_FOUND, "Network not found")
+    if not _verify_workspace_access(workspace, token, authorization):
+        return None, json_response(ResponseCode.UNAUTHORIZED, "Invalid credentials")
+    from app.access import verify_workspace_access
+    if not verify_workspace_access(workspace, token, authorization, db, min_role="member"):
+        return None, json_response(ResponseCode.FORBIDDEN, "Only workspace members can change folders")
+    return workspace, None
+
+
+@router.patch("/knowledge-folders")
+async def rename_knowledge_folder(body: RenameKnowledgeFolderRequest, db: Session = Depends(get_db),
+    x_workspace_token: Optional[str] = Header(None), authorization: Optional[str] = Header(None)):
+    workspace, error = _member_workspace(db, body.network, x_workspace_token, authorization)
+    if error:
+        return error
+    viewer = _viewer_for(db, workspace, x_workspace_token, authorization, body.source)
+    try:
+        path, count, event = knowledge_write.rename_folder(
+            db, str(workspace.id), viewer, path=body.path, new_path=body.new_path,
+            source=body.source or "human:user")
+    except Refused as r:
+        db.rollback()
+        return json_response(ResponseCode(r.status), r.message)
+    if event:
+        await _emit_event(event, workspace, db, token=x_workspace_token)
+    return success_response({"path": path, "updated": count})
+
+
+@router.delete("/knowledge-folders")
+async def delete_knowledge_folder(network: str = Query(...), path: str = Query(...),
+    source: Optional[str] = Query("human:user"), db: Session = Depends(get_db),
+    x_workspace_token: Optional[str] = Header(None), authorization: Optional[str] = Header(None)):
+    workspace, error = _member_workspace(db, network, x_workspace_token, authorization)
+    if error:
+        return error
+    try:
+        deleted, event = knowledge_write.delete_folder(db, str(workspace.id), path=path,
+                                                       source=source or "human:user")
+    except Refused as r:
+        db.rollback()
+        return json_response(ResponseCode(r.status), r.message)
+    await _emit_event(event, workspace, db, token=x_workspace_token)
+    return success_response({"path": deleted, "status": "deleted"})
 
 
 def _serialize(entry: KnowledgeEntry, meta: Optional[dict] = None) -> dict:
@@ -395,3 +462,37 @@ async def delete_knowledge(
     await _emit_event(event, workspace, db, token=x_workspace_token)
 
     return success_response({"id": entry_id, "status": "deleted"})
+
+
+# ---------------------------------------------------------------------------
+# POST /v1/knowledge/{entry_id}/restore
+# ---------------------------------------------------------------------------
+
+@router.post("/knowledge/{entry_id}/restore")
+async def restore_knowledge(
+    body: RestoreKnowledgeRequest,
+    entry_id: str = Path(...),
+    db: Session = Depends(get_db),
+    x_workspace_token: Optional[str] = Header(None),
+    authorization: Optional[str] = Header(None),
+):
+    workspace = _resolve_workspace(db, body.network)
+    if not workspace:
+        return json_response(ResponseCode.NOT_FOUND, "Network not found")
+    if not _verify_workspace_access(workspace, x_workspace_token, authorization):
+        return json_response(ResponseCode.UNAUTHORIZED, "Invalid credentials")
+    ws_id = str(workspace.id)
+    entry = db.execute(
+        select(KnowledgeEntry).where(KnowledgeEntry.id == entry_id, KnowledgeEntry.workspace_id == ws_id)
+    ).scalar_one_or_none()
+    if not entry:
+        return json_response(ResponseCode.NOT_FOUND, "Knowledge entry not found")
+
+    _viewer = _viewer_for(db, workspace, x_workspace_token, authorization, body.source)
+    try:
+        event = knowledge_write.restore(db, ws_id, entry, _viewer, source=body.source or "human:user")
+    except Refused as r:
+        db.rollback()
+        return json_response(ResponseCode(r.status), r.message)
+    await _emit_event(event, workspace, db, token=x_workspace_token)
+    return success_response(_serialize(entry, _meta(db, ws_id, _viewer, entry)))

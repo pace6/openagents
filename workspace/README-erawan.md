@@ -180,6 +180,31 @@ dots have them over MCP; Pixel Bot and Hermes through `/v1/bot-tools`.
   unique slug, `act` right and refused decision logs. Each emits the
   `workspace.knowledge.*` event the web's knowledge pages refresh on.
 
+## Knowledge folders and the trash
+
+Pixel Team #68 (the app's new knowledge page) asked for these; golf and the
+founder settled how they behave on 2026-11-30.
+
+- `PATCH /v1/knowledge-folders` `{network, path, new_path}` renames or moves
+  a folder: its subfolders and its entries (those in the trash too) move with
+  it in one commit. Refused with 409 when another folder already has the new
+  name, letter case aside (changing only the case of its own name is fine),
+  400 into itself, 404 when the new parent is missing, and 403 when the caller
+  may not act on every live entry in it, private ones included ("You cannot
+  change N of the entries").
+- `DELETE /v1/knowledge-folders?network=&path=` deletes an empty folder and
+  the empty folders in it. A folder with any live entry in it, whoever can see
+  it, is refused with 409: entries are deleted one by one first (the
+  founder's choice). Both take a member, not a viewer, as creating does.
+- The trash is `GET /v1/knowledge?status=deleted` (what the viewer may read;
+  `updated_by` and `updated_at` say who deleted it and when).
+  `POST /v1/knowledge/{id}/restore` `{network}` brings an entry back with the
+  `act` right, as deleting takes, and makes its folder again if it is gone.
+- A deleted entry keeps its slug, and `unique_slug` counts the trash: the
+  table's unique `(workspace_id, slug)` holds there too, so a new entry named
+  like a deleted one used to fail with a 500.
+- Bots have no folder tools; they change folders only through entries.
+
 ## A room's instructions for a bot
 
 A room's settings can give each bot in it instructions of its own
