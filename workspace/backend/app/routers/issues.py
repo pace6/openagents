@@ -723,7 +723,9 @@ def _discussion_entries(db, issue, channels, limit=None):
     query = query.order_by(IssueComment.created_at.desc(), IssueComment.id.desc())
     comments = db.scalars(query.limit(limit) if limit else query).all()
     discussion = [_comment(comment) for comment in comments]
-    names = [f"channel/{channel.name}" for channel in channels]
+    # A channel is a team's chat room, not a thread working on this issue: its
+    # agent replies are about anything, so they stay out of the issue (#56).
+    names = [f"channel/{channel.name}" for channel in channels if not channel.is_channel]
     if names:
         shared = select(IssueComment.source_event_id).where(
             IssueComment.issue_id == issue.id, IssueComment.source_event_id.is_not(None))

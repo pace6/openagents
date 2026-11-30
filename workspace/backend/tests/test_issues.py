@@ -333,6 +333,22 @@ def test_share_results_preserves_attribution_and_is_idempotent(client, workspace
     assert len(result["comments"]) == 1 and result["status"] == "open"
 
 
+def test_channel_replies_stay_out_of_the_issue(client, workspace, db):
+    issue = create(client, workspace, channel_name=workspace["channel"]["name"])
+    seed_reply(db, workspace, "reply")
+    assert [c["id"] for c in detail(client, workspace, issue)["comments"]] == ["reply"]
+    channel = db.scalar(select(Channel).where(Channel.workspace_id == workspace["id"],
+                                              Channel.name == workspace["channel"]["name"]))
+    channel.is_channel = True
+    db.commit()
+    result = detail(client, workspace, issue)
+    assert result["comments"] == [] and len(result["threads"]) == 1
+    kickoff_channel = request_work(client, workspace, issue).json()["data"]["channel_name"]
+    kickoff = db.scalars(select(EventRecord).where(EventRecord.target == f"channel/{kickoff_channel}",
+                                                   EventRecord.source == "human:alice")).first()
+    assert "Here are my findings." not in kickoff.payload["content"]
+
+
 def test_cannot_share_unlinked_or_nonchat_result(client, workspace, db):
     issue = create(client, workspace)
     seed_reply(db, workspace, "unlinked")
