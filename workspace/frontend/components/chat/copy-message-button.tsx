@@ -4,10 +4,11 @@ import { useEffect, useRef, useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
+import { WithTooltip } from '@/components/ui/with-tooltip';
 import { useT } from '@/lib/i18n';
 
-/** The "Copy" action under a message: copies its text, says "Copied" for 2s. */
-export function CopyMessageButton({ text }: { text: string }) {
+/** Copies a message's text and says "Copied" for 2s; `compact` is the icon a message's hover menu holds. */
+export function CopyMessageButton({ text, compact = false }: { text: string; compact?: boolean }) {
   const t = useT();
   const [copied, setCopied] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -23,6 +24,14 @@ export function CopyMessageButton({ text }: { text: string }) {
       toast.error(t('chat.copyFailed'));
     }
   };
+
+  if (compact) {
+    return <WithTooltip label={copied ? t('common.copied') : t('chat.copyMessage')}>
+      <Button variant="ghost" size="icon-xs" className="text-muted-foreground" onClick={handleCopy} aria-label={t('chat.copyMessage')} data-copy-message="">
+        {copied ? <Check /> : <Copy />}
+      </Button>
+    </WithTooltip>;
+  }
 
   return (
     <Button variant="ghost" size="xs" className="text-muted-foreground" onClick={handleCopy} aria-label={t('chat.copyMessage')} data-copy-message="">

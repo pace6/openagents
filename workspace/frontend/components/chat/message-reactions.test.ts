@@ -26,6 +26,19 @@ it('adds and removes the current person’s reaction on a human message',async()
  expect(mocks.setReaction).toHaveBeenLastCalledWith('human-message','👍',false);
  expect(host.querySelector('[aria-pressed]')).toBeNull();
 });
+it('asks for a bot message’s reactions as for a person’s, and leaves out what cannot take one',async()=>{
+ const messages=[
+  {messageId:'human-message',sessionId:'thread',senderType:'human',messageType:'chat'},
+  {messageId:'bot-message',sessionId:'thread',senderType:'agent',messageType:'chat'},
+  {messageId:'bot-status',sessionId:'thread',senderType:'agent',messageType:'status'},
+  {messageId:'optimistic-1',sessionId:'thread',senderType:'human',messageType:'chat'},
+ ] as any[];
+ mocks.getReactions.mockResolvedValue({'bot-message':[{emoji:'🎉',count:1,mine:false}]});
+ await act(async()=>root.render(createElement(MessageReactionsProvider,{messages,children:createElement(MessageReactions,{messageId:'bot-message'})})));
+ expect(mocks.getReactions).toHaveBeenCalledWith(['human-message','bot-message']);
+ expect(host.querySelector('[aria-label="reactions.count"]')?.textContent).toBe('🎉 1');
+});
+
 it('keeps existing reactions visible and groups Reply with the hover actions',async()=>{
  const reply=vi.fn();mocks.getReactions.mockResolvedValue({'human-message':[{emoji:'👍',count:2,mine:false}]});
  const message={messageId:'human-message',sessionId:'thread',senderType:'human',messageType:'chat'} as any;

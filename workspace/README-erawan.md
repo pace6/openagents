@@ -232,6 +232,11 @@ the same message once a minute at most. A reaction run that fails posts no
 error in the room. Bots cannot react, so reactions never set bots answering
 each other.
 
+The web gives a bot's message the same hover menu as a person's (add a
+reaction, Reply, copy link) and shows its reactions on the same 15-second
+poll; the bot's own actions (save to knowledge, ask to share, copy text) sit
+in that menu too, and Recall stays on a person's own message (Pixel Team #64).
+
 ## A person's message with no @
 
 In a room of several bots (or several people), a person's message that names

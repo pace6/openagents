@@ -23,7 +23,8 @@ export function MessageReactionsProvider({ messages, children }: { messages: Wor
   const key = `${workspace?.workspaceId}:${me?.email}:${messages[0]?.sessionId}`;
   const current = useRef(key); current.current = key;
   const revision = useRef(0);
-  const ids = JSON.stringify(messages.filter(m => (m.senderType==='human'||m.senderType==='user') && m.messageType==='chat' && !m.messageId.startsWith('optimistic-')).map(m => m.messageId));
+  // A bot's message takes reactions as a person's does (reactions.py's _is_reactable).
+  const ids = JSON.stringify(messages.filter(m => m.messageType==='chat' && !m.messageId.startsWith('optimistic-')).map(m => m.messageId));
   const enabled = !!me?.email;
   useEffect(() => {
     let active=true;
@@ -49,16 +50,19 @@ export function MessageReactionsProvider({ messages, children }: { messages: Wor
   return <Context.Provider value={{rows:data.key===key?data.rows:{},update,enabled}}>{children}</Context.Provider>;
 }
 
-export function MessageReactions({ messageId, onReply, onRecall }: {messageId:string; onReply?:()=>void; onRecall?:()=>Promise<void>}) {
+/** A message's hover menu and the reactions under it, the same for a person's message and a bot's. `children` are extra menu buttons (a bot's). */
+export function MessageReactions({ messageId, onReply, onRecall, children }: {messageId:string; onReply?:()=>void; onRecall?:()=>Promise<void>; children?:ReactNode}) {
   const context=useContext(Context);
   const t=useT();
   const [open,setOpen]=useState(false);
   const [busy,setBusy]=useState(false);
   const pending=useRef(false);
-  if(!context?.enabled || messageId.startsWith('optimistic-')) return null;
-  const rows=context.rows[messageId] || [];
+  if(messageId.startsWith('optimistic-')) return null;
+  // Reacting needs the viewer's email; the rest of the menu does not.
+  const enabled=!!context?.enabled;
+  const rows=(context?.enabled && context.rows[messageId]) || [];
   const toggle=async(emoji:string)=> {
-    if(pending.current) return;
+    if(pending.current || !context) return;
     pending.current=true;setBusy(true);
     try {await context.update(messageId,emoji,!rows.some(row=>row.emoji===emoji&&row.mine));setOpen(false);}
     catch {toast.error(t('reactions.failed'));}
@@ -67,10 +71,11 @@ export function MessageReactions({ messageId, onReply, onRecall }: {messageId:st
   return <div className={cn((rows.length || open) && 'mt-1 flex flex-wrap items-center gap-1')} onKeyDown={event=>{if(event.key==='Escape')setOpen(false);}}>
     {rows.map(row=><Button key={row.emoji} variant={row.mine ? 'secondary' : 'outline'} size="xs" disabled={busy} onClick={()=>void toggle(row.emoji)} aria-pressed={row.mine} aria-label={t('reactions.count',{emoji:row.emoji,count:row.count})} className="rounded-full">{row.emoji} {row.count}</Button>)}
     <div className={cn('absolute top-1 right-0 z-10 flex items-center gap-0.5 rounded-md border bg-background p-0.5 shadow-sm transition-opacity', open ? 'opacity-100' : 'opacity-0 group-hover/message:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100')}>
-    <WithTooltip label={t('reactions.add')}><Button variant="ghost" size="icon-xs" className="text-muted-foreground" aria-label={t('reactions.add')} aria-expanded={open} disabled={busy} onClick={()=>setOpen(!open)}><SmilePlus /></Button></WithTooltip>
+    {enabled && <WithTooltip label={t('reactions.add')}><Button variant="ghost" size="icon-xs" className="text-muted-foreground" aria-label={t('reactions.add')} aria-expanded={open} disabled={busy} onClick={()=>setOpen(!open)}><SmilePlus /></Button></WithTooltip>}
     {onRecall && <RecallMessageButton disabled={busy} onRecall={onRecall} />}
     {onReply && <WithTooltip label={t('reactions.reply')}><Button variant="ghost" size="icon-xs" className="text-muted-foreground" aria-label={t('reactions.reply')} onClick={onReply}><Reply /></Button></WithTooltip>}
     <CopyMessageLink messageId={messageId} />
+    {children}
     </div>
     {open&&<div role="group" aria-label={t('reactions.choose')} className="flex flex-wrap gap-0.5 rounded-lg border bg-background p-1">{emojis.map(emoji=><Button key={emoji} variant="ghost" size="icon-sm" aria-label={emoji} disabled={busy} onClick={()=>void toggle(emoji)}>{emoji}</Button>)}</div>}
   </div>;

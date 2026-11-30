@@ -85,16 +85,21 @@ export function AgentOwnershipBadge({ agent, compact = false, model }: { agent: 
   </span></WithTooltip>;
 }
 
-export function AgentSharingAction({ agentName }: { agentName: string }) {
+/** `compact` is the icon a message's hover menu holds. */
+export function AgentSharingAction({ agentName, compact = false }: { agentName: string; compact?: boolean }) {
   const context = useContext(Context);
   const t = useT();
   const agent = context?.agents.find(item => item.agent_name === agentName);
   if (!context || context.people < 2 || !agent?.can_request_sharing || agent.request_access !== 'no') return null;
-  const button = <Button variant="ghost" size="xs" className="text-muted-foreground" disabled={!context.supported || !!context.busy || agent.thread_access_requested} onClick={() => void context.request(agent)}>
-    <UserPlus data-icon="inline-start" />{agent.thread_access_requested ? t('messageAgentAccess.requested') : t('messageAgentAccess.request')}
-  </Button>;
+  const label = agent.thread_access_requested ? t('messageAgentAccess.requested') : t('messageAgentAccess.request');
+  const disabled = !context.supported || !!context.busy || agent.thread_access_requested;
+  const button = compact
+    ? <Button variant="ghost" size="icon-xs" className="text-muted-foreground" aria-label={label} disabled={disabled} onClick={() => void context.request(agent)}><UserPlus /></Button>
+    : <Button variant="ghost" size="xs" className="text-muted-foreground" disabled={disabled} onClick={() => void context.request(agent)}>
+      <UserPlus data-icon="inline-start" />{label}
+    </Button>;
   // A disabled button gets no pointer events, so the rollout hint sits on a wrapper.
-  if (context.supported) return button;
+  if (context.supported) return compact ? <WithTooltip label={label}><span className="inline-flex">{button}</span></WithTooltip> : button;
   return <WithTooltip label={t('messageAgentAccess.rolloutPending')}><span className="inline-flex">{button}</span></WithTooltip>;
 }
 

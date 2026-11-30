@@ -1,6 +1,6 @@
 'use client';
 
-import { BookmarkPlus, Reply } from 'lucide-react';
+import { BookmarkPlus } from 'lucide-react';
 import type { ApprovalRequest, WorkspaceAgent, WorkspaceMessage } from '@/lib/types';
 import type { HandoffRecord } from '@/lib/handoff';
 import { useT } from '@/lib/i18n';
@@ -13,12 +13,13 @@ import { Bubble, BubbleContent } from '@/components/ui/bubble';
 import { Message, MessageAvatar, MessageContent, MessageHeader } from '@/components/ui/message';
 import { AgentOwnershipBadge, AgentSharingAction } from './agent-message-access';
 import { ApprovalCard } from './approval-card';
+import { WithTooltip } from '@/components/ui/with-tooltip';
 import { CopyMessageButton } from './copy-message-button';
-import { CopyMessageLink } from './copy-message-link';
 import { HandoffCard } from './handoff-card';
 import { MarkdownContent } from './markdown-content';
 import { MessageAttachments, type MessageAttachment } from './message-attachments';
 import { CompletionAudience } from './message-audience';
+import { MessageReactions } from './message-reactions';
 import { ReplyCitation, type ReplyCitationData } from './reply-citation';
 import { YumiAgentLocation } from './yumi-agent-location';
 import { messageModel } from './message-model';
@@ -122,24 +123,20 @@ export function AgentMessageRow({ message, agents, agent, agentNames, agentLabel
               </div>
             )}
 
-            {/* Action bar — revealed on hover, as in ChatGPT */}
-            <div className="mt-1 flex items-center gap-1 opacity-0 transition-opacity group-hover/message:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100">
-              {onReply && !approval && !message.messageId.startsWith('optimistic-') && (
-                <Button variant="ghost" size="xs" className="text-muted-foreground" onClick={() => onReply(message)} aria-label={t('reactions.reply')}>
-                  <Reply data-icon="inline-start" />{t('reactions.reply')}
-                </Button>
-              )}
-              {onSaveKnowledge && !approval && !handoff && displayContent.trim() && !message.messageId.startsWith('optimistic-') && (
-                <Button variant="ghost" size="xs" className="text-muted-foreground" onClick={() => onSaveKnowledge(message)} aria-label={t('reactions.saveKnowledge')}>
-                  <BookmarkPlus data-icon="inline-start" />{t('reactions.saveKnowledge')}
-                </Button>
-              )}
-              <AgentSharingAction agentName={message.senderName} />
-              <CopyMessageLink messageId={message.messageId} />
-              <CopyMessageButton text={displayContent} />
-            </div>
           </BubbleContent>
         </Bubble>
+        {/* The same hover menu and reactions as a person's message, with the bot's own actions in it. */}
+        {!approval && <MessageReactions messageId={message.messageId} onReply={onReply ? () => onReply(message) : undefined}>
+          {onSaveKnowledge && !handoff && displayContent.trim() && (
+            <WithTooltip label={t('reactions.saveKnowledge')}>
+              <Button variant="ghost" size="icon-xs" className="text-muted-foreground" onClick={() => onSaveKnowledge(message)} aria-label={t('reactions.saveKnowledge')}>
+                <BookmarkPlus />
+              </Button>
+            </WithTooltip>
+          )}
+          <AgentSharingAction agentName={message.senderName} compact />
+          <CopyMessageButton text={displayContent} compact />
+        </MessageReactions>}
       </MessageContent>
     </Message>
   );
