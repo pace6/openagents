@@ -507,6 +507,29 @@ def test_all_from_a_person_wakes_every_bot_in_the_room_and_everyone_only_people(
         assert not targets or targets == ['__no_response__']
 
 
+@pytest.mark.parametrize('content,expected', [
+    ('@bots', True), ('@Bots ช่วยตาม', True), ('hello @BOTS!', True), ('@bots.', True),
+    ('hi@bots.com', False), ('@bots@example.com', False), ('@bots-team', False), ('@botsy', False),
+    ('@บอท', True), ('@บอททุกตัวช่วยตาม', True), ('บอท', False),
+])
+def test_bots_token_boundaries(content, expected):
+    from app.services.people_notify import has_all_mention, has_bots_only_mention
+    assert has_bots_only_mention(content) is expected
+    assert not has_all_mention(content)
+
+
+def test_bots_from_a_person_wakes_every_bot_in_the_room_and_tells_no_person(client, workspace, people, db, pushes):
+    """Pixel Team #53: @bots and @บอท are the room's bots only."""
+    from app.models import Channel, ChannelHumanMember
+    _thread(client, workspace, name='bots-only', by='adam', visibility='workspace')
+    channel = db.query(Channel).filter_by(workspace_id=workspace['id'], name='bots-only').one()
+    db.add(ChannelHumanMember(channel_id=channel.id, user_email=MIA))
+    db.commit()
+    for content in ('@bots ช่วยตามลูกพี่ด้วย', '@บอท ช่วยตามหน่อย'):
+        assert _post_plain(client, workspace, channel='bots-only', by='adam', content=content) == ['agent-alpha']
+    assert not _notifs(db, recipient_email=MIA, kind='mention')
+
+
 def test_a_bots_all_wakes_no_bot(client, workspace, people, db, pushes):
     from app.services.people_notify import has_bots_all_mention
     assert has_bots_all_mention('@all') and not has_bots_all_mention('@ทุกคน') and not has_bots_all_mention('@everyone')

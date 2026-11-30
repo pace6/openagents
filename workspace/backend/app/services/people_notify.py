@@ -19,6 +19,7 @@ Two cases produce an inbox notification addressed to one person (and, through
     thread are notified — a private thread never leaks to a non-participant.
     A standalone @all, @everyone or @ทุกคน adds the joined human participants,
     excluding the sender. (@all also wakes the room's bots: workspace_mod.)
+    @bots and @บอท tell no person: they call the room's bots alone.
 
 Best-effort: every failure is logged and swallowed; the event is already
 committed and must stay that way.
@@ -56,6 +57,14 @@ def has_all_mention(content: str) -> bool:
 def has_bots_all_mention(content: str) -> bool:
     """@all alone (not @everyone or @ทุกคน): everyone in the room, its bots too (Pixel Team #39)."""
     return bool(re.search(r"(?<![\w.@+-])@all(?![\w@+-]|\.[\w])", content, re.IGNORECASE))
+
+
+def has_bots_only_mention(content: str) -> bool:
+    """@bots or @บอท alone: every bot in the room and none of its people
+    (Pixel Team #53), so a bot can ask the others to follow up with their
+    owners. A person's or a bot's: bot_post.called_room_bots."""
+    return bool(re.search(r"(?<![\w.@+-])@bots(?![\w@+-]|\.[\w])", content, re.IGNORECASE)
+                or re.search(r"(?<![\w.@+-])@บอท(?![A-Za-z0-9_@+-])", content))
 
 
 def dm_session_id(source: str, target: str) -> str:
@@ -273,7 +282,7 @@ def mentioned_people(db: Session, workspace_id: str, payload: dict) -> Set[str]:
         if "@" in content:
             keys = _workspace_human_keys(db, workspace_id)
             for key in _extract_mentions(content):
-                if key != "all" and key in keys:
+                if key not in ("all", "bots") and key in keys:
                     out.add(keys[key])
     return out
 

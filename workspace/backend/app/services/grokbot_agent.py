@@ -627,9 +627,12 @@ async def post_text(db, cfg, fields: dict, text) -> dict:
             )
         ).scalar_one_or_none()
     called = bot_post.called_room_bots(db, channel, cfg.agent_name, text) if channel else None
+    # An @name starts a new request. @bots carries the wake's depth on, so
+    # CLOUD_AGENT_MAX_DEPTH ends bots calling each other with it (Pixel Team #53).
+    fresh = bool(called) and not bot_post.calls_all_bots(text)
     await _post_response(
         db, cfg.workspace_id, target, cfg.agent_name, text,
-        0 if called else int(fields.get("d") or 0),
+        0 if fresh else int(fields.get("d") or 0),
         explicit_targets=called, dispatch_room_mentions=channel is not None,
         in_reply_to=fields.get("e"), trigger_source=fields.get("s") or None,
     )

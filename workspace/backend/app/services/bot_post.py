@@ -12,7 +12,8 @@ the post makes a retry land once: a second post with the same key in the same
 room within a day is reported as already posted, not posted again.
 
 A new post wakes only the bots it @-names; the router does not pick one, so
-a bot's report does not set the room's other bots talking.
+a bot's report does not set the room's other bots talking. @bots (or @บอท)
+names every other bot in the room and no person (Pixel Team #53).
 """
 
 import re
@@ -47,7 +48,9 @@ TOOLS = [
             "properties": {
                 "bot": {"type": "string", "description": "Your @name in the team. Optional when the person has one bot of your kind."},
                 "room": {"type": "string", "description": "The room's title (\"Bug Report\" or \"#Bug Report\") or name, from workspace_list_rooms."},
-                "text": {"type": "string", "description": "The message, in Markdown. @name a bot or person to call them."},
+                "text": {"type": "string", "description": (
+                    "The message, in Markdown. @name a bot or person to call them; @bots calls every other bot "
+                    "in the room and no person, @everyone every person and no bot.")},
                 "key": {"type": "string", "description": "Any id you choose for this one message; the same key again is not posted twice."},
             },
             "required": ["room", "text"],
@@ -131,15 +134,27 @@ def _posted_before(db, cfg, target: str, key: str) -> bool:
     return any((m or {}).get("post_key") == key for m in rows)
 
 
+def _prose(text: str) -> str:
+    # Mentions count outside code and quotes only (as in routers/issues.py).
+    return re.sub(r"```[\s\S]*?```|`[^`\n]*`|(?m:^>.*$)", "", text)
+
+
+def calls_all_bots(text: str) -> bool:
+    """@bots or @บอท in a bot's message: every other bot in the room (Pixel Team #53)."""
+    from app.services.people_notify import has_bots_only_mention
+    return has_bots_only_mention(_prose(text))
+
+
 def called_room_bots(db, channel, bot: str, text: str) -> list:
-    # Exact handles only, outside code and quotes (as in routers/issues.py).
-    prose = re.sub(r"```[\s\S]*?```|`[^`\n]*`|(?m:^>.*$)", "", text)
-    members = db.execute(
+    prose = _prose(text)
+    members = [n for n in db.execute(
         select(ChannelMember.agent_name).where(ChannelMember.channel_id == channel.id)
-    ).scalars().all()
-    # Case-insensitive: a bot writes "@kokkok" for the handle KokKok.
-    return [n for n in members if n != bot
-            and re.search(r"(?<![\w@])@" + re.escape(n) + r"(?![\w@-]|\.[\w-])", prose, re.IGNORECASE)]
+    ).scalars().all() if n != bot and n != "__no_response__"]
+    if calls_all_bots(text):
+        return members
+    # Exact handles only. Case-insensitive: a bot writes "@kokkok" for the handle KokKok.
+    return [n for n in members
+            if re.search(r"(?<![\w@])@" + re.escape(n) + r"(?![\w@-]|\.[\w-])", prose, re.IGNORECASE)]
 
 
 def called_bots_in(db, workspace_id: str, target: str, bot: str, text: str) -> list:

@@ -354,6 +354,53 @@ def test_a_dot_posts_a_new_message_in_a_room_it_is_in(client, workspace, db, mon
     assert dispatch.call_args.args[2]["metadata"]["target_agents"] == ["golf"]
 
 
+def test_at_bots_in_a_post_calls_every_other_bot_in_the_room(client, workspace, db, monkeypatch):
+    """Pixel Team #53: @bots (or @บอท) calls the room's bots, not its people."""
+    from unittest.mock import Mock
+
+    from app.services import cloud_agent
+
+    monkeypatch.setattr(cloud_agent._cloud_executor, "submit", Mock())
+    for name in ("dot", "golf", "kokkok"):
+        _add_dot(client, workspace, name)
+    key = _key(_setup(client, workspace))
+    _room(db, workspace, bots=("dot", "golf", "kokkok"))
+    for text, called in (("@bots ช่วยตามลูกพี่ด้วย", {"golf", "kokkok"}),
+                         ("@บอททุกตัว ช่วยถามเจ้าของหน่อย", {"golf", "kokkok"}),
+                         ("`@bots` in code is not a call", set())):
+        _call(client, key, "workspace_post_message", {"bot": "dot", "room": "general", "text": text})
+        assert set((_posts(db)[-1].metadata_ or {}).get("explicit_targets")) == called, text
+
+
+def test_an_at_bots_reply_carries_the_wakes_depth_on(client, workspace, chatgpt, db, monkeypatch):
+    """An @name starts a new request (depth 0); @bots goes on from the wake, so
+    CLOUD_AGENT_MAX_DEPTH ends bots calling each other with it (Pixel Team #53)."""
+    from unittest.mock import Mock
+
+    from app.services import cloud_agent
+
+    monkeypatch.setattr(cloud_agent._cloud_executor, "submit", Mock())
+    _add_dot(client, workspace)
+    _add_dot(client, workspace, "golf")
+    key = _key(_setup(client, workspace))
+    _subscribe(client, key)
+    _room(db, workspace, bots=("dot", "golf"))
+
+    async def answered(*_a):
+        return True
+
+    monkeypatch.setattr(grok, "_answered", answered)
+    asyncio.run(dots.invoke_dots_agent(db, workspace["id"], _trigger(db, workspace), _cfg(db), 2))
+    ref = chatgpt.events[-1]["data"]["reference"]
+    _call(client, key, "workspace_post_reply", {"reference": ref, "text": "@bots ตามต่อด้วย"})
+    assert (_posts(db)[-1].metadata_ or {}).get("cloud_agent_depth") == 3
+
+    asyncio.run(dots.invoke_dots_agent(db, workspace["id"], _trigger(db, workspace), _cfg(db), 2))
+    ref = chatgpt.events[-1]["data"]["reference"]
+    _call(client, key, "workspace_post_reply", {"reference": ref, "text": "@golf ช่วยดูหน่อย"})
+    assert (_posts(db)[-1].metadata_ or {}).get("cloud_agent_depth") == 1
+
+
 def test_a_retry_with_the_same_key_posts_once(client, workspace, db):
     _add_dot(client, workspace)
     key = _key(_setup(client, workspace))
