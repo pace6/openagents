@@ -21,7 +21,7 @@ from uuid import uuid4
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import KnowledgeEntry, KnowledgeFolder
+from app.models import KnowledgeEntry, KnowledgeFolder, Workspace
 from app.services.access_model import allowed, can_manage, normalize_visibility, resource_for_knowledge
 from app.storage import get_file_store
 from openagents.core.onm_events import Event
@@ -101,6 +101,34 @@ def require_folder(db: Session, workspace_id: str, value: str) -> str:
     path = folder_path(value)
     if path and not db.get(KnowledgeFolder, (workspace_id, path)):
         raise Refused(404, "Knowledge folder not found", plain=True)
+    return path
+
+
+def folder_named(db: Session, workspace_id: str, path: str) -> Optional[str]:
+    """The existing folder at `path`, its letter case aside: its own path, or None."""
+    if not path:
+        return None
+    if db.get(KnowledgeFolder, (workspace_id, path)):
+        return path
+    want = path.casefold()
+    paths = db.execute(select(KnowledgeFolder.path).where(KnowledgeFolder.workspace_id == workspace_id)).scalars()
+    return next((p for p in paths if p.casefold() == want), None)
+
+
+def make_folder(db: Session, workspace_id: str, value: str) -> str:
+    """The folder `value`, added unless it is there already: its path, flushed, not committed.
+
+    Its parent must exist. The caller decides who may (a member, on the web).
+    """
+    path = folder_path(value)
+    if not path:
+        raise Refused(400, "Enter a folder name", plain=True)
+    require_folder(db, workspace_id, path.rpartition("/")[0])
+    # Serialize folder creation so concurrent requests for the same path are idempotent.
+    db.execute(select(Workspace).where(Workspace.id == workspace_id).with_for_update()).scalar_one()
+    if not db.get(KnowledgeFolder, (workspace_id, path)):
+        db.add(KnowledgeFolder(workspace_id=workspace_id, path=path))
+        db.flush()
     return path
 
 

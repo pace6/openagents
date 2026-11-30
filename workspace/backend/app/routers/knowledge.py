@@ -115,18 +115,10 @@ def create_knowledge_folder(body: CreateKnowledgeFolderRequest, db: Session = De
     if not verify_workspace_access(workspace, x_workspace_token, authorization, db, min_role="member"):
         raise HTTPException(403, "Only workspace members can create folders")
     try:
-        path = knowledge_write.folder_path(body.path)
-        if not path:
-            raise HTTPException(400, "Enter a folder name")
-        workspace_id = str(workspace.id)
-        knowledge_write.require_folder(db, workspace_id, path.rpartition("/")[0])
+        path = knowledge_write.make_folder(db, str(workspace.id), body.path)
     except Refused as r:
         return _refused(r)
-    # Serialize folder creation so concurrent requests for the same path are idempotent.
-    db.execute(select(Workspace).where(Workspace.id == workspace_id).with_for_update()).scalar_one()
-    if not db.get(KnowledgeFolder, (workspace_id, path)):
-        db.add(KnowledgeFolder(workspace_id=workspace_id, path=path))
-        db.commit()
+    db.commit()
     return success_response({"path": path})
 
 

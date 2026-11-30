@@ -141,7 +141,11 @@ def test_mcp_advertises_events_and_tools_for_the_right_key_only(client, workspac
 
     init = _mcp(client, key, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}}).json()
     assert init["result"]["capabilities"] == {"tools": {"listChanged": False}, "events": {}}
-    tools = {t["name"] for t in _mcp(client, key, "tools/list").json()["result"]["tools"]}
+    listed = {t["name"]: t for t in _mcp(client, key, "tools/list").json()["result"]["tools"]}
+    tools = set(listed)
+    # Pixel Team #67: a dot makes the folder its entry goes in.
+    for tool in ("workspace_create_knowledge", "workspace_update_knowledge"):
+        assert listed[tool]["inputSchema"]["properties"]["create_folder"]["type"] == "boolean"
     assert tools == {"workspace_read_thread", "workspace_post_reply", "workspace_ack", "workspace_read_file", "workspace_room_activity", "workspace_read_room", "workspace_search_rooms", "workspace_request_approval", "workspace_check_approval",
                      "workspace_search_knowledge", "workspace_read_knowledge",
                      "workspace_create_knowledge", "workspace_update_knowledge", "workspace_delete_knowledge",

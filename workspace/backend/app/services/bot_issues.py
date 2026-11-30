@@ -528,7 +528,8 @@ def run_note(reference: str, tool_only: bool = False) -> str:
             'one room in full; "workspace_search_rooms" (query) for where something was said. And the '
             'team\'s knowledge base: "workspace_search_knowledge" (query), "workspace_read_knowledge" (id), '
             'and when asked to write something down for the team, "workspace_create_knowledge" (title, content, '
-            'folder, description; everyone in the workspace reads it), "workspace_update_knowledge" (id, and the '
+            'folder, create_folder true to make a folder that is not there yet, description; everyone in the '
+            'workspace reads it), "workspace_update_knowledge" (id, and the '
             'title, content, folder or description that change; content replaces the whole text, so read it '
             'first) and "workspace_delete_knowledge" (id, only when asked to). '
             "They show only rooms the person asking may see themselves; never tell a room about another "

@@ -40,7 +40,8 @@ export function KnowledgeList() {
   const [folders, setFolders] = useState<string[]>([]);
   const [newFolderOpen, setNewFolderOpen] = useState(false);
   const loadFolders = useCallback(() => workspaceApi.listKnowledgeFolders().then(setFolders).catch(() => toast.error(t('knowledge.loadFailed'))), [t]);
-  useEffect(() => { void loadFolders(); }, [loadFolders]);
+  // Again whenever the entries change: a bot's entry can arrive in a folder it just made.
+  useEffect(() => { void loadFolders(); }, [loadFolders, knowledge]);
   useEffect(() => {
     const selected = knowledge.find(entry => entry.id === selectedKnowledgeId);
     if (selected) setFolder(selected.folderPath || '');

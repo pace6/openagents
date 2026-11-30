@@ -536,6 +536,89 @@ def test_a_bot_write_is_refused_as_the_rest_api_would(client, workspace, db, mon
     assert _call(client, key, "workspace_create_knowledge", {"reference": ref, "title": " ", "content": "x"})["isError"] is True
 
 
+# Pixel Team #67: a bot makes the folder its entry goes in.
+
+def _team_role(db, ws, email, role):
+    from app.models import User, WorkspaceMembership
+
+    user = db.execute(select(User).where(User.email == email)).scalar_one_or_none()
+    if user is None:
+        user = User(email=email)
+        db.add(user)
+        db.flush()
+    db.add(WorkspaceMembership(workspace_id=ws["id"], user_id=user.id, role=role))
+    db.commit()
+
+
+def _folders(client, ws):
+    r = client.get("/v1/knowledge-folders", params={"network": ws["id"]}, headers=_headers(ws))
+    assert r.status_code == 200, r.text
+    return r.json()["data"]["folders"]
+
+
+def test_a_bot_makes_a_folder_and_puts_its_entry_in_it(client, workspace, db, monkeypatch):
+    from app.models import KnowledgeEntry
+    ids, wake, key = _knowledge_setup(client, workspace, db, monkeypatch)
+    _team_role(db, workspace, OWNER, "member")
+    ref = wake["reference"]
+    made = _call(client, key, "workspace_create_knowledge", {
+        "reference": ref, "title": "Sprint 12", "content": "Ship #67.", "folder": "Pixel Team/Sprints",
+        "create_folder": True})
+    assert made["isError"] is False, made
+    assert "in Pixel Team/Sprints" in made["content"][0]["text"]
+    # The same folders a person's "New folder" makes, listed as theirs are.
+    assert _folders(client, workspace) == ["Pixel Team", "Pixel Team/Sprints"]
+    db.expire_all()
+    entry = db.execute(select(KnowledgeEntry).where(KnowledgeEntry.title == "Sprint 12")).scalar_one()
+    assert entry.folder_path == "Pixel Team/Sprints"
+    # Named again in other letters, the folder is reused, never made twice.
+    again = _call(client, key, "workspace_create_knowledge", {
+        "reference": ref, "title": "Sprint 13", "content": "Next.", "folder": "pixel team/SPRINTS/",
+        "create_folder": True})
+    assert again["isError"] is False, again
+    assert _folders(client, workspace) == ["Pixel Team", "Pixel Team/Sprints"]
+    db.expire_all()
+    assert db.execute(select(KnowledgeEntry).where(KnowledgeEntry.title == "Sprint 13")).scalar_one().folder_path == "Pixel Team/Sprints"
+    # An edit moves an entry into a folder it makes.
+    moved = _call(client, key, "workspace_update_knowledge", {
+        "reference": ref, "id": ids["public"], "folder": "Policies", "create_folder": True})
+    assert moved["isError"] is False, moved
+    assert _stored(db, ids["public"]).folder_path == "Policies"
+    assert "Policies" in _folders(client, workspace)
+
+
+def test_a_bot_makes_no_folder_unasked_or_unentitled(client, workspace, db, monkeypatch):
+    ids, wake, key = _knowledge_setup(client, workspace, db, monkeypatch)
+    ref = wake["reference"]
+    unasked = _call(client, key, "workspace_create_knowledge",
+                    {"reference": ref, "title": "Notes", "content": "x", "folder": "Ideas"})
+    assert unasked["isError"] is True and "create_folder true" in unasked["content"][0]["text"]
+    # A viewer cannot make a folder on the web, so neither can the viewer's bot.
+    _team_role(db, workspace, OWNER, "viewer")
+    refused = _call(client, key, "workspace_create_knowledge",
+                    {"reference": ref, "title": "Notes", "content": "x", "folder": "Ideas", "create_folder": True})
+    assert refused["isError"] is True and "member of the team" in refused["content"][0]["text"]
+    moved = _call(client, key, "workspace_update_knowledge",
+                  {"reference": ref, "id": ids["public"], "folder": "Ideas", "create_folder": True})
+    assert moved["isError"] is True
+    assert _folders(client, workspace) == []
+
+
+def test_a_refused_entry_leaves_no_folder_behind(client, workspace, db, monkeypatch):
+    ids, wake, key = _knowledge_setup(client, workspace, db, monkeypatch)
+    _team_role(db, workspace, OWNER, "member")
+    log = _call(client, key, "workspace_create_knowledge", {
+        "reference": wake["reference"], "title": "Decisions for channel general", "content": "x",
+        "folder": "Logs", "create_folder": True})
+    assert log["isError"] is True
+    assert _folders(client, workspace) == []
+    # Nor an edit of what the bot may only read.
+    shared = _call(client, key, "workspace_update_knowledge", {
+        "reference": wake["reference"], "id": ids["bots"], "folder": "Prices", "create_folder": True})
+    assert shared["isError"] is True
+    assert _folders(client, workspace) == []
+
+
 # ---------------------------------------------------------------------------
 # Issues (app/services/bot_issues.py)
 # ---------------------------------------------------------------------------

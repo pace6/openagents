@@ -16,6 +16,8 @@ as on the web.
 An entry a bot creates is the bot's own and public: everyone in the
 workspace reads it. A bot cannot change who sees an entry. The writes go
 through app/services/knowledge_write.py, the same checks the REST API makes.
+With create_folder, a bot whose owner is a member of the team makes the
+folder it names (Pixel Team #67), the same folder a person makes on the web.
 
 Every call carries the wake's reference, so the tools only ever act as the
 bot a wake was meant for, while the reference is fresh.
@@ -33,6 +35,11 @@ from app.services.access_model import Principal, agent_usable_by, explain, resou
 from app.storage import get_file_store
 
 logger = logging.getLogger(__name__)
+
+_FOLDER = ("A folder, e.g. \"Pixel Team\" or \"Pixel Team/Notes\"; leave out for none. "
+           "An existing folder is found whatever its letter case.")
+_CREATE_FOLDER = ("Make the folder, and any folder above it, when none has that name. "
+                  "Allowed when your owner may make folders on the web (a team member).")
 
 TOOLS = [
     {
@@ -80,7 +87,8 @@ TOOLS = [
                 "reference": {"type": "string", "description": "The wake payload's reference, exactly as received."},
                 "title": {"type": "string", "description": "The entry's title."},
                 "content": {"type": "string", "description": "The entry's text, in Markdown."},
-                "folder": {"type": "string", "description": "A folder that exists, e.g. \"Pixel Team\"; leave out for none."},
+                "folder": {"type": "string", "description": _FOLDER},
+                "create_folder": {"type": "boolean", "description": _CREATE_FOLDER},
                 "description": {"type": "string", "description": "One line on what the entry is for."},
             },
             "required": ["reference", "title", "content"],
@@ -100,7 +108,8 @@ TOOLS = [
                 "id": {"type": "string", "description": "The entry's id, or its slug."},
                 "title": {"type": "string", "description": "A new title."},
                 "content": {"type": "string", "description": "The whole new text, in Markdown."},
-                "folder": {"type": "string", "description": "A folder that exists to move it to; \"\" for none."},
+                "folder": {"type": "string", "description": "A folder to move it to; \"\" for none."},
+                "create_folder": {"type": "boolean", "description": _CREATE_FOLDER},
                 "description": {"type": "string", "description": "A new one-line description."},
             },
             "required": ["reference", "id"],
@@ -228,21 +237,54 @@ def _given(args: dict, key: str) -> Optional[str]:
     return v if isinstance(v, str) else None
 
 
+def _folder(db, workspace_id: str, owner_email: Optional[str], value: Optional[str], create: bool) -> Optional[str]:
+    """The folder path `value` names (None leaves it as it is, "" is none).
+
+    An existing folder is reused whatever its letter case, so a bot never
+    adds a second "pixel team" beside "Pixel Team". With `create`, the
+    missing folders on the way are added, one by one as the web adds them,
+    when the bot's owner may add folders on the web: a member of the team,
+    not a viewer or a guest. The caller commits them with the entry.
+    """
+    if value is None:
+        return None
+    path = knowledge_write.folder_path(value)
+    found = knowledge_write.folder_named(db, workspace_id, path)
+    if not path or found:
+        return found or ""
+    if not create:
+        raise knowledge_write.Refused(404, f'Knowledge folder not found: "{path}". Call again with create_folder true to make it.')
+    from app.access import _role_for_email, role_at_least
+    workspace = db.get(Workspace, workspace_id)
+    role = _role_for_email(db, workspace, owner_email) if workspace is not None and owner_email else None
+    if not role_at_least(role, "member"):
+        raise knowledge_write.Refused(403, "Only a member of the team may make folders, and your owner is not one. "
+                                           "Use a folder that exists.")
+    made = ""
+    for part in path.split("/"):
+        want = f"{made}/{part}" if made else part
+        made = knowledge_write.folder_named(db, workspace_id, want) or knowledge_write.make_folder(db, workspace_id, want)
+    return made
+
+
 def write(db, name: str, workspace_id: str, agent_name: str, owner_email: Optional[str], args: dict):
     """Create, edit or delete as the bot: (the answer, the event to emit or None)."""
     wid = str(workspace_id)
     bot, may = _bot(db, wid, agent_name, owner_email)
     source = f"openagents:{agent_name}"
+    create_folder = args.get("create_folder") is True
     try:
         if name == "workspace_create_knowledge":
             title = (_given(args, "title") or "").strip()
             content = _given(args, "content")
             if not title or content is None:
                 return "Give the entry a title and its content.", None
+            folder = _folder(db, wid, owner_email, _given(args, "folder") or "", create_folder)
             entry, event = knowledge_write.create(
-                db, wid, bot, title=title, content=content, folder=_given(args, "folder") or "",
+                db, wid, bot, title=title, content=content, folder=folder,
                 description=_given(args, "description"), source=source, visibility="public")
-            return f"Created \"{entry.title}\": id {entry.id}, @knowledge:{entry.slug}.", event
+            where = f" in {entry.folder_path}" if entry.folder_path else ""
+            return f"Created \"{entry.title}\"{where}: id {entry.id}, @knowledge:{entry.slug}.", event
         entry = _find(db, wid, args.get("id"))
         if entry is None or not may(entry, "read"):
             return "No entry with that id that you may read.", None
@@ -255,6 +297,10 @@ def write(db, name: str, workspace_id: str, agent_name: str, owner_email: Option
             fields["title"] = fields["title"].strip() or None
         if all(v is None for v in fields.values()):
             return "Nothing to change: give a title, content, description or folder.", None
+        # Only what the bot may act on gets a folder made for it.
+        if fields["folder"] and not may(entry, "act"):
+            raise knowledge_write.Refused(403, "No access to this knowledge entry")
+        fields["folder"] = _folder(db, wid, owner_email, fields["folder"], create_folder)
         event = knowledge_write.update(db, wid, entry, bot, source=source, may_act=act, **fields)
         return f"Updated \"{entry.title}\": id {entry.id}, @knowledge:{entry.slug}.", event
     except knowledge_write.Refused as r:

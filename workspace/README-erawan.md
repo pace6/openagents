@@ -168,6 +168,13 @@ dots have them over MCP; Pixel Bot and Hermes through `/v1/bot-tools`.
 - A bot edits or deletes what it may act on itself. A bot other people can
   call does not inherit its owner's access, as for reading, so nobody in a
   room can have it change the owner's private entries.
+- A bot puts an entry in a folder that is not there yet with `create_folder`
+  true on `workspace_create_knowledge` or `workspace_update_knowledge`
+  (Pixel Team #67): the folder, and any folder above it, is the same row a
+  person's "New folder" makes (`knowledge_write.make_folder`), so the web and
+  the app show it alike. An existing folder is reused whatever its letter
+  case. It takes the bot's owner being a member of the team (not a viewer or
+  a guest), as the web asks of a person; a bot with no owner makes none.
 - The writes go through `services/knowledge_write.py`, which the REST API
   (`routers/knowledge.py`) uses too: the same size limit, existing folder,
   unique slug, `act` right and refused decision logs. Each emits the
