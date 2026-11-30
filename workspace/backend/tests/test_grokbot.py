@@ -90,7 +90,8 @@ def test_mcp_lists_its_tools_for_the_right_key_only(client, workspace):
                      "workspace_create_knowledge", "workspace_update_knowledge", "workspace_delete_knowledge",
                      "workspace_list_boards", "workspace_list_issues", "workspace_update_issue", "workspace_create_issue",
                      "workspace_read_issue", "workspace_comment_issue",
-                     "workspace_list_rooms", "workspace_post_message"}
+                     "workspace_list_rooms", "workspace_post_message",
+                     "workspace_list_files", "workspace_upload_file", "workspace_manage_files"}
     # A notification has no answer.
     note = client.post("/v1/mcp/grok", headers={grok.KEY_HEADER: key},
                        json={"jsonrpc": "2.0", "method": "notifications/initialized"})
@@ -760,7 +761,12 @@ def test_grok_reads_the_thread_then_looks_at_the_photo_attached(client, workspac
 
 
 def test_a_file_not_attached_to_the_waking_message_is_refused(client, workspace, db, monkeypatch):
+    from app.models import FileRecord
     other = _photo(client, workspace, name="secret.png", size=(10, 10))
+    # Somebody else's private file: neither attached nor the bot's to read in Files (Pixel Team #70).
+    record = db.get(FileRecord, other)
+    record.owner, record.visibility = "human:someone@pace6.tech", "private"
+    db.commit()
     key, ref = _woken_on(client, workspace, db, monkeypatch, {"content": "@grok hi"})
     thread = _call(client, key, "workspace_read_thread", {"reference": ref})["content"][0]["text"]
     assert "workspace_read_file, this same reference" not in thread

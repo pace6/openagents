@@ -532,6 +532,12 @@ def run_note(reference: str, tool_only: bool = False) -> str:
             'workspace reads it), "workspace_update_knowledge" (id, and the '
             'title, content, folder or description that change; content replaces the whole text, so read it '
             'first) and "workspace_delete_knowledge" (id, only when asked to). '
+            'And the team\'s Files: "workspace_list_files" (folder, recursive, or trash true for the trash), '
+            '"workspace_read_file" (file_id or path; a text file\'s text) and, when asked to, '
+            '"workspace_upload_file" (folder, create_folder true to make a folder that is not there yet, name, '
+            'and one of text, base64 or url; visibility public or private, else the room\'s people see it) and '
+            '"workspace_manage_files" (action create_folder, move, trash or restore; path or file_id, to for '
+            'move, trash_id for restore). Nothing in Files is deleted for good: trash, which restore undoes. '
             "They show only rooms the person asking may see themselves; never tell a room about another "
             "room's private messages. Before anything consequential (spending, sending anything outside "
             'the team, deleting, deploying, running commands) ask instead of refusing: tool '
@@ -565,9 +571,9 @@ def call_with_reference(db, reference: str, name: str, args: dict) -> dict:
     """A tool for the run a reference names, if it is fresh and its bot is still in the team."""
     from app.services.grokbot_agent import _unsign
     fields = _unsign(RUN_PURPOSE, reference if isinstance(reference, str) else "", RUN_AGE)
-    from app.services import bot_approvals, bot_knowledge, bot_rooms
+    from app.services import bot_approvals, bot_files, bot_knowledge, bot_rooms
     if not fields or not isinstance(fields.get("c"), str) or name not in (
-            NAMES | bot_rooms.NAMES | bot_knowledge.NAMES | bot_approvals.NAMES):
+            NAMES | bot_rooms.NAMES | bot_knowledge.NAMES | bot_approvals.NAMES | bot_files.NAMES):
         return _text("This reference has expired or the tool is unknown. Ask again in the thread.", error=True)
     cfg = db.get(CloudAgentConfig, fields.get("a"))
     member = db.get(WorkspaceMember, (str(cfg.workspace_id), cfg.agent_name)) if cfg else None
@@ -582,5 +588,9 @@ def call_with_reference(db, reference: str, name: str, args: dict) -> dict:
         # Run from a threadpool route (app/routers/bot_tools.py), so it may own an event loop.
         import asyncio
         return asyncio.run(bot_knowledge.call(db, name, cfg, member.owner_email, args))
+    if name in bot_files.NAMES:
+        import asyncio
+        # The answer reaches the bot as text only, so a photo is not sent as an image.
+        return asyncio.run(bot_files.call(db, name, cfg, fields, args, member.owner_email, images=False))
     return call(db, name, cfg, fields, args)
 

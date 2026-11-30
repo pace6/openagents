@@ -23,9 +23,7 @@ import re
 import uuid
 from datetime import datetime, timezone
 from typing import Optional
-from urllib.parse import quote, urlparse
-
-import httpx
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, Header, Query, UploadFile
 from fastapi.responses import Response
@@ -36,7 +34,7 @@ from sqlalchemy.orm import Session
 from app.config import config
 from app.database import get_db
 from app.file_types import FILTER_GROUPS, KIND_GROUPS, kind_for
-from app.net_security import OUTBOUND_USER_AGENT, UnsafeURLError, safe_fetch
+from app.net_security import OUTBOUND_USER_AGENT
 from app.models import FileRecord, Workspace
 from app.response import ResponseCode, json_response, success_response
 from app.routers.network import (
@@ -56,9 +54,21 @@ from app.services.access_model import (
     resource_for_file,
     resource_meta,
 )
+from app.services import files_write
+from app.services.files_write import (
+    CONFLICT_MODES,
+    KEEP_FILE,
+    Refused,
+    basename as _basename,
+    dirname as _dirname,
+    folder_records as _folder_records,
+    normalize_folder_path as _normalize_folder_path,
+    trash_key as _trash_key,
+    trashed_records as _trashed_records,
+)
 from app.services.visibility import resolve_viewer
 from app.services.personal_files import default_file_folder
-from app.services.public_shares import move_file_links, revoke_file_links
+from app.services.public_shares import revoke_file_links
 from app.storage import get_file_store
 from openagents.core.onm_events import Event
 
@@ -198,45 +208,12 @@ class FolderRenameRequest(BaseModel):
 #
 # Folders are purely logical: there is no folder table, only the path prefix in
 # `FileRecord.filename`. An empty folder is kept alive by a zero-byte `.keep`
-# record, the same convention the UI used to write by hand.
+# record, the same convention the UI used to write by hand. The changes
+# themselves are in services/files_write.py, which the bots' tools share.
 # ---------------------------------------------------------------------------
 
-KEEP_FILE = ".keep"
-
-
-def _basename(path: str) -> str:
-    return path.rsplit("/", 1)[-1]
-
-
-def _dirname(path: str) -> str:
-    """The folder a path lives in — '' for a file at the root."""
-    return path.rsplit("/", 1)[0] if "/" in path else ""
-
-
-def _normalize_folder_path(path: str) -> Optional[str]:
-    """Strip stray slashes and reject anything that could escape the workspace."""
-    cleaned = (path or "").strip().strip("/")
-    if not cleaned:
-        return None
-    segments = cleaned.split("/")
-    for segment in segments:
-        if not segment or segment in (".", "..") or "\\" in segment:
-            return None
-    return "/".join(segments)
-
-
-def _folder_records(db: Session, workspace_id: str, path: str) -> list[FileRecord]:
-    """Every active record inside `path` (at any depth)."""
-    return list(
-        db.execute(
-            select(FileRecord)
-            .where(FileRecord.workspace_id == workspace_id)
-            .where(FileRecord.status == "active")
-            # autoescape: `startswith` compiles to LIKE, where `_` matches any
-            # single character — and "uploaded_files/" is a real folder here.
-            .where(FileRecord.filename.startswith(f"{path}/", autoescape=True))
-        ).scalars().all()
-    )
+def _refused(r: Refused):
+    return json_response(ResponseCode(r.status), r.message, data=r.data)
 
 
 @router.post("/files/folders")
@@ -258,48 +235,19 @@ async def create_folder(
     if not _verify_workspace_access(workspace, x_workspace_token, authorization):
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
 
-    if _folder_records(db, str(workspace.id), path):
-        return json_response(ResponseCode.BAD_REQUEST, f'Folder "{path}" already exists')
-
-    file_id = str(uuid.uuid4())
-    store = get_file_store()
-    loop = asyncio.get_event_loop()
-    try:
-        storage_key = await loop.run_in_executor(
-            None, store.save, str(workspace.id), file_id, KEEP_FILE, b"",
-        )
-    except ValueError as exc:
-        return json_response(ResponseCode.BAD_REQUEST, str(exc))
-
     _viewer = _viewer_for(db, workspace, x_workspace_token, authorization, request.source)
-    db.add(FileRecord(
-        id=file_id,
-        workspace_id=str(workspace.id),
-        filename=f"{path}/{KEEP_FILE}",
-        content_type="text/plain",
-        size=0,
-        storage_key=storage_key,
-        uploaded_by=request.source or "human:user",
-        owner=_owner_for(_viewer, request.source),
-        visibility="public",  # folders are shared structure; files carry their own
-    ))
+    try:
+        event = files_write.make_folder(db, str(workspace.id), path, source=request.source or "human:user",
+                                        owner=_owner_for(_viewer, request.source))
+    except Refused as r:
+        return _refused(r)
 
     # Commit the mutation before emitting: _emit_event only commits on the
     # success path and rolls back on EventRejected, which would silently drop
     # this write while still returning 200. Matches the trash routes.
     db.commit()
 
-    await _emit_event(
-        Event(
-            type="workspace.folder.created",
-            source=request.source or "human:user",
-            target="core",
-            payload={"path": path},
-        ),
-        workspace,
-        db,
-        token=x_workspace_token or workspace.password_hash,
-    )
+    await _emit_event(event, workspace, db, token=x_workspace_token or workspace.password_hash)
 
     return success_response({"path": path})
 
@@ -329,33 +277,19 @@ async def rename_folder(
     if not _verify_workspace_access(workspace, x_workspace_token, authorization):
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
 
-    records = _folder_records(db, str(workspace.id), path)
-    if not records:
-        return json_response(ResponseCode.NOT_FOUND, f'Folder "{path}" not found')
-
-    if _folder_records(db, str(workspace.id), new_path):
-        return json_response(ResponseCode.BAD_REQUEST, f'Folder "{new_path}" already exists')
-
-    for record in records:
-        record.filename = f"{new_path}/{record.filename[len(path) + 1:]}"
+    try:
+        count, event = files_write.rename_folder(db, str(workspace.id), path, new_path,
+                                                 source=request.source or "human:user")
+    except Refused as r:
+        return _refused(r)
 
     # Commit before emitting (see create_folder) so an EventRejected can't
     # silently discard the prefix rewrite while returning 200.
     db.commit()
 
-    await _emit_event(
-        Event(
-            type="workspace.folder.renamed",
-            source=request.source or "human:user",
-            target="core",
-            payload={"path": path, "new_path": new_path, "count": len(records)},
-        ),
-        workspace,
-        db,
-        token=x_workspace_token or workspace.password_hash,
-    )
+    await _emit_event(event, workspace, db, token=x_workspace_token or workspace.password_hash)
 
-    return success_response({"path": new_path, "updated": len(records)})
+    return success_response({"path": new_path, "updated": count})
 
 
 @router.delete("/files/folders")
@@ -637,8 +571,8 @@ async def upload_file_base64(
 # POST /v1/files/from_url — download a URL into workspace storage (for agents)
 # ---------------------------------------------------------------------------
 
-DOWNLOAD_TIMEOUT_SECONDS = 30.0
-# Shared with /v1/fetch — see OUTBOUND_USER_AGENT for why the two must match.
+# Shared with /v1/fetch (and files_write.fetch_url, which sends it) — see
+# OUTBOUND_USER_AGENT for why they must match.
 _DOWNLOAD_UA = OUTBOUND_USER_AGENT
 
 
@@ -658,53 +592,12 @@ async def upload_file_from_url(
     if not _verify_workspace_access(workspace, x_workspace_token, authorization):
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
 
-    parsed = urlparse(body.url)
-
-    # SSRF-safe streamed download: validates the URL (and every redirect hop)
-    # against internal/metadata addresses and caps the body size while reading.
     try:
-        result = await safe_fetch(
-            body.url,
-            max_bytes=config.MAX_FILE_SIZE,
-            timeout=DOWNLOAD_TIMEOUT_SECONDS,
-            headers={"User-Agent": _DOWNLOAD_UA},
-            truncate=False,  # a file download must be complete, not truncated
-        )
-    except UnsafeURLError as e:
-        code = e.code
-        if code == "RESPONSE_TOO_LARGE":
-            return json_response(
-                ResponseCode.BAD_REQUEST,
-                f"File too large. Maximum size: {config.MAX_FILE_SIZE // (1024*1024)}MB",
-                data={"error_code": code},
-            )
-        return json_response(ResponseCode.BAD_REQUEST, str(e), data={"error_code": code})
-    except httpx.HTTPError as e:
-        return json_response(
-            ResponseCode.BAD_REQUEST,
-            f"Download failed: {e}",
-            data={"error_code": "DOWNLOAD_FAILED"},
-        )
+        data, content_type, url_name = await files_write.fetch_url(body.url)
+    except Refused as r:
+        return _refused(r)
 
-    if result.status_code >= 400:
-        return json_response(
-            ResponseCode.BAD_REQUEST,
-            f"Download failed with HTTP {result.status_code}",
-            data={"error_code": "DOWNLOAD_FAILED", "status": result.status_code},
-        )
-
-    data = result.content
-    content_type = result.content_type or "application/octet-stream"
-    if content_type.startswith("text/html"):
-        # An HTML response means the URL is a web page, not a file — saving
-        # it as an "image" would just produce a broken attachment.
-        return json_response(
-            ResponseCode.BAD_REQUEST,
-            "URL returned a web page, not a downloadable file",
-            data={"error_code": "NOT_A_FILE", "hint": "Use the page's direct image/file URL."},
-        )
-
-    filename = body.filename or (parsed.path.rsplit("/", 1)[-1] or "download")
+    filename = body.filename or url_name
     _viewer = _viewer_for(db, workspace, x_workspace_token, authorization, body.source)
     organized_filename = _organize_filename(filename, content_type, default_file_folder(db, workspace.id, _viewer, body.channel_name))
 
@@ -776,46 +669,6 @@ async def upload_file_from_url(
 # and the old behaviour stays exactly as agents rely on it.
 # ---------------------------------------------------------------------------
 
-CONFLICT_MODES = ("rename", "replace", "error")
-
-
-def _sanitize_upload_name(raw: str) -> Optional[str]:
-    """
-    A safe leaf name, or None if there isn't one.
-
-    Browsers send bare names, but a client can send anything — the folder comes
-    from `path`, so any directory part here is dropped rather than trusted.
-    """
-    name = (raw or "").replace("\\", "/").rsplit("/", 1)[-1]
-    name = "".join(ch for ch in name if ch.isprintable()).strip()
-    if not name or name in (".", "..") or name == KEEP_FILE:
-        return None
-    return name
-
-
-def _next_free_name(taken: set[str], folder: str, name: str) -> str:
-    """`report.pdf` → `report (2).pdf` → `report (3).pdf`, the way Finder does."""
-    def full(leaf: str) -> str:
-        return f"{folder}/{leaf}" if folder else leaf
-
-    if full(name) not in taken:
-        return full(name)
-
-    stem, dot, ext = name.rpartition(".")
-    if not stem:
-        # A dotfile like ".env" has no stem — suffix the whole name instead of
-        # producing " (2).env".
-        stem, dot, ext = name, "", ""
-    suffix = f".{ext}" if dot else ""
-
-    counter = 2
-    while True:
-        candidate = full(f"{stem} ({counter}){suffix}")
-        if candidate not in taken:
-            return candidate
-        counter += 1
-
-
 @router.post("/files/upload")
 async def upload_files_to_folder(
     files: list[UploadFile] = File(..., description="One or more files"),
@@ -869,18 +722,14 @@ async def upload_files_to_folder(
 
     # Names already in use, plus the ones this request hands out — two files
     # named report.pdf in one drop must not both become report.pdf.
-    taken = set(db.execute(
-        select(FileRecord.filename)
-        .where(FileRecord.workspace_id == str(workspace.id))
-        .where(FileRecord.status == "active")
-    ).scalars().all())
+    taken = files_write.active_names(db, str(workspace.id))
 
     uploaded: list[dict] = []
     skipped: list[dict] = []
     pending_events: list[Event] = []
 
     for upload in files:
-        name = _sanitize_upload_name(upload.filename or "")
+        name = files_write.sanitize_upload_name(upload.filename or "")
         if not name:
             skipped.append({"filename": upload.filename, "reason": "invalid_name"})
             continue
@@ -894,26 +743,12 @@ async def upload_files_to_folder(
             })
             continue
 
-        target = f"{folder}/{name}" if folder else name
-        replaced = False
-        replaced_ids: list[str] = []
-
-        if target in taken:
-            if on_conflict == "error":
-                skipped.append({"filename": name, "reason": "exists"})
-                continue
-            if on_conflict == "rename":
-                target = _next_free_name(taken, folder or "", name)
-            else:
-                for old in db.execute(
-                    select(FileRecord)
-                    .where(FileRecord.workspace_id == str(workspace.id))
-                    .where(FileRecord.filename == target)
-                    .where(FileRecord.status == "active")
-                ).scalars().all():
-                    old.status = "deleted"
-                    replaced_ids.append(old.id)
-                replaced = True
+        replaced = on_conflict == "replace" and (f"{folder}/{name}" if folder else name) in taken
+        try:
+            target, replaced_ids = files_write.upload_target(db, str(workspace.id), folder, name, on_conflict, taken)
+        except Refused:
+            skipped.append({"filename": name, "reason": "exists"})
+            continue
 
         content_type = upload.content_type or "application/octet-stream"
         file_id = str(uuid.uuid4())
@@ -925,38 +760,16 @@ async def upload_files_to_folder(
             skipped.append({"filename": name, "reason": "storage_error", "detail": str(exc)})
             continue
 
-        record = FileRecord(
-            id=file_id,
-            workspace_id=str(workspace.id),
-            filename=target,
-            content_type=content_type,
-            size=len(data),
-            storage_key=storage_key,
-            uploaded_by=uploaded_by,
-            channel_name=channel_name,
-            owner=_owner,
-            visibility=_vis,
-        )
-        db.add(record)
-        db.flush()
-        # Its public link (a snapshot) follows the file to the new upload.
-        move_file_links(db, replaced_ids, file_id)
-        taken.add(target)
-
         # Same event as POST /files — existing listeners shouldn't have to
         # learn about a second upload route. They're emitted after the commit
         # below: a rejected event must not cost the user their upload.
-        pending_events.append(Event(
-            type="workspace.file.uploaded",
-            source=uploaded_by,
-            target=f"channel/{channel_name}" if channel_name else "core",
-            payload={
-                "file_id": file_id,
-                "filename": target,
-                "content_type": content_type,
-                "size": len(data),
-            },
-        ))
+        record, event = files_write.add_file(
+            db, str(workspace.id), file_id, target, data, content_type, storage_key,
+            uploaded_by=uploaded_by, owner=_owner, visibility=_vis, channel_name=channel_name,
+            replaced_ids=replaced_ids,
+        )
+        taken.add(target)
+        pending_events.append(event)
 
         kind = kind_for(target, content_type)
         payload = _file_payload(record, _basename(target), kind, KIND_GROUPS[kind],
@@ -1016,64 +829,7 @@ class TrashActionRequest(BaseModel):
     source: Optional[str] = "human:user"
 
 
-#: Files listed inline on a trash entry before it just reports a count.
-TRASH_PREVIEW_FILES = 10
-
-
-def _trash_key(record: FileRecord) -> str:
-    """The entry a deleted record belongs to — its own id if it predates trash."""
-    return record.trash_id or record.id
-
-
-def _trashed_records(db: Session, workspace_id: str) -> list[FileRecord]:
-    return list(db.execute(
-        select(FileRecord)
-        .where(FileRecord.workspace_id == workspace_id)
-        .where(FileRecord.status == "deleted")
-    ).scalars().all())
-
-
-def _trash_entries(records: list[FileRecord]) -> list[dict]:
-    """Group deleted records into the entries a user recognises."""
-    grouped: dict[str, list[FileRecord]] = {}
-    for record in records:
-        grouped.setdefault(_trash_key(record), []).append(record)
-
-    entries = []
-    for trash_id, group in grouped.items():
-        first = group[0]
-        # A folder delete tags every record with the folder it came from; a
-        # file delete tags it with the file itself. Untagged (pre-trash)
-        # records are single files by construction.
-        path = first.trash_path or first.filename
-        is_folder = len(group) > 1 or path != first.filename
-        files = [f for f in group if _basename(f.filename) != KEEP_FILE]
-        deleted_at = max((r.deleted_at for r in group if r.deleted_at), default=None)
-
-        entries.append({
-            "trash_id": trash_id,
-            "kind": "folder" if is_folder else "file",
-            "path": path,
-            "name": _basename(path),
-            "deleted_at": deleted_at.isoformat() if deleted_at else None,
-            "file_count": len(files),
-            "size": sum(f.size or 0 for f in files),
-            "files": [
-                {
-                    "id": f.id,
-                    "filename": f.filename,
-                    "name": _basename(f.filename),
-                    "size": f.size,
-                    "content_type": f.content_type,
-                    "kind": kind_for(f.filename, f.content_type),
-                }
-                for f in sorted(files, key=lambda f: f.filename)[:TRASH_PREVIEW_FILES]
-            ],
-        })
-
-    # Newest first; entries with no timestamp (pre-trash deletes) sort last.
-    entries.sort(key=lambda e: (e["deleted_at"] is not None, e["deleted_at"] or ""), reverse=True)
-    return entries
+_trash_entries = files_write.trash_entries
 
 
 @router.post("/files/trash")
@@ -1101,65 +857,9 @@ async def move_to_trash(
     if not _verify_workspace_access(workspace, x_workspace_token, authorization):
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
 
-    source = request.source or "human:user"
-    now = datetime.now(timezone.utc)
-    entries: list[dict] = []
-    not_found: list[str] = []
-    pending_events: list[Event] = []
-
-    def _trash(records: list[FileRecord], path: str, kind: str) -> None:
-        trash_id = str(uuid.uuid4())
-        for record in records:
-            record.status = "deleted"
-            record.deleted_at = now
-            record.trash_id = trash_id
-            record.trash_path = path
-        revoke_file_links(db, [r.id for r in records])
-        counted = [r for r in records if _basename(r.filename) != KEEP_FILE]
-        entries.append({
-            "trash_id": trash_id,
-            "kind": kind,
-            "path": path,
-            "name": _basename(path),
-            "file_count": len(counted),
-            "size": sum(r.size or 0 for r in counted),
-        })
-
-    for file_id in request.file_ids or []:
-        record = db.execute(
-            select(FileRecord)
-            .where(FileRecord.id == file_id)
-            .where(FileRecord.workspace_id == str(workspace.id))
-            .where(FileRecord.status == "active")
-        ).scalar_one_or_none()
-        if not record:
-            not_found.append(file_id)
-            continue
-        _trash([record], record.filename, "file")
-        pending_events.append(Event(
-            type="workspace.file.deleted",
-            source=source,
-            target="core",
-            payload={"file_id": record.id, "filename": record.filename},
-        ))
-
-    for raw_path in request.paths or []:
-        folder = _normalize_folder_path(raw_path)
-        if not folder:
-            not_found.append(raw_path)
-            continue
-        records = _folder_records(db, str(workspace.id), folder)
-        records = [r for r in records if r.status == "active"]
-        if not records:
-            not_found.append(raw_path)
-            continue
-        _trash(records, folder, "folder")
-        pending_events.append(Event(
-            type="workspace.folder.deleted",
-            source=source,
-            target="core",
-            payload={"path": folder, "count": len(records)},
-        ))
+    entries, not_found, pending_events = files_write.trash(
+        db, str(workspace.id), file_ids=request.file_ids or [], paths=request.paths or [],
+        source=request.source or "human:user")
 
     db.commit()
 
@@ -1234,67 +934,21 @@ async def restore_from_trash(
     if not request.all and not request.trash_ids:
         return json_response(ResponseCode.BAD_REQUEST, "Pass trash_ids or all=true")
 
-    wanted = None if request.all else set(request.trash_ids or [])
-    records = [
-        r for r in _trashed_records(db, str(workspace.id))
-        if wanted is None or _trash_key(r) in wanted
-    ]
-    if not records:
-        return success_response({"entries": [], "restored_count": 0, "not_found": list(wanted or [])})
-
-    taken = set(db.execute(
-        select(FileRecord.filename)
-        .where(FileRecord.workspace_id == str(workspace.id))
-        .where(FileRecord.status == "active")
-    ).scalars().all())
-
-    grouped: dict[str, list[FileRecord]] = {}
-    for record in records:
-        grouped.setdefault(_trash_key(record), []).append(record)
-
-    entries = []
-    for trash_id, group in grouped.items():
-        renamed = 0
-        for record in group:
-            target = record.filename
-            if target in taken:
-                target = _next_free_name(taken, _dirname(record.filename), _basename(record.filename))
-                renamed += 1
-            record.filename = target
-            record.status = "active"
-            record.deleted_at = None
-            record.trash_id = None
-            record.trash_path = None
-            taken.add(target)
-
-        counted = [r for r in group if _basename(r.filename) != KEEP_FILE]
-        entries.append({
-            "trash_id": trash_id,
-            "file_count": len(counted),
-            "renamed_count": renamed,
-            "files": [{"id": r.id, "filename": r.filename} for r in counted],
-        })
+    entries, not_found, events = files_write.restore(
+        db, str(workspace.id), trash_ids=None if request.all else (request.trash_ids or []),
+        source=request.source or "human:user")
+    if not entries:
+        return success_response({"entries": [], "restored_count": 0, "not_found": not_found})
 
     db.commit()
 
-    found = set(grouped)
-    for entry in entries:
-        await _emit_event(
-            Event(
-                type="workspace.file.restored",
-                source=request.source or "human:user",
-                target="core",
-                payload={"trash_id": entry["trash_id"], "count": entry["file_count"]},
-            ),
-            workspace,
-            db,
-            token=x_workspace_token or workspace.password_hash,
-        )
+    for event in events:
+        await _emit_event(event, workspace, db, token=x_workspace_token or workspace.password_hash)
 
     return success_response({
         "entries": entries,
         "restored_count": sum(e["file_count"] for e in entries),
-        "not_found": sorted((wanted or set()) - found),
+        "not_found": not_found,
     })
 
 

@@ -205,6 +205,48 @@ founder settled how they behave on 2026-11-30.
   like a deleted one used to fail with a 500.
 - Bots have no folder tools; they change folders only through entries.
 
+## A bot and the team's Files
+
+Pixel Team #70. Every bot the Workspace serves tools to (Grok Bots, dots and
+Claude Code over MCP; Pixel Bot and Hermes through `/v1/bot-tools`) works in
+Files (`services/bot_files.py`) with four tools:
+
+- `workspace_list_files`: the folders and files in one folder (or the top
+  level), every file under it with `recursive`, or the trash with `trash`
+  true (each entry's `trash_id`).
+- `workspace_read_file`: as before for a file attached to the waking
+  message (the sender's rights), and now any file in Files by `file_id` or
+  `path` (the bot's rights). Through `/v1/bot-tools` a photo is not sent:
+  that answer is text only.
+- `workspace_upload_file`: one of `text`, `base64` or `url` into `folder`
+  under `name`. A folder Files does not have is refused unless
+  `create_folder` is true; an existing one is found whatever its letter case.
+  A taken name gets "(2)", never overwritten. The file is the bot's
+  (`openagents:<bot>`); `visibility` public or private, else it follows the
+  room the bot was asked in, as a file a person puts into a thread does.
+- `workspace_manage_files` with `action`: `create_folder`, `move` (a file or
+  a folder, by `path` or `file_id`, `to` its new path: rename or move),
+  `trash` and `restore` (`trash_id`). No purge: nothing a bot does deletes
+  for good.
+
+One tool for the four organising actions rather than four tools: they take
+the same arguments, and every tool listed costs every bot's context on every
+run. Read and upload stay apart because their arguments and answers differ.
+
+The changes go through `services/files_write.py`, which `routers/files.py`
+uses too: the same size limit (`MAX_FILE_SIZE`), safe names, the URL
+download's checks (no internal address, no web page), the "(2)" rule and the
+trash. Who may: the bot's rights in the access model, which include its
+owner's unless other people may call the bot (as for the knowledge base).
+It changes Files only while its owner is in the team, any role, since the
+web asks a person no more to upload, make a folder or use the trash; and it
+moves, trashes or restores only records it may act on (a folder: every
+record in it), the right deleting one file takes on the web.
+
+The web's own folder rename, trash and restore routes check only that the
+caller may open the workspace, not `act` on each record; the bots' path adds
+that check and the web is unchanged.
+
 ## A room's instructions for a bot
 
 A room's settings can give each bot in it instructions of its own
@@ -300,8 +342,10 @@ Grok Bots and ChatGPT dots, which reach us over MCP, have the tool
 `workspace_read_file` (`services/bot_files.py`): `workspace_read_thread`
 lists the waking message's files (the same ones, by the same rules) with a
 `file_id`, and the tool returns a photo as an MCP image (made at most 1600 px
-on its longest side) and a text file as text. It opens only those files. A
-plugin added before the tool existed has to refresh its tools to get it;
+on its longest side) and a text file as text. Of the attached files it
+opens only those; other files it opens in Files with its own rights (A bot and the team's
+Files, above).
+A plugin added before the tool existed has to refresh its tools to get it;
 the thread says so to the bot.
 
 ## What only the bot reads

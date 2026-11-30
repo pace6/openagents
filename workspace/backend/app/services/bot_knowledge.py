@@ -147,15 +147,17 @@ def _content(entry: KnowledgeEntry) -> str:
         return ""
 
 
-def _bot(db, workspace_id: str, agent_name: str, owner_email: Optional[str]):
-    """(the bot as a principal, a check `entry, right -> may it`), with the narrowing above."""
+def _bot(db, workspace_id: str, agent_name: str, owner_email: Optional[str], resource_for=resource_for_knowledge):
+    """(the bot as a principal, a check `entry, right -> may it`), with the narrowing above.
+
+    `resource_for` makes the check for another kind of thing (bot_files: a file in Files)."""
     wid = str(workspace_id)
     bot = Principal("agent", agent_name=agent_name, owner_email=(owner_email or "").strip().lower() or None, workspace_id=wid)
     usable = agent_usable_by(db, wid, [agent_name]).get(agent_name) or {}
     shared = bool(usable.get("everyone") or usable.get("groups") or usable.get("people") or usable.get("agents"))
 
-    def may(entry: KnowledgeEntry, right: str) -> bool:
-        why = explain(db, bot, resource_for_knowledge(entry), right, wid)
+    def may(entry, right: str) -> bool:
+        why = explain(db, bot, resource_for(entry), right, wid)
         return why.allowed and not (shared and why.reason == "inherited_from_owner")
 
     return bot, may

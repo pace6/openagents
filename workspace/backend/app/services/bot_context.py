@@ -19,7 +19,6 @@ from typing import Optional
 from sqlalchemy import select
 
 NEEDS_ROOM = {"workspace_read_thread", "workspace_post_reply", "workspace_request_approval"}
-NEEDS_MESSAGE = {"workspace_read_file"}
 
 _STALE = ("This reference is not yours or has expired. Call again without it: name yourself (bot) "
           "and the room, or the message you answer.")
@@ -90,8 +89,7 @@ def resolve(db, link, provider: str, name: str, args: dict, by_reference) -> tup
         if channel is None:
             return None, problem
         fields["c"] = f"channel/{channel.name}"
-    if name in NEEDS_MESSAGE and not fields.get("e"):
-        return None, "Name the message (its id) whose file you open, or pass the wake's reference."
+    # workspace_read_file without a message opens files in Files only.
     if name in NEEDS_ROOM and not fields["c"]:
         return None, "Name the room, or the message you answer, or pass the wake's reference."
     touch_contact(db, cfg)
