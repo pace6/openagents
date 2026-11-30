@@ -367,9 +367,10 @@ _EVENTS = [{
 }]
 
 # The team's knowledge base (app/services/bot_knowledge.py), rooms, approvals, issues and posts.
-from app.services import bot_approvals, bot_files, bot_issues, bot_knowledge, bot_post, bot_rooms  # noqa: E402
+from app.services import bot_approvals, bot_context, bot_files, bot_issues, bot_knowledge, bot_post, bot_rooms  # noqa: E402
 
-_TOOLS = _TOOLS + bot_files.TOOLS + bot_rooms.TOOLS + bot_approvals.TOOLS + bot_knowledge.TOOLS + bot_issues.TOOLS + bot_post.TOOLS
+_TOOLS = bot_context.unbound(
+    _TOOLS + bot_files.TOOLS + bot_rooms.TOOLS + bot_approvals.TOOLS + bot_knowledge.TOOLS + bot_issues.TOOLS + bot_post.TOOLS)
 
 _INSTRUCTIONS = (
     "Erawan Workspace is a team's chat room. Subscribe to message.created with your @name in the "
@@ -377,7 +378,9 @@ _INSTRUCTIONS = (
     "workspace_read_thread, then workspace_post_reply once with the same reference. Kind \"verify\": "
     "workspace_ack with the challenge. Files attached to the message: workspace_read_file with a "
     "file_id workspace_read_thread lists. When the message needs what the team wrote down, "
-    "workspace_search_knowledge and workspace_read_knowledge with the same reference; asked to write something down for the team, workspace_create_knowledge, or workspace_update_knowledge for an entry that already covers it (workspace_delete_knowledge only when asked to delete one). Asked to file work, workspace_create_issue (workspace_list_boards for the boards); asked what issues there are, workspace_list_issues; asked to close, move, reassign or rename one or to rewrite its description, workspace_update_issue; asked to add to one or note something on it, workspace_comment_issue (workspace_read_issue reads one in full). Asked to post something new in a room (not an answer to an event), workspace_post_message (workspace_list_rooms for your rooms)."
+    "workspace_search_knowledge and workspace_read_knowledge with the same reference; asked to write something down for the team, workspace_create_knowledge, or workspace_update_knowledge for an entry that already covers it (workspace_delete_knowledge only when asked to delete one). Asked to file work, workspace_create_issue (workspace_list_boards for the boards); asked what issues there are, workspace_list_issues; asked to close, move, reassign or rename one or to rewrite its description, workspace_update_issue; asked to add to one or note something on it, workspace_comment_issue (workspace_read_issue reads one in full). Asked to post something new in a room (not an answer to an event), workspace_post_message (workspace_list_rooms for your rooms). "
+    "Working without an event (on your own, or when a reference has expired), the same tools take your @name "
+    "(bot) and a room, or a message id from workspace_read_room, instead of a reference."
 )
 
 _VERSION_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -413,41 +416,13 @@ async def handle_mcp_message(db, link: Link, message) -> Optional[dict]:
     if method == "tools/call":
         name = params.get("name")
         args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-        if name == "workspace_read_thread":
-            found = _reference(db, link, args.get("reference"))
-            return _rpc_result(msg_id, _tool_text(grok.thread_text(db, *found)) if found
-                               else _tool_text(grok._STALE, error=True))
-        if name == "workspace_post_reply":
-            found = _reference(db, link, args.get("reference"))
-            return _rpc_result(msg_id, await grok.post_text(db, *found, args.get("text")) if found
-                               else _tool_text(grok._STALE, error=True))
         if name == "workspace_ack":
             return _rpc_result(msg_id, _ack(db, link, args.get("challenge")))
-        if name in bot_issues.NAMES:
-            found = _reference(db, link, args.get("reference"))
+        if name in grok.CONTEXT_TOOLS:
+            found, problem = bot_context.resolve(db, link, DOTS_PROVIDER, name, args, _reference)
             if not found:
-                return _rpc_result(msg_id, _tool_text(grok._STALE, error=True))
-            return _rpc_result(msg_id, bot_issues.call(db, name, found[0], found[1], args))
-        if name in bot_files.NAMES:
-            found = _reference(db, link, args.get("reference"))
-            if not found:
-                return _rpc_result(msg_id, _tool_text(grok._STALE, error=True))
-            return _rpc_result(msg_id, bot_files.call(db, name, found[0], found[1], args))
-        if name in bot_rooms.NAMES:
-            found = _reference(db, link, args.get("reference"))
-            if not found:
-                return _rpc_result(msg_id, _tool_text(grok._STALE, error=True))
-            return _rpc_result(msg_id, bot_rooms.call(db, name, found[0], found[1], args))
-        if name in bot_approvals.NAMES:
-            found = _reference(db, link, args.get("reference"))
-            if not found:
-                return _rpc_result(msg_id, _tool_text(grok._STALE, error=True))
-            return _rpc_result(msg_id, bot_approvals.call(db, name, found[0], found[1], args))
-        if name in bot_knowledge.NAMES:
-            found = _reference(db, link, args.get("reference"))
-            if not found:
-                return _rpc_result(msg_id, _tool_text(grok._STALE, error=True))
-            return _rpc_result(msg_id, await bot_knowledge.call(db, name, found[0], link.owner, args))
+                return _rpc_result(msg_id, _tool_text(problem, error=True))
+            return _rpc_result(msg_id, await grok.call_tool(db, name, *found, link.owner, args))
         if name in bot_post.NAMES:
             return _rpc_result(msg_id, await bot_post.call(db, name, link, DOTS_PROVIDER, args))
         return _rpc_error(msg_id, -32602, f"Unknown tool: {name}")

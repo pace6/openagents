@@ -440,6 +440,58 @@ def test_with_two_dots_the_post_names_which(client, workspace, db):
     assert other["isError"] is True
 
 
+# ── Working without a wake's reference (Pixel Team #44) ───────────────────────
+
+def test_no_tool_needs_a_reference(client, workspace):
+    _add_dot(client, workspace)
+    tools = _mcp(client, _key(_setup(client, workspace)), "tools/list").json()["result"]["tools"]
+    assert all("reference" not in (t["inputSchema"].get("required") or []) for t in tools)
+    assert "bot" in next(t for t in tools if t["name"] == "workspace_read_room")["inputSchema"]["properties"]
+
+
+def test_without_a_reference_a_dot_reads_its_room_and_answers_a_message(client, workspace, db, monkeypatch):
+    from unittest.mock import Mock
+
+    from app.services import cloud_agent
+
+    monkeypatch.setattr(cloud_agent._cloud_executor, "submit", Mock())
+    _add_dot(client, workspace)
+    key = _key(_setup(client, workspace))
+    _room(db, workspace, bots=("dot",))
+    event = _trigger(db, workspace, content="Who takes the marketing follow-up?")
+
+    room = _call(client, key, "workspace_read_room", {"bot": "dot", "room": "general"})
+    assert room["isError"] is False
+    assert "marketing follow-up" in room["content"][0]["text"] and event["id"] in room["content"][0]["text"]
+    assert _call(client, key, "workspace_search_knowledge", {"bot": "dot", "query": "marketing"})["isError"] is False
+
+    thread = _call(client, key, "workspace_read_thread", {"bot": "dot", "message": event["id"]})
+    text = thread["content"][0]["text"]
+    assert thread["isError"] is False and "The message addressed to you" in text and f'message "{event["id"]}"' in text
+    posted = _call(client, key, "workspace_post_reply", {"bot": "dot", "message": event["id"], "text": "I do."})
+    assert posted["isError"] is False
+    (reply,) = _posts(db)
+    assert (reply.metadata_ or {}).get("in_reply_to") == event["id"]
+
+    unplaced = _call(client, key, "workspace_post_reply", {"bot": "dot", "text": "where?"})
+    assert unplaced["isError"] is True and "Name the room" in unplaced["content"][0]["text"]
+
+
+def test_without_a_reference_a_dot_stays_in_its_own_rooms(client, workspace, db):
+    _add_dot(client, workspace)
+    key = _key(_setup(client, workspace))
+    _room(db, workspace, name="secret", title="Board", bots=())
+    event = _trigger(db, workspace, target="channel/secret")
+    for tool, args in (("workspace_read_thread", {"message": event["id"]}),
+                       ("workspace_read_room", {"room": "Board"}),
+                       ("workspace_post_reply", {"room": "Board", "text": "hi"})):
+        refused = _call(client, key, tool, args)
+        assert refused["isError"] is True, tool
+    stale = _call(client, key, "workspace_read_room", {"reference": "forged", "room": "Board"})
+    assert stale["isError"] is True and "Call again without it" in stale["content"][0]["text"]
+    assert _posts(db, target="channel/secret") == []
+
+
 def test_a_dot_has_the_file_tool_and_it_holds_to_the_reference(client, workspace):
     """Pixel Team #30: dots open a waking message's photos with workspace_read_file."""
     _add_dot(client, workspace)

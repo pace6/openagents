@@ -416,9 +416,14 @@ _TOOLS = [
 ]
 
 # The team's knowledge base (app/services/bot_knowledge.py), rooms, approvals, issues and posts.
-from app.services import bot_approvals, bot_files, bot_issues, bot_knowledge, bot_post, bot_rooms  # noqa: E402
+from app.services import bot_approvals, bot_context, bot_files, bot_issues, bot_knowledge, bot_post, bot_rooms  # noqa: E402
 
-_TOOLS = _TOOLS + bot_files.TOOLS + bot_rooms.TOOLS + bot_approvals.TOOLS + bot_knowledge.TOOLS + bot_issues.TOOLS + bot_post.TOOLS
+_TOOLS = bot_context.unbound(
+    _TOOLS + bot_files.TOOLS + bot_rooms.TOOLS + bot_approvals.TOOLS + bot_knowledge.TOOLS + bot_issues.TOOLS + bot_post.TOOLS)
+
+# The tools that act for a bot in a room: by a wake's reference, or by the bot's name (bot_context).
+CONTEXT_TOOLS = ({"workspace_read_thread", "workspace_post_reply"} | bot_files.NAMES | bot_rooms.NAMES
+                 | bot_approvals.NAMES | bot_knowledge.NAMES | bot_issues.NAMES)
 
 _INSTRUCTIONS = (
     "Erawan Workspace is a team's chat room. A routine wakes you with a JSON payload "
@@ -426,7 +431,9 @@ _INSTRUCTIONS = (
     "\"message\": workspace_read_thread, then workspace_post_reply once with the same reference. "
     "For kind \"verify\": workspace_ack with the challenge. Files attached to the message: workspace_read_file "
     "with a file_id workspace_read_thread lists. When the message needs what the team "
-    "wrote down, workspace_search_knowledge and workspace_read_knowledge with the same reference; asked to write something down for the team, workspace_create_knowledge, or workspace_update_knowledge for an entry that already covers it (workspace_delete_knowledge only when asked to delete one). Asked to file work, workspace_create_issue (workspace_list_boards for the boards); asked what issues there are, workspace_list_issues; asked to close, move, reassign or rename one or to rewrite its description, workspace_update_issue; asked to add to one or note something on it, workspace_comment_issue (workspace_read_issue reads one in full). Asked to post something new in a room (not an answer to a wake), workspace_post_message (workspace_list_rooms for your rooms)."
+    "wrote down, workspace_search_knowledge and workspace_read_knowledge with the same reference; asked to write something down for the team, workspace_create_knowledge, or workspace_update_knowledge for an entry that already covers it (workspace_delete_knowledge only when asked to delete one). Asked to file work, workspace_create_issue (workspace_list_boards for the boards); asked what issues there are, workspace_list_issues; asked to close, move, reassign or rename one or to rewrite its description, workspace_update_issue; asked to add to one or note something on it, workspace_comment_issue (workspace_read_issue reads one in full). Asked to post something new in a room (not an answer to a wake), workspace_post_message (workspace_list_rooms for your rooms). "
+    "Working without a wake (on your own, or when a reference has expired), the same tools take your @name "
+    "(bot) and a room, or a message id from workspace_read_room, instead of a reference."
 )
 
 _PROTOCOL_VERSION = "2025-06-18"
@@ -471,41 +478,34 @@ async def handle_mcp_message(db, link: Link, message) -> Optional[dict]:
         name = params.get("name") if isinstance(params, dict) else None
         args = params.get("arguments") if isinstance(params, dict) else None
         args = args if isinstance(args, dict) else {}
-        if name == "workspace_read_thread":
-            return _rpc_result(msg_id, _read_thread(db, link, args.get("reference")))
-        if name == "workspace_post_reply":
-            return _rpc_result(msg_id, await _post_reply(db, link, args.get("reference"), args.get("text")))
         if name == "workspace_ack":
             return _rpc_result(msg_id, _ack(db, link, args.get("challenge")))
-        if name in bot_issues.NAMES:
-            found = _reference(db, link, args.get("reference"))
-            if not found:
-                return _rpc_result(msg_id, _tool_text(_STALE, error=True))
-            return _rpc_result(msg_id, bot_issues.call(db, name, found[0], found[1], args))
-        if name in bot_files.NAMES:
-            found = _reference(db, link, args.get("reference"))
-            if not found:
-                return _rpc_result(msg_id, _tool_text(_STALE, error=True))
-            return _rpc_result(msg_id, bot_files.call(db, name, found[0], found[1], args))
-        if name in bot_rooms.NAMES:
-            found = _reference(db, link, args.get("reference"))
-            if not found:
-                return _rpc_result(msg_id, _tool_text(_STALE, error=True))
-            return _rpc_result(msg_id, bot_rooms.call(db, name, found[0], found[1], args))
-        if name in bot_approvals.NAMES:
-            found = _reference(db, link, args.get("reference"))
-            if not found:
-                return _rpc_result(msg_id, _tool_text(_STALE, error=True))
-            return _rpc_result(msg_id, bot_approvals.call(db, name, found[0], found[1], args))
-        if name in bot_knowledge.NAMES:
-            found = _reference(db, link, args.get("reference"))
-            if not found:
-                return _rpc_result(msg_id, _tool_text(_STALE, error=True))
-            return _rpc_result(msg_id, await bot_knowledge.call(db, name, found[0], link.owner, args))
         if name in bot_post.NAMES:
             return _rpc_result(msg_id, await bot_post.call(db, name, link, GROKBOT_PROVIDER, args))
+        if name in CONTEXT_TOOLS:
+            found, problem = bot_context.resolve(db, link, GROKBOT_PROVIDER, name, args, _reference)
+            if not found:
+                return _rpc_result(msg_id, _tool_text(problem, error=True))
+            return _rpc_result(msg_id, await call_tool(db, name, *found, link.owner, args))
         return _rpc_error(msg_id, -32602, f"Unknown tool: {name}")
     return _rpc_error(msg_id, -32601, f"Method not found: {method}")
+
+
+async def call_tool(db, name: str, cfg, fields: dict, owner: str, args: dict) -> dict:
+    """One of CONTEXT_TOOLS for the bot ``cfg`` in the room and message ``fields`` name (Grok Bot, ChatGPT dots)."""
+    if name == "workspace_read_thread":
+        return _tool_text(thread_text(db, cfg, fields))
+    if name == "workspace_post_reply":
+        return await post_text(db, cfg, fields, args.get("text"))
+    if name in bot_issues.NAMES:
+        return bot_issues.call(db, name, cfg, fields, args)
+    if name in bot_files.NAMES:
+        return bot_files.call(db, name, cfg, fields, args)
+    if name in bot_rooms.NAMES:
+        return bot_rooms.call(db, name, cfg, fields, args)
+    if name in bot_approvals.NAMES:
+        return bot_approvals.call(db, name, cfg, fields, args)
+    return await bot_knowledge.call(db, name, cfg, owner, args)
 
 
 def _reference(db, link: Link, reference):
@@ -518,16 +518,6 @@ def _reference(db, link: Link, reference):
         return None
     touch_contact(db, cfg)
     return cfg, fields
-
-
-_STALE = "This reference is not yours or has expired. Wait for the next wake."
-
-
-def _read_thread(db, link: Link, reference) -> dict:
-    found = _reference(db, link, reference)
-    if not found:
-        return _tool_text(_STALE, error=True)
-    return _tool_text(thread_text(db, *found))
 
 
 def thread_text(db, cfg, fields: dict) -> str:
@@ -583,11 +573,12 @@ def thread_text(db, cfg, fields: dict) -> str:
             text += "\n\n" + files
     # The tools a plugin lists are fixed when it is added: one added before the
     # issue tools came has none, and the bot should say why, not that it cannot.
-    text += ("\n\nAsked to file work as an issue: workspace_create_issue with this same reference "
+    same = pass_back(cfg, fields)
+    text += (f"\n\nAsked to file work as an issue: workspace_create_issue with {same} "
              "(workspace_list_boards names the boards). If your tools have no workspace_create_issue, "
              "say that your owner has to refresh the plugin's tools (or add it again), so you get it.")
-    text += ("\n\nIf a reply helps, post it with workspace_post_reply and this same reference; otherwise post "
-             "nothing." if reaction else "\n\nAnswer with workspace_post_reply and this same reference.")
+    text += (f"\n\nIf a reply helps, post it with workspace_post_reply and {same}; otherwise post "
+             "nothing." if reaction else f"\n\nAnswer with workspace_post_reply and {same}.")
     # The run's own last message is what the owner sees of it (a Grok routine's
     # notification, the dot's chat): it must not carry the room's members, the
     # knowledge base or these instructions (Pixel Team issue #11).
@@ -597,11 +588,12 @@ def thread_text(db, cfg, fields: dict) -> str:
     return text
 
 
-async def _post_reply(db, link: Link, reference, text) -> dict:
-    found = _reference(db, link, reference)
-    if not found:
-        return _tool_text(_STALE, error=True)
-    return await post_text(db, *found, text)
+def pass_back(cfg, fields: dict) -> str:
+    """What the bot passes to its next tool call for the same room and message."""
+    if not fields.get("free"):
+        return "this same reference"
+    said = f'message "{fields["e"]}"' if fields.get("e") else f'room "{fields["c"].removeprefix("channel/")}"'
+    return f'bot "{cfg.agent_name}" and {said}'
 
 
 async def post_text(db, cfg, fields: dict, text) -> dict:
