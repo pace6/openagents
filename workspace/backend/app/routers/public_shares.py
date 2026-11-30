@@ -380,7 +380,7 @@ def public_share_view(token: str, request: Request, db: Session = Depends(get_db
     data = _read(link.storage_key) if share_viewer.renders_from_bytes(link) else None
     if share_viewer.renders_from_bytes(link) and data is None:
         return _html(share_viewer.error_page("", lang), 404)
-    fmt = (lambda d: d.strftime("%Y-%m-%d")) if lang == "zh" else (lambda d: d.strftime("%b %-d, %Y"))
+    fmt = (lambda d: d.strftime("%Y-%m-%d")) if lang == "zh" else (lambda d: f"{d:%b} {d.day}, {d.year}")
     return _html(share_viewer.page(link, data, lang, fmt))
 
 
