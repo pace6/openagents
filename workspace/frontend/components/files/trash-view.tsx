@@ -16,6 +16,7 @@ import { useFormatters, useT, type TranslateFn } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 import { destructiveIconClass } from '@/lib/destructive-icon';
 import { FileRowIcon, FolderRowIcon, dirname, getFileIcon } from './file-utils';
+import { fileErrorMessage } from './file-errors';
 
 export function TrashView() {
   const confirm = useConfirm();
@@ -69,9 +70,7 @@ export function TrashView() {
             : t('trash.restored', { name: entry.name }),
         );
       } catch (err) {
-        toast.error(
-          err instanceof Error ? err.message : t('trash.restoreFailed', { name: entry.name }),
-        );
+        toast.error(fileErrorMessage(err, t, 'trash', t('trash.restoreFailed', { name: entry.name })));
       }
     });
 
@@ -91,9 +90,7 @@ export function TrashView() {
         await purgeTrash([entry.trashId]);
         toast.success(t('trash.deleted', { name: entry.name }));
       } catch (err) {
-        toast.error(
-          err instanceof Error ? err.message : t('trash.deleteFailed', { name: entry.name }),
-        );
+        toast.error(fileErrorMessage(err, t, 'trash', t('trash.deleteFailed', { name: entry.name })));
       }
     });
   };
@@ -111,7 +108,7 @@ export function TrashView() {
       await emptyTrash();
       toast.success(t('trash.emptied'));
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t('trash.emptyFailed'));
+      toast.error(fileErrorMessage(err, t, 'trash', t('trash.emptyFailed')));
     } finally {
       setEmptying(false);
     }

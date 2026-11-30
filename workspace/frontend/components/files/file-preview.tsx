@@ -20,6 +20,7 @@ import { FileGrid } from './file-grid';
 import { FilePreviewActions } from './file-preview-actions';
 import { FilePreviewBody } from './file-preview-body';
 import { basename, dirname, getFileIcon, getFileKind } from './file-utils';
+import { fileErrorMessage } from './file-errors';
 import { loadStrategyFor } from './preview-load';
 import { usePreviewContent } from './use-preview-content';
 
@@ -101,7 +102,7 @@ export function FilePreview() {
       await deleteFile(file.id);
       toast.success(t('files.movedToTrash', { name: basename(filename) }));
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t('files.deleteFailed'));
+      toast.error(fileErrorMessage(err, t, 'file', t('files.deleteFailed')));
     }
   };
 

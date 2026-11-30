@@ -11,10 +11,13 @@ person meets: the size limit, the safe names, the URL download's checks, the
 Folders are a path prefix on FileRecord.filename, not rows; an empty folder
 is kept alive by a zero-byte ".keep" record.
 
-Who may: the web's routes check only that the caller may open the workspace.
-`may_act` narrows a write for a caller with its own rule: a bot changes only
-records the access model lets it act on (bot_files), and a refusal changes
-nothing (the caller rolls back). The web passes none.
+Who may: the caller passes `may_act` (and, where a record may be unseen,
+`may_read`), built from the access model's `act` and `read` rights: the web's
+routes for the person or agent calling (routers/files.py), the bots' tools
+for the bot (bot_files). A record the caller may not read is treated as not
+there; a change touching any record it may not act on is refused whole (403)
+and the caller rolls back, so nothing is half done. A machine credential
+without an agent passes every check, as everywhere in the access model.
 """
 
 import uuid
@@ -160,12 +163,30 @@ def check_size(data: bytes) -> None:
 
 
 def _check_act(records: Iterable[FileRecord], may_act: MayAct, what: str) -> None:
+    """Refuse (403) when the caller may not act on one of `records`. A `.keep`
+    is the folder itself, shared structure with no content (make_folder makes
+    it public): one a person wrote by hand as private must not lock the folder."""
     if may_act is None:
         return
-    blocked = sum(1 for r in records if not may_act(r))
+    blocked = sum(1 for r in records if basename(r.filename) != KEEP_FILE and not may_act(r))
     if blocked:
         raise Refused(403, f"You cannot change {blocked} of the files in {what}" if what != "this file"
-                      else "No access to this file")
+                      else "No access to this file", {"error_code": "no_access"})
+
+
+def existing_folder(db: Session, workspace_id: str, path: str, *, may_read: MayAct = None,
+                    may_act: MayAct = None) -> list:
+    """Every active record in the folder `path`, for a change to all of them.
+
+    Not found (404) when there is none the caller may read, as if the folder
+    were not there; refused (403) when there is one, seen or not, the caller
+    may not act on: a folder changes whole or not at all.
+    """
+    records = folder_records(db, workspace_id, path)
+    if not records or (may_read is not None and not any(may_read(r) for r in records)):
+        raise Refused(404, f'Folder "{path}" not found')
+    _check_act(records, may_act, "this folder")
+    return records
 
 
 # ---------------------------------------------------------------------------
@@ -196,16 +217,13 @@ def make_folder(db: Session, workspace_id: str, path: str, *, source: str, owner
 
 
 def rename_folder(db: Session, workspace_id: str, path: str, new_path: str, *, source: str,
-                  may_act: MayAct = None) -> tuple:
+                  may_read: MayAct = None, may_act: MayAct = None) -> tuple:
     """Rename or move a folder by rewriting the path prefix of its contents (not
     committed): (how many records moved, the renamed event)."""
     # Moving a folder inside itself would orphan every record under it
     if new_path.startswith(f"{path}/"):
         raise Refused(400, "Cannot move a folder into itself")
-    records = folder_records(db, workspace_id, path)
-    if not records:
-        raise Refused(404, f'Folder "{path}" not found')
-    _check_act(records, may_act, "this folder")
+    records = existing_folder(db, workspace_id, path, may_read=may_read, may_act=may_act)
     if folder_records(db, workspace_id, new_path):
         raise Refused(400, f'Folder "{new_path}" already exists')
     for record in records:
@@ -221,26 +239,34 @@ def rename_folder(db: Session, workspace_id: str, path: str, new_path: str, *, s
 # ---------------------------------------------------------------------------
 
 def upload_target(db: Session, workspace_id: str, folder: Optional[str], name: str, on_conflict: str,
-                  taken: set) -> tuple:
+                  taken: set, *, may_read: MayAct = None, may_act: MayAct = None) -> tuple:
     """Where a file named `name` goes in `folder`: (its path, the ids of the
     records it replaces). `rename` picks the next free "(2)" name, `replace`
-    soft-deletes the old record, `error` refuses (409, error_code "exists")."""
+    soft-deletes the old record (refused, 403, unless the caller may act on
+    it), `error` refuses (409, error_code "exists"). A name only files the
+    caller may not read hold is neither replaced nor reported: the file gets
+    the next free name, whatever `on_conflict` says."""
     target = f"{folder}/{name}" if folder else name
     replaced_ids: list = []
-    if target in taken:
-        if on_conflict == "error":
-            raise Refused(409, f'"{target}" already exists', {"error_code": "exists"})
-        if on_conflict == "rename":
-            target = next_free_name(taken, folder or "", name)
-        else:
-            for old in db.execute(
-                select(FileRecord)
-                .where(FileRecord.workspace_id == workspace_id)
-                .where(FileRecord.filename == target)
-                .where(FileRecord.status == "active")
-            ).scalars().all():
-                old.status = "deleted"
-                replaced_ids.append(old.id)
+    if target not in taken:
+        return target, replaced_ids
+    olds = []
+    if on_conflict == "replace" or may_read is not None:
+        olds = db.execute(
+            select(FileRecord)
+            .where(FileRecord.workspace_id == workspace_id)
+            .where(FileRecord.filename == target)
+            .where(FileRecord.status == "active")
+        ).scalars().all()
+    unseen = may_read is not None and bool(olds) and not any(may_read(r) for r in olds)
+    if on_conflict == "error" and not unseen:
+        raise Refused(409, f'"{target}" already exists', {"error_code": "exists"})
+    if on_conflict == "rename" or unseen:
+        return next_free_name(taken, folder or "", name), replaced_ids
+    _check_act(olds, may_act, "this file")
+    for old in olds:
+        old.status = "deleted"
+        replaced_ids.append(old.id)
     return target, replaced_ids
 
 
@@ -409,16 +435,20 @@ def trash_entries(records: list) -> list:
 
 
 def trash(db: Session, workspace_id: str, *, file_ids: Iterable[str] = (), paths: Iterable[str] = (),
-          source: str, may_act: MayAct = None) -> tuple:
+          source: str, may_read: MayAct = None, may_act: MayAct = None) -> tuple:
     """Move files and folders to the trash (not committed): (entries, not_found, events).
 
-    Anything already gone is reported in `not_found` rather than refused — a
-    stale list on the client shouldn't block deleting the rest.
+    Anything already gone, or that the caller may not read, is reported in
+    `not_found` rather than refused — a stale list on the client shouldn't
+    block deleting the rest. One the caller may not act on refuses the whole
+    request (Refused, 403) before anything changes.
     """
     now = datetime.now(timezone.utc)
     entries: list = []
     not_found: list = []
     events: list = []
+    planned: list = []   # (records, path, kind, event)
+    claimed: set = set()  # ids already in a planned entry
 
     def _trash(records: list, path: str, kind: str) -> None:
         trash_id = str(uuid.uuid4())
@@ -445,54 +475,83 @@ def trash(db: Session, workspace_id: str, *, file_ids: Iterable[str] = (), paths
             .where(FileRecord.workspace_id == workspace_id)
             .where(FileRecord.status == "active")
         ).scalar_one_or_none()
-        if not record:
+        if not record or record.id in claimed or (may_read is not None and not may_read(record)):
             not_found.append(file_id)
             continue
         _check_act([record], may_act, "this file")
-        _trash([record], record.filename, "file")
-        events.append(Event(
+        claimed.add(record.id)
+        planned.append(([record], record.filename, "file", Event(
             type="workspace.file.deleted", source=source, target="core",
             payload={"file_id": record.id, "filename": record.filename},
-        ))
+        )))
 
     for raw_path in paths or []:
         folder = normalize_folder_path(raw_path)
         if not folder:
             not_found.append(raw_path)
             continue
-        records = folder_records(db, workspace_id, folder)
+        try:
+            records = existing_folder(db, workspace_id, folder, may_read=may_read, may_act=may_act)
+        except Refused as r:
+            if r.status != 404:
+                raise
+            not_found.append(raw_path)
+            continue
+        # A file (or folder) named earlier in the same request goes as that entry.
+        records = [r for r in records if r.id not in claimed]
         if not records:
             not_found.append(raw_path)
             continue
-        _check_act(records, may_act, "this folder")
-        _trash(records, folder, "folder")
-        events.append(Event(
+        claimed.update(r.id for r in records)
+        planned.append((records, folder, "folder", Event(
             type="workspace.folder.deleted", source=source, target="core",
             payload={"path": folder, "count": len(records)},
-        ))
+        )))
+
+    # Every check passed before anything changes: a refusal leaves it all as it was.
+    for records, path, kind, event in planned:
+        _trash(records, path, kind)
+        events.append(event)
 
     return entries, not_found, events
 
 
+def trash_selection(db: Session, workspace_id: str, trash_ids: Optional[Iterable[str]], *,
+                    may_read: MayAct = None, may_act: MayAct = None) -> tuple:
+    """The trash entries a restore or purge names (None: all of them), record
+    by record: ({trash_id: its records}, the asked-for ids not found).
+
+    An entry none of whose records the caller may read is not found, as if it
+    were not there (with None, it is simply left out). Refused (403) when the
+    caller may not act on a record of an entry it names, seen or not: an
+    entry, like the folder it may be, changes whole or not at all.
+    """
+    wanted = None if trash_ids is None else set(trash_ids)
+    grouped: dict = {}
+    for record in trashed_records(db, workspace_id):
+        if wanted is None or trash_key(record) in wanted:
+            grouped.setdefault(trash_key(record), []).append(record)
+    if may_read is not None:
+        grouped = {k: g for k, g in grouped.items() if any(may_read(r) for r in g)}
+    _check_act([r for g in grouped.values() for r in g], may_act,
+               "this trash entry" if len(grouped) == 1 else "these trash entries")
+    return grouped, sorted((wanted or set()) - set(grouped))
+
+
 def restore(db: Session, workspace_id: str, *, trash_ids: Optional[Iterable[str]], source: str,
-            may_act: MayAct = None) -> tuple:
+            may_read: MayAct = None, may_act: MayAct = None) -> tuple:
     """Put trash entries back where they were (None: all of them; not committed):
-    (entries, not_found, events).
+    (entries, not_found, events). Who may: trash_selection.
 
     If something has taken the name in the meantime, the restored file lands
     beside it as "report (2).pdf" rather than overwriting or failing — the
     trash's job is to give things back, not to adjudicate names.
     """
-    wanted = None if trash_ids is None else set(trash_ids)
-    records = [r for r in trashed_records(db, workspace_id) if wanted is None or trash_key(r) in wanted]
-    if not records:
-        return [], sorted(wanted or []), []
-    _check_act(records, may_act, "this trash entry")
+    grouped, not_found = trash_selection(db, workspace_id, trash_ids, may_read=may_read, may_act=may_act)
+    if not grouped:
+        return [], not_found, []
 
     taken = active_names(db, workspace_id)
-    grouped: dict = {}
-    for record in records:
-        grouped.setdefault(trash_key(record), []).append(record)
 
     entries = []
     for trash_id, group in grouped.items():
@@ -519,4 +578,4 @@ def restore(db: Session, workspace_id: str, *, trash_ids: Optional[Iterable[str]
 
     events = [Event(type="workspace.file.restored", source=source, target="core",
                     payload={"trash_id": e["trash_id"], "count": e["file_count"]}) for e in entries]
-    return entries, sorted((wanted or set()) - set(grouped)), events
+    return entries, not_found, events

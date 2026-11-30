@@ -21,6 +21,7 @@ import { cn } from '@/lib/utils';
 import { useT, type MessageKey } from '@/lib/i18n';
 import { LoadMoreSentinel } from '@/hooks/use-incremental-list';
 import { FILE_FILTER_GROUPS, basename, type FileEntry, type FileSortKey as SortKey } from './file-utils';
+import { fileErrorMessage } from './file-errors';
 import { FilesEmptyWorkspace, FolderEmpty } from './file-grid-empty';
 import { FileGridFilters, type FileFilterCategory } from './file-grid-filters';
 import { FileGridTile, FileListHeading, FileListRow, FolderGridTile, FolderListRow, type FileItemProps } from './file-grid-items';
@@ -87,7 +88,7 @@ export function FileGrid() {
       await deleteFile(fileId);
       toast.success(t('files.movedToTrash', { name: basename(filename) }));
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t('files.deleteFailed'));
+      toast.error(fileErrorMessage(err, t, 'file', t('files.deleteFailed')));
     }
   };
 

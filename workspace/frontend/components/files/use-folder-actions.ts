@@ -5,6 +5,7 @@ import { useLayout } from "@/components/layout/layout-context"
 import { useConfirm, usePrompt } from "@/components/ui/dialogs-provider"
 import { useT } from "@/lib/i18n"
 import { useWorkspace } from "@/lib/workspace-context"
+import { fileErrorMessage } from "./file-errors"
 import { basename, dirname } from "./file-utils"
 
 /**
@@ -148,9 +149,7 @@ export function useFolderActions(folderPaths: Set<string>) {
       await renameFolder(path, newPath)
     } catch (err) {
       if (wasInside) setCurrentFilePath(previousPath)
-      toast.error(
-        err instanceof Error ? err.message : t("folders.renameFailed"),
-      )
+      toast.error(fileErrorMessage(err, t, "folder", t("folders.renameFailed")))
     }
   }
 
@@ -178,9 +177,7 @@ export function useFolderActions(folderPaths: Set<string>) {
       toast.success(t("files.movedToTrash", { name: basename(path) }))
     } catch (err) {
       if (wasInside) setCurrentFilePath(previousPath)
-      toast.error(
-        err instanceof Error ? err.message : t("folders.deleteFailed"),
-      )
+      toast.error(fileErrorMessage(err, t, "folder", t("folders.deleteFailed")))
     }
   }
 

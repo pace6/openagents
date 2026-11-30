@@ -138,6 +138,7 @@ export function usePreviewContent(file: WorkspaceFile | undefined, kind: FileKin
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) toast.error(t('files.editConflict'));
       else if (err instanceof ApiError && err.status === 403) toast.error(t('files.noEditPermission'));
+      else if (err instanceof ApiError && err.status === 404) toast.error(t('files.notFound'));
       else toast.error(err instanceof ApiError && err.serverMessage ? err.serverMessage : t('files.saveFailed'));
     } finally {
       setSaving(false);

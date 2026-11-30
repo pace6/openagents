@@ -61,7 +61,6 @@ from app.services.files_write import (
     Refused,
     basename as _basename,
     dirname as _dirname,
-    folder_records as _folder_records,
     normalize_folder_path as _normalize_folder_path,
     trash_key as _trash_key,
     trashed_records as _trashed_records,
@@ -117,6 +116,15 @@ def _access_meta(db, workspace_id, viewer, record: FileRecord) -> dict:
 
 def _visible(db, workspace_id, viewer, records):
     return records if viewer.machine else filter_files(db, str(workspace_id), viewer, records)
+
+
+def _rights(db, workspace, viewer) -> tuple:
+    """(may_read, may_act) on a file record for the caller: the rights reading
+    and deleting one file take, which files_write applies to every record a
+    change touches (as it does for the bots' tools)."""
+    wid = str(workspace.id)
+    return (lambda r: can_read_file(db, wid, viewer, r),
+            lambda r: allowed(db, viewer, resource_for_file(r), "act", wid))
 
 # Content types safe to render inline in the workspace origin. Raster images
 # only — NOT image/svg+xml (scriptable) and NOT text/html.
@@ -277,9 +285,12 @@ async def rename_folder(
     if not _verify_workspace_access(workspace, x_workspace_token, authorization):
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
 
+    may_read, may_act = _rights(db, workspace, _viewer_for(db, workspace, x_workspace_token, authorization,
+                                                           request.source))
     try:
         count, event = files_write.rename_folder(db, str(workspace.id), path, new_path,
-                                                 source=request.source or "human:user")
+                                                 source=request.source or "human:user",
+                                                 may_read=may_read, may_act=may_act)
     except Refused as r:
         return _refused(r)
 
@@ -313,9 +324,11 @@ async def delete_folder(
     if not _verify_workspace_access(workspace, x_workspace_token, authorization):
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
 
-    records = _folder_records(db, str(workspace.id), folder)
-    if not records:
-        return json_response(ResponseCode.NOT_FOUND, f'Folder "{folder}" not found')
+    may_read, may_act = _rights(db, workspace, _viewer_for(db, workspace, x_workspace_token, authorization, source))
+    try:
+        records = files_write.existing_folder(db, str(workspace.id), folder, may_read=may_read, may_act=may_act)
+    except Refused as r:
+        return _refused(r)
 
     for record in records:
         record.status = "deleted"
@@ -717,6 +730,7 @@ async def upload_files_to_folder(
     _viewer = _viewer_for(db, workspace, x_workspace_token, authorization, source)
     _owner = _owner_for(_viewer, uploaded_by)
     _vis = _visibility_for(_viewer, channel_name, visibility)
+    may_read, may_act = _rights(db, workspace, _viewer)
     store = get_file_store()
     loop = asyncio.get_event_loop()
 
@@ -743,12 +757,15 @@ async def upload_files_to_folder(
             })
             continue
 
-        replaced = on_conflict == "replace" and (f"{folder}/{name}" if folder else name) in taken
         try:
-            target, replaced_ids = files_write.upload_target(db, str(workspace.id), folder, name, on_conflict, taken)
-        except Refused:
-            skipped.append({"filename": name, "reason": "exists"})
+            target, replaced_ids = files_write.upload_target(db, str(workspace.id), folder, name, on_conflict, taken,
+                                                             may_read=may_read, may_act=may_act)
+        except Refused as r:
+            # `replace` over a file the caller may not change is that file's
+            # owner's to decide; the rest of the drop still lands.
+            skipped.append({"filename": name, "reason": "no_access" if r.status == 403 else "exists"})
             continue
+        replaced = bool(replaced_ids)
 
         content_type = upload.content_type or "application/octet-stream"
         file_id = str(uuid.uuid4())
@@ -857,9 +874,14 @@ async def move_to_trash(
     if not _verify_workspace_access(workspace, x_workspace_token, authorization):
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
 
-    entries, not_found, pending_events = files_write.trash(
-        db, str(workspace.id), file_ids=request.file_ids or [], paths=request.paths or [],
-        source=request.source or "human:user")
+    may_read, may_act = _rights(db, workspace, _viewer_for(db, workspace, x_workspace_token, authorization,
+                                                           request.source))
+    try:
+        entries, not_found, pending_events = files_write.trash(
+            db, str(workspace.id), file_ids=request.file_ids or [], paths=request.paths or [],
+            source=request.source or "human:user", may_read=may_read, may_act=may_act)
+    except Refused as r:
+        return _refused(r)
 
     db.commit()
 
@@ -934,9 +956,14 @@ async def restore_from_trash(
     if not request.all and not request.trash_ids:
         return json_response(ResponseCode.BAD_REQUEST, "Pass trash_ids or all=true")
 
-    entries, not_found, events = files_write.restore(
-        db, str(workspace.id), trash_ids=None if request.all else (request.trash_ids or []),
-        source=request.source or "human:user")
+    may_read, may_act = _rights(db, workspace, _viewer_for(db, workspace, x_workspace_token, authorization,
+                                                           request.source))
+    try:
+        entries, not_found, events = files_write.restore(
+            db, str(workspace.id), trash_ids=None if request.all else (request.trash_ids or []),
+            source=request.source or "human:user", may_read=may_read, may_act=may_act)
+    except Refused as r:
+        return _refused(r)
     if not entries:
         return success_response({"entries": [], "restored_count": 0, "not_found": not_found})
 
@@ -977,11 +1004,16 @@ async def purge_trash(
     if not request.all and not request.trash_ids:
         return json_response(ResponseCode.BAD_REQUEST, "Pass trash_ids or all=true")
 
-    wanted = None if request.all else set(request.trash_ids or [])
-    records = [
-        r for r in _trashed_records(db, str(workspace.id))
-        if wanted is None or _trash_key(r) in wanted
-    ]
+    # `all` is everything in the trash the caller may see, as the list shows it.
+    may_read, may_act = _rights(db, workspace, _viewer_for(db, workspace, x_workspace_token, authorization,
+                                                           request.source))
+    try:
+        grouped, not_found = files_write.trash_selection(
+            db, str(workspace.id), None if request.all else (request.trash_ids or []),
+            may_read=may_read, may_act=may_act)
+    except Refused as r:
+        return _refused(r)
+    records = [r for group in grouped.values() for r in group]
 
     store = get_file_store()
     loop = asyncio.get_event_loop()
@@ -1016,7 +1048,7 @@ async def purge_trash(
         "purged_count": len(records),
         "entry_count": len(purged_ids),
         "storage_errors": storage_errors,
-        "not_found": sorted((wanted or set()) - purged_ids),
+        "not_found": not_found,
     })
 
 
@@ -1341,6 +1373,8 @@ def update_file_access(
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
     _viewer = _viewer_for(db, workspace, x_workspace_token, authorization)
     if not can_manage(db, _viewer, resource_for_file(record), str(workspace.id)):
+        if not can_read_file(db, str(workspace.id), _viewer, record):
+            return json_response(ResponseCode.NOT_FOUND, "File not found")
         return json_response(ResponseCode.FORBIDDEN, "Only the file's owner or an admin can change who sees it")
     if body.visibility is not None:
         raw = (body.visibility or "").strip().lower()
@@ -1399,11 +1433,14 @@ async def update_file_content(
         return json_response(ResponseCode.NOT_FOUND, "File not found")
     if not _verify_workspace_access(workspace, x_workspace_token, authorization):
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
-    if kind_for(record.filename, record.content_type) != "markdown":
-        return json_response(ResponseCode.BAD_REQUEST, "Only markdown files can be edited")
     # Editing takes `act`, same as editing a knowledge entry or deleting the file.
     _viewer = _viewer_for(db, workspace, x_workspace_token, authorization, body.source)
-    if not allowed(db, _viewer, resource_for_file(record), "act", str(workspace.id)):
+    may_read, may_act = _rights(db, workspace, _viewer)
+    if not may_read(record):
+        return json_response(ResponseCode.NOT_FOUND, "File not found")
+    if kind_for(record.filename, record.content_type) != "markdown":
+        return json_response(ResponseCode.BAD_REQUEST, "Only markdown files can be edited")
+    if not may_act(record):
         return json_response(ResponseCode.FORBIDDEN, "No permission to edit this file")
 
     data = body.content.encode("utf-8")
@@ -1620,8 +1657,10 @@ async def delete_file(
     if not _verify_workspace_access(workspace, x_workspace_token, authorization):
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
 
-    _viewer = _viewer_for(db, workspace, x_workspace_token, authorization)
-    if not allowed(db, _viewer, resource_for_file(record), "act", str(workspace.id)):
+    may_read, may_act = _rights(db, workspace, _viewer_for(db, workspace, x_workspace_token, authorization))
+    if not may_read(record):
+        return json_response(ResponseCode.NOT_FOUND, "File not found")
+    if not may_act(record):
         return json_response(ResponseCode.FORBIDDEN, "No access to this file")
 
     record.status = "deleted"

@@ -243,9 +243,15 @@ web asks a person no more to upload, make a folder or use the trash; and it
 moves, trashes or restores only records it may act on (a folder: every
 record in it), the right deleting one file takes on the web.
 
-The web's own folder rename, trash and restore routes check only that the
-caller may open the workspace, not `act` on each record; the bots' path adds
-that check and the web is unchanged.
+The web's routes that change records take the same rights since Pixel Team
+#71 (before, the folder rename and delete, trash, restore, purge and upload
+with `on_conflict=replace` checked only that the caller was in the team): a
+file the caller may not read answers as if it were not there (404, or
+`not_found` in a trash or restore list), one it may read but not act on is
+refused (403), and a folder or a trash entry with one such file in it,
+whoever can see it, is refused whole with nothing changed. A replace over a
+file the caller cannot see gives the upload the next "(2)" name instead. A
+`.keep` never blocks: it is the folder, not a file.
 
 ## A room's instructions for a bot
 
