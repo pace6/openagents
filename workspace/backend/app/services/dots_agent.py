@@ -377,7 +377,7 @@ _INSTRUCTIONS = (
     "workspace_read_thread, then workspace_post_reply once with the same reference. Kind \"verify\": "
     "workspace_ack with the challenge. Files attached to the message: workspace_read_file with a "
     "file_id workspace_read_thread lists. When the message needs what the team wrote down, "
-    "workspace_search_knowledge and workspace_read_knowledge with the same reference; asked to write something down for the team, workspace_create_knowledge, or workspace_update_knowledge for an entry that already covers it (workspace_delete_knowledge only when asked to delete one). Asked to file work, workspace_create_issue (workspace_list_boards for the boards); asked what issues there are, workspace_list_issues; asked to close, move or reassign one, workspace_update_issue. Asked to post something new in a room (not an answer to an event), workspace_post_message (workspace_list_rooms for your rooms)."
+    "workspace_search_knowledge and workspace_read_knowledge with the same reference; asked to write something down for the team, workspace_create_knowledge, or workspace_update_knowledge for an entry that already covers it (workspace_delete_knowledge only when asked to delete one). Asked to file work, workspace_create_issue (workspace_list_boards for the boards); asked what issues there are, workspace_list_issues; asked to close, move, reassign or rename one or to rewrite its description, workspace_update_issue; asked to add to one or note something on it, workspace_comment_issue (workspace_read_issue reads one in full). Asked to post something new in a room (not an answer to an event), workspace_post_message (workspace_list_rooms for your rooms)."
 )
 
 _VERSION_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")

@@ -146,6 +146,7 @@ def test_mcp_advertises_events_and_tools_for_the_right_key_only(client, workspac
                      "workspace_search_knowledge", "workspace_read_knowledge",
                      "workspace_create_knowledge", "workspace_update_knowledge", "workspace_delete_knowledge",
                      "workspace_list_boards", "workspace_list_issues", "workspace_update_issue", "workspace_create_issue",
+                     "workspace_read_issue", "workspace_comment_issue",
                      "workspace_list_rooms", "workspace_post_message"}
     (event,) = _mcp(client, key, "events/list").json()["result"]["events"]
     assert event["name"] == "message.created" and event["delivery"] == ["webhook"]

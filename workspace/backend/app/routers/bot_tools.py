@@ -78,6 +78,10 @@ def agent_tool(
         return _answer(bot_issues.list_issues(db, workspace.id, body.args, asker))
     if body.tool == "workspace_update_issue":
         return _answer(bot_issues.update_issue(db, workspace.id, body.agent_name, body.args, asker))
+    if body.tool == "workspace_read_issue":
+        return _answer(bot_issues.read_issue(db, workspace.id, body.args))
+    if body.tool == "workspace_comment_issue":
+        return _answer(bot_issues.comment_issue(db, workspace.id, body.agent_name, body.args))
     if body.tool != "workspace_create_issue":
         raise HTTPException(422, "Unknown tool")
     channel = body.channel.removeprefix("channel/")

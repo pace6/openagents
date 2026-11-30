@@ -89,6 +89,7 @@ def test_mcp_lists_its_tools_for_the_right_key_only(client, workspace):
                      "workspace_search_knowledge", "workspace_read_knowledge",
                      "workspace_create_knowledge", "workspace_update_knowledge", "workspace_delete_knowledge",
                      "workspace_list_boards", "workspace_list_issues", "workspace_update_issue", "workspace_create_issue",
+                     "workspace_read_issue", "workspace_comment_issue",
                      "workspace_list_rooms", "workspace_post_message"}
     # A notification has no answer.
     note = client.post("/v1/mcp/grok", headers={grok.KEY_HEADER: key},

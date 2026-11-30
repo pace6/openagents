@@ -2,7 +2,8 @@
 """
 Issues for the bots that reach us over MCP (Grok Bot, ChatGPT dots): see the
 boards, make a board, open an issue. Founder, 2026-11-27: "bot able to create
-Issue, given Board (can create if no board available)".
+Issue, given Board (can create if no board available)". A bot also reads one
+issue in full, comments on it and rewrites its description (Pixel Team #47).
 
 An issue a bot opens is the bot's (created_by openagents:<name>) and is linked
 to the thread the bot was called in, so it shows there. A board a bot makes
@@ -80,8 +81,42 @@ TOOLS = [
                 "create_board": {"type": "boolean", "description": "Make the board when no board has this name."},
                 "assignee": {"type": "string", "description": "\"asker\" for the person who called you, a team member's email, or \"none\"."},
                 "title": {"type": "string", "description": "A new title."},
+                "description": {"type": "string", "description": (
+                    "A new description, in Markdown. It replaces the whole text: read the issue first "
+                    "(workspace_read_issue). To add a finding or a note, comment instead (workspace_comment_issue).")},
             },
             "required": ["reference", "number"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "workspace_read_issue",
+        "description": "One issue by its number, in full: its title, status, board, who has it, description and comments.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "reference": {"type": "string", "description": "The wake payload's reference, exactly as received."},
+                "number": {"type": "integer", "description": "The issue's number (12 for #12)."},
+            },
+            "required": ["reference", "number"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "workspace_comment_issue",
+        "description": (
+            "Comment on an issue by its number: a finding, a result, a note for whoever works on it. "
+            "Its people are told; @name tells a person, but does not hand a bot work. "
+            "Say the issue's number in your reply."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "reference": {"type": "string", "description": "The wake payload's reference, exactly as received."},
+                "number": {"type": "integer", "description": "The issue's number (12 for #12)."},
+                "text": {"type": "string", "description": "The comment, in Markdown."},
+            },
+            "required": ["reference", "number", "text"],
             "additionalProperties": False,
         },
     },
@@ -175,32 +210,45 @@ def list_issues(db, workspace_id: str, args: dict, asker: str = "") -> dict:
     return _text(f"Issues ({status}){more}\n" + "\n".join(lines))
 
 
+def _numbered(db, workspace_id: str, args: dict, lock: bool = False):
+    """The issue `args["number"]` names (12, "12" or "#12"), or the error to answer with."""
+    number = args.get("number")
+    if isinstance(number, str) and number.strip().lstrip("#").isdigit():
+        number = int(number.strip().lstrip("#"))
+    if not isinstance(number, int) or isinstance(number, bool):
+        return None, _text("Name the issue by its number (12 for #12).", error=True)
+    query = select(Issue).where(Issue.workspace_id == str(workspace_id), Issue.number == number)
+    issue = db.execute(query.with_for_update() if lock else query).scalar_one_or_none()
+    if issue is None:
+        return None, _text(f"There is no issue #{number}. List the issues to find its number.", error=True)
+    return issue, None
+
+
+def _shown(db, workspace_id: str, agent_name: str) -> str:
+    member = db.get(WorkspaceMember, (str(workspace_id), agent_name))
+    return member.display_name if member and member.display_name else agent_name
+
+
 def update_issue(db, workspace_id: str, agent_name: str, args: dict, asker: str = "") -> dict:
     """What a person may change on the Issues page (routers/issues.update_issue), asked of the bot.
 
-    Status, board and title, as anyone in the team may; who has it, only when
-    the bot or the person who asked it opened the issue or has it now, the
-    rule the page keeps. Each change is written on the issue as the page
-    writes it, and its people are told of a new status or assignee.
+    Status, board, title and description, as anyone in the team may; who has
+    it, only when the bot or the person who asked it opened the issue or has
+    it now, the rule the page keeps. Each change is written on the issue as
+    the page writes it, and its people are told of a new status or assignee.
     """
     from fastapi import HTTPException
 
     from app.routers.issues import _add_comment, _issue_people, _resolve_assignee, _signal_people, _snippet_of
 
     wid = str(workspace_id)
-    number = args.get("number")
-    if isinstance(number, str) and number.strip().lstrip("#").isdigit():
-        number = int(number.strip().lstrip("#"))
-    if not isinstance(number, int) or isinstance(number, bool):
-        return _text("Name the issue by its number (12 for #12).", error=True)
-    issue = db.execute(select(Issue).where(Issue.workspace_id == wid, Issue.number == number)
-                       .with_for_update()).scalar_one_or_none()
+    issue, error = _numbered(db, wid, args, lock=True)
     if issue is None:
-        return _text(f"There is no issue #{number}. List the issues to find its number.", error=True)
+        return error
+    number = issue.number
     workspace = db.get(Workspace, wid)
     actor = f"openagents:{agent_name}"
-    member = db.get(WorkspaceMember, (wid, agent_name))
-    shown = member.display_name if member and member.display_name else agent_name
+    shown = _shown(db, wid, agent_name)
     changed = []
 
     status = args.get("status").strip().lower() if isinstance(args.get("status"), str) else ""
@@ -261,6 +309,12 @@ def update_issue(db, workspace_id: str, agent_name: str, args: dict, asker: str 
         issue.title = title[:240]
         changed.append(f'renamed "{issue.title}"')
 
+    # As the page saves it (routers/issues.update_issue): no entry of its own on the issue.
+    description = args.get("description").strip() if isinstance(args.get("description"), str) else ""
+    if description and description != (issue.description or ""):
+        issue.description = description[:50000]
+        changed.append("description rewritten")
+
     if status and status != issue.status:
         _add_comment(db, issue, actor, f"{issue.status} → {status}", "status", author_name=shown)
         _signal_people(db, workspace, issue, actor, _issue_people(issue), "issue",
@@ -274,6 +328,72 @@ def update_issue(db, workspace_id: str, agent_name: str, args: dict, asker: str 
     issue.updated_at = datetime.now(timezone.utc)
     db.commit()
     return _text(f"#{number} \"{issue.title}\": " + ", ".join(changed) + f". Say #{number} in your reply.")
+
+
+# What the bot reads back of one issue: the comments people wrote, not each
+# status change, and only the issue's own; replies in the threads linked to it
+# keep those threads' visibility (routers/issues.get_issue).
+_READ_KINDS = ("comment", "result")
+_READ_COMMENTS = 20
+_READ_COMMENT_CHARS = 2000
+_READ_DESCRIPTION_CHARS = 20000
+
+
+def read_issue(db, workspace_id: str, args: dict) -> dict:
+    from app.models import IssueComment
+
+    wid = str(workspace_id)
+    issue, error = _numbered(db, wid, args)
+    if issue is None:
+        return error
+    boards = {b.id: b.name for b in _boards(db, wid)}
+    query = select(IssueComment).where(IssueComment.issue_id == issue.id, IssueComment.kind.in_(_READ_KINDS))
+    total = db.execute(select(func.count()).select_from(query.subquery())).scalar() or 0
+    comments = list(reversed(db.execute(
+        query.order_by(IssueComment.created_at.desc(), IssueComment.id.desc()).limit(_READ_COMMENTS)).scalars().all()))
+    head = (
+        f"#{issue.number} {issue.title} | {issue.status} | {boards.get(issue.board_id, TEAM_NAME)} | "
+        f"{issue.assignee_name or (issue.assignee or '').removeprefix('human:') or 'no one'} | "
+        f"opened by {issue.created_by_name or issue.created_by.split(':', 1)[-1]}"
+    )
+    description = (issue.description or "").strip()
+    if len(description) > _READ_DESCRIPTION_CHARS:
+        description = description[:_READ_DESCRIPTION_CHARS] + " …(cut)"
+    lines = [head, "", description or "(no description)", ""]
+    if not comments:
+        lines.append("No comments yet.")
+    else:
+        more = f", the newest {len(comments)} of {total}" if total > len(comments) else ""
+        lines.append(f"Comments{more}:")
+        for c in comments:
+            text = (c.content or "").strip()
+            if len(text) > _READ_COMMENT_CHARS:
+                text = text[:_READ_COMMENT_CHARS] + " …(cut)"
+            when = c.created_at.strftime("%Y-%m-%d %H:%M") if c.created_at else "-"
+            lines.append(f"- {c.author_name or c.author.split(':', 1)[-1]} ({when}): {text}")
+    return _text("\n".join(lines))
+
+
+def comment_issue(db, workspace_id: str, agent_name: str, args: dict) -> dict:
+    """A comment on an issue, as a person writes one on the Issues page (routers/issues.add_comment).
+
+    Its people and those @mentioned are told as of a person's comment. An
+    @bot in it hands that bot no work: only a person's comment does.
+    """
+    from app.routers.issues import _add_comment, _notify_issue_activity
+
+    wid = str(workspace_id)
+    text = args.get("text").strip() if isinstance(args.get("text"), str) else ""
+    if not text:
+        return _text("A comment needs text.", error=True)
+    issue, error = _numbered(db, wid, args, lock=True)
+    if issue is None:
+        return error
+    actor, shown = f"openagents:{agent_name}", _shown(db, wid, agent_name)
+    _add_comment(db, issue, actor, text[:50000], "comment", author_name=shown)
+    _notify_issue_activity(db, db.get(Workspace, wid), issue, actor, shown, text, "commented on")
+    db.commit()
+    return _text(f"Commented on #{issue.number} \"{issue.title}\". Say #{issue.number} in your reply.")
 
 
 def _owner_of(db, workspace_id: str, agent_name: str) -> Optional[str]:
@@ -356,6 +476,10 @@ def call(db, name: str, cfg, fields: dict, args: dict) -> dict:
         return list_issues(db, cfg.workspace_id, args, fields.get("s") or "")
     if name == "workspace_update_issue":
         return update_issue(db, cfg.workspace_id, cfg.agent_name, args, fields.get("s") or "")
+    if name == "workspace_read_issue":
+        return read_issue(db, cfg.workspace_id, args)
+    if name == "workspace_comment_issue":
+        return comment_issue(db, cfg.workspace_id, cfg.agent_name, args)
     return create_issue(db, cfg.workspace_id, cfg.agent_name, fields.get("c") or "", args, fields.get("s") or "")
 
 
@@ -393,9 +517,11 @@ def run_note(reference: str, tool_only: bool = False) -> str:
             'active|open|in_progress|paused|verifying|closed|all, assignee asker|<email>|none, limit); '
             '"workspace_create_issue" opens one (title, description, board, create_board, assignee "asker"); '
             '"workspace_update_issue" changes one by number (status open|in_progress|paused|verifying|closed to close or '
-            'reopen it, board and create_board to move it, assignee, title); '
-            '"workspace_list_boards" names the boards. Say an issue\'s number (#12) in your reply. These four '
-            "are all there is (no deleting: close it instead): for anything else about issues, say so. "
+            'reopen it, board and create_board to move it, assignee, title, description, which replaces the whole '
+            'text); "workspace_read_issue" (number) reads one in full; "workspace_comment_issue" (number, text) '
+            'adds a finding or a note to one; "workspace_list_boards" names the boards. Say an issue\'s number '
+            "(#12) in your reply. These six are all there is (no deleting: close it instead): for anything else "
+            "about issues, say so. "
             "The same workspace_issue tool, url and reference also reach the rooms you are in: "
             'tool "workspace_room_activity" (hours, default 24) for what was said lately in each of them, '
             'for "what went on today" or "which rooms did you talk in"; "workspace_read_room" (room) for '
@@ -425,8 +551,10 @@ def run_note(reference: str, tool_only: bool = False) -> str:
         'To see the issues, tool "workspace_list_issues" (args {"board": "<optional>", "status": "active|open|'
         'in_progress|paused|verifying|closed|all", "assignee": "asker|<email>|none", "limit": 20}). '
         'To change one, tool "workspace_update_issue" (args {"number": 12, "status": "closed", "board": "...", '
-        '"assignee": "...", "title": "..."}, only what changes). '
-        "These four tools are all there is (no deleting: close it instead): for anything else about issues, "
+        '"assignee": "...", "title": "...", "description": "..."}, only what changes; a description replaces '
+        'the whole text). To read one in full, tool "workspace_read_issue" (args {"number": 12}); to add a '
+        'finding or a note, tool "workspace_comment_issue" (args {"number": 12, "text": "..."}). '
+        "These six tools are all there is (no deleting: close it instead): for anything else about issues, "
         "say so instead of trying another way. "
         "The reference works for this message only."
     )
