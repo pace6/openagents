@@ -312,22 +312,6 @@ class TestTeamApi:
         r = client.delete(f"/v1/workspaces/{wid}/team/al@x.com", headers=_auth("al"))
         assert r.status_code == 400
 
-    def test_self_join_via_token_link(self, client, monkeypatch):
-        _stub_identity(monkeypatch, {"bob": _claims("bob@x.com")})
-        # Anonymous workspace with a token (a shared ?token= link).
-        data = client.post("/v1/workspaces", json={"name": "WS", "creator_email": "a@x.com"}).json()["data"]
-        wid, tok = data["workspaceId"], data["token"]
-        # Logged-in bob arrives via the token link → self-join.
-        r = client.post(
-            f"/v1/workspaces/{wid}/team/self",
-            headers={**_auth("bob"), "X-Workspace-Token": tok},
-        )
-        assert r.status_code == 200
-        assert r.json()["data"] == {"email": "bob@x.com", "role": "member"}
-        # Now shows up on bob's Membership Home.
-        mine = client.get("/v1/account/workspaces", headers=_auth("bob")).json()["data"]
-        assert any(w["workspaceId"] == wid for w in mine)
-
 
 class TestProfile:
     """GET/PATCH /v1/account/profile — the signed-in user's name + avatar."""

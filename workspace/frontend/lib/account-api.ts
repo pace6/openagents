@@ -98,34 +98,10 @@ export function createAccountWorkspace(
 }
 
 /**
- * "Add this workspace to my account" — when a signed-in user opens a workspace
- * via a shared ?token= link, persist them as a member so it appears on their
- * Membership Home next time. Idempotent and best-effort; failures are ignored.
- */
-export async function joinWorkspaceSelf(
-  workspaceId: string,
-  idToken: string,
-  workspaceToken: string,
-): Promise<void> {
-  try {
-    await fetch(`${API_URL}/v1/workspaces/${workspaceId}/team/self`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${idToken}`,
-        'X-Workspace-Token': workspaceToken,
-      },
-    });
-  } catch {
-    /* best-effort */
-  }
-}
-
-/**
  * Behind a door (lib/door.ts) a workspace made by the deployment has no owner
  * yet, and nothing in the app would ever give it one: the first signed-in
  * person to open its ?token= link claims it. The backend refuses once anybody
- * owns it, so later visitors only join as members. Best-effort; failures are
- * ignored.
+ * owns it. Best-effort; failures are ignored.
  */
 export async function claimUnownedWorkspace(
   workspaceId: string,
