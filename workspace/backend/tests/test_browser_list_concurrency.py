@@ -3,6 +3,7 @@
 import asyncio
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -92,9 +93,13 @@ def test_tab_list_scopes_database_work(client, workspace, db, monkeypatch, live_
 
 
 def test_tab_list_uses_one_deadline_and_keeps_completed_refreshes(client, workspace, db, monkeypatch):
+    # Distinct times, so tab-9 is the newest: datetime.now() can repeat across
+    # rows made this quickly (it does on Windows).
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
     tabs = [BrowserTab(
         id=f"tab-{i}", workspace_id=workspace["id"],
         url="https://example.com/saved", title="Saved", created_by="human:user",
+        last_active_at=base + timedelta(seconds=i),
     ) for i in range(10)]
     db.add_all(tabs)
     db.commit()

@@ -189,8 +189,9 @@ def test_a_pixel_bot_connection_tells_the_gateway_the_room(workspace, db, monkey
 
 def test_erawan_ops_runs_go_to_the_platforms_ops_door(workspace, db, monkeypatch):
     _room(db, workspace)
+    monkeypatch.delenv("ERAWAN_OPS_WORKSPACE_URL", raising=False)
     ((url, body),) = _platform_run(monkeypatch, workspace, db, "eops_abc.def", ops=True)
-    assert url.endswith("/internal/ops/workspace/v1/runs")
+    assert url == "https://api.erawan.cloud/v1/ops/workspace/v1/runs"
     assert body["room"]["people"] and body["session_key"]
 
 

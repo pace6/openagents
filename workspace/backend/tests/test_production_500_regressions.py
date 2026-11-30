@@ -100,7 +100,8 @@ def dead_browser(db, workspace, monkeypatch):
 
     async def open_checked(_tab, url, **kwargs):
         await guard_browser_url(url)
-        return {"url": url, "title": "", "warnings": []}
+        return {"url": url, "title": "", "warnings": [],
+                "session_id": "replacement-session", "live_url": "https://example.com/live"}
 
     mgr.open_tab = AsyncMock(side_effect=open_checked)
     mgr.screenshot = AsyncMock(return_value=b"png-test")
@@ -111,15 +112,40 @@ def dead_browser(db, workspace, monkeypatch):
     return tab, mgr
 
 
-@pytest.mark.parametrize("operation", ["screenshot", "reconnect"])
-def test_browser_recovers_chromium_error_page(client, db, workspace, dead_browser, operation):
-    tab, mgr = dead_browser
-    request = client.get if operation == "screenshot" else client.post
-    response = request(f"/v1/browser/tabs/{tab.id}/{operation}",
+# A dead browser is replaced only by an explicit, confirmed reconnect
+# (docs/browser-session-recovery.md): reads answer a retryable 503 and keep it.
+def _replace(client, workspace, tab):
+    return client.post(f"/v1/browser/tabs/{tab.id}/reconnect",
+                       params={"confirm_replace": True, "expected_session_id": "dead-session"},
                        headers={"X-Workspace-Token": workspace["token"]})
-    assert response.status_code == 200
-    if operation == "screenshot":
-        assert response.content == b"png-test"
+
+
+def test_dead_browser_read_keeps_its_session_and_asks_to_retry(client, db, workspace, dead_browser):
+    tab, mgr = dead_browser
+    response = client.get(f"/v1/browser/tabs/{tab.id}/screenshot",
+                          headers={"X-Workspace-Token": workspace["token"]})
+    assert response.status_code == 503
+    assert response.headers["retry-after"] == "2"
+    mgr.open_tab.assert_not_awaited()
+    mgr.close_tab.assert_not_awaited()
+    db.refresh(tab)
+    assert tab.session_id == "dead-session"
+
+
+def test_reconnect_without_confirmation_replaces_nothing(client, db, workspace, dead_browser):
+    tab, mgr = dead_browser
+    response = client.post(f"/v1/browser/tabs/{tab.id}/reconnect",
+                           headers={"X-Workspace-Token": workspace["token"]})
+    assert response.status_code == 400
+    mgr.open_tab.assert_not_awaited()
+    db.refresh(tab)
+    assert tab.session_id == "dead-session"
+
+
+def test_confirmed_reconnect_recovers_chromium_error_page(client, db, workspace, dead_browser):
+    tab, mgr = dead_browser
+    response = _replace(client, workspace, tab)
+    assert response.status_code == 200, response.text
     mgr.open_tab.assert_awaited_once_with(tab.id, "about:blank", bb_context_id="saved-cookies", api_key="test-key")
     db.refresh(tab)
     assert tab.session_id == "replacement-session"
@@ -132,8 +158,7 @@ def test_unsafe_saved_target_returns_400(client, db, workspace, dead_browser, ur
     tab, mgr = dead_browser
     tab.url = url
     db.commit()
-    response = client.get(f"/v1/browser/tabs/{tab.id}/screenshot",
-                          headers={"X-Workspace-Token": workspace["token"]})
+    response = _replace(client, workspace, tab)
     assert response.status_code == 400
     assert response.json()["data"]["error_code"]
     mgr.screenshot.assert_not_awaited()

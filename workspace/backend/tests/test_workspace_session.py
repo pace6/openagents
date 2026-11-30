@@ -15,9 +15,8 @@ import pytest
 
 from app import firebase_auth
 
-# Always patch/read config through firebase_auth.config, never a separately
-# imported handle: test_identity_defaults reloads app.config mid-session, so a
-# module-level `from app.config import config` here would go stale.
+# Patch/read config through firebase_auth.config: that is the object the code
+# under test reads.
 
 # ≥32 bytes keeps PyJWT's HMAC key-length warning quiet.
 SECRET = "test-session-secret-0123456789abcdef0123456789abcdef"
@@ -222,6 +221,8 @@ class _Resp:
 
 class TestExchange:
     def test_exchange_verifies_returned_id_token(self, monkeypatch):
+        # No web API key is configured by default; the exchange needs one.
+        monkeypatch.setattr(firebase_auth.config, "FIREBASE_WEB_API_KEY", "web-api-key")
         with patch("httpx.post", return_value=_Resp(200, {"idToken": "id-1"})) as post, \
              patch("app.firebase_auth.verify_firebase_claims", return_value=CLAIMS) as vf:
             assert firebase_auth.exchange_custom_token("ct") == CLAIMS

@@ -50,7 +50,10 @@ def test_get_and_patch_never_return_raw_secret_and_preserve_stored_keys(client, 
     got = client.get(f"/v1/workspaces/{workspace['id']}", headers=headers)
     assert got.status_code == 200
     assert SECRET not in got.text
-    assert got.json()['data']['settings'] == {'theme': 'dark', 'monitorMode': True}
+    settings = got.json()['data']['settings']
+    # realtime_stream is the server-wide live-stream switch, added to every answer.
+    settings.pop('realtime_stream')
+    assert settings == {'theme': 'dark', 'monitorMode': True}
     changed = client.patch(f"/v1/workspaces/{workspace['id']}", headers=headers, json={'settings': {'theme': 'light', 'monitorMode': False}})
     assert changed.status_code == 200
     assert SECRET not in changed.text

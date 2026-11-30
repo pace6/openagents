@@ -152,13 +152,6 @@ class TestDirectorRule:
         assert meta.get("target_agents") == ["agent-alpha"]
         assert not meta.get("informational") and not meta.get("from_non_director")
 
-    def test_explicit_director_field_wins_over_creator(self, client, workspace, people):
-        ch = _create_thread(client, workspace, name="handed", by="ned", director="mia@acme.test")
-        meta = _post(client, workspace, channel=ch, by="ned", content="notes from the call")
-        assert meta.get("informational") is True
-        meta = _post(client, workspace, channel=ch, by="mia", content="kick it off")
-        assert meta.get("target_agents") == ["agent-alpha"]
-
     def test_agent_messages_are_not_affected(self, client, workspace, people):
         ch = _create_thread(client, workspace, name="launch", by="mia")
         meta = _post(client, workspace, channel=ch, by="x", content="Done — results attached.",
@@ -186,6 +179,19 @@ class TestNonDirectorRouting:
             monkeypatch.setattr(workspace_mod, "_route_with_llm", fake)
             return calls
         return install
+
+    def test_explicit_director_field_wins_over_creator(self, client, workspace, people, router):
+        # Creator and director are two people in the room, so the director's
+        # plain message is the router's to place.
+        router([], decision="stop")
+        ch = _create_thread(client, workspace, name="handed", by="ned", director="mia@acme.test")
+        meta = _post(client, workspace, channel=ch, by="ned", content="notes from the call")
+        assert meta.get("informational") is True
+        assert meta.get("director_email") == "mia@acme.test"
+        router(["agent-alpha"], decision="assign")
+        meta = _post(client, workspace, channel=ch, by="mia", content="kick it off")
+        assert meta.get("target_agents") == ["agent-alpha"]
+        assert not meta.get("informational") and not meta.get("from_non_director")
 
     def test_answer_to_the_agent_reaches_it_flagged(self, client, workspace, people, router):
         calls = router(["agent-alpha"], decision="assign")

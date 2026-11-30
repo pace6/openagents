@@ -7,6 +7,7 @@ import httpx
 import pytest
 
 from app.services import cloud_providers, model_probe, tokenpay
+from tests.test_visibility import people  # noqa: F401  (fixture)
 
 KEY = "sk-tokenpay-test-secret"
 CATALOG = {"data": [
@@ -112,17 +113,23 @@ def test_saved_key_is_masked_and_lists_live_models_server_side(client, workspace
 
 
 @pytest.mark.parametrize("agent_type, base_url", [("claude", tokenpay.ANTHROPIC_BASE_URL), ("codex", tokenpay.BASE_URL)])
-def test_saved_access_delivers_protocol_specific_endpoint_to_node(client, workspace, agent_type, base_url):
+def test_saved_access_delivers_protocol_specific_endpoint_to_node(client, workspace, people, agent_type, base_url):
     access_id = _save(client, workspace)
-    headers = {"X-Workspace-Token": workspace["token"]}
-    code = client.post(f"/v1/workspaces/{workspace['id']}/pairing-codes", headers=headers).json()["data"]["code"]
-    node_id = client.post("/v1/nodes/redeem", json={"code": code, "node_key": "tokenpay-node"}).json()["data"]["nodeId"]
-    response = client.post(f"/v1/nodes/{node_id}/commands", headers=headers, json={
+    # A pairing code is minted by a signed-in member, never by the workspace token.
+    code = client.post(f"/v1/workspaces/{workspace['id']}/pairing-codes",
+                       headers={"Authorization": "Bearer mia"}).json()["data"]["code"]
+    node = client.post("/v1/nodes/redeem", json={"code": code, "node_key": "tokenpay-node"}).json()["data"]
+    node_id = node["nodeId"]
+    # Only the connection's owner manages its agents.
+    response = client.post(f"/v1/nodes/{node_id}/commands", headers={"Authorization": "Bearer mia"}, json={
         "action": "create_agent", "args": {"name": "wallet-agent", "type": agent_type, "modelAccessId": access_id, "model": "dual"},
     })
     assert response.status_code == 200, response.text
     assert KEY not in response.text
-    heartbeat = client.post("/v1/nodes/heartbeat", headers=headers, json={"node_id": node_id})
+    # The node polls with its own token from the redeem.
+    heartbeat = client.post("/v1/nodes/heartbeat", headers={"X-Workspace-Token": node["token"]},
+                            json={"node_id": node_id})
+    assert heartbeat.status_code == 200, heartbeat.text
     args = heartbeat.json()["data"]["commands"][0]["args"]
     assert args["apiKey"] == KEY and args["baseUrl"] == base_url
     assert "modelAccessId" not in args

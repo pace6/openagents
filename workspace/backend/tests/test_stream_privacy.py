@@ -138,9 +138,12 @@ def _live(client, workspace, monkeypatch, published, headers):
         return sub
 
     monkeypatch.setattr(agent_stream.hub, "subscribe_live", subscribe_live)
+    # The live stream is on only where Redis is configured; the tests have none.
+    agent_stream.configure_live_stream(True)
     try:
         r = client.get(f"/v1/events/live?network={workspace['id']}", headers=headers)
     finally:
+        agent_stream.configure_live_stream(None)
         agent_stream.configure_allowlist("")
     assert r.status_code == 200, r.text
     out = []

@@ -891,11 +891,14 @@ class TestSharedBrowserRouterRejectsInternal:
         assert opened.status_code == 200
         tab_id = opened.json()["data"]["id"]
 
-        resp = client.post(f"/v1/browser/tabs/{tab_id}/navigate", json={
-            "url": url,
-            "network": workspace["id"],
-            "source": "openagents:agent-ssrf",
-        }, headers={"X-Workspace-Token": workspace["token"]})
+        # The tab is alive (no Chromium here), so the URL check is what answers.
+        with patch("app.browser.BrowserManager.probe_session",
+                   new=AsyncMock(return_value={"status": "alive"})):
+            resp = client.post(f"/v1/browser/tabs/{tab_id}/navigate", json={
+                "url": url,
+                "network": workspace["id"],
+                "source": "openagents:agent-ssrf",
+            }, headers={"X-Workspace-Token": workspace["token"]})
         assert resp.status_code == 400
         assert resp.json()["data"]["error_code"] in (
             "BLOCKED_PRIVATE_ADDRESS", "UNSUPPORTED_SCHEME", "BLOCKED_PORT",
