@@ -10,18 +10,27 @@ claims any workspace whose creator_email is unset, after which
 _verify_workspace_access grants that email full access.
 """
 
-import importlib
-import os
+import importlib.util
+
+import app.config
 
 
 def _fresh_config(monkeypatch, **env):
-    """Re-import the config module with a controlled environment."""
+    """A Config read from a controlled environment.
+
+    Config reads the environment when its class body runs, so this executes
+    app/config.py again as a separate module. Reloading app.config instead
+    would replace the `config` object the routers already hold, and later
+    tests' monkeypatches would miss it.
+    """
     for key in ("FIREBASE_PROJECT_ID", "APPLE_CLIENT_IDS"):
         monkeypatch.delenv(key, raising=False)
     for key, value in env.items():
         monkeypatch.setenv(key, value)
-    import app.config as config_module
-    return importlib.reload(config_module).config
+    spec = importlib.util.spec_from_file_location("_fresh_app_config", app.config.__file__)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.config
 
 
 def test_firebase_project_id_defaults_to_empty(monkeypatch):
@@ -44,8 +53,7 @@ def test_identity_providers_still_configurable(monkeypatch):
 
 def test_firebase_verification_fails_closed_without_a_project(monkeypatch):
     """With no project configured, token verification must not initialize."""
-    _fresh_config(monkeypatch)
     import app.firebase_auth as firebase_auth
-    importlib.reload(firebase_auth)
-    monkeypatch.setattr(firebase_auth, "_firebase_initialized", False, raising=False)
+    monkeypatch.setattr(firebase_auth, "config", _fresh_config(monkeypatch))
+    monkeypatch.setattr(firebase_auth, "_firebase_initialized", False)
     assert firebase_auth.verify_firebase_token("any.token.value") is None
