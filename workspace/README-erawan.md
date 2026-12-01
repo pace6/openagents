@@ -93,8 +93,8 @@ erawan run --component web <app> python -m app.storage_copy --dry-run
 erawan run --component web <app> python -m app.storage_copy
 ```
 
-The old disk is kept until `erawan disk release pixelteam-workspace` gives it
-back, for good: the founder's call.
+Then `erawan disk release --force <app>` gives the old disk back, for good,
+once every file is checked in the bucket (the Workspace's: 2026-12-01).
 
 ## Keys
 
