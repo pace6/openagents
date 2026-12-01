@@ -391,8 +391,7 @@ class GooseAdapter extends BaseAdapter {
       return;
     }
 
-    await this._autoTitleChannel(msgChannel, content);
-    await this.sendStatus(msgChannel, 'thinking...');
+    await this._autoTitleAndSendStatus(msgChannel, content);
 
     try {
       // null → stopped or a failure already reported; '' → empty success; str → answer.
