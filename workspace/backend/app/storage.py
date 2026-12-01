@@ -106,7 +106,7 @@ class LocalFileStore:
 
 
 class S3FileStore:
-    """Store files in AWS S3, or an S3-compatible store such as MinIO."""
+    """Store files in AWS S3, or an S3-compatible store (MinIO, RustFS)."""
 
     def __init__(
         self,
@@ -122,7 +122,7 @@ class S3FileStore:
         self.bucket = bucket
         kwargs: dict = {"region_name": region}
         if endpoint:
-            # MinIO serves buckets by path, not as a subdomain.
+            # Self-hosted S3 servers serve buckets by path, not as a subdomain.
             kwargs["endpoint_url"] = endpoint
             kwargs["config"] = Config(s3={"addressing_style": "path"})
         if access_key and secret_key:

@@ -29,7 +29,7 @@ def main() -> int:
         print(f"no directory at {root}: nothing to copy")
         return 0
     if not (config.S3_BUCKET and config.S3_ENDPOINT):
-        print("S3_ENDPOINT and S3_BUCKET are not set (add the minio add-on)", file=sys.stderr)
+        print("S3_ENDPOINT and S3_BUCKET are not set (add the `disk` add-on)", file=sys.stderr)
         return 1
 
     store = S3FileStore(

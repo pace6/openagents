@@ -71,10 +71,10 @@ opening. Polling stops when the live connection opens.
 Uploaded files (and registry artifacts) go through `app/storage.py`. Where
 they are kept is the env's choice:
 
-- **S3**, when `S3_ENDPOINT` is set: the `minio` add-on sets it, with
-  `S3_ACCESS_KEY`, `S3_SECRET_KEY` and `S3_BUCKET` (`app`). A new `minio`
-  add-on on Erawan is Versity S3 Gateway, not MinIO; requests are path-style.
-  Keys are `<workspace id>/<file id>/<name>`, the same as on disk.
+- **S3**, when `S3_ENDPOINT` is set: Erawan's `disk` add-on (RustFS, an S3
+  server; not the component's `disk:` volume) sets it, with
+  `S3_ACCESS_KEY`, `S3_SECRET_KEY` and `S3_BUCKET` (`app`); requests are
+  path-style. Keys are `<workspace id>/<file id>/<name>`, the same as on disk.
 - **The app's disk** otherwise: `FILE_STORAGE_PATH`, `/data/files`
   (`erawan.yaml` `disk: true`).
 
@@ -82,7 +82,7 @@ The disk is why a deploy goes dark for about 20 seconds: Erawan stops the old
 version before it starts the new one, since only one can hold the disk. With
 no disk, the new version is ready before the old one stops (Pixel Team #76).
 
-Moving off the disk: add `minio` to `erawan.yaml`'s add-ons and deploy, with
+Moving off the disk: add `disk` to `erawan.yaml`'s add-ons and deploy, with
 the disk still declared. New files go to S3; a file S3 lacks is still read
 from the disk while one is mounted. Then copy the old ones, which is safe to
 run twice and deletes nothing:
