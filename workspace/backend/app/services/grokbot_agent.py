@@ -51,6 +51,7 @@ import httpx
 from sqlalchemy import and_, func, select
 
 from app.config import config
+from app.services import bot_files
 from app.services.hermes_agent import AgentRunError
 
 logger = logging.getLogger(__name__)
@@ -425,9 +426,10 @@ _TOOLS = [
             "type": "object",
             "properties": {
                 "reference": {"type": "string", "description": "The wake payload's reference, exactly as received."},
-                "text": {"type": "string", "description": "Your answer, in Markdown."},
+                "text": {"type": "string", "description": "Your answer, in Markdown. May be empty when files are given."},
+                "files": bot_files.ATTACH,
             },
-            "required": ["reference", "text"],
+            "required": ["reference"],
             "additionalProperties": False,
         },
     },
@@ -446,7 +448,7 @@ _TOOLS = [
 ]
 
 # The team's knowledge base (app/services/bot_knowledge.py), rooms, approvals, issues and posts.
-from app.services import bot_approvals, bot_context, bot_files, bot_issues, bot_knowledge, bot_post, bot_rooms  # noqa: E402
+from app.services import bot_approvals, bot_context, bot_issues, bot_knowledge, bot_post, bot_rooms  # noqa: E402
 from app.services import reply_rule  # noqa: E402
 
 _TOOLS = bot_context.unbound(
@@ -463,7 +465,9 @@ _INSTRUCTIONS = (
     "with a file_id workspace_read_thread lists. The team's Files: workspace_list_files (trash true for the trash) "
     "and workspace_read_file by file_id or path; asked to save a file there, workspace_upload_file (create_folder "
     "true makes its folder); asked to make a folder, rename, move, delete or bring back a file or folder, "
-    "workspace_manage_files (delete is trash, undone by restore). When the message needs what the team "
+    "workspace_manage_files (delete is trash, undone by restore). To send a picture or a file with a post, "
+    "give workspace_post_reply or workspace_post_message files (file_ids or paths in Files; save a new one "
+    "with workspace_upload_file first). When the message needs what the team "
     "wrote down, workspace_search_knowledge and workspace_read_knowledge with the same reference; asked to write something down for the team, workspace_create_knowledge (create_folder true puts it in a folder that is not there yet), or workspace_update_knowledge for an entry that already covers it (workspace_delete_knowledge only when asked to delete one). Asked to file work, workspace_create_issue (workspace_list_boards for the boards); asked what issues there are, workspace_list_issues; asked to close, move, reassign or rename one or to rewrite its description, workspace_update_issue; asked to add to one or note something on it, workspace_comment_issue (workspace_read_issue reads one in full). Asked to post something new in a room (not an answer to a wake), workspace_post_message (workspace_list_rooms for your rooms). "
     "Working without a wake (on your own, or when a reference has expired), the same tools take your @name "
     "(bot) and a room, or a message id from workspace_read_room, instead of a reference."
@@ -530,7 +534,7 @@ async def call_tool(db, name: str, cfg, fields: dict, owner: str, args: dict) ->
         note_read(fields)
         return _tool_text(thread_text(db, cfg, fields))
     if name == "workspace_post_reply":
-        return await post_text(db, cfg, fields, args.get("text"))
+        return await post_text(db, cfg, fields, args.get("text"), args.get("files"), owner)
     if name in bot_issues.NAMES:
         return bot_issues.call(db, name, cfg, fields, args)
     if name in bot_files.NAMES:
@@ -623,12 +627,13 @@ def pass_back(cfg, fields: dict) -> str:
     return f'bot "{cfg.agent_name}" and {said}'
 
 
-async def post_text(db, cfg, fields: dict, text) -> dict:
-    """Post a bot's answer where a wake points (Grok Bot, ChatGPT dots)."""
+async def post_text(db, cfg, fields: dict, text, files=None, owner: Optional[str] = None) -> dict:
+    """Post a bot's answer, with any files from Files, where a wake points (Grok Bot, ChatGPT dots)."""
+    from app.services import files_write
     from app.services.cloud_agent import _post_response
 
     text = (text or "").strip() if isinstance(text, str) else ""
-    if not text:
+    if not text and not files:
         return _tool_text("Nothing to post: text is empty.", error=True)
     if len(text) > _REPLY_CHARS:
         text = text[:_REPLY_CHARS] + "\n\n(cut at 16,000 characters)"
@@ -645,17 +650,25 @@ async def post_text(db, cfg, fields: dict, text) -> dict:
                 ChannelMember.agent_name == cfg.agent_name,
             )
         ).scalar_one_or_none()
+    attached = []
+    if files:
+        if target.startswith("channel/") and channel is None:
+            return _tool_text("Refused: you are not in this room, so you cannot post files in it.", error=True)
+        try:
+            attached = bot_files.attachments(db, cfg, owner, channel, fields.get("s"), files)
+        except files_write.Refused as r:
+            return _tool_text(f"Refused: {r.message}", error=True)
     called = bot_post.called_room_bots(db, channel, cfg.agent_name, text) if channel else None
     # An @name starts a new request. @bots carries the wake's depth on, so
     # CLOUD_AGENT_MAX_DEPTH ends bots calling each other with it (Pixel Team #53).
     fresh = bool(called) and not bot_post.calls_all_bots(text)
     await _post_response(
-        db, cfg.workspace_id, target, cfg.agent_name, text,
-        0 if fresh else int(fields.get("d") or 0),
+        db, cfg.workspace_id, target, cfg.agent_name, text or bot_post.files_only_text(attached),
+        0 if fresh else int(fields.get("d") or 0), attachments=attached or None,
         explicit_targets=called, dispatch_room_mentions=channel is not None,
         in_reply_to=fields.get("e"), trigger_source=fields.get("s") or None,
     )
-    return _tool_text("Posted in the thread.")
+    return _tool_text("Posted in the thread" + bot_post.with_files(attached) + ".")
 
 
 def _ack(db, link: Link, challenge) -> dict:

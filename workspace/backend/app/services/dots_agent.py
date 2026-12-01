@@ -44,6 +44,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from app.config import config
+from app.services import bot_files
 from app.services import grokbot_agent as grok
 from app.services.grokbot_agent import Link, _rpc_error, _rpc_result, _sign, _tool_text, _unsign
 from app.services.hermes_agent import AgentRunError
@@ -329,8 +330,9 @@ _TOOLS = [
         ),
         "inputSchema": {"type": "object", "properties": {
             "reference": _REF,
-            "text": {"type": "string", "description": "Your answer, in Markdown."},
-        }, "required": ["reference", "text"], "additionalProperties": False},
+            "text": {"type": "string", "description": "Your answer, in Markdown. May be empty when files are given."},
+            "files": bot_files.ATTACH,
+        }, "required": ["reference"], "additionalProperties": False},
     },
     {
         "name": "workspace_ack",
@@ -370,7 +372,7 @@ _EVENTS = [{
 }]
 
 # The team's knowledge base (app/services/bot_knowledge.py), rooms, approvals, issues and posts.
-from app.services import bot_approvals, bot_context, bot_files, bot_issues, bot_knowledge, bot_post, bot_rooms  # noqa: E402
+from app.services import bot_approvals, bot_context, bot_issues, bot_knowledge, bot_post, bot_rooms  # noqa: E402
 from app.services import reply_rule  # noqa: E402
 
 _TOOLS = bot_context.unbound(
@@ -383,7 +385,9 @@ _INSTRUCTIONS = (
     "file_id workspace_read_thread lists. The team's Files: workspace_list_files (trash true for the trash) "
     "and workspace_read_file by file_id or path; asked to save a file there, workspace_upload_file (create_folder "
     "true makes its folder); asked to make a folder, rename, move, delete or bring back a file or folder, "
-    "workspace_manage_files (delete is trash, undone by restore). When the message needs what the team wrote down, "
+    "workspace_manage_files (delete is trash, undone by restore). To send a picture or a file with a post, give "
+    "workspace_post_reply or workspace_post_message files (file_ids or paths in Files; save a new one with "
+    "workspace_upload_file first). When the message needs what the team wrote down, "
     "workspace_search_knowledge and workspace_read_knowledge with the same reference; asked to write something down for the team, workspace_create_knowledge (create_folder true puts it in a folder that is not there yet), or workspace_update_knowledge for an entry that already covers it (workspace_delete_knowledge only when asked to delete one). Asked to file work, workspace_create_issue (workspace_list_boards for the boards); asked what issues there are, workspace_list_issues; asked to close, move, reassign or rename one or to rewrite its description, workspace_update_issue; asked to add to one or note something on it, workspace_comment_issue (workspace_read_issue reads one in full). Asked to post something new in a room (not an answer to an event), workspace_post_message (workspace_list_rooms for your rooms). "
     "Working without an event (on your own, or when a reference has expired), the same tools take your @name "
     "(bot) and a room, or a message id from workspace_read_room, instead of a reference."

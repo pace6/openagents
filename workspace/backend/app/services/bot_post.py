@@ -14,6 +14,9 @@ room within a day is reported as already posted, not posted again.
 A new post wakes only the bots it @-names; the router does not pick one, so
 a bot's report does not set the room's other bots talking. @bots (or @บอท)
 names every other bot in the room and no person (Pixel Team #53).
+
+A post, new or a reply, may carry files from Files (Pixel Team #66;
+bot_files.attachments says which).
 """
 
 import re
@@ -23,6 +26,7 @@ from typing import Optional
 from sqlalchemy import select
 
 from app.models import Channel, ChannelMember, EventRecord
+from app.services import bot_files
 
 TOOLS = [
     {
@@ -50,10 +54,12 @@ TOOLS = [
                 "room": {"type": "string", "description": "The room's title (\"Bug Report\" or \"#Bug Report\") or name, from workspace_list_rooms."},
                 "text": {"type": "string", "description": (
                     "The message, in Markdown. @name a bot or person to call them; @bots calls every other bot "
-                    "in the room and no person, @everyone every person and no bot.")},
+                    "in the room and no person, @everyone every person and no bot. May be empty when files "
+                    "are given.")},
+                "files": bot_files.ATTACH,
                 "key": {"type": "string", "description": "Any id you choose for this one message; the same key again is not posted twice."},
             },
-            "required": ["room", "text"],
+            "required": ["room"],
             "additionalProperties": False,
         },
     },
@@ -157,6 +163,15 @@ def called_room_bots(db, channel, bot: str, text: str) -> list:
             if re.search(r"(?<![\w@])@" + re.escape(n) + r"(?![\w@-]|\.[\w-])", prose, re.IGNORECASE)]
 
 
+def files_only_text(attached: list) -> str:
+    """A message of files alone carries their names as its text, as the web's and the app's do."""
+    return ", ".join(a["filename"] for a in attached)
+
+
+def with_files(attached: list) -> str:
+    return f" with {len(attached)} file{'s' if len(attached) != 1 else ''}" if attached else ""
+
+
 def called_bots_in(db, workspace_id: str, target: str, bot: str, text: str) -> list:
     """The bots of the room ``target`` that ``text`` @-mentions; none outside a room."""
     if not target.startswith("channel/"):
@@ -189,7 +204,8 @@ async def call(db, name: str, link, provider: str, args: dict) -> dict:
         return _text(problem, error=True)
     text = args.get("text")
     text = text.strip() if isinstance(text, str) else ""
-    if not text:
+    files = args.get("files")
+    if not text and not files:
         return _text("Nothing to post: text is empty.", error=True)
     if len(text) > grok._REPLY_CHARS:
         text = text[:grok._REPLY_CHARS] + "\n\n(cut at 16,000 characters)"
@@ -198,12 +214,18 @@ async def call(db, name: str, link, provider: str, args: dict) -> dict:
     target = f"channel/{channel.name}"
     if key and _posted_before(db, cfg, target, key):
         return _text(f"Already posted in {_label(channel)} with this key; not posted again.")
+    from app.services import files_write
+    try:
+        attached = bot_files.attachments(db, cfg, link.owner, channel, None, files)
+    except files_write.Refused as r:
+        return _text(f"Refused: {r.message}", error=True)
 
     await _post_response(
-        db, cfg.workspace_id, target, cfg.agent_name, text, 0,
+        db, cfg.workspace_id, target, cfg.agent_name, text or files_only_text(attached), 0,
+        attachments=attached or None,
         explicit_targets=called_room_bots(db, channel, cfg.agent_name, text),
         dispatch_room_mentions=True,
         extra_metadata={"post_key": key} if key else None,
     )
     grok.touch_contact(db, cfg)
-    return _text(f"Posted in {_label(channel)}.")
+    return _text(f"Posted in {_label(channel)}{with_files(attached)}.")

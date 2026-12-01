@@ -12,6 +12,7 @@ import { handoffFromMessage } from '@/lib/handoff'; // v1.1 M6
 import { isYumiWelcome } from '@/lib/yumi-onboarding';
 import { useHumanNames } from '@/hooks/use-team-roster';
 import { isShareNotice, type ShareRequestStatus } from '@/lib/share-requests';
+import { humanMessageContent } from '@/lib/message-content';
 import { attachmentsFromMetadata } from './message-attachments';
 import { HumanMessageRow } from './human-message-row';
 import { AgentMessageRow } from './agent-message-row';
@@ -61,8 +62,9 @@ export const ChatMessage = memo(function ChatMessage({ message, agents = [], fal
   const selfMention = currentUser.isAuthenticated && currentUser.id.includes('@') ? currentUser.id.toLowerCase() : undefined;
   const agent = agents.find((a) => a.agentName === message.senderName);
   const yumiWelcome = isYumiWelcome(message, agent);
-  const displayContent = yumiWelcome ? t('yumiOnboarding.greeting') : message.content;
   const attachments = attachmentsFromMetadata(message.metadata);
+  // A bot's message of files alone carries their names as its text, as a person's does (Pixel Team #66).
+  const displayContent = yumiWelcome ? t('yumiOnboarding.greeting') : humanMessageContent(message.content, attachments);
   const timestamp = message.createdAt ? formatTime(message.createdAt) : null;
 
   // OpenAgents Share notices ("Raphael approved Maya's request.") — a system line

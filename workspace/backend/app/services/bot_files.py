@@ -13,6 +13,10 @@ by id or path, with the bot's own rights. A photo comes back as an MCP image
 workspace_list_files, workspace_upload_file and workspace_manage_files list,
 add to and organise Files, through services/files_write.py as the web does.
 
+workspace_post_reply and workspace_post_message take `files` (Pixel Team #66):
+files in Files, by file_id or path, that go with the message as a person's
+attachments do (attachments, below).
+
 What a bot may do in Files: as for the knowledge base (bot_knowledge._bot),
 the access model's rights of the bot, which include its owner's unless other
 people may call the bot. It changes Files only while its owner is in the team
@@ -126,7 +130,13 @@ TOOLS = [
 ]
 NAMES = {t["name"] for t in TOOLS}
 
-_IMAGE_SIDE = 1600              # longest side a photo is sent at
+# The post tools' `files` (bot_post, grokbot_agent, dots_agent).
+ATTACH = {"type": "array", "items": {"type": "string"}, "description": (
+    "Files to send with the message, each a file_id or a path in Files (workspace_list_files; "
+    "workspace_upload_file gives the file_id of one you just saved). They show under the message as a "
+    "person's attachments do, a photo as a picture. Only files everyone in the room may open.")}
+
+_IMAGE_SIDE = 1600             # longest side a photo is sent at
 _IMAGE_BYTES = 4 * 1024 * 1024  # a photo that cannot be made smaller than this is not sent
 _TEXT_CHARS = 40_000
 _SCANNED = 2000                 # records a listing looks through at most
@@ -510,6 +520,85 @@ def manage(db, cfg, owner_email: Optional[str], args: dict) -> tuple:
     count, event = fw.rename_folder(db, wid, folder, new, source=source, may_act=may_act)
     db.commit()
     return f"Moved the folder {folder} to {new} ({count} files and folders with it).", [event]
+
+
+# ---------------------------------------------------------------------------
+# Files a bot posts with its message
+# ---------------------------------------------------------------------------
+
+def _unseen(db, cfg, channel, reader: Optional[str], record) -> Optional[str]:
+    """Why some who read the post could not open the file, or None.
+
+    The web attaches only a file it uploads at that moment into the room,
+    which therefore has the room's own readers; it has no rule for an older
+    file seen by fewer people, so such a file is refused rather than shown to
+    some readers as a broken attachment. `channel` is the room, or None for a
+    direct message, whose one reader is `reader` (the source it answers).
+    """
+    from app.models import Workspace
+    from app.services.access_model import (
+        Principal, can_read_file, channel_participant_emails, file_metadata_many, resource_for_channel,
+        role_for_email,
+    )
+    from app.services.message_attachments import _sender
+    wid = str(cfg.workspace_id)
+    name = record.filename.rsplit("/", 1)[-1]
+    bot = Principal("agent", agent_name=cfg.agent_name, workspace_id=wid)
+    if file_metadata_many(db, wid, bot, [record])[record.id]["effective_visibility"] == "public":
+        return None
+    if channel is None:
+        person = _sender(db, wid, reader or "")
+        if person is not None and can_read_file(db, wid, person, record):
+            return None
+        return f"{name} is not shared with the person you answer, so they could not open it."
+    if resource_for_channel(channel).visibility == "public":
+        return (f"{name} is not public, and everyone in the team reads this room. Save it into this room "
+                "(workspace_upload_file in this room, visibility left out) or as public, and attach that.")
+    workspace = db.get(Workspace, wid)
+    emails = set(channel_participant_emails(db, channel)) | ({channel.owner_email.strip().lower()}
+                                                             if (channel.owner_email or "").strip() else set())
+    unseen = [e for e in emails
+              if not can_read_file(db, wid, Principal("human", email=e, role=role_for_email(db, workspace, e),
+                                                      workspace_id=wid), record)]
+    if not unseen:
+        return None
+    return (f"{name} is seen by fewer people than this room: {len(unseen)} of its people could not open it. "
+            "Save it into this room (workspace_upload_file in this room, visibility left out) and attach that.")
+
+
+def attachments(db, cfg, owner_email: Optional[str], channel, reader: Optional[str], wanted) -> list:
+    """The `files` of a post, as a person's message carries them (the web's
+    use-chat-send.ts: fileId, filename, contentType, url), or files_write.Refused.
+
+    Each is found in Files by file_id or path with the bot's rights, as
+    workspace_read_file finds it: one it may not read is answered as one that
+    is not there. The web's size limit holds, and every reader of the post
+    (`channel` and `reader` as for _unseen) must be able to open it.
+    """
+    from app.config import config
+    from app.services import files_write as fw
+
+    if wanted is None:
+        return []
+    if not isinstance(wanted, list) or not all(isinstance(w, str) and w.strip() for w in wanted):
+        raise fw.Refused(400, "files is a list of file_ids or paths in Files.")
+    _, may = _access(db, cfg, owner_email)
+    out = []
+    for given in (w.strip() for w in wanted):
+        record = _record(db, cfg, may, given, None) or _record(db, cfg, may, None, given)
+        if record is None:
+            raise fw.Refused(404, f'No file "{given}" in Files that you may read.')
+        if any(a["fileId"] == record.id for a in out):
+            continue
+        if (record.size or 0) > config.MAX_FILE_SIZE:
+            raise fw.Refused(400, f"{record.filename}: {fw.too_large_message()}")
+        problem = _unseen(db, cfg, channel, reader, record)
+        if problem:
+            raise fw.Refused(403, problem)
+        out.append({"fileId": record.id, "filename": record.filename,
+                    "contentType": record.content_type or "application/octet-stream",
+                    "url": f"/v1/files/{record.id}"})
+    return out
 
 
 async def call(db, name: str, cfg, fields: dict, args: dict, owner_email: Optional[str] = None,

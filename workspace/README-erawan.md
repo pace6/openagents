@@ -237,7 +237,8 @@ founder settled how they behave on 2026-11-30.
 
 Pixel Team #70. Every bot the Workspace serves tools to (Grok Bots, dots and
 Claude Code over MCP; Pixel Bot and Hermes through `/v1/bot-tools`) works in
-Files (`services/bot_files.py`) with four tools:
+Files (`services/bot_files.py`) with four tools (and, over MCP, attaches
+files to its posts: A bot's message with files, below):
 
 - `workspace_list_files`: the folders and files in one folder (or the top
   level), every file under it with `recursive`, or the trash with `trash`
@@ -280,6 +281,33 @@ refused (403), and a folder or a trash entry with one such file in it,
 whoever can see it, is refused whole with nothing changed. A replace over a
 file the caller cannot see gives the upload the next "(2)" name instead. A
 `.keep` never blocks: it is the folder, not a file.
+
+## A bot's message with files
+
+Pixel Team #66. `workspace_post_reply` and `workspace_post_message` take
+`files`: a list of file_ids or paths in Files, found as `workspace_read_file`
+finds them (the bot's rights, which include its owner's unless other people
+may call the bot; one it may not read is answered as one that is not there).
+A new picture goes up with `workspace_upload_file` first and is attached by
+the file_id it returns. The message carries them as `payload.attachments` in
+the web composer's shape (`fileId`, `filename`, `contentType`,
+`url` `/v1/files/<id>`), so the web and the app show them as a person's,
+photos as pictures. Text may be empty: the message's text is then the
+files' names, as a person's files-only message has, and the web and the app
+hide it under the files. Grok Bots, dots and Claude Code over MCP have the
+field; Pixel Bot and Hermes have no post tool (the server posts their answer).
+
+- Only in a room the bot is in (a reply into a room it has left is refused
+  when it carries files), and a file over `MAX_FILE_SIZE` is refused, as the
+  web's upload refuses it. The web limits neither the type nor the count.
+- Everyone who reads the post must be able to open each file: a public file
+  (or one that follows a public room) goes anywhere; in a public room
+  nothing narrower; in a private room only a file each of its people (its
+  participants and its owner) may read; in a direct message, one the person
+  answered may read. The web has no rule to copy here, because its composer
+  attaches only a file it uploads into the room at that moment, which has the
+  room's readers by construction; so a narrower file is refused with the
+  reason, and the bot is told to save it into the room and attach that.
 
 ## A room's instructions for a bot
 
