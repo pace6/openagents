@@ -420,7 +420,8 @@ _TOOLS = [
         "name": "workspace_post_reply",
         "description": (
             "Post your answer in the thread a wake refers to, under your name: at most once per wake, "
-            "with the same reference, and only when the message calls for an answer."
+            "with the same reference: to a person as in any conversation, to a bot only when its message "
+            "calls for an answer."
         ),
         "inputSchema": {
             "type": "object",

@@ -62,7 +62,8 @@ def test_the_mcp_servers_instructions_carry_the_rule():
         assert "post_reply once" not in instructions
     for tools in (grok._TOOLS, dots_agent._TOOLS):
         post = next(t for t in tools if t["name"] == "workspace_post_reply")["description"]
-        assert "at most once" in post and "only when the message calls for an answer" in post
+        assert "at most once" in post and "to a person as in any conversation" in post
+        assert "to a bot only when its message calls for an answer" in post
 
 
 def test_the_prompts_owners_paste_carry_the_rule():
@@ -74,10 +75,13 @@ def test_the_prompts_owners_paste_carry_the_rule():
 def test_the_thread_ends_with_the_rule_whether_the_bot_posts_or_not():
     text = reply_rule.thread_end("this same reference", reaction=False)
     assert text.startswith(
-        "Post with workspace_post_reply and this same reference only when there is a reason to: answering a "
-        "question, taking on a request a person made of you, reporting a result or that you are stuck, or "
-        "correcting something wrong. Never acknowledge or thank a bot. Otherwise post nothing; not posting is "
-        "the preferred choice.")
+        "Reply with workspace_post_reply and this same reference, at most once. When a person addresses you "
+        "(a question, a request, a remark or a joke), reply as you normally would in a conversation, naturally "
+        "and briefly. When a bot addresses you, reply only when there is a reason to: answering a question, "
+        "reporting a result or that you are stuck, or correcting something wrong. Never acknowledge or thank a "
+        "bot. Otherwise post nothing.")
+    # Pixel Team #72, reopened: people get a normal conversation, not silence.
+    assert "preferred choice" not in text
     assert '"No reply needed."' in text and "After posting" not in text
     assert reply_rule.thread_end("this same reference", reaction=True).startswith(
         "If a reply helps (a correction, the missing piece, a question back), post it with workspace_post_reply "
@@ -97,6 +101,7 @@ def test_a_chat_bots_prompt_is_its_owners_with_the_rule_after_it(db, workspace, 
     # A reaction's trigger carries its own rule (bot_reactions.py).
     assert prompts == [f"{OWNERS_PROMPT}\n\n{reply_rule.ANSWER}", OWNERS_PROMPT]
     assert "NO_REPLY" in reply_rule.ANSWER and "Never acknowledge or thank a bot" in reply_rule.ANSWER
+    assert "When a person addresses you" in reply_rule.ANSWER and "a joke" in reply_rule.ANSWER
 
 
 def test_a_pixel_bot_run_is_told_the_rule(db, workspace, monkeypatch):

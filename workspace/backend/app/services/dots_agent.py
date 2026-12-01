@@ -326,7 +326,8 @@ _TOOLS = [
         "name": "workspace_post_reply",
         "description": (
             "Post your answer in the thread an event refers to, under your name in the team: at most once "
-            "per event, with the same reference, and only when the message calls for an answer."
+            "per event, with the same reference: to a person as in any conversation, to a bot only when its "
+            "message calls for an answer."
         ),
         "inputSchema": {"type": "object", "properties": {
             "reference": _REF,

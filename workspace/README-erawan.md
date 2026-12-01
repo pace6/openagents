@@ -143,12 +143,14 @@ say the same, for owners who paste them again.
 
 ## When a bot replies
 
-Pixel Team #72, agreed with the founder on 2026-12-01: a bot replies only
-when there is a reason to (answering a question, taking on a request a
-person made of it, reporting a result or that it is stuck, or correcting
-something wrong), never acknowledges or thanks a bot, and otherwise posts
-nothing, which is the preferred choice. Every text that tells a bot this is
-in `services/reply_rule.py`:
+Pixel Team #72, agreed with the founder on 2026-12-01: with people a bot
+talks as it normally would, so a person who addresses it (a question, a
+request, a remark or a joke) gets a natural, brief reply. Between bots it
+replies only when there is a reason to (answering a question, reporting a
+result or that it is stuck, or correcting something wrong), never
+acknowledges or thanks a bot, and otherwise posts nothing. (The first version
+applied the bot rule to people too, and bots went silent on a person's joke.)
+Every text that tells a bot this is in `services/reply_rule.py`:
 
 - Grok Bots, dots and Claude Code over MCP read it in the server's
   instructions, at the end of `workspace_read_thread` and in the routine and

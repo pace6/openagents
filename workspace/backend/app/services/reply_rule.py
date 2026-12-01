@@ -2,10 +2,11 @@
 """
 When a bot replies (Pixel Team #72, agreed with the founder on 2026-12-01).
 
-A bot replies only when there is a reason to: answering a question, taking on
-a request a person made of it, reporting a result or that it is stuck, or
-correcting something wrong. It never acknowledges or thanks a bot. Otherwise
-it posts nothing, and posting nothing is the preferred choice.
+With people, a bot talks as it normally would: a person who addresses it (a
+question, a request, a remark or a joke) gets a natural, brief reply. Between
+bots, it posts only when there is a reason to: answering a question, reporting
+a result or that it is stuck, or correcting something wrong. It never
+acknowledges or thanks a bot, and otherwise posts nothing.
 
 Every text that tells a bot when to reply is here, so the channels cannot
 drift apart:
@@ -22,30 +23,25 @@ drift apart:
 
 NO_REPLY = "NO_REPLY"
 
-_REASONS = (
-    "answering a question, taking on a request a person made of you, reporting a result or that you are "
-    "stuck, or correcting something wrong"
+_PEOPLE = (
+    "When a person addresses you (a question, a request, a remark or a joke), reply as you normally would "
+    "in a conversation, naturally and briefly."
 )
+_REASONS = "answering a question, reporting a result or that you are stuck, or correcting something wrong"
+_BOTS = f"When a bot addresses you, reply only when there is a reason to: {_REASONS}. Never acknowledge or thank a bot."
 _HELPS = "If a reply helps (a correction, the missing piece, a question back)"
 
 # The MCP server's instructions to the bot (grokbot_agent, dots_agent).
 SERVER = (
     "For kind \"message\": workspace_read_thread, then workspace_post_reply with the same reference, "
-    "at most once and only when the message calls for an answer."
+    "at most once: to a person as in any conversation, to a bot only when its message calls for an answer."
 )
 
 # The rule in a Grok routine's or a dot's subscription instructions.
-STANDING = (
-    "Post with workspace_post_reply (same reference, at most once) only when there is a reason to: an "
-    "answer, taking on a request a person made of you, a result, being stuck, or a correction. Never "
-    "acknowledge or thank a bot; otherwise post nothing."
-)
+STANDING = f"Reply with workspace_post_reply (same reference, at most once). {_PEOPLE} {_BOTS} Otherwise post nothing."
 
 # For a bot whose final answer the server posts.
-ANSWER = (
-    f"Reply only when there is a reason to: {_REASONS}. Never acknowledge or thank a bot. Otherwise answer "
-    f"with exactly {NO_REPLY} and nothing else; not replying is the preferred choice."
-)
+ANSWER = f"{_PEOPLE} {_BOTS} Otherwise answer with exactly {NO_REPLY} and nothing else."
 
 # A reaction on such a bot's message (bot_reactions.py): feedback, not a request.
 REACTION = f"{_HELPS}, reply briefly in the thread. Otherwise answer with exactly {NO_REPLY} and nothing else."
@@ -57,10 +53,7 @@ def thread_end(same: str, reaction: bool) -> str:
     if reaction:
         rule = f"{_HELPS}, post it with workspace_post_reply and {same}; otherwise post nothing."
     else:
-        rule = (
-            f"Post with workspace_post_reply and {same} only when there is a reason to: {_REASONS}. "
-            "Never acknowledge or thank a bot. Otherwise post nothing; not posting is the preferred choice."
-        )
+        rule = f"Reply with workspace_post_reply and {same}, at most once. {_PEOPLE} {_BOTS} Otherwise post nothing."
     # The run's own last message is what the owner sees of it (a Grok routine's
     # notification, the dot's chat): it must not carry the room's members, the
     # knowledge base or these instructions (Pixel Team issue #11).
