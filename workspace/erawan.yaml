@@ -1,14 +1,18 @@
-# The Workspace as one Erawan app (Dockerfile). Postgres and Redis are add-ons;
-# the two keys the server signs with are Erawan's to make and keep. The Google
-# sign-in client is a person's to provide; the rest is in the app's env
-# (PUBLIC_URL and the settings listed in README-erawan.md).
+# The Workspace as one Erawan app (Dockerfile). Postgres, Redis and storage (S3, the
+# uploaded files) are add-ons; the two keys the server signs with are Erawan's
+# to make and keep. The Google sign-in client is a person's to provide; the
+# rest is in the app's env (PUBLIC_URL and the settings listed in
+# README-erawan.md).
 version: 1
-addons: [postgres, redis]
+addons: [postgres, redis, storage]
 components:
   web:
     path: .
     port: 8080
     public: true
+    # Still mounted while the files from before `storage` are copied out
+    # (README-erawan.md, Files). Without a disk a deploy starts the new
+    # version before it stops the old one; with one, it stops it first.
     disk: true
     resources:
       requests: {cpu: 500m, memory: 512Mi}
