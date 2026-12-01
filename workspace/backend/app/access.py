@@ -361,7 +361,12 @@ def resolve_user_role(db: Session, workspace: Workspace, authorization: Optional
         return None
 
     from app.services.permission_cache import cached
-    return cached(db, "role", workspace.id, [email], lambda: _role_for_email(db, workspace, email))
+    role = cached(db, "role", workspace.id, [email], lambda: _role_for_email(db, workspace, email))
+    if role is not None:
+        # A signed-in person using the workspace: who is online (presence.py).
+        from app.services.presence import note_seen
+        note_seen(workspace.id, email)
+    return role
 
 
 def _role_for_email(db: Session, workspace: Workspace, email: str) -> Optional[str]:

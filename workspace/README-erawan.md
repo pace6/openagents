@@ -462,6 +462,18 @@ the picture. A room's `icon` (`PATCH /v1/channels/{name}`, its owner) takes
 directory. A URL not uploaded here is refused. The web draws a bot's and a
 person's value (`AgentAvatar`, `HumanAvatarFace`).
 
+## Who is online
+
+Upstream tracks bots only. Here a person's membership row keeps
+`last_seen_at` (migration `e106`): every signed-in request to a workspace
+(`access.resolve_user_role`) notes it, at most once a minute per person and
+workspace in each worker, in a session of its own with a 200 ms lock timeout
+so it never touches or stalls the request (`app/services/presence.py`).
+`GET /v1/workspaces/{id}/team` sends `lastSeenAt` and `online` (seen within
+two minutes; the app asks at least once a minute while open). A machine
+token or a bot is nobody here. In the SQLite unit tests the write is off
+(`presence.ON_SQLITE`): their sessions share one connection.
+
 ## The number on the app's icon
 
 `services/badge.py`: what waits for a person in all their teams, the unread

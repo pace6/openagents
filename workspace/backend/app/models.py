@@ -467,6 +467,9 @@ class WorkspaceMembership(Base):
     user_id = Column(UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     role = Column(Text, nullable=False, default="member", server_default=text("'member'"))  # owner | admin | member | viewer
     created_at = Column(DateTime(timezone=True), default=_now, server_default=text("NOW()"))
+    # When this person last used the workspace (any signed-in request), kept
+    # to the minute (app/services/presence.py); NULL = not since it existed.
+    last_seen_at = Column(DateTime(timezone=True), nullable=True)
 
     workspace = relationship("Workspace", back_populates="memberships")
     user = relationship("User", back_populates="memberships")
