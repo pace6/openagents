@@ -308,7 +308,9 @@ def test_a_mention_wakes_grok_which_reads_the_thread_and_answers_in_it(client, w
     assert thread["isError"] is False
     assert "what changed?" in thread["content"][0]["text"]
     # Pixel Team #11: what the run read stays out of its last message (the owner's notification).
-    assert "end the run with one short line" in thread["content"][0]["text"]
+    assert "End the run with one short line" in thread["content"][0]["text"]
+    # Pixel Team #72: it posts only when there is a reason to, and says so either way.
+    assert thread["content"][0]["text"].endswith(grok.reply_rule.thread_end("this same reference", False))
 
     posted = _call(client, key, "workspace_post_reply", {"reference": wake["reference"], "text": "Three things."})
     assert posted["isError"] is False
@@ -350,8 +352,29 @@ def test_no_answer_in_time_is_said_in_the_thread(workspace, db, monkeypatch):
 
     monkeypatch.setattr(grok, "_wake", fake_wake)
     monkeypatch.setattr(grok, "_answered", silent)
-    with pytest.raises(AgentRunError, match="hasn't answered"):
+    with pytest.raises(AgentRunError, match="hasn't answered in .* nor read the message"):
         asyncio.run(grok.invoke_grokbot_agent(db, workspace["id"], _trigger(db, workspace), cfg, 0))
+
+
+def test_a_grok_that_read_the_message_and_posted_nothing_chose_not_to_answer(client, workspace, db, monkeypatch):
+    # Pixel Team #72: posting nothing is the bot's answer, not a failure to tell the room of.
+    _add_grok(client, workspace)
+    cfg = _route(db, "grok")
+    key = _setup(client, workspace)["connectionKey"]
+    sent = []
+
+    async def fake_wake(url, key_, body):
+        sent.append(body)
+
+    async def reads_and_posts_nothing(*_a):
+        assert _call(client, key, "workspace_read_thread", {"reference": sent[-1]["reference"]})["isError"] is False
+        return False
+
+    monkeypatch.setattr(grok, "_wake", fake_wake)
+    monkeypatch.setattr(grok, "_answered", reads_and_posts_nothing)
+    asyncio.run(grok.invoke_grokbot_agent(db, workspace["id"], _trigger(db, workspace), cfg, 0))
+    db.expire_all()
+    assert db.execute(select(EventRecord).where(EventRecord.source == "openagents:grok")).first() is None
 
 
 def test_a_grok_without_its_webhook_says_to_finish_setup(workspace, db):

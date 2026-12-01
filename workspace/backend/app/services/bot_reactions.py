@@ -5,8 +5,8 @@ A person's reaction on a bot's message wakes that bot (Pixel Team issue #21).
 The bot is told who reacted with what, to which of its messages, as feedback,
 not a new request: it replies in the thread when a reply helps (a correction,
 the missing piece, a question back) and otherwise answers exactly NO_REPLY,
-which is never posted (cloud_agent._post_response). Only a bot this server
-runs (a CloudAgentConfig) is woken, only by somebody who may call it, only
+which is never posted (reply_rule.py, cloud_agent._post_response). Only a
+bot this server runs (a CloudAgentConfig) is woken, only by somebody who may call it, only
 when the reaction is added (not taken away), and the same person's same emoji
 on the same message wakes it once a minute at most. Bots cannot react, so a
 reaction never starts bots answering each other.
@@ -22,7 +22,8 @@ from sqlalchemy import select
 
 logger = logging.getLogger(__name__)
 
-NO_REPLY = "NO_REPLY"
+from app.services.reply_rule import REACTION
+
 _ONCE_PER_S = 60
 _QUOTE_CHARS = 300
 
@@ -75,9 +76,7 @@ def trigger_for(db, workspace_id: str, message, email: str, emoji: str):
     quoted = said[:_QUOTE_CHARS] + ("…" if len(said) > _QUOTE_CHARS else "")
     content = (
         f"{who} reacted {emoji} to your message in this thread: \"{quoted}\"\n"
-        "This is their feedback on that message, not a new request. If a reply helps (a correction, "
-        "the missing piece, a question back), reply briefly in the thread. Otherwise answer with exactly "
-        f"{NO_REPLY} and nothing else."
+        f"This is their feedback on that message, not a new request. {REACTION}"
     )
     target = message.target if message.target.startswith("channel/") else person
     return agent, {

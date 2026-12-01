@@ -280,7 +280,10 @@ class TestCharBudget:
             db, WORKSPACE_ID, event_data, cloud_config, depth=0,
         ))
 
-        assert captured["messages"] == [{"role": "user", "content": "c" * 1_000}]
+        # The budget covers the system prompt, which carries when to reply (Pixel Team #72).
+        from app.services.reply_rule import ANSWER
+        assert captured["system_prompt"] == ANSWER
+        assert captured["messages"] == [{"role": "user", "content": "c" * (1_000 - len(ANSWER))}]
 
     def test_system_prompt_consuming_whole_budget_raises(self, db, monkeypatch):
         """A system prompt at or over the budget must fail loudly — the

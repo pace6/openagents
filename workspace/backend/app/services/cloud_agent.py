@@ -47,6 +47,23 @@ _in_cloud_worker = ContextVar("in_cloud_worker", default=False)
 # tighter context budget than the chat path.
 _IMAGE_CONTEXT_MAX_CHARS = 8000
 
+# Why a tool-loop answer came back empty, when the model did not simply stop
+# with nothing to say: the room is told, not left in silence (Pixel Team #72).
+_EMPTY_BECAUSE = {
+    "length": "the answer ran out of tokens before it said anything",
+    "content_filter": "the provider's content filter removed the answer",
+}
+
+
+def _with_reply_rule(system_prompt: Optional[str], event_data: dict) -> str:
+    """The owner's system prompt with when to reply (reply_rule.py) after it.
+    A reaction's trigger carries its own rule (bot_reactions.py)."""
+    from app.services.bot_reactions import reaction_of
+    from app.services.reply_rule import ANSWER
+    if reaction_of(event_data):
+        return system_prompt or ""
+    return f"{system_prompt}\n\n{ANSWER}" if system_prompt else ANSWER
+
 
 def _mask_key(key: str) -> str:
     if len(key) <= 8:
@@ -254,6 +271,7 @@ async def _invoke_chat_agent(
     thread_instructions = (event_data.get("metadata", {}).get("thread_agent_instructions") or {}).get(agent_name)
     if isinstance(thread_instructions, str) and thread_instructions.strip():
         system_prompt = (system_prompt or "") + "\n\nCollaboration instructions for this thread only:\n" + thread_instructions[:10000]
+    system_prompt = _with_reply_rule(system_prompt, event_data)
     max_tokens = cloud_config.max_tokens
 
     # The char budget covers the whole request, not just history — system
@@ -436,6 +454,7 @@ async def _invoke_assistant_agent(
     thread_block = await yumi.thread_context(api, channel_name, trigger_source, trigger_payload)
     if thread_block:
         system_prompt = system_prompt + "\n\n" + thread_block
+    system_prompt = _with_reply_rule(system_prompt, event_data)
     tools = yumi.build_tools()
     max_iters = max(1, config.YUMI_MAX_TOOL_ITERATIONS)
 
@@ -449,6 +468,7 @@ async def _invoke_assistant_agent(
     )
 
     final_text = ""
+    finish = None
     for i in range(max_iters):
         # On the last allowed iteration, drop tools so the model must answer.
         use_tools = tools if i < max_iters - 1 else None
@@ -469,6 +489,7 @@ async def _invoke_assistant_agent(
             max_tokens=max_tokens,
             base_url=base_url,
         )
+        finish = msg.pop("finish_reason", None)
 
         tool_calls = msg.get("tool_calls")
         if not tool_calls:
@@ -499,9 +520,16 @@ async def _invoke_assistant_agent(
                     "content": _json.dumps(result, default=str),
                 }
             )
+    else:
+        # The last round, offered no tools, still asked for some.
+        raise RuntimeError(f"still calling tools after {max_iters} rounds, with no answer")
 
-    if not final_text:
-        final_text = "I've done what I can for now — let me know if you'd like anything else!"
+    if not final_text.strip():
+        if finish == "stop":
+            # Nothing to say (reply_rule.py): the same as NO_REPLY.
+            logger.info("assistant %s left %s unanswered", agent_name, event_data.get("id"))
+            return
+        raise RuntimeError(_EMPTY_BECAUSE.get(finish, f"an empty answer (finish_reason {finish})"))
 
     # Deterministic addressing: the reply is delivered to exactly the agents
     # it @mentions (and to nobody when it mentions none), bypassing the LLM
@@ -989,9 +1017,9 @@ async def _post_response(
     from openagents.core.onm_events import Event
     from openagents.core.onm_mods import EventRejected, PipelineContext
 
-    from app.services.bot_reactions import NO_REPLY
+    from app.services.reply_rule import NO_REPLY
     if (content or "").strip() == NO_REPLY:
-        # The bot chose not to answer (a reaction it only took note of, bot_reactions.py).
+        # The bot chose not to answer (reply_rule.py).
         logger.info("cloud_agent: %s left %s unanswered", agent_name, in_reply_to or channel_target)
         return
 

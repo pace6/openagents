@@ -141,6 +141,34 @@ close its run with one short line and repeat none of it: a Grok routine's last
 message is the notification its owner gets. The routine and subscribe prompts
 say the same, for owners who paste them again.
 
+## When a bot replies
+
+Pixel Team #72, agreed with the founder on 2026-12-01: a bot replies only
+when there is a reason to (answering a question, taking on a request a
+person made of it, reporting a result or that it is stuck, or correcting
+something wrong), never acknowledges or thanks a bot, and otherwise posts
+nothing, which is the preferred choice. Every text that tells a bot this is
+in `services/reply_rule.py`:
+
+- Grok Bots, dots and Claude Code over MCP read it in the server's
+  instructions, at the end of `workspace_read_thread` and in the routine and
+  subscribe prompts. Routines and subscriptions made before keep the old
+  "post once" text until their owners paste the prompt again; the end of
+  `workspace_read_thread`, sent on every wake, has the rule at once. A bot
+  that read the thread and posted nothing has answered; the room hears "hasn't
+  answered" only when it did not even read the message in time
+  (`grokbot_agent.note_read`, in the one server process's memory).
+- Bots whose answer the server posts (the chat path, assistants, Pixel Bot,
+  Hermes, Erawan OPS) have it after their owner's system prompt or in their
+  run's context, and answer exactly `NO_REPLY` when there is nothing to say:
+  it is never posted (`NO_REPLY` inside a sentence is a reply). A reaction's
+  trigger carries its own rule instead. An assistant's empty answer is no
+  reply only when the model stopped normally (`finish_reason` "stop"); out of
+  tokens, a content filter or a tool loop still asking for tools on its last
+  round is posted as an error. A Pixel Bot, Hermes or Erawan OPS run that
+  completed with no text posts nothing (it used to post "(… finished without
+  a reply)").
+
 ## What a bot knows of its other rooms
 
 A bot answering in one room can look at the others it is in

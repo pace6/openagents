@@ -250,6 +250,30 @@ def test_a_mention_is_an_event_the_dot_answers_through_its_tools(client, workspa
     assert (reply.metadata_ or {}).get("in_reply_to") == event["id"]
 
 
+def test_a_dot_that_read_the_message_and_posted_nothing_chose_not_to_answer(client, workspace, chatgpt, db, monkeypatch):
+    # Pixel Team #72: posting nothing is the dot's answer; never reading it is a failure the room hears of.
+    _add_dot(client, workspace)
+    key = _key(_setup(client, workspace))
+    _subscribe(client, key)
+
+    async def reads_and_posts_nothing(*_a):
+        ref = chatgpt.events[-1]["data"]["reference"]
+        assert _call(client, key, "workspace_read_thread", {"reference": ref})["isError"] is False
+        return False
+
+    monkeypatch.setattr(grok, "_answered", reads_and_posts_nothing)
+    asyncio.run(dots.invoke_dots_agent(db, workspace["id"], _trigger(db, workspace), _cfg(db), 0))
+
+    async def never(*_a):
+        return False
+
+    monkeypatch.setattr(grok, "_answered", never)
+    with pytest.raises(AgentRunError, match="nor read the message"):
+        asyncio.run(dots.invoke_dots_agent(db, workspace["id"], _trigger(db, workspace), _cfg(db), 0))
+    db.expire_all()
+    assert db.execute(select(EventRecord).where(EventRecord.source == "openagents:dot")).first() is None
+
+
 def test_a_grok_reference_or_key_does_not_work_here(client, workspace, chatgpt, db):
     _add_dot(client, workspace)
     key = _key(_setup(client, workspace))

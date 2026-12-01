@@ -187,14 +187,21 @@ async def invoke_run_agent(db, workspace_id: str, event_data: dict, cloud_config
     from app.services.thread_collaboration import instructions_for
     room_rules = instructions_for(db, workspace_id, channel_target, agent_name)
     apart = target.context_apart and (await capabilities(target) or {}).get("context") is True
+    # When to answer at all (Pixel Team #72). A reaction's trigger says it
+    # itself; Erawan Builder answers commands, never chat.
+    from app.services.bot_reactions import reaction_of
+    from app.services.reply_rule import ANSWER
+    rule = None if reaction_of(event_data) or agent_name == config.ERAWAN_BUILDER_AGENT else ANSWER
     # Release the DB connection for the length of the run (see _invoke_chat_agent).
     db.rollback()
 
     text = _compose_input(history, speaker_label(event_data.get("source") or "", payload), content)
     if apart:
         # What the room said goes as the input; what only the bot should read goes apart.
-        target.run_context = "\n\n".join(p for p in (tools, knowledge, room, files, room_rules) if p) or None
+        target.run_context = "\n\n".join(p for p in (rule, tools, knowledge, room, files, room_rules) if p) or None
     else:
+        if rule:
+            text = rule + "\n\n" + text
         if files:
             text = text + "\n\n" + files
         if room_rules:
@@ -233,19 +240,19 @@ async def deliver_answer(db, workspace_id: str, event_data: dict, cloud_config, 
 
     agent_name = cloud_config.agent_name
     channel_target = event_data.get("target", "")
-    # Erawan Builder answers a coding agent's line that is not a command with
-    # nothing (Erawan's builder.team_command): nothing is posted, rather than
-    # the "finished without a reply" line every other agent gets.
-    if not (answer or "").strip() and agent_name == config.ERAWAN_BUILDER_AGENT:
+    # A run that finished with nothing to say is no reply (reply_rule.py, as
+    # NO_REPLY is); one that failed raised before this. Erawan Builder answers
+    # a coding agent's line that is not a command with nothing too
+    # (Erawan's builder.team_command).
+    if not (answer or "").strip():
+        logger.info("hermes_agent: %s finished %s with no reply", agent_name, event_data.get("id"))
         return
     from app.services.bot_reactions import reaction_of
     reaction = reaction_of(event_data)
-    if reaction and not (answer or "").strip():
-        return
     if picked_up and answered_already(db, workspace_id, agent_name, event_data):
         return  # the first follower got to post it before it stopped
 
-    reply = answer or f"({target.label} finished without a reply)"
+    reply = answer
     # A bot this answer @-mentions in the room is woken, as when a Grok Bot or
     # a ChatGPT dot posts one (bot_post.py). The run's depth carries on, so
     # CLOUD_AGENT_MAX_DEPTH still ends a chain of runs answering each other.

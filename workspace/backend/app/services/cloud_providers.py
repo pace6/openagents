@@ -514,6 +514,10 @@ async def chat_completion_tools(
     "tool_calls": [...]?}`` — so a caller can run a multi-step tool loop and
     re-append the turn to ``messages``. Used by first-party assistant agents
     (Yumi). Only OpenAI-compatible providers are supported.
+
+    The dict also carries the choice's ``finish_reason`` ("stop", "length",
+    "tool_calls", "content_filter", ...): an empty answer is no reply only
+    after "stop". The caller drops the key before re-appending the turn.
     """
     client = _make_client(api_key, provider, base_url_override=base_url)
 
@@ -531,8 +535,9 @@ async def chat_completion_tools(
 
     try:
         response = await client.chat.completions.create(**kwargs)
-        msg = response.choices[0].message
-        result: dict = {"role": "assistant", "content": msg.content or ""}
+        choice = response.choices[0]
+        msg = choice.message
+        result: dict = {"role": "assistant", "content": msg.content or "", "finish_reason": choice.finish_reason}
         tool_calls = getattr(msg, "tool_calls", None)
         if tool_calls:
             result["tool_calls"] = [

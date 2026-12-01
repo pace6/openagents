@@ -145,7 +145,7 @@ def test_a_workers_progress_line_is_sent_on_and_nothing_else(client, db, builder
     assert len(sent) == 1
 
 
-def test_erawan_builders_empty_answer_posts_nothing_and_others_still_say_so(workspace, db, monkeypatch):
+def test_an_empty_answer_posts_nothing_for_erawan_builder_and_every_other_bot(workspace, db, monkeypatch):
     import asyncio
     import time
     from types import SimpleNamespace
@@ -168,5 +168,6 @@ def test_erawan_builders_empty_answer_posts_nothing_and_others_still_say_so(work
     target = hermes_agent.RunTarget(root="https://hermes.test/v1", api_key="k")
     asyncio.run(hermes_agent.invoke_run_agent(db, workspace["id"], event, SimpleNamespace(agent_name="erawan-builder"), 0, target))
     assert posted == []
+    # A run that completed with nothing to say is no reply (Pixel Team #72); it used to post "(… finished without a reply)".
     asyncio.run(hermes_agent.invoke_run_agent(db, workspace["id"], event, SimpleNamespace(agent_name="nok"), 0, target))
-    assert len(posted) == 1 and "without a reply" in posted[0][1]
+    assert posted == []
