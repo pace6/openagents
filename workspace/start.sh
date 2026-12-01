@@ -14,9 +14,14 @@ export OAUTH2_PROXY_COOKIE_SECRET="${DOOR_COOKIE_KEY:0:32}"
 export OAUTH2_PROXY_CLIENT_ID="${GOOGLE_CLIENT_ID:?set GOOGLE_CLIENT_ID}"
 export OAUTH2_PROXY_CLIENT_SECRET="${GOOGLE_CLIENT_SECRET:?set GOOGLE_CLIENT_SECRET}"
 
-# The app's disk is mounted at /data (erawan.yaml `disk: true`).
+# Uploads live in the minio add-on (S3_ENDPOINT, app/storage.py). Files from
+# before the move were on the app's disk at /data/files; while a disk is still
+# mounted there they are read from it too. Without the minio add-on the files
+# go to that disk, which then has to be declared (erawan.yaml `disk: true`).
 export FILE_STORAGE_PATH="${FILE_STORAGE_PATH:-/data/files}"
-mkdir -p "$FILE_STORAGE_PATH"
+if [ -z "${S3_ENDPOINT:-}" ]; then
+  mkdir -p "$FILE_STORAGE_PATH"
+fi
 export FRONTEND_BASE_URL="$PUBLIC_URL" PUBLIC_API_BASE="$PUBLIC_URL" CORS_ORIGINS="$PUBLIC_URL"
 export GOOGLE_OAUTH_REDIRECT_URI="$PUBLIC_URL/v1/cloud-agents/google/callback"
 

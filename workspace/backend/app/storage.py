@@ -3,7 +3,9 @@
 Pluggable file storage backends.
 
 FILE_STORAGE_BACKEND=local  → LocalFileStore (default, saves to disk)
-FILE_STORAGE_BACKEND=s3     → S3FileStore (production, saves to AWS S3)
+FILE_STORAGE_BACKEND=s3     → S3FileStore (production, saves to AWS S3 or,
+                              with S3_ENDPOINT, an S3-compatible store; the
+                              default whenever S3_ENDPOINT is set)
 """
 
 import os
@@ -104,12 +106,29 @@ class LocalFileStore:
 
 
 class S3FileStore:
-    """Store files in AWS S3."""
+    """Store files in AWS S3, or an S3-compatible store such as MinIO."""
 
-    def __init__(self, bucket: str, region: str = "us-east-1"):
+    def __init__(
+        self,
+        bucket: str,
+        region: str = "us-east-1",
+        endpoint: str = "",
+        access_key: str = "",
+        secret_key: str = "",
+    ):
         import boto3
+        from botocore.config import Config
+
         self.bucket = bucket
-        self.s3 = boto3.client("s3", region_name=region)
+        kwargs: dict = {"region_name": region}
+        if endpoint:
+            # MinIO serves buckets by path, not as a subdomain.
+            kwargs["endpoint_url"] = endpoint
+            kwargs["config"] = Config(s3={"addressing_style": "path"})
+        if access_key and secret_key:
+            kwargs["aws_access_key_id"] = access_key
+            kwargs["aws_secret_access_key"] = secret_key
+        self.s3 = boto3.client("s3", **kwargs)
 
     def save(self, workspace_id: str, file_id: str, filename: str, data: bytes) -> str:
         key = f"{workspace_id}/{file_id}/{filename}"
@@ -126,7 +145,11 @@ class S3FileStore:
         return key
 
     def read(self, storage_key: str) -> bytes:
-        resp = self.s3.get_object(Bucket=self.bucket, Key=storage_key)
+        try:
+            resp = self.s3.get_object(Bucket=self.bucket, Key=storage_key)
+        except self.s3.exceptions.NoSuchKey:
+            # Callers handle a missing file as LocalFileStore reports it.
+            raise FileNotFoundError(f"File not found: {storage_key}")
         return resp["Body"].read()
 
     def delete(self, storage_key: str) -> None:
@@ -138,6 +161,38 @@ class S3FileStore:
             return True
         except Exception:
             return False
+
+
+class FallbackFileStore:
+    """Write to `primary`; read a file `primary` lacks from `fallback`.
+
+    For moving files from the app's disk to S3 without a moment where old
+    files are missing: new files go to S3, old ones are still read from the
+    disk until they are copied (app.storage_copy) and the disk is gone.
+    """
+
+    def __init__(self, primary: FileStore, fallback: FileStore):
+        self.primary = primary
+        self.fallback = fallback
+
+    def save(self, workspace_id: str, file_id: str, filename: str, data: bytes) -> str:
+        return self.primary.save(workspace_id, file_id, filename, data)
+
+    def save_artifact(self, sha256: str, filename: str, data: bytes) -> str:
+        return self.primary.save_artifact(sha256, filename, data)
+
+    def read(self, storage_key: str) -> bytes:
+        try:
+            return self.primary.read(storage_key)
+        except FileNotFoundError:
+            return self.fallback.read(storage_key)
+
+    def delete(self, storage_key: str) -> None:
+        self.primary.delete(storage_key)
+        self.fallback.delete(storage_key)
+
+    def exists(self, storage_key: str) -> bool:
+        return self.primary.exists(storage_key) or self.fallback.exists(storage_key)
 
 
 _store: FileStore | None = None
@@ -152,7 +207,17 @@ def get_file_store() -> FileStore:
     from app.config import config
 
     if config.FILE_STORAGE_BACKEND == "s3":
-        _store = S3FileStore(bucket=config.S3_BUCKET, region=config.S3_REGION)
+        _store = S3FileStore(
+            bucket=config.S3_BUCKET,
+            region=config.S3_REGION,
+            endpoint=config.S3_ENDPOINT,
+            access_key=config.S3_ACCESS_KEY,
+            secret_key=config.S3_SECRET_KEY,
+        )
+        # Files from before the move stay readable while a disk still holds them.
+        local = Path(config.FILE_STORAGE_PATH)
+        if local.is_dir() and any(local.iterdir()):
+            _store = FallbackFileStore(_store, LocalFileStore(base_dir=str(local)))
     else:
         _store = LocalFileStore(base_dir=config.FILE_STORAGE_PATH)
 

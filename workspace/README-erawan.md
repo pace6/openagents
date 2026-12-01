@@ -8,7 +8,7 @@ Pixel Team's Workspace (team.erawan.cloud) runs as one Erawan Cloud app,
   replaces with `PUBLIC_URL`, so one image serves any address.
 - `start.sh`: migrations, the backend and the web app, then the door once the
   backend answers. If any process exits, the app exits and Erawan restarts it.
-- `erawan.yaml`: the Postgres and Redis add-ons, the app's disk, and its keys.
+- `erawan.yaml`: the add-ons, the app's disk (Files, below), and its keys.
 
 ## Deploy
 
@@ -65,6 +65,35 @@ under load. With 10 + 5 and the default 48 threads, the server fell over on
 
 The web chat starts its polling fallback while a thread's live connection is
 opening. Polling stops when the live connection opens.
+
+## Files
+
+Uploaded files (and registry artifacts) go through `app/storage.py`. Where
+they are kept is the env's choice:
+
+- **S3**, when `S3_ENDPOINT` is set: the `minio` add-on sets it, with
+  `S3_ACCESS_KEY`, `S3_SECRET_KEY` and `S3_BUCKET` (`app`). A new `minio`
+  add-on on Erawan is Versity S3 Gateway, not MinIO; requests are path-style.
+  Keys are `<workspace id>/<file id>/<name>`, the same as on disk.
+- **The app's disk** otherwise: `FILE_STORAGE_PATH`, `/data/files`
+  (`erawan.yaml` `disk: true`).
+
+The disk is why a deploy goes dark for about 20 seconds: Erawan stops the old
+version before it starts the new one, since only one can hold the disk. With
+no disk, the new version is ready before the old one stops (Pixel Team #76).
+
+Moving off the disk: add `minio` to `erawan.yaml`'s add-ons and deploy, with
+the disk still declared. New files go to S3; a file S3 lacks is still read
+from the disk while one is mounted. Then copy the old ones, which is safe to
+run twice and deletes nothing:
+
+```
+erawan run --component web pixelteam-workspace python -m app.storage_copy --dry-run
+erawan run --component web pixelteam-workspace python -m app.storage_copy
+```
+
+Then `disk: false` and deploy. `erawan disk release pixelteam-workspace`
+frees the old disk, for good, once the files are checked: the founder's call.
 
 ## Keys
 

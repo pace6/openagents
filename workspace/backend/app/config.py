@@ -125,8 +125,15 @@ class Config:
     # CORS origins (comma-separated)
     CORS_ORIGINS: str = os.environ.get("CORS_ORIGINS", "*")
 
-    # File storage
-    FILE_STORAGE_BACKEND: str = os.environ.get("FILE_STORAGE_BACKEND", "local")  # "local" or "s3"
+    # File storage. "local" or "s3". An S3-compatible store (Erawan's minio
+    # add-on sets S3_ENDPOINT, S3_ACCESS_KEY, S3_SECRET_KEY and S3_BUCKET)
+    # makes "s3" the default, so the app needs no disk of its own.
+    S3_ENDPOINT: str = os.environ.get("S3_ENDPOINT", "")
+    S3_ACCESS_KEY: str = os.environ.get("S3_ACCESS_KEY", "")
+    S3_SECRET_KEY: str = os.environ.get("S3_SECRET_KEY", "")
+    FILE_STORAGE_BACKEND: str = os.environ.get(
+        "FILE_STORAGE_BACKEND", "s3" if os.environ.get("S3_ENDPOINT") else "local"
+    )
     FILE_STORAGE_PATH: str = os.environ.get("FILE_STORAGE_PATH", "/tmp/openagents_files")
     S3_BUCKET: str = os.environ.get("S3_BUCKET", "")
     S3_REGION: str = os.environ.get("S3_REGION", "us-east-1")
