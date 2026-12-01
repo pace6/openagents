@@ -8,7 +8,7 @@ Pixel Team's Workspace (team.erawan.cloud) runs as one Erawan Cloud app,
   replaces with `PUBLIC_URL`, so one image serves any address.
 - `start.sh`: migrations, the backend and the web app, then the door once the
   backend answers. If any process exits, the app exits and Erawan restarts it.
-- `erawan.yaml`: the add-ons, the app's disk (Files, below), and its keys.
+- `erawan.yaml`: the add-ons (files are in `storage`: Files, below) and its keys.
 
 ## Deploy
 
@@ -71,29 +71,30 @@ opening. Polling stops when the live connection opens.
 Uploaded files (and registry artifacts) go through `app/storage.py`. Where
 they are kept is the env's choice:
 
-- **S3**, when `S3_ENDPOINT` is set: Erawan's `storage` add-on (RustFS, an S3
-  server) sets it, with
-  `S3_ACCESS_KEY`, `S3_SECRET_KEY` and `S3_BUCKET` (`app`); requests are
-  path-style. Keys are `<workspace id>/<file id>/<name>`, the same as on disk.
-- **The app's disk** otherwise: `FILE_STORAGE_PATH`, `/data/files`
-  (`erawan.yaml` `disk: true`).
+- **S3**, when `S3_ENDPOINT` is set: Erawan's `storage` add-on (RustFS, an
+  S3 server) sets it, with `S3_ACCESS_KEY`, `S3_SECRET_KEY` and `S3_BUCKET`
+  (`app`); requests are path-style. Keys are `<workspace id>/<file id>/<name>`, the same as on disk.
+- **A directory** otherwise: `FILE_STORAGE_PATH` (`/data/files`), which
+  needs a disk (`erawan.yaml` `disk: true`).
 
-The disk is why a deploy goes dark for about 20 seconds: Erawan stops the old
-version before it starts the new one, since only one can hold the disk. With
-no disk, the new version is ready before the old one stops (Pixel Team #76).
+The Workspace has had no disk since 2026-12-01 (Pixel Team #76), so a deploy
+starts the new version before it stops the old one and nobody sees a gap.
+With a disk it would go dark for about 20 seconds each time: only one version
+can hold a disk, so Erawan stops the old one first.
 
-Moving off the disk: add `storage` to `erawan.yaml`'s add-ons and deploy, with
-the disk still declared. New files go to S3; a file S3 lacks is still read
-from the disk while one is mounted. Then copy the old ones, which is safe to
-run twice and deletes nothing:
+How the files moved, for another app with a disk: add `storage` to
+`erawan.yaml`'s add-ons and deploy with the disk still declared. New files go
+to S3; a file S3 lacks is still read from the disk while one is mounted. Copy
+the old ones (safe to run twice; deletes nothing), then `disk: false` and
+deploy:
 
 ```
-erawan run --component web pixelteam-workspace python -m app.storage_copy --dry-run
-erawan run --component web pixelteam-workspace python -m app.storage_copy
+erawan run --component web <app> python -m app.storage_copy --dry-run
+erawan run --component web <app> python -m app.storage_copy
 ```
 
-Then `disk: false` and deploy. `erawan disk release pixelteam-workspace`
-frees the old disk, for good, once the files are checked: the founder's call.
+The old disk is kept until `erawan disk release pixelteam-workspace` gives it
+back, for good: the founder's call.
 
 ## Keys
 

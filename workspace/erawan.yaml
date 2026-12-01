@@ -10,10 +10,10 @@ components:
     path: .
     port: 8080
     public: true
-    # Still mounted while the files from before `storage` are copied out
-    # (README-erawan.md, Files). Without a disk a deploy starts the new
-    # version before it stops the old one; with one, it stops it first.
-    disk: true
+    # Files are in the `storage` add-on (README-erawan.md, Files). Without a
+    # disk a deploy starts the new version before it stops the old one; with
+    # one, it has to stop it first, and the app goes dark meanwhile.
+    disk: false
     resources:
       requests: {cpu: 500m, memory: 512Mi}
       limits: {cpu: "2", memory: 2Gi}
