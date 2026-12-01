@@ -312,6 +312,16 @@ field; Pixel Bot and Hermes have no post tool (the server posts their answer).
   room's readers by construction; so a narrower file is refused with the
   reason, and the bot is told to save it into the room and attach that.
 
+## Moving one file
+
+`POST /v1/files/{id}/move` `{network, path}` (Pixel Team #75, the app's Files
+page) renames a file or moves it: `path` is the whole new path, `"a/b/name.pdf"`
+or `"name.pdf"` at the top. It is the bots' `workspace_move_file`
+(`files_write.move_file`) for a person: the `act` right on the file, a member
+(not a viewer), a folder that exists (found whatever its letter case, 404
+otherwise), and 409 for a name another file or folder has there. A file the
+caller cannot read is 404. `PATCH /v1/files/{id}` still changes visibility only.
+
 ## A room's instructions for a bot
 
 A room's settings can give each bot in it instructions of its own

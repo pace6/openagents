@@ -1352,6 +1352,76 @@ class FileAccessPatch(BaseModel):
     visibility: Optional[str] = None
 
 
+class FileMoveRequest(BaseModel):
+    network: str
+    path: str                       # the whole new path: "folder/sub/name.pdf", or "name.pdf" at the top
+    source: Optional[str] = "human:user"
+
+
+@router.post("/files/{file_id}/move")
+async def move_file(
+    file_id: str,
+    body: FileMoveRequest,
+    x_workspace_token: Optional[str] = Header(None),
+    authorization: Optional[str] = Header(None),
+    db: Session = Depends(get_db),
+):
+    """Rename one file or move it to another folder (Pixel Team #75).
+
+    The same change the bots' workspace_move_file makes (files_write.move_file):
+    the `act` right on the file, a folder that exists (found whatever its
+    letter case), and a name nobody else has (409). A viewer cannot.
+    """
+    record = db.execute(select(FileRecord).where(FileRecord.id == file_id)).scalar_one_or_none()
+    if not record or record.status != "active" or _basename(record.filename) == KEEP_FILE:
+        return json_response(ResponseCode.NOT_FOUND, "File not found")
+    workspace = _resolve_workspace(db, body.network)
+    if not workspace or str(workspace.id) != str(record.workspace_id):
+        return json_response(ResponseCode.NOT_FOUND, "File not found")
+    if not _verify_workspace_access(workspace, x_workspace_token, authorization):
+        return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
+    wid = str(workspace.id)
+    viewer = _viewer_for(db, workspace, x_workspace_token, authorization, body.source)
+    may_read, may_act = _rights(db, workspace, viewer)
+    if not may_read(record):
+        return json_response(ResponseCode.NOT_FOUND, "File not found")
+    from app.access import verify_workspace_access
+    if not verify_workspace_access(workspace, x_workspace_token, authorization, db, min_role="member"):
+        return json_response(ResponseCode.FORBIDDEN, "Only workspace members can move files")
+
+    raw = (body.path or "").strip().lstrip("/")
+    folder_part, _, name = raw.rpartition("/")
+    try:
+        if not name:
+            raise Refused(400, "Invalid file name")
+        folder = ""
+        if folder_part:
+            folder = files_write.folder_named(db, wid, folder_part)
+            if not folder:
+                raise Refused(404, f'Folder "{folder_part}" not found')
+        target = f"{folder}/{name}" if folder else name
+        # A file named like a folder beside it would hide one of them.
+        if files_write.folder_named(db, wid, target):
+            raise Refused(409, f'"{target}" already exists')
+        before = record.filename
+        event = files_write.move_file(db, wid, record, target,
+                                      source=body.source or "human:user", may_act=may_act)
+    except Refused as r:
+        db.rollback()
+        return _refused(r)
+    if event is not None:
+        db.commit()
+        await _emit_event(event, workspace, db, token=x_workspace_token or workspace.password_hash)
+    return success_response({
+        "id": record.id,
+        "filename": record.filename,
+        "previous_filename": before,
+        "content_type": record.content_type,
+        "size": record.size,
+        **_access_meta(db, workspace.id, viewer, record),
+    })
+
+
 @router.patch("/files/{file_id}")
 def update_file_access(
     file_id: str,
