@@ -26,7 +26,8 @@ the run (environment `production`, which holds the token and which only
    stops it (a version deployed by hand names none: ask again with
    `--unverified` once a person compared it with `erawan`'s log);
 4. `erawan assess`, then `erawan deploy workspace` with the message
-   `… · from pace6/openagents erawan <sha>`;
+   `from pace6/openagents erawan <sha> · …`, the commit first because
+   Erawan keeps only about the first 500 characters of a message;
 5. waits for `/ready` and counts, in two minutes of the app's log, the
    migrations that ran and the 500s;
 6. leaves a result (`pixelteam-deploy.json`) from which the asking machine

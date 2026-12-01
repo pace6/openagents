@@ -141,7 +141,10 @@ say "Assess"
 erawan assess workspace
 
 say "Deploy"
-erawan deploy workspace --name "$APP" -m "$PIXELTEAM_MESSAGE · from pace6/openagents erawan $SHA"
+# The commit goes first: Erawan keeps about the first 500 characters of a
+# message, and a long changelog cut the commit off v30's, which stopped the
+# next deploy at "Live now".
+erawan deploy workspace --name "$APP" -m "from pace6/openagents erawan $SHA · $PIXELTEAM_MESSAGE"
 { read -r NEW; read -r _; } < <(live)
 [ "$NEW" != "$LIVE" ] || die "Still v$LIVE after the deploy: read the build log (erawan logs --build $APP)."
 
