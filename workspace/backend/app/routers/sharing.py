@@ -67,6 +67,7 @@ from app.routers.network import (
     _resolve_workspace,
     agent_runtime_fields,
     effective_agent_status,
+    live_presence,
     runtime_status_by_node,
 )
 from app.services.notify import notify
@@ -638,6 +639,7 @@ def agent_directory(
             continue
         manage = _can_manage_agent(ctx, m)
         owner = _norm(m.owner_email)
+        status = effective_agent_status(m, now)
         agents.append({
             "agent_name": m.agent_name,
             "display_name": m.display_name,
@@ -652,10 +654,8 @@ def agent_directory(
             "example_requests": m.example_requests or [],
             "required_inputs": m.required_inputs,
             "cost_owner": m.cost_owner,
-            "status": effective_agent_status(m, now),
-            "presence_state": m.presence_state,
-            "busy_channels": m.busy_channels or [],
-            "queue_depth": m.queue_depth or 0,
+            "status": status,
+            **live_presence(m, status),
             **agent_runtime_fields(m, runtime_by_id, ctx.viewer),
             "pinned": m.agent_name in pinned,
             "grant_count": int(usable.get(m.agent_name, {}).get("people", 0)) if manage else None,

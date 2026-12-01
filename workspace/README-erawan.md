@@ -504,6 +504,13 @@ two minutes; the app asks at least once a minute while open). A machine
 token or a bot is nobody here. In the SQLite unit tests the write is off
 (`presence.ON_SQLITE`): their sessions share one connection.
 
+A bot's "working" (`presence_state`, `busy_channels`, `queue_depth`) comes
+from its last heartbeat, so a bot stopped mid-turn kept saying it worked in a
+room for good. Every listing (`/v1/discover`, the agent directory,
+availability) sends them through `network.live_presence`: once the bot is
+offline (heartbeat older than `AGENT_TIMEOUT_SECONDS`) it works nowhere. The
+row itself is left as it is.
+
 ## The number on the app's icon
 
 `services/badge.py`: what waits for a person in all their teams, the unread

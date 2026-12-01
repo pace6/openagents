@@ -213,6 +213,21 @@ def effective_agent_status(member: WorkspaceMember, now: Optional[datetime] = No
     return status
 
 
+def live_presence(member: WorkspaceMember, status: str) -> dict:
+    """presence_state, busy_channels and queue_depth as clients should see
+    them, given effective_agent_status(). An agent stopped mid-turn never
+    sends its last "idle" heartbeat, so its row keeps saying it works in a
+    room; once it is offline it works nowhere (the app and the web showed a
+    removed agent "working" for good)."""
+    if status != "online":
+        return {"presence_state": None, "busy_channels": [], "queue_depth": 0}
+    return {
+        "presence_state": member.presence_state,
+        "busy_channels": member.busy_channels or [],
+        "queue_depth": member.queue_depth or 0,
+    }
+
+
 def agent_runtime_fields(member: WorkspaceMember, runtime_by_id: dict, viewer=None) -> dict:
     """runtime_status / runtime_name for an agent given runtime_status_by_node().
     Cloud agents are always "online"; agents with no node report None."""
@@ -603,9 +618,7 @@ def discover(
             "example_requests": m.example_requests or [],
             "required_inputs": m.required_inputs,
             "cost_owner": m.cost_owner,
-            "presence_state": m.presence_state,
-            "busy_channels": m.busy_channels or [],
-            "queue_depth": m.queue_depth or 0,
+            **live_presence(m, status),
             # "online" / "offline" for the device this agent runs on; None when
             # the agent has no node (cloud agents, manual-token joins).
             **agent_runtime_fields(m, runtime_by_id, viewer),

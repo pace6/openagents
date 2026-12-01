@@ -29,7 +29,7 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models import Channel, KnowledgeEntry, Node, User, WorkspaceMember
 from app.response import ResponseCode, json_response, success_response
-from app.routers.network import AGENT_TIMEOUT, _resolve_workspace, _verify_workspace_access
+from app.routers.network import AGENT_TIMEOUT, _resolve_workspace, _verify_workspace_access, live_presence
 
 logger = logging.getLogger(__name__)
 
@@ -93,9 +93,10 @@ def member_availability(db: Session, member: WorkspaceMember, now: Optional[date
         else:
             runtime_status = "offline"
 
-    presence_state = member.presence_state
-    busy_channels = list(member.busy_channels or [])
-    queue_depth = int(member.queue_depth or 0)
+    live = live_presence(member, status)
+    presence_state = live["presence_state"]
+    busy_channels = list(live["busy_channels"])
+    queue_depth = int(live["queue_depth"])
 
     if runtime_status == "offline":
         reason = "runtime_offline"

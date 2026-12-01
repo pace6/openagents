@@ -79,6 +79,22 @@ class TestPresenceHeartbeat:
         assert a["busy_channels"] == []
         assert a["queue_depth"] == 0
 
+    def test_offline_agent_works_nowhere(self, client, workspace, db):
+        # Stopped mid-turn, it never sent "idle": once its heartbeat is stale
+        # it is shown working nowhere, on discover and in the directory.
+        _join(client, workspace, "agent-beta")
+        _heartbeat(client, workspace, "agent-beta", presence_state="working",
+                   busy_channels=["session-1"], queue_depth=2)
+        m = _member(db, workspace, "agent-beta")
+        m.last_heartbeat = datetime.now(timezone.utc) - timedelta(hours=1)
+        db.commit()
+
+        a = _agent(client, workspace, "agent-beta")
+        assert a["status"] == "offline"
+        assert (a["presence_state"], a["busy_channels"], a["queue_depth"]) == (None, [], 0)
+        av = _availability(client, workspace, "agent-beta").json()["data"]
+        assert av["busy_channels"] == [] and av["presence_state"] is None
+
     def test_old_connector_heartbeat_leaves_presence_untouched(self, client, workspace):
         _join(client, workspace, "agent-beta")
         _heartbeat(client, workspace, "agent-beta", presence_state="working", busy_channels=["s"], queue_depth=1)
