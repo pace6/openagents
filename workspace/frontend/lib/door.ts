@@ -13,6 +13,8 @@ import { clearWorkspaceSession, saveWorkspaceSession, type WorkspaceSession } fr
 // every sign-in and sign-out for the door's own /oauth2/start and
 // /oauth2/sign_out, in place of openagents.org's.
 export const DOOR_LOGIN = process.env.NEXT_PUBLIC_DOOR_LOGIN === '1';
+// The public landing page can own "/" on a deployment with a door.
+export const WORKSPACE_HOME_PATH = DOOR_LOGIN ? '/app' : '/';
 
 const REDIRECT_KEY = 'oa_door_redirect_at';
 

@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation';
 import { toast } from 'sonner';
 import { usePrompt } from '@/components/ui/dialogs-provider';
 import { desktopHost } from '@/lib/desktop-host';
+import { WORKSPACE_HOME_PATH } from '@/lib/door';
 import { takeLandingNote } from '@/lib/first-workspace';
 import { useT } from '@/lib/i18n';
 import { useWorkspace } from '@/lib/workspace-context';
@@ -41,7 +42,7 @@ export function useLandingNote() {
       } catch { /* show it anyway */ }
     }
 
-    const allWorkspaces = { label: t('workspaceLanding.allWorkspaces'), onClick: () => router.push('/') };
+    const allWorkspaces = { label: t('workspaceLanding.allWorkspaces'), onClick: () => router.push(WORKSPACE_HOME_PATH) };
     const name = workspace.name || note.name;
     if (note.reason === 'created') {
       toast(t('workspaceLanding.createdTitle', { name }), {

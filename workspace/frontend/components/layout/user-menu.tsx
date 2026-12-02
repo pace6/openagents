@@ -28,7 +28,7 @@ import { canAdminister } from '@/components/settings/admin-context';
 import { useWorkspace } from '@/lib/workspace-context';
 import { useOpenAgentsAuth } from '@/lib/openagents-auth-context';
 import { goToCentralLogin, goToCentralLogout } from '@/lib/auth-redirects';
-import { DOOR_LOGIN } from '@/lib/door';
+import { DOOR_LOGIN, WORKSPACE_HOME_PATH } from '@/lib/door';
 import { useI18n, useT } from '@/lib/i18n';
 import { docsUrl } from '@/lib/docs-links';
 import { startWorkspaceTour } from '@/lib/workspace-tour';
@@ -190,7 +190,7 @@ export function UserMenu({ side, align = 'end', variant = 'icon' }: UserMenuProp
             <>
               <DropdownMenuGroup>
                 {isOpenAgentsDomain && (
-                  <DropdownMenuItem onClick={() => router.push('/')}>
+                  <DropdownMenuItem onClick={() => router.push(WORKSPACE_HOME_PATH)}>
                     <LayoutGrid />
                     {t('userMenu.switchWorkspace')}
                   </DropdownMenuItem>

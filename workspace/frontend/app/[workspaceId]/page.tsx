@@ -9,7 +9,7 @@ import { LayoutProvider } from '@/components/layout/layout-context';
 import { Wrapper } from '@/components/layout/wrapper';
 import { useOpenAgentsAuth } from '@/lib/openagents-auth-context';
 import { goToCentralLogin, redirectToLogin } from '@/lib/auth-redirects';
-import { DOOR_LOGIN } from '@/lib/door';
+import { DOOR_LOGIN, WORKSPACE_HOME_PATH } from '@/lib/door';
 import { LogIn } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty';
@@ -180,7 +180,7 @@ function BearerWorkspace({ workspaceId, idToken }: { workspaceId: string; idToke
           </Button>
         )}
         <Button asChild>
-          <a href="/">{t('workspaceGate.goHome')}</a>
+          <a href={WORKSPACE_HOME_PATH}>{t('workspaceGate.goHome')}</a>
         </Button>
       </EmptyContent>
     </Empty>

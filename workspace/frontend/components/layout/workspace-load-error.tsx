@@ -3,6 +3,7 @@
 import { useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty';
+import { WORKSPACE_HOME_PATH } from '@/lib/door';
 import { useOpenAgentsAuth } from '@/lib/openagents-auth-context';
 import { useT } from '@/lib/i18n';
 
@@ -49,7 +50,7 @@ export function WorkspaceLoadError({ status, onRetry }: {
           {signingIn ? t('auth.signingIn') : user ? t('workspaceGate.chooseAccount') : t('workspaceGate.logIn')}
         </Button>}
         {!notFound && <Button variant="outline" onClick={onRetry} disabled={signingIn}>{t('common.retry')}</Button>}
-        <Button variant="outline" asChild><a href="/">{t('workspaceGate.goHome')}</a></Button>
+        <Button variant="outline" asChild><a href={WORKSPACE_HOME_PATH}>{t('workspaceGate.goHome')}</a></Button>
       </div>
     </EmptyContent>
   </Empty>;

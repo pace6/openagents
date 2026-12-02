@@ -141,6 +141,11 @@ ERAWAN_BUILDER_PROGRESS_URL=https://api.erawan.cloud/v1/builder/workspace/progre
 `DOOR_ALLOWED_DOMAIN` (default `pace6.tech`) is the Google Workspace domain the
 door lets in.
 
+`/app` is the Workspace home behind the sign-in door. It uses the same
+membership list as the Workspace frontend's `/` and opens directly when the
+account has one workspace. Links back to the list use `/app` on door
+deployments so they work even when the public landing page serves `/`.
+
 ## What other services expect
 
 - Grok Bot's plugin and ChatGPT dots call `/v1/mcp/grok` and `/v1/mcp/dots/<key>`
