@@ -85,7 +85,6 @@ import {
   slog,
   STARTUP_LOG,
 } from "./bootstrap/startup-log"
-import { migrateLegacyUserData } from "./user-data-migration"
 import { InstallProgress } from "./install-progress"
 import {
   configuredControlPort,
@@ -99,7 +98,9 @@ import {
   serveWorkspaceBundle,
 } from "./workspace-bundle"
 import { createWorkspaceBundleUpdater, type WorkspaceBundleUpdater } from "./bundle-ota"
-import { normalizeWorkspaceEndpoint } from "./agents/env-normalize"
+import { erawanEndpoint } from "./agents/env-normalize"
+import { receiveDoorCallback } from "./auth/door-sign-in"
+import { APP_NAME, SIGN_IN_SCHEME } from "../shared/erawan"
 import { attachRendererLogging, rendererLogPath } from "./renderer-log"
 import { crashLoopGuard, startStallWatchdog } from "./responsiveness"
 import {
@@ -165,18 +166,18 @@ function execFileAsync(
 }
 
 
-// The app was renamed from "OpenAgents Launcher" to "OpenAgents". Electron
-// derives userData from this name, so the old profile has to be moved across
-// BEFORE the name is set and before anything reads a path from it.
-{
-  const result = migrateLegacyUserData(
-    app.getPath("appData"),
-    "OpenAgents Launcher",
-    "OpenAgents",
-  )
-  if (result !== "skipped") slog(`userData migration: ${result}`)
-}
-app.setName("OpenAgents")
+// Pixel Team keeps a profile of its own and never moves an OpenAgents one.
+app.setName(APP_NAME)
+
+// The door's sign-in comes back as pixelteam://auth?code=… (auth/door-sign-in).
+// Registered before `ready`: macOS delivers the link that launched the app then.
+app.on("open-url", (event, link) => {
+  event.preventDefault()
+  if (!receiveDoorCallback(link)) return
+  mainWindow?.show()
+  mainWindow?.focus()
+  app.focus({ steal: true })
+})
 
 // Before anything can spawn: a GUI process inherits a shell-less PATH, and the
 // core's installer builds its child env from ours. Without this, an agent whose
@@ -212,6 +213,7 @@ if (process.argv.includes("--disable-gpu") || isHeadless) {
 
 const GLOBAL_MODULES = path.join(PORTABLE_NODE_DIR, "node_modules")
 const CORE_PKG = "@openagents-org/agent-launcher"
+const ONLY_BUNDLED_CORE: boolean = true
 
 if (
   fs.existsSync(GLOBAL_MODULES) &&
@@ -367,6 +369,14 @@ function bundledCoreVersion(): string | null {
 }
 
 async function ensureCoreLibrary(): Promise<void> {
+  // Pixel Team runs only the fork's core, packaged with the app (coreTiers):
+  // npm's is upstream's, without the fork's permission checks.
+  if (ONLY_BUNDLED_CORE) {
+    coreVersion = readCoreVersion()
+    slog(`Core library: v${coreVersion} (packaged with the app)`)
+    return
+  }
+
   const corePkgPath = path.join(GLOBAL_MODULES, CORE_PKG, "package.json")
   let installedVersion: string | null = null
 
@@ -552,6 +562,7 @@ async function ensureCoreLibrary(): Promise<void> {
 }
 
 async function checkCoreUpdate(): Promise<void> {
+  if (ONLY_BUNDLED_CORE) return
   const npmCmd = findNpmCommand()
   if (!npmCmd) return
   try {
@@ -600,7 +611,7 @@ function createWindow(): void {
     minHeight: Math.min(600, workArea.height),
     width: Math.min(1200, workArea.width),
     height: Math.min(800, workArea.height),
-    title: "OpenAgents",
+    title: APP_NAME,
     autoHideMenuBar: true,
     // The app draws its own top edge. The system title bar was a grey plate
     // above a themed app, repeating a name and icon the rail already shows —
@@ -809,6 +820,8 @@ function createTray(): void {
   )
   if (!trayIcon || trayIcon.isEmpty()) trayIcon = createPlaceholderIcon()
 
+  // One ink, so the menu bar draws it dark or light as it needs.
+  if (process.platform === "darwin") trayIcon.setTemplateImage(true)
   tray = new Tray(trayIcon)
   tray.setToolTip(t("trayTooltip"))
   updateTrayMenu()
@@ -1089,7 +1102,7 @@ async function refreshRuntimeInfo(force = false): Promise<RuntimeInfo> {
     }
 
     if (needLatest) {
-      if (npm) {
+      if (npm && !ONLY_BUNDLED_CORE) {
         try {
           info.latestVersion = await execFileAsync(
             npm.node,
@@ -2282,6 +2295,7 @@ function setupIPC(): void {
   })
 
   ipcMain.handle("core:update", async () => {
+    if (ONLY_BUNDLED_CORE) return { success: false, error: "The core comes with the app" }
     // Run bundled `node npm-cli.js` directly (no shell, argv array) so a
     // non-ASCII home path survives on Windows — the `.cmd` shim does not.
     const npm = resolveNpmInvocation()
@@ -2650,13 +2664,13 @@ function setupIPC(): void {
   })
 
   ipcMain.handle("icons:get-dir", () => {
-    const coreIconsDir = path.join(GLOBAL_MODULES, CORE_PKG, "icons")
+    const coreIconsDir = path.join(bundledCoreDir() ?? path.join(GLOBAL_MODULES, CORE_PKG), "icons")
     if (fs.existsSync(coreIconsDir)) return coreIconsDir
     return null
   })
   ipcMain.handle("icons:get-path", (_e, name) => {
     const slug = (name || "").toLowerCase().replace(/[^a-z0-9-]/g, "")
-    const coreIcon = path.join(GLOBAL_MODULES, CORE_PKG, "icons", `${slug}.svg`)
+    const coreIcon = path.join(bundledCoreDir() ?? path.join(GLOBAL_MODULES, CORE_PKG), "icons", `${slug}.svg`)
     if (fs.existsSync(coreIcon)) return coreIcon
     return null
   })
@@ -2671,7 +2685,7 @@ function setupIPC(): void {
   // module: signing in gates the workspace half of the app. Earlier handlers
   // read the manager when invoked, after setup has finished.
   accountManager = registerAccountIpc({
-    endpoint: () => normalizeWorkspaceEndpoint(store.get("workspaceEndpoint")),
+    endpoint: () => erawanEndpoint(store.get("workspaceEndpoint")),
     getWindow: () => mainWindow,
     // Both run only for "Connect this computer" in the workspace, which asks
     // for this device to come online — so they turn the local connector on.
@@ -2728,10 +2742,13 @@ if (!gotLock) {
 }
 
 app.whenReady().then(async () => {
+  // The phone app's builds on a developer's Mac claim the same scheme, so this
+  // app says it is the one to open. Only a packaged app can.
+  if (app.isPackaged) app.setAsDefaultProtocolClient(SIGN_IN_SCHEME)
   // Which Workspace bundle to serve — a verified download newer than the one
   // that shipped, or that one — decided before the first page asks for it.
   workspaceBundles = createWorkspaceBundleUpdater({
-    endpoint: () => normalizeWorkspaceEndpoint(store.get("workspaceEndpoint")),
+    endpoint: () => erawanEndpoint(store.get("workspaceEndpoint")),
     autoUpdate: () => store.get("autoUpdate") !== false,
   })
   // The bundled workspace app, served off disk over that scheme.
@@ -3017,7 +3034,7 @@ app.whenReady().then(async () => {
     // stuck on a colour nothing else in the app uses.
     const splashHtml = `
       <html><body style="margin:0;font-family:system-ui;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;background:${c.bg};color:${c.title};">
-        <div style="font-size:28px;font-weight:700;margin-bottom:8px;">OpenAgents</div>
+        <div style="font-size:28px;font-weight:700;margin-bottom:8px;">${APP_NAME}</div>
         <div id="msg" style="font-size:14px;color:${c.msg};margin-bottom:20px;">${!nodeExists ? "Preparing first launch..." : "Starting..."}</div>
         <div style="width:240px;height:6px;background:${c.track};border-radius:3px;overflow:hidden;">
           <div id="bar" style="width:10%;height:100%;background:${c.accent};border-radius:3px;transition:width 0.5s;"></div>

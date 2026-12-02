@@ -174,7 +174,7 @@ describe("Agents page — new agent connect flow", () => {
     expect((await screen.findByTestId("connect-ws-import-offer")).textContent).toContain("Claude Code")
     await user.click(screen.getByTestId("connect-ws-import"))
     await waitFor(() =>
-      expect(api.openExternal).toHaveBeenCalledWith("https://workspace.openagents.org/team-a?import=my-new-agent"),
+      expect(api.openExternal).toHaveBeenCalledWith("https://team.erawan.cloud/team-a?import=my-new-agent"),
     )
   })
 
@@ -285,7 +285,7 @@ describe("Agents page — list order and the browser", () => {
 
     await user.click(await screen.findByTestId("agent-open-browser-joined"))
     await waitFor(() =>
-      expect(api.openExternal).toHaveBeenCalledWith("https://workspace.openagents.org/team-x"),
+      expect(api.openExternal).toHaveBeenCalledWith("https://team.erawan.cloud/team-x"),
     )
     expect(api.startAgent).not.toHaveBeenCalled()
   })
@@ -371,7 +371,7 @@ describe("ConnectWorkspaceDialog — picking a workspace", () => {
     await screen.findByText(/isn't in any workspace yet/i)
     // Getting a code is a separate action: it opens the web app.
     await user.click(screen.getByRole("button", { name: /get a pairing code/i }))
-    expect(api.openExternal).toHaveBeenCalledWith("https://workspace.openagents.org")
+    expect(api.openExternal).toHaveBeenCalledWith("https://team.erawan.cloud")
 
     await user.type(screen.getByRole("textbox", { name: /^pairing code$/i }), "abcd2345")
     await user.click(screen.getByTestId("ws-pair-submit"))

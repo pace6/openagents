@@ -511,6 +511,38 @@ availability) sends them through `network.live_presence`: once the bot is
 offline (heartbeat older than `AGENT_TIMEOUT_SECONDS`) it works nowhere. The
 row itself is left as it is.
 
+## The Mac app
+
+`packages/launcher` (upstream's Electron app) built as **Pixel Team** for the
+Mac: the Workspace's own web pages, packaged with the app, beside "Computer",
+which manages the agents on that Mac. `packages/launcher/scripts/build-erawan-mac.sh`
+makes `dist-erawan/mac-arm64/Pixel Team.app`; copy it to `/Applications`
+(macOS does not hand sign-in links to an app under `/private/tmp`). It is
+signed for that Mac only. Giving it to others needs a Developer ID and
+notarizing (`PIXELTEAM_MAC_IDENTITY`), which the founder starts.
+
+What differs from upstream reads from `src/shared/erawan.ts`. Check these
+after a merge:
+
+- **Sign-in** goes through the door like the phone app's: the system browser,
+  `/oauth2/start`, `/door/app-start`, `pixelteam://auth`, then
+  `POST /v1/auth/app-session` with a PKCE verifier (`main/auth/door-sign-in.ts`).
+  Nothing on the server is new. No email accounts, so Welcome has one button.
+- **The server** is team.erawan.cloud unless Settings names another
+  (`erawanEndpoint`), which also keeps upstream's downloaded Workspace bundles
+  off (`bundle-ota/manifest.ts` serves them to upstream's endpoint only).
+- **The agent core** is `packages/agent-connector` of this fork, packed by the
+  build script. npm's core is never fetched or loaded (`ONLY_BUNDLED_CORE`,
+  `coreTiers`): it skips the fork's permission checks.
+- **The local connector** is off until it is turned on, an agent is added or
+  the computer is connected: `~/.openagents` may hold agents from an earlier
+  `agn`, and opening the app must not start them.
+- **No updates and no analytics** of upstream's (`NO_UPDATES` in
+  `main/updater.ts`, `ANALYTICS` in `renderer/lib/analytics.ts`). A new
+  version is a new build.
+
+The screens are in English, as the web's.
+
 ## The number on the app's icon
 
 `services/badge.py`: what waits for a person in all their teams, the unread

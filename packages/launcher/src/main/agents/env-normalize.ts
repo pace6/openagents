@@ -3,6 +3,12 @@
  * matches what the connection test probes and what the spawned CLI sends.
  */
 import { mirrorPiProviderApiKey } from "../pi-env"
+import { WORKSPACE_ORIGIN } from "../../shared/erawan"
+
+/** The Workspace server Settings names, or this build's own. Never upstream's. */
+export function erawanEndpoint(stored: unknown): string {
+  return normalizeWorkspaceEndpoint(stored) ?? WORKSPACE_ORIGIN
+}
 
 export function normalizeWorkspaceEndpoint(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined

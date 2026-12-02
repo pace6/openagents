@@ -5,8 +5,9 @@ import { FieldError } from "../ui/field"
 import { Input } from "../ui/input"
 import { cn } from "../../lib/utils"
 import { formatCode } from "../../lib/pairing-code"
+import { WORKSPACE_ORIGIN } from "../../../shared/erawan"
 
-const WORKSPACE_SITE = "https://workspace.openagents.org"
+const WORKSPACE_SITE = WORKSPACE_ORIGIN
 
 /**
  * The pairing-code field. State and the action that submits it live with the

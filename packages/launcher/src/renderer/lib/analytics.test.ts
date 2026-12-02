@@ -21,15 +21,13 @@ describe('Launcher analytics', () => {
     expect(posthog.group).not.toHaveBeenCalled()
   })
 
-  it('keeps explicit release events without replay or automatic UI collection', async () => {
+  it('sends nothing from a release build either (Pixel Team)', async () => {
     vi.stubEnv('DEV', false)
     vi.stubEnv('MODE', 'production')
     const analytics = await import('./analytics')
     analytics.initAnalytics()
     analytics.capture('agent_installed', { agent_type: 'test-cli' })
-    expect(posthog.init).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
-      autocapture: false, capture_performance: false, disable_session_recording: true,
-    }))
-    expect(posthog.capture).toHaveBeenCalledWith('agent_installed', { agent_type: 'test-cli' })
+    expect(posthog.init).not.toHaveBeenCalled()
+    expect(posthog.capture).not.toHaveBeenCalled()
   })
 })

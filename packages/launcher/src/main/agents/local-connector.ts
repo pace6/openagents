@@ -15,15 +15,13 @@ export const LOCAL_CONNECTOR_KEY = "localConnector"
 export const LOCAL_CONNECTOR_OFF = "LOCAL_CONNECTOR_OFF"
 
 /**
- * Whether the connector should run. An explicit choice wins. Before there is
- * one, it runs exactly when the device already has local agents: off for a new
- * install, which turns it on with its first local agent, and on for a device
- * upgraded from a release that always ran it, so its agents keep running.
+ * Whether the connector should run: only by an explicit choice. Upstream also
+ * runs it when ~/.openagents already lists agents; here that folder may hold
+ * agents from an earlier agn, and opening the app must not start them.
  */
 export function localConnectorEnabled(
   stored: unknown,
-  localAgentCount: number,
+  _localAgentCount: number,
 ): boolean {
-  if (typeof stored === "boolean") return stored
-  return localAgentCount > 0
+  return stored === true
 }

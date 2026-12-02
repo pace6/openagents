@@ -53,7 +53,7 @@ describe("WorkspaceQuickConnect — pairing only", () => {
     // Creation is web-only; the form says where to get a code instead.
     expect(screen.getByText(/how do i get a pairing code/i)).toBeInTheDocument()
     expect(
-      screen.getByRole("button", { name: "workspace.openagents.org" }),
+      screen.getByRole("button", { name: "team.erawan.cloud" }),
     ).toBeInTheDocument()
     // The manual link/token path is gone, not demoted.
     expect(screen.queryByTestId("qc-manual-toggle")).not.toBeInTheDocument()

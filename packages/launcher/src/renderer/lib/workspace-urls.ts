@@ -1,6 +1,8 @@
+import { WORKSPACE_ORIGIN } from "../../shared/erawan"
+
 import type { AccountWorkspace, Workspace } from "@renderer/types"
 
-const DEFAULT_WORKSPACE_WEB_BASE_URL = "https://workspace.openagents.org"
+const DEFAULT_WORKSPACE_WEB_BASE_URL = WORKSPACE_ORIGIN
 
 /** Full workspace URL, including the access token when the workspace has one. */
 export function workspaceUrl(ws: Workspace): string {

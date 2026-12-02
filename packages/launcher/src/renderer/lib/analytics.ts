@@ -2,9 +2,12 @@ import posthog from "posthog-js"
 
 const POSTHOG_KEY = "phc_t27xjrx9U42B54arcMwpiBgQxEFikBzXGnvzVtFEGtpf"
 
+const ANALYTICS: boolean = false
 let enabled = false
 
 export function initAnalytics(): void {
+  // Pixel Team sends nothing to upstream's analytics.
+  if (!ANALYTICS) return
   if (import.meta.env.DEV || import.meta.env.MODE === "test" || navigator.webdriver) return
   enabled = true
   posthog.init(POSTHOG_KEY, {

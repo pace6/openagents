@@ -3,9 +3,9 @@ import { describe, expect, it } from "vitest"
 import { localConnectorEnabled } from "./local-connector"
 
 describe("localConnectorEnabled", () => {
-  it("stays off on a new install until there is a local agent", () => {
+  it("stays off until it is chosen, even with agents from an earlier agn", () => {
     expect(localConnectorEnabled(undefined, 0)).toBe(false)
-    expect(localConnectorEnabled(undefined, 1)).toBe(true)
+    expect(localConnectorEnabled(undefined, 1)).toBe(false)
   })
 
   it("follows an explicit choice whatever agents there are", () => {
@@ -15,6 +15,6 @@ describe("localConnectorEnabled", () => {
 
   it("ignores a value that is not a choice", () => {
     expect(localConnectorEnabled("off", 0)).toBe(false)
-    expect(localConnectorEnabled(null, 2)).toBe(true)
+    expect(localConnectorEnabled(null, 2)).toBe(false)
   })
 })

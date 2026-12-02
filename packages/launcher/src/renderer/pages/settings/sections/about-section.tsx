@@ -45,8 +45,8 @@ export function AboutSection({
       <Card className="mb-5 flex-row items-center gap-5 px-6 py-6">
         {/* The sidebar's mark, larger: the mono cut-out on a tile of the
             primary colour, as the neutral theme draws its brand everywhere. */}
-        <span className="flex size-14 shrink-0 items-center justify-center rounded-xl bg-primary">
-          <BrandMark variant={dark ? "black" : "white"} className="size-9" />
+        <span className="flex size-14 shrink-0 items-center justify-center">
+          <BrandMark variant={dark ? "black" : "white"} className="size-14" />
         </span>
         <div className="min-w-0">
           <div className="text-base font-semibold tracking-tight">

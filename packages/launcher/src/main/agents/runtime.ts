@@ -7,7 +7,7 @@ import fs from "fs"
 import { execFile, spawnSync } from "child_process"
 import { readPathEnv, withPathEnv } from "../env"
 import { compareVersions } from "../../shared/version-compare"
-import { CONFIG_DIR, GLOBAL_CORE, LOCAL_CORE, PORTABLE_NODE_DIR } from "./paths"
+import { CONFIG_DIR, LOCAL_CORE, PORTABLE_NODE_DIR } from "./paths"
 
 /** The install-command key for this OS, as the shared registry spells it. */
 export function platformKey(): "macos" | "linux" | "windows" {
@@ -90,7 +90,8 @@ function tierAt(dir: string | null, source: CoreSource): CoreTier | null {
 export function coreTiers(): CoreTier[] {
   return orderCoreTiers([
     tierAt(LOCAL_CORE, "local"),
-    tierAt(GLOBAL_CORE, "global"),
+    // Never GLOBAL_CORE: what npm has is upstream's core, which skips the
+    // fork's permission checks for agents on a person's machine.
     tierAt(bundledCoreDir(), "bundled"),
   ])
 }

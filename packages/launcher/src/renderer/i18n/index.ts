@@ -3,6 +3,7 @@ import { initReactI18next } from "react-i18next"
 import LanguageDetector from "i18next-browser-languagedetector"
 
 import { useThemeStore } from "../store/theme"
+import { rebrand } from "../../shared/erawan"
 
 // Each per-feature JSON file under locales/<lng>/ becomes one top-level key in
 // that language's `translation` namespace, named after the file (e.g.
@@ -19,7 +20,8 @@ function buildBundle(
   for (const path in modules) {
     const key = path.split("/").pop()!.replace(/\.json$/, "")
     const mod = modules[path] as { default?: unknown }
-    out[key] = mod.default ?? mod
+    // Upstream's strings, with this build's name in them.
+    out[key] = JSON.parse(rebrand(JSON.stringify(mod.default ?? mod)))
   }
   return out
 }

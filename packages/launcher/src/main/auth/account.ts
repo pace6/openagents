@@ -6,6 +6,7 @@ import {
   signInWithCustomToken,
   signInWithPassword as firebaseSignInWithPassword,
 } from "./firebase-rest"
+import type { DoorSignIn } from "./door-sign-in"
 import { startHandoffServer, type Handoff } from "./handoff-server"
 import {
   clearSession,
@@ -47,6 +48,8 @@ export interface AccountDeps {
   endpoint: () => string | undefined
   /** Hand a URL to the OS browser (web-security's openExternalSafely). */
   openExternal: (url: string) => void
+  /** Pixel Team: sign in through the Workspace's door instead of openagents.org. */
+  door?: (origin: string) => DoorSignIn
   /** Told whenever the account appears, changes or goes away. */
   onChange: (account: AccountInfo | null) => void
 }
@@ -105,7 +108,7 @@ const BROWSER_UNAVAILABLE = "SIGN_IN_BROWSER_UNAVAILABLE"
 export class AccountManager {
   private _session: AccountSession | null = null
   private _loaded = false
-  private _pending: Handoff | null = null
+  private _pending: Pick<Handoff, "close"> | null = null
   private _sessionTimer: ReturnType<typeof setTimeout> | null = null
   private _renewal: { session: AccountSession; promise: Promise<string> } | null = null
 
@@ -160,6 +163,19 @@ export class AccountManager {
     this.cancelSignIn()
 
     const origin = webBase(this._deps.endpoint())
+    if (this._deps.door) {
+      const door = this._deps.door(origin)
+      this._pending = door
+      this._deps.openExternal(door.url)
+      try {
+        this._set(sessionFrom(await door.result))
+        return toAccountInfo(this._session!)
+      } finally {
+        door.close()
+        if (this._pending === door) this._pending = null
+      }
+    }
+
     // Checked before a port is opened and a browser is launched: without the
     // landing page there is no way back into the app, and finding that out
     // after the user has signed in wastes the whole trip.

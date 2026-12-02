@@ -103,6 +103,9 @@ function resolveDownloadUrl(): string {
   return GITHUB_RELEASES_URL
 }
 
+/** This build has no update feed of its own yet. */
+const NO_UPDATES: boolean = true
+
 let _state: UpdaterState = {
   status: "idle",
   currentVersion: "0.0.0",
@@ -523,6 +526,13 @@ export function setupAutoUpdater(opts: {
     _resumeAfterFailedInstall = opts.resumeAfterFailedInstall
   _state.currentVersion = app.getVersion()
   _state.autoDownload = _isAutoUpdateEnabled()
+
+  // Pixel Team: upstream's feed would replace this app with OpenAgents. The
+  // state stays unsupported, which every handler below checks first.
+  if (NO_UPDATES) {
+    registerIpc()
+    return
+  }
 
   // Unpackaged builds get the SAME update flow as a release: electron-updater
   // reads dev-app-update.yml (repo root) once forceDevUpdateConfig is set, so

@@ -20,3 +20,4 @@ playwright-report/
 .env
 .env.local
 .venv
+dist-erawan

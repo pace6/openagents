@@ -11,6 +11,7 @@ import { openExternalSafely } from "../web-security"
 import { WorkspaceHost, type ViewBounds } from "../workspace-host"
 import { popupWorkspaceTabContextMenu, popupWorkspaceTabMenu } from "../workspace-tab-menu"
 import { AccountManager, type AccountWorkspace } from "./account"
+import { startDoorSignIn } from "./door-sign-in"
 import { webBase } from "./endpoints"
 import type { AccountInfo } from "./session-store"
 import type { NodeStatus } from "../agent-manager"
@@ -62,6 +63,7 @@ export function registerAccountIpc(deps: AccountIpcDeps): AccountManager {
   const account = new AccountManager({
     endpoint: deps.endpoint,
     openExternal: (url) => void openExternalSafely(url),
+    door: startDoorSignIn,
     onChange: (info: AccountInfo | null) => {
       if (!info) {
         seenReplies.clear()

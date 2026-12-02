@@ -9,6 +9,7 @@
 // it changes (and once on startup) so an OS toast matches the language the user
 // picked in Settings. Before that arrives — e.g. a notification fired during
 // early startup — we fall back to the OS locale.
+import { rebrand } from "../shared/erawan"
 import { app } from "electron"
 
 export type MainLanguage = "en" | "zh"
@@ -108,7 +109,7 @@ export function getMainLanguage(): MainLanguage {
 export function t(key: string, vars: Record<string, string | number> = {}): string {
   const lang = getMainLanguage()
   const template = STRINGS[lang][key] ?? STRINGS.en[key] ?? key
-  return template.replace(/\{\{(\w+)\}\}/g, (_m, name: string) =>
+  return rebrand(template).replace(/\{\{(\w+)\}\}/g, (_m, name: string) =>
     name in vars ? String(vars[name]) : `{{${name}}}`,
   )
 }

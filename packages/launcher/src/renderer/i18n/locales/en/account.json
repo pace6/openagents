@@ -48,6 +48,9 @@
     "localNoSignIn": "Agents on this computer work without signing in."
   },
   "welcome": {
+    "companyAccount": "Sign in with your company's Google account.",
+    "continueWithCompany": "Sign in with Google",
+    "companyHint": "Opens your browser, then comes back here.",
     "title": "Your team and your agents, working together in one workspace.",
     "description": "Turn a conversation into work that moves forward. Pick it up here, on the web, or from your phone.",
     "back": "Back",

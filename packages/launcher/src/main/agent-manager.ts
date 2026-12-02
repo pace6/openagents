@@ -41,7 +41,7 @@ import { codebuddyLoginEnv } from "./agents/codebuddy-signin"
 import { listedAgentModel } from "../shared/agent-model"
 import {
   normalizeEnvForSave,
-  normalizeWorkspaceEndpoint,
+  erawanEndpoint,
 } from "./agents/env-normalize"
 import { testLLMConnection, type LLMTestResult } from "./agents/llm-test"
 import {
@@ -308,9 +308,7 @@ export class AgentManager extends EventEmitter {
   private createConnector(): Record<string, unknown> {
     const AgentConnector = (core as Record<string, unknown>)
       .AgentConnector as new (opts: unknown) => Record<string, unknown>
-    const workspaceEndpoint = normalizeWorkspaceEndpoint(
-      this._store.get("workspaceEndpoint"),
-    )
+    const workspaceEndpoint = erawanEndpoint(this._store.get("workspaceEndpoint"))
     return new AgentConnector({
       configDir: CONFIG_DIR,
       ...(workspaceEndpoint ? { workspaceEndpoint } : {}),
@@ -318,7 +316,7 @@ export class AgentManager extends EventEmitter {
   }
 
   private configuredWorkspaceEndpoint(): string | undefined {
-    return normalizeWorkspaceEndpoint(this._store.get("workspaceEndpoint"))
+    return erawanEndpoint(this._store.get("workspaceEndpoint"))
   }
 
   getSupportedAgentTypes(): string[] {

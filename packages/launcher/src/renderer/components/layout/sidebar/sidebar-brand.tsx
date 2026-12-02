@@ -47,8 +47,8 @@ export function SidebarBrand(): React.JSX.Element {
       </div>
       <SidebarHeader className="sidebar-drag group-data-[collapsible=icon]:hidden">
         <div className="flex h-12 items-center gap-2 px-2">
-          <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-sidebar-primary">
-            <BrandMark variant={dark ? "black" : "white"} className="size-5" />
+          <span className="flex size-8 shrink-0 items-center justify-center">
+            <BrandMark variant={dark ? "black" : "white"} className="size-8" />
           </span>
           <span className="grid min-w-0 flex-1 leading-tight">
             <span className="truncate text-sm font-semibold">{t("common.appName")}</span>
