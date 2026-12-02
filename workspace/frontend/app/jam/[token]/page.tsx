@@ -2,7 +2,7 @@
 
 import { use, useCallback, useMemo, useRef, useState } from 'react';
 import { AddAgentDialog } from '@/components/guest-thread/add-agent-dialog';
-import { goToCentralLogin } from '@/lib/auth-redirects';
+import { goToCentralLogin, goToCentralLogout } from '@/lib/auth-redirects';
 import { useOpenAgentsAuth } from '@/lib/openagents-auth-context';
 import { guestResourceSource } from '@/lib/share-resources';
 import { GuestLinkState } from '@/components/guest-thread/guest-link-state';
@@ -42,7 +42,7 @@ export default function SharedThreadPage({ params, searchParams }: {
         email={thread.deniedEmail}
         preview={preview}
         onSignIn={() => goToCentralLogin(() => { void signIn(); })}
-        onSwitchAccount={() => { void signOut().finally(() => goToCentralLogin(() => { void signIn(); })); }}
+        onSwitchAccount={() => { void goToCentralLogout(signOut, { switchAccount: signIn }); }}
       />
     );
   }

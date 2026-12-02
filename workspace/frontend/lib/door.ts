@@ -51,9 +51,9 @@ export function goToDoorLogin(): void {
   window.location.href = `/oauth2/start?rd=${encodeURIComponent(rd)}`;
 }
 
-/** End the door's session; its sign-in page is where the person lands. */
-export function goToDoorLogout(): void {
+/** End the door's session before returning to a page on this origin. */
+export function goToDoorLogout(returnTo = '/'): void {
   if (typeof window === 'undefined') return;
   clearWorkspaceSession();
-  window.location.href = `/oauth2/sign_out?rd=${encodeURIComponent('/')}`;
+  window.location.href = `/oauth2/sign_out?rd=${encodeURIComponent(returnTo)}`;
 }

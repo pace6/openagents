@@ -42,17 +42,26 @@ export function goToCentralLogin(fallbackSignIn?: () => void, options?: { forceC
 }
 
 /**
- * Sign out on this origin, then end the central openagents.org session too and
- * land on the stable signed-out page (no auto re-login bounce).
+ * Clear the Workspace session, then end the door or central session.
+ * An account switch returns to the current page through the sign-in flow.
  */
-export async function goToCentralLogout(signOut: () => Promise<void>): Promise<void> {
+export async function goToCentralLogout(
+  signOut: () => Promise<void>,
+  { switchAccount }: { switchAccount?: () => void } = {},
+): Promise<void> {
   try {
     await signOut();
   } catch {
     /* already signed out */
   }
-  if (DOOR_LOGIN) { goToDoorLogout(); return; }
-  if (typeof window === 'undefined' || isLocalhost() || desktopHost()) return;
+  if (typeof window === 'undefined') return;
+  if (DOOR_LOGIN) {
+    const { pathname, search, hash } = window.location;
+    goToDoorLogout(switchAccount ? pathname + search + hash : '/');
+    return;
+  }
+  if (switchAccount) { goToCentralLogin(switchAccount); return; }
+  if (isLocalhost() || desktopHost()) return;
   window.location.href = `${CENTRAL}/logout`;
 }
 

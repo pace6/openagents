@@ -10,6 +10,7 @@ import { Button } from '@/components/ui/reui/button';
 import { useConfirm } from '@/components/ui/dialogs-provider';
 import { Input } from '@/components/ui/reui/input';
 import { useOpenAgentsAuth } from '@/lib/openagents-auth-context';
+import { goToCentralLogout } from '@/lib/auth-redirects';
 import { listAccountWorkspaces, createAccountWorkspace, type AccountWorkspace } from '@/lib/account-api';
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard';
 import { useCreateWorkspace } from '@/hooks/use-create-workspace';
@@ -558,7 +559,7 @@ function MembershipHome({
 }: {
   idToken: string;
   userEmail: string;
-  onSignOut: () => void;
+  onSignOut: () => Promise<void>;
 }) {
   const router = useRouter();
   const t = useT();
@@ -687,18 +688,7 @@ function MembershipHome({
       confirmText: t('userMenu.signOut'),
       destructive: true,
     });
-    if (!ok) return;
-    try {
-      await onSignOut();
-    } catch {
-      /* already signed out */
-    }
-    // Also end the central openagents.org session — otherwise the login
-    // redirect immediately re-authenticates and bounces back here. On localhost
-    // there's no central login, so just fall through to the inline sign-in gate.
-    if (typeof window !== 'undefined' && window.location.hostname !== 'localhost' && !desktopHost()) {
-      window.location.href = 'https://openagents.org/logout';
-    }
+    if (ok) await goToCentralLogout(onSignOut);
   };
 
   // The launcher's title-bar Sign out lands here, to ask with the same dialog.

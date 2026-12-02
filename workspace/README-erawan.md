@@ -146,6 +146,11 @@ membership list as the Workspace frontend's `/` and opens directly when the
 account has one workspace. Links back to the list use `/app` on door
 deployments so they work even when the public landing page serves `/`.
 
+Signing out clears the browser's Workspace session and calls
+`/oauth2/sign_out` to clear the Google door's cookie before returning to the
+team site home. Switching accounts from a protected Jam link ends the door
+session and returns to that link through Google sign-in.
+
 ## What other services expect
 
 - Grok Bot's plugin and ChatGPT dots call `/v1/mcp/grok` and `/v1/mcp/dots/<key>`
