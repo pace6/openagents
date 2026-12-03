@@ -23,6 +23,9 @@ if [ -z "${S3_ENDPOINT:-}" ]; then
   mkdir -p "$FILE_STORAGE_PATH"
 fi
 export FRONTEND_BASE_URL="$PUBLIC_URL" PUBLIC_API_BASE="$PUBLIC_URL" CORS_ORIGINS="$PUBLIC_URL"
+if [ "${PUBLIC_URL%/}" = "https://team.erawan.cloud" ]; then
+  export WORKSPACE_FILE_LINK_HOSTS="${WORKSPACE_FILE_LINK_HOSTS-pixelteam-workspace.erawan.app,pace6.erawan.cloud}"
+fi
 export GOOGLE_OAUTH_REDIRECT_URI="$PUBLIC_URL/v1/cloud-agents/google/callback"
 
 # The web app was built against a placeholder address (Dockerfile).

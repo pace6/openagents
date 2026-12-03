@@ -1,6 +1,7 @@
 """Authenticated progressive downloads and the media tab used by the phone player."""
 from io import BytesIO
 import asyncio
+import sys
 from unittest.mock import Mock
 
 import pytest
@@ -99,17 +100,19 @@ def test_media_includes_readable_links_and_attachments_in_rooms_and_dms(client, 
     assert _get(client, workspace, "vic", kind="media", person="adam@acme.test").json()["data"]["items"] == []
 
 
-def test_private_channel_trashed_and_proxy_aliases(client, db, workspace, people):
+def test_private_channel_trashed_and_proxy_aliases(client, db, workspace, people, monkeypatch):
+    monkeypatch.setenv("PUBLIC_URL", "https://team.erawan.cloud")
+    monkeypatch.setenv("WORKSPACE_FILE_LINK_HOSTS", "pixelteam-workspace.erawan.app,pace6.erawan.cloud,customer.test")
     _create_thread(client, workspace, name="private", by="adam")
     assert _get(client, workspace, kind="media", channel="private").status_code == 404
     gone = _add(db, workspace, "gone.mp4", "adam", "private", "video/mp4")
     db.get(FileRecord, gone).status = "deleted"
     db.commit()
     live = _add(db, workspace, "keep.mp4", "adam", "private", "video/mp4")
-    for n, host in enumerate(("team.erawan.cloud", "pixelteam-workspace.erawan.app", "pace6.erawan.cloud")):
+    for n, host in enumerate(("team.erawan.cloud", "pixelteam-workspace.erawan.app", "pace6.erawan.cloud", "customer.test")):
         _say(db, workspace, n, "channel/private", f"https://{host}/v1/files/{live} /v1/files/{gone}")
     rows = _get(client, workspace, "adam", kind="media", channel="private").json()["data"]["items"]
-    assert [r["file_id"] for r in rows] == [live] * 3
+    assert [r["file_id"] for r in rows] == [live] * 4
 
 
 def test_html_range_remains_an_attachment_and_short_object_is_rejected(client, clip, db):
@@ -165,7 +168,7 @@ def test_posters_are_authorized_before_storage_and_use_a_bounded_prefix(client, 
     saved = {}
     monkeypatch.setattr(video_poster.cache, "get_bytes", saved.get)
     monkeypatch.setattr(video_poster.cache, "set_bytes", lambda k, v, ttl: saved.update({k: v}))
-    decode = Mock(return_value=Mock(stdout=b"\xff\xd8test"))
+    decode = Mock(return_value=Mock(returncode=0, stdout=b"\xff\xd8test"))
     monkeypatch.setattr(video_poster.subprocess, "run", decode)
     stream = Mock(wraps=store.open_stream)
     monkeypatch.setattr(store, "open_stream", stream)
@@ -175,5 +178,40 @@ def test_posters_are_authorized_before_storage_and_use_a_bounded_prefix(client, 
     for _ in range(2):
         assert client.get(path, headers=_bearer("mia")).json()["data"]["image"].startswith("data:image/jpeg;base64,")
     assert stream.call_count == decode.call_count == 1
-    assert stream.call_args.args[1:] == ((0, video_poster.PREFIX-1), len(data))
+    assert stream.call_args.args[1:] == ((0, min(len(data), video_poster.MEDIA)-1), len(data))
+    assert set(decode.call_args.kwargs["env"]) == {"PATH"}
+    argv = decode.call_args.args[0]
+    assert argv[argv.index("-codec_whitelist") + 1] == "h264,hevc,vp8,vp9,av1,mpeg4"
+    assert argv[argv.index("-protocol_whitelist") + 1] == "fd"
+    if sys.platform == "linux":
+        assert argv[:5] == ["/usr/bin/prlimit", "--as=805306368:805306368", "--cpu=2:3", "--core=0:0", "--"]
     assert client.get(path, headers=_bearer("vic")).status_code == 403
+
+
+def test_poster_checks_hidden_channel_and_other_workspace_before_lookup(client, workspace, people, db, monkeypatch):
+    from app.services import video_poster
+    _create_thread(client, workspace, name="hidden", by="adam")
+    fid = _add(db, workspace, "internal.mp4", "adam", None, "video/mp4")
+    db.get(FileRecord, fid).channel_name = "hidden"
+    db.commit()
+    other = client.post("/v1/workspaces", json={"name": "Other", "agent_name": "other", "creator_email": "else@example.com"}).json()["data"]
+    foreign = _add(db, {"id": other["workspaceId"]}, "foreign.mp4", "else", "public", "video/mp4")
+    monkeypatch.setattr(video_poster, "poster", Mock(return_value="authorized"))
+    assert client.get(f"/v1/files/{fid}/poster", headers=_bearer("mia")).status_code == 403
+    assert client.get(f"/v1/files/{foreign}/poster", headers={"X-Workspace-Token": workspace["token"]}).status_code == 401
+    video_poster.poster.assert_not_called()
+    assert client.get(f"/v1/files/{fid}/poster", headers=_bearer("adam")).json()["data"]["image"] == "authorized"
+
+
+def test_full_text_uses_gzip_but_ranges_and_video_do_not(client, clip, db, monkeypatch):
+    fid, data, store = clip
+    path = f"/v1/files/{fid}"
+    headers = {**_bearer("mia"), "Accept-Encoding": "gzip"}
+    assert "content-encoding" not in client.get(path, headers=headers).headers
+    row = db.get(FileRecord, fid)
+    row.filename, row.content_type = "report.md", "text/markdown"
+    db.commit()
+    monkeypatch.setattr(store, "read", lambda key: data)
+    assert client.get(path, headers=headers).headers["content-encoding"] == "gzip"
+    partial = client.get(path, headers={**headers, "Range": "bytes=0-2047"})
+    assert partial.status_code == 206 and "content-encoding" not in partial.headers

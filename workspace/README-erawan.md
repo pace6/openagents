@@ -144,9 +144,18 @@ bytes keep the existing download disposition and are never gzip-transformed.
 
 `GET /v1/files/{id}/poster` checks the same active-file read permission as
 file info before consulting its cache. It returns a small JPEG data URI, or
-null when a frame cannot be decoded from the first 256 KiB. The image ships
-FFmpeg for this operation; two decoders per worker can run for up to three
-seconds each. Redis keeps the result for ten minutes.
+null if no frame is available. For MP4 it reads the first 2 MiB of movie
+data and the index (up to 16 MiB), including an index at the end. FFmpeg
+gets a seekable temporary descriptor, six permitted video codecs and only
+PATH in its environment. The Linux image runs as uid 1000. Each decoder is
+limited to 768 MiB of address space, two CPU seconds (three hard), and four
+seconds of wall time. One worker admits at most two different files and
+one decode per file. Redis keeps stills for ten minutes. Decode timeouts
+and storage faults are cached for one minute, even locally without Redis.
+
+Chat gallery links recognize the request host and `PUBLIC_URL`. To
+recognize other public aliases behind a proxy, set `WORKSPACE_FILE_LINK_HOSTS`
+to comma-separated hostnames (including ports when needed).
 
 Uploaded files (and registry artifacts) go through `app/storage.py`. Where
 they are kept is the env's choice:

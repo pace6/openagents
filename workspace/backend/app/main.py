@@ -574,17 +574,8 @@ app.add_middleware(
 # and compress ~4-5x. Current egress is dominated by /v1/events poll
 # bodies (~500GB/mo observed); gzip should cut that to ~100-130GB/mo.
 # Level 6 is the standard tradeoff between CPU cost and ratio.
-class WorkspaceGZip(GZipMiddleware):
-    async def __call__(self, scope, receive, send):
-        # File downloads must retain the same offsets and lengths over HTTP.
-        parts = scope.get("path", "").strip("/").split("/")
-        if (scope["type"] == "http" and scope.get("method") == "GET" and len(parts) == 3
-                and parts[:2] == ["v1", "files"] and parts[2] not in {"browse", "trash"}):
-            return await self.app(scope, receive, send)
-        return await super().__call__(scope, receive, send)
-
-
-app.add_middleware(WorkspaceGZip, minimum_size=1000, compresslevel=6)
+# Starlette leaves 206 responses and video/* alone. Full text downloads can use gzip.
+app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=6)
 
 
 class NoTransformCompressionHeadersMiddleware:

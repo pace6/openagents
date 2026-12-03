@@ -20,9 +20,9 @@ RUN npm run build \
 
 FROM quay.io/oauth2-proxy/oauth2-proxy:v7.15.5 AS door
 
-FROM python:3.12-slim
+FROM python:3.12-slim-trixie
 WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends libpq5 ffmpeg \
+RUN apt-get update && apt-get install -y --no-install-recommends libpq5 ffmpeg util-linux \
     && rm -rf /var/lib/apt/lists/*
 COPY backend/requirements.txt backend/requirements.production.lock ./
 RUN pip install --no-cache-dir -r requirements.txt -c requirements.production.lock 'PyYAML>=6.0'

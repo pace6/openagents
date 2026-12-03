@@ -1,0 +1,28 @@
+name: Workspace video tests
+on:
+  push:
+    branches: [erawan]
+    paths:
+      - workspace/backend/app/services/video_poster.py
+      - workspace/backend/app/routers/files.py
+      - workspace/backend/app/storage.py
+      - workspace/backend/tests/test_video*.py
+      - workspace/Dockerfile
+      - .github/workflows/workspace-video-tests.yml
+permissions:
+  contents: read
+jobs:
+  posters:
+    runs-on: ubuntu-latest
+    container: python:3.12-slim-trixie
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: workspace/backend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: apt-get update && apt-get install -y --no-install-recommends ffmpeg util-linux libpq5
+      - run: python -m pip install -r requirements.txt -c requirements.production.lock PyYAML pytest
+      - run: python -m pytest -q tests/test_video_posters.py tests/test_video_files.py

@@ -10,6 +10,7 @@ text; the preview the server made for a message's first link
 not here: GET /v1/files lists a room's.
 """
 
+import os
 import re
 from urllib.parse import urlsplit
 
@@ -66,7 +67,7 @@ def _pages(payload: dict, meta: dict) -> list:
 _FILE_LINK = re.compile(r'(?:https?://[^\s<>()"\x27]+|(?<![\w/])/(?:v1|[\w-]+)/files/[\w-]+)', re.I)
 
 
-def _media_ids(payload, host):
+def _media_ids(payload, hosts):
     ids = []
     for a in payload.get("attachments") if isinstance(payload.get("attachments"), list) else []:
         if isinstance(a, dict):
@@ -76,7 +77,7 @@ def _media_ids(payload, host):
             url = urlsplit(raw.rstrip(".,;!?"))
         except ValueError:
             continue
-        if url.netloc and url.netloc.lower() not in {host.lower(), "team.erawan.cloud", "pixelteam-workspace.erawan.app", "pace6.erawan.cloud"}:
+        if url.netloc and url.netloc.lower() not in hosts:
             continue
         match = re.fullmatch(r"/(?:v1|[\w-]+)/files/([\w-]+)/?", url.path)
         if match:
@@ -87,7 +88,9 @@ def _media_ids(payload, host):
 def _batch_media(db, wid, viewer, host, rows):
     from app.models import FileRecord
     from app.services.access_model import file_read_clause
-    by_message = {e.id: _media_ids(e.payload or {}, host) for e in rows}
+    hosts = {host.lower(), urlsplit(os.getenv("PUBLIC_URL", "")).netloc.lower()}
+    hosts.update(h.strip().lower() for h in os.getenv("WORKSPACE_FILE_LINK_HOSTS", "").split(",") if h.strip())
+    by_message = {e.id: _media_ids(e.payload or {}, hosts) for e in rows}
     ids = {i for found in by_message.values() for i in found}
     if not ids:
         return {}
