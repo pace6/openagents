@@ -26,6 +26,7 @@ from app.services.routine_backoff import ROUTINE_STUCK_MS
 import app.services.permission_cache  # noqa: E402,F401
 from app.routers import jam_setup
 from app.routers import glance
+from app.routers import shared_in_chat
 from app.routers import pictures, bot_tools, imported_sessions, personal_settings, hub, mcp, oauth, public_shares, web_projects, reactions, agent_services, account, agent_profile, app_version, approvals, auth, door_auth, erawan_builder, briefs, browser, cloud_agents, devices, hosted_agents, events, feedback, fetch, files, grants, grokbot, dots, groups, integrations, invites, issues, knowledge, model_access, network, nodes, notifications, onboarding, read_state, registry, routines, search, shares, sharing, tasks, thread_access, timers, todos, watches, workflows, workspaces, guest_links, live_previews
 
 logging.basicConfig(level=logging.INFO)
@@ -811,6 +812,7 @@ async def _log_validation_errors(request: Request, exc: RequestValidationError):
 app.include_router(reactions.router)
 app.include_router(pictures.router)
 app.include_router(glance.router)
+app.include_router(shared_in_chat.router)
 app.include_router(hub.router)
 app.include_router(mcp.router)
 app.include_router(oauth.router)

@@ -93,6 +93,17 @@ server-generated JPEG thumbnail, with no separate request from the viewer.
 Successful lookups are cached in Redis for a day, and misses for ten minutes.
 The preview is stored on the original message and sent via the live stream.
 
+## Pictures and pages of a chat
+
+`GET /v1/shared-in-chat?network=&kind=picture|web` with `channel=` (a room the
+caller may read) or `person=` (their own chat with one person)
+(`app/services/shared_in_chat.py`, Pixel Team #101): what was sent there,
+newest first, each with the message it came in, for the phone app's ในห้องนี้.
+`web` is the http(s) links written in messages, outside code, with the link
+preview's title and picture when there is one. Only chat messages that were
+not taken back. `before` takes the `next` of the page above; one page reads
+3,000 messages at most. Files are still `GET /v1/files`.
+
 ## Files
 
 Uploaded files (and registry artifacts) go through `app/storage.py`. Where
