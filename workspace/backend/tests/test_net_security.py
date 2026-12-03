@@ -83,6 +83,24 @@ class TestSafeFetch:
             result = _run(safe_fetch("https://example.com", max_bytes=150, timeout=5, truncate=True))
         assert result.truncated is True and len(result.content) == 150
 
+    def test_user_agent_is_selected_for_each_redirect_hop(self):
+        source = "https://example.com/source"
+        target = "https://example.org/target"
+        client = self._client_with([
+            _stream_response(status=302, headers={"location": target}, is_redirect=True),
+            _stream_response(),
+        ])
+        base_headers = {"User-Agent": "Normal", "Accept": "text/html"}
+        with patch.object(net_security, "validate_public_url", new=AsyncMock()), \
+             patch.object(net_security.httpx, "AsyncClient", return_value=client):
+            _run(safe_fetch(source, max_bytes=1000, timeout=5, headers=base_headers,
+                            user_agent_for_url={source: "PageCrawler", target: "Normal"}.__getitem__))
+        first, second = client.stream.call_args_list
+        assert first.kwargs["headers"]["User-Agent"] == "PageCrawler"
+        assert second.kwargs["headers"]["User-Agent"] == "Normal"
+        assert second.kwargs["headers"]["Accept"] == "text/html"
+        assert base_headers["User-Agent"] == "Normal"
+
     def test_raises_over_limit_when_not_truncating(self):
         client = self._client_with([_stream_response(chunks=[b"a" * 200])])
         with patch.object(net_security, "validate_public_url", new=AsyncMock()), \

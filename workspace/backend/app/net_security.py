@@ -32,7 +32,7 @@ import ipaddress
 import logging
 import os
 from http.cookiejar import CookieJar
-from typing import Optional
+from typing import Callable, Optional
 from urllib.parse import urljoin, urlparse
 
 import httpx
@@ -245,12 +245,14 @@ async def safe_fetch(
     truncate: bool = False,
     max_redirects: int = DEFAULT_MAX_REDIRECTS,
     allow_encoded: bool = True,
+    user_agent_for_url: Callable[[str], str] | None = None,
 ) -> SafeFetchResult:
     """SSRF-safe GET with manual, re-validated, IP-pinned redirects and a
     streamed byte cap.
 
     truncate=True  -> stop reading at max_bytes and flag `truncated` (text reads).
     truncate=False -> raise UnsafeURLError('RESPONSE_TOO_LARGE') past max_bytes.
+    user_agent_for_url, when provided, sets the User-Agent for each validated hop.
     """
     request_headers = dict(headers or {})
     current = url
@@ -264,6 +266,10 @@ async def safe_fetch(
     cookie_jar = CookieJar()
     for _ in range(max_redirects + 1):
         pinned_ip = await validate_public_url(current)
+        hop_headers = request_headers
+        if user_agent_for_url is not None:
+            hop_headers = httpx.Headers(request_headers)
+            hop_headers["User-Agent"] = user_agent_for_url(current)
         # One client (one connection pool) per hop. Sharing a pool across hops
         # would let a later hop reuse a connection opened for a different
         # hostname that happens to share this IP, carrying the wrong TLS SNI.
@@ -274,7 +280,7 @@ async def safe_fetch(
             timeout=timeout,
             cookies=cookie_jar,
         ) as client:
-            async with client.stream("GET", current, headers=request_headers) as resp:
+            async with client.stream("GET", current, headers=hop_headers) as resp:
                 if resp.is_redirect:
                     location = resp.headers.get("location")
                     if not location:

@@ -111,6 +111,25 @@ def test_partial_oembed_fills_missing_title_and_thumbnail_from_open_graph(monkey
     thumb.assert_awaited_once_with("https://example.com/preview.jpg")
 
 
+def test_tiktok_crawler_agent_is_only_used_for_page_requests(monkeypatch):
+    page = response(b"""<head><meta property="og:title" content="TikTok title">
+        <meta property="og:image" content="https://example.com/cover.jpg"></head>""", "text/html")
+    fetch = AsyncMock(side_effect=[embedded(provider_name="TikTok"), page, response(b"", "image/jpeg")])
+    monkeypatch.setattr(link_previews, "safe_fetch", fetch)
+
+    preview = asyncio.run(link_previews._load_preview("https://www.tiktok.com/@creator/video/123"))
+
+    assert preview["title"] == "TikTok title"
+    oembed, html, image = fetch.await_args_list
+    assert oembed.kwargs["user_agent_for_url"] is None
+    assert image.kwargs["user_agent_for_url"] is None
+    page_agent = html.kwargs["user_agent_for_url"]
+    assert page_agent("https://tiktok.com/") == "Twitterbot/1.0"
+    assert page_agent("https://vm.tiktok.com/") == "Twitterbot/1.0"
+    assert page_agent("https://not-tiktok.com/") == link_previews.OUTBOUND_USER_AGENT
+    assert page_agent("https://example.com/") == link_previews.OUTBOUND_USER_AGENT
+
+
 def test_falls_back_to_open_graph_when_oembed_is_unavailable(monkeypatch):
     page = response(b'<head><meta property="og:title" content="Open Graph title"></head>', "text/html")
     fetch = AsyncMock(side_effect=[httpx.ReadTimeout("provider timeout"), page])

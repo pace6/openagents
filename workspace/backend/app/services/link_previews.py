@@ -28,10 +28,11 @@ _URL = re.compile(r"""https?://[^\s<>"']+""", re.I)
 _MAX_URL = 2048
 _FETCH_ERRORS = (UnsafeURLError, httpx.HTTPError, httpx.InvalidURL, TimeoutError, ValueError)
 _FETCH_SLOTS = BoundedSemaphore(6)
+_TIKTOK_DOMAINS = ("tiktok.com",)
 _OEMBED_ENDPOINTS = (
     (("youtube.com", "youtu.be"), "https://www.youtube.com/oembed"),
     (("x.com", "twitter.com"), "https://publish.x.com/oembed"),
-    (("tiktok.com",), "https://www.tiktok.com/oembed"),
+    (_TIKTOK_DOMAINS, "https://www.tiktok.com/oembed"),
     (("spotify.com", "spotify.link"), "https://open.spotify.com/oembed"),
     (("vimeo.com",), "https://vimeo.com/api/oembed.json"),
 )
@@ -135,11 +136,17 @@ class _Head(HTMLParser):
             self.title.append(data)
 
 
-async def _fetch(url, *, accept, max_bytes, deadline, truncate=False):
+def _page_user_agent(url: str) -> str:
+    # TikTok serves its Open Graph page to recognized preview crawlers.
+    return "Twitterbot/1.0" if _on_domains(url, _TIKTOK_DOMAINS) else OUTBOUND_USER_AGENT
+
+
+async def _fetch(url, *, accept, max_bytes, deadline, truncate=False, user_agent_for_url=None):
     async with asyncio.timeout(deadline):
         return await safe_fetch(
             url, max_bytes=max_bytes, timeout=deadline, truncate=truncate, allow_encoded=False,
             headers={"Accept": accept, "Accept-Encoding": "identity", "User-Agent": OUTBOUND_USER_AGENT},
+            user_agent_for_url=user_agent_for_url,
         )
 
 
@@ -179,7 +186,7 @@ async def _read_page(url: str) -> tuple[_Head, str] | None:
     try:
         page = await _fetch(
             url, accept="text/html, application/xhtml+xml", max_bytes=256 * 1024,
-            deadline=4, truncate=True,
+            deadline=4, truncate=True, user_agent_for_url=_page_user_agent,
         )
         if page.status_code != 200 or page.content_type not in ("text/html", "application/xhtml+xml"):
             return None
@@ -250,7 +257,9 @@ async def _load_preview(url: str) -> dict | None:
 
 
 def _cached_preview(url: str) -> dict | None:
-    key = "link-preview:v2:" + hashlib.sha256(url.encode()).hexdigest()
+    # Re-fetch TikTok cards cached before its Open Graph page was available.
+    prefix = "link-preview:tiktok:v1:" if _on_domains(url, _TIKTOK_DOMAINS) else "link-preview:v2:"
+    key = prefix + hashlib.sha256(url.encode()).hexdigest()
     return cache.json_singleflight(
         key, lambda preview: 86400 if preview else 600,
         lambda: asyncio.run(_load_preview(url)),
