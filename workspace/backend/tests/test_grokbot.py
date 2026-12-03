@@ -147,7 +147,7 @@ def _wake_for(db, ws, cfg, monkeypatch):
         return True
 
     monkeypatch.setattr(grok, "_wake", fake_wake)
-    monkeypatch.setattr(grok, "_answered", answered)
+    monkeypatch.setattr(grok, "_wait_for_wake", answered)
     asyncio.run(grok.invoke_grokbot_agent(db, ws["id"], _trigger(db, ws), cfg, 0))
     return sent[0]
 
@@ -295,7 +295,7 @@ def test_a_mention_wakes_grok_which_reads_the_thread_and_answers_in_it(client, w
         return True
 
     monkeypatch.setattr(grok, "_wake", fake_wake)
-    monkeypatch.setattr(grok, "_answered", answered)
+    monkeypatch.setattr(grok, "_wait_for_wake", answered)
     asyncio.run(grok.invoke_grokbot_agent(db, workspace["id"], event, cfg, 0))
 
     (wake,) = sent
@@ -351,7 +351,7 @@ def test_no_answer_in_time_is_said_in_the_thread(workspace, db, monkeypatch):
         return False
 
     monkeypatch.setattr(grok, "_wake", fake_wake)
-    monkeypatch.setattr(grok, "_answered", silent)
+    monkeypatch.setattr(grok, "_wait_for_wake", silent)
     with pytest.raises(AgentRunError, match="hasn't answered in .* nor read the message"):
         asyncio.run(grok.invoke_grokbot_agent(db, workspace["id"], _trigger(db, workspace), cfg, 0))
 
@@ -361,18 +361,16 @@ def test_a_grok_that_read_the_message_and_posted_nothing_chose_not_to_answer(cli
     _add_grok(client, workspace)
     cfg = _route(db, "grok")
     key = _setup(client, workspace)["connectionKey"]
-    sent = []
-
     async def fake_wake(url, key_, body):
-        sent.append(body)
-
-    async def reads_and_posts_nothing(*_a):
-        assert _call(client, key, "workspace_read_thread", {"reference": sent[-1]["reference"]})["isError"] is False
-        return False
+        assert _call(client, key, "workspace_read_thread", {"reference": body["reference"]})["isError"] is False
 
     monkeypatch.setattr(grok, "_wake", fake_wake)
-    monkeypatch.setattr(grok, "_answered", reads_and_posts_nothing)
-    asyncio.run(grok.invoke_grokbot_agent(db, workspace["id"], _trigger(db, workspace), cfg, 0))
+    event = _trigger(db, workspace)
+
+    async def invoke():
+        await asyncio.wait_for(grok.invoke_grokbot_agent(db, workspace["id"], event, cfg, 0), timeout=1)
+
+    asyncio.run(invoke())
     db.expire_all()
     assert db.execute(select(EventRecord).where(EventRecord.source == "openagents:grok")).first() is None
 
@@ -756,7 +754,7 @@ def _woken_on(client, workspace, db, monkeypatch, payload):
         return True
 
     monkeypatch.setattr(grok, "_wake", fake_wake)
-    monkeypatch.setattr(grok, "_answered", answered)
+    monkeypatch.setattr(grok, "_wait_for_wake", answered)
     asyncio.run(grok.invoke_grokbot_agent(db, workspace["id"], event, cfg, 0))
     return _setup(client, workspace)["connectionKey"], sent[0]["reference"]
 
@@ -820,7 +818,7 @@ def test_a_reaction_wakes_grok_which_reads_it_as_feedback_and_is_not_waited_for(
         raise AssertionError("a reaction is not waited for")
 
     monkeypatch.setattr(grok, "_wake", fake_wake)
-    monkeypatch.setattr(grok, "_answered", never)
+    monkeypatch.setattr(grok, "_wait_for_wake", never)
     asyncio.run(grok.invoke_grokbot_agent(db, workspace["id"], trigger, cfg, 0))
 
     (wake,) = sent

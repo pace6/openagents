@@ -299,7 +299,7 @@ async def send_verify(cfg) -> None:
 
 
 async def invoke_grokbot_agent(db, workspace_id: str, event_data: dict, cloud_config, depth: int) -> None:
-    """Wake the addressed Grok Bot on the trigger message and wait for its answer.
+    """Wake the addressed Grok Bot and wait for it to take the message.
 
     The answer is posted by Grok itself (workspace_post_reply); this only
     waits for it, so the room can say when none comes.
@@ -331,10 +331,7 @@ async def invoke_grokbot_agent(db, workspace_id: str, event_data: dict, cloud_co
     })
     if reaction:
         return  # it may rightly leave a reaction unanswered: nothing to wait for
-    if await _answered(workspace_id, agent_name, target, source, trigger_ts):
-        return
-    if was_read(fields):
-        logger.info("grokbot_agent: %s read %s and posted nothing", agent_name, event_data.get("id"))
+    if await _wait_for_wake(workspace_id, agent_name, fields):
         return
     minutes = max(1, round(_REPLY_TIMEOUT / 60))
     raise AgentRunError(
@@ -343,11 +340,9 @@ async def invoke_grokbot_agent(db, workspace_id: str, event_data: dict, cloud_co
     )
 
 
-# The wakes whose thread the bot has read, by (agent id, message id), with
-# when. A bot that read the message and posted nothing chose not to answer it
-# (reply_rule.py): the room is not told it failed. One that never read it was
-# not run, and the room is told. In memory: the one server process both serves
-# the bot's MCP call and waits for its answer (start.sh runs one worker).
+# A hooked bot owns its execution after reading the wake. A read acknowledges
+# delivery even when the bot makes no visible reply. The server that handles
+# the MCP call also waits for that acknowledgement (start.sh runs one worker).
 _read: dict = {}
 _read_lock = threading.Lock()
 
@@ -363,21 +358,28 @@ def note_read(fields: dict) -> None:
         _read[(str(fields.get("a")), str(fields["e"]))] = now
 
 
-def was_read(fields: dict) -> bool:
+def _was_read(fields: dict) -> bool:
     """True, once, when the bot read the thread of the wake ``fields`` signed."""
     with _read_lock:
         return _read.pop((str(fields.get("a")), str(fields.get("e"))), None) is not None
 
 
-async def _answered(workspace_id: str, agent_name: str, target: str, source: str, after_ts: int) -> bool:
-    """True once the agent has posted where its reply to this trigger goes."""
+async def _wait_for_wake(workspace_id: str, agent_name: str, fields: dict) -> bool:
+    """Wait for the addressed bot to read the wake or post a reply."""
+    from sqlalchemy import and_, or_
     from app.database import SessionLocal
     from app.models import EventRecord
 
-    reply_to = target if target.startswith("channel/") else source
+    target = fields["c"]
+    reply_to = target if target.startswith("channel/") else fields["s"]
+    reference = EventRecord.metadata_["in_reply_to"].as_string()
+    reply = and_(EventRecord.target == reply_to, reference.is_(None))
+    if fields.get("e"):
+        reply = or_(reply, reference == str(fields["e"]))
     deadline = time.monotonic() + _REPLY_TIMEOUT
     while time.monotonic() < deadline:
-        await asyncio.sleep(_POLL_SECONDS)
+        if _was_read(fields):
+            return True
         db = SessionLocal()
         try:
             hit = db.execute(
@@ -385,14 +387,15 @@ async def _answered(workspace_id: str, agent_name: str, target: str, source: str
                     EventRecord.network_id == workspace_id,
                     EventRecord.type == "workspace.message.posted",
                     EventRecord.source == f"openagents:{agent_name}",
-                    EventRecord.target == reply_to,
-                    EventRecord.timestamp >= after_ts,
+                    EventRecord.timestamp >= fields["ts"],
+                    reply,
                 ).limit(1)
             ).first()
         finally:
             db.close()
         if hit:
             return True
+        await asyncio.sleep(min(_POLL_SECONDS, max(0, deadline - time.monotonic())))
     return False
 
 
@@ -519,7 +522,7 @@ async def handle_mcp_message(db, link: Link, message) -> Optional[dict]:
         if name == "workspace_ack":
             return _rpc_result(msg_id, _ack(db, link, args.get("challenge")))
         if name in bot_post.NAMES:
-            return _rpc_result(msg_id, await bot_post.call(db, name, link, GROKBOT_PROVIDER, args))
+            return _rpc_result(msg_id, await bot_post.call(db, name, link, GROKBOT_PROVIDER, args, _reference))
         if name in CONTEXT_TOOLS:
             found, problem = bot_context.resolve(db, link, GROKBOT_PROVIDER, name, args, _reference)
             if not found:
@@ -532,8 +535,9 @@ async def handle_mcp_message(db, link: Link, message) -> Optional[dict]:
 async def call_tool(db, name: str, cfg, fields: dict, owner: str, args: dict) -> dict:
     """One of CONTEXT_TOOLS for the bot ``cfg`` in the room and message ``fields`` name (Grok Bot, ChatGPT dots)."""
     if name == "workspace_read_thread":
+        text = thread_text(db, cfg, fields)
         note_read(fields)
-        return _tool_text(thread_text(db, cfg, fields))
+        return _tool_text(text)
     if name == "workspace_post_reply":
         return await post_text(db, cfg, fields, args.get("text"), args.get("files"), owner)
     if name in bot_issues.NAMES:

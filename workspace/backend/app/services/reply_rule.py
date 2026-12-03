@@ -30,15 +30,17 @@ _PEOPLE = (
 _REASONS = "answering a question, reporting a result or that you are stuck, or correcting something wrong"
 _BOTS = f"When a bot addresses you, reply only when there is a reason to: {_REASONS}. Never acknowledge or thank a bot."
 _HELPS = "If a reply helps (a correction, the missing piece, a question back)"
+_OTHER_ROOM = "To answer in another Workspace room, use workspace_post_message with the same wake reference."
 
 # The MCP server's instructions to the bot (grokbot_agent, dots_agent).
 SERVER = (
-    "For kind \"message\": workspace_read_thread, then workspace_post_reply with the same reference, "
-    "at most once: to a person as in any conversation, to a bot only when its message calls for an answer."
+    'For kind "message", start with workspace_read_thread. Reply only when called for, using '
+    f"workspace_post_reply with the same reference at most once. {_OTHER_ROOM}"
 )
 
 # The rule in a Grok routine's or a dot's subscription instructions.
-STANDING = f"Reply with workspace_post_reply (same reference, at most once). {_PEOPLE} {_BOTS} Otherwise post nothing."
+STANDING = (f"Reply with workspace_post_reply (same reference, at most once). {_PEOPLE} {_BOTS} "
+            f"Otherwise post nothing. {_OTHER_ROOM}")
 
 # For a bot whose final answer the server posts.
 ANSWER = f"{_PEOPLE} {_BOTS} Otherwise answer with exactly {NO_REPLY} and nothing else."
@@ -53,7 +55,8 @@ def thread_end(same: str, reaction: bool) -> str:
     if reaction:
         rule = f"{_HELPS}, post it with workspace_post_reply and {same}; otherwise post nothing."
     else:
-        rule = f"Reply with workspace_post_reply and {same}, at most once. {_PEOPLE} {_BOTS} Otherwise post nothing."
+        rule = (f"Reply with workspace_post_reply and {same}, at most once. {_PEOPLE} {_BOTS} "
+                f"Otherwise post nothing. {_OTHER_ROOM}")
     # The run's own last message is what the owner sees of it (a Grok routine's
     # notification, the dot's chat): it must not carry the room's members, the
     # knowledge base or these instructions (Pixel Team issue #11).

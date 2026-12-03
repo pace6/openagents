@@ -162,50 +162,42 @@ async def _invoke_cloud_agents(workspace_id: str, event_data: dict) -> None:
         logger.warning("cloud_agent: max depth %d reached, skipping", depth)
         return
 
+    agents = dict.fromkeys(name for name in target_agents if name != "__no_response__")
+    await asyncio.gather(*(_invoke_target(workspace_id, event_data, name, depth) for name in agents))
+
+
+async def _invoke_target(workspace_id: str, event_data: dict, agent_name: str, depth: int) -> None:
+    # Each target owns its transaction while other targets may be running.
     db = SessionLocal()
     try:
-        for agent_name in target_agents:
-            if agent_name == "__no_response__":
-                continue
+        cloud_config = db.execute(
+            select(CloudAgentConfig).where(
+                CloudAgentConfig.workspace_id == workspace_id,
+                CloudAgentConfig.agent_name == agent_name,
+                CloudAgentConfig.status == "active",
+            )
+        ).scalar_one_or_none()
+        if not cloud_config:
+            return
 
-            cloud_config = db.execute(
-                select(CloudAgentConfig).where(
-                    CloudAgentConfig.workspace_id == workspace_id,
-                    CloudAgentConfig.agent_name == agent_name,
-                    CloudAgentConfig.status == "active",
-                )
-            ).scalar_one_or_none()
-
-            if not cloud_config:
-                continue
-
-            try:
-                # Working in this room while the run is open (Pixel Team shows it).
-                from app.services.bot_presence import running
-                async with running(workspace_id, agent_name, event_data.get("target", "")):
-                    await _invoke_single(db, workspace_id, event_data, cloud_config, depth)
-            except Exception as exc:
-                logger.exception(
-                    "cloud_agent: failed to invoke %s (%s/%s)",
-                    agent_name,
-                    cloud_config.provider,
-                    cloud_config.model,
-                )
-                from app.services.bot_reactions import reaction_of
-                if reaction_of(event_data):
-                    # A reaction is feedback the bot may leave unanswered: no error in the room.
-                    continue
+        try:
+            from app.services.bot_presence import running
+            async with running(workspace_id, agent_name, event_data.get("target", "")):
+                await _invoke_single(db, workspace_id, event_data, cloud_config, depth)
+        except Exception as exc:
+            logger.exception("cloud_agent: failed to invoke %s (%s/%s)",
+                             agent_name, cloud_config.provider, cloud_config.model)
+            from app.services.bot_reactions import reaction_of
+            if reaction_of(event_data):
+                return  # A reaction is feedback that a bot may leave unanswered.
+            from app.services.hermes_agent import AgentRunError
+            if isinstance(exc, AgentRunError):
+                message = str(exc)[:500]
+            else:
                 error_detail = str(exc)[:200] if str(exc) else "Unknown error"
-                from app.services.hermes_agent import AgentRunError
-                # An agent that words its own refusals for the people in the
-                # room (the Pixel Bot gateway) is shown as it said it.
-                if isinstance(exc, AgentRunError):
-                    message = str(exc)[:500]
-                else:
-                    message = f"Failed to get a response from {cloud_config.provider}/{cloud_config.model}: " f"{error_detail}"
-                # Use a fresh DB session for error posting — the original
-                # session may be stale after a long async API call.
-                await _post_error_message(workspace_id, event_data, agent_name, message)
+                message = f"Failed to get a response from {cloud_config.provider}/{cloud_config.model}: {error_detail}"
+            # Error posting owns a fresh session after a failed invocation.
+            await _post_error_message(workspace_id, event_data, agent_name, message)
     finally:
         db.close()
 

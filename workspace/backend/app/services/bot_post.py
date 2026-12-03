@@ -43,8 +43,8 @@ TOOLS = [
     {
         "name": "workspace_post_message",
         "description": (
-            "Post a new message, under your name, in a room you are in, when the person asked you to (a report, "
-            "a summary, a heads-up). To answer a message that called you, use workspace_post_reply instead. "
+            "Post a message under your name in a room you are in. Use workspace_post_reply to answer in the original thread. "
+            "When a wake is answered in another room, pass its reference here. "
             "Send the same key again if you retry, so the message is posted once."
         ),
         "inputSchema": {
@@ -52,6 +52,7 @@ TOOLS = [
             "properties": {
                 "bot": {"type": "string", "description": "Your @name in the team. Optional when the person has one bot of your kind."},
                 "room": {"type": "string", "description": "The room's title (\"Bug Report\" or \"#Bug Report\") or name, from workspace_list_rooms."},
+                "reference": {"type": "string", "description": "The wake's reference when this post answers it from another room."},
                 "text": {"type": "string", "description": (
                     "The message, in Markdown. @name a bot or person to call them; @bots calls every other bot "
                     "in the room and no person, @everyone every person and no bot. May be empty when files "
@@ -186,13 +187,24 @@ def called_bots_in(db, workspace_id: str, target: str, bot: str, text: str) -> l
     return called_room_bots(db, channel, bot, text) if channel else []
 
 
-async def call(db, name: str, link, provider: str, args: dict) -> dict:
+async def call(db, name: str, link, provider: str, args: dict, by_reference) -> dict:
     from app.services import grokbot_agent as grok
     from app.services.cloud_agent import _post_response
 
-    cfg, problem = _bot(db, link, provider, args.get("bot"))
-    if cfg is None:
-        return _text(problem, error=True)
+    reference = args.get("reference") if name == "workspace_post_message" else None
+    fields = None
+    if reference:
+        found = by_reference(db, link, reference)
+        if not found:
+            return _text("This wake reference is invalid or expired.", error=True)
+        cfg, fields = found
+        bot = args.get("bot")
+        if bot and (not isinstance(bot, str) or bot.strip().lstrip("@").lower() != cfg.agent_name.lower()):
+            return _text("This wake reference belongs to a different bot.", error=True)
+    else:
+        cfg, problem = _bot(db, link, provider, args.get("bot"))
+        if cfg is None:
+            return _text(problem, error=True)
     rooms = _rooms(db, cfg)
     if name == "workspace_list_rooms":
         if not rooms:
@@ -225,6 +237,7 @@ async def call(db, name: str, link, provider: str, args: dict) -> dict:
         attachments=attached or None,
         explicit_targets=called_room_bots(db, channel, cfg.agent_name, text),
         dispatch_room_mentions=True,
+        in_reply_to=fields.get("e") if fields else None,
         extra_metadata={"post_key": key} if key else None,
     )
     grok.touch_contact(db, cfg)

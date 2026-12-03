@@ -13,6 +13,7 @@ from sqlalchemy import select
 
 from app.config import config
 from app.models import CloudAgentConfig, EventRecord, WorkspaceMember
+from app.services import cloud_agent
 from app.services import dots_agent as dots
 from app.services import grokbot_agent as grok
 from app.services.hermes_agent import AgentRunError
@@ -228,7 +229,7 @@ def test_a_mention_is_an_event_the_dot_answers_through_its_tools(client, workspa
     async def answered(*_a):
         return True
 
-    monkeypatch.setattr(grok, "_answered", answered)
+    monkeypatch.setattr(grok, "_wait_for_wake", answered)
     asyncio.run(dots.invoke_dots_agent(db, workspace["id"], event, _cfg(db), 0))
 
     (sent,) = chatgpt.events
@@ -256,22 +257,60 @@ def test_a_dot_that_read_the_message_and_posted_nothing_chose_not_to_answer(clie
     key = _key(_setup(client, workspace))
     _subscribe(client, key)
 
-    async def reads_and_posts_nothing(*_a):
-        ref = chatgpt.events[-1]["data"]["reference"]
-        assert _call(client, key, "workspace_read_thread", {"reference": ref})["isError"] is False
-        return False
+    deliver = dots._deliver
 
-    monkeypatch.setattr(grok, "_answered", reads_and_posts_nothing)
-    asyncio.run(dots.invoke_dots_agent(db, workspace["id"], _trigger(db, workspace), _cfg(db), 0))
+    async def deliver_and_read(session, cfg, data):
+        await deliver(session, cfg, data)
+        db.expire_all()
+        assert db.get(WorkspaceMember, (workspace["id"], "dot")).busy_channels == ["general"]
+        assert _call(client, key, "workspace_read_thread", {"reference": data["reference"]})["isError"] is False
+
+    monkeypatch.setattr(dots, "_deliver", deliver_and_read)
+    event = _trigger(db, workspace)
+    event["metadata"]["target_agents"] = ["dot"]
+
+    async def invoke():
+        await asyncio.wait_for(cloud_agent._invoke_cloud_agents(workspace["id"], event), timeout=1)
+
+    asyncio.run(invoke())
+    db.expire_all()
+    assert db.get(WorkspaceMember, (workspace["id"], "dot")).busy_channels == []
 
     async def never(*_a):
         return False
 
-    monkeypatch.setattr(grok, "_answered", never)
+    monkeypatch.setattr(dots, "_deliver", deliver)
+    monkeypatch.setattr(grok, "_wait_for_wake", never)
     with pytest.raises(AgentRunError, match="nor read the message"):
         asyncio.run(dots.invoke_dots_agent(db, workspace["id"], _trigger(db, workspace), _cfg(db), 0))
     db.expire_all()
     assert db.execute(select(EventRecord).where(EventRecord.source == "openagents:dot")).first() is None
+
+
+def test_a_referenced_post_in_another_room_satisfies_the_wake(client, workspace, chatgpt, db, monkeypatch):
+    _add_dot(client, workspace)
+    key = _key(_setup(client, workspace))
+    _subscribe(client, key)
+    _room(db, workspace, name="bot-room", title="BotChannel", bots=("dot",))
+    trigger = _trigger(db, workspace)
+    deliver = dots._deliver
+
+    async def deliver_and_post(session, cfg, data):
+        await deliver(session, cfg, data)
+        args = {"room": "bot-room", "text": "Continuing here.", "reference": data["reference"]}
+        denied = _call(client, key, "workspace_post_message", {**args, "bot": "different"})
+        assert denied["isError"] is True
+        assert _call(client, key, "workspace_post_message", args)["isError"] is False
+
+    monkeypatch.setattr(dots, "_deliver", deliver_and_post)
+
+    async def invoke():
+        await asyncio.wait_for(dots.invoke_dots_agent(db, workspace["id"], trigger, _cfg(db), 0), timeout=1)
+
+    asyncio.run(invoke())
+    (post,) = _posts(db, target="channel/bot-room")
+    assert post.metadata_["in_reply_to"] == trigger["id"]
+    assert _posts(db) == []
 
 
 def test_a_grok_reference_or_key_does_not_work_here(client, workspace, chatgpt, db):
@@ -296,7 +335,7 @@ def test_somebody_elses_key_cannot_subscribe_or_use_a_reference(client, workspac
     async def answered(*_a):
         return True
 
-    monkeypatch.setattr(grok, "_answered", answered)
+    monkeypatch.setattr(grok, "_wait_for_wake", answered)
     asyncio.run(dots.invoke_dots_agent(db, workspace["id"], _trigger(db, workspace), _cfg(db), 0))
     ref = chatgpt.events[0]["data"]["reference"]
     assert _call(client, theirs, "workspace_post_reply", {"reference": ref, "text": "hi"})["isError"] is True
@@ -418,7 +457,7 @@ def test_an_at_bots_reply_carries_the_wakes_depth_on(client, workspace, chatgpt,
     async def answered(*_a):
         return True
 
-    monkeypatch.setattr(grok, "_answered", answered)
+    monkeypatch.setattr(grok, "_wait_for_wake", answered)
     asyncio.run(dots.invoke_dots_agent(db, workspace["id"], _trigger(db, workspace), _cfg(db), 2))
     ref = chatgpt.events[-1]["data"]["reference"]
     _call(client, key, "workspace_post_reply", {"reference": ref, "text": "@bots ตามต่อด้วย"})

@@ -562,6 +562,13 @@ The web issue board and issue detail show activity from issue execution
 threads. A room linked as context can serve several issues and its activity
 is shown in the room itself.
 
+For Dots and Grok Bot, Workspace activity reflects the wait for the bot to
+take the wake. Reading the thread acknowledges it, even when the bot stays
+silent. A reply in another room can carry the wake's `reference` in
+`workspace_post_message` to acknowledge the same wake. An unread wake
+retains the existing timeout. Cloud bots addressed by one message start
+independently, with a database session per invocation.
+
 ## The Mac app
 
 `packages/launcher` (upstream's Electron app) built as **Pixel Team** for the

@@ -7,9 +7,9 @@ from app.models import CloudAgentConfig, WorkspaceMember
 from app.services import bot_presence, cloud_agent
 
 
-def _bot(db, ws):
-    db.add(WorkspaceMember(workspace_id=ws["id"], agent_name="pixa", agent_type="cloud:changbot", status="online"))
-    db.add(CloudAgentConfig(id=str(uuid.uuid4()), workspace_id=ws["id"], agent_name="pixa", provider="changbot",
+def _bot(db, ws, name="pixa"):
+    db.add(WorkspaceMember(workspace_id=ws["id"], agent_name=name, agent_type="cloud:changbot", status="online"))
+    db.add(CloudAgentConfig(id=str(uuid.uuid4()), workspace_id=ws["id"], agent_name=name, provider="changbot",
                             model="changbot", api_key="k"))
     db.commit()
 
@@ -51,6 +51,30 @@ def test_a_failed_run_is_not_left_working(workspace, db, monkeypatch):
     monkeypatch.setattr(cloud_agent, "_post_error_message", quiet)
     asyncio.run(cloud_agent._invoke_cloud_agents(workspace["id"], _event()))
     assert _state(db, workspace) == ("idle", [])
+
+
+def test_two_targeted_bots_start_without_waiting_for_each_other(workspace, db, monkeypatch):
+    _bot(db, workspace)
+    _bot(db, workspace, "other")
+    event = _event()
+    event["metadata"]["target_agents"] = ["pixa", "other"]
+
+    async def invoke():
+        second_started = asyncio.Event()
+        sessions = []
+
+        async def run(session, _wid, _event, cfg, _depth):
+            sessions.append(session)
+            if cfg.agent_name == "other":
+                second_started.set()
+            else:
+                await second_started.wait()
+
+        monkeypatch.setattr(cloud_agent, "_invoke_single", run)
+        await asyncio.wait_for(cloud_agent._invoke_cloud_agents(workspace["id"], event), timeout=1)
+        assert len(sessions) == 2 and sessions[0] is not sessions[1]
+
+    asyncio.run(invoke())
 
 
 def test_two_rooms_at_once_stay_working_until_both_end(workspace, db):

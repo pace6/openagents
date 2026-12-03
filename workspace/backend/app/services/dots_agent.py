@@ -263,7 +263,7 @@ async def send_verify(db, cfg) -> None:
 
 
 async def invoke_dots_agent(db, workspace_id: str, event_data: dict, cloud_config, depth: int) -> None:
-    """Wake the addressed dot on the trigger message and wait for its answer."""
+    """Wake the addressed dot and wait for it to take the message."""
     from app.services.cloud_agent import _event_order_boundary, speaker_label
 
     payload = event_data.get("payload", {}) or {}
@@ -295,10 +295,7 @@ async def invoke_dots_agent(db, workspace_id: str, event_data: dict, cloud_confi
     db.rollback()
     if reaction:
         return  # it may rightly leave a reaction unanswered: nothing to wait for
-    if await grok._answered(workspace_id, agent_name, target, source, trigger_ts):
-        return
-    if grok.was_read(fields):
-        logger.info("dots_agent: %s read %s and posted nothing", agent_name, event_data.get("id"))
+    if await grok._wait_for_wake(workspace_id, agent_name, fields):
         return
     minutes = max(1, round(grok._REPLY_TIMEOUT / 60))
     raise AgentRunError(
@@ -435,7 +432,7 @@ async def handle_mcp_message(db, link: Link, message) -> Optional[dict]:
                 return _rpc_result(msg_id, _tool_text(problem, error=True))
             return _rpc_result(msg_id, await grok.call_tool(db, name, *found, link.owner, args))
         if name in bot_post.NAMES:
-            return _rpc_result(msg_id, await bot_post.call(db, name, link, DOTS_PROVIDER, args))
+            return _rpc_result(msg_id, await bot_post.call(db, name, link, DOTS_PROVIDER, args, _reference))
         return _rpc_error(msg_id, -32602, f"Unknown tool: {name}")
     return _rpc_error(msg_id, -32601, f"Method not found: {method}")
 
