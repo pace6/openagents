@@ -145,6 +145,37 @@ def test_blocked_storage_is_killed_at_shared_deadline(tmp_path, monkeypatch):
             t.join(2)
 
 
+def test_superseded_decode_finishing_last_cannot_replace_current_poster(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    store = LocalFileStore(tmp_path)
+    old = store.save("w", "f", "clip.mp4", b"old")
+    new = store.save("w", "f", "revision-new", b"new")
+    started, release = Event(), Event()
+    redis = {}
+    monkeypatch.setattr(vp.cache, "get_bytes", redis.get)
+    monkeypatch.setattr(vp.cache, "set_bytes", lambda k, v, ttl: redis.update({k: v}))
+    def decode(src, _deadline):
+        data = src.read()
+        if data == b"old":
+            started.set()
+            assert release.wait(3)
+        return b"\xff\xd8" + data
+    monkeypatch.setattr(vp, "_decode", decode)
+    with ThreadPoolExecutor(1) as pool:
+        previous = pool.submit(vp.poster, store, "f", old, 3, "a")
+        try:
+            assert started.wait(3)
+            store.delete(old)
+            current = vp.poster(store, "f", new, 3, "b")
+        finally:
+            release.set()
+        assert current and previous.result(timeout=3) != current
+    assert vp.poster(store, "f", new, 3, "b") == current
+    monkeypatch.setattr(vp, "_local", lambda _: None)
+    assert vp.poster(store, "f", new, 3, "b") == current
+
+
 def test_same_deadline_reaches_both_subprocesses(tmp_path, monkeypatch):
     # Simulate spending three seconds reading the object, then inspect the
     # timeout passed to the actual subprocess boundary for FFmpeg.

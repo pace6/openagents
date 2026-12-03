@@ -228,7 +228,7 @@ def test_poster_slots_use_verified_credentials(client, workspace, people, db, mo
     db.add(node)
     db.commit()
     seen = []
-    def busy(_store, _id, _key, _size, requester, _digest):
+    def busy(_store, _id, _key, _size, requester):
         seen.append(requester)
         raise vp.PosterBusy()
     monkeypatch.setattr(vp, "poster", busy)
@@ -258,10 +258,13 @@ def test_same_size_edit_after_rename_replaces_cached_poster(client, workspace, p
     def still():
         return client.get(path, headers=_bearer("mia")).json()["data"]["image"]
     original = still()
+    first_key = db.get(FileRecord, fid).storage_key
     assert original and still() == original
     assert _move(client, workspace, "mia", fid, "clip.md").status_code == 200
     changed = client.put(f"/v1/files/{fid}/content", headers=_bearer("mia"), json={"network": workspace["id"], "content": "a" * len(data)})
     assert changed.status_code == 200 and changed.json()["data"]["size"] == len(data)
+    db.expire_all()
+    assert db.get(FileRecord, fid).storage_key != first_key
     assert _move(client, workspace, "mia", fid, "clip.mp4").status_code == 200
     fresh = still()
     assert fresh and fresh != original and still() == fresh

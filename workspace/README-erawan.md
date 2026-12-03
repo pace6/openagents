@@ -161,9 +161,9 @@ Slot ownership follows the authenticated user ID, paired node ID, or shared
 workspace credential; a caller-supplied agent name cannot create another slot.
 When a slot is occupied the endpoint responds with HTTP 429 and Retry-After.
 A successful response with a null image means there is no poster.
-The cache key includes the SHA-256 written on an in-place edit, including
-when a video is renamed to markdown, edited and renamed back. Migration
-`e108` adds a nullable digest without backfilling existing files.
+Editing markdown writes a new storage object and keeps the file ID and links.
+The poster cache follows that object key, including when a video is renamed
+to markdown, edited without changing its size and renamed back.
 
 The deployment script stamps the build context afresh before each Workspace
 deploy. This invalidates the Debian package layer even for the same commit.

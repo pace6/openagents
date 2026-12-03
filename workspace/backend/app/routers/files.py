@@ -28,7 +28,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, File, Form, Header, Query, UploadFile
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, select, update
 from sqlalchemy.orm import Session
 
 from app.config import config
@@ -1533,21 +1533,39 @@ async def update_file_content(
                 "This file changed since you opened it. Reload it to see the latest version.",
             )
 
-    # Write back to the same key (workspace/file_id/name), so every link to
-    # the file keeps working and nothing is orphaned in storage.
-    workspace_part, _, rest = record.storage_key.partition("/")
-    key_file_id, _, storage_name = rest.partition("/")
+    # Links and grants use the file ID. A fresh object key keeps an older
+    # in-flight poster job from publishing stale bytes under the current key.
+    old_key = record.storage_key
     try:
         storage_key = await loop.run_in_executor(
-            None, store.save, workspace_part, key_file_id, storage_name, data,
+            None, store.save, str(workspace.id), file_id, f"revision-{uuid.uuid4().hex}", data,
         )
     except ValueError as exc:
         return json_response(ResponseCode.BAD_REQUEST, str(exc))
-    record.storage_key = storage_key
-    record.size = len(data)
-    record.content_sha256 = hashlib.sha256(data).hexdigest()
 
+    async def discard(unreferenced):
+        try:
+            await loop.run_in_executor(None, store.delete, unreferenced)
+        except Exception:
+            logger.warning("Could not remove unreferenced object for file %s", file_id)
+
+    try:
+        changed = db.execute(update(FileRecord).where(
+            FileRecord.id == file_id, FileRecord.storage_key == old_key,
+            FileRecord.status == "active", FileRecord.filename == record.filename,
+        ).values(storage_key=storage_key, size=len(data)))
+    except Exception:
+        db.rollback()
+        await discard(storage_key)
+        raise
+    if not changed.rowcount:
+        db.rollback()
+        await discard(storage_key)
+        return json_response(ResponseCode.CONFLICT, "This file changed. Reload it before saving.")
     db.commit()
+    # Only remove the superseded object after the new reference is durable.
+    # A storage cleanup failure does not turn a committed edit into a failed save.
+    await discard(old_key)
 
     event = Event(
         type="workspace.file.updated",
@@ -1570,7 +1588,7 @@ async def update_file_content(
         "uploaded_by": record.uploaded_by,
         "channel_name": record.channel_name,
         "created_at": record.created_at.isoformat() if record.created_at else None,
-        "sha256": record.content_sha256,
+        "sha256": hashlib.sha256(data).hexdigest(),
         **_access_meta(db, workspace.id, _viewer, record),
     })
 
@@ -1607,7 +1625,7 @@ def file_poster(file_id: str, x_workspace_token: Optional[str] = Header(None),
     record, workspace, viewer = result
     if not video_type(record.filename, record.content_type):
         return success_response({"image": None})
-    key, size, digest = record.storage_key, record.size, record.content_sha256
+    key, size = record.storage_key, record.size
     # The file ACL uses the viewer. Slot ownership uses the verified credential:
     # a workspace or device token holder may choose its X-Agent-Name header.
     if viewer.is_human and viewer.email:
@@ -1620,7 +1638,7 @@ def file_poster(file_id: str, x_workspace_token: Optional[str] = Header(None),
         requester = ("workspace", str(workspace.id))
     db.close()
     try:
-        return success_response({"image": poster(get_file_store(), file_id, key, size, requester, digest)})
+        return success_response({"image": poster(get_file_store(), file_id, key, size, requester)})
     except PosterBusy:
         response = json_response(ResponseCode.TOO_MANY_REQUESTS, "Poster worker busy")
         response.headers["Retry-After"] = "1"

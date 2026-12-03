@@ -87,8 +87,8 @@ def _local(ck):
     return None
 
 
-def poster(store, file_id, key, size, requester, content_sha256=None):
-    ck = "file-poster:v4:" + hashlib.sha256(json.dumps([file_id, key, size, content_sha256]).encode()).hexdigest()
+def poster(store, file_id, key, size, requester):
+    ck = "file-poster:v5:" + hashlib.sha256(json.dumps([file_id, key, size]).encode()).hexdigest()
     with _lock:
         jpeg = _local(ck)
     if jpeg is None:
