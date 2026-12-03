@@ -179,6 +179,12 @@ class Config:
     # "chat" (OpenAI-compatible chat model) or "decisions" (a decisions model such as
     # TypeSafe Jev behind OpenRouter's /api/alpha/decisions; base URL then ends in /api/alpha).
     MESSAGE_ROUTER_API: str = os.environ.get("MESSAGE_ROUTER_API", "chat").strip().lower()
+    # What matters now, on the phone app's home (services/glance.py). Its own key,
+    # never the routers': off without it. GLANCE_EMAILS: who has it, "*" = everyone.
+    GLANCE_LLM_API_KEY: str = os.environ.get("GLANCE_LLM_API_KEY", "")
+    GLANCE_LLM_BASE_URL: str = os.environ.get("GLANCE_LLM_BASE_URL", "https://openrouter.ai/api/v1")
+    GLANCE_LLM_MODEL: str = os.environ.get("GLANCE_LLM_MODEL", "openai/gpt-6-luna")
+    GLANCE_EMAILS: str = os.environ.get("GLANCE_EMAILS", "")
     # Consecutive agent-to-agent chat DMs (with no person messaging either
     # agent) after which further DMs stop waking the recipient. 0 disables.
     AGENT_DM_LOOP_LIMIT: int = int(os.environ.get("AGENT_DM_LOOP_LIMIT", "20"))

@@ -103,6 +103,8 @@ once every file is checked in the bucket (the Workspace's: 2026-12-01).
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | A person, on the app's Secrets tab: the OAuth client "Pixel Team Workspace" in the Google Cloud project Erawan Pixel (pace6.tech, Internal). Its redirect URI is `<PUBLIC_URL>/oauth2/callback`. |
 | `DOOR_COOKIE_KEY`, `WORKSPACE_SESSION_SECRET` | Erawan, once, at the first deploy. Nobody sees them. |
 | `ROUTER_LLM_API_KEY`, `MESSAGE_ROUTER_API_KEY` | A person: the team's OpenRouter key (the same value in both). |
+| `GLANCE_LLM_API_KEY` | A person: an OpenRouter key of its own (`pixelteam-glance`, with a monthly limit). Without it สำคัญตอนนี้ is off. |
+| `GLANCE_EMAILS` | A person: who has สำคัญตอนนี้, comma-separated addresses, `*` for everyone. Empty: no one. Kept with the secrets because this repo is public and it holds addresses. |
 | `APNS_KEY`, `APNS_KEY_ID` | A person: the APNs key for `cloud.erawan.pixelteam`. Without them iPhones get no push. |
 | `FIREBASE_CREDENTIALS_JSON` | A person: the FCM service account. Without it Android gets no push. |
 | `ERAWAN_BUILDER_KEY` | A person: the key Erawan Builder and the Workspace share. |
@@ -552,6 +554,38 @@ after a merge:
   version is a new build.
 
 The screens are in English, as the web's.
+
+## What matters now
+
+`GET /v1/glance?network=` (`app/services/glance.py`, Pixel Team #93): at most
+three things the person asking should know, from what was said in their rooms
+in the last 48 hours, for the card on top of the phone app's home. Each has a
+title, its room and the message it rests on.
+
+- **What is read:** chat messages of the active rooms that person may see,
+  private ones they are in included. Never a chat between two people, a
+  private room they are not in, a service's thread or a recalled message.
+  At most 500 messages, 60 of a room, 400 characters of each.
+- **Where it goes:** `GLANCE_LLM_MODEL` (default `openai/gpt-6-luna`) at
+  `GLANCE_LLM_BASE_URL` (default OpenRouter), asked to use only providers that
+  do not keep what they are sent. Its key is `GLANCE_LLM_API_KEY` alone; it
+  never falls back to the routers' key.
+- **When:** a request answers at once with what Redis keeps for that person,
+  and `refreshing: true` when a new answer is being made after it (3 to 7
+  seconds; ask again then). Made again only when something new was said, at
+  most once an hour; after a failure not for 10 minutes. No database
+  connection is held while the model thinks.
+- **What is trusted:** the messages are data to the model, and an item is kept
+  only if every message it names was given to it, all in one room. An item
+  goes when its message is recalled or the person can no longer see the room.
+- **The log** has counts, seconds, tokens and cost (`glance: made …`), never
+  text or an address.
+- `{"enabled": false}` for anyone not in `GLANCE_EMAILS`, or without the key.
+  Adding people to the list sends their rooms' messages to the model: the
+  founder's to decide.
+
+Tried on 2026-12-03 with made-up rooms: 184 messages, 3,200 tokens in, $0.0004
+to $0.0009 a time.
 
 ## The number on the app's icon
 
