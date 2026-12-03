@@ -217,6 +217,7 @@ def _ui_topic_map():
         m.BrowserContext: ("browser_contexts", "workspace_id", None),
         m.TodoRecord: ("todos", "workspace_id", None),
         m.KanbanTask: ("tasks", "workspace_id", None),
+        m.Issue: ("issues", "workspace_id", None),
         m.Workflow: ("workflows", "workspace_id", None),
         m.WorkflowRun: ("workflows", "workspace_id", None),
         m.RoutineRecord: ("routines", "workspace_id", None),

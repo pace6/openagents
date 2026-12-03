@@ -10,7 +10,7 @@ import { workspaceApi } from '@/lib/api';
 import { unreadIssueCounts } from '@/lib/signals';
 import { useT } from '@/lib/i18n';
 import { shareOrigin } from '@/lib/share-origin';
-import type { IssueStatus, WorkspaceIssue } from '@/lib/types';
+import type { WorkspaceIssue } from '@/lib/types';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import { DetailHeader } from '@/components/layout/app-header';
@@ -18,7 +18,7 @@ import { IssueEditor } from './issue-editor';
 import { IssueDiscussion } from './issue-discussion';
 import { IssueBoardTabs, useIssueBoards } from './issue-boards';
 import { IssueRow } from './issue-row';
-import { IssueBoardColumns, IssuesEmpty } from './issue-list-states';
+import { IssueBoardColumns, IssuesEmpty, applyCardMove, type CardMove } from './issue-list-states';
 import { IssuesToolbar, type IssueStatusFilter, type IssueViewMode } from './issues-toolbar';
 import { useIssueList } from './use-issue-list';
 import { ErrorNotice, IssueSkeleton, errorMessage, useConfirmIssueDelete } from './issue-ui';
@@ -30,7 +30,7 @@ export function IssuesView() {
 }
 
 function IssueWorkspace() {
-  const { unreadSignals, workspace } = useWorkspace();
+  const { unreadSignals, workspace, currentUser } = useWorkspace();
   const { boards, boardId, setBoardId, reloadBoards } = useIssueBoards(workspace?.workspaceId);
   const unreadByIssue = unreadIssueCounts(unreadSignals);
   const { pendingIssueId, setPendingIssueId } = useLayout();
@@ -87,14 +87,36 @@ function IssueWorkspace() {
   useEffect(() => { if (!pendingIssueId) selectIssue(selected); }, []); // Normalize legacy issue links.
   const [createOpen, setCreateOpen] = useState(false);
   const [view, setView] = useState<IssueViewMode>('list');
+  const viewKey = `oa:issue-view:${workspace?.workspaceId}`;
+  useEffect(() => { if (window.localStorage.getItem(viewKey) === 'board') setView('board'); }, [viewKey]);
   const board = view === 'board';
   const split = view === 'list' && selected !== null;
   const [status, setStatus] = useState<IssueStatusFilter>('all');
-  const activeOnly = status === 'all' || status === 'mine';
-  const boardStatuses: IssueStatus[] = activeOnly ? ['open', 'in_progress', 'verifying'] : [status as IssueStatus];
   const [query, setQuery] = useState('');
   const [assignee, setAssignee] = useState('');
-  const { issues, setIssues, error, loading, nextOffset, setPages, reload, resetList, invalidate } = useIssueList({ status, query, assignee, boardId });
+  const { issues, setIssues, error, loading, nextOffset, setPages, reload, resetList, invalidate } = useIssueList({ status, query, assignee, boardId, kanban: board });
+  const [pending, setPending] = useState<CardMove | null>(null);
+  const moveInFlight = useRef(false);
+  const move = async (change: CardMove) => {
+    if (moveInFlight.current || !issues.find(i => i.id === change.id)?.can_drag) return;
+    moveInFlight.current = true;
+    setPending(change);
+    try {
+      await workspaceApi.moveIssueCard(change.id, {
+        board: boardId, status: change.status, before: change.before,
+        source: `human:${currentUser.id}`, source_name: currentUser.name,
+      });
+      invalidate();
+      if (boardIdRef.current === boardId) setIssues(latest => applyCardMove(latest, change));
+      void reloadBoards();
+    } catch (e) {
+      toast.error(errorMessage(e));
+    } finally {
+      moveInFlight.current = false;
+      setPending(null);
+      reload();
+    }
+  };
   issuesRef.current = issues;
   const [deleting, setDeleting] = useState<string | null>(null);
   const [copiedIssue, setCopiedIssue] = useState<string | null>(null);
@@ -190,7 +212,7 @@ function IssueWorkspace() {
           query={query}
           onQuery={(next) => { setQuery(next); setPages(1); }}
           view={view}
-          onView={(next) => { setView(next); selectIssue(null); }}
+          onView={(next) => { setView(next); window.localStorage.setItem(viewKey, next); selectIssue(null); }}
         />
       </div>
       <div className="flex min-h-0 flex-1">
@@ -205,10 +227,10 @@ function IssueWorkspace() {
             <span className="sr-only">{t('common.loading')}</span>
             <IssueSkeleton />
           </>
-        ) : error && issues.length === 0 ? null : issues.length === 0 ? (
+        ) : error && issues.length === 0 ? null : board ? (
+          <IssueBoardColumns issues={pending ? applyCardMove(issues, pending) : issues} saving={!!pending} onMove={move} card={(issue) => row(issue, true)} />
+        ) : issues.length === 0 ? (
           <IssuesEmpty filtered={!!(query || assignee || status !== 'all')} onCreate={() => setCreateOpen(true)} />
-        ) : board ? (
-          <IssueBoardColumns statuses={boardStatuses} issues={issues} card={(issue) => row(issue, true)} />
         ) : (
           <div className="divide-y divide-border/60">
             {issues.map((issue) => row(issue))}

@@ -66,6 +66,15 @@ under load. With 10 + 5 and the default 48 threads, the server fell over on
 The web chat starts its polling fallback while a thread's live connection is
 opening. Polling stops when the live connection opens.
 
+## Issue boards on the web
+
+Dragging an issue updates its status and its position in one transaction.
+The Issues list keeps its activity sort. In Kanban, untouched cards start
+newest first, and a card can be placed immediately before a destination
+card or at the end of a column. The workspace live stream sends an
+`issues` wake after commit so other open boards reload the saved order.
+Without a live connection an open board polls every three seconds.
+
 ## Reactions
 
 `/v1/reactions/catalog` serves the Unicode emoji list used by the web and

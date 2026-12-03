@@ -34,6 +34,7 @@ const mocks = vi.hoisted(() => ({
     getIssue: vi.fn(),
     createIssue: vi.fn(),
     updateIssue: vi.fn(),
+    moveIssueCard: vi.fn(),
     commentOnIssue: vi.fn(),
     removeIssueAgent: vi.fn(),
     linkIssueThread: vi.fn(),
@@ -806,9 +807,9 @@ it('requests assignments to the signed-in user across search, pagination, and bo
   expect(mocks.api.listIssues).toHaveBeenLastCalledWith(expect.objectContaining({ assignedToMe: true, query: 'follow-up', offset: 0 }));
   await click(host.querySelector('button[aria-label="Board view"]')!);
   expect(host.textContent).toContain('Improve onboarding');
-  await click(button('Active issues'));
+  await click(button('All issues'));
   await act(async () => { await vi.advanceTimersByTimeAsync(250); });
-  expect(mocks.api.listIssues).toHaveBeenLastCalledWith(expect.objectContaining({ assignedToMe: false, activeOnly: true, offset: 0 }));
+  expect(mocks.api.listIssues).toHaveBeenLastCalledWith(expect.objectContaining({ kanban: true, assignedToMe: false, activeOnly: false, offset: 0 }));
 });
 
 it('autocompletes existing labels by keyboard and preserves their spelling', async () => {
@@ -825,17 +826,18 @@ it('autocompletes existing labels by keyboard and preserves their spelling', asy
   expect(mocks.api.updateIssue).toHaveBeenCalledWith(issue.id, expect.objectContaining({ labels: ['暂停'] }));
 });
 
-it('defaults to active issues and only requests inactive issues through their tabs', async () => {
+it('keeps every drop destination on the board while filtering which cards to show', async () => {
   await act(async () => root.render(createElement(IssuesView)));
   await act(async () => { await vi.advanceTimersByTimeAsync(250); });
   expect(mocks.api.listIssues).toHaveBeenLastCalledWith(expect.objectContaining({ activeOnly: true, status: undefined }));
   await click(host.querySelector('button[aria-label="Board view"]')!);
-  expect(Array.from(host.querySelectorAll('section h2')).map(h => h.textContent)).toEqual(['Open', 'In progress', 'Verifying']);
+  const destinations = ['Open', 'In progress', 'Paused', 'Verifying', 'Closed'];
+  expect(Array.from(host.querySelectorAll('section h2')).map(h => h.textContent)).toEqual(destinations);
   for (const [label, status] of [['Paused', 'paused'], ['Verifying', 'verifying'], ['Closed', 'closed']]) {
     await click(button(label));
     await act(async () => { await vi.advanceTimersByTimeAsync(250); });
     expect(mocks.api.listIssues).toHaveBeenLastCalledWith(expect.objectContaining({ activeOnly: false, status }));
-    expect(Array.from(host.querySelectorAll('section h2')).map(h => h.textContent)).toEqual([label]);
+    expect(Array.from(host.querySelectorAll('section h2')).map(h => h.textContent)).toEqual(destinations);
   }
 });
 
@@ -846,6 +848,28 @@ async function chooseWorkAgent() {
   await click(document.querySelector('button[aria-label="Agent"]')!);
   await click(document.querySelector('[cmdk-item][data-value="openagents:research-agent"]')!);
 }
+
+it('only drags writable cards and rolls a rejected move back into its original slot', async () => {
+  const other = { ...issue, id: 'second', title: 'Next item', can_drag: false };
+  mocks.api.listIssues.mockResolvedValue({ issues: [{ ...issue, can_drag: true }, other], next_offset: null });
+  await act(async () => root.render(createElement(IssuesView)));
+  await click(host.querySelector('button[aria-label="Board view"]')!);
+  await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+  const card = host.querySelector<HTMLElement>('[data-card="issue-1"]')!;
+  expect(card.draggable).toBe(true);
+  expect(host.querySelector<HTMLElement>('[data-card="second"]')!.draggable).toBe(false);
+  const dataTransfer = { setData: vi.fn() };
+  const dragEvent = (type: string) => Object.assign(new Event(type, { bubbles: true, cancelable: true }), { dataTransfer });
+  const failure = Promise.withResolvers<void>();
+  mocks.api.moveIssueCard.mockReturnValueOnce(failure.promise);
+  await act(async () => { card.dispatchEvent(dragEvent('dragstart')); });
+  await act(async () => { host.querySelector('[data-status="closed"]')!.dispatchEvent(dragEvent('drop')); });
+  expect(host.querySelector('[data-status="closed"] [data-card="issue-1"]')).toBeTruthy();
+  expect(mocks.api.moveIssueCard).toHaveBeenCalledWith('issue-1', expect.objectContaining({ board: 'team', status: 'closed', before: null }));
+  await act(async () => { failure.reject(new Error('Save failed')); });
+  expect([...host.querySelectorAll<HTMLElement>('[data-status="open"] [data-card]')].map(c => c.dataset.card)).toEqual(['issue-1','second']);
+  expect(mocks.toast.error).toHaveBeenCalledWith('Save failed');
+});
 
 it.each(['Investigate the screenshots', ''])('invites an agent and posts its mention with optional instructions: %s', async instruction => {
   await chooseWorkAgent();

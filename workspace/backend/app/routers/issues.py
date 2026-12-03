@@ -114,6 +114,12 @@ class CommentRequest(ActorRequest):
     reply_to_event_id: Optional[str] = None
 
 
+class MoveCardRequest(ActorRequest):
+    board: str = Field(min_length=1, max_length=64)
+    status: IssueStatus
+    before: Optional[str] = Field(default=None, max_length=64)
+
+
 class LinkThreadRequest(ActorRequest):
     channel_name: str
 
@@ -468,6 +474,7 @@ def list_issues(
     # One assignee ("human:<email>" or "openagents:<agent>"), or "none" for unassigned.
     assignee: Optional[str] = Query(None, max_length=320),
     active_only: bool = False,
+    kanban: bool = False,
     board: Optional[str] = Query(None, max_length=64),
     offset: int = Query(0, ge=0),
     limit: int = Query(100, ge=1, le=200),
@@ -501,7 +508,7 @@ def list_issues(
         )
     rows = list(
         db.execute(
-            query.order_by(Issue.updated_at.desc(), Issue.id)
+            query.order_by(_card_position() if kanban else Issue.updated_at.desc(), Issue.id)
             .offset(offset)
             .limit(limit + 1)
         ).scalars()
@@ -528,10 +535,12 @@ def list_issues(
     ):
         if channel_name not in hidden:
             linked.setdefault(issue_id, []).append(channel_name)
+    may_drag = kanban and verify_workspace_access(workspace, x_workspace_token, authorization, db, min_role="member")
     return success_response(
         {
             "issues": [
                 _serialize(i) | {"comment_count": counts.get(i.id, 0), "linked_channels": linked.get(i.id, []),
+                                 **({"can_drag": bool(may_drag)} if kanban else {}),
                                  "can_delete": _can_delete(viewer, i)}
                 for i in rows[:limit]
             ],
@@ -910,18 +919,68 @@ def update_issue(
         issue.title = body.title
     if body.description is not None:
         issue.description = body.description.strip()
-    if body.status is not None and body.status != issue.status:
+    if body.status is not None:
+        _change_status(db, workspace, issue, actor, actor_name, body.status)
+    db.commit()
+    return success_response(_serialize(issue))
+
+
+def _change_status(db, workspace, issue, actor, actor_name, status):
+    if status != issue.status:
         _add_comment(
             db,
             issue,
             actor,
-            f"{issue.status} → {body.status}",
+            f"{issue.status} → {status}",
             "status",
             author_name=actor_name,
         )
         _signal_people(db, workspace, issue, actor, _issue_people(issue), "issue",
-                       f"{actor_name} updated {issue.title}", f"{issue.status} → {body.status}")
-        issue.status = body.status
+                       f"{actor_name} updated {issue.title}", f"{issue.status} → {status}")
+        issue.status = status
+        issue.kanban_position = None
+
+
+_CARD_GAP = 1024
+
+
+def _card_position():
+    # Untouched cards start newest first, independent of later comments or edits.
+    from sqlalchemy import BigInteger, cast
+    return func.coalesce(Issue.kanban_position, -cast(func.coalesce(Issue.number, 0), BigInteger) * _CARD_GAP)
+
+
+@router.post("/{issue_id}/move")
+def move_card(issue_id: str, body: MoveCardRequest, network: str, db: Session = Depends(get_db),
+              x_workspace_token: Optional[str] = Header(None), authorization: Optional[str] = Header(None)):
+    workspace = _access(network, db, x_workspace_token, authorization, write=True)
+    # The workspace lock also serializes creates, including on the implicit Team board.
+    db.execute(select(Workspace.id).where(Workspace.id == workspace.id).with_for_update())
+    issue = _issue(db, workspace, issue_id, lock=True)
+    if (issue.board_id or TEAM_BOARD) != body.board:
+        raise HTTPException(409, "The issue has moved to another board")
+    actor, name = _actor(db, authorization, body.source, body.source_name)
+    rank = _card_position()
+    column = db.execute(select(Issue.id, rank).where(
+        Issue.workspace_id == workspace.id, Issue.board_id == issue.board_id,
+        Issue.status == body.status, Issue.id != issue.id,
+    ).order_by(rank, Issue.id)).all()
+    index = len(column) if body.before is None else next((i for i, row in enumerate(column) if row.id == body.before), -1)
+    if index < 0:
+        raise HTTPException(409, "The destination card is no longer in this column")
+    left = column[index - 1][1] if index else None
+    right = column[index][1] if index < len(column) else None
+    if left is not None and right is not None and right - left < 2:
+        # Repeated drops into the same gap used it up. Only then space out this column.
+        from sqlalchemy import bindparam, update
+        table = Issue.__table__
+        db.connection().execute(update(table).where(table.c.id == bindparam("card_id")).values(
+            kanban_position=bindparam("rank"), updated_at=table.c.updated_at),
+            [{"card_id": row.id, "rank": (i + 1) * _CARD_GAP} for i, row in enumerate(column)])
+        left, right = index * _CARD_GAP, (index + 1) * _CARD_GAP
+    _change_status(db, workspace, issue, actor, name, body.status)
+    issue.kanban_position = ((left + right) // 2 if left is not None and right is not None
+                             else right - _CARD_GAP if right is not None else (left or 0) + _CARD_GAP)
     db.commit()
     return success_response(_serialize(issue))
 

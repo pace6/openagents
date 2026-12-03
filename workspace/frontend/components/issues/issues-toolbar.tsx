@@ -39,7 +39,7 @@ export function IssuesToolbar({ status, onStatus, assignee, onAssignee, query, o
     >
       {(['all', 'mine', ...statuses] as const).map((value) => (
         <ToggleGroupItem key={value} value={value} className="shrink-0 text-xs">
-          {value === 'all' ? t('issues.activeIssues') : value === 'mine' ? t('issues.assignedToMe') : t(statusKeys[value])}
+          {value === 'all' ? t(view === 'board' ? 'issues.allIssues' : 'issues.activeIssues') : value === 'mine' ? t('issues.assignedToMe') : t(statusKeys[value])}
         </ToggleGroupItem>
       ))}
     </ToggleGroup>

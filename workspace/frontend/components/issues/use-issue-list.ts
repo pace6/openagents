@@ -2,11 +2,13 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { workspaceApi } from '@/lib/api';
+import { useLiveStream } from '@/lib/live-stream-context';
 import type { WorkspaceIssue } from '@/lib/types';
 import { errorMessage } from './issue-ui';
 import type { IssueStatusFilter } from './issues-toolbar';
 
 interface IssueListFilters {
+  kanban: boolean;
   status: IssueStatusFilter;
   query: string;
   assignee: string;
@@ -17,8 +19,9 @@ interface IssueListFilters {
  * Loads `pages` pages of issues for the filters, polls every 15s, and drops
  * responses that a newer request (or a local delete) has overtaken.
  */
-export function useIssueList({ status, query, assignee, boardId }: IssueListFilters) {
-  const activeOnly = status === 'all' || status === 'mine';
+export function useIssueList({ status, query, assignee, boardId, kanban }: IssueListFilters) {
+  const activeOnly = !kanban && (status === 'all' || status === 'mine');
+  const live = useLiveStream();
   const [issues, setIssues] = useState<WorkspaceIssue[]>([]);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
@@ -37,7 +40,7 @@ export function useIssueList({ status, query, assignee, boardId }: IssueListFilt
   const loadedFor = useRef<string | null>(null);
   useEffect(() => {
     let active = true;
-    const loadKey = JSON.stringify([status, activeOnly, query, assignee, revision, pages, boardId]);
+    const loadKey = JSON.stringify([status, activeOnly, query, assignee, pages, boardId, kanban]);
     if (loadedFor.current !== loadKey) setLoading(true);
     const load = async () => {
       const version = ++requestVersion.current;
@@ -49,6 +52,7 @@ export function useIssueList({ status, query, assignee, boardId }: IssueListFilt
               assignedToMe: status === 'mine',
               assignee: assignee || undefined,
               activeOnly,
+              kanban,
               query,
               board: boardId,
               offset: page * 100,
@@ -71,13 +75,20 @@ export function useIssueList({ status, query, assignee, boardId }: IssueListFilt
       }
     };
     const debounce = setTimeout(load, 200);
-    const interval = setInterval(load, 15000);
+    let debounceWake: ReturnType<typeof setTimeout>;
+    const wake = () => { clearTimeout(debounceWake); debounceWake = setTimeout(load, 100); };
+    const offWake = kanban && live.stream?.onWake(topics => { if (topics.includes('issues')) wake(); });
+    const offSync = kanban && live.stream?.onResync(wake);
+    const interval = setInterval(load, kanban && live.state !== 'live' ? 3000 : 15000);
     return () => {
       active = false;
       clearTimeout(debounce);
       clearInterval(interval);
+      clearTimeout(debounceWake);
+      if (offWake) offWake();
+      if (offSync) offSync();
     };
-  }, [status, activeOnly, query, assignee, revision, pages, boardId]);
+  }, [status, activeOnly, query, assignee, revision, pages, boardId, kanban, live.stream, live.state]);
 
   return { issues, setIssues, error, loading, nextOffset, setNextOffset, setPages, reload, resetList, invalidate };
 }

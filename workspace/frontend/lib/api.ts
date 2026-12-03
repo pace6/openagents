@@ -2088,13 +2088,14 @@ class WorkspaceApi {
     return `/v1/issues${suffix}?${new URLSearchParams({ network: this.workspaceId, ...params })}`;
   }
 
-  async listIssues(input: { activeOnly?: boolean; assignedToMe?: boolean; assignee?: string; status?: IssueStatus; offset?: number; query?: string; board?: string } = {}): Promise<{ issues: WorkspaceIssue[]; next_offset: number | null }> {
+  async listIssues(input: { kanban?: boolean; activeOnly?: boolean; assignedToMe?: boolean; assignee?: string; status?: IssueStatus; offset?: number; query?: string; board?: string } = {}): Promise<{ issues: WorkspaceIssue[]; next_offset: number | null }> {
     return this.request(this.issuePath('', {
       ...(input.board ? { board: input.board } : {}),
       ...(input.status ? { status: input.status } : {}),
       ...(input.assignedToMe ? { assigned_to_me: 'true' } : {}),
       ...(input.assignee ? { assignee: input.assignee } : {}),
       ...(input.activeOnly ? { active_only: 'true' } : {}),
+      ...(input.kanban ? { kanban: 'true' } : {}),
       ...(input.query ? { q: input.query } : {}),
       offset: String(input.offset ?? 0),
     }));
@@ -2103,6 +2104,10 @@ class WorkspaceApi {
   async listIssueBoards(): Promise<IssueBoard[]> {
     const result = await this.request<{ boards: IssueBoard[] }>(this.issuePath('/boards'));
     return result.boards;
+  }
+
+  async moveIssueCard(id: string, input: { board: string; status: IssueStatus; before: string | null; source: string; source_name?: string }): Promise<WorkspaceIssue> {
+    return this.request(this.issuePath(`/${encodeURIComponent(id)}/move`), { method: 'POST', body: JSON.stringify(input) });
   }
 
   async createIssueBoard(name: string): Promise<IssueBoard> {

@@ -1672,6 +1672,7 @@ export interface AgentUsableBy {
 /** `verifying`: done by whoever worked on it, waiting for somebody to check it works. */
 export type IssueStatus = 'open' | 'in_progress' | 'paused' | 'verifying' | 'closed';
 export interface WorkspaceIssue {
+  can_drag?: boolean;
   /** The board this issue is on; "team" is the default Team issues board. */
   board_id?: string;
   linked_channels?: string[];
