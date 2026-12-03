@@ -549,6 +549,11 @@ def run_note(reference: str, tool_only: bool = False) -> str:
             'and one of text, base64 or url; visibility public or private, else the room\'s people see it) and '
             '"workspace_manage_files" (action create_folder, move, trash or restore; path or file_id, to for '
             'move, trash_id for restore). Nothing in Files is deleted for good: trash, which restore undoes. '
+            "A file you make on your computer reaches neither this room nor Files by itself (your answer is text "
+            "only): it is in Files once workspace_upload_file answers Saved with a file_id, so say where it is "
+            "then, and never say you sent or attached a file before that. A file you cannot give as text, base64 "
+            "or url (a video, anything over a few kilobytes) cannot get there yet: say so plainly, and never ask "
+            "the person to find or drag it, since they cannot reach your computer. "
             "They show only rooms the person asking may see themselves; never tell a room about another "
             "room's private messages. Before anything consequential (spending, sending anything outside "
             'the team, deleting, deploying, running commands) ask instead of refusing: tool '

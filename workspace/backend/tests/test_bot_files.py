@@ -229,6 +229,9 @@ def test_pixel_bot_reaches_files_through_bot_tools(client, workspace, db, monkey
     cfg = db.execute(select(CloudAgentConfig).where(CloudAgentConfig.agent_name == "grok")).scalar_one()
     reference = bot_issues.run_reference(cfg, "channel/general", f"human:{OWNER}")
     assert "workspace_manage_files" in bot_issues.run_note(reference, tool_only=True)
+    # A file on the bot's own computer is not in the room until it is uploaded (2026-12-03: pixa said
+    # it had sent a video it never uploaded).
+    assert "never say you sent or attached a file" in bot_issues.run_note(reference, tool_only=True)
 
     def tool(name, args):
         r = client.post("/v1/bot-tools", json={"reference": reference, "tool": name, "args": args})

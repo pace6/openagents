@@ -447,6 +447,12 @@ photos as pictures. Text may be empty: the message's text is then the
 files' names, as a person's files-only message has, and the web and the app
 hide it under the files. Grok Bots, dots and Claude Code over MCP have the
 field; Pixel Bot and Hermes have no post tool (the server posts their answer).
+Their run's end carries text only, so a file a Pixel Bot makes in its own home
+reaches the room only through `workspace_upload_file`, and its tool takes text,
+base64 or a URL, not a path: a video is out of its reach until the gateway reads
+a path for it (asked of Erawan, 2026-12-04). Until then its note
+(`bot_issues.run_note`, `tool_only`) tells it never to say a file was sent before
+the upload answers, and never to ask a person to find a file on its computer.
 
 - Only in a room the bot is in (a reply into a room it has left is refused
   when it carries files), and a file over `MAX_FILE_SIZE` is refused, as the
