@@ -475,6 +475,7 @@ def list_issues(
     assignee: Optional[str] = Query(None, max_length=320),
     active_only: bool = False,
     kanban: bool = False,
+    per_column: bool = False,
     board: Optional[str] = Query(None, max_length=64),
     offset: int = Query(0, ge=0),
     limit: int = Query(100, ge=1, le=200),
@@ -484,6 +485,8 @@ def list_issues(
 ):
     workspace = _access(network, db, x_workspace_token, authorization)
     query = select(Issue).where(Issue.workspace_id == workspace.id)
+    if per_column and (not kanban or board is None):
+        raise HTTPException(422, "Column pagination requires a Kanban board")
     if board is not None:
         board_id = _board_id(db, workspace, board)
         query = query.where(Issue.board_id.is_(None) if board_id is None else Issue.board_id == board_id)
@@ -506,18 +509,33 @@ def list_issues(
             Issue.title.icontains(q.strip(), autoescape=True)
             | Issue.description.icontains(q.strip(), autoescape=True)
         )
-    rows = list(
-        db.execute(
-            query.order_by(_card_position() if kanban else Issue.updated_at.desc(), Issue.id)
-            .offset(offset)
-            .limit(limit + 1)
-        ).scalars()
-    )
+    next_cards = {}
+    if kanban and per_column:
+        # One page from EACH lane, even if hundreds of closed cards precede
+        # an open card. The extra id anchors a drop below the last visible card.
+        ranked = query.with_only_columns(Issue.id, func.row_number().over(
+            partition_by=Issue.status, order_by=(_card_position(), Issue.id)
+        ).label("n")).subquery()
+        page = db.execute(select(Issue, ranked.c.n).join(ranked, ranked.c.id == Issue.id)
+                          .where(ranked.c.n.between(offset + 1, offset + limit + 1))
+                          .order_by(Issue.status, ranked.c.n))
+        rows = []
+        for card, n in page:
+            if n > offset + limit:
+                next_cards[card.status] = card.id
+            else:
+                rows.append(card)
+        more = bool(next_cards)
+    else:
+        order = (Issue.board_id, Issue.status, _card_position(), Issue.id) if kanban else (Issue.updated_at.desc(), Issue.id)
+        rows = list(db.scalars(query.order_by(*order).offset(offset).limit(limit + 1)))
+        more = len(rows) > limit
+        rows = rows[:limit]
     counts = dict(
         db.execute(
             select(IssueComment.issue_id, func.count())
             .where(
-                IssueComment.issue_id.in_([i.id for i in rows[:limit]]),
+                IssueComment.issue_id.in_([i.id for i in rows]),
                 IssueComment.kind != "status",
             )
             .group_by(IssueComment.issue_id)
@@ -530,7 +548,7 @@ def list_issues(
     for issue_id, channel_name in db.execute(
         select(IssueThread.issue_id, Channel.name)
         .join(Channel, Channel.id == IssueThread.channel_id)
-        .where(IssueThread.issue_id.in_([i.id for i in rows[:limit]]),
+        .where(IssueThread.issue_id.in_([i.id for i in rows]),
                Channel.workspace_id == workspace.id, Channel.status != "deleted")
     ):
         if channel_name not in hidden:
@@ -542,11 +560,23 @@ def list_issues(
                 _serialize(i) | {"comment_count": counts.get(i.id, 0), "linked_channels": linked.get(i.id, []),
                                  **({"can_drag": bool(may_drag)} if kanban else {}),
                                  "can_delete": _can_delete(viewer, i)}
-                for i in rows[:limit]
+                for i in rows
             ],
-            "next_offset": offset + limit if len(rows) > limit else None,
+            "next_offset": offset + limit if more else None,
+            **({"next_in_column": next_cards} if kanban and per_column else {}),
         }
     )
+
+
+@router.get("/board-version")
+def board_version(network: str, board: str, db: Session = Depends(get_db),
+                  x_workspace_token: Optional[str] = Header(None), authorization: Optional[str] = Header(None)):
+    """Cheap polling hint when the live stream is unavailable."""
+    workspace = _access(network, db, x_workspace_token, authorization)
+    board_id = _board_id(db, workspace, board)
+    count, latest = db.execute(select(func.count(), func.max(Issue.updated_at)).where(
+        Issue.workspace_id == workspace.id, Issue.board_id == board_id)).one()
+    return success_response({"version": f"{count}/{latest.isoformat() if latest else ''}"})
 
 
 @router.post("")
@@ -714,10 +744,13 @@ def delete_issue_board(
 ):
     """Delete a board. Its issues are kept and move to Team issues."""
     workspace = _access(network, db, x_workspace_token, authorization, write=True)
+    _lock_card_order(db, workspace.id, board_id)
     board = _managed_board(db, workspace, _viewer(db, workspace, x_workspace_token, authorization), board_id)
     moved = 0
-    for issue in db.scalars(select(Issue).where(Issue.workspace_id == workspace.id, Issue.board_id == board.id)):
+    for issue in db.scalars(select(Issue).where(Issue.workspace_id == workspace.id, Issue.board_id == board.id)
+                            .order_by(Issue.id).with_for_update()):
         issue.board_id = None
+        issue.kanban_position = None
         moved += 1
     db.delete(board)
     db.commit()
@@ -867,6 +900,9 @@ def update_issue(
     authorization: Optional[str] = Header(None),
 ):
     workspace = _access(network, db, x_workspace_token, authorization, write=True)
+    if "board_id" in body.model_fields_set:
+        # A board deletion takes this lock before locking its remaining cards.
+        _lock_card_order(db, workspace.id, body.board_id or TEAM_BOARD)
     issue = _issue(db, workspace, issue_id, lock=True)
     actor, actor_name = _actor(db, authorization, body.source, body.source_name)
     if "due_date" in body.model_fields_set:
@@ -914,6 +950,7 @@ def update_issue(
         if board_id != issue.board_id:
             board_name = db.scalar(select(IssueBoard.name).where(IssueBoard.id == board_id)) if board_id else "Team issues"
             issue.board_id = board_id
+            issue.kanban_position = None
             _add_comment(db, issue, actor, f"moved this issue to {board_name}", "activity", author_name=actor_name)
     if body.title is not None:
         issue.title = body.title
@@ -944,6 +981,14 @@ def _change_status(db, workspace, issue, actor, actor_name, status):
 _CARD_GAP = 1024
 
 
+def _lock_card_order(db, workspace_id, board):
+    # Serialize moves on one board without locking a parent row that every
+    # notification insert needs for its workspace foreign key.
+    if db.get_bind().dialect.name == "postgresql":
+        db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(
+            f"issue-kanban/{workspace_id}/{board}", 0))))
+
+
 def _card_position():
     # Untouched cards start newest first, independent of later comments or edits.
     from sqlalchemy import BigInteger, cast
@@ -954,8 +999,7 @@ def _card_position():
 def move_card(issue_id: str, body: MoveCardRequest, network: str, db: Session = Depends(get_db),
               x_workspace_token: Optional[str] = Header(None), authorization: Optional[str] = Header(None)):
     workspace = _access(network, db, x_workspace_token, authorization, write=True)
-    # The workspace lock also serializes creates, including on the implicit Team board.
-    db.execute(select(Workspace.id).where(Workspace.id == workspace.id).with_for_update())
+    _lock_card_order(db, workspace.id, body.board)
     issue = _issue(db, workspace, issue_id, lock=True)
     if (issue.board_id or TEAM_BOARD) != body.board:
         raise HTTPException(409, "The issue has moved to another board")
@@ -974,7 +1018,9 @@ def move_card(issue_id: str, body: MoveCardRequest, network: str, db: Session = 
         # Repeated drops into the same gap used it up. Only then space out this column.
         from sqlalchemy import bindparam, update
         table = Issue.__table__
-        db.connection().execute(update(table).where(table.c.id == bindparam("card_id")).values(
+        db.connection().execute(update(table).where(table.c.id == bindparam("card_id"),
+            table.c.workspace_id == workspace.id, table.c.board_id == issue.board_id,
+            table.c.status == body.status).values(
             kanban_position=bindparam("rank"), updated_at=table.c.updated_at),
             [{"card_id": row.id, "rank": (i + 1) * _CARD_GAP} for i, row in enumerate(column)])
         left, right = index * _CARD_GAP, (index + 1) * _CARD_GAP

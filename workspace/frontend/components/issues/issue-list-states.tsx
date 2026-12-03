@@ -45,8 +45,9 @@ export function applyCardMove(issues: WorkspaceIssue[], move: CardMove) {
   return next;
 }
 
-export function IssueBoardColumns({ issues, card, saving, onMove }: {
+export function IssueBoardColumns({ issues, card, saving, onMove, nextInColumn }: {
   issues: WorkspaceIssue[];
+  nextInColumn: Partial<Record<IssueStatus, string>>;
   card: (issue: WorkspaceIssue) => React.ReactNode;
   saving: boolean;
   onMove: (move: CardMove) => void;
@@ -60,6 +61,14 @@ export function IssueBoardColumns({ issues, card, saving, onMove }: {
       style={{ gridTemplateColumns: `repeat(${statuses.length}, minmax(13rem, 1fr))` }}>
       {statuses.map((value) => {
         const column = issues.filter((issue) => issue.status === value);
+        const beforeAt = (e: React.DragEvent<HTMLElement>) => {
+          for (const el of e.currentTarget.querySelectorAll<HTMLElement>('[data-card]')) {
+            if (el.dataset.card === drag) continue;
+            const rect = el.getBoundingClientRect();
+            if (e.clientY < rect.top + rect.height / 2) return el.dataset.card!;
+          }
+          return nextInColumn[value] ?? null;
+        };
         return (
           <section key={value} data-status={value}
             className={cn('min-w-0 rounded-md p-1', drag && over?.status === value && 'bg-accent/60')}
@@ -67,12 +76,16 @@ export function IssueBoardColumns({ issues, card, saving, onMove }: {
               if (!drag || saving) return;
               e.preventDefault();
               e.dataTransfer.dropEffect = 'move';
-              setOver({ status: value, before: null });
+              setOver({ status: value, before: beforeAt(e) });
             }}
             onDrop={e => {
               if (!drag || saving) return;
               e.preventDefault();
-              onMove({ id: drag, status: value, before: null });
+              const before = beforeAt(e);
+              const from = column.findIndex(i => i.id === drag);
+              if (from < 0 || before !== (column[from + 1]?.id ?? nextInColumn[value] ?? null)) {
+                onMove({ id: drag, status: value, before });
+              }
               clear();
             }}>
             <div className="mb-4 flex items-center gap-2.5 px-1">
@@ -81,11 +94,7 @@ export function IssueBoardColumns({ issues, card, saving, onMove }: {
               <Badge variant="secondary" className="tabular-nums">{column.length}</Badge>
             </div>
             <div className="flex flex-col gap-3">
-              {column.map((issue, idx) => {
-                const beforeAt = (e: React.DragEvent<HTMLDivElement>) => {
-                  const rect = e.currentTarget.getBoundingClientRect();
-                  return e.clientY < rect.top + rect.height / 2 ? issue.id : column[idx + 1]?.id ?? null;
-                };
+              {column.map(issue => {
                 return <div key={issue.id} data-card={issue.id} draggable={!!issue.can_drag && !saving}
                   className={cn('relative', issue.can_drag && 'cursor-grab', drag === issue.id && 'opacity-50',
                     drag && over?.status === value && over?.before === issue.id && 'before:absolute before:inset-x-0 before:-top-2 before:border-t-2 before:border-primary')}
@@ -95,19 +104,7 @@ export function IssueBoardColumns({ issues, card, saving, onMove }: {
                     e.dataTransfer.setData('text/plain', issue.id);
                     setDrag(issue.id);
                   }}
-                  onDragEnd={clear}
-                  onDragOver={e => {
-                    if (!drag || saving) return;
-                    e.preventDefault(); e.stopPropagation();
-                    setOver({ status: value, before: beforeAt(e) });
-                  }}
-                  onDrop={e => {
-                    if (!drag || saving) return;
-                    e.preventDefault(); e.stopPropagation();
-                    const before = beforeAt(e);
-                    if (drag !== issue.id && drag !== before) onMove({ id: drag, status: value, before });
-                    clear();
-                  }}>{card(issue)}</div>;
+                  onDragEnd={clear}>{card(issue)}</div>;
               })}
               {!column.length && (
                 <Empty className="border border-dashed border-border/60 px-4 py-8">

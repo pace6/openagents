@@ -73,7 +73,10 @@ The Issues list keeps its activity sort. In Kanban, untouched cards start
 newest first, and a card can be placed immediately before a destination
 card or at the end of a column. The workspace live stream sends an
 `issues` wake after commit so other open boards reload the saved order.
-Without a live connection an open board polls every three seconds.
+Kanban pages each status independently, so closed cards cannot crowd out
+open cards. Without a live connection a visible board checks its issue count
+and last update time every five seconds. It reloads cards when those change
+and every two minutes to catch missed changes. Hidden boards refresh on return.
 
 ## Reactions
 

@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { messages } from '@/lib/i18n/messages/en-US';
 import { translate } from '@/lib/i18n/translate';
 import type { IssueDetail, KanbanTask } from '@/lib/types';
+import { LiveStreamContext } from '@/lib/live-stream-context';
+import type { LiveStream } from '@/lib/live-stream';
 
 const mocks = vi.hoisted(() => ({
   confirm: vi.fn(),
@@ -26,6 +28,7 @@ const mocks = vi.hoisted(() => ({
     getTeam: vi.fn(),
     uploadFile: vi.fn(),
     listIssues: vi.fn(),
+    boardVersion: vi.fn(),
     listIssueLabels: vi.fn(),
     listIssueBoards: vi.fn(() => Promise.resolve([{ id: 'team', name: 'Team issues', default: true, active_count: 0, can_manage: false }])),
     createIssueBoard: vi.fn(),
@@ -174,6 +177,7 @@ beforeEach(() => {
     issues: [issue],
     next_offset: null,
   });
+  mocks.api.boardVersion.mockResolvedValue('unchanged');
   mocks.api.getIssue.mockResolvedValue(issue);
   mocks.api.createIssue.mockResolvedValue(issue);
   mocks.api.commentOnIssue.mockResolvedValue({ id: 'comment-1' });
@@ -869,6 +873,62 @@ it('only drags writable cards and rolls a rejected move back into its original s
   await act(async () => { failure.reject(new Error('Save failed')); });
   expect([...host.querySelectorAll<HTMLElement>('[data-status="open"] [data-card]')].map(c => c.dataset.card)).toEqual(['issue-1','second']);
   expect(mocks.toast.error).toHaveBeenCalledWith('Save failed');
+});
+
+it.each([[150, 'three'], [220, 'next-page']])('drops at pointer y=%s relative to the whole column', async (y, expected) => {
+  mocks.api.listIssues.mockResolvedValue({ issues: ['one','two','three','drag'].map(id => ({
+    ...issue, id, can_drag: true, status: id === 'drag' ? 'paused' : 'open',
+  })), next_offset: 100, next_in_column: { open: 'next-page' } });
+  await act(async () => root.render(createElement(IssuesView)));
+  await click(host.querySelector('button[aria-label="Board view"]')!);
+  await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+  const lane = host.querySelector<HTMLElement>('[data-status="open"]')!;
+  const cards = [...lane.querySelectorAll<HTMLElement>('[data-card]')];
+  cards.forEach((el, i) => { el.getBoundingClientRect = () => new DOMRect(0, 12 + 72*i, 200, 60); });
+  const fire = (el: HTMLElement, type: string) => el.dispatchEvent(Object.assign(
+    new MouseEvent(type, { bubbles: true, cancelable: true, clientY: Number(y) }), {dataTransfer: {setData: vi.fn()}}));
+  await act(async () => { fire(host.querySelector<HTMLElement>('[data-card="drag"]')!, 'dragstart'); });
+  await act(async () => { fire(cards[0].parentElement!, 'drop'); });
+  expect(mocks.api.moveIssueCard).toHaveBeenCalledWith('drag', expect.objectContaining({status:'open', before:expected}));
+});
+
+it('reloads a live board on issues wakes and resync without a periodic full read', async () => {
+  let wake!: (topics: string[]) => void, resync!: () => void;
+  const stream = {
+    onWake(fn: typeof wake) { wake = fn; return () => {}; },
+    onResync(fn: typeof resync) { resync = fn; return () => {}; },
+  } as unknown as LiveStream;
+  await act(async () => root.render(createElement(LiveStreamContext.Provider, { value: { state:'live', stream } }, createElement(IssuesView))));
+  await click(host.querySelector('button[aria-label="Board view"]')!);
+  await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+  mocks.api.listIssues.mockClear();
+  await act(async () => { wake(['tasks']); await vi.advanceTimersByTimeAsync(60000); });
+  expect(mocks.api.listIssues).not.toHaveBeenCalled();
+  await act(async () => { wake(['issues']); wake(['issues']); await vi.advanceTimersByTimeAsync(150); });
+  await act(async () => { resync(); await vi.advanceTimersByTimeAsync(150); });
+  expect(mocks.api.listIssues).toHaveBeenCalledTimes(2);
+  expect(mocks.api.boardVersion).not.toHaveBeenCalled();
+});
+
+it('polls only the board version when unchanged and suspends reads in a hidden tab', async () => {
+  await act(async () => root.render(createElement(IssuesView)));
+  await click(host.querySelector('button[aria-label="Board view"]')!);
+  await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+  mocks.api.listIssues.mockClear();
+  await act(async () => { await vi.advanceTimersByTimeAsync(15000); });
+  expect(mocks.api.listIssues).not.toHaveBeenCalled();
+  mocks.api.boardVersion.mockResolvedValue('updated');
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+  expect(mocks.api.listIssues).toHaveBeenCalledTimes(1);
+  const hidden = vi.spyOn(document,'hidden','get').mockReturnValue(true);
+  try {
+    mocks.api.boardVersion.mockClear();
+    await act(async () => { await vi.advanceTimersByTimeAsync(20000); });
+    expect(mocks.api.boardVersion).not.toHaveBeenCalled();
+    hidden.mockReturnValue(false);
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); await vi.advanceTimersByTimeAsync(150); });
+    expect(mocks.api.listIssues).toHaveBeenCalledTimes(2);
+  } finally { hidden.mockRestore(); }
 });
 
 it.each(['Investigate the screenshots', ''])('invites an agent and posts its mention with optional instructions: %s', async instruction => {

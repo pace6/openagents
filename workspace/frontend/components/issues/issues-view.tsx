@@ -94,7 +94,7 @@ function IssueWorkspace() {
   const [status, setStatus] = useState<IssueStatusFilter>('all');
   const [query, setQuery] = useState('');
   const [assignee, setAssignee] = useState('');
-  const { issues, setIssues, error, loading, nextOffset, setPages, reload, resetList, invalidate } = useIssueList({ status, query, assignee, boardId, kanban: board });
+  const { issues, setIssues, error, loading, nextOffset, nextInColumn, setPages, reload, resetList, invalidate } = useIssueList({ status, query, assignee, boardId, kanban: board });
   const [pending, setPending] = useState<CardMove | null>(null);
   const moveInFlight = useRef(false);
   const move = async (change: CardMove) => {
@@ -107,7 +107,13 @@ function IssueWorkspace() {
         source: `human:${currentUser.id}`, source_name: currentUser.name,
       });
       invalidate();
-      if (boardIdRef.current === boardId) setIssues(latest => applyCardMove(latest, change));
+      if (boardIdRef.current === boardId) {
+        setIssues(latest => applyCardMove(latest, change));
+        // Inserting from another lane just before the first unseen card puts
+        // the moved card on the next page. Keep it visible after reloading.
+        if (change.before && change.before === nextInColumn[change.status] &&
+            issues.find(i => i.id === change.id)?.status !== change.status) setPages(p => p + 1);
+      }
       void reloadBoards();
     } catch (e) {
       toast.error(errorMessage(e));
@@ -228,7 +234,7 @@ function IssueWorkspace() {
             <IssueSkeleton />
           </>
         ) : error && issues.length === 0 ? null : board ? (
-          <IssueBoardColumns issues={pending ? applyCardMove(issues, pending) : issues} saving={!!pending} onMove={move} card={(issue) => row(issue, true)} />
+          <IssueBoardColumns issues={pending ? applyCardMove(issues, pending) : issues} nextInColumn={nextInColumn} saving={!!pending} onMove={move} card={(issue) => row(issue, true)} />
         ) : issues.length === 0 ? (
           <IssuesEmpty filtered={!!(query || assignee || status !== 'all')} onCreate={() => setCreateOpen(true)} />
         ) : (

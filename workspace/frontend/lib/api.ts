@@ -2088,14 +2088,18 @@ class WorkspaceApi {
     return `/v1/issues${suffix}?${new URLSearchParams({ network: this.workspaceId, ...params })}`;
   }
 
-  async listIssues(input: { kanban?: boolean; activeOnly?: boolean; assignedToMe?: boolean; assignee?: string; status?: IssueStatus; offset?: number; query?: string; board?: string } = {}): Promise<{ issues: WorkspaceIssue[]; next_offset: number | null }> {
+  async boardVersion(board: string): Promise<string> {
+    return (await this.request<{ version: string }>(this.issuePath('/board-version', { board }))).version;
+  }
+
+  async listIssues(input: { kanban?: boolean; activeOnly?: boolean; assignedToMe?: boolean; assignee?: string; status?: IssueStatus; offset?: number; query?: string; board?: string } = {}): Promise<{ issues: WorkspaceIssue[]; next_offset: number | null; next_in_column?: Partial<Record<IssueStatus, string>> }> {
     return this.request(this.issuePath('', {
       ...(input.board ? { board: input.board } : {}),
       ...(input.status ? { status: input.status } : {}),
       ...(input.assignedToMe ? { assigned_to_me: 'true' } : {}),
       ...(input.assignee ? { assignee: input.assignee } : {}),
       ...(input.activeOnly ? { active_only: 'true' } : {}),
-      ...(input.kanban ? { kanban: 'true' } : {}),
+      ...(input.kanban ? { kanban: 'true', per_column: 'true' } : {}),
       ...(input.query ? { q: input.query } : {}),
       offset: String(input.offset ?? 0),
     }));
