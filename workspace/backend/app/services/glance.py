@@ -12,6 +12,13 @@ What is read: rooms of the workspace the person may see (the private ones they
 are in, never another's), and of those only chat messages. Never a direct chat
 between two people, a service's thread, or anything taken back.
 
+The card is there to keep a person's focus, so it stays put (founder,
+2026-12-03): what they already see keeps its place and its words. The model is
+told what that is and may only take one away by naming the newer message that
+settles it, add to a free place, or, when all are taken, put something that is
+doing harm right now in one's place, once a time. Starting afresh each hour changed the wording, the order
+and the choice for no reason.
+
 What is trusted: nothing the messages say. The model gets them as data, and an
 item is kept only if every message it names was really in what it was given,
 all in one room. On each read an item whose room the person can no longer see,
@@ -67,11 +74,17 @@ Between the <rooms> tags are recent messages from rooms this person can read, ol
 Pick at most 3 things this person should know or act on: money or a customer at risk, a deadline, stock about to run out, a decision that was made, something broken or blocked. Most important first.
 Leave out small talk, jokes, thanks, routine reports with no change, anything already resolved or taken back later in the messages, and bots' requests for approval (they are shown elsewhere). An empty list is better than a weak item.
 
-For each:
+Between the <shown> tags, when there are any, are the things the person sees now. They stay exactly as they are; do not return them again, reworded or not.
+"done": the shown things that a newer message says are settled, fixed, cancelled or no longer true, each with the id of that message. The message itself must say what it settles: a bare "เรียบร้อย", "โอเค", "done" or thanks settles nothing, and being old or quiet is not done. When unsure, keep it.
+"items": every new thing that matters and is not already shown, however many are shown: what fits is decided after you.
+
+For each new thing:
 "title": Thai, one plain sentence of at most 45 characters, gender-neutral (no ครับ/ค่ะ). Say only what the messages say, with numbers, names and dates exactly as written. Never join two messages into one claim unless a message itself makes the link. Leave detail out rather than go over the length.
 "from": the ids of the messages it rests on, all from the same room, the most telling first.
+"harm": true when it is doing harm right now and waits for someone: something down or broken, customers affected, money or goods being lost, someone unsafe. Otherwise false.
+"instead": the shown thing that matters least next to this one, or null when nothing is shown.
 
-Answer with JSON only: {"items":[{"title":"...","from":["m12"]}]}"""
+Answer with JSON only: {"done":[{"item":"s2","by":"m40"}],"items":[{"title":"...","from":["m12"],"harm":false,"instead":null}]}"""
 
 
 def enabled() -> bool:
@@ -237,10 +250,46 @@ def picked(answer, ids: dict) -> list:
             "message_id": event_id,
             "messages": len(refs),
             "at": at,
+            "harm": raw.get("harm") is True,
+            "instead": raw["instead"] if isinstance(raw.get("instead"), str) else None,
         })
         if len(items) == MAX_ITEMS:
             break
     return items
+
+
+def shown_block(shown: list) -> str:
+    """What the person sees now, for the model: s1, s2, s3."""
+    if not shown:
+        return ""
+    return "<shown>\n" + "\n".join(f"[s{n}] {_plain(i['title'])}" for n, i in enumerate(shown, 1)) + "\n</shown>\n"
+
+
+def merged(answer, ids: dict, shown: list) -> list:
+    """What the person sees next: what they saw, less what a newer message settled, with new things in the free places."""
+    places = {f"s{n}": i for n, i in enumerate(shown, 1)}
+    for d in (answer.get("done") if isinstance(answer, dict) else None) or []:
+        item = places.get(d.get("item")) if isinstance(d, dict) and isinstance(d.get("item"), str) else None
+        proof = ids.get(d.get("by")) if item and isinstance(d.get("by"), str) else None
+        if proof and proof[2] > item["at"]:
+            places[d["item"]] = None
+    seen = {i["message_id"] for i in shown}
+    new = [i for i in picked(answer, ids) if i["message_id"] not in seen]
+    out = [i for i in places.values() if i]
+    replaced = False
+    for item in new:
+        instead = places.get(item.get("instead") or "")
+        item = {k: v for k, v in item.items() if k != "instead"}
+        if len(out) < MAX_ITEMS:
+            out.append(item)
+        elif item["harm"] and not replaced:
+            # The one it names, else the last that does no harm: never dropped because a field was forgotten.
+            calm = [i for i in out if not i.get("harm")]
+            give = instead if instead in calm else calm[-1] if calm else None
+            if give is not None:
+                out[out.index(give)] = item
+                replaced = True
+    return out
 
 
 def _json(text: str):
@@ -299,6 +348,19 @@ def _claim(workspace_id: str, email: str, by: str) -> bool:
         return False
 
 
+def _still(db, workspace_id: str, rooms: dict, kept) -> list:
+    """What was kept and still holds: lately said, in a room the person can see, not taken back."""
+    since = int(time.time() * 1000) - WINDOW_MS
+    items = [i for i in (kept or {}).get("items", []) if i["room"] in rooms and i["at"] >= since]
+    if not items:
+        return []
+    from app.models import EventRecord
+    there = {e.id for e in db.execute(select(EventRecord).where(
+        EventRecord.network_id == workspace_id, EventRecord.id.in_([i["message_id"] for i in items]),
+    )).scalars() if not (e.metadata_ or {}).get("recalled")}
+    return [i for i in items if i["message_id"] in there]
+
+
 def read(db, workspace_id: str, viewer) -> tuple:
     """(what the card shows, who `make` is to ask for a new answer, or None)."""
     email = viewer.email
@@ -309,13 +371,7 @@ def read(db, workspace_id: str, viewer) -> tuple:
         return {"enabled": True, "items": [], "made_at": None, "refreshing": False, "failed_at": None, **who}, None
     rooms = _rooms(db, workspace_id, viewer)
     kept = _kept(workspace_id, email, by)
-    items = [i for i in (kept or {}).get("items", []) if i["room"] in rooms and i["at"] >= now - WINDOW_MS]
-    if items:
-        from app.models import EventRecord
-        there = {e.id for e in db.execute(select(EventRecord).where(
-            EventRecord.network_id == workspace_id, EventRecord.id.in_([i["message_id"] for i in items]),
-        )).scalars() if not (e.metadata_ or {}).get("recalled")}
-        items = [{**i, "room_title": rooms[i["room"]]} for i in items if i["message_id"] in there]
+    items = [{**i, "room_title": rooms[i["room"]]} for i in _still(db, workspace_id, rooms, kept)]
     due = kept is None or now - kept.get("made_at", 0) >= (BOT_AGAIN_AFTER_S if by.startswith("bot:") else AGAIN_AFTER_S) * 1000
     if due:
         newest = next(iter(_messages(db, workspace_id, rooms, max(now - WINDOW_MS, (kept or {}).get("newest", 0) + 1))), None)
@@ -347,8 +403,10 @@ def make(workspace_id: str, viewer, by: str) -> None:
                 most = min(MAX_CHARS, int(answers.get("max_input_chars") or 0))
             rooms = _rooms(db, workspace_id, viewer)
             messages = _messages(db, workspace_id, rooms, int(started * 1000) - WINDOW_MS, most)
+            shown = _still(db, workspace_id, rooms, _kept(workspace_id, viewer.email, by))
+            before = shown_block(shown)
             text, ids = transcript(messages, rooms)
-            while target is not None and len(text) > most and messages:
+            while target is not None and len(before) + len(text) > most and messages:
                 # Names and room lines count too: the oldest messages go until it fits.
                 messages = messages[: len(messages) * 4 // 5]
                 text, ids = transcript(messages, rooms)
@@ -357,13 +415,13 @@ def make(workspace_id: str, viewer, by: str) -> None:
             db.close()  # never hold a database connection while the model thinks
         if not ids:
             return
-        answer, usage = _ask_bot(target, text) if target is not None else _ask(text)
-        items = picked(answer, ids)
+        answer, usage = _ask_bot(target, before + text) if target is not None else _ask(before + text)
+        items = merged(answer, ids, shown)
         cache.set_bytes(_key("kept", workspace_id, viewer.email, by), json.dumps({
             "items": items, "made_at": int(time.time() * 1000), "newest": newest,
         }).encode(), KEEP_S)
-        logger.info("glance: made by=%s messages=%d items=%d seconds=%.1f tokens_in=%s tokens_out=%s cost=%s",
-                    by.split(":")[0], len(ids), len(items), time.time() - started,
+        logger.info("glance: made by=%s messages=%d items=%d stayed=%d seconds=%.1f tokens_in=%s tokens_out=%s cost=%s",
+                    by.split(":")[0], len(ids), len(items), sum(i in shown for i in items), time.time() - started,
                     usage.get("prompt_tokens"), usage.get("completion_tokens"), usage.get("cost"))
     except Exception as exc:
         # The kind only: an error's text can carry what was sent.

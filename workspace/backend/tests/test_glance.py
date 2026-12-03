@@ -175,7 +175,7 @@ def test_keeps_only_items_resting_on_messages_it_was_given():
     assert glance.picked({"items": [
         {"title": "made up", "from": ["m9"]}, {"title": "two rooms", "from": ["m1", "m3"]},
         {"title": "", "from": ["m1"]}, {"title": "none", "from": []}, "junk", good, good,
-    ]}, ids) == [{"title": "ดี มาก", "room": "a", "message_id": "e2", "messages": 2, "at": 2}]
+    ]}, ids) == [{"title": "ดี มาก", "room": "a", "message_id": "e2", "messages": 2, "at": 2, "harm": False, "instead": None}]
     assert glance.picked(["junk"], ids) == [] and glance.picked({"items": None}, ids) == []
     long = glance.picked({"items": [{"title": "ก" * 200, "from": ["m1"]}]}, ids)[0]["title"]
     assert len(long) == glance.TITLE_CHARS and long.endswith("…")
@@ -280,3 +280,54 @@ def test_a_bot_is_asked_at_most_every_three_hours_and_never_past_its_limit(clien
 
 def test_reads_json_out_of_a_fence():
     assert glance._json('Here:\n```json\n{"items": []}\n```') == {"items": []}
+
+
+# -- what is shown stays put ---------------------------------------------------
+
+def _item(n, at=10):
+    return {"title": f"เรื่อง {n}", "room": "a", "message_id": f"e{n}", "messages": 1, "at": at}
+
+
+def test_shown_things_keep_their_place_and_words():
+    ids = {"m1": ("e1", "a", 10), "m5": ("e5", "a", 20), "m6": ("e6", "b", 21)}
+    shown = [_item(1), _item(2)]
+    # The same thing again in other words, then a new one for the free place, then one too many.
+    out = glance.merged({"items": [{"title": "เรื่อง 1 แบบใหม่", "from": ["m1"]}, {"title": "ใหม่", "from": ["m5"]},
+                                   {"title": "ล้น", "from": ["m6"]}]}, ids, shown)
+    assert out[:2] == shown and [i["title"] for i in out] == ["เรื่อง 1", "เรื่อง 2", "ใหม่"]
+    assert "instead" not in out[2]
+    for nothing in ({}, {"items": []}, "junk", {"done": "junk"}, {"done": [1, {"item": 2}, {"item": "s9", "by": "m1"}]}):
+        assert glance.merged(nothing, ids, shown) == shown
+
+
+def test_a_thing_goes_only_with_a_newer_message_that_settles_it():
+    ids = {"m1": ("e1", "a", 10), "m9": ("e9", "b", 30)}
+    shown = [_item(1), _item(2), _item(3)]
+    for by in ("m1", "m404", None):
+        assert glance.merged({"done": [{"item": "s2", "by": by}]}, ids, shown) == shown
+    assert glance.merged({"done": [{"item": "s2", "by": "m9"}]}, ids, shown) == [_item(1), _item(3)]
+
+
+def test_when_full_only_harm_takes_a_place_and_one_a_time():
+    ids = {"m7": ("e7", "a", 30), "m8": ("e8", "a", 31)}
+    shown = [_item(1), _item(2), _item(3)]
+    assert glance.merged({"items": [{"title": "ใหม่", "from": ["m7"], "instead": "s2"}]}, ids, shown) == shown
+    titles = lambda *items: [i["title"] for i in glance.merged({"items": list(items)}, ids, shown)]  # noqa: E731
+    harm = {"title": "ล่ม", "from": ["m7"], "harm": True}
+    assert titles({**harm, "instead": "s2"}, {"title": "ล่มอีก", "from": ["m8"], "harm": True, "instead": "s1"}) == ["เรื่อง 1", "ล่ม", "เรื่อง 3"]
+    assert titles(harm) == ["เรื่อง 1", "เรื่อง 2", "ล่ม"]            # it forgot to say instead of what
+    assert titles({**harm, "harm": "yes"}) == ["เรื่อง 1", "เรื่อง 2", "เรื่อง 3"]
+    shown = [{**i, "harm": True} for i in shown]
+    assert titles(harm) == ["เรื่อง 1", "เรื่อง 2", "เรื่อง 3"]        # what does harm already is never pushed out
+
+
+def test_the_model_is_told_what_is_shown(client, workspace, people, model):
+    _room(client, workspace, "sales", "adam", "one")
+    _get(client, workspace)
+    assert "<shown>" not in model.asked[0]
+    model.say = lambda text: {"items": [{"title": "คำอื่น", "from": ["m1"]}, {"title": "เรื่องใหม่", "from": ["m2"]}]}
+    model.again()
+    _post(client, workspace, channel="sales", by="adam", content="two")
+    _get(client, workspace)
+    assert "[s1] เรื่องแรก" in model.asked[1]
+    assert [i["title"] for i in _get(client, workspace)["items"]] == ["เรื่องแรก", "เรื่องใหม่"]

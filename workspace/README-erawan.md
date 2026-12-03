@@ -601,6 +601,15 @@ title, its room and the message it rests on.
   seconds; ask again then). Made again only when something new was said, at
   most once an hour; after a failure not for 10 minutes. No database
   connection is held while the model thinks.
+- **It stays put** (founder, 2026-12-03: the card is there to keep one's
+  focus): the model is told what the person sees now, and that keeps its
+  place and its words. A thing goes when a newer message says it is settled
+  (the model names that message; a bare "เรียบร้อย" settles nothing), when it
+  is 48 hours old, or when its message is recalled. A new thing takes a free
+  place. With all three taken, only one doing harm right now (`harm`: down,
+  customers affected, money being lost) takes a place, one a time, never from
+  another doing harm. Picking afresh each hour reworded, reordered and dropped
+  things for no reason.
 - **What is trusted:** the messages are data to the model, and an item is kept
   only if every message it names was given to it, all in one room. An item
   goes when its message is recalled or the person can no longer see the room.
