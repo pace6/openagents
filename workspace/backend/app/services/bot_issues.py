@@ -504,10 +504,42 @@ RUN_AGE = 35 * 60
 BOT_TOOLS_PATH = "/v1/bot-tools"
 
 
-def run_reference(cfg, channel_target: str, source: str) -> str:
-    """What a run of the bot `cfg` in this thread, for this message, may use the tools with."""
+def run_reference(cfg, channel_target: str, source: str, event_id: Optional[str] = None, depth: int = 0) -> str:
+    """What a run of the bot `cfg` in this thread, for this message, may use the tools with.
+
+    The message (`e`) and the run's depth (`d`) let workspace_post_reply over
+    /v1/mcp/bot answer that message as the run's own answer would."""
     from app.services.grokbot_agent import _sign
-    return _sign(RUN_PURPOSE, {"a": cfg.id, "c": channel_target, "s": source or "", "t": int(time.time())})
+    fields = {"a": cfg.id, "c": channel_target, "s": source or "", "t": int(time.time())}
+    if event_id:
+        fields["e"] = str(event_id)
+    if depth:
+        fields["d"] = int(depth)
+    return _sign(RUN_PURPOSE, fields)
+
+
+def mcp_note() -> str:
+    """The lines a run carries when its bot reaches us over /v1/mcp/bot (routers/bot_mcp.py)."""
+    return (
+        "[Workspace tools] Your MCP server \"workspace\" acts for this message in this room. "
+        "workspace_post_reply posts your answer here, with text and files (file_ids or paths in Files): "
+        "once you post with it, your final answer is not posted again, so put everything in that post. "
+        "The team's Files: workspace_list_files, workspace_read_file, workspace_upload_file (when asked to "
+        "save a file there, or to send one: upload it, then attach the file_id to workspace_post_reply) and "
+        "workspace_manage_files. A file you make on your computer reaches neither this room nor Files by "
+        "itself: it is in Files once workspace_upload_file answers Saved with a file_id, and in the room once "
+        "your post carries it, so never say you sent or attached a file before that, and never ask the person "
+        "to find or drag it, since they cannot reach your computer. Rooms: workspace_room_activity, "
+        "workspace_read_room, workspace_search_rooms; they show only rooms the person asking may see "
+        "themselves, so never tell a room about another room's private messages. The knowledge base: "
+        "workspace_search_knowledge, workspace_read_knowledge, and when asked to write something down, "
+        "workspace_create_knowledge or workspace_update_knowledge (workspace_delete_knowledge only when asked). "
+        "Issues: workspace_list_boards, workspace_list_issues, workspace_create_issue, workspace_update_issue, "
+        "workspace_read_issue, workspace_comment_issue; say an issue's number (#12) in your reply. Before "
+        "anything consequential (spending, sending anything outside the team, deleting, deploying, running "
+        "commands) ask instead of refusing: workspace_request_approval; if it answers PENDING, tell the room "
+        "you asked and end your turn. Never curl or script the Workspace's URL: use these tools."
+    )
 
 
 def run_note(reference: str, tool_only: bool = False) -> str:

@@ -446,13 +446,13 @@ the web composer's shape (`fileId`, `filename`, `contentType`,
 photos as pictures. Text may be empty: the message's text is then the
 files' names, as a person's files-only message has, and the web and the app
 hide it under the files. Grok Bots, dots and Claude Code over MCP have the
-field; Pixel Bot and Hermes have no post tool (the server posts their answer).
-Their run's end carries text only, so a file a Pixel Bot makes in its own home
-reaches the room only through `workspace_upload_file`, and its tool takes text,
-base64 or a URL, not a path: a video is out of its reach until the gateway reads
-a path for it (asked of Erawan, 2026-12-04). Until then its note
-(`bot_issues.run_note`, `tool_only`) tells it never to say a file was sent before
-the upload answers, and never to ask a person to find a file on its computer.
+field; Pixel Bot has it once its gateway takes `/v1/mcp/bot` (A bot run's
+tools over MCP, below). Hermes and a gateway that has not opted in have no
+post tool: the server posts their answer, which is text only, and their tool
+(`workspace_issue`, through `/v1/bot-tools`) takes text, base64 or a URL, not a
+path. Their note (`bot_issues.run_note`, `tool_only`) tells them never to say
+a file was sent before the upload answers, and never to ask a person to find a
+file on their computer.
 
 - Only in a room the bot is in (a reply into a room it has left is refused
   when it carries files), and a file over `MAX_FILE_SIZE` is refused, as the
@@ -465,6 +465,36 @@ the upload answers, and never to ask a person to find a file on its computer.
   attaches only a file it uploads into the room at that moment, which has the
   room's readers by construction; so a narrower file is refused with the
   reason, and the bot is told to save it into the room and attach that.
+
+## A bot run's tools over MCP
+
+`POST /v1/mcp/bot` (`routers/bot_mcp.py`, 2026-12-04) serves the tools
+`/v1/bot-tools` serves, plus `workspace_post_reply`, over MCP to a run we
+start (Pixel Bot through its gateway), so it has what Grok Bots and dots have:
+the founder asked for one MCP every bot uses. The same MCP as `/v1/mcp/grok`:
+stateless streamable HTTP, one JSON-RPC message per POST, GET 405.
+
+- The credential is the run's own signed reference
+  (`bot_issues.run_reference`: the bot, room, sender, message and depth, 35
+  minutes) as `Authorization: Bearer`. The tools take no `reference`
+  argument. `initialize`, `ping` and `tools/list` need no token: the gateway's
+  bot lists its tools when it starts, before any run, and the list holds no
+  data.
+- The gateway opts in with `"mcp": true` in `GET /v1/agent/capabilities`; then
+  each run's start carries `"mcp": {"name": "workspace", "url":
+  "<PUBLIC_API_BASE>/v1/mcp/bot", "headers": {"Authorization": "Bearer
+  <token>"}}` and the note (`bot_issues.mcp_note`) names these tools instead of
+  `workspace_issue`. A gateway without it is served as before.
+- `workspace_post_reply` posts in the run's room in reply to its message,
+  with files, as Grok's does (`grokbot_agent.post_text`). The run's own answer
+  is then not posted again (`hermes_agent.deliver_answer` finds a post of the
+  bot's in reply to that message).
+- No `workspace_read_thread` (the run's input has the thread) and no
+  `workspace_ack`. Grok's and the dots' servers and their tool lists are
+  untouched: their lists were compared byte for byte before and after.
+- The gateway gives its bots a `path` on `workspace_upload_file` and sends the
+  file on as base64; `path` never reaches here. A body of 33 MB (25 MB as
+  base64) passes the ingress and the door (checked 2026-12-04).
 
 ## Moving one file
 

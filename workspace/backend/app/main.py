@@ -27,7 +27,7 @@ import app.services.permission_cache  # noqa: E402,F401
 from app.routers import jam_setup
 from app.routers import glance
 from app.routers import shared_in_chat
-from app.routers import pictures, bot_tools, imported_sessions, personal_settings, hub, mcp, oauth, public_shares, web_projects, reactions, agent_services, account, agent_profile, app_version, approvals, auth, door_auth, erawan_builder, briefs, browser, cloud_agents, devices, hosted_agents, events, feedback, fetch, files, grants, grokbot, dots, groups, integrations, invites, issues, knowledge, model_access, network, nodes, notifications, onboarding, read_state, registry, routines, search, shares, sharing, tasks, thread_access, timers, todos, watches, workflows, workspaces, guest_links, live_previews
+from app.routers import pictures, bot_tools, bot_mcp, imported_sessions, personal_settings, hub, mcp, oauth, public_shares, web_projects, reactions, agent_services, account, agent_profile, app_version, approvals, auth, door_auth, erawan_builder, briefs, browser, cloud_agents, devices, hosted_agents, events, feedback, fetch, files, grants, grokbot, dots, groups, integrations, invites, issues, knowledge, model_access, network, nodes, notifications, onboarding, read_state, registry, routines, search, shares, sharing, tasks, thread_access, timers, todos, watches, workflows, workspaces, guest_links, live_previews
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -834,6 +834,7 @@ app.include_router(browser.router)
 app.include_router(cloud_agents.router)
 app.include_router(grokbot.router)
 app.include_router(bot_tools.router)
+app.include_router(bot_mcp.router)
 app.include_router(dots.router)
 app.include_router(hosted_agents.router)
 app.include_router(devices.router)

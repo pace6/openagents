@@ -101,6 +101,10 @@ class RunTarget:
     # the room's words is the room's words only (Pixel Team issue #27).
     context_apart: bool = False
     run_context: Optional[str] = None
+    # The Workspace's tools over MCP for this run (routers/bot_mcp.py), when the
+    # far side's capabilities say "mcp": true (the Pixel Bot gateway): the URL
+    # and the run's token, sent with the run start as "mcp".
+    run_mcp: Optional[dict] = None
     # Called with the run id once the far side took the run (run_ledger.started).
     on_started: Optional[object] = None
 
@@ -167,12 +171,20 @@ async def invoke_run_agent(db, workspace_id: str, event_data: dict, cloud_config
     # (app/services/bot_issues.py, routers/bot_tools.py). Erawan Builder files none.
     tools = None
     if agent_name != config.ERAWAN_BUILDER_AGENT and getattr(cloud_config, "id", None):
-        from app.services.bot_issues import run_note, run_reference
+        from app.services.bot_issues import mcp_note, run_note, run_reference
+        use_mcp = target.issue_tool and (await capabilities(target) or {}).get("mcp") is True
         try:
-            tools = run_note(run_reference(cloud_config, channel_target, event_data.get("source") or ""),
-                             tool_only=target.issue_tool)
+            reference = run_reference(cloud_config, channel_target, event_data.get("source") or "",
+                                      event_data.get("id"), depth)
         except RuntimeError:  # no WORKSPACE_SESSION_SECRET to sign with: the run goes without
-            tools = None
+            reference = None
+        if reference and use_mcp:
+            from app.routers.bot_mcp import MCP_PATH
+            tools = mcp_note()
+            target.run_mcp = {"name": "workspace", "url": f"{config.PUBLIC_API_BASE.rstrip('/')}{MCP_PATH}",
+                              "headers": {"Authorization": f"Bearer {reference}"}}
+        elif reference:
+            tools = run_note(reference, tool_only=target.issue_tool)
     # The files attached to the message: this bot has no file tool of ours
     # (app/services/message_attachments.py).
     from app.services.message_attachments import attachments_note, has_files, run_files
@@ -249,8 +261,10 @@ async def deliver_answer(db, workspace_id: str, event_data: dict, cloud_config, 
         return
     from app.services.bot_reactions import reaction_of
     reaction = reaction_of(event_data)
-    if picked_up and answered_already(db, workspace_id, agent_name, event_data):
-        return  # the first follower got to post it before it stopped
+    if (picked_up or target.run_mcp) and answered_already(db, workspace_id, agent_name, event_data):
+        # The first follower got to post it before it stopped, or the bot posted
+        # its answer itself with workspace_post_reply (routers/bot_mcp.py).
+        return
 
     reply = answer
     # A bot this answer @-mentions in the room is woken, as when a Grok Bot or
@@ -367,6 +381,8 @@ async def _run(target: RunTarget, text: str, session_key: str,
             body["files"] = target.run_files
         if target.run_context:
             body["context"] = target.run_context
+        if target.run_mcp:
+            body["mcp"] = target.run_mcp
         r = await http.post(f"{target.root}/runs", headers=start_headers, json=body)
         if r.status_code not in (200, 201, 202):
             if target.own_errors:
