@@ -1,7 +1,13 @@
-"""GET /v1/glance: what matters now in the caller's rooms (services/glance.py, Pixel Team #93)."""
+"""What matters now in the caller's rooms (services/glance.py, Pixel Team #93).
+
+GET /v1/glance?network=          what the card shows, and who picks it
+GET /v1/glance/choices?network=  the caller's own bots, and which of them can pick
+PUT /v1/glance/by {network, by}  "workspace" | "off" | "bot:<agent name>"
+"""
 from typing import Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -12,6 +18,50 @@ from app.services import glance
 router = APIRouter(prefix="/v1/glance", tags=["Glance"])
 
 
+class ByInput(BaseModel):
+    network: str
+    by: str = Field(max_length=200)
+
+
+def _member(db, network, token, authorization):
+    ctx, err = _load(db, network, token, authorization)
+    if err:
+        return None, err
+    if not ctx.viewer.is_human or not ctx.viewer.email or ctx.role not in ("member", "admin", "owner"):
+        return None, json_response(ResponseCode.FORBIDDEN, "Sign in as a workspace member")
+    return ctx, None
+
+
+@router.get("/choices")
+def get_choices(
+    network: str,
+    db: Session = Depends(get_db),
+    x_workspace_token: Optional[str] = Header(None),
+    authorization: Optional[str] = Header(None),
+):
+    ctx, err = _member(db, network, x_workspace_token, authorization)
+    if err:
+        return err
+    wid, email = str(ctx.wid), ctx.viewer.email
+    return success_response({"enabled": glance.enabled(), "by": glance.chosen(db, wid, email),
+                             "bots": glance.own_bots(db, wid, email)})
+
+
+@router.put("/by")
+def put_by(
+    body: ByInput,
+    db: Session = Depends(get_db),
+    x_workspace_token: Optional[str] = Header(None),
+    authorization: Optional[str] = Header(None),
+):
+    ctx, err = _member(db, body.network, x_workspace_token, authorization)
+    if err:
+        return err
+    if not glance.choose(db, str(ctx.wid), ctx.viewer.email, body.by):
+        return json_response(ResponseCode.BAD_REQUEST, "Choose workspace, off, or a bot of your own that can answer")
+    return success_response({"by": body.by})
+
+
 @router.get("")
 def get_glance(
     network: str,
@@ -20,14 +70,12 @@ def get_glance(
     x_workspace_token: Optional[str] = Header(None),
     authorization: Optional[str] = Header(None),
 ):
-    ctx, err = _load(db, network, x_workspace_token, authorization)
+    ctx, err = _member(db, network, x_workspace_token, authorization)
     if err:
         return err
-    if not ctx.viewer.is_human or not ctx.viewer.email or ctx.role not in ("member", "admin", "owner"):
-        return json_response(ResponseCode.FORBIDDEN, "Sign in as a workspace member")
     if not glance.enabled():
         return success_response({"enabled": False, "items": [], "made_at": None, "refreshing": False})
-    shown, make = glance.read(db, str(ctx.wid), ctx.viewer)
-    if make:
-        background_tasks.add_task(glance.make, str(ctx.wid), ctx.viewer)
+    shown, by = glance.read(db, str(ctx.wid), ctx.viewer)
+    if by:
+        background_tasks.add_task(glance.make, str(ctx.wid), ctx.viewer, by)
     return success_response(shown)

@@ -593,6 +593,17 @@ title, its room and the message it rests on.
 - **What is trusted:** the messages are data to the model, and an item is kept
   only if every message it names was given to it, all in one room. An item
   goes when its message is recalled or the person can no longer see the room.
+- **Who picks** is each person's choice, kept as the personal setting `glance`
+  (`PUT /v1/glance/by` `{by}`; `GET /v1/glance/choices` lists their own bots):
+  `workspace` (where everyone starts; founder, 2026-12-03), `off`, or
+  `bot:<name>`, a bot they own. A bot only answers, `POST {gateway}/v1/agent/answer`
+  `{"instructions", "input"}` → `{"output"}` with no tools and nothing kept, and
+  only one whose `/v1/agent/capabilities` carry `"answer"` can be chosen: never a
+  run of the whole agent, which would read untrusted text from many rooms with
+  its tools in hand. As of 2026-12-03 the Pixel Bot gateway does not have the
+  route yet, so every bot is listed as not ready. A bot is asked at most every
+  three hours (an hour after a failure), since its owner pays. One that fails or
+  is gone is never replaced by the Workspace's model; `failed_at` says so.
 - **The log** has counts, seconds, tokens and cost (`glance: made …`), never
   text or an address.
 - For every member of every workspace on this server (founder, 2026-12-03);
