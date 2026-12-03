@@ -4,9 +4,8 @@ import subprocess
 from unittest.mock import Mock
 
 import pytest
-from botocore.exceptions import ClientError, EndpointConnectionError, ReadTimeoutError
-
 from app.services import video_poster as vp
+from app.services import poster_sample as sample
 from app.storage import LocalFileStore, StoredSizeMismatch
 
 
@@ -23,7 +22,7 @@ def test_real_poster(tmp_path, tail):
     encode("-stream_loop", "-1", "-i", str(seed), "-t", "20" if tail else "600", "-c", "copy",
            *([] if tail else ["-movflags", "+faststart"]), str(video))
     size = video.stat().st_size
-    assert size > vp.MEDIA
+    assert size > sample.MEDIA
     with video.open("rb") as f:
         while True:
             at = f.tell()
@@ -31,20 +30,21 @@ def test_real_poster(tmp_path, tail):
             assert len(box) == 8
             n = int.from_bytes(box[:4], "big")
             if box[4:] == b"moov":
-                assert at > vp.MEDIA if tail else n > 256 * 1024 and at < 256 * 1024
+                assert at > sample.MEDIA if tail else n > 256 * 1024 and at < 256 * 1024
                 break
             f.seek(at + n)
     store = LocalFileStore(tmp_path)
     store.open_stream = Mock(wraps=store.open_stream)
-    result = vp.poster(store, str(tmp_path), video.name, size)
+    with (tmp_path / "sample").open("w+b") as out:
+        assert sample.write_sample(store, video.name, size, out)
+    result = vp.poster(store, str(tmp_path), video.name, size, "mia")
     jpeg = base64.b64decode(result.split(",", 1)[1], validate=True)
     assert jpeg.startswith(b"\xff\xd8") and jpeg.endswith(b"\xff\xd9")
     assert sum(end - start + 1 for (_, (start, end), _), _kw in store.open_stream.call_args_list) < size
 
 
 @pytest.mark.parametrize("fault", [
-    StoredSizeMismatch("short"), ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject"),
-    ReadTimeoutError(endpoint_url="https://store.invalid"), EndpointConnectionError(endpoint_url="https://store.invalid"),
+    StoredSizeMismatch("short"),
     subprocess.TimeoutExpired("ffmpeg", 4),
 ])
 def test_poster_fault_returns_null_and_temporarily_blocks_retries(fault, tmp_path, monkeypatch):
@@ -58,29 +58,112 @@ def test_poster_fault_returns_null_and_temporarily_blocks_retries(fault, tmp_pat
         monkeypatch.setattr(vp, "_decode", work)
     else:
         work = Mock(side_effect=fault)
-        monkeypatch.setattr(store, "open_stream", work)
+        monkeypatch.setattr(vp, "_sample", work)
     for _ in range(2):
-        assert vp.poster(store, str(tmp_path), key, 6) is None
+        assert vp.poster(store, str(tmp_path), key, 6, "mia") is None
     assert work.call_count == 1
     assert write.call_args.args[1:] == (b"", 60)
 
 
-def test_concurrent_requests_for_one_file_use_only_one_decoder(tmp_path, monkeypatch):
+def test_one_requester_cannot_take_both_slots_even_with_different_files(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
     store = LocalFileStore(tmp_path)
     key = store.save("team", "clip", "a", b"sample")
     started, release = Event(), Event()
-    def decode(_):
+    def decode(_, deadline):
+        if started.is_set():
+            return b"\xff\xd8other"
         started.set()
         assert release.wait(3)
         return b"\xff\xd8ok"
     monkeypatch.setattr(vp, "_decode", decode)
     with ThreadPoolExecutor(1) as pool:
-        first = pool.submit(vp.poster, store, str(tmp_path), key, 6)
+        first = pool.submit(vp.poster, store, str(tmp_path), key, 6, "mia")
         try:
             assert started.wait(3)
-            assert vp.poster(store, str(tmp_path), key, 6) is None
+            assert vp.poster(store, str(tmp_path), key, 6, "bob") is None
+            assert vp.poster(store, "other-file", key, 6, "mia") is None
+            assert vp.poster(store, "other-file", key, 6, "bob")
         finally:
             release.set()
         assert first.result(timeout=3)
+
+
+def test_real_av1(tmp_path):
+    video = tmp_path / "video.mp4"
+    encode("-f", "lavfi", "-i", "color=s=64x64", "-frames:v", "1", "-c:v", "libaom-av1",
+           "-cpu-used", "8", "-threads", "1", str(video))
+    result = vp.poster(LocalFileStore(tmp_path), str(tmp_path), video.name, video.stat().st_size, "mia")
+    assert base64.b64decode(result.split(",", 1)[1]).startswith(b"\xff\xd8")
+
+
+@pytest.mark.parametrize("image,ttl", [(b"", 86400), (b"\xff\xd8poster", 600)])
+def test_per_content_cache_without_redis(tmp_path, monkeypatch, image, ttl):
+    store = LocalFileStore(tmp_path)
+    key = store.save("team", "v", "a", b"abc")
+    other = store.save("team", "v2", "a", b"def")
+    decode, saved = Mock(return_value=image), Mock()
+    monkeypatch.setattr(vp, "_decode", decode)
+    monkeypatch.setattr(vp.cache, "get_bytes", lambda _: None)
+    monkeypatch.setattr(vp.cache, "set_bytes", saved)
+    for name in (key, key, other):
+        assert bool(vp.poster(store, str(tmp_path), name, 3, "mia")) == bool(image)
+    assert decode.call_count == saved.call_count == 2
+    assert saved.call_args.args[-1] == ttl
+
+
+def test_blocked_storage_is_killed_at_shared_deadline(tmp_path, monkeypatch):
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Event, Thread
+    arrived, release = Event(), Event()
+    class Stall(BaseHTTPRequestHandler):
+        def do_GET(self):
+            arrived.set()
+            release.wait(10)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Stall) as server:
+        t = Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        for k, v in dict(FILE_STORAGE_BACKEND="s3", S3_BUCKET="test", S3_ACCESS_KEY="test",
+                         S3_SECRET_KEY="test", FILE_STORAGE_PATH=str(tmp_path),
+                         S3_ENDPOINT=f"http://127.0.0.1:{server.server_port}").items():
+            monkeypatch.setenv(k, v)
+        spy = Mock()
+        monkeypatch.setattr(vp, "_decode", spy)
+        before = time.monotonic()
+        try:
+            assert vp.poster(None, str(tmp_path), "clip", 80, "mia") is None
+            assert arrived.is_set() and time.monotonic() - before < vp.BUDGET + 1
+            spy.assert_not_called()
+            assert "mia" not in vp._active.values()
+        finally:
+            release.set()
+            server.shutdown()
+            t.join(2)
+
+
+def test_same_deadline_reaches_both_subprocesses(tmp_path, monkeypatch):
+    # Simulate spending three seconds reading the object, then inspect the
+    # timeout passed to the actual subprocess boundary for FFmpeg.
+    store = LocalFileStore(tmp_path)
+    now = [100.0]
+    monkeypatch.setattr(vp, "time", Mock(monotonic=lambda: now[0]))
+    def run(args, **opts):
+        if args[0] == vp.sys.executable:
+            assert opts["timeout"] == 4
+            now[0] += 3
+            return subprocess.CompletedProcess(args, 0)
+        assert opts["timeout"] == 1
+        return subprocess.CompletedProcess(args, 0, b"\xff\xd8ok")
+    monkeypatch.setattr(vp.subprocess, "run", run)
+    assert vp.poster(store, str(tmp_path), "clip", 6, "mia")
+
+
+def test_truncated_source_in_real_sampler_is_transient(tmp_path, monkeypatch):
+    store = LocalFileStore(tmp_path)
+    key = store.save("team", "clip", "clip.mp4", b"bad")
+    saved = Mock()
+    monkeypatch.setattr(vp.cache, "set_bytes", saved)
+    assert vp.poster(store, str(tmp_path), key, 900, "mia") is None
+    assert saved.call_args.args[1:] == (b"", 60)

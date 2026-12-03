@@ -141,6 +141,9 @@ say "Assess"
 erawan assess workspace
 
 say "Deploy"
+# A fresh context even when redeploying the same commit. Docker keys the
+# Debian package layer on this file's contents (timestamps are insufficient).
+python3 -I .github/scripts/stamp-workspace-packages.py
 # The commit goes first: Erawan keeps about the first 500 characters of a
 # message, and a long changelog cut the commit off v30's, which stopped the
 # next deploy at "Live now".

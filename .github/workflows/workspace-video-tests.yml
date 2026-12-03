@@ -4,6 +4,10 @@ on:
     branches: [erawan]
     paths:
       - workspace/backend/app/services/video_poster.py
+      - workspace/backend/app/services/poster_sample.py
+      - .github/scripts/pixelteam-deploy.sh
+      - .github/scripts/stamp-workspace-packages.py
+      - workspace/apt-build-id
       - workspace/backend/app/routers/files.py
       - workspace/backend/app/storage.py
       - workspace/backend/tests/test_video*.py
@@ -12,6 +16,23 @@ on:
 permissions:
   contents: read
 jobs:
+  package-refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify repeated builds refresh Debian packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          for build in 1 2; do
+            python3 -I .github/scripts/stamp-workspace-packages.py
+            docker build --progress=plain --target workspace-packages -t workspace-packages:test workspace 2>&1 | tee "$RUNNER_TEMP/packages-$build.log"
+            grep -Eq '^#[0-9]+ [0-9.]+ .*Reading package lists' "$RUNNER_TEMP/packages-$build.log"
+            docker run --rm workspace-packages:test ffmpeg -version
+          done
   posters:
     runs-on: ubuntu-latest
     container: python:3.12-slim-trixie

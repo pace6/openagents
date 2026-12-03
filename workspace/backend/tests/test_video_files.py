@@ -164,12 +164,14 @@ def test_s3_download_disconnect_closes_upstream_body(client, clip, monkeypatch):
 
 def test_posters_are_authorized_before_storage_and_use_a_bounded_prefix(client, clip, monkeypatch):
     from app.services import video_poster
+    from app.services import poster_sample
     fid, data, store = clip
     saved = {}
     monkeypatch.setattr(video_poster.cache, "get_bytes", saved.get)
     monkeypatch.setattr(video_poster.cache, "set_bytes", lambda k, v, ttl: saved.update({k: v}))
     decode = Mock(return_value=Mock(returncode=0, stdout=b"\xff\xd8test"))
     monkeypatch.setattr(video_poster.subprocess, "run", decode)
+    monkeypatch.setattr(video_poster, "_sample", lambda store, key, size, out, deadline: poster_sample.write_sample(store, key, size, out))
     stream = Mock(wraps=store.open_stream)
     monkeypatch.setattr(store, "open_stream", stream)
     path = f"/v1/files/{fid}/poster"
@@ -178,10 +180,10 @@ def test_posters_are_authorized_before_storage_and_use_a_bounded_prefix(client, 
     for _ in range(2):
         assert client.get(path, headers=_bearer("mia")).json()["data"]["image"].startswith("data:image/jpeg;base64,")
     assert stream.call_count == decode.call_count == 1
-    assert stream.call_args.args[1:] == ((0, min(len(data), video_poster.MEDIA)-1), len(data))
+    assert stream.call_args.args[1:] == ((0, min(len(data), poster_sample.MEDIA)-1), len(data))
     assert set(decode.call_args.kwargs["env"]) == {"PATH"}
     argv = decode.call_args.args[0]
-    assert argv[argv.index("-codec_whitelist") + 1] == "h264,hevc,vp8,vp9,av1,mpeg4"
+    assert argv[argv.index("-codec_whitelist") + 1] == "h264,hevc,vp8,vp9,av1,libdav1d,mpeg4"
     assert argv[argv.index("-protocol_whitelist") + 1] == "fd"
     if sys.platform == "linux":
         assert argv[:5] == ["/usr/bin/prlimit", "--as=805306368:805306368", "--cpu=2:3", "--core=0:0", "--"]

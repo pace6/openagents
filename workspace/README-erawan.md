@@ -145,13 +145,24 @@ bytes keep the existing download disposition and are never gzip-transformed.
 `GET /v1/files/{id}/poster` checks the same active-file read permission as
 file info before consulting its cache. It returns a small JPEG data URI, or
 null if no frame is available. For MP4 it reads the first 2 MiB of movie
-data and the index (up to 16 MiB), including an index at the end. FFmpeg
+data and the index (up to 16 MiB), including an index at the end. Bytes
+before the media can add another 16 MiB. The worst-case storage read is
+34 MiB plus up to 32 box headers of at most 16 bytes each. The sampler
+writes ranges in chunks directly to the temporary file. FFmpeg
 gets a seekable temporary descriptor, six permitted video codecs and only
 PATH in its environment. The Linux image runs as uid 1000. Each decoder is
 limited to 768 MiB of address space, two CPU seconds (three hard), and four
-seconds of wall time. One worker admits at most two different files and
-one decode per file. Redis keeps stills for ten minutes. Decode timeouts
-and storage faults are cached for one minute, even locally without Redis.
+seconds of wall time shared with the storage read. A blocked storage subprocess
+is killed at that same deadline. Each worker admits at most two different
+files and one job per requester. Successes are cached for ten minutes,
+unsupported media for 24 hours and transient faults for one minute. Without
+Redis each worker retains up to 32 JPEGs (4 MiB) and 512 negative entries.
+New video uploads have new file IDs and storage keys, even if their sizes match.
+
+The deployment script stamps the build context afresh before each Workspace
+deploy. This invalidates the Debian package layer even for the same commit.
+That layer refreshes the indexes, checks for trixie-security, installs FFmpeg
+and verifies its installed version matches the current Debian candidate.
 
 Chat gallery links recognize the request host and `PUBLIC_URL`. To
 recognize other public aliases behind a proxy, set `WORKSPACE_FILE_LINK_HOSTS`

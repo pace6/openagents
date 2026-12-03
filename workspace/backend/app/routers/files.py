@@ -1603,12 +1603,13 @@ def file_poster(file_id: str, x_workspace_token: Optional[str] = Header(None),
     result = _readable_active_file(file_id, x_workspace_token, authorization, db)
     if isinstance(result, Response):
         return result
-    record, _, _ = result
+    record, workspace, viewer = result
     if not video_type(record.filename, record.content_type):
         return success_response({"image": None})
     key, size = record.storage_key, record.size
+    requester = (str(workspace.id), viewer.kind, viewer.email or viewer.agent_name)
     db.close()
-    return success_response({"image": poster(get_file_store(), file_id, key, size)})
+    return success_response({"image": poster(get_file_store(), file_id, key, size, requester)})
 
 
 @router.get("/files/{file_id}/info")
