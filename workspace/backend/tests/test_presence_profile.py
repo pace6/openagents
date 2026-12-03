@@ -95,12 +95,21 @@ class TestPresenceHeartbeat:
         av = _availability(client, workspace, "agent-beta").json()["data"]
         assert av["busy_channels"] == [] and av["presence_state"] is None
 
-    def test_old_connector_heartbeat_leaves_presence_untouched(self, client, workspace):
+    def test_old_connector_heartbeat_clears_work_it_no_longer_reports(self, client, workspace):
         _join(client, workspace, "agent-beta")
         _heartbeat(client, workspace, "agent-beta", presence_state="working", busy_channels=["s"], queue_depth=1)
         _heartbeat(client, workspace, "agent-beta")  # pre-v1.1 body: no presence fields
         a = _agent(client, workspace, "agent-beta")
-        assert (a["presence_state"], a["busy_channels"], a["queue_depth"]) == ("working", ["s"], 1)
+        assert a["status"] == "online"
+        assert (a["presence_state"], a["busy_channels"], a["queue_depth"]) == (None, [], 0)
+
+    def test_rejoin_does_not_inherit_the_previous_connectors_work(self, client, workspace):
+        _join(client, workspace, "agent-beta")
+        _heartbeat(client, workspace, "agent-beta", presence_state="working", busy_channels=["s"], queue_depth=1)
+        _join(client, workspace, "agent-beta")
+        a = _agent(client, workspace, "agent-beta")
+        assert a["status"] == "online"
+        assert (a["presence_state"], a["busy_channels"], a["queue_depth"]) == (None, [], 0)
 
     def test_garbage_presence_is_normalised(self, client, workspace):
         _join(client, workspace, "agent-beta")

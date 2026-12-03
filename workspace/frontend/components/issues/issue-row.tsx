@@ -6,6 +6,7 @@ import { useT } from '@/lib/i18n';
 import { agentLabel } from '@/lib/helpers';
 import { cn } from '@/lib/utils';
 import { destructiveIconClass } from '@/lib/destructive-icon';
+import { isIssueWorkSession } from '@/lib/conversation-list';
 import type { WorkspaceIssue } from '@/lib/types';
 import { AgentAvatar } from '@/components/agents/agent-avatar';
 import { Badge } from '@/components/ui/badge';
@@ -39,9 +40,10 @@ export function IssueRow({ issue, asCard = false, isSelected, unread, copied, de
   const { tasks = [], agents = [], activeSessionIds, completedSessionIds } = useWorkspace();
   const t = useT();
   const issueTime = useIssueTime();
-  const workingAgents = agents.filter(agent => agent.status === 'online' && agent.busyChannels?.some(id => issue.linked_channels?.includes(id)));
-  const working = workingAgents.length > 0 || issue.linked_channels?.some(id => activeSessionIds?.has(id));
-  const finished = !working && issue.linked_channels?.some(id => completedSessionIds?.has(id));
+  const workSessions = (issue.linked_channels ?? []).filter(sessionId => isIssueWorkSession({ sessionId }));
+  const workingAgents = agents.filter(agent => agent.status === 'online' && agent.busyChannels?.some(id => workSessions.includes(id)));
+  const working = workingAgents.length > 0 || workSessions.some(id => activeSessionIds?.has(id));
+  const finished = !working && workSessions.some(id => completedSessionIds?.has(id));
   const needsInput = tasks.some(task => task.issueId === issue.id && task.status === 'need_input');
   const author = issue.created_by_name || authorName(issue.created_by);
   const time = (

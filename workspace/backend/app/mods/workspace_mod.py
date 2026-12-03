@@ -170,6 +170,7 @@ async def _handle_agent_join(event: Event, ctx: PipelineContext) -> Optional[Eve
         existing.capabilities = capabilities
         existing.status = "online"
         existing.last_heartbeat = now
+        _apply_presence_detail(existing, {})
         existing.session_id = new_session_id
         existing.session_started_at = now
         if agent_type and not existing.agent_type:
@@ -432,13 +433,14 @@ _MAX_BUSY_CHANNELS = 50
 
 
 def _apply_presence_detail(member, payload: dict) -> None:
-    """v1.1 M3: persist the connector's busy/queued detail from a heartbeat.
-
-    Each field is applied only when the heartbeat carries it, so an older
-    connector (which sends none of them) leaves the stored values unchanged
-    rather than wiping them. Values are normalised defensively — the
-    connector is trusted but not infallible.
-    """
+    """Update reported work. A new session or liveness-only heartbeat reports no work."""
+    if (member.agent_type or "").startswith("cloud:"):
+        return  # The workspace tracks those runs itself.
+    if not any(field in payload for field in ("presence_state", "busy_channels", "queue_depth")):
+        member.presence_state = None
+        member.busy_channels = []
+        member.queue_depth = 0
+        return
     if "presence_state" in payload:
         state = payload.get("presence_state")
         if isinstance(state, str):

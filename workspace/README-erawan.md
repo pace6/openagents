@@ -553,12 +553,14 @@ two minutes; the app asks at least once a minute while open). A machine
 token or a bot is nobody here. In the SQLite unit tests the write is off
 (`presence.ON_SQLITE`): their sessions share one connection.
 
-A bot's "working" (`presence_state`, `busy_channels`, `queue_depth`) comes
-from its last heartbeat, so a bot stopped mid-turn kept saying it worked in a
-room for good. Every listing (`/v1/discover`, the agent directory,
-availability) sends them through `network.live_presence`: once the bot is
-offline (heartbeat older than `AGENT_TIMEOUT_SECONDS`) it works nowhere. The
-row itself is left as it is.
+Connectors report `presence_state`, `busy_channels`, and `queue_depth` in
+heartbeats. Joining a new session or sending a heartbeat with no work detail
+clears those fields. Listings use `network.live_presence` to suppress work
+from offline agents, including connectors whose heartbeat is older than
+`AGENT_TIMEOUT_SECONDS`. The workspace tracks the runs it starts for cloud bots.
+The web issue board and issue detail show activity from issue execution
+threads. A room linked as context can serve several issues and its activity
+is shown in the room itself.
 
 ## The Mac app
 

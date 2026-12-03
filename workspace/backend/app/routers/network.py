@@ -66,8 +66,7 @@ class HeartbeatRequest(BaseModel):
     agent_name: str
     network: str
     session_id: Optional[str] = None  # issued by /v1/join; mismatch → session_revoked
-    # v1.1 M3 — live presence detail from the connector. All optional so an
-    # older connector's heartbeat leaves the stored values untouched.
+    # A heartbeat can report liveness without reporting any work.
     presence_state: Optional[str] = None       # "idle" | "working"
     busy_channels: Optional[List[str]] = None  # channels with a run in progress
     queue_depth: Optional[int] = None          # queued messages across channels

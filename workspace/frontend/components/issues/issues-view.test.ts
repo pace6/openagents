@@ -879,12 +879,16 @@ it('does not offer reposting when the comment saved but dispatch failed', async 
   expect(host.textContent).toContain('Comment saved but delivery failed');
 });
 
-it('shows activity only for online agents working in a linked conversation and clears it on completion', async () => {
-  mocks.api.getIssue.mockResolvedValue({ ...issue, threads: [{ channel_name: 'linked', title: 'Investigation', agents: ['research-agent'], status: 'active' }] });
+it('shows activity only for online agents in an issue work thread and clears it on completion', async () => {
+  mocks.api.getIssue.mockResolvedValue({ ...issue, threads: [
+    { channel_name: 'pace6', title: 'Pace6', agents: ['golf'], status: 'active' },
+    { channel_name: 'issue-work-investigation', title: 'Investigation', agents: ['research-agent'], status: 'active' },
+  ] });
   mocks.ws.agents = [
-    { agentName: 'research-agent', displayName: 'Research agent', status: 'online', busyChannels: ['linked'] },
+    { agentName: 'golf', displayName: 'Golf', status: 'online', busyChannels: ['pace6'] },
+    { agentName: 'research-agent', displayName: 'Research agent', status: 'online', busyChannels: ['issue-work-investigation'] },
     { agentName: 'unrelated', status: 'online', busyChannels: ['other'] },
-    { agentName: 'offline', status: 'offline', busyChannels: ['linked'] },
+    { agentName: 'offline', status: 'offline', busyChannels: ['issue-work-investigation'] },
   ];
   await openIssue();
   expect(host.querySelector('[role="status"]')?.getAttribute('aria-label')).toBe(t('chat.agentWorkingNamed', { name: 'Research agent' }));
@@ -959,10 +963,24 @@ it('keeps linked conversations out of the page and opens each result in its own 
   expect(mocks.layout.openView).toHaveBeenCalledWith('threads');
 });
 
+it('does not attribute work in a shared room to the issues opened from it', async () => {
+  mocks.api.listIssues.mockResolvedValue({ issues: [
+    { ...issue, linked_channels: ['pace6'] },
+    { ...issue, id: 'issue-2', number: 2, title: 'Second lead', linked_channels: ['pace6'] },
+  ], next_offset: null });
+  mocks.ws.agents = [{ agentName: 'golf', displayName: 'Golf', status: 'online', busyChannels: ['pace6'] }];
+  mocks.ws.activeSessionIds = new Set(['pace6']);
+  await act(async () => root.render(createElement(IssuesView)));
+  await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+  expect(host.textContent).toContain('Second lead');
+  expect(host.querySelector('button.thread-wip')).toBeNull();
+  expect(host.textContent).not.toContain('Golf is working');
+});
+
 it('shows live issue work and requester completion, with active work taking precedence', async () => {
-  mocks.api.listIssues.mockResolvedValue({ issues: [{...issue, linked_channels: ['work-thread']}], next_offset: null });
-  mocks.ws.agents = [{ agentName: 'research-agent', displayName: 'Research agent', status: 'online', busyChannels: ['work-thread'] }];
-  mocks.ws.completedSessionIds = new Set(['work-thread']);
+  mocks.api.listIssues.mockResolvedValue({ issues: [{...issue, linked_channels: ['issue-work-research']}], next_offset: null });
+  mocks.ws.agents = [{ agentName: 'research-agent', displayName: 'Research agent', status: 'online', busyChannels: ['issue-work-research'] }];
+  mocks.ws.completedSessionIds = new Set(['issue-work-research']);
   await act(async () => root.render(createElement(IssuesView)));
   await act(async () => { await vi.advanceTimersByTimeAsync(250); });
   expect(host.querySelector('button.thread-wip')).not.toBeNull();

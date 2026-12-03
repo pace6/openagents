@@ -19,6 +19,7 @@ import { cn } from '@/lib/utils';
 import { IssueEditor } from './issue-editor';
 import { useIssueMentions } from './use-issue-mentions';
 import { sidebarAgents } from '@/lib/sidebar-agents';
+import { isIssueWorkSession } from '@/lib/conversation-list';
 import { IssueComments } from './issue-comments';
 import { IssueCommentForm, type CommentDraft } from './issue-comment-form';
 import { IssueDetailHeader } from './issue-detail-header';
@@ -182,7 +183,7 @@ export function IssueDiscussion({
                     });
                   }}
                 />
-                {issue.threads.map(thread => {
+                {issue.threads.filter(thread => isIssueWorkSession({ sessionId: thread.channel_name })).map(thread => {
                   const working = workingIn(thread.channel_name);
                   return working.length ? <IssueAgentProgress key={thread.channel_name} thread={thread} agents={working} /> : null;
                 })}
