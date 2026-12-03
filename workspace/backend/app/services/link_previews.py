@@ -7,9 +7,10 @@ import io
 import json
 import logging
 import re
+from dataclasses import dataclass
 from html.parser import HTMLParser
 from threading import BoundedSemaphore
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
 from PIL import Image, ImageOps
@@ -27,6 +28,14 @@ _URL = re.compile(r"""https?://[^\s<>"']+""", re.I)
 _MAX_URL = 2048
 _FETCH_ERRORS = (UnsafeURLError, httpx.HTTPError, httpx.InvalidURL, TimeoutError, ValueError)
 _FETCH_SLOTS = BoundedSemaphore(6)
+_OEMBED_ENDPOINTS = (
+    (("youtube.com", "youtu.be"), "https://www.youtube.com/oembed"),
+    (("x.com", "twitter.com"), "https://publish.x.com/oembed"),
+    (("tiktok.com",), "https://www.tiktok.com/oembed"),
+    (("spotify.com", "spotify.link"), "https://open.spotify.com/oembed"),
+    (("vimeo.com",), "https://vimeo.com/api/oembed.json"),
+)
+_META_DOMAINS = ("facebook.com", "fb.com", "fb.watch", "fb.me", "instagram.com", "instagr.am", "ig.me")
 logger = logging.getLogger(__name__)
 
 
@@ -53,8 +62,34 @@ def first_link(content: object) -> str | None:
     return None
 
 
-def _text(value: str, limit: int) -> str:
-    return " ".join(value.split())[:limit]
+def _text(value: object, limit: int) -> str:
+    return " ".join(value.split())[:limit] if isinstance(value, str) else ""
+
+
+def _on_domains(url: str, domains: tuple[str, ...]) -> bool:
+    host = (urlsplit(url).hostname or "").rstrip(".")
+    return any(host == domain or host.endswith("." + domain) for domain in domains)
+
+
+def _resolve_url(base: str, value: object) -> str | None:
+    if not isinstance(value, str) or not value.strip() or len(value) > _MAX_URL:
+        return None
+    try:
+        resolved = urljoin(base, value.strip())
+        return resolved if len(resolved) <= _MAX_URL else None
+    except ValueError:
+        return None
+
+
+@dataclass(frozen=True)
+class _Metadata:
+    title: str = ""
+    description: str = ""
+    site_name: str = ""
+    image_url: str | None = None
+
+
+_EMPTY = _Metadata()
 
 
 class _Head(HTMLParser):
@@ -63,6 +98,7 @@ class _Head(HTMLParser):
         self.og: dict[str, str] = {}
         self.description = ""
         self.title: list[str] = []
+        self.oembed_href: str | None = None
         self.in_title = False
         self.done = False
 
@@ -81,6 +117,12 @@ class _Head(HTMLParser):
                 self.og.setdefault(prop, value)
             elif value and prop == "description" and not self.description:
                 self.description = value
+        elif tag == "link" and not self.oembed_href:
+            attributes = dict(attrs)
+            rel = (attributes.get("rel") or "").lower().split()
+            mime = (attributes.get("type") or "").lower().strip()
+            if "alternate" in rel and mime == "application/json+oembed":
+                self.oembed_href = attributes.get("href")
 
     def handle_endtag(self, tag):
         if tag == "title":
@@ -133,7 +175,7 @@ async def _thumbnail(url: str) -> str | None:
     return None
 
 
-async def _open_graph(url: str) -> dict | None:
+async def _read_page(url: str) -> tuple[_Head, str] | None:
     try:
         page = await _fetch(
             url, accept="text/html, application/xhtml+xml", max_bytes=256 * 1024,
@@ -143,31 +185,72 @@ async def _open_graph(url: str) -> dict | None:
             return None
         parser = _Head()
         parser.feed(page.content.decode("utf-8-sig", errors="replace"))
-        title = _text(parser.og.get("og:title") or "".join(parser.title), 180)
-        if not title:
-            return None
-        return {
-            "url": url, "title": title,
-            "description": _text(parser.og.get("og:description") or parser.description, 280),
-            "site_name": _text(parser.og.get("og:site_name") or urlsplit(page.final_url).hostname or "", 90),
-            "image_url": urljoin(page.final_url, parser.og["og:image"]) if parser.og.get("og:image") else None,
-        }
+        return parser, page.final_url
     except _FETCH_ERRORS:
         return None
 
 
+def _open_graph(parser: _Head, page_url: str) -> _Metadata:
+    return _Metadata(
+        title=_text(parser.og.get("og:title") or "".join(parser.title), 180),
+        description=_text(parser.og.get("og:description") or parser.description, 280),
+        site_name=_text(parser.og.get("og:site_name") or urlsplit(page_url).hostname, 90),
+        image_url=_resolve_url(page_url, parser.og.get("og:image")),
+    )
+
+
+async def _oembed(endpoint: str) -> _Metadata:
+    try:
+        if _on_domains(endpoint, _META_DOMAINS):
+            return _EMPTY
+        response = await _fetch(
+            endpoint, accept="application/json, application/json+oembed", max_bytes=64 * 1024, deadline=3,
+        )
+        if response.status_code != 200 or response.content_type not in ("application/json", "application/json+oembed"):
+            return _EMPTY
+        data = json.loads(response.content)
+        if isinstance(data, dict) and data.get("type") in ("link", "photo", "video", "rich"):
+            return _Metadata(
+                title=_text(data.get("title"), 180),
+                description=_text(data.get("author_name"), 180),
+                site_name=_text(data.get("provider_name"), 90),
+                image_url=_resolve_url(response.final_url, data.get("thumbnail_url")),
+            )
+    except (*_FETCH_ERRORS, RecursionError):
+        pass
+    return _EMPTY
+
+
 async def _load_preview(url: str) -> dict | None:
-    preview = await _open_graph(url)
-    if preview is None:
+    endpoint = next((endpoint for domains, endpoint in _OEMBED_ENDPOINTS if _on_domains(url, domains)), None)
+    embed = await _oembed(f"{endpoint}?{urlencode({'url': url})}") if endpoint else _EMPTY
+    graph = _EMPTY
+    if not embed.title or not embed.image_url:
+        page = await _read_page(url)
+        if page:
+            parser, page_url = page
+            graph = _open_graph(parser, page_url)
+            if not endpoint and not _on_domains(url, _META_DOMAINS) and not _on_domains(page_url, _META_DOMAINS):
+                if discovered := _resolve_url(page_url, parser.oembed_href):
+                    embed = await _oembed(discovered)
+
+    title = embed.title or graph.title or embed.description
+    if not title:
         return None
-    image_url = preview.pop("image_url")
+    preview = {
+        "url": url,
+        "title": title,
+        "description": embed.description if embed.description != title and embed.description else graph.description,
+        "site_name": embed.site_name or graph.site_name or urlsplit(url).hostname or "",
+    }
+    image_url = embed.image_url or graph.image_url
     if image_url and (image := await _thumbnail(image_url)):
         preview["image"] = image
     return preview
 
 
 def _cached_preview(url: str) -> dict | None:
-    key = "link-preview:og:v1:" + hashlib.sha256(url.encode()).hexdigest()
+    key = "link-preview:v2:" + hashlib.sha256(url.encode()).hexdigest()
     return cache.json_singleflight(
         key, lambda preview: 86400 if preview else 600,
         lambda: asyncio.run(_load_preview(url)),

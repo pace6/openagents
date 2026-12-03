@@ -69,8 +69,12 @@ opening. Polling stops when the live connection opens.
 ## Link previews
 
 After a room or thread message is delivered, the backend looks up the first
-HTTP(S) link in the text. It uses Open Graph metadata with HTML title and
-description as fallbacks. Page and thumbnail fetches use the same
+HTTP(S) link in the text. YouTube, X, TikTok, Spotify and Vimeo use their
+public oEmbed endpoints first. Other pages can advertise a JSON oEmbed
+endpoint in their head. Cards use the oEmbed title, author, provider and
+thumbnail fields, with missing fields filled from Open Graph or the HTML
+title and description. Facebook and Instagram skip oEmbed. Provider
+markup is discarded. Page, oEmbed and thumbnail fetches use the same
 public-address checks, IP pinning and redirect validation as the bot fetch
 tool, with separate time and size limits. The card can include a small
 server-generated JPEG thumbnail, with no separate request from the viewer.

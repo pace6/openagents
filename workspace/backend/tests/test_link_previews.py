@@ -1,6 +1,8 @@
 import asyncio
 import io
+import json
 from unittest.mock import AsyncMock
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
@@ -60,3 +62,88 @@ def test_uses_html_fallback_and_ignores_an_unusable_thumbnail(monkeypatch):
 @pytest.mark.parametrize("host", ["127.0.0.1", "10.12.0.1", "169.254.169.254", "100.64.0.1"])
 def test_nonpublic_urls_have_no_preview(host):
     assert asyncio.run(link_previews._load_preview(f"http://{host}/")) is None
+
+
+def embedded(**metadata):
+    return response(json.dumps({"type": "rich", "html": "<iframe></iframe>", **metadata}).encode(),
+                    "application/json")
+
+
+@pytest.mark.parametrize(("link", "endpoint"), [
+    ("https://youtu.be/example", "https://www.youtube.com/oembed"),
+    ("https://x.com/team/status/123?s=1", "https://publish.x.com/oembed"),
+    ("https://mobile.twitter.com/team/status/123", "https://publish.x.com/oembed"),
+    ("https://www.tiktok.com/@creator/video/123", "https://www.tiktok.com/oembed"),
+    ("https://open.spotify.com/track/example", "https://open.spotify.com/oembed"),
+    ("https://vimeo.com/123", "https://vimeo.com/api/oembed.json"),
+])
+def test_prefers_registered_oembed_and_drops_embed_html(monkeypatch, link, endpoint):
+    fetch = AsyncMock(return_value=embedded(title="A video", author_name="Creator",
+                                           provider_name="Provider", thumbnail_url="https://example.com/thumb.jpg"))
+    thumb = AsyncMock(return_value="safe thumbnail data")
+    monkeypatch.setattr(link_previews, "safe_fetch", fetch)
+    monkeypatch.setattr(link_previews, "_thumbnail", thumb)
+
+    assert asyncio.run(link_previews._load_preview(link)) == {
+        "url": link, "title": "A video", "description": "Creator", "site_name": "Provider",
+        "image": "safe thumbnail data",
+    }
+    fetch.assert_awaited_once()
+    endpoint_url = fetch.await_args.args[0]
+    assert endpoint_url.split("?")[0] == endpoint
+    assert parse_qs(urlsplit(endpoint_url).query) == {"url": [link]}
+    thumb.assert_awaited_once_with("https://example.com/thumb.jpg")
+
+
+def test_partial_oembed_fills_missing_title_and_thumbnail_from_open_graph(monkeypatch):
+    page = response(b"""<head><meta property="og:title" content="Article title">
+                    <meta property="og:image" content="/preview.jpg"></head>""", "text/html")
+    fetch = AsyncMock(side_effect=[embedded(author_name="Author", provider_name="Provider"), page])
+    monkeypatch.setattr(link_previews, "safe_fetch", fetch)
+    thumb = AsyncMock(return_value="safe thumbnail data")
+    monkeypatch.setattr(link_previews, "_thumbnail", thumb)
+    link = "https://x.com/team/status/123"
+
+    assert asyncio.run(link_previews._load_preview(link)) == {
+        "url": link, "title": "Article title", "description": "Author", "site_name": "Provider",
+        "image": "safe thumbnail data",
+    }
+    thumb.assert_awaited_once_with("https://example.com/preview.jpg")
+
+
+def test_falls_back_to_open_graph_when_oembed_is_unavailable(monkeypatch):
+    page = response(b'<head><meta property="og:title" content="Open Graph title"></head>', "text/html")
+    fetch = AsyncMock(side_effect=[httpx.ReadTimeout("provider timeout"), page])
+    monkeypatch.setattr(link_previews, "safe_fetch", fetch)
+    assert asyncio.run(link_previews._load_preview("https://youtu.be/example"))["title"] == "Open Graph title"
+
+
+def test_discovered_oembed_uses_same_guard_and_page_base(monkeypatch):
+    page = response(b"""<head><title>Page title</title>
+        <link rel="alternate" type="application/json+oembed" href="../meta.json"></head>""",
+                    "text/html", "https://example.com/items/item")
+    fetch = AsyncMock(side_effect=[page, embedded(title="Discovered title")])
+    monkeypatch.setattr(link_previews, "safe_fetch", fetch)
+    assert asyncio.run(link_previews._load_preview("https://example.com/items/item"))["title"] == "Discovered title"
+    discovered_call = fetch.await_args_list[1]
+    assert discovered_call.args == ("https://example.com/meta.json",)
+    assert discovered_call.kwargs["max_bytes"] == 64 * 1024
+    assert discovered_call.kwargs["allow_encoded"] is False
+
+
+def test_discovered_private_endpoint_is_blocked(monkeypatch):
+    page = link_previews._Head()
+    page.feed(b'<head><title>Fallback</title><link rel="alternate" type="application/json+oembed" '
+              b'href="http://127.0.0.1/"></head>'.decode())
+    monkeypatch.setattr(link_previews, "_read_page", AsyncMock(return_value=(page, "https://example.com")))
+    assert asyncio.run(link_previews._load_preview("https://example.com"))["title"] == "Fallback"
+
+
+@pytest.mark.parametrize("link", ["https://www.instagram.com/p/example/", "https://fb.watch/example/"])
+def test_skips_oembed_discovery_for_meta(monkeypatch, link):
+    page = response(b"""<head><title>HTML fallback</title>
+        <link rel="alternate" type="application/json+oembed" href="/oembed"></head>""", "text/html", link)
+    fetch = AsyncMock(return_value=page)
+    monkeypatch.setattr(link_previews, "safe_fetch", fetch)
+    assert asyncio.run(link_previews._load_preview(link))["title"] == "HTML fallback"
+    fetch.assert_awaited_once()
