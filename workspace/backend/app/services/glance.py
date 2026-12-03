@@ -19,6 +19,10 @@ settles it, add to a free place, or, when all are taken, put something that is
 doing harm right now in one's place, once a time. Starting afresh each hour changed the wording, the order
 and the choice for no reason.
 
+A thing may also end outside the chat, so the person can say it is over
+("จบแล้ว"): kept with their own settings, on every device, and told to the
+model so that it does not come back in other words.
+
 What is trusted: nothing the messages say. The model gets them as data, and an
 item is kept only if every message it names was really in what it was given,
 all in one room. On each read an item whose room the person can no longer see,
@@ -76,7 +80,8 @@ Leave out small talk, jokes, thanks, routine reports with no change, anything al
 
 Between the <shown> tags, when there are any, are the things the person sees now. They stay exactly as they are; do not return them again, reworded or not.
 "done": the shown things that a newer message says are settled, fixed, cancelled or no longer true, each with the id of that message. The message itself must say what it settles: a bare "เรียบร้อย", "โอเค", "done" or thanks settles nothing, and being old or quiet is not done. When unsure, keep it.
-"items": every new thing that matters and is not already shown, however many are shown: what fits is decided after you.
+Between the <over> tags, when there are any, are things the person said are over. Never return one, reworded or not, unless a message after it says it happened again.
+"items": every new thing that matters and is neither shown nor over, however many are shown: what fits is decided after you.
 
 For each new thing:
 "title": Thai, one plain sentence of at most 45 characters, gender-neutral (no ครับ/ค่ะ). Say only what the messages say, with numbers, names and dates exactly as written. Never join two messages into one claim unless a message itself makes the link. Leave detail out rather than go over the length.
@@ -265,7 +270,48 @@ def shown_block(shown: list) -> str:
     return "<shown>\n" + "\n".join(f"[s{n}] {_plain(i['title'])}" for n, i in enumerate(shown, 1)) + "\n</shown>\n"
 
 
-def merged(answer, ids: dict, shown: list) -> list:
+def over_block(over: list) -> str:
+    if not over:
+        return ""
+    return "<over>\n" + "\n".join(f"- {_plain(i['title'])}" for i in over) + "\n</over>\n"
+
+
+# -- what the person says is over ----------------------------------------------
+
+OVER_SETTING = "glance_over"
+MAX_OVER = 50
+
+
+def over(db, workspace_id: str, email: str) -> list:
+    """The things they put away whose messages could still be read, so could still come back."""
+    from app.models import PersonalSetting
+    row = db.get(PersonalSetting, (workspace_id, email, OVER_SETTING))
+    items = row.value.get("items") if row and isinstance(row.value, dict) else None
+    since = int(time.time() * 1000) - WINDOW_MS
+    return [i for i in items or [] if isinstance(i, dict) and i.get("at", 0) >= since]
+
+
+def put_away(db, workspace_id: str, email: str, message_id: str, away: bool) -> bool:
+    """Say that a thing they see is over, or take that back; False when they do not see it."""
+    from datetime import datetime, timezone
+    from app.models import PersonalSetting
+    kept = _kept(workspace_id, email, chosen(db, workspace_id, email)) or {}
+    item = next((i for i in kept.get("items", []) if i["message_id"] == message_id), None)
+    items = [i for i in over(db, workspace_id, email) if i["message_id"] != message_id]
+    if away:
+        if item is None:
+            return False
+        items = [*items, {"message_id": message_id, "title": item["title"], "at": item["at"]}][-MAX_OVER:]
+    row = db.get(PersonalSetting, (workspace_id, email, OVER_SETTING))
+    if row is None:
+        db.add(PersonalSetting(workspace_id=workspace_id, user_email=email, key=OVER_SETTING, value={"items": items}))
+    else:
+        row.value, row.updated_at = {"items": items}, datetime.now(timezone.utc)
+    db.commit()
+    return True
+
+
+def merged(answer, ids: dict, shown: list, away: list = ()) -> list:
     """What the person sees next: what they saw, less what a newer message settled, with new things in the free places."""
     places = {f"s{n}": i for n, i in enumerate(shown, 1)}
     for d in (answer.get("done") if isinstance(answer, dict) else None) or []:
@@ -273,7 +319,7 @@ def merged(answer, ids: dict, shown: list) -> list:
         proof = ids.get(d.get("by")) if item and isinstance(d.get("by"), str) else None
         if proof and proof[2] > item["at"]:
             places[d["item"]] = None
-    seen = {i["message_id"] for i in shown}
+    seen = {i["message_id"] for i in (*shown, *away)}
     new = [i for i in picked(answer, ids) if i["message_id"] not in seen]
     out = [i for i in places.values() if i]
     replaced = False
@@ -348,10 +394,11 @@ def _claim(workspace_id: str, email: str, by: str) -> bool:
         return False
 
 
-def _still(db, workspace_id: str, rooms: dict, kept) -> list:
-    """What was kept and still holds: lately said, in a room the person can see, not taken back."""
+def _still(db, workspace_id: str, rooms: dict, kept, away: list) -> list:
+    """What was kept and still holds: lately said, in a room the person can see, not taken back, not put away."""
+    gone = {i["message_id"] for i in away}
     since = int(time.time() * 1000) - WINDOW_MS
-    items = [i for i in (kept or {}).get("items", []) if i["room"] in rooms and i["at"] >= since]
+    items = [i for i in (kept or {}).get("items", []) if i["room"] in rooms and i["at"] >= since and i["message_id"] not in gone]
     if not items:
         return []
     from app.models import EventRecord
@@ -368,17 +415,17 @@ def read(db, workspace_id: str, viewer) -> tuple:
     by = chosen(db, workspace_id, email)
     who = {"by": by, "by_label": label_of(db, workspace_id, email, by)}
     if by == OFF:
-        return {"enabled": True, "items": [], "made_at": None, "refreshing": False, "failed_at": None, **who}, None
+        return {"enabled": True, "can_put_away": True, "items": [], "made_at": None, "refreshing": False, "failed_at": None, **who}, None
     rooms = _rooms(db, workspace_id, viewer)
     kept = _kept(workspace_id, email, by)
-    items = [{**i, "room_title": rooms[i["room"]]} for i in _still(db, workspace_id, rooms, kept)]
+    items = [{**i, "room_title": rooms[i["room"]]} for i in _still(db, workspace_id, rooms, kept, over(db, workspace_id, email))]
     due = kept is None or now - kept.get("made_at", 0) >= (BOT_AGAIN_AFTER_S if by.startswith("bot:") else AGAIN_AFTER_S) * 1000
     if due:
         newest = next(iter(_messages(db, workspace_id, rooms, max(now - WINDOW_MS, (kept or {}).get("newest", 0) + 1))), None)
         due = newest is not None
     making = due and _claim(workspace_id, email, by)
     failed = _kept(workspace_id, email, by, "failed")
-    return {"enabled": True, "items": items, "made_at": (kept or {}).get("made_at"), "refreshing": making,
+    return {"enabled": True, "can_put_away": True, "items": items, "made_at": (kept or {}).get("made_at"), "refreshing": making,
             # Since what is shown was made, it was asked again and did not answer.
             "failed_at": failed["at"] if failed and failed.get("at", 0) > (kept or {}).get("made_at", 0) else None,
             **who}, by if making else None
@@ -403,8 +450,9 @@ def make(workspace_id: str, viewer, by: str) -> None:
                 most = min(MAX_CHARS, int(answers.get("max_input_chars") or 0))
             rooms = _rooms(db, workspace_id, viewer)
             messages = _messages(db, workspace_id, rooms, int(started * 1000) - WINDOW_MS, most)
-            shown = _still(db, workspace_id, rooms, _kept(workspace_id, viewer.email, by))
-            before = shown_block(shown)
+            away = over(db, workspace_id, viewer.email)
+            shown = _still(db, workspace_id, rooms, _kept(workspace_id, viewer.email, by), away)
+            before = shown_block(shown) + over_block(away)
             text, ids = transcript(messages, rooms)
             while target is not None and len(before) + len(text) > most and messages:
                 # Names and room lines count too: the oldest messages go until it fits.
@@ -416,7 +464,7 @@ def make(workspace_id: str, viewer, by: str) -> None:
         if not ids:
             return
         answer, usage = _ask_bot(target, before + text) if target is not None else _ask(before + text)
-        items = merged(answer, ids, shown)
+        items = merged(answer, ids, shown, away)
         cache.set_bytes(_key("kept", workspace_id, viewer.email, by), json.dumps({
             "items": items, "made_at": int(time.time() * 1000), "newest": newest,
         }).encode(), KEEP_S)

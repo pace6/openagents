@@ -331,3 +331,35 @@ def test_the_model_is_told_what_is_shown(client, workspace, people, model):
     _get(client, workspace)
     assert "[s1] เรื่องแรก" in model.asked[1]
     assert [i["title"] for i in _get(client, workspace)["items"]] == ["เรื่องแรก", "เรื่องใหม่"]
+
+
+# -- the person says it is over ------------------------------------------------
+
+def _over(client, ws, message_id, over=True, who="mia"):
+    return client.put("/v1/glance/over", json={"network": ws["id"], "message_id": message_id, "over": over},
+                      headers=_bearer(who, ws)).status_code
+
+
+def test_put_away_is_theirs_alone_and_can_be_taken_back(client, workspace, people, model):
+    _room(client, workspace, "sales", "adam", "one")
+    for who in ("mia", "adam"):
+        _get(client, workspace, who)
+    mid = _get(client, workspace)["items"][0]["message_id"]
+    assert _get(client, workspace)["can_put_away"] is True
+    assert _over(client, workspace, "not-on-the-card") == 404
+    assert _over(client, workspace, mid) == 200
+    assert _get(client, workspace)["items"] == [] and len(_get(client, workspace, "adam")["items"]) == 1
+    assert _over(client, workspace, mid, over=False) == 200
+    assert [i["message_id"] for i in _get(client, workspace)["items"]] == [mid]
+
+
+def test_what_was_put_away_does_not_come_back(client, workspace, people, model):
+    _room(client, workspace, "sales", "adam", "one")
+    _get(client, workspace)
+    assert _over(client, workspace, _get(client, workspace)["items"][0]["message_id"]) == 200
+    model.say = lambda text: {"items": [{"title": "เรื่องแรก อีกแบบ", "from": ["m1"]}, {"title": "ใหม่จริง", "from": ["m2"]}]}
+    model.again()
+    _post(client, workspace, channel="sales", by="adam", content="two")
+    _get(client, workspace)
+    assert "<over>\n- เรื่องแรก\n</over>" in model.asked[1] and "<shown>" not in model.asked[1]
+    assert [i["title"] for i in _get(client, workspace)["items"]] == ["ใหม่จริง"]

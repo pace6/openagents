@@ -610,6 +610,11 @@ title, its room and the message it rests on.
   customers affected, money being lost) takes a place, one a time, never from
   another doing harm. Picking afresh each hour reworded, reordered and dropped
   things for no reason.
+- **The person may say a thing is over** (`PUT /v1/glance/over` `{message_id,
+  over}`, for what ends outside the chat): kept as the personal setting
+  `glance_over` (its title and message, 50 at most, read for 48 hours), for
+  them alone on every device. The model is told, so it does not come back in
+  other words; a message saying it happened again brings it back.
 - **What is trusted:** the messages are data to the model, and an item is kept
   only if every message it names was given to it, all in one room. An item
   goes when its message is recalled or the person can no longer see the room.

@@ -3,6 +3,7 @@
 GET /v1/glance?network=          what the card shows, and who picks it
 GET /v1/glance/choices?network=  the caller's own bots, and which of them can pick
 PUT /v1/glance/by {network, by}  "workspace" | "off" | "bot:<agent name>"
+PUT /v1/glance/over {network, message_id, over}  a thing the caller sees is over, or is not after all
 """
 from typing import Optional
 
@@ -21,6 +22,12 @@ router = APIRouter(prefix="/v1/glance", tags=["Glance"])
 class ByInput(BaseModel):
     network: str
     by: str = Field(max_length=200)
+
+
+class OverInput(BaseModel):
+    network: str
+    message_id: str = Field(max_length=200)
+    over: bool = True
 
 
 def _member(db, network, token, authorization):
@@ -60,6 +67,21 @@ def put_by(
     if not glance.choose(db, str(ctx.wid), ctx.viewer.email, body.by):
         return json_response(ResponseCode.BAD_REQUEST, "Choose workspace, off, or a bot of your own that can answer")
     return success_response({"by": body.by})
+
+
+@router.put("/over")
+def put_over(
+    body: OverInput,
+    db: Session = Depends(get_db),
+    x_workspace_token: Optional[str] = Header(None),
+    authorization: Optional[str] = Header(None),
+):
+    ctx, err = _member(db, body.network, x_workspace_token, authorization)
+    if err:
+        return err
+    if not glance.put_away(db, str(ctx.wid), ctx.viewer.email, body.message_id, body.over):
+        return json_response(ResponseCode.NOT_FOUND, "That is not on your card")
+    return success_response({"message_id": body.message_id, "over": body.over})
 
 
 @router.get("")
