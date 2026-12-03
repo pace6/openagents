@@ -111,8 +111,8 @@ HTTP(S) link in the text. YouTube, X, TikTok, Spotify and Vimeo use their
 public oEmbed endpoints first. Other pages can advertise a JSON oEmbed
 endpoint in their head. Cards use the oEmbed title, author, provider and
 thumbnail fields, with missing fields filled from Open Graph or the HTML
-title and description. TikTok page requests use `Twitterbot/1.0` to get
-its Open Graph page. Facebook and Instagram skip oEmbed. Provider markup
+title and description. Every link-preview request (page, oEmbed or thumbnail)
+uses `Twitterbot/1.0`, including redirects. Facebook and Instagram skip oEmbed. Provider markup
 is discarded. Page, oEmbed and thumbnail fetches use the same
 public-address checks, IP pinning and redirect validation as the bot fetch
 tool, with separate time and size limits. The card can include a small
