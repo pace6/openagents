@@ -96,6 +96,21 @@ def extension_of(filename: str) -> str:
     return base[dot + 1:].lower()
 
 
+_VIDEO_MIME = {"mp4": "video/mp4", "mov": "video/quicktime", "m4v": "video/mp4",
+               "webm": "video/webm", "mkv": "video/x-matroska", "avi": "video/x-msvideo", "3gp": "video/3gpp"}
+
+
+def video_type(filename: str, content_type: Optional[str]) -> Optional[str]:
+    mime = (content_type or "").lower().split(";", 1)[0].strip()
+    if mime.startswith("video/"):
+        return mime
+    # The download URL is an opaque id. Give native decoders a MIME type when
+    # the uploader supplied only a binary file and its original extension.
+    if mime in ("", "application/octet-stream", "binary/octet-stream"):
+        return _VIDEO_MIME.get(extension_of(filename))
+    return None
+
+
 def kind_for(filename: str, content_type: Optional[str] = None) -> str:
     """Resolve a file to its kind — extension first, content type as fallback."""
     name = filename or ""

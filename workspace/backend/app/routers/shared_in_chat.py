@@ -1,7 +1,7 @@
 """GET /v1/shared-in-chat: pictures and web pages of one chat (services/shared_in_chat.py, Pixel Team #101)."""
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Header, Query
+from fastapi import APIRouter, Depends, Header, Query, Request
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -17,6 +17,7 @@ router = APIRouter(prefix="/v1/shared-in-chat", tags=["Shared in chat"])
 
 @router.get("")
 def get_shared(
+    request: Request,
     network: str,
     kind: str,
     channel: Optional[str] = None,
@@ -33,7 +34,7 @@ def get_shared(
     if not ctx.viewer.is_human or not ctx.viewer.email:
         return json_response(ResponseCode.FORBIDDEN, "Sign in to see what was sent here")
     if kind not in shared_in_chat.KINDS or bool(channel) == bool(person):
-        return json_response(ResponseCode.BAD_REQUEST, "Give kind (picture or web) and one of channel and person")
+        return json_response(ResponseCode.BAD_REQUEST, "Give kind (picture, media or web) and one of channel and person")
     if channel:
         room = db.execute(select(Channel).where(
             Channel.workspace_id == ctx.wid, Channel.name == channel, Channel.status != "deleted")).scalar_one_or_none()
@@ -41,4 +42,5 @@ def get_shared(
             return json_response(ResponseCode.NOT_FOUND, "Thread not found")
     return success_response(shared_in_chat.list_shared(
         db, str(ctx.wid), kind, room=channel, me=ctx.viewer.email, person=(person or "").strip().lower(),
-        before=(int(before.split(":", 1)[0]), before.split(":", 1)[1]) if before else None, limit=limit))
+        before=(int(before.split(":", 1)[0]), before.split(":", 1)[1]) if before else None, limit=limit,
+        viewer=ctx.viewer, host=request.url.netloc))

@@ -10,7 +10,7 @@ FILE_STORAGE_BACKEND=s3     → S3FileStore (production, saves to AWS S3 or,
 
 import os
 from pathlib import Path
-from typing import Protocol
+from typing import BinaryIO, Protocol
 
 
 class FileStore(Protocol):
@@ -22,6 +22,10 @@ class FileStore(Protocol):
 
     def read(self, storage_key: str) -> bytes:
         """Read file data by storage key."""
+        ...
+
+    def open_stream(self, storage_key: str, span: tuple[int, int] | None) -> BinaryIO:
+        """Open at the first requested byte. Caller limits reads to span and closes."""
         ...
 
     def delete(self, storage_key: str) -> None:
@@ -96,6 +100,12 @@ class LocalFileStore:
             raise FileNotFoundError(f"File not found: {storage_key}")
         return path.read_bytes()
 
+    def open_stream(self, storage_key: str, span: tuple[int, int] | None) -> BinaryIO:
+        body = (self.base_dir / storage_key).open("rb")
+        if span:
+            body.seek(span[0])
+        return body
+
     def delete(self, storage_key: str) -> None:
         path = self.base_dir / storage_key
         if path.exists():
@@ -152,6 +162,13 @@ class S3FileStore:
             raise FileNotFoundError(f"File not found: {storage_key}")
         return resp["Body"].read()
 
+    def open_stream(self, storage_key: str, span: tuple[int, int] | None) -> BinaryIO:
+        args = {"Range": f"bytes={span[0]}-{span[1]}"} if span else {}
+        try:
+            return self.s3.get_object(Bucket=self.bucket, Key=storage_key, **args)["Body"]
+        except self.s3.exceptions.NoSuchKey as exc:
+            raise FileNotFoundError(storage_key) from exc
+
     def delete(self, storage_key: str) -> None:
         self.s3.delete_object(Bucket=self.bucket, Key=storage_key)
 
@@ -186,6 +203,12 @@ class FallbackFileStore:
             return self.primary.read(storage_key)
         except FileNotFoundError:
             return self.fallback.read(storage_key)
+
+    def open_stream(self, storage_key: str, span: tuple[int, int] | None) -> BinaryIO:
+        try:
+            return self.primary.open_stream(storage_key, span)
+        except FileNotFoundError:
+            return self.fallback.open_stream(storage_key, span)
 
     def delete(self, storage_key: str) -> None:
         self.primary.delete(storage_key)

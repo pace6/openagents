@@ -122,7 +122,7 @@ The preview is stored on the original message and sent via the live stream.
 
 ## Pictures and pages of a chat
 
-`GET /v1/shared-in-chat?network=&kind=picture|web` with `channel=` (a room the
+`GET /v1/shared-in-chat?network=&kind=picture|media|web` with `channel=` (a room the
 caller may read) or `person=` (their own chat with one person)
 (`app/services/shared_in_chat.py`, Pixel Team #101): what was sent there,
 newest first, each with the message it came in, for the phone app's ในห้องนี้.
@@ -131,7 +131,16 @@ preview's title and picture when there is one. Only chat messages that were
 not taken back. `before` takes the `next` of the page above; one page reads
 3,000 messages at most. Files are still `GET /v1/files`.
 
+`media` includes pictures and videos from attachments and Workspace file links.
+It checks file read access for the current viewer before returning file metadata.
+
 ## Files
+
+Authenticated `GET /v1/files/{id}` accepts a single HTTP byte range after the
+file access check. A valid range returns 206, an unsatisfiable range returns
+416, and a video without a range streams with 200. Local storage seeks to the
+offset and object storage receives the range in its GetObject request. Video
+bytes keep the existing download disposition and are never gzip-transformed.
 
 Uploaded files (and registry artifacts) go through `app/storage.py`. Where
 they are kept is the env's choice:

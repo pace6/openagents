@@ -11,12 +11,14 @@ not here: GET /v1/files lists a room's.
 """
 
 import re
+from urllib.parse import urlsplit
 
 from sqlalchemy import Text, and_, cast, or_, select
+from app.file_types import video_type
 
 from app.services.link_previews import PREVIEW, first_link
 
-KINDS = ("picture", "web")
+KINDS = ("picture", "media", "web")
 BATCH = 300
 # A page of results looks at this many messages at most; `next` says where to go on.
 MAX_READ = 3000
@@ -61,7 +63,45 @@ def _pages(payload: dict, meta: dict) -> list:
     return out
 
 
-def list_shared(db, workspace_id: str, kind: str, *, room=None, me=None, person=None, before=None, limit=60) -> dict:
+_FILE_LINK = re.compile(r'(?:https?://[^\s<>()"\x27]+|(?<![\w/])/(?:v1|[\w-]+)/files/[\w-]+)', re.I)
+
+
+def _media_ids(payload, host):
+    ids = []
+    for a in payload.get("attachments") if isinstance(payload.get("attachments"), list) else []:
+        if isinstance(a, dict):
+            ids.append(a.get("fileId") or a.get("file_id"))
+    for raw in _FILE_LINK.findall(_CODE.sub(" ", str(payload.get("content") or ""))):
+        try:
+            url = urlsplit(raw.rstrip(".,;!?"))
+        except ValueError:
+            continue
+        if url.netloc and url.netloc.lower() != host.lower():
+            continue
+        match = re.fullmatch(r"/(?:v1|[\w-]+)/files/([\w-]+)/?", url.path)
+        if match:
+            ids.append(match[1])
+    return list(dict.fromkeys(i for i in ids if isinstance(i, str)))
+
+
+def _batch_media(db, wid, viewer, host, rows):
+    from app.models import FileRecord
+    from app.services.access_model import file_read_clause
+    by_message = {e.id: _media_ids(e.payload or {}, host) for e in rows}
+    ids = {i for found in by_message.values() for i in found}
+    if not ids:
+        return {}
+    result = {}
+    for f in db.scalars(select(FileRecord).where(FileRecord.workspace_id == wid, FileRecord.id.in_(ids),
+                         FileRecord.status == "active", file_read_clause(db, wid, viewer))):
+        mime = (f.content_type or "").lower()
+        video = video_type(f.filename, mime)
+        if mime.startswith("image/") or video:
+            result[f.id] = {"file_id": f.id, "name": f.filename, "content_type": video or mime}
+    return {k: [result[i] for i in ids if i in result] for k, ids in by_message.items()}
+
+
+def list_shared(db, workspace_id: str, kind: str, *, room=None, me=None, person=None, before=None, limit=60, viewer=None, host="") -> dict:
     """{"items": [...], "next": cursor or None}. `before`: the `next` of the page above."""
     from app.models import EventRecord as E
     from app.services.cloud_agent import speaker_label
@@ -73,18 +113,20 @@ def list_shared(db, workspace_id: str, kind: str, *, room=None, me=None, person=
     needle = "%image/%" if kind == "picture" else "%http%"
     items, read, cursor = [], 0, before
     while True:
-        query = select(E).where(E.network_id == workspace_id, E.type == "workspace.message.posted", where,
-                                cast(E.payload, Text).like(needle))
+        payload_text = cast(E.payload, Text)
+        matches = or_(payload_text.like("%attachments%"), payload_text.like("%/files/%")) if kind == "media" else payload_text.like(needle)
+        query = select(E).where(E.network_id == workspace_id, E.type == "workspace.message.posted", where, matches)
         if cursor:
             # Same millisecond, smaller id: a burst of messages is never cut in two.
             query = query.where(or_(E.timestamp < cursor[0], and_(E.timestamp == cursor[0], E.id < cursor[1])))
         rows = db.execute(query.order_by(E.timestamp.desc(), E.id.desc()).limit(BATCH)).scalars().all()
+        media = _batch_media(db, workspace_id, viewer, host, rows) if kind == "media" else {}
         for e in rows:
             payload, meta = e.payload or {}, e.metadata_ or {}
             cursor = (e.timestamp, e.id)
             if payload.get("message_type", "chat") != "chat" or meta.get("recalled") or meta.get("routing_assignment"):
                 continue
-            found = _pictures(payload) if kind == "picture" else _pages(payload, meta)
+            found = media.get(e.id, []) if kind == "media" else _pictures(payload) if kind == "picture" else _pages(payload, meta)
             items += [{**f, "message_id": e.id, "at": e.timestamp, "source": e.source,
                        "who": speaker_label(e.source or "", payload)} for f in found]
             if len(items) >= limit:

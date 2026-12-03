@@ -26,14 +26,14 @@ from typing import Optional
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, Header, Query, UploadFile
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from app.config import config
 from app.database import get_db
-from app.file_types import FILTER_GROUPS, KIND_GROUPS, kind_for
+from app.file_types import FILTER_GROUPS, KIND_GROUPS, kind_for, video_type
 from app.net_security import OUTBOUND_USER_AGENT
 from app.models import FileRecord, Workspace
 from app.response import ResponseCode, json_response, success_response
@@ -1616,6 +1616,44 @@ def file_info(
 # GET /v1/files/{file_id} — download
 # ---------------------------------------------------------------------------
 
+def _byte_span(value, size):
+    # One range covers the native players' probes, normal reads, and seeks.
+    # Unknown units and multipart ranges may be ignored (full response).
+    if not value or not value.lower().startswith("bytes=") or "," in value:
+        return None
+    match = re.fullmatch(r"bytes=([0-9]*)-([0-9]*)", value, re.I)
+    if not match or not any(match.groups()):
+        raise ValueError
+    left, right = match.groups()
+    start = int(left) if left else max(0, size - int(right))
+    end = min(int(right), size - 1) if left and right else size - 1
+    if start > end:
+        raise ValueError
+    return start, end
+
+
+class _FileStream(StreamingResponse):
+    def __init__(self, body, length, **kwargs):
+        self.body_handle = body
+
+        def chunks():
+            remaining = length
+            while remaining:
+                chunk = body.read(min(256 * 1024, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                yield chunk
+
+        super().__init__(chunks(), **kwargs)
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self.body_handle.close()
+
+
 @router.get("/files/{file_id}")
 def download_file(
     file_id: str,
@@ -1623,7 +1661,9 @@ def download_file(
     access_token: Optional[str] = Query(None, description="Bearer token for <img>/<a> (no headers there); identifies the signed-in person"),
     x_workspace_token: Optional[str] = Header(None),
     authorization: Optional[str] = Header(None),
-    db: Session = Depends(get_db),
+    range_header: Optional[str] = Header(None, alias="Range"),
+    if_range: Optional[str] = Header(None, alias="If-Range"),
+    db: Session = Depends(get_db, scope="function"),
 ):
     """
     Download a file by ID.
@@ -1657,14 +1697,6 @@ def download_file(
     if not can_read_file(db, str(workspace.id), _viewer, record):
         return json_response(ResponseCode.FORBIDDEN, "No access to this file")
 
-    store = get_file_store()
-    try:
-        # This synchronous route runs in FastAPI's bounded worker pool, so
-        # both database authorization and storage reads leave the event loop free.
-        data = store.read(record.storage_key)
-    except FileNotFoundError:
-        return json_response(ResponseCode.NOT_FOUND, "File data not found in storage")
-
     # Only render a narrow allowlist of raster image types inline. SVG (which
     # can carry <script>) and HTML are served as downloads, not inline, so a
     # stored file can't execute script in the workspace origin (stored XSS).
@@ -1688,17 +1720,28 @@ def download_file(
         f"filename*=UTF-8''{encoded}"
     )
 
-    return Response(
-        content=data,
-        media_type=record.content_type,
-        headers={
-            "Content-Disposition": disposition_header,
-            "Content-Length": str(len(data)),
-            # Never let the browser MIME-sniff a download into an executable
-            # type (e.g. sniff a "text/plain" file as HTML).
-            "X-Content-Type-Options": "nosniff",
-        },
-    )
+    headers = {"Content-Disposition": disposition_header, "X-Content-Type-Options": "nosniff",
+               "Accept-Ranges": "bytes"}
+    try:
+        span = _byte_span(range_header if not if_range else None, record.size)
+    except ValueError:
+        return Response(status_code=416, headers={**headers, "Content-Range": f"bytes */{record.size}"})
+    store = get_file_store()
+    try:
+        video = video_type(filename, ct)
+        if range_header or video:
+            length = record.size
+            if span:
+                length = span[1] - span[0] + 1
+                headers["Content-Range"] = f"bytes {span[0]}-{span[1]}/{record.size}"
+            headers["Content-Length"] = str(length)
+            # The app's gzip middleware must preserve offsets and object length.
+            headers["Content-Encoding"] = "identity"
+            return _FileStream(store.open_stream(record.storage_key, span), length,
+                               status_code=206 if span else 200, media_type=video or record.content_type, headers=headers)
+        return Response(content=store.read(record.storage_key), media_type=record.content_type, headers=headers)
+    except FileNotFoundError:
+        return json_response(ResponseCode.NOT_FOUND, "File data not found in storage")
 
 
 # ---------------------------------------------------------------------------
