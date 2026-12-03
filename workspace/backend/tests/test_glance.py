@@ -23,10 +23,9 @@ class FakeRedis:
 
 @pytest.fixture
 def model(monkeypatch):
-    """The feature on for mia, an in-memory Redis, and a model that answers `model.say(text)`."""
+    """The feature on, an in-memory Redis, and a model that answers `model.say(text)`."""
     redis = FakeRedis()
     monkeypatch.setattr(config, "GLANCE_LLM_API_KEY", "test-only")
-    monkeypatch.setattr(config, "GLANCE_EMAILS", "Mia@acme.test")
     monkeypatch.setattr(glance.cache, "_lazy_client", lambda: redis)
     monkeypatch.setattr(glance.cache, "get_bytes", redis.kept.get)
     monkeypatch.setattr(glance.cache, "set_bytes", lambda k, v, ttl: redis.kept.__setitem__(k, v))
@@ -65,16 +64,24 @@ def _room(client, ws, name, by, *said, visibility="public"):
         assert _post(client, ws, channel=name, by=by, content=text).status_code == 200
 
 
-def test_off_without_a_key_or_outside_the_list(client, workspace, people, model, monkeypatch):
+def test_off_without_a_key(client, workspace, people, model, monkeypatch):
     _room(client, workspace, "sales", "adam", "hello")
-    assert _get(client, workspace, "adam")["enabled"] is False
     monkeypatch.setattr(config, "GLANCE_LLM_API_KEY", "")
     assert _get(client, workspace)["enabled"] is False
     assert model.asked == []
 
 
-def test_only_a_member_who_signed_in(client, workspace, people, model, monkeypatch):
-    monkeypatch.setattr(config, "GLANCE_EMAILS", "*")
+def test_each_member_gets_their_own(client, workspace, people, model):
+    _room(client, workspace, "hers", "mia", "only mia reads this", visibility="private")
+    _room(client, workspace, "his", "adam", "only adam reads this", visibility="private")
+    _get(client, workspace)
+    assert [i["room"] for i in _get(client, workspace)["items"]] == ["hers"]
+    _get(client, workspace, "adam")
+    assert [i["room"] for i in _get(client, workspace, "adam")["items"]] == ["his"]
+    assert "only adam" not in model.asked[0] and "only mia" not in model.asked[1]
+
+
+def test_only_a_member_who_signed_in(client, workspace, people, model):
     assert client.get(f"/v1/glance?network={workspace['id']}", headers=_tok(workspace)).status_code == 403
     assert client.get(f"/v1/glance?network={workspace['id']}", headers=_bearer("vic", workspace)).status_code == 403
 

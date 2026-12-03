@@ -17,8 +17,8 @@ item is kept only if every message it names was really in what it was given,
 all in one room. On each read an item whose room the person can no longer see,
 or whose message was taken back, is dropped.
 
-Off unless GLANCE_LLM_API_KEY is set, Redis answers, and the person's address
-is in GLANCE_EMAILS ("*": everyone). It never borrows the routing models' key,
+For every member (founder, 2026-12-03). Off unless GLANCE_LLM_API_KEY is set
+and Redis answers. It never borrows the routing models' key,
 so running out of one budget does not touch the other. No message text, title
 or address is ever logged.
 """
@@ -61,11 +61,8 @@ For each:
 Answer with JSON only: {"items":[{"title":"...","from":["m12"]}]}"""
 
 
-def enabled_for(email) -> bool:
-    if not config.GLANCE_LLM_API_KEY or not email:
-        return False
-    allowed = {e.strip().lower() for e in config.GLANCE_EMAILS.split(",") if e.strip()}
-    return "*" in allowed or email.strip().lower() in allowed
+def enabled() -> bool:
+    return bool(config.GLANCE_LLM_API_KEY)
 
 
 def _key(kind: str, workspace_id: str, email: str) -> str:

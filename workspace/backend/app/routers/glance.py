@@ -25,7 +25,7 @@ def get_glance(
         return err
     if not ctx.viewer.is_human or not ctx.viewer.email or ctx.role not in ("member", "admin", "owner"):
         return json_response(ResponseCode.FORBIDDEN, "Sign in as a workspace member")
-    if not glance.enabled_for(ctx.viewer.email):
+    if not glance.enabled():
         return success_response({"enabled": False, "items": [], "made_at": None, "refreshing": False})
     shown, make = glance.read(db, str(ctx.wid), ctx.viewer)
     if make:

@@ -115,7 +115,6 @@ once every file is checked in the bucket (the Workspace's: 2026-12-01).
 | `DOOR_COOKIE_KEY`, `WORKSPACE_SESSION_SECRET` | Erawan, once, at the first deploy. Nobody sees them. |
 | `ROUTER_LLM_API_KEY`, `MESSAGE_ROUTER_API_KEY` | A person: the team's OpenRouter key (the same value in both). |
 | `GLANCE_LLM_API_KEY` | A person: an OpenRouter key of its own (`pixelteam-glance`, with a monthly limit). Without it สำคัญตอนนี้ is off. |
-| `GLANCE_EMAILS` | A person: who has สำคัญตอนนี้, comma-separated addresses, `*` for everyone. Empty: no one. Kept with the secrets because this repo is public and it holds addresses. |
 | `APNS_KEY`, `APNS_KEY_ID` | A person: the APNs key for `cloud.erawan.pixelteam`. Without them iPhones get no push. |
 | `FIREBASE_CREDENTIALS_JSON` | A person: the FCM service account. Without it Android gets no push. |
 | `ERAWAN_BUILDER_KEY` | A person: the key Erawan Builder and the Workspace share. |
@@ -591,9 +590,8 @@ title, its room and the message it rests on.
   goes when its message is recalled or the person can no longer see the room.
 - **The log** has counts, seconds, tokens and cost (`glance: made …`), never
   text or an address.
-- `{"enabled": false}` for anyone not in `GLANCE_EMAILS`, or without the key.
-  Adding people to the list sends their rooms' messages to the model: the
-  founder's to decide.
+- For every member of every workspace on this server (founder, 2026-12-03);
+  `{"enabled": false}` without the key, which is also how to turn it off.
 
 Tried on 2026-12-03 with made-up rooms: 184 messages, 3,200 tokens in, $0.0004
 to $0.0009 a time.
