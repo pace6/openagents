@@ -749,8 +749,7 @@ def delete_issue_board(
     moved = 0
     for issue in db.scalars(select(Issue).where(Issue.workspace_id == workspace.id, Issue.board_id == board.id)
                             .order_by(Issue.id).with_for_update()):
-        issue.board_id = None
-        issue.kanban_position = None
+        issue.move_to_board(None)
         moved += 1
     db.delete(board)
     db.commit()
@@ -900,6 +899,7 @@ def update_issue(
     authorization: Optional[str] = Header(None),
 ):
     workspace = _access(network, db, x_workspace_token, authorization, write=True)
+    _share_workspace_key(db, workspace.id)
     if "board_id" in body.model_fields_set:
         # A board deletion takes this lock before locking its remaining cards.
         _lock_card_order(db, workspace.id, body.board_id or TEAM_BOARD)
@@ -949,8 +949,7 @@ def update_issue(
         board_id = _board_id(db, workspace, body.board_id)
         if board_id != issue.board_id:
             board_name = db.scalar(select(IssueBoard.name).where(IssueBoard.id == board_id)) if board_id else "Team issues"
-            issue.board_id = board_id
-            issue.kanban_position = None
+            issue.move_to_board(board_id)
             _add_comment(db, issue, actor, f"moved this issue to {board_name}", "activity", author_name=actor_name)
     if body.title is not None:
         issue.title = body.title
@@ -974,11 +973,18 @@ def _change_status(db, workspace, issue, actor, actor_name, status):
         )
         _signal_people(db, workspace, issue, actor, _issue_people(issue), "issue",
                        f"{actor_name} updated {issue.title}", f"{issue.status} → {status}")
-        issue.status = status
-        issue.kanban_position = None
+        issue.set_status(status)
 
 
 _CARD_GAP = 1024
+
+
+def _share_workspace_key(db, workspace_id):
+    # v52 moves lock the workspace FOR UPDATE. During the swap, wait for
+    # those before locking any card. New writes and FK inserts share this key.
+    if db.get_bind().dialect.name == "postgresql":
+        db.execute(select(Workspace.id).where(Workspace.id == workspace_id)
+                   .with_for_update(read=True, key_share=True))
 
 
 def _lock_card_order(db, workspace_id, board):
@@ -999,6 +1005,7 @@ def _card_position():
 def move_card(issue_id: str, body: MoveCardRequest, network: str, db: Session = Depends(get_db),
               x_workspace_token: Optional[str] = Header(None), authorization: Optional[str] = Header(None)):
     workspace = _access(network, db, x_workspace_token, authorization, write=True)
+    _share_workspace_key(db, workspace.id)
     _lock_card_order(db, workspace.id, body.board)
     issue = _issue(db, workspace, issue_id, lock=True)
     if (issue.board_id or TEAM_BOARD) != body.board:
@@ -1279,9 +1286,9 @@ def _continue_issue_work(db, workspace, issue, channel, actor, actor_name, agent
     ), workspace, db, token=workspace.password_hash)
     if sent is None:
         raise HTTPException(502, "Could not deliver the reply to the linked thread")
-    db.refresh(issue)
+    db.refresh(issue, with_for_update=True)
     if issue.status == "open":
-        issue.status = "in_progress"
+        issue.set_status("in_progress")
     db.commit()
     from app.services.cloud_agent import invoke_cloud_agents
     background_tasks.add_task(invoke_cloud_agents, str(workspace.id), {
@@ -1358,9 +1365,9 @@ def _start_issue_work(db, workspace, issue, actor, actor_name, agents, instructi
             502,
             "Thread created, but the request could not be delivered. Open the linked thread to retry.",
         )
-    db.refresh(issue)
+    db.refresh(issue, with_for_update=True)
     if issue.status == "open":
-        issue.status = "in_progress"
+        issue.set_status("in_progress")
     db.commit()
     from app.services.cloud_agent import invoke_cloud_agents
     background_tasks.add_task(invoke_cloud_agents, str(workspace.id), {

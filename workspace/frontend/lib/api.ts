@@ -2093,7 +2093,8 @@ class WorkspaceApi {
   }
 
   async listIssues(input: { kanban?: boolean; activeOnly?: boolean; assignedToMe?: boolean; assignee?: string; status?: IssueStatus; offset?: number; query?: string; board?: string } = {}): Promise<{ issues: WorkspaceIssue[]; next_offset: number | null; next_in_column?: Partial<Record<IssueStatus, string>> }> {
-    return this.request(this.issuePath('', {
+    type Page = { issues: WorkspaceIssue[]; next_offset: number | null; next_in_column?: Partial<Record<IssueStatus, string>> };
+    const params = {
       ...(input.board ? { board: input.board } : {}),
       ...(input.status ? { status: input.status } : {}),
       ...(input.assignedToMe ? { assigned_to_me: 'true' } : {}),
@@ -2102,7 +2103,19 @@ class WorkspaceApi {
       ...(input.kanban ? { kanban: 'true', per_column: 'true' } : {}),
       ...(input.query ? { q: input.query } : {}),
       offset: String(input.offset ?? 0),
-    }));
+    };
+    const page = await this.request<Page>(this.issuePath('', params));
+    if (!input.kanban || page.next_in_column !== undefined) return page;
+    // v52 ignores per_column during a rolling swap. A status-filtered page
+    // works on both versions; one extra card supplies its insertion anchor.
+    const lanes: IssueStatus[] = input.status ? [input.status] : ['open', 'in_progress', 'paused', 'verifying', 'closed'];
+    const pages = await Promise.all(lanes.map(status => this.request<Page>(this.issuePath('', {
+      ...params, per_column: 'false', status, limit: '101',
+    }))));
+    const next: Partial<Record<IssueStatus, string>> = {};
+    pages.forEach((p, i) => { if (p.issues[100]) next[lanes[i]] = p.issues[100].id; });
+    return { issues: pages.flatMap(p => p.issues.slice(0, 100)), next_in_column: next,
+      next_offset: Object.keys(next).length ? (input.offset ?? 0) + 100 : null };
   }
 
   async listIssueBoards(): Promise<IssueBoard[]> {

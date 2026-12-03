@@ -25,6 +25,7 @@ Founder, 2026-11-27: "ทำ 1", every kind of bot opens issues.
 """
 
 import time
+import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -239,9 +240,31 @@ def update_issue(db, workspace_id: str, agent_name: str, args: dict, asker: str 
     """
     from fastapi import HTTPException
 
-    from app.routers.issues import _add_comment, _issue_people, _resolve_assignee, _signal_people, _snippet_of
+    from app.routers.issues import (
+        TEAM_BOARD, _add_comment, _change_status, _lock_card_order, _resolve_assignee,
+        _share_workspace_key, _signal_people, _snippet_of,
+    )
 
     wid = str(workspace_id)
+    board_name = args.get("board").strip() if isinstance(args.get("board"), str) else ""
+    _share_workspace_key(db, wid)
+    board_id, board_label, create_board = None, TEAM_NAME, False
+    if board_name:
+        if board_name.casefold() not in (TEAM_NAME.casefold(), "team"):
+            board = next((b for b in _boards(db, wid) if b.name.casefold() == board_name.casefold()), None)
+            if board is None and args.get("create_board") is not True:
+                return _text(f'No board is named "{board_name}". List the boards, or call again with create_board true.', error=True)
+            create_board = board is None
+            board_id, board_label = (str(uuid.uuid4()), board_name[:120]) if create_board else (board.id, board.name)
+        _lock_card_order(db, wid, board_id or TEAM_BOARD)
+        if board_id and not create_board:
+            # The name was resolved before waiting. Re-read the destination and
+            # hold its FK key before locking the issue, including with v52 deletes.
+            board_label = db.scalar(select(IssueBoard.name).where(
+                IssueBoard.workspace_id == wid, IssueBoard.id == board_id
+            ).with_for_update(read=True, key_share=True))
+            if board_label is None:
+                return _text(f'The board "{board_name}" was deleted. List the boards again.', error=True)
     issue, error = _numbered(db, wid, args, lock=True)
     if issue is None:
         return error
@@ -271,23 +294,14 @@ def update_issue(db, workspace_id: str, agent_name: str, args: dict, asker: str 
             if not new_assignee:
                 return _text(f'"{wanted}" is not a person of this team. Use "asker", a team member\'s email, or "none".', error=True)
 
-    board_name = args.get("board").strip() if isinstance(args.get("board"), str) else ""
     if board_name:
-        if board_name.casefold() in (TEAM_NAME.casefold(), "team"):
-            board_id, board_label = None, TEAM_NAME
-        else:
-            board = next((b for b in _boards(db, wid) if b.name.casefold() == board_name.casefold()), None)
-            if board is None:
-                if args.get("create_board") is not True:
-                    return _text(f'No board is named "{board_name}". List the boards, or call again with create_board true.', error=True)
-                owner = _owner_of(db, wid, agent_name)
-                board = IssueBoard(workspace_id=wid, name=board_name[:120],
-                                   created_by=f"human:{owner}" if owner else actor)
-                db.add(board)
-                db.flush()
-            board_id, board_label = board.id, board.name
+        if create_board:
+            owner = _owner_of(db, wid, agent_name)
+            db.add(IssueBoard(id=board_id, workspace_id=wid, name=board_label,
+                              created_by=f"human:{owner}" if owner else actor))
+            db.flush()
         if board_id != issue.board_id:
-            issue.board_id = board_id
+            issue.move_to_board(board_id)
             _add_comment(db, issue, actor, f"moved this issue to {board_label}", "activity", author_name=shown)
             changed.append(f'moved to "{board_label}"')
 
@@ -316,11 +330,8 @@ def update_issue(db, workspace_id: str, agent_name: str, args: dict, asker: str 
         changed.append("description rewritten")
 
     if status and status != issue.status:
-        _add_comment(db, issue, actor, f"{issue.status} → {status}", "status", author_name=shown)
-        _signal_people(db, workspace, issue, actor, _issue_people(issue), "issue",
-                       f"{shown} updated {issue.title}", f"{issue.status} → {status}")
         changed.append(f"{issue.status} → {status}")
-        issue.status = status
+        _change_status(db, workspace, issue, actor, shown, status)
 
     if not changed:
         db.rollback()

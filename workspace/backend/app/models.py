@@ -1038,6 +1038,17 @@ class IssueBoard(Base):
 class Issue(Base):
     """A durable team discussion; creating one never starts agent work."""
     __tablename__ = "issues"
+
+    def set_status(self, status):
+        if self.status != status:
+            self.status = status
+            self.kanban_position = None
+
+    def move_to_board(self, board_id):
+        if self.board_id != board_id:
+            self.board_id = board_id
+            self.kanban_position = None
+
     kanban_position = Column(BigInteger, nullable=True)
     # NULL = the default "Team issues" board.
     board_id = Column(Text, ForeignKey("issue_boards.id", ondelete="SET NULL"), nullable=True, index=False)

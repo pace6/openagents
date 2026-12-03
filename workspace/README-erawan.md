@@ -78,6 +78,21 @@ open cards. Without a live connection a visible board checks its issue count
 and last update time every five seconds. It reloads cards when those change
 and every two minutes to catch missed changes. Hidden boards refresh on return.
 
+During the upgrade from v52, clients may briefly reach either backend.
+An older node has no board-version endpoint and returns a global Kanban page.
+The client can still read the cards and uses status-filtered requests to
+reconstruct the per-column page on that node. New drag and edit transactions
+take a shared workspace key before card locks to interoperate with v52's
+exclusive workspace lock. The per-board advisory lock orders new drags.
+
+This web component has no disk. With sufficient memory quota, Erawan can
+surge one new pod and keep the old pod until the new one is Ready. The old
+pod then has a three-second preStop for routing changes. This delay is not
+a measurement of the time both pods serve requests. With insufficient
+headroom Erawan stops the old one first. See the platform's
+[`_rollout_strategy`](https://github.com/pace6/erawan/blob/e2e51209d586280432e853c85b94852ad5c42ad2/erawan/src/erawan/k8s_engine.py#L634)
+and [preStop](https://github.com/pace6/erawan/blob/e2e51209d586280432e853c85b94852ad5c42ad2/erawan/src/erawan/k8s_engine.py#L545-L558).
+
 ## Reactions
 
 `/v1/reactions/catalog` serves the Unicode emoji list used by the web and

@@ -890,6 +890,32 @@ it.each([[150, 'three'], [220, 'next-page']])('drops at pointer y=%s relative to
   await act(async () => { fire(host.querySelector<HTMLElement>('[data-card="drag"]')!, 'dragstart'); });
   await act(async () => { fire(cards[0].parentElement!, 'drop'); });
   expect(mocks.api.moveIssueCard).toHaveBeenCalledWith('drag', expect.objectContaining({status:'open', before:expected}));
+  if (expected === 'next-page') {
+    mocks.api.listIssues.mockImplementation(({ offset }) => Promise.resolve(offset === 100
+      ? { issues: [{ ...issue, id: 'drag', status: 'open' }], next_offset: null, next_in_column: {} }
+      : { issues: [{ ...issue, id: 'one', status: 'open' }], next_offset: 100, next_in_column: { open: 'drag' } }));
+  }
+  await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+  const offsets = mocks.api.listIssues.mock.calls.map(([args]) => args.offset);
+  expect(offsets.includes(100)).toBe(expected === 'next-page');
+  if (expected === 'next-page') expect(host.querySelector('[data-status="open"] [data-card="drag"]')).toBeTruthy();
+});
+
+it('skips a same-column drop into the existing slot', async () => {
+  mocks.api.listIssues.mockResolvedValue({ issues: ['one', 'two', 'three'].map(id => ({ ...issue, id, can_drag: true })),
+    next_offset: null, next_in_column: {} });
+  await act(async () => root.render(createElement(IssuesView)));
+  await click(host.querySelector('button[aria-label="Board view"]')!);
+  await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+  const lane = host.querySelector<HTMLElement>('[data-status="open"]')!;
+  const cards = [...lane.querySelectorAll<HTMLElement>('[data-card]')];
+  cards.forEach((el, i) => { el.getBoundingClientRect = () => new DOMRect(0, i * 72, 200, 60); });
+  const fire = (el: HTMLElement, type: string) => el.dispatchEvent(Object.assign(
+    new MouseEvent(type, { bubbles: true, cancelable: true, clientY: 140 }), {dataTransfer: {setData: vi.fn()}}));
+  await act(async () => { fire(cards[1], 'dragstart'); });
+  await act(async () => { fire(lane, 'drop'); });
+  expect(mocks.api.moveIssueCard).not.toHaveBeenCalled();
+  expect([...lane.querySelectorAll<HTMLElement>('[data-card]')].map(el => el.dataset.card)).toEqual(['one','two','three']);
 });
 
 it('reloads a live board on issues wakes and resync without a periodic full read', async () => {
@@ -929,6 +955,20 @@ it('polls only the board version when unchanged and suspends reads in a hidden t
     await act(async () => { document.dispatchEvent(new Event('visibilitychange')); await vi.advanceTimersByTimeAsync(150); });
     expect(mocks.api.listIssues).toHaveBeenCalledTimes(2);
   } finally { hidden.mockRestore(); }
+});
+
+it('keeps the board usable if a v52 node returns 404 for its version', async () => {
+  mocks.api.boardVersion.mockRejectedValue(new Error('404 Issue not found'));
+  await act(async () => root.render(createElement(IssuesView)));
+  await click(host.querySelector('button[aria-label="Board view"]')!);
+  await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+  expect(host.querySelector('[data-status="open"] [data-card="issue-1"]')).toBeTruthy();
+  mocks.api.listIssues.mockClear();
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+  expect(mocks.api.listIssues).not.toHaveBeenCalled();
+  mocks.api.boardVersion.mockResolvedValue('new-node');
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+  expect(mocks.api.listIssues).toHaveBeenCalledOnce();
 });
 
 it.each(['Investigate the screenshots', ''])('invites an agent and posts its mention with optional instructions: %s', async instruction => {
