@@ -76,7 +76,7 @@ def _media_ids(payload, host):
             url = urlsplit(raw.rstrip(".,;!?"))
         except ValueError:
             continue
-        if url.netloc and url.netloc.lower() != host.lower():
+        if url.netloc and url.netloc.lower() not in {host.lower(), "team.erawan.cloud", "pixelteam-workspace.erawan.app", "pace6.erawan.cloud"}:
             continue
         match = re.fullmatch(r"/(?:v1|[\w-]+)/files/([\w-]+)/?", url.path)
         if match:

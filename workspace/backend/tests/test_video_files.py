@@ -1,5 +1,6 @@
 """Authenticated progressive downloads and the media tab used by the phone player."""
 from io import BytesIO
+import asyncio
 from unittest.mock import Mock
 
 import pytest
@@ -35,7 +36,7 @@ def test_probe_seek_and_suffix(client, clip, r, first, last):
     assert resp.status_code == 206 and resp.content == data[first:last + 1]
     assert resp.headers["content-range"] == f"bytes {first}-{last}/{len(data)}"
     assert resp.headers["content-length"] == str(last - first + 1)
-    assert resp.headers["content-encoding"] == "identity"
+    assert "content-encoding" not in resp.headers
     assert resp.headers["accept-ranges"] == "bytes" and resp.headers["content-type"] == "video/mp4"
     assert resp.headers["x-content-type-options"] == "nosniff"
     assert resp.headers["content-disposition"].startswith("attachment;")
@@ -44,11 +45,12 @@ def test_probe_seek_and_suffix(client, clip, r, first, last):
 def test_stream_full_and_invalid_then_check_access_first(client, clip, monkeypatch):
     fid, data, store = clip
     path = f"/v1/files/{fid}"
-    for headers in ({}, {"Range": "bytes=0-1", "If-Range": '"stale"'}):
+    for headers in ({}, {"Range": "bytes=0-1", "If-Range": '"stale"'},
+                    {"Range": "bytes=8-2"}, {"Range": "bytes=abc"}, {"Range": "bytes= 0-1"}):
         response = client.get(path, headers={**_bearer("mia"), **headers})
         assert response.status_code == 200 and response.content == data
     monkeypatch.setattr(store, "open_stream", lambda *a: pytest.fail("storage touched"))
-    for value in ("bytes=9999999-", "bytes=8-2", "bytes=-0"):
+    for value in ("bytes=9999999-", "bytes=-0"):
         response = client.get(path, headers={**_bearer("mia"), "Range": value})
         assert response.status_code == 416 and response.headers["content-range"] == f"bytes */{len(data)}"
     for headers in ({}, _bearer("vic")):
@@ -95,3 +97,83 @@ def test_media_includes_readable_links_and_attachments_in_rooms_and_dms(client, 
         response = _get(client, workspace, kind="media", **query)
         assert [i["file_id"] for i in response.json()["data"]["items"]] == expected
     assert _get(client, workspace, "vic", kind="media", person="adam@acme.test").json()["data"]["items"] == []
+
+
+def test_private_channel_trashed_and_proxy_aliases(client, db, workspace, people):
+    _create_thread(client, workspace, name="private", by="adam")
+    assert _get(client, workspace, kind="media", channel="private").status_code == 404
+    gone = _add(db, workspace, "gone.mp4", "adam", "private", "video/mp4")
+    db.get(FileRecord, gone).status = "deleted"
+    db.commit()
+    live = _add(db, workspace, "keep.mp4", "adam", "private", "video/mp4")
+    for n, host in enumerate(("team.erawan.cloud", "pixelteam-workspace.erawan.app", "pace6.erawan.cloud")):
+        _say(db, workspace, n, "channel/private", f"https://{host}/v1/files/{live} /v1/files/{gone}")
+    rows = _get(client, workspace, "adam", kind="media", channel="private").json()["data"]["items"]
+    assert [r["file_id"] for r in rows] == [live] * 3
+
+
+def test_html_range_remains_an_attachment_and_short_object_is_rejected(client, clip, db):
+    fid, data, _ = clip
+    row = db.get(FileRecord, fid)
+    row.content_type = "text/html"
+    row.filename = "document.html"
+    db.commit()
+    def request():
+        return client.get(f"/v1/files/{fid}", headers={**_bearer("mia"), "Range": "bytes=0-1"})
+    r = request()
+    assert r.status_code == 206 and r.content == data[:2]
+    assert r.headers["content-type"].startswith("text/html") and r.headers["content-disposition"].startswith("attachment;")
+    row.size += 100
+    db.commit()
+    assert request().status_code == 500
+
+
+def test_s3_download_disconnect_closes_upstream_body(client, clip, monkeypatch):
+    fid, data, _ = clip
+    body = BytesIO(data)
+    s3 = object.__new__(S3FileStore)
+    s3.s3, s3.bucket = Mock(), "video"
+    s3.s3.get_object.return_value = {"Body": body, "ContentRange": f"bytes 0-{len(data)-1}/{len(data)}"}
+    monkeypatch.setattr(files, "get_file_store", lambda: s3)
+    async def run():
+        delivered = asyncio.Event()
+        async def receive():
+            await delivered.wait()
+            return {"type": "http.disconnect"}
+        async def send(event):
+            if event["type"] == "http.response.start":
+                assert event["status"] == 206
+            elif event.get("body"):
+                assert len(event["body"]) < len(data)
+                delivered.set()
+                await asyncio.Event().wait()
+        await asyncio.wait_for(client.app({"type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "method": "GET", "scheme": "http", "http_version": "1.1", "server": ("testserver", 80),
+            "client": ("test", 123), "root_path": "", "path": f"/v1/files/{fid}", "query_string": b"",
+            "headers": [(b"authorization", b"Bearer mia"), (b"range", b"bytes=0-")]}, receive, send), 5)
+        assert delivered.is_set()
+    asyncio.run(run())
+    assert s3.s3.get_object.call_count == 1
+    args = s3.s3.get_object.call_args.kwargs
+    assert args["Range"] == f"bytes=0-{len(data)-1}" and args["Key"].endswith(f"/{fid}/clip.mp4")
+    assert body.closed
+
+
+def test_posters_are_authorized_before_storage_and_use_a_bounded_prefix(client, clip, monkeypatch):
+    from app.services import video_poster
+    fid, data, store = clip
+    saved = {}
+    monkeypatch.setattr(video_poster.cache, "get_bytes", saved.get)
+    monkeypatch.setattr(video_poster.cache, "set_bytes", lambda k, v, ttl: saved.update({k: v}))
+    decode = Mock(return_value=Mock(stdout=b"\xff\xd8test"))
+    monkeypatch.setattr(video_poster.subprocess, "run", decode)
+    stream = Mock(wraps=store.open_stream)
+    monkeypatch.setattr(store, "open_stream", stream)
+    path = f"/v1/files/{fid}/poster"
+    assert client.get(path, headers=_bearer("vic")).status_code == 403
+    assert not stream.called
+    for _ in range(2):
+        assert client.get(path, headers=_bearer("mia")).json()["data"]["image"].startswith("data:image/jpeg;base64,")
+    assert stream.call_count == decode.call_count == 1
+    assert stream.call_args.args[1:] == ((0, video_poster.PREFIX-1), len(data))
+    assert client.get(path, headers=_bearer("vic")).status_code == 403

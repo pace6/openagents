@@ -13,6 +13,10 @@ from pathlib import Path
 from typing import BinaryIO, Protocol
 
 
+class StoredSizeMismatch(OSError):
+    """The object cannot supply the representation described by its record."""
+
+
 class FileStore(Protocol):
     """Protocol for file blob storage."""
 
@@ -24,7 +28,7 @@ class FileStore(Protocol):
         """Read file data by storage key."""
         ...
 
-    def open_stream(self, storage_key: str, span: tuple[int, int] | None) -> BinaryIO:
+    def open_stream(self, storage_key: str, span: tuple[int, int] | None, expected_size: int | None = None) -> BinaryIO:
         """Open at the first requested byte. Caller limits reads to span and closes."""
         ...
 
@@ -100,8 +104,11 @@ class LocalFileStore:
             raise FileNotFoundError(f"File not found: {storage_key}")
         return path.read_bytes()
 
-    def open_stream(self, storage_key: str, span: tuple[int, int] | None) -> BinaryIO:
+    def open_stream(self, storage_key: str, span: tuple[int, int] | None, expected_size: int | None = None) -> BinaryIO:
         body = (self.base_dir / storage_key).open("rb")
+        if expected_size is not None and os.fstat(body.fileno()).st_size != expected_size:
+            body.close()
+            raise StoredSizeMismatch(storage_key)
         if span:
             body.seek(span[0])
         return body
@@ -162,12 +169,24 @@ class S3FileStore:
             raise FileNotFoundError(f"File not found: {storage_key}")
         return resp["Body"].read()
 
-    def open_stream(self, storage_key: str, span: tuple[int, int] | None) -> BinaryIO:
+    def open_stream(self, storage_key: str, span: tuple[int, int] | None, expected_size: int | None = None) -> BinaryIO:
         args = {"Range": f"bytes={span[0]}-{span[1]}"} if span else {}
+        from botocore.exceptions import ClientError
         try:
-            return self.s3.get_object(Bucket=self.bucket, Key=storage_key, **args)["Body"]
+            obj = self.s3.get_object(Bucket=self.bucket, Key=storage_key, **args)
         except self.s3.exceptions.NoSuchKey as exc:
             raise FileNotFoundError(storage_key) from exc
+        except ClientError as exc:
+            if span and expected_size is not None and exc.response.get("Error", {}).get("Code") == "InvalidRange":
+                raise StoredSizeMismatch(storage_key) from exc
+            raise
+        if expected_size is not None:
+            complete = (obj.get("ContentRange") == f"bytes {span[0]}-{span[1]}/{expected_size}" if span
+                        else obj["ContentLength"] == expected_size)
+            if not complete:
+                obj["Body"].close()
+                raise StoredSizeMismatch(storage_key)
+        return obj["Body"]
 
     def delete(self, storage_key: str) -> None:
         self.s3.delete_object(Bucket=self.bucket, Key=storage_key)
@@ -204,11 +223,11 @@ class FallbackFileStore:
         except FileNotFoundError:
             return self.fallback.read(storage_key)
 
-    def open_stream(self, storage_key: str, span: tuple[int, int] | None) -> BinaryIO:
+    def open_stream(self, storage_key: str, span: tuple[int, int] | None, expected_size: int | None = None) -> BinaryIO:
         try:
-            return self.primary.open_stream(storage_key, span)
+            return self.primary.open_stream(storage_key, span, expected_size)
         except FileNotFoundError:
-            return self.fallback.open_stream(storage_key, span)
+            return self.fallback.open_stream(storage_key, span, expected_size)
 
     def delete(self, storage_key: str) -> None:
         self.primary.delete(storage_key)

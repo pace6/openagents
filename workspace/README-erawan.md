@@ -142,6 +142,12 @@ file access check. A valid range returns 206, an unsatisfiable range returns
 offset and object storage receives the range in its GetObject request. Video
 bytes keep the existing download disposition and are never gzip-transformed.
 
+`GET /v1/files/{id}/poster` checks the same active-file read permission as
+file info before consulting its cache. It returns a small JPEG data URI, or
+null when a frame cannot be decoded from the first 256 KiB. The image ships
+FFmpeg for this operation; two decoders per worker can run for up to three
+seconds each. Redis keeps the result for ten minutes.
+
 Uploaded files (and registry artifacts) go through `app/storage.py`. Where
 they are kept is the env's choice:
 

@@ -68,7 +68,7 @@ from app.services.files_write import (
 from app.services.visibility import resolve_viewer
 from app.services.personal_files import default_file_folder
 from app.services.public_shares import revoke_file_links
-from app.storage import get_file_store
+from app.storage import StoredSizeMismatch, get_file_store
 from openagents.core.onm_events import Event
 
 logger = logging.getLogger(__name__)
@@ -1574,14 +1574,7 @@ async def update_file_content(
     })
 
 
-@router.get("/files/{file_id}/info")
-def file_info(
-    file_id: str,
-    x_workspace_token: Optional[str] = Header(None),
-    authorization: Optional[str] = Header(None),
-    db: Session = Depends(get_db),
-):
-    """Get file metadata without downloading content."""
+def _readable_active_file(file_id, x_workspace_token, authorization, db):
     record = db.execute(
         select(FileRecord).where(FileRecord.id == file_id)
     ).scalar_one_or_none()
@@ -1600,6 +1593,31 @@ def file_info(
     if not can_read_file(db, str(workspace.id), _viewer, record):
         return json_response(ResponseCode.FORBIDDEN, "No access to this file")
 
+    return record, workspace, _viewer
+
+
+@router.get("/files/{file_id}/poster")
+def file_poster(file_id: str, x_workspace_token: Optional[str] = Header(None),
+                authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    from app.services.video_poster import poster
+    result = _readable_active_file(file_id, x_workspace_token, authorization, db)
+    if isinstance(result, Response):
+        return result
+    record, _, _ = result
+    if not video_type(record.filename, record.content_type):
+        return success_response({"image": None})
+    key, size = record.storage_key, record.size
+    db.close()
+    return success_response({"image": poster(get_file_store(), file_id, key, size)})
+
+
+@router.get("/files/{file_id}/info")
+def file_info(file_id: str, x_workspace_token: Optional[str] = Header(None),
+              authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    result = _readable_active_file(file_id, x_workspace_token, authorization, db)
+    if isinstance(result, Response):
+        return result
+    record, workspace, _viewer = result
     return success_response({
         "id": record.id,
         "filename": record.filename,
@@ -1623,8 +1641,10 @@ def _byte_span(value, size):
         return None
     match = re.fullmatch(r"bytes=([0-9]*)-([0-9]*)", value, re.I)
     if not match or not any(match.groups()):
-        raise ValueError
+        return None
     left, right = match.groups()
+    if left and right and int(right) < int(left):
+        return None
     start = int(left) if left else max(0, size - int(right))
     end = min(int(right), size - 1) if left and right else size - 1
     if start > end:
@@ -1641,7 +1661,7 @@ class _FileStream(StreamingResponse):
             while remaining:
                 chunk = body.read(min(256 * 1024, remaining))
                 if not chunk:
-                    break
+                    raise OSError("Stored file ended before its declared length")
                 remaining -= len(chunk)
                 yield chunk
 
@@ -1735,11 +1755,11 @@ def download_file(
                 length = span[1] - span[0] + 1
                 headers["Content-Range"] = f"bytes {span[0]}-{span[1]}/{record.size}"
             headers["Content-Length"] = str(length)
-            # The app's gzip middleware must preserve offsets and object length.
-            headers["Content-Encoding"] = "identity"
-            return _FileStream(store.open_stream(record.storage_key, span), length,
+            return _FileStream(store.open_stream(record.storage_key, span, record.size), length,
                                status_code=206 if span else 200, media_type=video or record.content_type, headers=headers)
         return Response(content=store.read(record.storage_key), media_type=record.content_type, headers=headers)
+    except StoredSizeMismatch:
+        return json_response(ResponseCode.INTERNAL_ERROR, "Stored file size does not match its record")
     except FileNotFoundError:
         return json_response(ResponseCode.NOT_FOUND, "File data not found in storage")
 
