@@ -157,7 +157,13 @@ is killed at that same deadline. Each worker admits at most two different
 files and one job per requester. Successes are cached for ten minutes,
 unsupported media for 24 hours and transient faults for one minute. Without
 Redis each worker retains up to 32 JPEGs (4 MiB) and 512 negative entries.
-New video uploads have new file IDs and storage keys, even if their sizes match.
+Slot ownership follows the authenticated user ID, paired node ID, or shared
+workspace credential; a caller-supplied agent name cannot create another slot.
+When a slot is occupied the endpoint responds with HTTP 429 and Retry-After.
+A successful response with a null image means there is no poster.
+The cache key includes the SHA-256 written on an in-place edit, including
+when a video is renamed to markdown, edited and renamed back. Migration
+`e108` adds a nullable digest without backfilling existing files.
 
 The deployment script stamps the build context afresh before each Workspace
 deploy. This invalidates the Debian package layer even for the same commit.

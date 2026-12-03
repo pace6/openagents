@@ -66,7 +66,38 @@ def write_sample(store, key, size, out):
     return True
 
 
+class SignedObject:
+    """Read ranges of one pre-authorized object. Never follow redirects."""
+    def __init__(self, url, fallback):
+        from http.client import HTTPConnection, HTTPSConnection
+        from urllib.parse import urlsplit
+        import os
+        import ssl
+        u = urlsplit(url)
+        if u.scheme == "https":
+            self.conn = HTTPSConnection(u.hostname, u.port, context=ssl.create_default_context(cafile=os.getenv("AWS_CA_BUNDLE") or None))
+        elif u.scheme == "http":
+            self.conn = HTTPConnection(u.hostname, u.port)
+        else:
+            raise ValueError("unsupported storage scheme")
+        self.target = u.path + "?" + u.query
+        self.fallback = fallback
+
+    def open_stream(self, key, span, size):
+        start, end = span
+        self.conn.request("GET", self.target, headers={"Range": f"bytes={start}-{end}"})
+        resp = self.conn.getresponse()
+        if resp.status == 206 and resp.getheader("Content-Range") == f"bytes {start}-{end}/{size}":
+            return resp
+        resp.close()
+        self.conn.close()
+        if resp.status == 404 and self.fallback is not None:
+            return self.fallback.open_stream(key, span, size)
+        raise OSError("object storage did not serve the requested range")
+
+
 if __name__ == "__main__":
-    root, key, size = json.load(sys.stdin)
-    store = LocalFileStore(root) if root is not None else get_file_store()
+    root, key, size, url = json.load(sys.stdin)
+    local = LocalFileStore(root) if root is not None else None
+    store = SignedObject(url, local) if url else local or get_file_store()
     sys.exit(0 if write_sample(store, key, size, sys.stdout.buffer) else 3)

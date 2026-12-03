@@ -688,6 +688,7 @@ class FileRecord(Base):
     content_type = Column(Text, nullable=False, default="application/octet-stream")
     size = Column(Integer, nullable=False)
     storage_key = Column(Text, nullable=False)
+    content_sha256 = Column(Text, nullable=True)  # set on in-place byte edits
     uploaded_by = Column(Text, nullable=False)        # "human:user" or "openagents:agent-name"
     channel_name = Column(Text, nullable=True)         # optional channel context
     status = Column(Text, nullable=False, default="active")  # active | deleted

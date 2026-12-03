@@ -82,8 +82,10 @@ def test_one_requester_cannot_take_both_slots_even_with_different_files(tmp_path
         first = pool.submit(vp.poster, store, str(tmp_path), key, 6, "mia")
         try:
             assert started.wait(3)
-            assert vp.poster(store, str(tmp_path), key, 6, "bob") is None
-            assert vp.poster(store, "other-file", key, 6, "mia") is None
+            with pytest.raises(vp.PosterBusy):
+                vp.poster(store, str(tmp_path), key, 6, "bob")
+            with pytest.raises(vp.PosterBusy):
+                vp.poster(store, "other-file", key, 6, "mia")
             assert vp.poster(store, "other-file", key, 6, "bob")
         finally:
             release.set()
@@ -167,3 +169,46 @@ def test_truncated_source_in_real_sampler_is_transient(tmp_path, monkeypatch):
     monkeypatch.setattr(vp.cache, "set_bytes", saved)
     assert vp.poster(store, str(tmp_path), key, 900, "mia") is None
     assert saved.call_args.args[1:] == (b"", 60)
+
+
+def test_presigned_sampler_checks_range_and_only_falls_back_on_missing_object(tmp_path):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+    import time
+    from app.storage import S3FileStore, FallbackFileStore
+    class Fixture(BaseHTTPRequestHandler):
+        mode = "ok"
+        def do_GET(self):
+            from urllib.parse import urlsplit
+            assert urlsplit(self.path).query
+            assert self.headers["Range"] == "bytes=0-2"
+            if self.mode == "missing":
+                self.send_response(404); self.end_headers(); return
+            self.send_response(206)
+            self.send_header("Content-Range", "bytes 0-2/3" if self.mode == "ok" else "bytes 0-2/9")
+            self.send_header("Content-Length", "3")
+            self.end_headers()
+            self.wfile.write(b"obj")
+        def log_message(self, *_):
+            pass
+    with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as srv:
+        thread = Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        local = LocalFileStore(tmp_path)
+        key = local.save("w", "f", "v", b"loc")
+        s3 = S3FileStore("fixture", endpoint=f"http://127.0.0.1:{srv.server_port}", access_key="fixture", secret_key="fixture")
+        store = FallbackFileStore(s3, local)
+        try:
+            for mode, expected in (("ok", b"obj"), ("missing", b"loc"), ("wrong-size", None)):
+                Fixture.mode = mode
+                with (tmp_path / "sample").open("w+b") as out:
+                    if expected is None:
+                        with pytest.raises(OSError):
+                            vp._sample(store, key, 3, out, time.monotonic() + 4)
+                    else:
+                        assert vp._sample(store, key, 3, out, time.monotonic() + 4)
+                        out.seek(0)
+                        assert out.read() == expected
+        finally:
+            srv.shutdown()
+            thread.join(2)

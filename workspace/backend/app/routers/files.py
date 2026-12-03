@@ -35,7 +35,7 @@ from app.config import config
 from app.database import get_db
 from app.file_types import FILTER_GROUPS, KIND_GROUPS, kind_for, video_type
 from app.net_security import OUTBOUND_USER_AGENT
-from app.models import FileRecord, Workspace
+from app.models import FileRecord, Node, User, Workspace
 from app.response import ResponseCode, json_response, success_response
 from app.routers.network import (
     _emit_event,
@@ -1545,6 +1545,7 @@ async def update_file_content(
         return json_response(ResponseCode.BAD_REQUEST, str(exc))
     record.storage_key = storage_key
     record.size = len(data)
+    record.content_sha256 = hashlib.sha256(data).hexdigest()
 
     db.commit()
 
@@ -1569,7 +1570,7 @@ async def update_file_content(
         "uploaded_by": record.uploaded_by,
         "channel_name": record.channel_name,
         "created_at": record.created_at.isoformat() if record.created_at else None,
-        "sha256": hashlib.sha256(data).hexdigest(),
+        "sha256": record.content_sha256,
         **_access_meta(db, workspace.id, _viewer, record),
     })
 
@@ -1599,17 +1600,31 @@ def _readable_active_file(file_id, x_workspace_token, authorization, db):
 @router.get("/files/{file_id}/poster")
 def file_poster(file_id: str, x_workspace_token: Optional[str] = Header(None),
                 authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
-    from app.services.video_poster import poster
+    from app.services.video_poster import PosterBusy, poster
     result = _readable_active_file(file_id, x_workspace_token, authorization, db)
     if isinstance(result, Response):
         return result
     record, workspace, viewer = result
     if not video_type(record.filename, record.content_type):
         return success_response({"image": None})
-    key, size = record.storage_key, record.size
-    requester = (str(workspace.id), viewer.kind, viewer.email or viewer.agent_name)
+    key, size, digest = record.storage_key, record.size, record.content_sha256
+    # The file ACL uses the viewer. Slot ownership uses the verified credential:
+    # a workspace or device token holder may choose its X-Agent-Name header.
+    if viewer.is_human and viewer.email:
+        requester = ("user", db.scalars(select(User.id).where(User.email == viewer.email)).one())
+    elif x_workspace_token and x_workspace_token != workspace.password_hash and (node_id := db.scalar(
+            select(Node.id).where(Node.workspace_id == workspace.id, Node.token == x_workspace_token,
+                                  Node.scope_channel.is_(None)))):
+        requester = ("node", node_id)
+    else:
+        requester = ("workspace", str(workspace.id))
     db.close()
-    return success_response({"image": poster(get_file_store(), file_id, key, size, requester)})
+    try:
+        return success_response({"image": poster(get_file_store(), file_id, key, size, requester, digest)})
+    except PosterBusy:
+        response = json_response(ResponseCode.TOO_MANY_REQUESTS, "Poster worker busy")
+        response.headers["Retry-After"] = "1"
+        return response
 
 
 @router.get("/files/{file_id}/info")

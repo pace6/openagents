@@ -13,12 +13,16 @@ from pathlib import Path
 from threading import Lock
 
 from app import cache
-from app.storage import LocalFileStore
+from app.storage import FallbackFileStore, LocalFileStore, S3FileStore
 
 BUDGET = 4
 _lock = Lock()
 _active = {}
 _stills, _misses = OrderedDict(), OrderedDict()
+
+
+class PosterBusy(Exception):
+    """Admission was deferred; this says nothing about whether the file has a frame."""
 
 
 def _remaining(deadline):
@@ -32,9 +36,18 @@ def _sample(store, key, size, out, deadline):
     # The storage SDK can block inside connect/read/retries. A separate process
     # can be killed and reaped at the deadline without leaving a request thread.
     root = str(store.base_dir.resolve()) if isinstance(store, LocalFileStore) else None
+    primary = store.primary if isinstance(store, FallbackFileStore) else store
+    url = None
+    if isinstance(primary, S3FileStore) and primary.static_credentials:
+        # Explicit S3 credentials sign locally. A refreshing IAM provider may
+        # block on the network, so leave that path inside the killable worker.
+        url = primary.s3.generate_presigned_url("get_object", Params={"Bucket": primary.bucket, "Key": key},
+                                                ExpiresIn=30)
+        if isinstance(store, FallbackFileStore):
+            root = str(store.fallback.base_dir.resolve())
     proc = subprocess.run([sys.executable, "-m", "app.services.poster_sample"],
                           cwd=Path(__file__).resolve().parents[2],
-                          input=json.dumps([root, key, size]).encode(), stdout=out,
+                          input=json.dumps([root, key, size, url]).encode(), stdout=out,
                           stderr=subprocess.DEVNULL, timeout=_remaining(deadline))
     if proc.returncode not in (0, 3):
         raise OSError("poster storage read failed")
@@ -74,10 +87,8 @@ def _local(ck):
     return None
 
 
-def poster(store, file_id, key, size, requester):
-    # Video uploads are immutable: a replacement upload has a new file UUID
-    # and object key. Only markdown supports editing bytes under the same key.
-    ck = "file-poster:v3:" + hashlib.sha256(json.dumps([file_id, key, size]).encode()).hexdigest()
+def poster(store, file_id, key, size, requester, content_sha256=None):
+    ck = "file-poster:v4:" + hashlib.sha256(json.dumps([file_id, key, size, content_sha256]).encode()).hexdigest()
     with _lock:
         jpeg = _local(ck)
     if jpeg is None:
@@ -87,7 +98,7 @@ def poster(store, file_id, key, size, requester):
             jpeg = _local(ck)
             if jpeg is None:
                 if ck in _active or requester in _active.values() or len(_active) >= 2:
-                    return None
+                    raise PosterBusy()
                 _active[ck] = requester
         if jpeg is None:
             try:

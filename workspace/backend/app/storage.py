@@ -137,6 +137,7 @@ class S3FileStore:
         from botocore.config import Config
 
         self.bucket = bucket
+        self.static_credentials = bool(access_key and secret_key)
         kwargs: dict = {"region_name": region}
         if endpoint:
             # Self-hosted S3 servers serve buckets by path, not as a subdomain.

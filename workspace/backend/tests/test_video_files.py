@@ -217,3 +217,52 @@ def test_full_text_uses_gzip_but_ranges_and_video_do_not(client, clip, db, monke
     assert client.get(path, headers=headers).headers["content-encoding"] == "gzip"
     partial = client.get(path, headers={**headers, "Range": "bytes=0-2047"})
     assert partial.status_code == 206 and "content-encoding" not in partial.headers
+
+
+def test_poster_slots_use_verified_credentials(client, workspace, people, db, monkeypatch):
+    from app.models import Node, User
+    from app.services import video_poster as vp
+    from sqlalchemy import select
+    fid = _add(db, workspace, "shared.mp4", "mia", "public", "video/mp4")
+    node = Node(workspace_id=workspace["id"], node_key="one", token="fixture-device")
+    db.add(node)
+    db.commit()
+    seen = []
+    def busy(_store, _id, _key, _size, requester, _digest):
+        seen.append(requester)
+        raise vp.PosterBusy()
+    monkeypatch.setattr(vp, "poster", busy)
+    def visit(file_id, headers):
+        r = client.get(f"/v1/files/{file_id}/poster", headers=headers)
+        assert r.status_code == 429 and r.headers["Retry-After"] == "1"
+    for token, expected in [(workspace["token"], ("workspace", workspace["id"])), (node.token, ("node", node.id))]:
+        for label in ({}, {"X-Agent-Name": "agent-alpha"}):
+            visit(fid, {"X-Workspace-Token": token, **label})
+            assert seen[-1] == expected
+    uid = db.scalar(select(User.id).where(User.email == "mia@acme.test"))
+    visit(fid, _bearer("mia", workspace))
+    other = client.post("/v1/workspaces", json={"name": "Other", "agent_name": "other", "creator_email": "mia@acme.test"}).json()["data"]
+    second = _add(db, {"id": other["workspaceId"]}, "shared.mp4", "mia", "public", "video/mp4")
+    visit(second, _bearer("mia"))
+    assert seen[-2:] == [("user", uid)] * 2
+
+
+def test_same_size_edit_after_rename_replaces_cached_poster(client, workspace, people, db, clip, monkeypatch):
+    import hashlib
+    from app.services import video_poster as vp
+    from tests.test_file_move import _move
+    fid, data, _store = clip
+    path = f"/v1/files/{fid}/poster"
+    decode = Mock(side_effect=lambda src, deadline: b"\xff\xd8" + hashlib.sha256(src.read()).digest())
+    monkeypatch.setattr(vp, "_decode", decode)
+    def still():
+        return client.get(path, headers=_bearer("mia")).json()["data"]["image"]
+    original = still()
+    assert original and still() == original
+    assert _move(client, workspace, "mia", fid, "clip.md").status_code == 200
+    changed = client.put(f"/v1/files/{fid}/content", headers=_bearer("mia"), json={"network": workspace["id"], "content": "a" * len(data)})
+    assert changed.status_code == 200 and changed.json()["data"]["size"] == len(data)
+    assert _move(client, workspace, "mia", fid, "clip.mp4").status_code == 200
+    fresh = still()
+    assert fresh and fresh != original and still() == fresh
+    assert decode.call_count == 2
