@@ -22,14 +22,30 @@ FROM quay.io/oauth2-proxy/oauth2-proxy:v7.15.5 AS door
 
 FROM python:3.12-slim-trixie AS workspace-packages
 WORKDIR /app
-COPY apt-build-id /tmp/workspace-apt-build-id
-RUN apt-get -o APT::Update::Error-Mode=any update && apt-get install -y --no-install-recommends libpq5 ffmpeg util-linux \
-    && apt-cache policy | grep -q 'trixie-security' \
-    && test "$(dpkg-query -W -f='${Version}' ffmpeg)" = "$(apt-cache policy ffmpeg | sed -n 's/^  Candidate: //p')" \
-    && rm -rf /var/lib/apt/lists/*
-FROM workspace-packages
 COPY backend/requirements.txt backend/requirements.production.lock ./
 RUN pip install --no-cache-dir -r requirements.txt -c requirements.production.lock 'PyYAML>=6.0'
+# A point release can update ffmpeg even if trixie-security hasn't changed.
+ADD https://deb.debian.org/debian/dists/trixie/InRelease /tmp/trixie.InRelease
+ADD https://deb.debian.org/debian-security/dists/trixie-security/InRelease /tmp/trixie-security.InRelease
+RUN set -eu; \
+    sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources; \
+    apt-get -o APT::Update::Error-Mode=any update; \
+    for suite in trixie trixie-security; do \
+        cmp "/tmp/${suite}.InRelease" /var/lib/apt/lists/*_dists_${suite}_InRelease; \
+    done; \
+    newest=''; \
+    for version in $(apt-cache madison ffmpeg | awk -F '|' '$3 ~ / trixie(-security)?\/main / { print $2 }'); do \
+        if [ -z "$newest" ] || dpkg --compare-versions "$version" gt "$newest"; then newest="$version"; fi; \
+    done; \
+    test -n "$newest"; \
+    apt-get install -y --no-install-recommends libpq5 ffmpeg util-linux; \
+    installed="$(dpkg-query -W -f='${Version}' ffmpeg)"; \
+    printf 'ffmpeg installed=%s newest(trixie+trixie-security)=%s\n' "$installed" "$newest"; \
+    test "$installed" = "$newest"; \
+    echo 'PASS: installed ffmpeg matches the newest Debian version'; \
+    rm -rf /var/lib/apt/lists/* /tmp/trixie*.InRelease
+
+FROM workspace-packages
 COPY backend/app/ ./app/
 COPY backend/alembic/ ./alembic/
 COPY backend/openagents/ ./openagents/

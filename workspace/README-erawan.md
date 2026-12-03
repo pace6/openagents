@@ -165,10 +165,11 @@ Editing markdown writes a new storage object and keeps the file ID and links.
 The poster cache follows that object key, including when a video is renamed
 to markdown, edited without changing its size and renamed back.
 
-The deployment script stamps the build context afresh before each Workspace
-deploy. This invalidates the Debian package layer even for the same commit.
-That layer refreshes the indexes, checks for trixie-security, installs FFmpeg
-and verifies its installed version matches the current Debian candidate.
+The Dockerfile installs Python dependencies before fetching the signed release
+metadata for both Debian trixie and trixie-security. A change to either release
+invalidates the Debian package layer. That layer checks that APT read those
+same releases and fails unless the installed FFmpeg version is the highest
+offered by the two suites for the image architecture.
 
 Chat gallery links recognize the request host and `PUBLIC_URL`. To
 recognize other public aliases behind a proxy, set `WORKSPACE_FILE_LINK_HOSTS`
