@@ -66,6 +66,17 @@ under load. With 10 + 5 and the default 48 threads, the server fell over on
 The web chat starts its polling fallback while a thread's live connection is
 opening. Polling stops when the live connection opens.
 
+## Reactions
+
+`/v1/reactions/catalog` serves the Unicode emoji list used by the web and
+Pixel Team app. The reaction API accepts one emoji sequence from that list,
+including flags, skin tones and joined emoji. Variations that omit an emoji
+presentation selector count toward the same reaction. A reaction on a bot's
+message still uses the existing bot wake path. Each person's six quick
+reactions are saved under the `quick_reactions` personal setting for their
+workspace. The catalog and validator use the vendored
+[Unicode 18.0 data](https://www.unicode.org/Public/18.0.0/emoji/emoji-test.txt).
+
 ## Link previews
 
 After a room or thread message is delivered, the backend looks up the first

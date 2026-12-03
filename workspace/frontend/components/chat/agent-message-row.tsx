@@ -21,6 +21,7 @@ import { MessageAttachments, type MessageAttachment } from './message-attachment
 import { LinkPreviewCard } from './link-preview-card';
 import { CompletionAudience } from './message-audience';
 import { MessageReactions } from './message-reactions';
+import { useReactionPress } from './use-reaction-press';
 import { ReplyCitation, type ReplyCitationData } from './reply-citation';
 import { YumiAgentLocation } from './yumi-agent-location';
 import { messageModel } from './message-model';
@@ -51,6 +52,7 @@ export interface AgentMessageRowProps {
 // a thread can have several agents, so the author still has to be readable.
 export function AgentMessageRow({ message, agents, agent, agentNames, agentLabels, humanNames, selfMention, timestamp, attachments, approval, handoff, displayContent, yumiWelcome, isLast, fallbackLabel, onSuggestion, onReply, onSaveKnowledge }: AgentMessageRowProps) {
   const t = useT();
+  const reactionPress = useReactionPress(message.messageId, !approval && message.messageType === 'chat');
   const review = message.metadata?.review_handoff as { reviewers?: string[]; blocked?: string[] } | undefined;
   const attachedIds = attachments.map(item => item.fileId);
   const acentaWelcome = message.metadata?.acenta_welcome === true && /^acenta-[a-f0-9]{8}$/i.test(message.senderName);
@@ -60,7 +62,7 @@ export function AgentMessageRow({ message, agents, agent, agentNames, agentLabel
     ? message.metadata.agent_display_name : null;
 
   return (
-    <Message className="gap-3 py-2">
+    <Message className="gap-3 py-2" {...reactionPress}>
       <MessageAvatar className="self-start">
         <AgentAvatar name={message.senderName} size={32} />
       </MessageAvatar>

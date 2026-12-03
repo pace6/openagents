@@ -16,6 +16,7 @@ import { MessageAttachments, type MessageAttachment } from './message-attachment
 import { LinkPreviewCard } from './link-preview-card';
 import { MessageAudience } from './message-audience';
 import { MessageReactions } from './message-reactions';
+import { useReactionPress } from './use-reaction-press';
 import { ReplyCitation, type ReplyCitationData } from './reply-citation';
 import { Button } from '@/components/ui/button';
 import { WithTooltip } from '@/components/ui/with-tooltip';
@@ -69,13 +70,14 @@ export function HumanMessageRow({ message, agents, agentNames, agentLabels, huma
   const heldAgent = held ? agents.find((a) => message.content.includes(`@${a.agentName}`)) : undefined;
   const heldAgentLabel = heldAgent ? (heldAgent.displayName || heldAgent.agentName) : '';
   const recalled = !!message.metadata.recalled;
+  const reactionPress = useReactionPress(message.messageId, !approval && !recalled && message.messageType === 'chat');
   const canRecall = isCurrentUser && onRecall && !message.messageId.startsWith('optimistic-')
     && message.targetAgents?.length === 1 && message.targetAgents[0] === '__no_response__'
     && !message.metadata.routing_assignment && !message.metadata.approval_id
     && (message.metadata.routing_choice as { status?: string } | undefined)?.status !== 'assigned';
 
   return (
-    <Message className="gap-3 py-1.5">
+    <Message className="gap-3 py-1.5" {...reactionPress}>
       <MessageAvatar className="self-start">
         <HumanAvatar email={senderEmail || (isCurrentUser ? currentUser.id : seed)} className="size-8" />
       </MessageAvatar>

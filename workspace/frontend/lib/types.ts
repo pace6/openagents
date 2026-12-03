@@ -1736,6 +1736,8 @@ export interface AgentService {
 export type AgentServiceInput = Pick<AgentService, 'agent_name' | 'name' | 'description' | 'example_requests' | 'required_inputs' | 'request_approver_email'> & { instructions: string };
 
 export type MessageReaction = { emoji: string; count: number; mine: boolean };
+export type ReactionEmoji = { emoji: string; name: string };
+export type ReactionEmojiGroup = { name: string; emojis: ReactionEmoji[] };
 
 // ── Thread fork lineage ──
 export interface NetworkChannel {

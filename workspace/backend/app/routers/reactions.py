@@ -1,24 +1,37 @@
 """Human message reactions. One added on a bot's message wakes that bot (services/bot_reactions.py)."""
-from typing import Optional, Literal
+from typing import Optional
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+from pydantic_core import PydanticCustomError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models import EventRecord, MessageReaction, Channel
 from app.routers.sharing import _load
 from app.services.access_model import can_view_channel
+from app.services.emoji_catalog import emoji_groups, reaction_emoji
 from app.response import success_response
 
 router = APIRouter(prefix="/v1/reactions", tags=["Reactions"])
-Emoji = Literal['👍','❤️','😂','🎉','👀','✅','🙏','🚀']
-
 class QueryInput(BaseModel):
     ids: list[str] = Field(max_length=200)
 
 class ReactionInput(BaseModel):
-    emoji: Emoji
+    emoji: str = Field(min_length=1, max_length=32)
     active: bool
+
+    @field_validator("emoji")
+    @classmethod
+    def validate_emoji(cls, value: str) -> str:
+        try:
+            return reaction_emoji(value)
+        except ValueError:
+            raise PydanticCustomError("invalid_emoji", "Choose one emoji") from None
+
+
+@router.get('/catalog')
+def get_catalog():
+    return success_response(emoji_groups())
 
 
 def _is_reactable(ctx, event):

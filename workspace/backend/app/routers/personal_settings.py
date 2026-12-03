@@ -11,6 +11,7 @@ Only known keys are accepted:
   thread_folders    {folders: [{id, name, color}], assignments: {row: folder_id}}
                     Pixel Team's own folders, apart from the web's projects: a
                     row is "room:<name>", "person:<email>" or "bot:<name>".
+  quick_reactions   Six distinct emoji in the person's reaction bar order.
 
 A bare workspace token or an agent has no person to keep settings for: reads
 come back empty and writes are refused.
@@ -21,18 +22,20 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 from fastapi import APIRouter, Body, Depends, Header, Path, Query
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.models import PersonalSetting
 from app.response import ResponseCode, json_response, success_response
 from app.routers.network import _resolve_workspace, _verify_workspace_access
+from app.services.emoji_catalog import QUICK_REACTIONS_KEY, quick_reactions
 from app.services.read_state import person_email
 
 # Synchronous SQLAlchemy sessions: keep handlers as `def` (threadpool).
 router = APIRouter(prefix="/v1", tags=["Personal settings"])
 
-KEYS = {"thread_projects", "thread_folders"}
+KEYS = {"thread_projects", "thread_folders", QUICK_REACTIONS_KEY}
 MAX_BYTES = 256 * 1024
 
 
@@ -108,13 +111,25 @@ def put_personal_setting(
         return json_response(ResponseCode.BAD_REQUEST, "Invalid thread projects")
     if key == "thread_folders" and not _valid_thread_folders(value):
         return json_response(ResponseCode.BAD_REQUEST, "Invalid thread folders")
-    row = db.get(PersonalSetting, (str(workspace.id), email, key))
+    if key == QUICK_REACTIONS_KEY:
+        try:
+            value = quick_reactions(value)
+        except ValueError as exc:
+            return json_response(ResponseCode.BAD_REQUEST, str(exc))
+    identity = (str(workspace.id), email, key)
+    row = db.get(PersonalSetting, identity)
     if row is None:
-        row = PersonalSetting(workspace_id=str(workspace.id), user_email=email, key=key, value=value)
-        db.add(row)
-    else:
-        row.value = value
-        row.updated_at = datetime.now(timezone.utc)
+        try:
+            with db.begin_nested():
+                row = PersonalSetting(workspace_id=identity[0], user_email=email, key=key, value=value)
+                db.add(row)
+                db.flush()
+        except IntegrityError:
+            row = db.get(PersonalSetting, identity)
+            if row is None:
+                raise
+    row.value = value
+    row.updated_at = datetime.now(timezone.utc)
     db.commit()
     db.refresh(row)
     return success_response({**_serialize(row), "persisted": True})

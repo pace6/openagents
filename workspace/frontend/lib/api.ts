@@ -2743,6 +2743,9 @@ class WorkspaceApi {
   async getReactions(ids: string[]): Promise<Record<string, import('./types').MessageReaction[]>> {
     return this.request(`/v1/reactions/query?${new URLSearchParams({ network: this.requireWorkspace() })}`, {method:'POST',body:JSON.stringify({ids})});
   }
+  async getReactionCatalog(): Promise<import('./types').ReactionEmojiGroup[]> {
+    return this.request('/v1/reactions/catalog');
+  }
   async setReaction(id: string, emoji: string, active: boolean): Promise<import('./types').MessageReaction[]> {
     return this.request(`/v1/reactions/${encodeURIComponent(id)}?${new URLSearchParams({ network: this.requireWorkspace() })}`, {method:'PUT',body:JSON.stringify({emoji,active})});
   }

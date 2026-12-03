@@ -1,3 +1,4 @@
+import pytest
 from sqlalchemy import select
 from app.models import EventRecord, MessageReaction
 from app.routers import reactions
@@ -33,6 +34,39 @@ def test_reactions_respect_private_threads_and_dms(client,workspace,people,db):
     result=client.post(f"/v1/reactions/query?network={workspace['id']}",headers=_bearer('adam'),json={'ids':['private','dm','agent']})
     assert result.json()['data']=={}
     assert client.put(f"/v1/reactions/dm?network={workspace['id']}",headers=_bearer('mia'),json={'emoji':'❤️','active':True}).status_code==200
+
+
+def test_catalogue_and_reactions_accept_single_unicode_sequences(client, workspace, people, db):
+    catalogue = client.get("/v1/reactions/catalog").json()["data"]
+    assert any(
+        entry == {"emoji": "🐈", "name": "cat"}
+        for group in catalogue for entry in group["emojis"]
+    )
+    _create_thread(client, workspace, name="emoji", by="mia", visibility="public")
+    db.add(EventRecord(id="more-emoji", network_id=workspace["id"], type="workspace.message.posted",
+                       source="human:mia@acme.test", target="channel/emoji", payload={"content": "Hello"}, timestamp=1))
+    db.commit()
+    url = f"/v1/reactions/more-emoji?network={workspace['id']}"
+    for emoji in ["🚀", "🐈", "🇹🇭", "👩🏽‍💻", "1️⃣", "❤", "❤️"]:
+        assert client.put(url, headers=_bearer("mia"), json={"emoji": emoji, "active": True}).status_code == 200
+    for value in ["cat", "🐈😺", " 🐈", "1", ":cat:"]:
+        assert client.put(url, headers=_bearer("mia"), json={"emoji": value, "active": True}).status_code == 422
+    listed = client.post(f"/v1/reactions/query?network={workspace['id']}", headers=_bearer("mia"),
+                         json={"ids": ["more-emoji"]}).json()["data"]["more-emoji"]
+    assert {reaction["emoji"] for reaction in listed} == {"🚀", "🐈", "🇹🇭", "👩🏽‍💻", "1️⃣", "❤️"}
+
+
+def test_quick_reactions_are_validated_and_private_to_each_person(client, workspace, people):
+    url = "/v1/personal-settings/quick_reactions"
+    network = workspace["id"]
+    choices = ["🐈", "🚀", "👩🏽‍💻", "❤", "👍", "😢"]
+    assert client.put(url, headers=_bearer("mia"), json={"network": network, "value": choices}).status_code == 200
+    for invalid in [choices[:-1], ["plain text", *choices[1:]], [*choices[:4], "❤️", "😢"]]:
+        assert client.put(url, headers=_bearer("mia"), json={"network": network, "value": invalid}).status_code == 400
+    assert client.get(url, params={"network": network}, headers=_bearer("mia")).json()["data"]["value"] == [
+        "🐈", "🚀", "👩🏽‍💻", "❤️", "👍", "😢",
+    ]
+    assert client.get(url, params={"network": network}, headers=_bearer("adam")).json()["data"]["value"] is None
 
 
 def test_query_checks_each_room_once_per_request(client, workspace, people, db, monkeypatch):
@@ -102,22 +136,23 @@ def _woken(monkeypatch, allowed=True):
     return wakes
 
 
-def test_a_reaction_on_a_bots_answer_wakes_that_bot_as_feedback(client, workspace, people, db, monkeypatch):
+@pytest.mark.parametrize("emoji", ["👀", "🐈"])
+def test_a_reaction_on_a_bots_answer_wakes_that_bot_as_feedback(client, workspace, people, db, monkeypatch, emoji):
     _create_thread(client, workspace, name="react", by="mia", visibility="public")
     _bot_answer(db, workspace)
     wakes = _woken(monkeypatch)
-    r = client.put(f"/v1/reactions/bot-msg?network={workspace['id']}", headers=_bearer("mia"), json={"emoji": "👀", "active": True})
+    r = client.put(f"/v1/reactions/bot-msg?network={workspace['id']}", headers=_bearer("mia"), json={"emoji": emoji, "active": True})
     assert r.status_code == 200, r.text
     wakes.assert_called_once()
     trigger = wakes.call_args.args[2]
     assert trigger["source"] == "human:mia@acme.test" and trigger["target"] == "channel/react"
     assert trigger["metadata"]["target_agents"] == ["nok"]
-    assert trigger["metadata"]["reaction"] == {"message_id": "bot-msg", "emoji": "👀", "by": "mia@acme.test",
+    assert trigger["metadata"]["reaction"] == {"message_id": "bot-msg", "emoji": emoji, "by": "mia@acme.test",
                                                "text": trigger["payload"]["content"]}
     said = trigger["payload"]["content"]
-    assert "reacted 👀" in said and "ยอดขายเดือนนี้ 1.2 ล้าน" in said and "NO_REPLY" in said
+    assert f"reacted {emoji}" in said and "ยอดขายเดือนนี้ 1.2 ล้าน" in said and "NO_REPLY" in said
     # Taking it away wakes nobody.
-    client.put(f"/v1/reactions/bot-msg?network={workspace['id']}", headers=_bearer("mia"), json={"emoji": "👀", "active": False})
+    client.put(f"/v1/reactions/bot-msg?network={workspace['id']}", headers=_bearer("mia"), json={"emoji": emoji, "active": False})
     assert wakes.call_count == 1
 
 
