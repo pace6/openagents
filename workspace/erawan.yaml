@@ -23,6 +23,8 @@ components:
       - GOOGLE_CLIENT_SECRET
       - ROUTER_LLM_API_KEY
       - MESSAGE_ROUTER_API_KEY
+      # What matters now (GET /v1/glance): its own OpenRouter key, never the routers'.
+      - GLANCE_LLM_API_KEY
       - APNS_KEY
       - APNS_KEY_ID
       - FIREBASE_CREDENTIALS_JSON
