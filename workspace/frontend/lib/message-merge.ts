@@ -17,8 +17,19 @@ export function compareMessages(a: WorkspaceMessage, b: WorkspaceMessage): numbe
  * working (the "is the agent busy" heuristics look at the last message).
  */
 export function mergeMessages(prev: WorkspaceMessage[], incoming: WorkspaceMessage[]): WorkspaceMessage[] {
-  const existingIds = new Set(prev.map((m) => m.messageId));
-  const unique = incoming.filter((m) => !existingIds.has(m.messageId));
-  if (unique.length === 0) return prev;
-  return [...prev, ...unique].sort(compareMessages);
+  const byId = new Map(prev.map((m) => [m.messageId, m]));
+  let changed = false;
+  for (const message of incoming) {
+    const existing = byId.get(message.messageId);
+    if (!existing) {
+      byId.set(message.messageId, message);
+      changed = true;
+    } else if (existing.metadata.link_preview_pending === true && 'link_preview' in message.metadata) {
+      const metadata: Record<string, unknown> = { ...existing.metadata, link_preview: message.metadata.link_preview };
+      delete metadata.link_preview_pending;
+      byId.set(message.messageId, { ...existing, metadata });
+      changed = true;
+    }
+  }
+  return changed ? [...byId.values()].sort(compareMessages) : prev;
 }

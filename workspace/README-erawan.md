@@ -66,6 +66,17 @@ under load. With 10 + 5 and the default 48 threads, the server fell over on
 The web chat starts its polling fallback while a thread's live connection is
 opening. Polling stops when the live connection opens.
 
+## Link previews
+
+After a room or thread message is delivered, the backend looks up the first
+HTTP(S) link in the text. It uses Open Graph metadata with HTML title and
+description as fallbacks. Page and thumbnail fetches use the same
+public-address checks, IP pinning and redirect validation as the bot fetch
+tool, with separate time and size limits. The card can include a small
+server-generated JPEG thumbnail, with no separate request from the viewer.
+Successful lookups are cached in Redis for a day, and misses for ten minutes.
+The preview is stored on the original message and sent via the live stream.
+
 ## Files
 
 Uploaded files (and registry artifacts) go through `app/storage.py`. Where

@@ -42,6 +42,15 @@ describe('compareMessages', () => {
 });
 
 describe('mergeMessages', () => {
+  it('adds a completed preview to the original message and ignores a stale pending copy', () => {
+    const original = msg('a', '2026-01-01T00:00:00.000Z');
+    const pending = { ...original, metadata: { link_preview_pending: true, target_agents: ['bot'] } };
+    const completed = { ...original, metadata: { link_preview: { title: 'Example' } } };
+    const merged = mergeMessages([pending], [completed]);
+    expect(merged).toEqual([{ ...original, metadata: { link_preview: { title: 'Example' }, target_agents: ['bot'] } }]);
+    expect(mergeMessages(merged, [pending])).toBe(merged);
+  });
+
   it('keeps chronological order when an older batch lands after a newer message', () => {
     // The reported P1 scenario — SSE delivers the final reply while the
     // catch-up poll is in flight; the poll then returns older status

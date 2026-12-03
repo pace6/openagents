@@ -18,6 +18,7 @@ import { CopyMessageButton } from './copy-message-button';
 import { HandoffCard } from './handoff-card';
 import { MarkdownContent } from './markdown-content';
 import { MessageAttachments, type MessageAttachment } from './message-attachments';
+import { LinkPreviewCard } from './link-preview-card';
 import { CompletionAudience } from './message-audience';
 import { MessageReactions } from './message-reactions';
 import { ReplyCitation, type ReplyCitationData } from './reply-citation';
@@ -86,6 +87,7 @@ export function AgentMessageRow({ message, agents, agent, agentNames, agentLabel
                 <ReplyCitation citation={message.metadata.reply_to as ReplyCitationData | undefined} />
                 <MarkdownContent content={displayContent} agentNames={agentNames} agentLabels={agentLabels} humanNames={humanNames} selfMention={selfMention} />
                 <MessageAttachments items={attachments} senderAgentName={message.senderName} />
+                <LinkPreviewCard value={message.metadata.link_preview} />
                 <MessageArtifacts content={message.content} attachedIds={attachedIds} />
               </>
             )}

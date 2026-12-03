@@ -13,6 +13,7 @@ import { ApprovalCard } from './approval-card';
 import { HumanAvatar } from './human-avatar';
 import { MarkdownContent } from './markdown-content';
 import { MessageAttachments, type MessageAttachment } from './message-attachments';
+import { LinkPreviewCard } from './link-preview-card';
 import { MessageAudience } from './message-audience';
 import { MessageReactions } from './message-reactions';
 import { ReplyCitation, type ReplyCitationData } from './reply-citation';
@@ -104,6 +105,7 @@ export function HumanMessageRow({ message, agents, agentNames, agentLabels, huma
               <ReplyCitation citation={message.metadata.reply_to as ReplyCitationData | undefined} />
               {humanContent && <MarkdownContent content={humanContent} agentNames={agentNames} agentLabels={agentLabels} humanNames={humanNames} selfMention={selfMention} />}
               <MessageAttachments items={attachments} />
+              <LinkPreviewCard value={message.metadata.link_preview} />
             </>}
           </BubbleContent>
         </Bubble>

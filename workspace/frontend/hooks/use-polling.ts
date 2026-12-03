@@ -216,6 +216,34 @@ export function useMessagePolling({ sessionId, enabled = true, initialMessages }
     }
   }, [sessionId, dmPair, bumpNewest]);
 
+  // The forward cursor skips revisions to messages we've already seen.
+  const previewPending = messages.some((message) =>
+    message.metadata.link_preview_pending === true
+    && message.createdAt && Date.now() - Date.parse(message.createdAt) < 20_000);
+  useEffect(() => {
+    if (!enabled || !sessionId || dmPair || !previewPending) return;
+    let active = true;
+    let inFlight = false;
+    const timer = window.setInterval(async () => {
+      if (inFlight || document.visibilityState === 'hidden') return;
+      inFlight = true;
+      try {
+        const page = await workspaceApi.loadMessageHistory(sessionId, { limit: 50 });
+        if (active) setMessages((prev) => mergeMessages(prev, eventsToScopedMessages(page.events, sessionId, null)));
+      } catch {
+        // A later refresh or live event can still update the card.
+      } finally {
+        inFlight = false;
+      }
+    }, 2000);
+    const deadline = window.setTimeout(() => window.clearInterval(timer), 20_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      window.clearTimeout(deadline);
+    };
+  }, [enabled, sessionId, dmPair, previewPending]);
+
   // Forward poll: fetch new messages since the newest known
   const poll = useCallback(async () => {
     const isVisible = () => document.visibilityState !== 'hidden';

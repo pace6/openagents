@@ -87,7 +87,7 @@ class UnsafeURLError(Exception):
 def _ip_is_public(ip: ipaddress._BaseAddress) -> bool:
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
-    return not (
+    return ip.is_global and not (
         ip.is_private
         or ip.is_loopback
         or ip.is_link_local
@@ -244,6 +244,7 @@ async def safe_fetch(
     headers: Optional[dict] = None,
     truncate: bool = False,
     max_redirects: int = DEFAULT_MAX_REDIRECTS,
+    allow_encoded: bool = True,
 ) -> SafeFetchResult:
     """SSRF-safe GET with manual, re-validated, IP-pinned redirects and a
     streamed byte cap.
@@ -283,6 +284,8 @@ async def safe_fetch(
                     current = urljoin(current, location)
                     continue
 
+                if not allow_encoded and resp.headers.get("content-encoding", "identity").lower() != "identity":
+                    raise UnsafeURLError("UNSUPPORTED_ENCODING", "Expected an uncompressed response")
                 declared = resp.headers.get("content-length")
                 if declared and declared.isdigit() and int(declared) > max_bytes and not truncate:
                     raise UnsafeURLError("RESPONSE_TOO_LARGE", f"Response is {int(declared)} bytes; limit is {max_bytes}")

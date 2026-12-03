@@ -29,6 +29,7 @@ from app.models import Channel, ChannelMember, EventRecord, Node, Workspace
 from app.pipeline_factory import pipeline
 from app.response import ResponseCode, json_response, success_response
 from app.routers.network import _verify_workspace_access, _workspace_filter
+from app.services import link_previews
 from app.services.unread_window import unread_cutoff_ms
 from app.services.read_state import stream_allows as read_state_stream_allows
 from app.services.poll_queries import POLL_PREFIXES, dm_generation, event_type_filter, poll_generation, resume_cursor, stream_head, workspace_types_matching
@@ -435,12 +436,18 @@ def send_event(
     # Who Yumi acts for is the server's to say: drop any client copy, then
     # record the signed-in sender of a message.
     from app.services.personal_assistant import ACTING_FOR
-    metadata = {k: v for k, v in (body.metadata or {}).items() if k != ACTING_FOR}
+    server_metadata = (ACTING_FOR, link_previews.PENDING, link_previews.PREVIEW)
+    metadata = {k: v for k, v in (body.metadata or {}).items() if k not in server_metadata}
+    preview_url = None
     if body.type == "workspace.message.posted":
         from app.services.visibility import resolve_viewer
         sender = _viewer or resolve_viewer(db, workspace, x_workspace_token, authorization)
         if sender.kind == "human" and sender.email:
             metadata[ACTING_FOR] = sender.email
+        if str(body.target or "").startswith("channel/") and (payload or {}).get("message_type", "chat") == "chat":
+            preview_url = link_previews.first_link((payload or {}).get("content"))
+            if preview_url:
+                metadata[link_previews.PENDING] = True
 
     # Build ONM Event
     event = Event(
@@ -585,6 +592,11 @@ def send_event(
         from app.services.watches import notify_watchers
         background_tasks.add_task(notify_watchers, str(workspace.id), event_snapshot)
 
+    if preview_url and result.type == "workspace.message.posted":
+        other_tasks = BackgroundTasks(tuple(background_tasks.tasks))
+        background_tasks.tasks.clear()
+        background_tasks.add_task(link_previews.alongside, other_tasks, str(workspace.id), result.id, preview_url)
+
     return _scrub_if_guest_agent(db, workspace, result.source, success_response({
         "id": result.id,
         "type": result.type,
@@ -655,6 +667,8 @@ def recall_message(
         raise HTTPException(409, "This message has already started agent work")
     metadata.update(recalled=True, recalled_at=int(time.time() * 1000))
     metadata.pop("reply_to", None)
+    metadata.pop(link_previews.PENDING, None)
+    metadata.pop(link_previews.PREVIEW, None)
     if choice:
         metadata["routing_choice"] = {**choice, "status": "dismissed"}
     original.metadata_ = metadata
