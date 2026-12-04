@@ -228,7 +228,7 @@ PUBLIC_URL=https://team.erawan.cloud
 AUTH_MODE=workspace_token
 IDENTITY_MODE=standalone
 DOOR_EMAIL_HEADER=X-Forwarded-Email
-WORKSPACE_SESSION_TTL_DAYS=1
+WORKSPACE_SESSION_TTL_DAYS=7
 SHARED_TOKEN_NEEDS_PERSON=1
 CLOUD_AGENT_WORKERS=4
 DB_POOL_SIZE=30
@@ -250,6 +250,8 @@ ERAWAN_BUILDER_WORKSPACE=<the workspace Erawan Builder opens threads in>
 ERAWAN_BUILDER_OWNER=<the person those threads are opened for>
 ERAWAN_BUILDER_PROGRESS_URL=https://api.erawan.cloud/v1/builder/workspace/progress
 ```
+
+Rux set the session lifetime to seven days on 2026-12-04 until refresh tokens ship in #130.
 
 `DOOR_ALLOWED_DOMAIN` (default `pace6.tech`) is the Google Workspace domain the
 door lets in.
