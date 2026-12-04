@@ -43,7 +43,7 @@ export function threadOwnerEmail(
 
 const ROLE_RANK: Record<WorkspaceRole, number> = { viewer: 0, member: 1, admin: 2, owner: 3 };
 
-function isAdminOrAbove(me: Pick<WorkspaceMe, 'effectiveRole'> | null | undefined): boolean {
+export function isAdminOrAbove(me: Pick<WorkspaceMe, 'effectiveRole'> | null | undefined): boolean {
   return !!me?.effectiveRole && ROLE_RANK[me.effectiveRole] >= ROLE_RANK.admin;
 }
 

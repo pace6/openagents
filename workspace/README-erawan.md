@@ -68,6 +68,11 @@ opening. Polling stops when the live connection opens.
 
 ## Issue boards on the web
 
+Signed-in workspace admins and owners can edit the due date and assignee
+on any issue. The person who opened the issue can also edit the due date.
+Creators, assignees, and owners of an assigned bot retain their assignment
+permissions.
+
 Dragging an issue updates its status and its position in one transaction.
 The Issues list keeps its activity sort. In Kanban, untouched cards start
 newest first, and a card can be placed immediately before a destination

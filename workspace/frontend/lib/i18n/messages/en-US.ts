@@ -361,7 +361,7 @@ export const messages = {
     activeIssues: 'Active issues',
     assignedToMe: 'Assigned to me',
     anyAssignee: 'Anyone', filterByAssignee: 'Filter by assignee', agents: 'Agents',
-    dueDate: 'Due date', noDueDate: 'No due date', setDueDate: 'Set due date', clearDueDate: 'Remove due date', dueDateOwnerOnly: 'Only the person who opened this issue can change the due date.', dueDateSet: 'set the due date to {date}', dueDateRemoved: 'removed the due date',
+    dueDate: 'Due date', noDueDate: 'No due date', setDueDate: 'Set due date', clearDueDate: 'Remove due date', dueDateEditPermission: 'The person who opened this issue or a workspace admin can change the due date.', dueDateSet: 'set the due date to {date}', dueDateRemoved: 'removed the due date',
     chooseAgent: 'Choose an agent',
     searchAgents: 'Search available agents…',
     people: 'People',

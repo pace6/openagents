@@ -758,6 +758,46 @@ def test_creator_sets_changes_and_clears_calendar_due_date(client, workspace, tw
     assert len(detail(client, workspace, issue)['comments']) == 3
 
 
+@pytest.mark.parametrize('role', ['admin', 'owner'])
+def test_workspace_admin_edits_due_date_and_assignment_on_bot_issue(client, workspace, two_members, db, role):
+    from app.models import User, WorkspaceMembership
+
+    membership = db.scalar(select(WorkspaceMembership).join(User).where(
+        WorkspaceMembership.workspace_id == workspace['id'],
+        User.email == 'ann@acme.test',
+    ))
+    membership.role = role
+    db.commit()
+    issue = create(client, workspace, source='openagents:agent-alpha')
+    assert issue['created_by'] == 'openagents:agent-alpha'
+    assert issue['assignee'] is None
+    url = path(workspace, f"/{issue['id']}")
+    due_date = {'due_date': '2028-02-29'}
+    assignment = {'assignee': 'human:ben@acme.test'}
+    for values in (due_date, assignment):
+        response = client.patch(url, headers=_bearer('ben'), json={**values, 'source': 'human:ann@acme.test'})
+        assert response.status_code == 403, response.text
+    response = client.patch(url, headers=headers(workspace), json={**due_date, 'source': issue['created_by']})
+    assert response.status_code == 403, response.text
+
+    for values in (due_date, assignment, {'due_date': None}, {'assignee': None}):
+        response = client.patch(url, headers={**headers(workspace), **_bearer('ann')}, json={
+            **values, 'source': issue['created_by'], 'source_name': 'Agent Alpha',
+        })
+        assert response.status_code == 200, response.text
+        for key, value in values.items():
+            assert detail(client, workspace, issue)[key] == value
+
+    history = detail(client, workspace, issue)['comments']
+    assert [(c['kind'], c['content']) for c in history] == [
+        ('due_date', '2028-02-29'),
+        ('activity', 'assigned this issue to Ben'),
+        ('due_date', ''),
+        ('activity', 'removed the assignment'),
+    ]
+    assert {(c['author'], c['author_name']) for c in history} == {('human:ann@acme.test', 'Ann')}
+
+
 @pytest.mark.parametrize('value', ['2027-01-01', None])
 def test_assignee_and_spoofed_creator_cannot_edit_due_date(client, workspace, two_members, value):
     issue = create(client, workspace, source='human:ann@acme.test')

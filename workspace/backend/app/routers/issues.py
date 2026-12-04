@@ -905,12 +905,16 @@ def update_issue(
         _lock_card_order(db, workspace.id, body.board_id or TEAM_BOARD)
     issue = _issue(db, workspace, issue_id, lock=True)
     actor, actor_name = _actor(db, authorization, body.source, body.source_name)
+    is_admin = False
+    if body.model_fields_set & {"due_date", "assignee"}:
+        requester = _viewer(db, workspace, x_workspace_token, authorization)
+        is_admin = requester.kind == "human" and bool(requester.email) and role_at_least(requester.role, "admin")
     if "due_date" in body.model_fields_set:
         # Attribution in the request is not proof of ownership. Require the
-        # creator's authenticated human identity, even for workspace tokens.
+        # authenticated human identity, even for workspace tokens.
         user = resolve_current_user(db, authorization)
-        if not user or f"human:{user.email}".lower() != issue.created_by.lower():
-            raise HTTPException(403, "Only the person who opened this issue can change its due date")
+        if not user or (not is_admin and f"human:{user.email}".lower() != issue.created_by.lower()):
+            raise HTTPException(403, "Only the person who opened this issue or a workspace admin can change its due date")
         if body.due_date != issue.due_date:
             issue.due_date = body.due_date
             _add_comment(db, issue, actor, body.due_date.isoformat() if body.due_date else "",
@@ -919,11 +923,11 @@ def update_issue(
         current_agent = None
         if (issue.assignee or "").startswith("openagents:"):
             current_agent = db.get(WorkspaceMember, (str(workspace.id), issue.assignee.split(":", 1)[1]))
-        may_assign = actor in (issue.created_by, issue.assignee) or (
+        may_assign = is_admin or actor in (issue.created_by, issue.assignee) or (
             current_agent is not None and actor == f"human:{current_agent.owner_email}"
         )
         if not may_assign:
-            raise HTTPException(403, "Only the creator or current assignee can reassign this issue")
+            raise HTTPException(403, "You do not have permission to reassign this issue")
         assignee, name = _resolve_assignee(db, workspace, actor, body.assignee)
         if assignee:
             roster = {p["source"]: p for p in issue.participants or []}

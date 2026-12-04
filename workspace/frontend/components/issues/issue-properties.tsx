@@ -1,6 +1,7 @@
 'use client';
 import { useEffect, useState } from 'react';
 import { ChevronDown, UserRound } from 'lucide-react';
+import { isAdminOrAbove } from '@/lib/access-ui';
 import { useWorkspace } from '@/lib/workspace-context';
 import { workspaceApi } from '@/lib/api';
 import { useMe } from '@/hooks/use-me';
@@ -34,7 +35,9 @@ export function IssueProperties({ issue, busy, update }: {
   const email = me?.email?.toLowerCase();
   const owned = agents.filter(agent => email && agent.ownerEmail?.toLowerCase() === email);
   const actor = email ? `human:${email}` : '';
-  const canAssign = !!actor && (actor === issue.created_by || actor === issue.assignee || owned.some(agent => `openagents:${agent.agentName}` === issue.assignee));
+  const isAdmin = isAdminOrAbove(me);
+  const canAssign = !!actor && (isAdmin || actor === issue.created_by || actor === issue.assignee || owned.some(agent => `openagents:${agent.agentName}` === issue.assignee));
+  const canEditDueDate = !!actor && (isAdmin || actor === issue.created_by.toLowerCase());
   const choices = team.map(person => ({ id: `human:${person.email.toLowerCase()}`, name: person.displayName || person.email }));
   const selectedName = choices.find(choice => choice.id === issue.assignee?.toLowerCase())?.name
     || agents.find(agent => `openagents:${agent.agentName}` === issue.assignee)?.displayName
@@ -75,7 +78,7 @@ export function IssueProperties({ issue, busy, update }: {
       </Popover>
         : <div role="group" aria-labelledby={`issue-assignee-${issue.id}`} className="flex min-h-7 min-w-0 flex-1 items-center gap-2 px-1.5">{current}</div>}
     </section>
-    <IssueDueDate issue={issue} busy={busy} canEdit={!!actor && actor === issue.created_by.toLowerCase()} update={update} />
+    <IssueDueDate issue={issue} busy={busy} canEdit={canEditDueDate} update={update} />
     <section className="flex min-w-0 flex-wrap items-center gap-2">
       <div className="flex shrink-0 items-center gap-1">
         <h3 className="shrink-0 text-xs font-medium text-muted-foreground">{t('issues.labels')}</h3>

@@ -54,7 +54,7 @@ export function IssueDueDate({ issue, busy, canEdit, update }: {
           <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => save(null)} className="w-full">{t('issues.clearDueDate')}</Button>
         </div>}
       </PopoverContent>
-    </Popover> : <WithTooltip label={t('issues.dueDateOwnerOnly')}><div aria-labelledby={`issue-due-date-heading-${issue.id}`} className="flex min-h-8 min-w-0 flex-1 items-center gap-2.5 px-1.5 text-xs text-muted-foreground">
+    </Popover> : <WithTooltip label={t('issues.dueDateEditPermission')}><div aria-labelledby={`issue-due-date-heading-${issue.id}`} className="flex min-h-8 min-w-0 flex-1 items-center gap-2.5 px-1.5 text-xs text-muted-foreground">
       <CalendarDays className="size-4 shrink-0" />{issue.due_date ? <time dateTime={issue.due_date}>{label}</time> : label}
     </div></WithTooltip>}
   </section>;
