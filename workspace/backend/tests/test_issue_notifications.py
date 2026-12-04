@@ -83,6 +83,20 @@ def test_fanout_uses_addressed_notification_instead_of_generic_broadcast(db, wor
     assert len(db.scalars(select(NotificationRecord)).all()) == 1
 
 
+def test_completion_mention_sends_only_one_push(db, workspace, completion):
+    from app.services.push import fanout_for_event
+
+    _, _, reply = completion
+    reply.payload = {"content": "Fixed it, @requester@acme.test", "message_type": "chat"}
+    db.commit()
+    with patch("app.services.notify._dispatch") as push:
+        fanout_for_event(workspace["id"], {**event(reply), "target": reply.target, "payload": reply.payload})
+
+    assert set(db.scalars(select(NotificationRecord.kind))) == {"mention", "issue_completed"}
+    push.assert_called_once()
+    assert push.call_args.args[0]["reason"] == "mention"
+
+
 def test_issue_request_routes_completion_to_requester_through_event_pipeline(client, db, workspace):
     from unittest.mock import AsyncMock
     from tests.test_issues import create, request_work, headers

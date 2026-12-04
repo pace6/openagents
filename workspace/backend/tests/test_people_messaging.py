@@ -5,11 +5,13 @@ to the two sides, and people are notified (inbox + push to *their* devices)
 when someone DMs or @mentions them.
 """
 
+import asyncio
 import uuid
 
 import app.access as access
 import pytest
-from app.models import DeviceToken, EventRecord, NotificationRecord, User, WorkspaceMembership
+from app.models import Channel, ChannelHumanMember, DeviceToken, EventRecord, NotificationRecord, User, WorkspaceMembership
+from app.services.push import fanout_for_event
 from sqlalchemy import select
 
 ADAM, MIA, VIC = "adam@acme.test", "mia@acme.test", "vic@acme.test"
@@ -37,6 +39,27 @@ def pushes(monkeypatch):
     captured = []
     monkeypatch.setattr(notify_mod, "_dispatch", lambda snap: captured.append(snap))
     return captured
+
+
+@pytest.fixture
+def device_pushes(db, workspace, people, monkeypatch):
+    from app.services import notify, push, workflow
+
+    for email in (ADAM, MIA, VIC):
+        db.add(DeviceToken(workspace_id=workspace["id"], user_email=email,
+                           fcm_token=email, device_type="android"))
+    db.commit()
+    sent = []
+
+    def capture(tokens, alert, data):
+        sent.extend((token, data["reason"]) for token in tokens)
+        return [], []
+
+    monkeypatch.setattr(push, "send_push", capture)
+    monkeypatch.setattr(push, "fanout_for_event", fanout_for_event)
+    monkeypatch.setattr(notify, "_dispatch", push.fanout_for_notification)
+    monkeypatch.setattr(workflow, "advance_workflow", lambda *_: None)
+    return sent
 
 
 @pytest.fixture
@@ -114,6 +137,64 @@ def _notifs(db, **where):
     for k, v in where.items():
         q = q.where(getattr(NotificationRecord, k) == v)
     return db.execute(q).scalars().all()
+
+
+@pytest.mark.parametrize(("sender", "content", "expected"), [
+    ("bot", "@adam please review", [(ADAM, "mention")]),
+    ("bot", "@agent-alpha @adam@acme.test please review", [(ADAM, "mention")]),
+    ("connector", "@adam please review", [(ADAM, "mention")]),
+    ("bot", "The report is ready.", [(ADAM, "task_completed"), (MIA, "task_completed")]),
+    ("mia", "@adam please review", [(ADAM, "mention")]),
+])
+def test_room_message_pushes_once_per_recipient(
+    client, workspace, db, device_pushes, sender, content, expected
+):
+    from app.services.cloud_agent import _post_response
+
+    _thread(client, workspace, name="push-room", by="mia")
+    channel_id = db.scalar(select(Channel.id).where(
+        Channel.workspace_id == workspace["id"], Channel.name == "push-room",
+    ))
+    db.add(ChannelHumanMember(channel_id=channel_id, user_email=ADAM))
+    db.commit()
+
+    if sender == "bot":
+        asyncio.run(_post_response(
+            db, workspace["id"], "channel/push-room", "agent-alpha", content, 0,
+            explicit_targets=[],
+        ))
+    elif sender == "connector":
+        response = client.post("/v1/events", json={
+            "type": "workspace.message.posted",
+            "source": "openagents:agent-alpha",
+            "target": "channel/push-room",
+            "network": workspace["id"],
+            "payload": {"content": content, "message_type": "chat"},
+            "metadata": {"target_agents": ["__no_response__"]},
+        }, headers=_tok(workspace))
+        assert response.status_code == 200, response.text
+    else:
+        _say(client, workspace, channel="push-room", by=sender, content=content)
+
+    assert sorted(device_pushes) == expected
+    assert [(row.recipient_email, row.channel_name) for row in _notifs(db, kind="mention")] == [
+        (email, "push-room") for email, reason in expected if reason == "mention"
+    ]
+
+
+def test_bot_dm_pushes_once_and_collapses_the_burst(workspace, db, device_pushes):
+    from app.services.cloud_agent import _post_response
+
+    for content in ("first answer", "second answer"):
+        asyncio.run(_post_response(
+            db, workspace["id"], "openagents:agent-alpha", "agent-alpha", content, 0,
+            trigger_source=f"human:{ADAM}",
+        ))
+
+    assert device_pushes == [(ADAM, "mention")]
+    assert [(row.recipient_email, row.channel_name, row.message) for row in _notifs(db, kind="dm")] == [
+        (ADAM, f"dm:human:{ADAM},openagents:agent-alpha", "second answer")
+    ]
 
 
 def _conv(client, ws, viewer, a, b):

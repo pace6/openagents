@@ -531,6 +531,14 @@ asking the router; `@everyone` and `@ทุกคน` call the people only
 `workspace_mod._conversation_targets`). Upstream's `@all` was people only. A
 bot's `@all` wakes no bot, and a guest's wakes none either.
 
+Bot chat posts share one notification path, whether they arrive through the
+event API, an MCP post tool or a server-generated reply. A bot's mention or
+direct message to a person uses the same inbox and push rules as a person's
+message, including room access checks and collapsing unread DM bursts.
+The addressed notification sends the push. If the same bot reply also
+completes an issue for that recipient, the issue notification goes to their
+inbox without an extra push.
+
 ## Bots that run here ask for approval
 
 OpenAgents' approvals (`services/approvals.py`, the team's policies, the

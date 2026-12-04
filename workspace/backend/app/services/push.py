@@ -43,7 +43,7 @@ import re
 from sqlalchemy import or_, select
 
 from app.database import SessionLocal
-from app.models import ChannelHumanMember, DeviceToken, WorkspaceCollaborator, WorkspaceMember
+from app.models import ChannelHumanMember, DeviceToken, Workspace, WorkspaceCollaborator, WorkspaceMember
 from app.services import apns_client
 from app.services.fcm_client import PushAlert, send_push
 
@@ -436,9 +436,19 @@ def _fanout_impl(workspace_id: str, event: dict) -> None:
     db = SessionLocal()
     try:
         from app.services.issue_notifications import notify_issue_completion
-        if notify_issue_completion(db, workspace_id, event):
+        from app.services.people_notify import notify_people_for_event
+
+        addressed = set()
+        if (_source_kind(event) == "agent" and event.get("type") == "workspace.message.posted"
+                and _message_type_of(event) == "chat"):
+            workspace = db.get(Workspace, workspace_id)
+            if workspace is not None:
+                addressed = notify_people_for_event(db, workspace, event)
+        if notify_issue_completion(db, workspace_id, event, addressed=addressed):
             db.commit()
             return  # Addressed inbox notification also sends the phone push.
+        if addressed:
+            return  # The addressed notification owns delivery, even when the message also calls a bot.
         agent_names = _workspace_agent_names(db, workspace_id)
         human_keys = _workspace_human_keys(db, workspace_id)
         should, reason, mention_target_email = _should_push(

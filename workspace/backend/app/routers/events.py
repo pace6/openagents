@@ -546,7 +546,8 @@ def send_event(
     # Slack-like person notifications: a DM to a person, or an @mention of a
     # person in a thread, files an inbox notification addressed to them (and
     # pushes to their devices). Best-effort — never breaks event creation.
-    if result.type == "workspace.message.posted":
+    # Bot posts share the background fan-out with bot replies that bypass this route.
+    if result.type == "workspace.message.posted" and not result.source.startswith("openagents:"):
         try:
             from app.services.people_notify import notify_people_for_event
             notify_people_for_event(db, workspace, event_snapshot)

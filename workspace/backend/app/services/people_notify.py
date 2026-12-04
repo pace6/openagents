@@ -2,7 +2,7 @@
 """
 Slack-like notifications for people: direct messages and @mentions.
 
-Called from `POST /v1/events` right after a `workspace.message.posted` commit.
+Called after a `workspace.message.posted` commit.
 Two cases produce an inbox notification addressed to one person (and, through
 `notify()`, a push scoped to that person's devices):
 
@@ -155,36 +155,36 @@ def _aware(dt: Optional[datetime]) -> Optional[datetime]:
 # Entry point
 # ---------------------------------------------------------------------------
 
-def notify_people_for_event(db: Session, workspace: Workspace, event: dict) -> int:
+def notify_people_for_event(db: Session, workspace: Workspace, event: dict) -> set[str]:
     """File DM / mention notifications for a committed message event.
 
     Uses the caller's session and commits it (the push is armed on commit).
-    Returns how many notifications were filed or refreshed. Never raises.
+    Returns the people whose inbox notifications were filed or refreshed.
     """
     try:
         if event.get("type") != "workspace.message.posted":
-            return 0
+            return set()
         payload = event.get("payload") or {}
         msg_type = payload.get("message_type")
         if msg_type not in (None, "", "chat"):
-            return 0
+            return set()
         target = str(event.get("target") or "")
         if event.get("visibility") == "direct" and target.startswith("human:"):
-            n = _notify_dm(db, workspace, event)
+            recipients = _notify_dm(db, workspace, event)
         elif target.startswith("channel/"):
-            n = _notify_mentions(db, workspace, event)
+            recipients = _notify_mentions(db, workspace, event)
         else:
-            return 0
-        if n:
+            return set()
+        if recipients:
             db.commit()
-        return n
+        return recipients
     except Exception as e:
         logger.warning("people_notify: failed for event=%s: %s", event.get("id"), e)
         try:
             db.rollback()
         except Exception:
             pass
-        return 0
+        return set()
 
 
 def _sender_email_of(event: dict) -> Optional[str]:
@@ -201,20 +201,20 @@ def _sender_email_of(event: dict) -> Optional[str]:
 # Direct messages
 # ---------------------------------------------------------------------------
 
-def _notify_dm(db: Session, workspace: Workspace, event: dict) -> int:
+def _notify_dm(db: Session, workspace: Workspace, event: dict) -> set[str]:
     from app.services.notify import notify
 
     source = str(event.get("source") or "")
     target = str(event.get("target") or "")
     recipient = _person_email(target)
     if not recipient:
-        return 0
+        return set()
     sender_email = _sender_email_of(event)
     if sender_email == recipient or source == target:
-        return 0
+        return set()
     wid = str(workspace.id)
     if not _is_member(db, workspace, recipient):
-        return 0
+        return set()
 
     payload = event.get("payload") or {}
     name = _sender_name(db, wid, event, sender_email)
@@ -244,7 +244,7 @@ def _notify_dm(db: Session, workspace: Workspace, event: dict) -> int:
         latest.created_at = now
         latest.channel_name = session
         db.flush()
-        return 1
+        return {recipient}
 
     notify(
         db, wid,
@@ -257,7 +257,7 @@ def _notify_dm(db: Session, workspace: Workspace, event: dict) -> int:
         reason="mention",
         push=True,
     )
-    return 1
+    return {recipient}
 
 
 # ---------------------------------------------------------------------------
@@ -287,7 +287,7 @@ def mentioned_people(db: Session, workspace_id: str, payload: dict) -> Set[str]:
     return out
 
 
-def _notify_mentions(db: Session, workspace: Workspace, event: dict) -> int:
+def _notify_mentions(db: Session, workspace: Workspace, event: dict) -> set[str]:
     from app.services.notify import notify
     from app.services.visibility import can_view_channel_name
 
@@ -309,13 +309,13 @@ def _notify_mentions(db: Session, workspace: Workspace, event: dict) -> int:
         if sender_email:
             recipients.discard(sender_email)
     if not recipients:
-        return 0
+        return set()
     thread_title = (channel.title if channel is not None and channel.title else None) or channel_name
     name = _sender_name(db, wid, event, sender_email)
     message = _snippet(_readable_mentions(db, wid, payload.get("content")))
     source = str(event.get("source") or "")
 
-    count = 0
+    notified = set()
     for email in sorted(recipients):
         if not _is_member(db, workspace, email):
             continue
@@ -332,8 +332,8 @@ def _notify_mentions(db: Session, workspace: Workspace, event: dict) -> int:
             reason="mention",
             push=True,
         )
-        count += 1
-    return count
+        notified.add(email)
+    return notified
 
 
 __all__ = ["notify_people_for_event", "dm_session_id", "mentioned_people"]

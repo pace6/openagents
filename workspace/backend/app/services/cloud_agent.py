@@ -1071,12 +1071,23 @@ async def _post_response(
         context.extra["route_room_mentions"] = True
 
     try:
-        await pipeline.process(event, context)
+        event = await pipeline.process(event, context)
     except EventRejected as exc:
         logger.warning("cloud_agent: response event rejected: %s", exc.reason)
         return
 
     db.commit()
+
+    snapshot = {
+        "id": event.id,
+        "type": event.type,
+        "source": event.source,
+        "target": event.target,
+        "payload": event.payload,
+        "metadata": event.metadata,
+        "timestamp": event.timestamp,
+        "visibility": getattr(event.visibility, "value", event.visibility),
+    }
 
     # Push. Not automatic: the fan-out is scheduled by the `POST /v1/events`
     # handler, and this path reaches the pipeline directly — so without this
@@ -1090,31 +1101,10 @@ async def _post_response(
     try:
         from app.services.push import fanout_for_event
 
-        await asyncio.to_thread(
-            fanout_for_event,
-            workspace_id,
-            {
-                "id": event.id,
-                "type": event.type,
-                "source": event.source,
-                "target": event.target,
-                "payload": event.payload,
-                "metadata": event.metadata,
-                "timestamp": event.timestamp,
-            },
-        )
+        await asyncio.to_thread(fanout_for_event, workspace_id, snapshot)
     except Exception:
         logger.exception("cloud_agent: push fan-out failed for %s", agent_name)
 
-    snapshot = {
-        "id": event.id,
-        "type": event.type,
-        "source": event.source,
-        "target": event.target,
-        "payload": event.payload,
-        "metadata": event.metadata,
-        "timestamp": event.timestamp,
-    }
     # Publish to Redis so SSE clients receive the event in real-time
     try:
         from app import cache

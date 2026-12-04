@@ -1,5 +1,7 @@
 """Address completed issue work to the human who requested that turn."""
 
+from collections.abc import Collection
+
 from sqlalchemy import select
 
 from app.models import Channel, EventRecord, Issue, IssueThread, NotificationRecord, Workspace
@@ -7,7 +9,7 @@ from app.services.access_model import Principal, can_view_channel, role_for_emai
 from app.services.notify import notify
 
 
-def notify_issue_completion(db, workspace_id: str, event: dict) -> bool:
+def notify_issue_completion(db, workspace_id: str, event: dict, *, addressed: Collection[str] = ()) -> bool:
     """Handle issue completions before generic thread push fan-out.
 
     The persisted reply's requester was resolved by workspace_mod from the
@@ -62,5 +64,6 @@ def notify_issue_completion(db, workspace_id: str, event: dict) -> bool:
                message=f'{issue.title}\n{content[:240]}',
                channel_name=channel.name,
                link_url=f'/{workspace.slug or workspace.id}/issues/{issue.number or issue.id}',
-               recipient_email=requester, kind='issue_completed', action_ref=ref)
+               recipient_email=requester, kind='issue_completed', action_ref=ref,
+               push=requester not in addressed)
     return True
