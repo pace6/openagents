@@ -54,6 +54,7 @@ from app.database import get_db
 from app.response import ResponseCode, json_response, success_response
 from app.routers.network import _emit_event_blocking, _resolve_workspace
 from app.services import guest_links as svc
+from app.services.event_store import EventStore, ReceiptId, Service
 from openagents.core.onm_events import Event
 
 logger = logging.getLogger(__name__)
@@ -397,8 +398,7 @@ def guest_post(token: str, body: GuestMessage, background_tasks: BackgroundTasks
     from app.routers.sharing import _after_message_hooks
     _after_message_hooks(background_tasks, str(workspace.id), posted)
 
-    from app.models import EventRecord
-    record = db.get(EventRecord, posted.id)
+    record = EventStore(db, workspace.id, Service()).get_events(ReceiptId(posted.id)).get(posted.id)
     if record is not None:
         return _ok(svc.serialize_event(record))
     return _ok({"id": posted.id, "type": posted.type, "source": posted.source, "target": posted.target,
@@ -484,8 +484,7 @@ def owner_room_post(network: str, body: GuestMessage, background_tasks: Backgrou
         return _fail(svc.LinkError(502, "Your message couldn't be delivered. Try again."))
     from app.routers.sharing import _after_message_hooks
     _after_message_hooks(background_tasks, str(workspace.id), posted)
-    from app.models import EventRecord
-    record = db.get(EventRecord, posted.id)
+    record = EventStore(db, workspace.id, Service()).get_events(ReceiptId(posted.id)).get(posted.id)
     return _ok(svc.serialize_event(record) if record is not None else {"id": posted.id})
 
 
@@ -545,7 +544,7 @@ def owner_room_decide(network: str, request_id: str, body: RequestDecision, back
     except svc.LinkError as e:
         return _fail(e)
     _release(db, workspace, req, release, background_tasks)
-    return _ok({"request": svc.serialize_request(db, req)})
+    return _ok({"request": svc.serialize_request(db, req, str(workspace.id))})
 
 
 class ForkRequest(BaseModel):
@@ -607,7 +606,7 @@ def workspace_decide(request_id: str, network: str, channel: str, body: RequestD
     except svc.LinkError as e:
         return _fail(e)
     _release(db, workspace, req, release, background_tasks)
-    return _ok({"request": svc.serialize_request(db, req)})
+    return _ok({"request": svc.serialize_request(db, req, str(workspace.id))})
 
 
 def _release(db, workspace, req, release, background_tasks):

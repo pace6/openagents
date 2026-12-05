@@ -25,8 +25,9 @@ from typing import Optional
 
 from sqlalchemy import select
 
-from app.models import Channel, ChannelMember, EventRecord
+from app.models import Channel, ChannelMember
 from app.services import bot_files
+from app.services.event_store import EventMatch, EventStore, ExactTarget, Order, POSTED, Projection, Service, Since
 
 TOOLS = [
     {
@@ -129,15 +130,10 @@ def _room(rooms: list, wanted) -> tuple[Optional[object], Optional[str]]:
 
 def _posted_before(db, cfg, target: str, key: str) -> bool:
     since = int(time.time() * 1000) - _KEY_WINDOW_MS
-    rows = db.execute(
-        select(EventRecord.metadata_).where(
-            EventRecord.network_id == cfg.workspace_id,
-            EventRecord.type == "workspace.message.posted",
-            EventRecord.source == f"openagents:{cfg.agent_name}",
-            EventRecord.target == target,
-            EventRecord.timestamp >= since,
-        ).order_by(EventRecord.timestamp.desc()).limit(500)
-    ).scalars().all()
+    rows = EventStore(db, cfg.workspace_id, Service()).read_events(
+        ExactTarget(target), Since(since, 500, Order.NEWEST_BY_TIME),
+        EventMatch(type=POSTED, source=f"openagents:{cfg.agent_name}"), Projection.METADATA,
+    )
     return any((m or {}).get("post_key") == key for m in rows)
 
 

@@ -23,6 +23,7 @@ from app.models import (
     EventRecord,
     ReadMarker,
 )
+from app.services.event_store import Channel as EventChannel, EventStore, Order, Service, Whole
 
 # Transient rows (typing, status lines, live todo lists, approval cards) are
 # not conversation; an approval card in the fork would also act on the
@@ -93,13 +94,7 @@ def fork_channel(db: Session, source: Channel, owner_email: str, *, title: Optio
             updated_by=brief.updated_by,
         ))
 
-    records = db.execute(
-        select(EventRecord).where(
-            EventRecord.network_id == source.workspace_id,
-            EventRecord.target == f"channel/{source.name}",
-            EventRecord.type == "workspace.message.posted",
-        ).order_by(EventRecord.timestamp, EventRecord.id)
-    ).scalars().all()
+    records = EventStore(db, source.workspace_id, Service()).read_messages(EventChannel(source.name), Whole(Order.OLDEST))
     records = [r for r in records if _forkable(r)]
     id_map = {r.id: str(uuid.uuid4()) for r in records}
     for record in records:

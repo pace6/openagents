@@ -19,10 +19,20 @@ from __future__ import annotations
 
 from typing import Optional
 
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import EventRecord
+from app.services.event_store import (
+    EventMatch,
+    EventStore,
+    ExactTarget,
+    Latest,
+    Order,
+    POSTED,
+    Projection,
+    Service,
+    Since,
+)
 
 # Shared by the scheduler and activity UI: unanswered runs can recover after this window.
 ROUTINE_STUCK_MS = 30 * 60 * 1000
@@ -67,31 +77,17 @@ def consecutive_failed_runs(
     an unanswered run may still be working, and is not a failure.
     """
     target = f"channel/{channel_name}"
-    fires = db.execute(
-        select(EventRecord.timestamp)
-        .where(
-            EventRecord.network_id == workspace_id,
-            EventRecord.target == target,
-            EventRecord.type == "workspace.message.posted",
-            EventRecord.source == "system:routine",
-        )
-        .order_by(EventRecord.timestamp.desc())
-        .limit(LOOKBACK_FIRES)
-    ).scalars().all()
+    store = EventStore(db, workspace_id, Service())
+    room = ExactTarget(target)
+    fires = store.read_events(
+        room, Latest(LOOKBACK_FIRES, Order.NEWEST_BY_TIME), EventMatch(type=POSTED, source="system:routine"), Projection.TIMESTAMP,
+    )
     if not fires:
         return 0, None
 
-    replies = db.execute(
-        select(EventRecord)
-        .where(
-            EventRecord.network_id == workspace_id,
-            EventRecord.target == target,
-            EventRecord.type == "workspace.message.posted",
-            EventRecord.source == f"openagents:{agent_name}",
-            EventRecord.timestamp > fires[-1],
-        )
-        .order_by(EventRecord.timestamp.asc())
-    ).scalars().all()
+    replies = store.read_messages(
+        room, Since(fires[-1], order=Order.OLDEST_BY_TIME, inclusive=False), EventMatch(source=f"openagents:{agent_name}"),
+    )
 
     failures = 0
     for i, fired_at in enumerate(fires):

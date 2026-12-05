@@ -1,12 +1,12 @@
 """Idempotent message delivery using the existing event primary key (no migration)."""
 
+from app.services.event_store import EventStore, ReceiptId, Service
 import hashlib
 import json
 import uuid
 
 from sqlalchemy import text
 
-from app.models import EventRecord
 
 
 def prepare_delivery(db, event, key):
@@ -28,7 +28,7 @@ def prepare_delivery(db, event, key):
     if db.get_bind().dialect.name == "postgresql":
         lock_id = int.from_bytes(hashlib.sha256(identity.encode()).digest()[:8], "big", signed=True)
         db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": lock_id})
-    existing = db.get(EventRecord, event.id)
+    existing = EventStore(db, event.network, Service()).get_events(ReceiptId(event.id)).get(event.id)
     if existing and (existing.metadata_ or {}).get("_delivery_hash") != fingerprint:
         raise ValueError("Idempotency key already used for a different message")
     event.metadata["_delivery_hash"] = fingerprint

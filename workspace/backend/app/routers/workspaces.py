@@ -50,6 +50,7 @@ from app.access import (
 )
 from app.response import ResponseCode, json_response, success_response
 from app.routers.network import _workspace_filter
+from app.services.event_store import EventMatch, EventStore, Latest, Order, Service, WorkspaceEvents
 
 logger = logging.getLogger(__name__)
 
@@ -971,7 +972,6 @@ def generate_member_description(
     infer a specialty. Returns the suggestion WITHOUT saving — the client shows
     it for review and persists via PATCH /members/{name} if the user accepts.
     """
-    from app.models import EventRecord
     from app.mods.workspace_mod import (
         _anthropic_text, _get_llm_client, _get_router_model, _get_router_api_key,
     )
@@ -1003,16 +1003,9 @@ def generate_member_description(
         )
 
     # Gather up to 15 of the agent's own recent chat messages for signal.
-    recent = db.execute(
-        select(EventRecord)
-        .where(
-            EventRecord.network_id == workspace.id,
-            EventRecord.source == f"openagents:{agent_name}",
-            EventRecord.type == "workspace.message.posted",
-        )
-        .order_by(EventRecord.timestamp.desc())
-        .limit(15)
-    ).scalars().all()
+    recent = EventStore(db, workspace.id, Service()).read_messages(
+        WorkspaceEvents(), Latest(15, Order.NEWEST_BY_TIME), EventMatch(source=f"openagents:{agent_name}"),
+    )
     recent.reverse()
     snippets = []
     for evt in recent:

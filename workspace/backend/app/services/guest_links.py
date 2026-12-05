@@ -50,6 +50,23 @@ from app.models import (
     WorkspaceMembership,
 )
 from app.naming import has_unsafe_chars, sanitize_inline
+from app.services.event_store import (
+    After,
+    Before,
+    Channel as EventChannel,
+    Cursor,
+    EventMatch,
+    EventStore,
+    GuestAnchor,
+    Latest,
+    Order,
+    POSTED,
+    Projection,
+    ReceiptId,
+    Service,
+    Visibility,
+    Whole,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -585,37 +602,27 @@ def channel_messages(db: Session, workspace: Workspace, channel: Channel, after:
                      before: Optional[str] = None) -> dict:
     """One page of a thread's messages, in the shape guests (and the owner jam) read."""
     limit = max(1, min(int(limit or 100), 200))
-    base = select(EventRecord).where(
-        EventRecord.network_id == str(workspace.id),
-        EventRecord.type == "workspace.message.posted",
-        EventRecord.target == f"channel/{channel.name}",
-        EventRecord.visibility != "direct",
-    )
+    store = EventStore(db, str(workspace.id), Service())
+    room = EventChannel(channel.name)
+    where = EventMatch(visibility=Visibility.CHANNEL_HISTORY)
     if after and before:
         raise LinkError(400, "Use either 'after' or 'before', not both")
     if before:
-        anchor = db.get(EventRecord, before)
+        anchor = EventStore(db, workspace.id, Service()).get_events(GuestAnchor(before)).get(before)
         if anchor is None or anchor.target != f"channel/{channel.name}":
             raise LinkError(400, "Unknown 'before' message")
-        rows = db.execute(base.where(
-            (EventRecord.timestamp < anchor.timestamp)
-            | ((EventRecord.timestamp == anchor.timestamp) & (EventRecord.id < anchor.id))
-        ).order_by(EventRecord.timestamp.desc(), EventRecord.id.desc()).limit(limit + 1)).scalars().all()
+        rows = store.read_messages(room, Before(Cursor(anchor.timestamp, anchor.id), limit + 1), where)
         has_more = len(rows) > limit
         rows = list(reversed(rows[:limit]))
     elif after:
-        anchor = db.get(EventRecord, after)
+        anchor = EventStore(db, workspace.id, Service()).get_events(GuestAnchor(after)).get(after)
         if anchor is None or anchor.target != f"channel/{channel.name}":
             raise LinkError(400, "Unknown 'after' message")
-        rows = db.execute(base.where(
-            (EventRecord.timestamp > anchor.timestamp)
-            | ((EventRecord.timestamp == anchor.timestamp) & (EventRecord.id > anchor.id))
-        ).order_by(EventRecord.timestamp, EventRecord.id).limit(limit + 1)).scalars().all()
+        rows = store.read_messages(room, After(Cursor(anchor.timestamp, anchor.id), limit + 1), where)
         has_more = len(rows) > limit
         rows = rows[:limit]
     else:
-        rows = db.execute(base.order_by(EventRecord.timestamp.desc(), EventRecord.id.desc())
-                          .limit(limit + 1)).scalars().all()
+        rows = store.read_messages(room, Latest(limit + 1), where)
         has_more = len(rows) > limit
         rows = list(reversed(rows[:limit]))
     return {"messages": [serialize_event(r) for r in rows], "hasMore": has_more}
@@ -1045,10 +1052,9 @@ def import_into(db: Session, source: Workspace, token: Optional[str], user, targ
                             "session_id": m.session_id})
 
     # History: the same messages, now in the new thread.
-    records = db.execute(select(EventRecord).where(
-        EventRecord.network_id == str(workspace.id), EventRecord.target == f"channel/{channel.name}",
-        EventRecord.type == "workspace.message.posted",
-    ).order_by(EventRecord.timestamp, EventRecord.id)).scalars().all()
+    records = EventStore(db, str(workspace.id), Service()).read_messages(
+        EventChannel(channel.name), Whole(Order.OLDEST),
+    )
     for r in records:
         meta = dict(r.metadata_ or {})
         meta["imported_from_event_id"] = r.id
@@ -1172,9 +1178,9 @@ def _notice(db: Session, workspace: Workspace, channel: Channel, content: str, m
     return rec
 
 
-def serialize_request(db: Session, req: ThreadGuestRequest) -> dict:
+def serialize_request(db: Session, req: ThreadGuestRequest, workspace_id: str) -> dict:
     guest = db.get(ThreadGuest, req.guest_id)
-    event = db.get(EventRecord, req.event_id)
+    event = EventStore(db, workspace_id, Service()).get_events(ReceiptId(req.event_id)).get(req.event_id)
     return {
         "id": req.id,
         "status": req.status,
@@ -1193,7 +1199,7 @@ def pending_requests(db: Session, workspace: Workspace, channel: Channel) -> Lis
     rows = db.execute(select(ThreadGuestRequest).where(
         ThreadGuestRequest.link_id.in_(link_ids), ThreadGuestRequest.status == "pending",
     ).order_by(ThreadGuestRequest.created_at)).scalars().all()
-    return [serialize_request(db, r) for r in rows]
+    return [serialize_request(db, r, str(workspace.id)) for r in rows]
 
 
 def decide_request(db: Session, workspace: Workspace, channel: Channel, request_id: str, decision: str,
@@ -1209,7 +1215,7 @@ def decide_request(db: Session, workspace: Workspace, channel: Channel, request_
         raise LinkError(404, "Request not found")
     if req.status != "pending":
         raise LinkError(409, f"This request was already {req.status}")
-    original = db.get(EventRecord, req.event_id)
+    original = EventStore(db, workspace.id, Service()).get_events(ReceiptId(req.event_id)).get(req.event_id)
     guest = db.get(ThreadGuest, req.guest_id)
     guest_name = guest.display_name if guest else "the guest"
     req.status = "approved" if decision == "approve" else "declined"
@@ -1369,10 +1375,9 @@ def thread_file(db: Session, workspace: Workspace, channel: Channel, file_id: st
         raise LinkError(404, "File not found")
     if f.channel_name != channel.name:
         attached = False
-        for (payload,) in db.execute(select(EventRecord.payload).where(
-            EventRecord.network_id == str(workspace.id), EventRecord.target == f"channel/{channel.name}",
-            EventRecord.type == "workspace.message.posted",
-        )).all():
+        for payload in EventStore(db, str(workspace.id), Service()).read_events(
+            EventChannel(channel.name), Whole(), EventMatch(type=POSTED), Projection.PAYLOAD,
+        ):
             for a in (payload or {}).get("attachments") or []:
                 if isinstance(a, dict) and str(a.get("fileId") or a.get("file_id") or a.get("id")) == f.id:
                     attached = True

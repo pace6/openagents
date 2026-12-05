@@ -25,6 +25,7 @@ the trash), and changes only records it may act on, as deleting one file on
 the web takes. It never deletes for good: the trash only, no purge.
 """
 
+from app.services.event_store import EventStore, ReceiptId, Service
 import base64
 import binascii
 import io
@@ -156,10 +157,9 @@ def _given(args: dict, key: str) -> Optional[str]:
 # The waking message's files
 # ---------------------------------------------------------------------------
 
-def _trigger(db, fields: dict) -> Optional[dict]:
+def _trigger(db, workspace_id, fields: dict) -> Optional[dict]:
     """The wake's message as the attachment helpers read an event."""
-    from app.models import EventRecord
-    row = db.get(EventRecord, fields.get("e")) if fields.get("e") else None
+    row = EventStore(db, workspace_id, Service()).get_events(ReceiptId(fields["e"])).get(fields["e"]) if fields.get("e") else None
     if row is None:
         return None
     return {"id": row.id, "source": row.source, "target": row.target, "payload": row.payload or {},
@@ -168,7 +168,7 @@ def _trigger(db, fields: dict) -> Optional[dict]:
 
 def _files(db, cfg, fields: dict) -> list:
     from app.services.message_attachments import _readable
-    event = _trigger(db, fields)
+    event = _trigger(db, cfg.workspace_id, fields)
     return _readable(db, cfg.workspace_id, event) if event else []
 
 

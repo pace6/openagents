@@ -29,6 +29,7 @@ from app.routers.network import (
     _resolve_workspace,
     _verify_workspace_access,
 )
+from app.services.event_store import Channels, EventStore, Order, Service, Whole
 from openagents.core.onm_events import Event
 
 logger = logging.getLogger(__name__)
@@ -278,7 +279,7 @@ def _enrich(db: Session, workspace_id: str, tasks_list: list) -> list:
     One query for all runs, one for the latest chat message per need-input
     channel — not a query per task.
     """
-    from app.models import EventRecord, WorkflowRun
+    from app.models import WorkflowRun
     from app.services.workflow import run_info
 
     wf_channels = [t.channel_name for t in tasks_list if t.workflow_id and t.channel_name]
@@ -301,13 +302,9 @@ def _enrich(db: Session, workspace_id: str, tasks_list: list) -> list:
     last_by_channel: dict = {}
     if question_channels or activity_channels:
         targets = [f"channel/{c}" for c in question_channels | activity_channels]
-        events = db.execute(
-            select(EventRecord).where(
-                EventRecord.network_id == workspace_id,
-                EventRecord.type == "workspace.message.posted",
-                EventRecord.target.in_(targets),
-            ).order_by(EventRecord.timestamp.asc())
-        ).scalars().all()
+        events = EventStore(db, workspace_id, Service()).read_messages(
+            Channels(tuple(c.removeprefix("channel/") for c in targets)), Whole(Order.OLDEST_BY_TIME),
+        )
         for e in events:  # ascending → the last qualifying message per channel wins
             channel = e.target[len("channel/"):]
             msg_type = (e.payload or {}).get("message_type", "chat")

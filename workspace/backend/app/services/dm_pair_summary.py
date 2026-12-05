@@ -84,9 +84,9 @@ def shadow_compare(db, workspace_id, served: dict) -> None:
 
 
 def _aggregate(conn, workspace_id) -> dict:
-    from app.services.conversation_queries import conversation_pairs_query
+    from app.services.event_store import AllConversationPairs, EventStore, Service
     return {(r.agent_a, r.agent_b): (r.last_ts, r.msg_count)
-            for r in conn.execute(conversation_pairs_query(str(workspace_id), 1_000_000_000))}
+            for r in EventStore(conn, str(workspace_id), Service()).list_conversations(AllConversationPairs(backfill=True))}
 
 
 def backfill_workspace(engine, workspace_id, statement_timeout_ms: int = BACKFILL_STATEMENT_TIMEOUT_MS) -> dict:

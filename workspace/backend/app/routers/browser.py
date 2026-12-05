@@ -29,7 +29,7 @@ from typing import Literal, Optional
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, Query, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
-from sqlalchemy import func, or_, select, text, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import OperationalError
 from app.access import resolve_current_user
@@ -48,12 +48,22 @@ from app.browser_creds import (
 )
 from app.database import get_db
 from app.net_security import UnsafeURLError
-from app.models import BrowserContext, BrowserTab, BrowserUsage, Channel, EventRecord, Workspace
+from app.models import BrowserContext, BrowserTab, BrowserUsage, Channel, Workspace
 from app.response import ResponseCode, json_response, success_response
 from app.routers.network import (
     _emit_event,
     _resolve_workspace,
     _verify_workspace_access,
+)
+from app.services.event_store import (
+    AddressPair,
+    EventMatch,
+    EventStore,
+    Latest,
+    Order,
+    POSTED,
+    Projection,
+    Service,
 )
 from openagents.core.onm_events import Event
 
@@ -443,12 +453,9 @@ def _browser_conversation(db, workspace_id, actor, channel):
             return None
         # A tab must refer to a real conversation in this workspace. Merely
         # claiming another person's address cannot announce work in their DM.
-        exists = db.execute(select(EventRecord.id).where(
-            EventRecord.network_id == str(workspace_id),
-            EventRecord.type == "workspace.message.posted",
-            or_((EventRecord.source == actor) & (EventRecord.target == counterpart),
-                (EventRecord.source == counterpart) & (EventRecord.target == actor)),
-        ).limit(1)).first()
+        exists = EventStore(db, str(workspace_id), Service()).read_events(
+            AddressPair(actor, counterpart), Latest(1, Order.UNSORTED), EventMatch(type=POSTED), Projection.ID,
+        )
         if not exists:
             return None
         return "dm:" + ",".join(sorted(addresses)), counterpart

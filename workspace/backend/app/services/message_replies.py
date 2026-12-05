@@ -1,7 +1,6 @@
 """Resolve reply citations from stored messages, never client-supplied excerpts."""
-from sqlalchemy import select
 from openagents.core.onm_mods import EventRejected
-from app.models import EventRecord
+from app.services.event_store import EventStore, MessageIds, Service
 from app.services.people_notify import dm_session_id
 
 
@@ -12,10 +11,7 @@ def attach_reply(event, db, workspace, channel=None):
         return
     if not isinstance(reference, str):
         raise EventRejected('workspace_mod', 'invalid_reply')
-    original = db.execute(select(EventRecord).where(
-        EventRecord.id == reference, EventRecord.network_id == workspace.id,
-        EventRecord.type == 'workspace.message.posted',
-    )).scalar_one_or_none()
+    original = EventStore(db, workspace.id, Service()).get_events(MessageIds((reference,))).get(reference)
     if not original:
         raise EventRejected('workspace_mod', 'reply_message_unavailable')
     if event.target.startswith('channel/'):

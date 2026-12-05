@@ -4,8 +4,9 @@ from collections.abc import Collection
 
 from sqlalchemy import select
 
-from app.models import Channel, EventRecord, Issue, IssueThread, NotificationRecord, Workspace
+from app.models import Channel, Issue, IssueThread, NotificationRecord, Workspace
 from app.services.access_model import Principal, can_view_channel, role_for_email
+from app.services.event_store import EventStore, RawEventIds, RowConsistency, Service
 from app.services.notify import notify
 
 
@@ -21,9 +22,8 @@ def notify_issue_completion(db, workspace_id: str, event: dict, *, addressed: Co
 
     if event.get('type') != 'workspace.message.posted' or not str(event.get('source', '')).startswith('openagents:'):
         return False
-    record = db.scalar(select(EventRecord).where(
-        EventRecord.id == event.get('id'), EventRecord.network_id == workspace_id,
-    ).with_for_update())
+    event_id = event.get('id')
+    record = EventStore(db, workspace_id, Service()).get_events(RawEventIds((event_id,)), RowConsistency.FOR_UPDATE).get(event_id)
     if not record or record.type != 'workspace.message.posted' or not record.source.startswith('openagents:'):
         return False
     payload = record.payload or {}

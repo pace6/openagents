@@ -6,11 +6,12 @@ from pydantic_core import PydanticCustomError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app.database import get_db
-from app.models import EventRecord, MessageReaction, Channel
+from app.models import MessageReaction, Channel
 from app.routers.sharing import _load
 from app.services.access_model import can_view_channel
 from app.services.emoji_catalog import emoji_groups, reaction_emoji
 from app.response import success_response
+from app.services.event_store import EventStore, RawEventIds, RowConsistency, Service
 
 router = APIRouter(prefix="/v1/reactions", tags=["Reactions"])
 class QueryInput(BaseModel):
@@ -87,7 +88,7 @@ def query_reactions(body: QueryInput, network: str, db: Session = Depends(get_db
     if err: return err
     if not ctx.viewer.is_human or not ctx.viewer.email:
         raise HTTPException(403,'Sign in to view reactions')
-    events=db.execute(select(EventRecord).where(EventRecord.network_id==ctx.wid,EventRecord.id.in_(body.ids))).scalars()
+    events = EventStore(db, ctx.wid, Service()).get_events(RawEventIds(tuple(body.ids))).values()
     ids = _visible_ids(db, ctx, events)
     return success_response(_summary(db,ids,ctx.viewer.email))
 
@@ -98,7 +99,9 @@ def set_reaction(event_id: str, body: ReactionInput, network: str, background_ta
     if not ctx.viewer.is_human or not ctx.viewer.email or ctx.role not in ('member','admin','owner'):
         raise HTTPException(403,'Sign in as a workspace member to react')
     # Lock the message so concurrent toggles cannot create duplicate reactions.
-    event=db.execute(select(EventRecord).where(EventRecord.id==event_id,EventRecord.network_id==ctx.wid).with_for_update()).scalar_one_or_none()
+    event = EventStore(db, ctx.wid, Service()).get_events(
+        RawEventIds((event_id,)), RowConsistency.FOR_UPDATE,
+    ).get(event_id)
     if not _visible_ids(db, ctx, [event]):
         raise HTTPException(404,'Message not found')
     key=(event_id,ctx.viewer.email,body.emoji)

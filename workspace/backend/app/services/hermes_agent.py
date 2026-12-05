@@ -41,6 +41,16 @@ from typing import AsyncIterator, Optional
 import httpx
 
 from app.config import config
+from app.services.event_store import (
+    EventMatch,
+    EventStore,
+    ExactTarget,
+    Latest,
+    Order,
+    POSTED,
+    Projection,
+    Service,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -284,19 +294,15 @@ async def deliver_answer(db, workspace_id: str, event_data: dict, cloud_config, 
 def answered_already(db, workspace_id: str, agent_name: str, event_data: dict) -> bool:
     """True when the bot already answered this trigger here (a run picked up
     after a restart must not post a second time)."""
-    from sqlalchemy import select
 
-    from app.models import EventRecord
     from app.services.bot_reactions import reaction_of
     reply_to = (reaction_of(event_data) or {}).get("message_id") or event_data.get("id")
     if not reply_to:
         return False
-    rows = db.execute(select(EventRecord.metadata_).where(
-        EventRecord.network_id == str(workspace_id),
-        EventRecord.type == "workspace.message.posted",
-        EventRecord.source == f"openagents:{agent_name}",
-        EventRecord.target == event_data.get("target", ""),
-    ).order_by(EventRecord.timestamp.desc()).limit(100)).scalars().all()
+    rows = EventStore(db, str(workspace_id), Service()).read_events(
+        ExactTarget(event_data.get("target", "")), Latest(100, Order.NEWEST_BY_TIME),
+        EventMatch(type=POSTED, source=f"openagents:{agent_name}"), Projection.METADATA,
+    )
     return any((m or {}).get("in_reply_to") == reply_to for m in rows)
 
 

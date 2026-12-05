@@ -165,7 +165,7 @@ async def _fire_due_in_thread():
     """
     from sqlalchemy import select, update
     from app.database import SessionLocal
-    from app.models import EventRecord, RoutineRecord, TimerRecord, Workspace
+    from app.models import RoutineRecord, TimerRecord, Workspace
     from app.pipeline_factory import pipeline
     from app.routers.routines import _compute_next_fires_at
     from app.services.routine_backoff import backoff_wait_ms, consecutive_failed_runs
@@ -308,32 +308,16 @@ async def _fire_due_in_thread():
             # above already advanced the schedule, so the next due tick
             # re-checks. A run that produces no answer within ROUTINE_STUCK_MS
             # (crashed adapter, etc.) is allowed to re-fire so it can recover.
-            last_fire = db.execute(
-                select(EventRecord)
-                .where(
-                    EventRecord.network_id == workspace.id,
-                    EventRecord.target == f"channel/{channel_name}",
-                    EventRecord.type == "workspace.message.posted",
-                    EventRecord.source == "system:routine",
-                )
-                .order_by(EventRecord.timestamp.desc())
-                .limit(1)
-            ).scalar_one_or_none()
+            store = EventStore(db, workspace.id, Service())
+            room = EventChannel(channel_name)
+            last_fire = next(iter(store.read_messages(room, Latest(1, Order.NEWEST_BY_TIME), EventMatch(source="system:routine"))), None)
             if last_fire is not None:
-                answered = db.execute(
-                    select(EventRecord.id)
-                    .where(
-                        EventRecord.network_id == workspace.id,
-                        EventRecord.target == f"channel/{channel_name}",
-                        EventRecord.type == "workspace.message.posted",
-                        EventRecord.source == f"openagents:{agent_name}",
-                        EventRecord.timestamp > last_fire.timestamp,
-                        EventRecord.payload["message_type"].astext == "chat",
-                    )
-                    .limit(1)
-                ).scalar_one_or_none()
+                answered = store.read_events(
+                    room, Since(last_fire.timestamp, inclusive=False),
+                    EventMatch(type=POSTED, source=f"openagents:{agent_name}", chat=ChatKind.EXACT), Projection.EXISTS,
+                )
                 run_age_ms = now_ms - int(last_fire.timestamp or 0)
-                if answered is None and run_age_ms < ROUTINE_STUCK_MS:
+                if not answered and run_age_ms < ROUTINE_STUCK_MS:
                     # Previous run still working — skip (schedule already advanced).
                     continue
 
@@ -679,6 +663,18 @@ class AgentIdentityMiddleware:
 app.add_middleware(AgentIdentityMiddleware)
 
 from app.request_auth import RequestAuthMiddleware
+from app.services.event_store import (
+    Channel as EventChannel,
+    ChatKind,
+    EventMatch,
+    EventStore,
+    Latest,
+    Order,
+    POSTED,
+    Projection,
+    Service,
+    Since,
+)
 
 app.add_middleware(RequestAuthMiddleware)
 

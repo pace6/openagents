@@ -23,7 +23,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, Header
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import exists, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.access import (
@@ -35,17 +35,19 @@ from app.access import (
 )
 from app.database import get_db
 from app.firebase_auth import verify_identity_token
-from app.models import (
-    ChannelHumanMember,
-    EventRecord,
-    DeviceToken,
-    User,
-    Workspace,
-    WorkspaceCollaborator,
-    WorkspaceMembership,
-)
+from app.models import ChannelHumanMember, DeviceToken, User, Workspace, WorkspaceCollaborator, WorkspaceMembership
 from app.response import ResponseCode, json_response, success_response
 from app.routers.network import _extract_bearer
+from app.services.event_store import (
+    EventMatch,
+    EventStore,
+    Like,
+    POSTED,
+    Projection,
+    Service,
+    Whole,
+    WorkspaceEvents,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -127,11 +129,9 @@ def list_account_workspaces(
     invited = any(role != "owner" for _, role in rows)
 
     def untouched(ws):
-        return not db.execute(select(exists().where(
-            EventRecord.network_id == ws.id,
-            EventRecord.type == "workspace.message.posted",
-            EventRecord.source.like("human:%"),
-        ))).scalar()
+        return not EventStore(db, ws.id, Service()).read_events(
+            WorkspaceEvents(), Whole(), EventMatch(type=POSTED, source=Like("human:%")), Projection.EXISTS,
+        )
 
     results = [
         {

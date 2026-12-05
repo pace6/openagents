@@ -22,7 +22,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models import Channel, ChannelHumanMember, EventRecord
+from app.models import Channel, ChannelHumanMember
 from app.response import ResponseCode, json_response, success_response
 from app.routers.network import _emit_event_blocking
 from app.routers.sharing import (
@@ -42,6 +42,7 @@ from app.services.access_model import (
     channel_participant_emails,
     normalize_visibility,
 )
+from app.services.event_store import Channels, EventStore, POSTED, Service
 from app.services.notify import notify
 from openagents.core.onm_events import Event
 
@@ -300,13 +301,9 @@ def admin_private_threads(
         .group_by(ChannelHumanMember.channel_id)
     ).all())
     targets = [f"channel/{c.name}" for c in channels]
-    message_counts = dict(db.execute(
-        select(EventRecord.target, func.count()).where(
-            EventRecord.network_id == ctx.workspace.id,
-            EventRecord.type == "workspace.message.posted",
-            EventRecord.target.in_(targets),
-        ).group_by(EventRecord.target)
-    ).all())
+    message_counts = EventStore(db, ctx.workspace.id, Service()).count_events_by_room(
+        Channels(tuple(c.name for c in channels)), POSTED,
+    )
     owner_names = _display_names(db, [_norm(c.owner_email) for c in channels if c.owner_email])
     threads = []
     for c in channels:

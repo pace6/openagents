@@ -19,8 +19,9 @@ from uuid import UUID
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy import and_, cast, func, or_, select, Text, union_all
-from sqlalchemy.orm import Session, aliased
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from app import cache
@@ -30,9 +31,32 @@ from app.pipeline_factory import pipeline
 from app.response import ResponseCode, json_response, success_response
 from app.routers.network import _verify_workspace_access, _workspace_filter
 from app.services import link_previews
+from app.services.event_store import (
+    _dm_addresses,
+    _dm_privacy_clause as _dm_privacy_clause,
+    Agent,
+    Cites,
+    ConversationDetails,
+    DiscoveredChannels,
+    EventMatch,
+    EventStore,
+    LatestEvent,
+    Like,
+    MessageIds,
+    PollMatch,
+    PollScope,
+    PollWindow,
+    Projection,
+    ReplyTo,
+    RowConsistency,
+    Service,
+    Viewer,
+    Whole,
+    WorkspaceEvents,
+)
 from app.services.unread_window import unread_cutoff_ms
 from app.services.read_state import stream_allows as read_state_stream_allows
-from app.services.poll_queries import POLL_PREFIXES, dm_generation, event_type_filter, poll_generation, resume_cursor, stream_head, workspace_types_matching
+from app.services.poll_queries import dm_generation, poll_generation, resume_cursor, stream_head
 from openagents.core.onm_events import Event
 from openagents.core.onm_mods import EventRejected, PipelineContext
 
@@ -262,53 +286,6 @@ def _extract_bearer(authorization: Optional[str]) -> Optional[str]:
         return authorization[7:].strip()
     return None
 
-
-def _is_person_address(col):
-    """SQL: the address is a person identified by email (`human:<email>`)."""
-    return and_(col.startswith("human:"), col.like("%@%"))
-
-
-def _dm_addresses(viewer) -> Optional[list]:
-    """Addresses that count as "me" for DM privacy, or None for no filter.
-
-    A person: their `human:<email>` (an anonymous visitor: none, so they see
-    only unattributed DMs). An identified agent: its own `openagents:<name>`
-    plus its human owner's address — agents inherit what their owner can see.
-    Machine callers without an identity keep full read (legacy).
-    """
-    kind = getattr(viewer, "kind", None)
-    if kind == "human":
-        return [f"human:{viewer.email}"] if viewer.email else []
-    if kind == "agent" and getattr(viewer, "agent_name", None):
-        out = [f"openagents:{viewer.agent_name}"]
-        if getattr(viewer, "owner_email", None):
-            out.append(f"human:{viewer.owner_email}")
-        return out
-    return None
-
-
-def _dm_privacy_clause(viewer_email):
-    """Rows a person may read, as far as direct messages are concerned.
-
-    Non-direct events are untouched. A direct event is readable when the
-    viewer is one of its two sides, or when neither side is a person with an
-    email — agent↔agent DMs, and legacy `human:user` DMs which cannot be
-    attributed to anyone (kept so existing history does not disappear).
-    """
-    # Accepts a person's email (legacy call shape) or a list of addresses
-    # from _dm_addresses().
-    if isinstance(viewer_email, (list, tuple)):
-        mine = [a for a in viewer_email if a]
-    else:
-        mine = [f"human:{viewer_email}"] if viewer_email else []
-    allowed = [
-        EventRecord.visibility.is_(None),
-        EventRecord.visibility != "direct",
-        and_(~_is_person_address(EventRecord.source), ~_is_person_address(EventRecord.target)),
-    ]
-    if mine:
-        allowed += [EventRecord.source.in_(mine), EventRecord.target.in_(mine)]
-    return or_(*allowed)
 
 
 def _dm_viewer_scope(viewer) -> Optional[str]:
@@ -636,10 +613,8 @@ def recall_message(
     viewer = resolve_viewer(db, workspace, x_workspace_token, authorization)
     if viewer.kind != "human" or not viewer.email:
         raise HTTPException(403, "Sign in as the message sender")
-    original = db.execute(select(EventRecord).where(
-        EventRecord.id == event_id, EventRecord.network_id == workspace.id,
-        EventRecord.type == "workspace.message.posted",
-    ).with_for_update()).scalar_one_or_none()
+    store = EventStore(db, workspace.id, Service())
+    original = store.get_events(MessageIds((event_id,)), RowConsistency.FOR_UPDATE).get(event_id)
     if not original or original.source.lower() != f"human:{viewer.email.lower()}":
         raise HTTPException(403, "Only the sender can recall this message")
     if original.target.startswith("channel/"):
@@ -660,10 +635,9 @@ def recall_message(
         ApprovalRequest.workspace_id == workspace.id,
         ApprovalRequest.policy_requirements["trigger_event_id"].astext == original.id,
     ).limit(1)).first()
-    agent_reply = db.execute(select(EventRecord.id).where(
-        EventRecord.network_id == workspace.id, EventRecord.source.like("openagents:%"),
-        EventRecord.metadata_["in_reply_to"].astext == original.id,
-    ).limit(1)).first()
+    agent_reply = store.read_events(
+        WorkspaceEvents(), Whole(), EventMatch(source=Like("openagents:%"), relation=ReplyTo(original.id)), Projection.EXISTS,
+    )
     if approval or agent_reply:
         raise HTTPException(409, "This message has already started agent work")
     metadata.update(recalled=True, recalled_at=int(time.time() * 1000))
@@ -677,8 +651,7 @@ def recall_message(
     original.payload = {key: value for key, value in (original.payload or {}).items()
                         if key not in ("content", "attachments", "reply_to")}
     original.payload["content"] = ""
-    citations = db.execute(select(EventRecord).where(EventRecord.network_id == workspace.id,
-        EventRecord.metadata_["reply_to"]["message_id"].astext == original.id)).scalars().all()
+    citations = store.read_events(WorkspaceEvents(), Whole(), EventMatch(relation=Cites(original.id)))
     for reply in citations:
         reply.metadata_ = {**reply.metadata_, "reply_to": {
             **reply.metadata_["reply_to"], "content": "", "recalled": True,
@@ -735,10 +708,8 @@ def resolve_routing_choice(
     viewer = resolve_viewer(db, workspace, x_workspace_token, authorization)
     if viewer.kind != "human" or not viewer.email:
         raise HTTPException(403, "Sign in as the message sender")
-    original = db.execute(select(EventRecord).where(
-        EventRecord.id == event_id, EventRecord.network_id == workspace.id,
-        EventRecord.type == "workspace.message.posted",
-    ).with_for_update()).scalar_one_or_none()
+    store = EventStore(db, workspace.id, Service())
+    original = store.get_events(MessageIds((event_id,)), RowConsistency.FOR_UPDATE).get(event_id)
     metadata = (original.metadata_ or {}) if original else {}
     choice = metadata.get("routing_choice")
     if body.reclassify:
@@ -1039,186 +1010,26 @@ def _poll_events_impl(
                             pass
 
     def load_response():
-        query = select(EventRecord).where(EventRecord.network_id == workspace_id)
-        if hidden_targets:
-            query = query.where(EventRecord.target.notin_(list(hidden_targets)))
-        if dm_scope:
-            query = query.where(_dm_privacy_clause(_dm_addresses(viewer)))
-
-        # Filter events to only channels where the agent is a member
-        if member:
-            member_channel_names = db.execute(
-                select(Channel.name).where(
-                    Channel.workspace_id == workspace_id,
-                    Channel.id.in_(
-                        select(ChannelMember.channel_id).where(ChannelMember.agent_name == member)
-                    ),
-                )
-            ).scalars().all()
-            channel_targets = [f"channel/{name}" for name in member_channel_names]
-            if channel_targets:
-                query = query.where(EventRecord.target.in_(channel_targets))
-            else:
-                # Agent is not a member of any channel — return empty
-                return success_response({"events": [], "has_more": False})
-
-        if conversation:
-            parts = [p.strip() for p in conversation.split(",", 1)]
-            if len(parts) != 2 or not parts[0] or not parts[1]:
-                return json_response(ResponseCode.BAD_REQUEST, "conversation must be two comma-separated addresses")
-            a, b = parts
-            query = query.where(
-                EventRecord.visibility == "direct",
-                ~EventRecord.target.startswith("channel/"),
-                or_(
-                    and_(EventRecord.source == a, EventRecord.target == b),
-                    and_(EventRecord.source == b, EventRecord.target == a),
-                ),
-            )
-
-        after_position = None
-        if after:
-            cursor_row = db.execute(
-                select(EventRecord.timestamp, EventRecord.id).where(EventRecord.id == after)
-            ).one_or_none()
-            if cursor_row is not None:
-                after_position = {"id": cursor_row.id, "timestamp": cursor_row.timestamp}
-                # Use (timestamp, id) tuple to avoid skipping/duplicating events with the same timestamp.
-                # The implied `timestamp >=` bound is what lets PostgreSQL range-scan
-                # (network_id, timestamp): it cannot use the OR alone, and without
-                # it every at-head poll walked the workspace's entire history.
-                query = query.where(
-                    EventRecord.timestamp >= cursor_row.timestamp,
-                    or_(
-                        EventRecord.timestamp > cursor_row.timestamp,
-                        and_(EventRecord.timestamp == cursor_row.timestamp, EventRecord.id > cursor_row.id),
-                    )
-                )
-
-        if before:
-            cursor_row = db.execute(
-                select(EventRecord.timestamp, EventRecord.id).where(EventRecord.id == before)
-            ).one_or_none()
-            if cursor_row is not None:
-                query = query.where(
-                    EventRecord.timestamp <= cursor_row.timestamp,
-                    or_(
-                        EventRecord.timestamp < cursor_row.timestamp,
-                        and_(EventRecord.timestamp == cursor_row.timestamp, EventRecord.id < cursor_row.id),
-                    )
-                )
-
-        if target:
-            query = query.where(EventRecord.target == target)
-
-        if channel:
-            query = query.where(EventRecord.target == f"channel/{channel}")
-
-        split_types = None
-        if type:
-            matching = None if type in POLL_PREFIXES else workspace_types_matching(db, workspace_id, type)
-            if matching is not None and len(matching) <= 1:
-                # One concrete type (or none): equality lets PostgreSQL range-scan
-                # (network_id, type, ...) instead of reading every other type.
-                query = query.where(EventRecord.type.in_(matching))
-            elif matching is not None and (target or channel):
-                # Several types in one thread: an IN list makes PostgreSQL read
-                # and sort the whole thread (258k rows), and the prefix filter
-                # walks the workspace's timestamp index until it finds enough of
-                # this thread's rows (10-30 s once the thread goes quiet,
-                # 2026-11-25). Instead read each type's newest rows through
-                # (network_id, type, target, timestamp) and merge (see below).
-                split_types = sorted(matching)
-            else:
-                # Workspace-wide: the prefix filter walks the timestamp index,
-                # which finds recent messages quickly.
-                query = query.where(event_type_filter(type))
-
-        if exclude_message_types:
-            excluded = [t.strip() for t in exclude_message_types.split(",") if t.strip()]
-            if excluded:
-                # payload->>'message_type' — NULL (missing key / non-message event)
-                # must be kept, so the NOT IN check alone is not enough.
-                message_type = EventRecord.payload["message_type"].as_string()
-                query = query.where(
-                    or_(message_type.is_(None), message_type.notin_(excluded))
-                )
-
+        # The cache and wire shape belong to this endpoint. EventStore owns the reads.
+        store = EventStore(db, workspace_id, Agent(viewer) if viewer.kind == "agent" else Viewer(viewer))
+        scope = PollScope(target, channel, conversation, member)
+        dm_addresses = _dm_addresses(viewer) if dm_scope else None
         if target_agents:
-            # Return only events routed to this agent — mirrors the adapter's
-            # client-side `target_agents` filter so agents stop pulling the whole
-            # network's traffic and discarding ~(N-1)/N of it.
-            #
-            # The set matches exactly what the adapter keeps (verified against live
-            # traffic — this filter == the client filter for every agent):
-            #   • events whose metadata.target_agents contains this agent, PLUS
-            #   • *untargeted human* messages (no target_agents key) — the adapter
-            #     broadcasts those.
-            # Untargeted *agent/system* messages are the bulk of a busy workspace's
-            # traffic (agent-to-agent chatter) and the adapter always discards them
-            # when they carry no target list, so returning them was the difference
-            # between "filter is correct" and "filter actually reduces load". They
-            # are excluded here. Events targeted at *other* agents and the
-            # `["__no_response__"]` sentinel are excluded too.
-            if db.bind.dialect.name == "postgresql":
-                # `@>` array containment (GIN-friendly); `? 'target_agents'` detects
-                # the untargeted case, scoped to human senders.
-                query = query.where(
-                    or_(
-                        EventRecord.metadata_.contains({"target_agents": [target_agents]}),
-                        and_(
-                            EventRecord.source.startswith("human:"),
-                            ~EventRecord.metadata_.has_key("target_agents"),
-                        ),
-                    )
-                )
-            else:
-                # SQLite (tests): no JSONB operators — fall back to a text match.
-                # Over-inclusive on the containment side but safe; the adapter
-                # re-filters client-side.
-                meta_text = cast(EventRecord.metadata_, Text)
-                query = query.where(
-                    or_(
-                        meta_text.like(f'%"{target_agents}"%'),
-                        and_(
-                            EventRecord.source.startswith("human:"),
-                            meta_text.notlike('%target_agents%'),
-                        ),
-                    )
-                )
-
-        if search:
-            # Search within payload JSON for content field (works with both JSONB and JSON)
-            query = query.where(
-                cast(EventRecord.payload, Text).ilike(f"%{search}%")
+            page = store.fetch_inbox(
+                target_agents, after, limit, type, scope=scope, before=before, sort=sort,
+                search=search, exclude_message_types=exclude_message_types,
+                hidden_targets=hidden_targets, dm_addresses=dm_addresses,
+                head=lambda: stream_head(db, workspace_id, type, channel, target),
             )
-
-        # Head-cursor snapshot for target_agents polls. When we filter to one
-        # agent's events, the last *returned* event can lag far behind the stream
-        # tip (most traffic is for other agents), so a naive "cursor = last event"
-        # would make the agent re-scan the same range every poll — reintroducing
-        # the O(traffic) scan we're trying to remove. Capture the tip of the
-        # *unfiltered* (network+type[+channel/target]) stream BEFORE running the
-        # main query so the client can skip past other agents' events once it has
-        # drained its own. Snapshotting first guarantees we never advance past an
-        # event the main query didn't get to see (at worst a harmless re-scan).
-        head_snapshot = stream_head(db, workspace_id, type, channel, target) if target_agents else None
-
-        def ordered(q, model=EventRecord):
-            if sort == "desc":
-                return q.order_by(model.timestamp.desc(), model.id.desc()).limit(limit + 1)
-            return q.order_by(model.timestamp.asc(), model.id.asc()).limit(limit + 1)
-
-        if split_types:
-            # One ordered, limited index scan per type, then merge: the result is
-            # the same page the prefix filter would return.
-            parts = [ordered(query.where(EventRecord.type == t)).subquery() for t in split_types]
-            merged = union_all(*[select(part) for part in parts]).subquery()
-            merged_event = aliased(EventRecord, merged)
-            query = ordered(select(merged_event), merged_event)
         else:
-            query = ordered(query)
-        rows = db.execute(query).scalars().all()
+            window = PollWindow(after, before, sort, limit)
+            match = PollMatch(type, search, exclude_message_types, None, hidden_targets, dm_addresses)
+            page = store.read_events(scope, window, match)
+        if page.empty_membership:
+            return success_response({"events": [], "has_more": False})
+        if page.invalid_conversation:
+            return json_response(ResponseCode.BAD_REQUEST, "conversation must be two comma-separated addresses")
+        rows, after_position, head_snapshot = page.rows, page.after_position, page.head_snapshot
 
         has_more = len(rows) > limit
         events = rows[:limit]
@@ -1353,7 +1164,6 @@ def list_conversations(
     except (ValueError, TypeError):
         return json_response(ResponseCode.BAD_REQUEST, "Invalid DM read markers")
 
-    from app.services.conversation_queries import conversation_detail_queries
     from app.services.visibility import resolve_viewer
     viewer = resolve_viewer(db, workspace, x_workspace_token, authorization)
     # Totals come from one incrementally maintained, workspace-wide summary;
@@ -1384,10 +1194,9 @@ def list_conversations(
                 DirectThreadPreference, DirectThreadPreference.thread_id == DirectThreadLink.id
             ).where(DirectThreadLink.workspace_id == workspace.id, DirectThreadPreference.user_email == viewer.email)
         ).all()}
-    latest_query, unread_query = conversation_detail_queries(
-        workspace.id, pairs, read_markers, (_dm_addresses(viewer) or []) + ["human:user"], unread_cutoff_ms())
-    latest_by_pair = {(r.agent_a, r.agent_b): r for r in db.execute(latest_query)} if latest_query is not None else {}
-    unread_by_pair = {(r.agent_a, r.agent_b): r.unread_count for r in db.execute(unread_query)} if unread_query is not None else {}
+    latest_by_pair, unread_by_pair = EventStore(db, workspace.id, Service()).list_conversations(
+        ConversationDetails(pairs, read_markers, (_dm_addresses(viewer) or []) + ["human:user"], unread_cutoff_ms()),
+    )
     conversations = []
     for row in pairs:
         key = (row.agent_a, row.agent_b)
@@ -1445,19 +1254,11 @@ def latest_per_channel(
     # Visibility: a person gets no preview of a private thread they cannot
     # see, nor of a DM they are not a side of (same rules as GET /v1/events).
     # Machines / identified agents keep every channel. No response cache here.
-    from app.services.visibility import hidden_channel_targets, resolve_viewer
-    from app.services.channel_previews import latest_channel_query
-    visibility_filters = []
-    viewer = resolve_viewer(db, workspace, x_workspace_token, authorization)
-    if getattr(viewer, "kind", None) == "human":
-        hidden_targets = hidden_channel_targets(db, str(workspace.id), viewer)
-        if hidden_targets:
-            visibility_filters.append(EventRecord.target.notin_(list(hidden_targets)))
-        visibility_filters.append(_dm_privacy_clause(viewer.email))
+    from app.services.visibility import resolve_viewer
 
-    query = latest_channel_query(workspace.id, type, visibility_filters,
-                                 postgres=db.get_bind().dialect.name == 'postgresql')
-    rows = db.execute(query).all()
+    viewer = resolve_viewer(db, workspace, x_workspace_token, authorization)
+    authority = Viewer(viewer) if viewer.kind == "human" else Service()
+    rows = EventStore(db, workspace.id, authority).read_latest_by_room(DiscoveredChannels(), LatestEvent(type))
 
     channels = {}
     for row in rows:

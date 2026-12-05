@@ -10,11 +10,12 @@ but it no longer wakes the recipient (target_agents = ["__no_response__"],
 which every connector version honours). A person messaging either agent — a DM
 or routing them in a thread — resets the count.
 """
+from app.services.event_store import (
+    EventMatch, EventStore, ExactTarget, Latest, Order, POSTED, Projection, Service, Since, StartsWith, Visibility, WorkspaceEvents,
+)
 from typing import Optional
 
-from sqlalchemy import and_, select
 
-from app.models import EventRecord
 
 # Agents send several status/thinking DMs per chat reply; read this many rows
 # per direction to find the last N chats.
@@ -27,29 +28,20 @@ def _is_chat(payload) -> bool:
 
 
 def _recent_chat_timestamps(db, workspace_id: str, source: str, target: str, limit: int):
-    rows = db.execute(
-        select(EventRecord.timestamp, EventRecord.payload).where(
-            EventRecord.network_id == workspace_id,
-            EventRecord.visibility == "direct",
-            EventRecord.type == "workspace.message.posted",
-            EventRecord.source == source,
-            EventRecord.target == target,
-        ).order_by(EventRecord.timestamp.desc()).limit(_SCAN_PER_DIRECTION)
-    ).all()
+    rows = EventStore(db, workspace_id, Service()).read_events(
+        ExactTarget(target), Latest(_SCAN_PER_DIRECTION, Order.NEWEST_BY_TIME),
+        EventMatch(type=POSTED, source=source, visibility=Visibility.DIRECT), Projection.TIMESTAMP_AND_PAYLOAD,
+    )
     return [ts for ts, payload in rows if _is_chat(payload)][:limit]
 
 
 def _person_reached(db, workspace_id: str, agents, since_ms: int) -> bool:
     """Did a person message either agent at or after since_ms?"""
     addresses = {"openagents:" + a for a in agents}
-    rows = db.execute(
-        select(EventRecord.target, EventRecord.metadata_).where(
-            EventRecord.network_id == workspace_id,
-            EventRecord.type == "workspace.message.posted",
-            EventRecord.timestamp >= since_ms,
-            EventRecord.source.startswith("human:"),
-        ).order_by(EventRecord.timestamp.desc()).limit(_HUMAN_SCAN)
-    ).all()
+    rows = EventStore(db, workspace_id, Service()).read_events(
+        WorkspaceEvents(), Since(since_ms, _HUMAN_SCAN, Order.NEWEST_BY_TIME),
+        EventMatch(type=POSTED, source=StartsWith("human:")), Projection.TARGET_AND_METADATA,
+    )
     for target, metadata in rows:
         if target in addresses:
             return True

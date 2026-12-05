@@ -14,6 +14,7 @@ when that message had woken the bot; with only a room, the bot itself, which
 sees every room it is in (bot_rooms).
 """
 
+from app.services.event_store import EventStore, ReceiptId, Service
 from typing import Optional
 
 from sqlalchemy import select
@@ -51,8 +52,8 @@ def unbound(tools: list) -> list:
 
 def _message(db, cfg, wanted: str):
     """The message ``wanted`` in a room the bot is in, else None."""
-    from app.models import Channel, ChannelMember, EventRecord
-    event = db.get(EventRecord, wanted)
+    from app.models import Channel, ChannelMember
+    event = EventStore(db, cfg.workspace_id, Service()).get_events(ReceiptId(wanted)).get(wanted)
     if (event is None or str(event.network_id) != str(cfg.workspace_id)
             or event.type != "workspace.message.posted" or not (event.target or "").startswith("channel/")):
         return None

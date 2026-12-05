@@ -17,17 +17,18 @@ from contextvars import ContextVar, copy_context
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import select
 
 from app.config import config
 from app.database import SessionLocal
-from app.models import CloudAgentConfig, EventRecord, FileRecord, Workspace, WorkspaceMember
+from app.models import CloudAgentConfig, FileRecord, Workspace, WorkspaceMember
 from app.services.cloud_providers import (
     audio_generation,
     chat_completion,
     chat_completion_tools,
     image_generation,
 )
+from app.services.event_store import BeforeTime, Channel as EventChannel, DirectPair, EventStore, Latest, Service
 
 logger = logging.getLogger(__name__)
 
@@ -737,42 +738,15 @@ def _build_conversation_context(
 
     while len(collected) < max_messages and offset < max_scanned:
         if channel_target.startswith("channel/"):
-            scope = EventRecord.target == channel_target
+            scope = EventChannel(channel_target[8:])
         else:
-            # DM history is a two-address conversation. A missing counterpart
-            # must fail closed; a target-only query would mix in every message
-            # sent to this agent from other people and other DMs.
+            # A missing counterpart must fail closed; target alone mixes private DMs.
             if not conversation_source or conversation_source == channel_target:
                 return []
-            scope = and_(
-                EventRecord.visibility == "direct",
-                or_(
-                    and_(
-                        EventRecord.source == conversation_source,
-                        EventRecord.target == channel_target,
-                    ),
-                    and_(
-                        EventRecord.source == channel_target,
-                        EventRecord.target == conversation_source,
-                    ),
-                ),
-            )
-
-        query = select(EventRecord).where(
-            EventRecord.network_id == workspace_id,
-            scope,
-            EventRecord.type == "workspace.message.posted",
-        )
-        if before_timestamp is not None:
-            query = query.where(EventRecord.timestamp < before_timestamp)
-
-        rows = (
-            db.execute(
-                query.order_by(EventRecord.timestamp.desc(), EventRecord.id.desc()).offset(offset).limit(batch_size)
-            )
-            .scalars()
-            .all()
-        )
+            scope = DirectPair(conversation_source, channel_target)
+        window = (BeforeTime(before_timestamp, batch_size, offset) if before_timestamp is not None
+                  else Latest(batch_size, offset=offset))
+        rows = EventStore(db, workspace_id, Service()).read_messages(scope, window)
         if not rows:
             break
 

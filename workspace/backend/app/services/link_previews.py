@@ -14,13 +14,12 @@ from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
 from PIL import Image, ImageOps
-from sqlalchemy import select
 from starlette.concurrency import run_in_threadpool
 
 from app import cache
 from app.database import SessionLocal
-from app.models import EventRecord
 from app.net_security import UnsafeURLError, safe_fetch
+from app.services.event_store import EventStore, MessageIds, RowConsistency, Service
 
 PENDING = "link_preview_pending"
 PREVIEW = "link_preview"
@@ -261,10 +260,9 @@ def _finish(workspace_id: str, event_id: str, preview: dict | None) -> None:
     from app.routers.events import _invalidate_poll_cache
 
     with SessionLocal() as db:
-        record = db.execute(select(EventRecord).where(
-            EventRecord.network_id == workspace_id, EventRecord.id == event_id,
-            EventRecord.type == "workspace.message.posted",
-        ).with_for_update()).scalar_one_or_none()
+        record = EventStore(db, workspace_id, Service()).get_events(
+            MessageIds((event_id,)), RowConsistency.FOR_UPDATE,
+        ).get(event_id)
         if not record or not (record.metadata_ or {}).get(PENDING):
             return
         metadata = dict(record.metadata_)

@@ -18,7 +18,24 @@ import re
 from datetime import datetime, timezone
 from typing import List, Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import select
+
+from app.services.event_store import (
+    BeforeTime,
+    Channel as EventChannel,
+    ChatKind,
+    EventMatch,
+    EventStore,
+    ExactTarget,
+    Latest,
+    Like,
+    Order,
+    Projection,
+    Service,
+    Since,
+    Whole,
+    WorkspaceEvents,
+)
 
 from openagents.core.onm_events import Event, WorkspaceEventTypes
 from openagents.core.onm_mods import EventRejected, PipelineContext, TransformMod
@@ -940,25 +957,20 @@ def _agent_chat_stopped(db, workspace, channel) -> bool:
     speaks again. A human message is the only thing that lifts it, which is
     what the button means to the person pressing it.
     """
-    from app.models import EventRecord
     try:
-        last_human_ts = db.execute(
-            select(func.max(EventRecord.timestamp)).where(
-                EventRecord.network_id == workspace.id,
-                EventRecord.type == WorkspaceEventTypes.MESSAGE_POSTED,
-                EventRecord.target == f"channel/{channel.name}",
-                EventRecord.source.like("human:%"),
-            )
-        ).scalar() or 0
+        store = EventStore(db, workspace.id, Service())
+        max_timestamps = store.read_events(
+            EventChannel(channel.name), Whole(),
+            EventMatch(type=WorkspaceEventTypes.MESSAGE_POSTED, source=Like("human:%")),
+            Projection.MAX_TIMESTAMP,
+        )
+        last_human_ts = max_timestamps[0] or 0
 
         # Only controls NEWER than that can still be holding the thread down.
-        payloads = db.execute(
-            select(EventRecord.payload).where(
-                EventRecord.network_id == workspace.id,
-                EventRecord.type == AGENT_CONTROL_EVENT,
-                EventRecord.timestamp > last_human_ts,
-            ).order_by(EventRecord.timestamp.desc()).limit(_STOP_SCAN_LIMIT)
-        ).scalars().all()
+        payloads = store.read_events(
+            WorkspaceEvents(), Since(last_human_ts, _STOP_SCAN_LIMIT, Order.NEWEST_BY_TIME, inclusive=False),
+            EventMatch(type=AGENT_CONTROL_EVENT), Projection.PAYLOAD,
+        )
 
         for payload in payloads:
             payload = payload or {}
@@ -985,14 +997,11 @@ def _human_request_has_assignee(db, workspace, channel) -> bool:
     """
     if not _has_response_mode(channel) or channel.orchestration_mode == "workflow":
         return False
-    from app.models import EventRecord
-    latest = db.execute(select(EventRecord.metadata_).where(
-        EventRecord.network_id == workspace.id,
-        EventRecord.type == WorkspaceEventTypes.MESSAGE_POSTED,
-        EventRecord.target == f"channel/{channel.name}",
-        EventRecord.source.like("human:%"),
-        func.coalesce(EventRecord.payload["message_type"].astext, "chat") == "chat",
-    ).order_by(EventRecord.timestamp.desc()).limit(1)).scalar_one_or_none() or {}
+    latest = next(iter(EventStore(db, workspace.id, Service()).read_events(
+        EventChannel(channel.name), Latest(1, Order.NEWEST_BY_TIME),
+        EventMatch(type=WorkspaceEventTypes.MESSAGE_POSTED, source=Like("human:%"), chat=ChatKind.INCLUDING_MISSING_PG_TEXT),
+        Projection.METADATA,
+    )), {}) or {}
     targets = latest.get("target_agents") or []
     return bool(latest.get("routing_assignment")) or (
         len(targets) == 1 and targets[0] != "__no_response__"
@@ -1559,8 +1568,6 @@ async def _route_with_llm(
     same router engine steers the thread according to the user's plan
     instead of the generic heuristics.
     """
-    from app.models import EventRecord
-
     from app.config import config
     dedicated_classifier = allow_human_stop and bool(config.MESSAGE_ROUTER_MODEL)
 
@@ -1579,22 +1586,11 @@ async def _route_with_llm(
     # Filter before LIMIT: progress bursts must not hide the conversation.
     # The current message appears only in LATEST; exclude concurrent/future turns.
     channel_target = f"channel/{channel.name}"
-    recent = db.execute(
-        select(EventRecord)
-        .where(
-            EventRecord.network_id == workspace.id,
-            EventRecord.target == channel_target,
-            EventRecord.type == "workspace.message.posted",
-            EventRecord.timestamp < new_event.timestamp,
-            EventRecord.id != new_event.id,
-            (EventRecord.source.like("human:%") | EventRecord.source.like("openagents:%")),
-            func.coalesce(EventRecord.payload["message_type"].as_string(), "chat") == "chat",
-            func.coalesce(EventRecord.metadata_["recalled"].as_boolean(), False).is_(False),
-            EventRecord.metadata_["routing_assignment"].as_string().is_(None),
-        )
-        .order_by(EventRecord.timestamp.desc(), EventRecord.id.desc())
-        .limit(HISTORY_MESSAGES)
-    ).scalars().all()
+    recent = EventStore(db, workspace.id, Service()).read_messages(
+        ExactTarget(channel_target), BeforeTime(new_event.timestamp, HISTORY_MESSAGES),
+        EventMatch(source=(Like("human:%"), Like("openagents:%")), chat=ChatKind.INCLUDING_MISSING,
+                   exclude_id=new_event.id, unrecalled=True, exclude_routing=True),
+    )
     recent.reverse()
 
     from app.services.thread_collaboration import settings as collaboration_settings
@@ -1926,22 +1922,14 @@ def _classify_task_progress(task, latest_content: str, db, workspace) -> str:
     never strands a card in the wrong column (the user can still drag it).
     """
     from app.config import config
-    from app.models import EventRecord
 
     if not (config.ROUTER_LLM_ENABLED and _get_router_api_key()):
         return "in_progress"
 
     channel_target = f"channel/{task.channel_name}"
-    recent = db.execute(
-        select(EventRecord)
-        .where(
-            EventRecord.network_id == workspace.id,
-            EventRecord.target == channel_target,
-            EventRecord.type == "workspace.message.posted",
-        )
-        .order_by(EventRecord.timestamp.desc())
-        .limit(6)
-    ).scalars().all()
+    recent = EventStore(db, workspace.id, Service()).read_messages(
+        ExactTarget(channel_target), Latest(6, Order.NEWEST_BY_TIME),
+    )
     recent.reverse()
 
     history_lines = []

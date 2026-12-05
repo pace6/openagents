@@ -1,7 +1,8 @@
 """Honor explicitly configured reviewer duties once per human request."""
 import re
 from sqlalchemy import select
-from app.models import Channel, EventRecord, WorkspaceMember
+from app.models import Channel, WorkspaceMember
+from app.services.event_store import Channel as EventChannel, EventMatch, EventStore, Latest, Like, Order, Service
 from app.services.thread_activity import sender_email
 from app.services.thread_agent_requests import request_access
 
@@ -26,9 +27,9 @@ def reviewer_targets(db, workspace, channel, event):
     executor = event.source.removeprefix('openagents:')
     # Serialize deduplication with the message transaction.
     db.execute(select(Channel).where(Channel.id == channel.id).with_for_update()).scalar_one()
-    root = db.execute(select(EventRecord).where(EventRecord.network_id == workspace.id,
-        EventRecord.target == f'channel/{channel.name}', EventRecord.type == 'workspace.message.posted',
-        EventRecord.source.like('human:%')).order_by(EventRecord.timestamp.desc()).limit(1)).scalar_one_or_none()
+    root = next(iter(EventStore(db, workspace.id, Service()).read_messages(
+        EventChannel(channel.name), Latest(1, Order.NEWEST_BY_TIME), EventMatch(source=Like("human:%")),
+    )), None)
     if not root or (root.payload or {}).get('message_type', 'chat') != 'chat':
         return []
     meta = root.metadata_ or {}

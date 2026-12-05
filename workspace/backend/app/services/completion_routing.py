@@ -7,9 +7,22 @@ import asyncio
 import json
 import logging
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from app.config import config
-from app.models import Channel, ChannelMember, EventRecord, WorkspaceMember
+from app.models import Channel, ChannelMember, WorkspaceMember
+from app.services.event_store import (
+    ChatKind,
+    EventMatch,
+    EventStore,
+    ExactTarget,
+    Latest,
+    Like,
+    MessageIds,
+    POSTED,
+    RowConsistency,
+    Service,
+    Since,
+)
 from app.services.thread_activity import sender_email
 from app.services.thread_agent_requests import request_access
 from app.services.thread_collaboration import instruction_blocks
@@ -135,11 +148,10 @@ async def decide(context):
 
 
 def latest_human(db, workspace_id, target):
-    return db.execute(select(EventRecord).where(
-        EventRecord.network_id == workspace_id, EventRecord.target == target,
-        EventRecord.type == 'workspace.message.posted', EventRecord.source.like('human:%'),
-        func.coalesce(EventRecord.payload['message_type'].as_string(), 'chat') == 'chat',
-    ).order_by(EventRecord.timestamp.desc(), EventRecord.id.desc()).limit(1).execution_options(populate_existing=True)).scalar_one_or_none()
+    return next(iter(EventStore(db, workspace_id, Service()).read_events(
+        ExactTarget(target), Latest(1), EventMatch(type=POSTED, source=Like("human:%"), chat=ChatKind.INCLUDING_MISSING),
+        consistency=RowConsistency.REFRESH,
+    )), None)
 
 
 async def completion_targets(db, workspace, channel, event):
@@ -156,10 +168,9 @@ async def completion_targets(db, workspace, channel, event):
     db.execute(select(Channel).where(Channel.id == channel.id).with_for_update()).scalar_one()
     if _agent_chat_stopped(db, workspace, channel):
         return []
-    trigger = db.execute(select(EventRecord).where(
-        EventRecord.network_id == workspace.id, EventRecord.target == event.target,
-        EventRecord.type == 'workspace.message.posted', EventRecord.id == meta['in_reply_to'],
-    )).scalar_one_or_none()
+    store = EventStore(db, workspace.id, Service())
+    trigger_id = meta['in_reply_to']
+    trigger = store.get_events(MessageIds((trigger_id,), ExactTarget(event.target))).get(trigger_id)
     sender = event.source.removeprefix('openagents:')
     if not trigger or sender not in ((trigger.metadata_ or {}).get('target_agents') or []):
         return []
@@ -208,11 +219,9 @@ async def completion_targets(db, workspace, channel, event):
         return finish('wait', 'No other agent is authorized to continue this request.')
     names = [m.agent_name for m in candidates]
     roles = instruction_blocks(db, workspace.id, channel.name, names) if config.THREAD_COLLABORATION_ENABLED else {}
-    recent = db.execute(select(EventRecord).where(
-        EventRecord.network_id == workspace.id, EventRecord.target == event.target,
-        EventRecord.type == 'workspace.message.posted', EventRecord.timestamp >= root.timestamp,
-        func.coalesce(EventRecord.payload['message_type'].as_string(), 'chat') == 'chat',
-    ).order_by(EventRecord.timestamp.desc(), EventRecord.id.desc()).limit(12)).scalars().all()
+    recent = store.read_messages(
+        ExactTarget(event.target), Since(root.timestamp, 12), EventMatch(chat=ChatKind.INCLUDING_MISSING),
+    )
     if state.get('steps', 0) >= config.COMPLETION_ROUTING_MAX_HANDOFFS:
         decision = {'action': 'ask', 'reason': 'Reached the automatic handoff limit. Choose an agent to continue.'}
     else:

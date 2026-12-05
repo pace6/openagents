@@ -33,6 +33,7 @@ from app.models import ApprovalRequest, Workspace
 from app.response import ResponseCode, json_response, success_response
 from app.routers.network import _resolve_workspace, _verify_workspace_access
 from app.services import approvals as svc
+from app.services.event_store import EventStore, ReceiptId, Service
 from app.services.visibility import caller_email
 
 logger = logging.getLogger(__name__)
@@ -271,17 +272,15 @@ def _resolve(approval_id: str, body: ResolveApprovalRequest, approve: bool, db, 
     # the decision on its own request wakes it, either way (Pixel Team #41).
     from app.services.bot_approvals import wakes_on_decision
     if background_tasks is not None and wakes_on_decision(db, a):
-        from app.models import EventRecord
         from app.services.cloud_agent import invoke_cloud_agents
-        event = db.get(EventRecord, a.resolution_event_id) if a.resolution_event_id else None
+        event = EventStore(db, workspace.id, Service()).get_events(ReceiptId(a.resolution_event_id)).get(a.resolution_event_id) if a.resolution_event_id else None
         if event is not None:
             background_tasks.add_task(invoke_cloud_agents, str(workspace.id), {
                 "id": event.id, "type": event.type, "source": event.source, "target": event.target,
                 "payload": event.payload, "metadata": event.metadata_, "timestamp": event.timestamp})
     elif background_tasks is not None and a.kind in ("service_request", "thread_agent_request", "issue_agent_request") and a.status == svc.STATUS_APPROVED:
-        from app.models import EventRecord
         from app.services.cloud_agent import invoke_cloud_agents
-        event = db.get(EventRecord, a.resolution_event_id)
+        event = EventStore(db, workspace.id, Service()).get_events(ReceiptId(a.resolution_event_id)).get(a.resolution_event_id)
         if event is not None:
             background_tasks.add_task(invoke_cloud_agents, str(workspace.id), {
                 "id": event.id, "type": event.type, "source": event.source, "target": event.target,

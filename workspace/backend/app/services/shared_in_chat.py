@@ -14,8 +14,19 @@ import os
 import re
 from urllib.parse import urlsplit
 
-from sqlalchemy import Text, and_, cast, or_, select
+from sqlalchemy import select
 from app.file_types import video_type
+from app.services.event_store import (
+    AddressPair,
+    ArtifactCandidate,
+    Before,
+    Channel as EventChannel,
+    Cursor,
+    EventMatch,
+    EventStore,
+    Latest,
+    Service,
+)
 
 from app.services.link_previews import PREVIEW, first_link
 
@@ -106,23 +117,16 @@ def _batch_media(db, wid, viewer, host, rows):
 
 def list_shared(db, workspace_id: str, kind: str, *, room=None, me=None, person=None, before=None, limit=60, viewer=None, host="") -> dict:
     """{"items": [...], "next": cursor or None}. `before`: the `next` of the page above."""
-    from app.models import EventRecord as E
     from app.services.cloud_agent import speaker_label
-    if room:
-        where = E.target == f"channel/{room}"
-    else:
-        a, b = f"human:{me}", f"human:{person}"
-        where = or_(and_(E.source == a, E.target == b), and_(E.source == b, E.target == a))
-    needle = "%image/%" if kind == "picture" else "%http%"
+
+    scope = EventChannel(room) if room else AddressPair(f"human:{me}", f"human:{person}")
+    artifact_kind = {"media": ArtifactCandidate.MEDIA, "picture": ArtifactCandidate.PICTURE}
+    where = EventMatch(artifact=artifact_kind.get(kind, ArtifactCandidate.WEB))
+    store = EventStore(db, workspace_id, Service())
     items, read, cursor = [], 0, before
     while True:
-        payload_text = cast(E.payload, Text)
-        matches = or_(payload_text.like("%attachments%"), payload_text.like("%/files/%")) if kind == "media" else payload_text.like(needle)
-        query = select(E).where(E.network_id == workspace_id, E.type == "workspace.message.posted", where, matches)
-        if cursor:
-            # Same millisecond, smaller id: a burst of messages is never cut in two.
-            query = query.where(or_(E.timestamp < cursor[0], and_(E.timestamp == cursor[0], E.id < cursor[1])))
-        rows = db.execute(query.order_by(E.timestamp.desc(), E.id.desc()).limit(BATCH)).scalars().all()
+        window = Before(Cursor(*cursor), BATCH) if cursor else Latest(BATCH)
+        rows = store.read_messages(scope, window, where)
         media = _batch_media(db, workspace_id, viewer, host, rows) if kind == "media" else {}
         for e in rows:
             payload, meta = e.payload or {}, e.metadata_ or {}

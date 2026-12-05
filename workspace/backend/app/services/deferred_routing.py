@@ -27,7 +27,8 @@ from sqlalchemy import select
 
 from app import cache
 from app.database import SessionLocal
-from app.models import Channel, EventRecord, Workspace
+from app.models import Channel, Workspace
+from app.services.event_store import EventStore, MessageIds, RowConsistency, Service
 from openagents.core.onm_events import Event
 
 logger = logging.getLogger(__name__)
@@ -58,11 +59,8 @@ def _route(workspace_id: str, event_id: str) -> None:
     db = SessionLocal()
     try:
         def load(lock):
-            query = select(EventRecord).where(
-                EventRecord.id == event_id, EventRecord.network_id == workspace_id,
-                EventRecord.type == "workspace.message.posted",
-            )
-            return db.execute(query.with_for_update() if lock else query).scalar_one_or_none()
+            consistency = RowConsistency.FOR_UPDATE if lock else RowConsistency.SNAPSHOT
+            return EventStore(db, workspace_id, Service()).get_events(MessageIds((event_id,)), consistency).get(event_id)
 
         # Read without a lock: the model call below takes seconds.
         record = load(False)

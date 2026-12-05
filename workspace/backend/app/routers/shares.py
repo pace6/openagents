@@ -18,12 +18,13 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models import Channel, EventRecord, ShareSnapshot, Workspace
+from app.models import Channel, ShareSnapshot, Workspace
 from app.response import ResponseCode, json_response, success_response
 from app.routers.network import (
     _resolve_workspace,
     _verify_workspace_access,
 )
+from app.services.event_store import Channel as EventChannel, EventStore, Order, Service, Whole
 
 logger = logging.getLogger(__name__)
 
@@ -103,15 +104,7 @@ def create_share(
         require_shareable_channel(db, channel)
 
     channel_target = f"channel/{body.channel}"
-    events = db.execute(
-        select(EventRecord)
-        .where(
-            EventRecord.network_id == str(workspace.id),
-            EventRecord.target == channel_target,
-            EventRecord.type == "workspace.message.posted",
-        )
-        .order_by(EventRecord.timestamp.asc())
-    ).scalars().all()
+    events = EventStore(db, str(workspace.id), Service()).read_messages(EventChannel(body.channel), Whole(Order.OLDEST_BY_TIME))
 
     # Filter to chat messages only (exclude status, thinking, todos, loading)
     chat_messages = []

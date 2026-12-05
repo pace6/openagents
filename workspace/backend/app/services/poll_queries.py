@@ -1,26 +1,17 @@
 """Indexed event polling and short-lived, commit-invalidated stream heads."""
-import hashlib
 import json
 import re
 import time
 import uuid
 
-from sqlalchemy import event, literal_column, select, text
+from sqlalchemy import event
 from sqlalchemy.orm import Session
 
 from app import cache
 from app.models import EventRecord
-
-POLL_PREFIXES = ('workspace.message.posted', 'workspace.agent.control', 'workspace.tool_result')
-
-
-def event_type_filter(prefix):
-    # Constants let PostgreSQL prove the partial-index predicate even with a
-    # generic prepared plan. Preserve the API's existing LIKE-prefix semantics
-    # (including the underscore in tool_result); never interpolate user input.
-    if prefix in POLL_PREFIXES:
-        return EventRecord.type.like(literal_column("'" + prefix + "%'"))
-    return EventRecord.type.startswith(prefix)
+from app.services.event_store_sql import (
+    POLL_PREFIXES as POLL_PREFIXES, _TYPES_SKIP_SCAN as _TYPES_SKIP_SCAN, event_type_filter as event_type_filter,
+)
 
 
 def _like_prefix_regex(prefix):
@@ -30,15 +21,6 @@ def _like_prefix_regex(prefix):
         out.append('.' if ch == '_' else '.*' if ch == '%' else re.escape(ch))
     return re.compile(''.join(out), re.S)
 
-
-_TYPES_SKIP_SCAN = text(
-    "WITH RECURSIVE t(type) AS ("
-    " SELECT min(type) FROM events WHERE network_id = :w"
-    " UNION ALL"
-    " SELECT (SELECT min(e.type) FROM events e WHERE e.network_id = :w AND e.type > t.type)"
-    " FROM t WHERE t.type IS NOT NULL"
-    ") SELECT type FROM t WHERE type IS NOT NULL"
-)
 
 
 def workspace_types_matching(db, workspace_id, prefix):
@@ -50,11 +32,9 @@ def workspace_types_matching(db, workspace_id, prefix):
     timestamp); a LIKE with a bound parameter cannot, so a poll for a rare
     type used to read every heartbeat event in the workspace.
     """
-    if db.bind.dialect.name == 'postgresql':
-        rows = db.execute(_TYPES_SKIP_SCAN, {'w': str(workspace_id)}).scalars().all()
-    else:  # SQLite (tests)
-        rows = db.execute(select(EventRecord.type).where(
-            EventRecord.network_id == workspace_id).distinct()).scalars().all()
+    from app.services.event_store import EventStore, Service
+
+    rows = EventStore(db, workspace_id, Service())._distinct_types()
     pattern = _like_prefix_regex(prefix)
     return sorted(t for t in rows if pattern.match(t))
 
@@ -163,29 +143,9 @@ HEAD_SETTLE_MS = 5000
 
 
 def stream_head(db, workspace_id, prefix, channel=None, target=None):
-    scope = json.dumps([str(workspace_id), prefix, channel, target], separators=(',', ':'))
-    key = 'v1events:stream-head:' + hashlib.sha256(scope.encode()).hexdigest() + ':' + poll_generation(workspace_id)
+    from app.services.event_store import EventStore, Service, StreamScope
 
-    def fetch():
-        # Only settled events: one still being routed or committed may become
-        # visible later with an earlier timestamp, and a cursor already past it
-        # would skip it for good.
-        settled = int(time.time() * 1000) - HEAD_SETTLE_MS
-        query = select(EventRecord.id, EventRecord.timestamp).where(
-            EventRecord.network_id == workspace_id, EventRecord.timestamp <= settled)
-        if prefix:
-            query = query.where(event_type_filter(prefix))
-        if channel:
-            query = query.where(EventRecord.target == 'channel/' + channel)
-        elif target:
-            query = query.where(EventRecord.target == target)
-        row = db.execute(query.order_by(EventRecord.timestamp.desc(), EventRecord.id.desc()).limit(1)).first()
-        return {'id': row.id, 'timestamp': row.timestamp} if row else None
-
-    # Null heads are cached too: streams that have never had an event are a
-    # common source of repeated cursor-free polls. External SQL writers are
-    # bounded by this TTL even if they bypass the ORM commit hook.
-    return cache.json_singleflight(key, 1.0, fetch)
+    return EventStore(db, workspace_id, Service()).find_stream_head(StreamScope(channel, target), prefix)
 
 
 def resume_cursor(head, newest, incoming):

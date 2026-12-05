@@ -28,8 +28,6 @@ from contextlib import contextmanager
 from sqlalchemy import text
 
 from app import cache
-from app.services.conversation_queries import conversation_pairs_query
-from app.models import EventRecord
 
 # New messages are read from the delta on every refresh; a full-history
 # rescan is reconciliation, not the freshness mechanism.
@@ -88,9 +86,11 @@ def _statement_timeout(db, ms):
     db.execute(text(f"SET LOCAL statement_timeout = {int(STATEMENT_TIMEOUT_MS)}"))
 
 
-def _aggregate(db, workspace_id, *filters):
-    return {(r.agent_a, r.agent_b): [r.last_ts, r.msg_count] for r in db.execute(
-        conversation_pairs_query(workspace_id, ALL_PAIRS, None, list(filters)))}
+def _aggregate(db, workspace_id, request=None):
+    from app.services.event_store import AllConversationPairs, EventStore, Service
+
+    return {(r.agent_a, r.agent_b): [r.last_ts, r.msg_count] for r in
+            EventStore(db, workspace_id, Service()).list_conversations(request or AllConversationPairs())}
 
 
 def _pack(pairs):
@@ -112,7 +112,9 @@ def _base(db, workspace_id, rewrite):
     def build():
         watermark = int(time.time() * 1000) - BASE_SETTLE_MS
         with _statement_timeout(db, BASE_STATEMENT_TIMEOUT_MS):
-            pairs = _aggregate(db, workspace_id, EventRecord.timestamp <= watermark)
+            from app.services.event_store import PairsThrough
+
+            pairs = _aggregate(db, workspace_id, PairsThrough(watermark))
         return {"rewrite": rewrite, "built_at": time.time(), "watermark": watermark, "pairs": _pack(pairs)}
 
     # Never wait for history while holding the request's authentication DB
@@ -197,7 +199,9 @@ def _cached_workspace_pairs(db, workspace_id, generation, rewrite):
     def compute():
         base = _base(db, workspace_id, rewrite)
         pairs = _unpack(base["pairs"])
-        for pair, (ts, n) in _aggregate(db, workspace_id, EventRecord.timestamp > base["watermark"]).items():
+        from app.services.event_store import PairsAfter
+
+        for pair, (ts, n) in _aggregate(db, workspace_id, PairsAfter(base["watermark"])).items():
             if pair in pairs:
                 pairs[pair] = [max(pairs[pair][0], ts), pairs[pair][1] + n]
             else:

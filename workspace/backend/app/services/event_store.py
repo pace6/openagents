@@ -1,0 +1,981 @@
+"""Read events using the caller's session and existing read authority."""
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from enum import Enum, auto
+from typing import Optional
+
+from sqlalchemy import Text, and_, cast, func, or_, select
+from sqlalchemy.orm import Session
+
+from app.models import EventRecord
+from app.services.access_model import Principal
+
+POSTED = "workspace.message.posted"
+
+
+@dataclass(frozen=True)
+class Viewer:
+    principal: Principal
+
+
+@dataclass(frozen=True)
+class Agent:
+    principal: Principal
+
+
+@dataclass(frozen=True)
+class Service:
+    """An internal caller that has already checked access to its inputs."""
+
+
+Authority = Viewer | Agent | Service
+
+
+@dataclass(frozen=True)
+class Channel:
+    name: str
+
+    @property
+    def target(self) -> str:
+        return f"channel/{self.name}"
+
+
+@dataclass(frozen=True)
+class DirectPair:
+    a: str
+    b: str
+
+
+Room = Channel | DirectPair
+
+
+@dataclass(frozen=True)
+class Channels:
+    names: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class WorkspaceEvents:
+    pass
+
+
+@dataclass(frozen=True)
+class ExactTarget:
+    address: str
+
+
+@dataclass(frozen=True)
+class AddressPair:
+    """The legacy pair match used by browser presence and shared media."""
+    a: str
+    b: str
+
+
+Scope = Room | Channels | WorkspaceEvents | ExactTarget | AddressPair
+
+
+class Order(Enum):
+    NEWEST = auto()
+    OLDEST = auto()
+    NEWEST_BY_TIME = auto()
+    OLDEST_BY_TIME = auto()
+    UNSORTED = auto()
+
+
+@dataclass(frozen=True)
+class Cursor:
+    timestamp: int
+    id: str
+
+
+@dataclass(frozen=True)
+class Latest:
+    limit: int
+    order: Order = Order.NEWEST
+    offset: int | None = None
+
+
+@dataclass(frozen=True)
+class First:
+    limit: int
+    order: Order = Order.OLDEST
+
+
+@dataclass(frozen=True)
+class Before:
+    cursor: Cursor
+    limit: int
+
+
+@dataclass(frozen=True)
+class After:
+    cursor: Cursor
+    limit: int
+
+
+@dataclass(frozen=True)
+class BeforeTime:
+    timestamp: int
+    limit: int
+    offset: int | None = None
+
+
+@dataclass(frozen=True)
+class Since:
+    timestamp: int
+    limit: int | None = None
+    order: Order = Order.NEWEST
+    inclusive: bool = True
+
+
+@dataclass(frozen=True)
+class BetweenTimes:
+    after: int
+    before: int
+    limit: int | None = None
+    order: Order = Order.NEWEST
+    include_after: bool = False
+
+
+@dataclass(frozen=True)
+class Around:
+    anchor: Cursor
+    before: int
+    after: int
+
+
+@dataclass(frozen=True)
+class Whole:
+    order: Order = Order.UNSORTED
+
+
+MessageWindow = Latest | First | Before | After | BeforeTime | Since | BetweenTimes | Around | Whole
+
+
+class RowConsistency(Enum):
+    SNAPSHOT = auto()
+    REFRESH = auto()
+    FOR_UPDATE = auto()
+
+
+class Visibility(Enum):
+    ANY = auto()
+    CHANNEL_HISTORY = auto()  # Legacy visibility != 'direct' (NULL is excluded).
+    DIRECT = auto()
+
+
+@dataclass(frozen=True)
+class StartsWith:
+    prefix: str
+
+
+@dataclass(frozen=True)
+class Like:
+    pattern: str
+
+
+@dataclass(frozen=True)
+class ReplyTo:
+    message_id: str
+
+
+@dataclass(frozen=True)
+class Cites:
+    message_id: str
+
+
+@dataclass(frozen=True)
+class WakeReply:
+    target: str
+    event_id: str | None
+
+
+@dataclass(frozen=True)
+class RoutineFire:
+    routine_id: str
+
+
+@dataclass(frozen=True)
+class UnsharedIssueReply:
+    issue_id: str
+
+
+Relation = ReplyTo | Cites | WakeReply | RoutineFire | UnsharedIssueReply
+
+
+class ChatKind(Enum):
+    ANY = auto()
+    EXACT = auto()
+    INCLUDING_MISSING = auto()
+    INCLUDING_MISSING_PG_TEXT = auto()
+
+
+class ArtifactCandidate(Enum):
+    MEDIA = auto()
+    PICTURE = auto()
+    WEB = auto()
+
+
+@dataclass(frozen=True)
+class EventMatch:
+    type: str | None = None
+    source: str | StartsWith | Like | tuple[Like, ...] | None = None
+    visibility: Visibility = Visibility.ANY
+    chat: ChatKind = ChatKind.ANY
+    relation: Relation | None = None
+    exclude_id: str | None = None
+    unrecalled: bool = False
+    exclude_routing: bool = False
+    nonblank: bool = False
+    artifact: ArtifactCandidate | None = None
+
+
+@dataclass(frozen=True)
+class MessageIds:
+    ids: tuple[str, ...]
+    scope: Scope = WorkspaceEvents()
+    where: EventMatch = EventMatch()
+
+
+@dataclass(frozen=True)
+class RawEventIds:
+    ids: tuple[str, ...]
+    scope: Scope = WorkspaceEvents()
+
+
+@dataclass(frozen=True)
+class CursorIds:
+    ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class GuestAnchor:
+    """The guest history's legacy PK cursor, checked against the target by its caller."""
+    id: str
+
+
+@dataclass(frozen=True)
+class ReceiptId:
+    """Physical PK lookup for an authorized receipt or signed trigger."""
+    id: str
+
+
+IdLookup = MessageIds | RawEventIds | CursorIds | GuestAnchor | ReceiptId
+
+
+class Projection(Enum):
+    ENVELOPE = auto()
+    ID = auto()
+    TIMESTAMP = auto()
+    MAX_TIMESTAMP = auto()
+    PAYLOAD = auto()
+    METADATA = auto()
+    TIMESTAMP_AND_PAYLOAD = auto()
+    TARGET_AND_METADATA = auto()
+    ID_AND_TARGET = auto()
+    EXISTS = auto()
+
+
+def _columns(projection: Projection):
+    e = EventRecord
+    return {
+        Projection.ENVELOPE: (e,),
+        Projection.ID: (e.id,),
+        Projection.TIMESTAMP: (e.timestamp,),
+        Projection.MAX_TIMESTAMP: (func.max(e.timestamp),),
+        Projection.PAYLOAD: (e.payload,),
+        Projection.METADATA: (e.metadata_,),
+        Projection.TIMESTAMP_AND_PAYLOAD: (e.timestamp, e.payload),
+        Projection.TARGET_AND_METADATA: (e.target, e.metadata_),
+        Projection.ID_AND_TARGET: (e.id, e.target),
+    }[projection]
+
+
+def _room_conditions(scope: Scope):
+    e = EventRecord
+    match scope:
+        case Channel():
+            return (e.target == scope.target,)
+        case ExactTarget(address):
+            return (e.target == address,)
+        case Channels(names):
+            return (e.target.in_([f"channel/{name}" for name in names]),)
+        case DirectPair(a, b) | AddressPair(a, b):
+            pair = or_(and_(e.source == a, e.target == b), and_(e.source == b, e.target == a))
+            return (e.visibility == "direct", pair) if isinstance(scope, DirectPair) else (pair,)
+        case WorkspaceEvents():
+            return ()
+    raise TypeError(f"Unknown event scope: {scope!r}")
+
+
+def _relation_condition(relation: Relation):
+    e = EventRecord
+    match relation:
+        case ReplyTo(message_id):
+            return e.metadata_["in_reply_to"].astext == message_id
+        case Cites(message_id):
+            return e.metadata_["reply_to"]["message_id"].astext == message_id
+        case WakeReply(target, event_id):
+            reference = e.metadata_["in_reply_to"].as_string()
+            reply = and_(e.target == target, reference.is_(None))
+            return or_(reply, reference == str(event_id)) if event_id else reply
+        case RoutineFire(routine_id):
+            return e.payload["routine_id"].astext == routine_id
+        case UnsharedIssueReply(issue_id):
+            from app.models import IssueComment
+
+            shared = select(IssueComment.source_event_id).where(
+                IssueComment.issue_id == issue_id, IssueComment.source_event_id.is_not(None),
+            )
+            return e.id.not_in(shared)
+    raise TypeError(f"Unknown event relation: {relation!r}")
+
+
+def _conditions(match: EventMatch):
+    e = EventRecord
+    if match.type is not None:
+        yield e.type == match.type
+    source = match.source
+    if isinstance(source, str):
+        yield e.source == source
+    elif isinstance(source, StartsWith):
+        yield e.source.startswith(source.prefix)
+    elif isinstance(source, Like):
+        yield e.source.like(source.pattern)
+    elif isinstance(source, tuple):
+        yield or_(*(e.source.like(value.pattern) for value in source))
+    if match.visibility is Visibility.CHANNEL_HISTORY:
+        yield e.visibility != "direct"
+    elif match.visibility is Visibility.DIRECT:
+        yield e.visibility == "direct"
+    if match.chat is ChatKind.EXACT:
+        yield e.payload["message_type"].astext == "chat"
+    elif match.chat is ChatKind.INCLUDING_MISSING:
+        yield func.coalesce(e.payload["message_type"].as_string(), "chat") == "chat"
+    elif match.chat is ChatKind.INCLUDING_MISSING_PG_TEXT:
+        yield func.coalesce(e.payload["message_type"].astext, "chat") == "chat"
+    if match.relation is not None:
+        yield _relation_condition(match.relation)
+    if match.exclude_id is not None:
+        yield e.id != match.exclude_id
+    if match.unrecalled:
+        yield func.coalesce(e.metadata_["recalled"].as_boolean(), False).is_(False)
+    if match.exclude_routing:
+        yield e.metadata_["routing_assignment"].as_string().is_(None)
+    if match.nonblank:
+        yield func.trim(e.payload["content"].as_string()) != ""
+    if match.artifact is not None:
+        payload = cast(e.payload, Text)
+        if match.artifact is ArtifactCandidate.MEDIA:
+            yield or_(payload.like("%attachments%"), payload.like("%/files/%"))
+        else:
+            yield payload.like("%image/%" if match.artifact is ArtifactCandidate.PICTURE else "%http%")
+
+
+def _window(statement, window: MessageWindow):
+    e = EventRecord
+    match window:
+        case Latest(limit, order, offset):
+            if offset is not None:
+                statement = statement.offset(offset)
+        case First(limit, order):
+            pass
+        case Before(cursor, limit):
+            order = Order.NEWEST
+            statement = statement.where(or_(
+                e.timestamp < cursor.timestamp, and_(e.timestamp == cursor.timestamp, e.id < cursor.id),
+            ))
+        case After(cursor, limit):
+            order = Order.OLDEST
+            statement = statement.where(or_(
+                e.timestamp > cursor.timestamp, and_(e.timestamp == cursor.timestamp, e.id > cursor.id),
+            ))
+        case BeforeTime(timestamp, limit, offset):
+            order = Order.NEWEST
+            statement = statement.where(e.timestamp < timestamp)
+            if offset is not None:
+                statement = statement.offset(offset)
+        case Since(timestamp, limit, order, inclusive):
+            statement = statement.where(e.timestamp >= timestamp if inclusive else e.timestamp > timestamp)
+        case BetweenTimes(after, before, limit, order, include_after):
+            statement = statement.where(e.timestamp >= after if include_after else e.timestamp > after, e.timestamp < before)
+        case Whole(order):
+            limit = None
+        case _:
+            raise TypeError(f"Unknown event window: {window!r}")
+    if order is Order.NEWEST:
+        statement = statement.order_by(e.timestamp.desc(), e.id.desc())
+    elif order is Order.OLDEST:
+        statement = statement.order_by(e.timestamp, e.id)
+    elif order is Order.NEWEST_BY_TIME:
+        statement = statement.order_by(e.timestamp.desc())
+    elif order is Order.OLDEST_BY_TIME:
+        statement = statement.order_by(e.timestamp)
+    return statement.limit(limit) if limit is not None else statement
+
+
+
+@dataclass(frozen=True)
+class StreamScope:
+    channel: str | None = None
+    target: str | None = None
+
+
+@dataclass(frozen=True)
+class PollScope:
+    target: str | None
+    channel: str | None
+    conversation: str | None
+    member: str | None
+
+
+@dataclass(frozen=True)
+class PollWindow:
+    after: str | None
+    before: str | None
+    sort: str
+    limit: int
+
+
+@dataclass(frozen=True)
+class PollMatch:
+    event_type: str | None
+    search: str | None
+    exclude_message_types: str | None
+    agent: str | None
+    hidden_targets: set[str]
+    dm_addresses: list[str] | None
+
+
+@dataclass(frozen=True)
+class PollResult:
+    rows: list[EventRecord]
+    after_position: dict | None
+    head_snapshot: dict | None
+    empty_membership: bool = False
+    invalid_conversation: bool = False
+
+
+@dataclass(frozen=True)
+class DiscoveredChannels:
+    """All channel targets present in events, including legacy targets."""
+
+
+@dataclass(frozen=True)
+class LatestEvent:
+    type_prefix: str | None
+
+
+@dataclass(frozen=True)
+class LatestMessage:
+    where: EventMatch
+
+
+@dataclass(frozen=True)
+class AllConversationPairs:
+    backfill: bool = False
+
+
+@dataclass(frozen=True)
+class PairsThrough:
+    watermark: int
+
+
+@dataclass(frozen=True)
+class PairsAfter:
+    watermark: int
+
+
+@dataclass(frozen=True)
+class ConversationDetails:
+    pairs: list
+    read_markers: dict
+    own_addresses: list[str]
+    cutoff: int
+
+
+ConversationRequest = AllConversationPairs | PairsThrough | PairsAfter | ConversationDetails
+
+
+def _is_person_address(col):
+    """SQL: the address is a person identified by email (`human:<email>`)."""
+    return and_(col.startswith("human:"), col.like("%@%"))
+
+
+def _dm_addresses(viewer) -> Optional[list]:
+    """Addresses that count as "me" for DM privacy, or None for no filter.
+
+    A person: their `human:<email>` (an anonymous visitor: none, so they see
+    only unattributed DMs). An identified agent: its own `openagents:<name>`
+    plus its human owner's address — agents inherit what their owner can see.
+    Machine callers without an identity keep full read (legacy).
+    """
+    kind = getattr(viewer, "kind", None)
+    if kind == "human":
+        return [f"human:{viewer.email}"] if viewer.email else []
+    if kind == "agent" and getattr(viewer, "agent_name", None):
+        out = [f"openagents:{viewer.agent_name}"]
+        if getattr(viewer, "owner_email", None):
+            out.append(f"human:{viewer.owner_email}")
+        return out
+    return None
+
+
+def _dm_privacy_clause(viewer_email):
+    """Rows a person may read, as far as direct messages are concerned.
+
+    Non-direct events are untouched. A direct event is readable when the
+    viewer is one of its two sides, or when neither side is a person with an
+    email — agent↔agent DMs, and legacy `human:user` DMs which cannot be
+    attributed to anyone (kept so existing history does not disappear).
+    """
+    # Accepts a person's email (legacy call shape) or a list of addresses
+    # from _dm_addresses().
+    if isinstance(viewer_email, (list, tuple)):
+        mine = [a for a in viewer_email if a]
+    else:
+        mine = [f"human:{viewer_email}"] if viewer_email else []
+    allowed = [
+        EventRecord.visibility.is_(None),
+        EventRecord.visibility != "direct",
+        and_(~_is_person_address(EventRecord.source), ~_is_person_address(EventRecord.target)),
+    ]
+    if mine:
+        allowed += [EventRecord.source.in_(mine), EventRecord.target.in_(mine)]
+    return or_(*allowed)
+
+
+@dataclass(frozen=True)
+class EventStore:
+    db: Session
+    workspace_id: str
+    authority: Authority
+
+    def read_messages(self, scope: Scope, window: MessageWindow, where: EventMatch = EventMatch()) -> list[EventRecord]:
+        posted = replace(where, type=POSTED)
+        if isinstance(window, Around):
+            anchor = self.get_events(MessageIds((window.anchor.id,), scope, posted)).get(window.anchor.id)
+            if anchor is None:
+                return []
+            cursor = Cursor(anchor.timestamp, anchor.id)
+            older = self.read_events(scope, Before(cursor, window.before), posted)
+            newer = self.read_events(scope, After(cursor, window.after), posted)
+            return [*reversed(older), anchor, *newer]
+        return self.read_events(scope, window, posted)
+
+    def get_events(self, lookup: IdLookup, consistency: RowConsistency = RowConsistency.SNAPSHOT):
+        e = EventRecord
+        if isinstance(lookup, (GuestAnchor, ReceiptId)):
+            row = self.db.get(e, lookup.id)
+            if row is None:
+                return {}
+            if isinstance(lookup, ReceiptId) and str(row.network_id) != str(self.workspace_id):
+                return {}
+            return {row.id: row} if self._visible_row(row) else {}
+        if not lookup.ids:
+            return {}
+        if isinstance(lookup, CursorIds):
+            rows = self.db.execute(select(e.timestamp, e.id).where(
+                e.network_id == self.workspace_id, e.id.in_(lookup.ids), *self._visibility_conditions(),
+            )).all()
+            return {row.id: Cursor(row.timestamp, row.id) for row in rows}
+        id_condition = e.id == lookup.ids[0] if len(lookup.ids) == 1 else e.id.in_(lookup.ids)
+        query = select(e).where(e.network_id == self.workspace_id, *_room_conditions(lookup.scope))
+        if isinstance(lookup, MessageIds):
+            query = query.where(*_conditions(replace(lookup.where, type=POSTED)))
+        query = query.where(id_condition)
+        if consistency is RowConsistency.FOR_UPDATE:
+            query = query.with_for_update()
+        elif consistency is RowConsistency.REFRESH:
+            query = query.execution_options(populate_existing=True)
+        return {row.id: row for row in self.db.scalars(query) if self._visible_row(row)}
+
+    def read_events(
+        self,
+        scope: Scope | PollScope,
+        window: MessageWindow | PollWindow,
+        match: EventMatch | PollMatch = EventMatch(),
+        projection: Projection = Projection.ENVELOPE,
+        *,
+        consistency: RowConsistency = RowConsistency.SNAPSHOT,
+    ):
+        if isinstance(scope, PollScope) and isinstance(window, PollWindow) and isinstance(match, PollMatch):
+            return self._poll(scope, window, match)
+        conditions = (
+            EventRecord.network_id == self.workspace_id, *_room_conditions(scope), *_conditions(match),
+            *self._visibility_conditions(),
+        )
+        if projection is Projection.EXISTS:
+            from sqlalchemy import exists
+
+            if isinstance(window, Whole):
+                query = exists().where(*conditions)
+            else:
+                query = _window(select(EventRecord.id).where(*conditions), window).order_by(None).exists()
+            return bool(self.db.scalar(select(query)))
+        columns = _columns(projection)
+        query = _window(select(*columns).where(*conditions), window)
+        if consistency is RowConsistency.REFRESH:
+            query = query.execution_options(populate_existing=True)
+        rows = self.db.execute(query)
+        return rows.scalars().all() if len(columns) == 1 else rows.all()
+
+    def count_events_by_room(self, rooms: Channels, types: str | None = None):
+        e = EventRecord
+        query = select(e.target, func.count()).where(e.network_id == self.workspace_id)
+        if types is not None:
+            query = query.where(e.type == types)
+        query = query.where(*_room_conditions(rooms), *self._visibility_conditions()).group_by(e.target)
+        return dict(self.db.execute(query).all())
+
+    def read_latest_by_room(self, rooms: DiscoveredChannels | Channels, pick: LatestEvent | LatestMessage):
+        from app.services.event_store_sql import latest_channel_query
+
+        e = EventRecord
+        if isinstance(rooms, DiscoveredChannels) and isinstance(pick, LatestEvent):
+            filters = self._visibility_conditions()
+            query = latest_channel_query(self.workspace_id, pick.type_prefix, filters,
+                                         postgres=self.db.get_bind().dialect.name == "postgresql")
+            return self.db.execute(query).all()
+        if isinstance(rooms, Channels) and isinstance(pick, LatestMessage):
+            ranked = select(
+                e.id, e.target,
+                func.row_number().over(partition_by=e.target, order_by=(e.timestamp.desc(), e.id.desc())).label("rank"),
+            ).where(
+                e.network_id == self.workspace_id, *_room_conditions(rooms),
+                e.type == POSTED, *_conditions(pick.where), *self._visibility_conditions(),
+            ).subquery()
+            return self.db.scalars(select(e).join(ranked, ranked.c.id == e.id).where(ranked.c.rank == 1)).all()
+        raise TypeError("Channel discovery requires a raw event type prefix")
+
+    def read_room_activity(self, markers: dict[str, int], cutoff: int, cap: int):
+        from sqlalchemy import text
+        from app.services.event_store_sql import _unread_summary_query
+        from app.services.thread_activity import sender_email
+
+        result = {name: {"read_at": at, "unread_count": 0, "completion_at": None} for name, at in markers.items()}
+        if not markers:
+            return result
+        viewer_email = (self.authority.principal.email or "").lower() if isinstance(self.authority, Viewer) else ""
+        if self.db.get_bind().dialect.name == "postgresql":
+            query, params = _unread_summary_query(self.workspace_id, markers, viewer_email, cutoff, cap)
+            for target, count, completion in self.db.execute(text(query), params):
+                result[target.removeprefix("channel/")].update(unread_count=count, completion_at=completion)
+            return result
+
+        e = EventRecord
+        events = self.db.execute(select(e).where(
+            e.network_id == self.workspace_id,
+            e.type == POSTED,
+            e.visibility != "direct",
+            e.timestamp >= cutoff,
+            or_(*(and_(e.target == f"channel/{name}", e.timestamp > at) for name, at in markers.items())),
+        ).order_by(e.timestamp.desc())).scalars()
+        for event in events:
+            payload = event.payload or {}
+            if (payload.get("message_type") or "chat") != "chat" or not payload.get("content"):
+                continue
+            if viewer_email and sender_email(event) == viewer_email:
+                continue
+            entry = result[event.target.removeprefix("channel/")]
+            if entry["unread_count"] >= cap:
+                continue
+            entry["unread_count"] += 1
+            if event.source.startswith("openagents:") and viewer_email and (event.metadata_ or {}).get("requester_email") == viewer_email:
+                entry["completion_at"] = max(entry["completion_at"] or 0, event.timestamp)
+        return result
+
+    def list_conversations(self, request: ConversationRequest):
+        from app.services.event_store_sql import conversation_detail_queries, conversation_pairs_query
+
+        if isinstance(request, ConversationDetails):
+            latest, unread = conversation_detail_queries(
+                self.workspace_id, request.pairs, request.read_markers, request.own_addresses, request.cutoff,
+            )
+            return (
+                {(row.agent_a, row.agent_b): row for row in self.db.execute(latest)} if latest is not None else {},
+                {(row.agent_a, row.agent_b): row.unread_count for row in self.db.execute(unread)} if unread is not None else {},
+            )
+        filters = []
+        if isinstance(request, PairsThrough):
+            filters.append(EventRecord.timestamp <= request.watermark)
+        elif isinstance(request, PairsAfter):
+            filters.append(EventRecord.timestamp > request.watermark)
+        from app.services.dm_summary import ALL_PAIRS
+
+        limit = 1_000_000_000 if isinstance(request, AllConversationPairs) and request.backfill else ALL_PAIRS
+        return self.db.execute(conversation_pairs_query(self.workspace_id, limit, None, filters))
+
+    def _visible_row(self, row):
+        from app.services.visibility import can_view_channel_name
+
+        if isinstance(self.authority, Service):
+            return True
+        principal = self.authority.principal
+        if row.target.startswith("channel/"):
+            return can_view_channel_name(self.db, self.workspace_id, principal, row.target[8:])
+        if row.visibility != "direct":
+            return True
+        allowed = _dm_addresses(principal)
+        if allowed is None or any(address in allowed for address in (row.source, row.target)):
+            return True
+        return not any(address.startswith("human:") and "@" in address for address in (row.source, row.target))
+
+    def _visibility_conditions(self):
+        from app.services.visibility import hidden_channel_targets
+
+        if isinstance(self.authority, Service):
+            return ()
+        principal = self.authority.principal
+        hidden = hidden_channel_targets(self.db, self.workspace_id, principal) if principal.is_human else set()
+        addresses = _dm_addresses(principal)
+        conditions = (EventRecord.target.notin_(list(hidden)),) if hidden else ()
+        return (*conditions, _dm_privacy_clause(addresses)) if addresses is not None else conditions
+
+    def fetch_inbox(
+        self, agent: str, after: str | None, limit: int, types: str | None, *,
+        scope: PollScope, before: str | None, sort: str, search: str | None,
+        exclude_message_types: str | None, hidden_targets: set[str],
+        dm_addresses: list[str] | None, head,
+    ) -> PollResult:
+        window = PollWindow(after, before, sort, limit)
+        match = PollMatch(types, search, exclude_message_types, agent, hidden_targets, dm_addresses)
+        return self._poll(scope, window, match, head)
+
+    def _poll(self, scope: PollScope, window: PollWindow, match: PollMatch, head=None):
+        from sqlalchemy import union_all
+        from sqlalchemy.orm import aliased
+        from app.models import Channel as ChannelRecord, ChannelMember
+        from app.services.event_store_sql import POLL_PREFIXES, event_type_filter
+        from app.services.poll_queries import workspace_types_matching
+
+        db, workspace_id = self.db, self.workspace_id
+        target, channel, conversation, member = scope.target, scope.channel, scope.conversation, scope.member
+        after, before, sort, limit = window.after, window.before, window.sort, window.limit
+        type, search, exclude_message_types, target_agents = (
+            match.event_type, match.search, match.exclude_message_types, match.agent,
+        )
+        hidden_targets, dm_addresses = match.hidden_targets, match.dm_addresses
+        query = select(EventRecord).where(EventRecord.network_id == workspace_id)
+        if hidden_targets:
+            query = query.where(EventRecord.target.notin_(list(hidden_targets)))
+        if dm_addresses is not None:
+            query = query.where(_dm_privacy_clause(dm_addresses))
+
+        # Filter events to only channels where the agent is a member
+        if member:
+            member_channel_names = db.execute(
+                select(ChannelRecord.name).where(
+                    ChannelRecord.workspace_id == workspace_id,
+                    ChannelRecord.id.in_(
+                        select(ChannelMember.channel_id).where(ChannelMember.agent_name == member)
+                    ),
+                )
+            ).scalars().all()
+            channel_targets = [f"channel/{name}" for name in member_channel_names]
+            if channel_targets:
+                query = query.where(EventRecord.target.in_(channel_targets))
+            else:
+                # Agent is not a member of any channel — return empty
+                return PollResult([], None, None, empty_membership=True)
+
+        if conversation:
+            parts = [p.strip() for p in conversation.split(",", 1)]
+            if len(parts) != 2 or not parts[0] or not parts[1]:
+                return PollResult([], None, None, invalid_conversation=True)
+            a, b = parts
+            query = query.where(
+                EventRecord.visibility == "direct",
+                ~EventRecord.target.startswith("channel/"),
+                or_(
+                    and_(EventRecord.source == a, EventRecord.target == b),
+                    and_(EventRecord.source == b, EventRecord.target == a),
+                ),
+            )
+
+        after_position = None
+        if after:
+            cursor_row = db.execute(
+                select(EventRecord.timestamp, EventRecord.id).where(EventRecord.id == after)
+            ).one_or_none()
+            if cursor_row is not None:
+                after_position = {"id": cursor_row.id, "timestamp": cursor_row.timestamp}
+                # Use (timestamp, id) tuple to avoid skipping/duplicating events with the same timestamp.
+                # The implied `timestamp >=` bound is what lets PostgreSQL range-scan
+                # (network_id, timestamp): it cannot use the OR alone, and without
+                # it every at-head poll walked the workspace's entire history.
+                query = query.where(
+                    EventRecord.timestamp >= cursor_row.timestamp,
+                    or_(
+                        EventRecord.timestamp > cursor_row.timestamp,
+                        and_(EventRecord.timestamp == cursor_row.timestamp, EventRecord.id > cursor_row.id),
+                    )
+                )
+
+        if before:
+            cursor_row = db.execute(
+                select(EventRecord.timestamp, EventRecord.id).where(EventRecord.id == before)
+            ).one_or_none()
+            if cursor_row is not None:
+                query = query.where(
+                    EventRecord.timestamp <= cursor_row.timestamp,
+                    or_(
+                        EventRecord.timestamp < cursor_row.timestamp,
+                        and_(EventRecord.timestamp == cursor_row.timestamp, EventRecord.id < cursor_row.id),
+                    )
+                )
+
+        if target:
+            query = query.where(EventRecord.target == target)
+
+        if channel:
+            query = query.where(EventRecord.target == f"channel/{channel}")
+
+        split_types = None
+        if type:
+            matching = None if type in POLL_PREFIXES else workspace_types_matching(db, workspace_id, type)
+            if matching is not None and len(matching) <= 1:
+                # One concrete type (or none): equality lets PostgreSQL range-scan
+                # (network_id, type, ...) instead of reading every other type.
+                query = query.where(EventRecord.type.in_(matching))
+            elif matching is not None and (target or channel):
+                # Several types in one thread: an IN list makes PostgreSQL read
+                # and sort the whole thread (258k rows), and the prefix filter
+                # walks the workspace's timestamp index until it finds enough of
+                # this thread's rows (10-30 s once the thread goes quiet,
+                # 2026-11-25). Instead read each type's newest rows through
+                # (network_id, type, target, timestamp) and merge (see below).
+                split_types = sorted(matching)
+            else:
+                # Workspace-wide: the prefix filter walks the timestamp index,
+                # which finds recent messages quickly.
+                query = query.where(event_type_filter(type))
+
+        if exclude_message_types:
+            excluded = [t.strip() for t in exclude_message_types.split(",") if t.strip()]
+            if excluded:
+                # payload->>'message_type' — NULL (missing key / non-message event)
+                # must be kept, so the NOT IN check alone is not enough.
+                message_type = EventRecord.payload["message_type"].as_string()
+                query = query.where(
+                    or_(message_type.is_(None), message_type.notin_(excluded))
+                )
+
+        if target_agents:
+            # Return only events routed to this agent — mirrors the adapter's
+            # client-side `target_agents` filter so agents stop pulling the whole
+            # network's traffic and discarding ~(N-1)/N of it.
+            #
+            # The set matches exactly what the adapter keeps (verified against live
+            # traffic — this filter == the client filter for every agent):
+            #   • events whose metadata.target_agents contains this agent, PLUS
+            #   • *untargeted human* messages (no target_agents key) — the adapter
+            #     broadcasts those.
+            # Untargeted *agent/system* messages are the bulk of a busy workspace's
+            # traffic (agent-to-agent chatter) and the adapter always discards them
+            # when they carry no target list, so returning them was the difference
+            # between "filter is correct" and "filter actually reduces load". They
+            # are excluded here. Events targeted at *other* agents and the
+            # `["__no_response__"]` sentinel are excluded too.
+            if db.bind.dialect.name == "postgresql":
+                # `@>` array containment (GIN-friendly); `? 'target_agents'` detects
+                # the untargeted case, scoped to human senders.
+                query = query.where(
+                    or_(
+                        EventRecord.metadata_.contains({"target_agents": [target_agents]}),
+                        and_(
+                            EventRecord.source.startswith("human:"),
+                            ~EventRecord.metadata_.has_key("target_agents"),
+                        ),
+                    )
+                )
+            else:
+                # SQLite (tests): no JSONB operators — fall back to a text match.
+                # Over-inclusive on the containment side but safe; the adapter
+                # re-filters client-side.
+                meta_text = cast(EventRecord.metadata_, Text)
+                query = query.where(
+                    or_(
+                        meta_text.like(f'%"{target_agents}"%'),
+                        and_(
+                            EventRecord.source.startswith("human:"),
+                            meta_text.notlike('%target_agents%'),
+                        ),
+                    )
+                )
+
+        if search:
+            # Search within payload JSON for content field (works with both JSONB and JSON)
+            query = query.where(
+                cast(EventRecord.payload, Text).ilike(f"%{search}%")
+            )
+
+        # Head-cursor snapshot for target_agents polls. When we filter to one
+        # agent's events, the last *returned* event can lag far behind the stream
+        # tip (most traffic is for other agents), so a naive "cursor = last event"
+        # would make the agent re-scan the same range every poll — reintroducing
+        # the O(traffic) scan we're trying to remove. Capture the tip of the
+        # *unfiltered* (network+type[+channel/target]) stream BEFORE running the
+        # main query so the client can skip past other agents' events once it has
+        # drained its own. Snapshotting first guarantees we never advance past an
+        # event the main query didn't get to see (at worst a harmless re-scan).
+        head_snapshot = head() if head else None
+
+        def ordered(q, model=EventRecord):
+            if sort == "desc":
+                return q.order_by(model.timestamp.desc(), model.id.desc()).limit(limit + 1)
+            return q.order_by(model.timestamp.asc(), model.id.asc()).limit(limit + 1)
+
+        if split_types:
+            # One ordered, limited index scan per type, then merge: the result is
+            # the same page the prefix filter would return.
+            parts = [ordered(query.where(EventRecord.type == t)).subquery() for t in split_types]
+            merged = union_all(*[select(part) for part in parts]).subquery()
+            merged_event = aliased(EventRecord, merged)
+            query = ordered(select(merged_event), merged_event)
+        else:
+            query = ordered(query)
+        rows = db.execute(query).scalars().all()
+
+        return PollResult(rows, after_position, head_snapshot)
+
+    def find_stream_head(self, scope: StreamScope, types: str | None = None):
+        import hashlib
+        import json
+        from app import cache
+        from app.services.poll_queries import HEAD_SETTLE_MS, event_type_filter, poll_generation, time
+
+        db, workspace_id, prefix = self.db, self.workspace_id, types
+        channel, target = scope.channel, scope.target
+        scope = json.dumps([str(workspace_id), prefix, channel, target], separators=(',', ':'))
+        key = 'v1events:stream-head:' + hashlib.sha256(scope.encode()).hexdigest() + ':' + poll_generation(workspace_id)
+
+        def fetch():
+            # Only settled events: one still being routed or committed may become
+            # visible later with an earlier timestamp, and a cursor already past it
+            # would skip it for good.
+            settled = int(time.time() * 1000) - HEAD_SETTLE_MS
+            query = select(EventRecord.id, EventRecord.timestamp).where(
+                EventRecord.network_id == workspace_id, EventRecord.timestamp <= settled)
+            if prefix:
+                query = query.where(event_type_filter(prefix))
+            if channel:
+                query = query.where(EventRecord.target == 'channel/' + channel)
+            elif target:
+                query = query.where(EventRecord.target == target)
+            row = db.execute(query.order_by(EventRecord.timestamp.desc(), EventRecord.id.desc()).limit(1)).first()
+            return {'id': row.id, 'timestamp': row.timestamp} if row else None
+
+        # Null heads are cached too: streams that have never had an event are a
+        # common source of repeated cursor-free polls. External SQL writers are
+        # bounded by this TTL even if they bypass the ORM commit hook.
+        return cache.json_singleflight(key, 1.0, fetch)
+
+    def _distinct_types(self):
+        from app.services.event_store_sql import _TYPES_SKIP_SCAN
+
+        if self.db.bind.dialect.name == "postgresql":
+            return self.db.execute(_TYPES_SKIP_SCAN, {"w": str(self.workspace_id)}).scalars().all()
+        return self.db.execute(select(EventRecord.type).where(
+            EventRecord.network_id == self.workspace_id).distinct()).scalars().all()

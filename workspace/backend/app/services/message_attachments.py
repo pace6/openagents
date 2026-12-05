@@ -21,6 +21,7 @@ files a little before, in the same thread, takes those: a person sends a photo,
 then "@pixa what is in it?".
 """
 
+from app.services.event_store import BetweenTimes, EventMatch, EventStore, ExactTarget, Order, Service
 import base64
 import logging
 from typing import Optional
@@ -78,15 +79,10 @@ def _attached(db, workspace_id: str, event_data: dict) -> list:
     source, target, ts = event_data.get("source") or "", event_data.get("target") or "", event_data.get("timestamp")
     if not source or not target or not isinstance(ts, (int, float)):
         return []
-    from app.models import EventRecord
-    rows = db.execute(select(EventRecord).where(
-        EventRecord.network_id == str(workspace_id),
-        EventRecord.target == target,
-        EventRecord.source == source,
-        EventRecord.type == "workspace.message.posted",
-        EventRecord.timestamp < int(ts),
-        EventRecord.timestamp >= int(ts) - _EARLIER_MS,
-    ).order_by(EventRecord.timestamp.desc()).limit(5)).scalars().all()
+    rows = EventStore(db, str(workspace_id), Service()).read_messages(
+        ExactTarget(target), BetweenTimes(int(ts) - _EARLIER_MS, int(ts), 5, Order.NEWEST_BY_TIME, include_after=True),
+        EventMatch(source=source),
+    )
     for row in rows:
         items = _items(row.payload)
         if items:

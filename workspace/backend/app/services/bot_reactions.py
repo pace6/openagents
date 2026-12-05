@@ -22,6 +22,7 @@ from sqlalchemy import select
 
 logger = logging.getLogger(__name__)
 
+from app.services.event_store import EventStore, ReceiptId, Service
 from app.services.reply_rule import REACTION
 
 _ONCE_PER_S = 60
@@ -97,12 +98,11 @@ def trigger_for(db, workspace_id: str, message, email: str, emoji: str):
 def wake(workspace_id: str, event_id: str, email: str, emoji: str) -> None:
     """Background task (after the reaction is stored): wake the bot whose message it is."""
     from app.database import SessionLocal
-    from app.models import EventRecord
     from app.services.cloud_agent import _cloud_executor, _run_cloud_invocation
 
     db = SessionLocal()
     try:
-        message = db.get(EventRecord, event_id)
+        message = EventStore(db, workspace_id, Service()).get_events(ReceiptId(event_id)).get(event_id)
         if message is None or str(message.network_id) != str(workspace_id):
             return
         found = trigger_for(db, workspace_id, message, email, emoji)

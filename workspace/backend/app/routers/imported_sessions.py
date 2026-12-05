@@ -43,6 +43,19 @@ from app.database import get_db
 from app.models import Channel, ChannelHumanMember, ChannelMember, EventRecord, Node, NodeCommand, Workspace, WorkspaceMember
 from app.response import ResponseCode, json_response, success_response
 from app.routers.nodes import _machine_token_ok
+from app.services.event_store import (
+    Channel as EventChannel,
+    Channels,
+    EventMatch,
+    EventStore,
+    First,
+    Latest,
+    Order,
+    Projection,
+    Service,
+    Whole,
+    WorkspaceEvents,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -148,17 +161,16 @@ def _store(db: Session, workspace: Workspace, channel: Channel, owner: str, agen
 
 
 def _notice(db: Session, workspace: Workspace, channel_name: str) -> Optional[EventRecord]:
-    return db.execute(select(EventRecord).where(
-        EventRecord.network_id == workspace.id, EventRecord.target == f"channel/{channel_name}",
-        EventRecord.source == NOTICE_SOURCE,
-    ).order_by(EventRecord.timestamp).limit(1)).scalar_one_or_none()
+    return next(iter(EventStore(db, workspace.id, Service()).read_events(
+        EventChannel(channel_name), First(1, Order.OLDEST_BY_TIME), EventMatch(source=NOTICE_SOURCE),
+    )), None)
 
 
 def _previous_import(db: Session, workspace: Workspace, owner: str, tool_type: str, session_id: str):
     """(channel, notice) of this person's earlier import of the same session."""
-    notices = db.execute(select(EventRecord).where(
-        EventRecord.network_id == workspace.id, EventRecord.source == NOTICE_SOURCE,
-    )).scalars().all()
+    notices = EventStore(db, workspace.id, Service()).read_events(
+        WorkspaceEvents(), Whole(), EventMatch(source=NOTICE_SOURCE),
+    )
     for notice in notices:
         info = (notice.payload or {}).get("imported") or {}
         if info.get("type") != tool_type or info.get("session_id") != session_id:
@@ -215,13 +227,12 @@ def import_session(
         if channel is None or channel.owner_email != owner or notice is None:
             return json_response(ResponseCode.NOT_FOUND, "Imported thread not found")
         tool = ((notice.payload or {}).get("imported") or {}).get("tool") or "a local agent"
-        count = db.query(EventRecord).filter(EventRecord.network_id == workspace.id,
-                                             EventRecord.target == f"channel/{channel.name}").count()
+        store = EventStore(db, workspace.id, Service())
+        room = EventChannel(channel.name)
+        count = store.count_events_by_room(Channels((channel.name,))).get(room.target, 0)
         if count + len(body.messages) > MAX_MESSAGES + 2:
             return json_response(ResponseCode.BAD_REQUEST, "Too many messages for one imported session")
-        last = db.execute(select(EventRecord.timestamp).where(
-            EventRecord.network_id == workspace.id, EventRecord.target == f"channel/{channel.name}",
-        ).order_by(EventRecord.timestamp.desc()).limit(1)).scalar_one_or_none()
+        last = next(iter(store.read_events(room, Latest(1, Order.NEWEST_BY_TIME), projection=Projection.TIMESTAMP)), None)
         _store(db, workspace, channel, owner, channel.master_agent, tool, _fold_tool_notes(body.messages), (last or 0) + 1)
         if body.final:
             _mark_complete(db, notice)

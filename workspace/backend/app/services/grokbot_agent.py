@@ -366,31 +366,22 @@ def _was_read(fields: dict) -> bool:
 
 async def _wait_for_wake(workspace_id: str, agent_name: str, fields: dict) -> bool:
     """Wait for the addressed bot to read the wake or post a reply."""
-    from sqlalchemy import and_, or_
+    from sqlalchemy import and_
     from app.database import SessionLocal
-    from app.models import EventRecord
 
     target = fields["c"]
     reply_to = target if target.startswith("channel/") else fields["s"]
-    reference = EventRecord.metadata_["in_reply_to"].as_string()
-    reply = and_(EventRecord.target == reply_to, reference.is_(None))
-    if fields.get("e"):
-        reply = or_(reply, reference == str(fields["e"]))
     deadline = time.monotonic() + _REPLY_TIMEOUT
     while time.monotonic() < deadline:
         if _was_read(fields):
             return True
         db = SessionLocal()
         try:
-            hit = db.execute(
-                select(EventRecord.id).where(
-                    EventRecord.network_id == workspace_id,
-                    EventRecord.type == "workspace.message.posted",
-                    EventRecord.source == f"openagents:{agent_name}",
-                    EventRecord.timestamp >= fields["ts"],
-                    reply,
-                ).limit(1)
-            ).first()
+            hit = EventStore(db, workspace_id, Service()).read_events(
+                WorkspaceEvents(), Since(fields["ts"]),
+                EventMatch(type=POSTED, source=f"openagents:{agent_name}", relation=WakeReply(reply_to, fields.get("e"))),
+                Projection.EXISTS,
+            )
         finally:
             db.close()
         if hit:
@@ -454,6 +445,17 @@ _TOOLS = [
 # The team's knowledge base (app/services/bot_knowledge.py), rooms, approvals, issues and posts.
 from app.services import bot_approvals, bot_context, bot_issues, bot_knowledge, bot_post, bot_rooms  # noqa: E402
 from app.services import reply_rule  # noqa: E402
+from app.services.event_store import (
+    EventMatch,
+    EventStore,
+    POSTED,
+    Projection,
+    ReceiptId,
+    Service,
+    Since,
+    WakeReply,
+    WorkspaceEvents,
+)
 
 _TOOLS = bot_context.unbound(
     _TOOLS + bot_files.TOOLS + bot_rooms.TOOLS + bot_approvals.TOOLS + bot_knowledge.TOOLS + bot_issues.TOOLS + bot_post.TOOLS)
@@ -565,7 +567,6 @@ def _reference(db, link: Link, reference):
 
 def thread_text(db, cfg, fields: dict) -> str:
     """The thread a wake points at, as the bot reads it (Grok Bot, ChatGPT dots)."""
-    from app.models import EventRecord
     from app.services.cloud_agent import _build_conversation_context, speaker_label
 
     history = _build_conversation_context(
@@ -580,7 +581,7 @@ def thread_text(db, cfg, fields: dict) -> str:
         f"[you] {m['content']}" if m.get("role") == "assistant" else m.get("content", "")
         for m in history if m.get("content")
     ]
-    trigger = db.get(EventRecord, fields.get("e")) if fields.get("e") else None
+    trigger = EventStore(db, cfg.workspace_id, Service()).get_events(ReceiptId(fields.get("e"))).get(fields.get("e")) if fields.get("e") else None
     reaction = fields.get("r") if isinstance(fields.get("r"), str) else ""
     addressed = ""
     if reaction:

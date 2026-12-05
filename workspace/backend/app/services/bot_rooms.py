@@ -19,6 +19,7 @@ tells a room what was said in a private room the asker is not in, and a
 guest asking learns nothing of other rooms.
 """
 
+from app.services.event_store import Channels, EventStore, Latest, Order, Service, Since
 import time
 
 from sqlalchemy import select
@@ -108,17 +109,11 @@ def _rooms(db, cfg, asker: str) -> list:
 
 
 def _messages(db, wid: str, names: list, since_ms: int = 0, limit: int = 2000):
-    from app.models import EventRecord
     if not names:
         return []
-    query = select(EventRecord).where(
-        EventRecord.network_id == wid,
-        EventRecord.type == "workspace.message.posted",
-        EventRecord.target.in_([f"channel/{n}" for n in names]),
-    )
-    if since_ms:
-        query = query.where(EventRecord.timestamp >= since_ms)
-    rows = db.execute(query.order_by(EventRecord.timestamp.desc()).limit(limit)).scalars().all()
+    window = Since(since_ms, limit, Order.NEWEST_BY_TIME) if since_ms else Latest(limit, Order.NEWEST_BY_TIME)
+    rows = EventStore(db, wid, Service()).read_messages(Channels(tuple(names)), window)
+
     out = []
     for e in rows:
         p = e.payload or {}

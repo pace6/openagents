@@ -47,20 +47,7 @@ from sqlalchemy.orm import Session
 from app.access import resolve_user_role, role_at_least, verify_workspace_access
 from app.config import config
 from app.database import get_db
-from app.models import (
-    AgentPin,
-    Channel,
-    ChannelHumanMember,
-    ChannelMember,
-    EventRecord,
-    FileRecord,
-    User,
-    Workspace,
-    WorkspaceCollaborator,
-    WorkspaceInvite,
-    WorkspaceMember,
-    WorkspaceMembership,
-)
+from app.models import AgentPin, Channel, ChannelHumanMember, ChannelMember, FileRecord, User, Workspace, WorkspaceCollaborator, WorkspaceInvite, WorkspaceMember, WorkspaceMembership
 from app.response import ResponseCode, json_response, success_response
 from app.routers.network import (
     _emit_event_blocking,
@@ -81,6 +68,15 @@ from app.services.access_model import (
 )
 from app.services.access_model import active_grants as _active_resource_grants
 from app.services.access_model import can_manage as _can_manage_resource
+from app.services.event_store import (
+    Channel as EventChannel,
+    EventMatch,
+    EventStore,
+    POSTED,
+    Projection,
+    Service,
+    Whole,
+)
 from app.services.visibility import (
     Viewer,
     add_channel_participant,
@@ -312,13 +308,9 @@ def _agent_label(member: WorkspaceMember) -> str:
 
 
 def _channel_messages(db: Session, ctx: _Ctx, channel: Channel) -> List[dict]:
-    rows = db.execute(
-        select(EventRecord.payload).where(
-            EventRecord.network_id == ctx.workspace.id,
-            EventRecord.type == "workspace.message.posted",
-            EventRecord.target == f"channel/{channel.name}",
-        )
-    ).scalars().all()
+    rows = EventStore(db, ctx.workspace.id, Service()).read_events(
+        EventChannel(channel.name), Whole(), EventMatch(type=POSTED), Projection.PAYLOAD,
+    )
     return [p for p in rows if isinstance(p, dict)]
 
 

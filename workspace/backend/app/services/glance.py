@@ -56,6 +56,7 @@ from sqlalchemy import select
 from app import cache
 from app.config import config
 from app.database import SessionLocal
+from app.services.event_store import Channels, EventStore, Order, RawEventIds, Service, Since
 
 logger = logging.getLogger(__name__)
 
@@ -187,15 +188,11 @@ def _rooms(db, workspace_id: str, viewer) -> dict:
 
 def _messages(db, workspace_id: str, rooms: dict, since_ms: int, max_chars: int = MAX_CHARS) -> list:
     """What was said in them lately, newest first: [(event, room name, text)]."""
-    from app.models import EventRecord
     if not rooms:
         return []
-    rows = db.execute(select(EventRecord).where(
-        EventRecord.network_id == workspace_id,
-        EventRecord.type == "workspace.message.posted",
-        EventRecord.target.in_([f"channel/{n}" for n in rooms]),
-        EventRecord.timestamp >= since_ms,
-    ).order_by(EventRecord.timestamp.desc()).limit(MAX_MESSAGES * 3)).scalars()
+    rows = EventStore(db, workspace_id, Service()).read_messages(
+        Channels(tuple(rooms)), Since(since_ms, MAX_MESSAGES * 3, Order.NEWEST_BY_TIME),
+    )
     out, per_room, chars = [], {}, 0
     for e in rows:
         payload, meta = e.payload or {}, e.metadata_ or {}
@@ -401,10 +398,8 @@ def _still(db, workspace_id: str, rooms: dict, kept, away: list) -> list:
     items = [i for i in (kept or {}).get("items", []) if i["room"] in rooms and i["at"] >= since and i["message_id"] not in gone]
     if not items:
         return []
-    from app.models import EventRecord
-    there = {e.id for e in db.execute(select(EventRecord).where(
-        EventRecord.network_id == workspace_id, EventRecord.id.in_([i["message_id"] for i in items]),
-    )).scalars() if not (e.metadata_ or {}).get("recalled")}
+    found = EventStore(db, workspace_id, Service()).get_events(RawEventIds(tuple(i["message_id"] for i in items)))
+    there = {e.id for e in found.values() if not (e.metadata_ or {}).get("recalled")}
     return [i for i in items if i["message_id"] in there]
 
 

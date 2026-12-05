@@ -5,21 +5,31 @@ Only this service's authorized endpoint writes these records.
 """
 import time
 import uuid
-from sqlalchemy import select, func
 from app.models import EventRecord
+from app.services.event_store import (
+    Channel as EventChannel,
+    EventMatch,
+    EventStore,
+    Latest,
+    Order,
+    Projection,
+    Service,
+)
 
 EVENT_TYPE = 'workspace.thread.collaboration.updated'
 
 
 def settings(db, workspace_id, channel_name):
-    event = db.execute(select(EventRecord).where(EventRecord.network_id == str(workspace_id),
-        EventRecord.target == f'channel/{channel_name}', EventRecord.type == EVENT_TYPE)
-        .order_by(EventRecord.timestamp.desc(), EventRecord.id.desc()).limit(1)).scalar_one_or_none()
+    event = next(iter(EventStore(db, str(workspace_id), Service()).read_events(
+        EventChannel(channel_name), Latest(1), EventMatch(type=EVENT_TYPE),
+    )), None)
     return dict((event.payload or {}).get('agents') or {}) if event else {}
 
 
 def save(db, workspace_id, channel_name, agent, instructions, review_after, actor):
-    latest = db.scalar(select(func.max(EventRecord.timestamp)).where(EventRecord.network_id == str(workspace_id), EventRecord.target == f"channel/{channel_name}", EventRecord.type == EVENT_TYPE)) or 0
+    latest = next(iter(EventStore(db, str(workspace_id), Service()).read_events(
+        EventChannel(channel_name), Latest(1, Order.NEWEST_BY_TIME), EventMatch(type=EVENT_TYPE), Projection.TIMESTAMP,
+    )), 0)
     timestamp = max(time.time_ns() // 1_000_000, latest + 1)
     value = settings(db, workspace_id, channel_name)
     value[agent] = {'instructions': instructions, 'review_after': review_after}

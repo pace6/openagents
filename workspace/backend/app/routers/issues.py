@@ -19,23 +19,24 @@ from sqlalchemy.orm import Session
 
 from app.access import resolve_current_user, role_at_least, verify_workspace_access
 from app.database import get_db
-from app.models import (
-    Channel,
-    EventRecord,
-    Issue,
-    IssueBoard,
-    IssueComment,
-    IssueThread,
-    IssueAgentSharing,
-    ApprovalRequest,
-    NotificationRecord,
-    WorkspaceMember,
-    WorkspaceMembership,
-    User,
-    Workspace,
-)
+from app.models import Channel, Issue, IssueBoard, IssueComment, IssueThread, IssueAgentSharing, ApprovalRequest, NotificationRecord, WorkspaceMember, WorkspaceMembership, User, Workspace
 from app.response import success_response
 from app.routers.network import _emit_event_blocking, _resolve_workspace
+from app.services.event_store import (
+    Channels,
+    ChatKind,
+    EventMatch,
+    EventStore,
+    Latest,
+    LatestMessage,
+    Order,
+    RawEventIds,
+    ReceiptId,
+    Service,
+    StartsWith,
+    UnsharedIssueReply,
+    Whole,
+)
 from openagents.core.onm_events import Event
 
 router = APIRouter(prefix="/v1/issues", tags=["Issues"])
@@ -768,18 +769,14 @@ def _discussion_entries(db, issue, channels, limit=None):
     # agent replies are about anything, so they stay out of the issue (#56).
     names = [f"channel/{channel.name}" for channel in channels if not channel.is_channel]
     if names:
-        shared = select(IssueComment.source_event_id).where(
-            IssueComment.issue_id == issue.id, IssueComment.source_event_id.is_not(None))
-        replies = select(EventRecord).where(
-            EventRecord.network_id == issue.workspace_id,
-            EventRecord.target.in_(names),
-            EventRecord.type == "workspace.message.posted",
-            EventRecord.source.startswith("openagents:"),
-            func.coalesce(EventRecord.payload["message_type"].as_string(), "chat") == "chat",
-            func.trim(EventRecord.payload["content"].as_string()) != "",
-            EventRecord.id.not_in(shared),
-        ).order_by(EventRecord.timestamp.desc(), EventRecord.id.desc())
-        for reply in db.scalars(replies.limit(limit) if limit else replies):
+        store = EventStore(db, issue.workspace_id, Service())
+        window = Latest(limit) if limit else Whole(Order.NEWEST)
+        replies = store.read_messages(
+            Channels(tuple(name.removeprefix("channel/") for name in names)), window,
+            EventMatch(source=StartsWith("openagents:"), chat=ChatKind.INCLUDING_MISSING,
+                       nonblank=True, relation=UnsharedIssueReply(issue.id)),
+        )
+        for reply in replies:
             discussion.append({"id": reply.id, "source_event_id": reply.id,
                 "author": reply.source, "author_name": reply.source.split(":", 1)[-1],
                 "content": (reply.payload or {}).get("content", ""), "kind": "result",
@@ -788,10 +785,9 @@ def _discussion_entries(db, issue, channels, limit=None):
     replyable = {f"channel/{c.name}": c.name for c in channels if c.status == "active" and not c.service_id}
     source_ids = [item["source_event_id"] for item in discussion if item.get("source_event_id")]
     if replyable and source_ids:
-        origins = dict(db.execute(select(EventRecord.id, EventRecord.target).where(
-            EventRecord.network_id == issue.workspace_id, EventRecord.id.in_(source_ids),
-            EventRecord.target.in_(replyable),
-        )).all())
+        rooms = Channels(tuple(replyable.values()))
+        found = EventStore(db, issue.workspace_id, Service()).get_events(RawEventIds(tuple(source_ids), rooms))
+        origins = {key: event.target for key, event in found.items()}
         for item in discussion:
             item["reply_channel_name"] = replyable.get(origins.get(item.get("source_event_id")))
     return discussion[-limit:] if limit else discussion
@@ -813,32 +809,10 @@ def get_issue(
     names = {c.name for c in channels}
     latest = {}
     if names:
-        ranked = (
-            select(
-                EventRecord.id,
-                EventRecord.target,
-                func.row_number()
-                .over(
-                    partition_by=EventRecord.target,
-                    order_by=(EventRecord.timestamp.desc(), EventRecord.id.desc()),
-                )
-                .label("rank"),
-            )
-            .where(
-                EventRecord.network_id == workspace.id,
-                EventRecord.target.in_([f"channel/{n}" for n in names]),
-                EventRecord.type == "workspace.message.posted",
-                EventRecord.source.startswith("openagents:"),
-                func.coalesce(EventRecord.payload["message_type"].as_string(), "chat")
-                == "chat",
-            )
-            .subquery()
+        events = EventStore(db, workspace.id, Service()).read_latest_by_room(
+            Channels(tuple(names)),
+            LatestMessage(EventMatch(source=StartsWith("openagents:"), chat=ChatKind.INCLUDING_MISSING)),
         )
-        events = db.execute(
-            select(EventRecord)
-            .join(ranked, ranked.c.id == EventRecord.id)
-            .where(ranked.c.rank == 1)
-        ).scalars()
         for event in events:
             latest[event.target[len("channel/") :]] = {
                 "id": event.id,
@@ -1122,7 +1096,7 @@ def add_comment(
     content, kind = body.content.strip(), "comment"
     sharer = actor
     if body.source_event_id:
-        event = db.get(EventRecord, body.source_event_id)
+        event = EventStore(db, workspace.id, Service()).get_events(ReceiptId(body.source_event_id)).get(body.source_event_id)
         if event and (event.target or "").startswith("channel/") and not _can_see(
             db, workspace, _viewer(db, workspace, x_workspace_token, authorization),
             event.target[len("channel/"):],
@@ -1176,7 +1150,7 @@ def add_comment(
             raise HTTPException(409, "Reopen the issue before asking an agent to work")
     reply_channel = None
     if body.reply_to_event_id:
-        event = db.get(EventRecord, body.reply_to_event_id)
+        event = EventStore(db, workspace.id, Service()).get_events(ReceiptId(body.reply_to_event_id)).get(body.reply_to_event_id)
         if kind != "comment" or not actor.startswith("human:"):
             raise HTTPException(422, "Only human comments can reply to agent work")
         reply_channel = next((c for c in visible if event and event.target == f"channel/{c.name}"), None)
