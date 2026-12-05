@@ -452,9 +452,11 @@ async def lifespan(app: FastAPI):
     # TimeoutError (500s). Capping tokens at exactly the pool capacity makes
     # bursts queue for a THREAD (cheap, unbounded wait) instead of stampeding
     # the pool. Background tasks can also use connections, so this is not a
-    # guarantee against pool exhaustion. Env-overridable for ops.
+    # guarantee against pool exhaustion. Env-overridable for ops; unset, it
+    # follows DB_POOL_SIZE + DB_MAX_OVERFLOW so the two cannot drift apart.
     import anyio.to_thread
-    tokens = int(os.environ.get("THREADPOOL_TOKENS", "48"))
+    tokens = int(os.environ.get("THREADPOOL_TOKENS") or (
+        int(os.environ.get("DB_POOL_SIZE", "40")) + int(os.environ.get("DB_MAX_OVERFLOW", "8"))))
     anyio.to_thread.current_default_thread_limiter().total_tokens = tokens
     logger.info("LIFESPAN: threadpool capped at %d tokens (= DB pool capacity)", tokens)
 

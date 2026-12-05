@@ -58,7 +58,8 @@ The web container runs the backend, web app and OAuth door together.
 `erawan.yaml` requests 0.5 CPU and 512 MiB and caps the container at 2 CPUs
 and 2 GiB.
 
-THREADPOOL_TOKENS must equal DB_POOL_SIZE + DB_MAX_OVERFLOW (app/database.py):
+THREADPOOL_TOKENS must equal DB_POOL_SIZE + DB_MAX_OVERFLOW (app/database.py),
+and is that sum when unset (app/main.py):
 more threads than connections makes every request wait on a 2 s pool timeout
 under load. With 10 + 5 and the default 48 threads, the server fell over on
 2026-11-30 once a second Mac's agents were polling; raised to 30 + 10 / 40.
