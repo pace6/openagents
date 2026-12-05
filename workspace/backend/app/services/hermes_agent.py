@@ -149,6 +149,8 @@ async def invoke_run_agent(db, workspace_id: str, event_data: dict, cloud_config
 
     channel_target = event_data.get("target", "")
     agent_name = cloud_config.agent_name
+    from app.services.virtual_rooms import is_virtual_target, snapshot
+    virtual = is_virtual_target(channel_target)
     payload = event_data.get("payload", {}) or {}
     content = (payload.get("content") or "").strip()
     if not content:
@@ -198,13 +200,23 @@ async def invoke_run_agent(db, workspace_id: str, event_data: dict, cloud_config
     # The files attached to the message: this bot has no file tool of ours
     # (app/services/message_attachments.py).
     from app.services.message_attachments import attachments_note, has_files, run_files
+    file_event, file_options = event_data, {}
+    if virtual:
+        assignment, original = EventStore(db, workspace_id, Service()).virtual_source(
+            channel_target.removeprefix("channel/"), agent_name,
+        )
+        if not assignment or assignment.note != event_data.get("id"):
+            return
+        file_event = snapshot(original)
+        file_options = {"reader_address": f"openagents:{agent_name}"}
     sent: dict = {}
-    if target.files and has_files(db, workspace_id, event_data):
+    if target.files and has_files(db, workspace_id, file_event, **file_options):
         takes = await files_capability(target)
         if takes:
-            sent = run_files(db, workspace_id, event_data, max_bytes=takes["max_bytes"], max_count=takes["max_count"])
+            sent = run_files(db, workspace_id, file_event, max_bytes=takes["max_bytes"],
+                             max_count=takes["max_count"], **file_options)
             target.run_files = list(sent.values()) or None
-    files = attachments_note(db, workspace_id, event_data, sent=set(sent))
+    files = attachments_note(db, workspace_id, file_event, sent=set(sent), **file_options)
     # What the room's settings ask of this bot here (Pixel Team #35): nearest the message.
     from app.services.thread_collaboration import instructions_for
     room_rules = instructions_for(db, workspace_id, channel_target, agent_name)
@@ -217,7 +229,7 @@ async def invoke_run_agent(db, workspace_id: str, event_data: dict, cloud_config
     # Release the DB connection for the length of the run (see _invoke_chat_agent).
     db.rollback()
 
-    text = _compose_input(history, speaker_label(event_data.get("source") or "", payload), content)
+    text = _compose_input(history, speaker_label(event_data.get("source") or "", payload), content, anchored=virtual)
     if apart:
         # What the room said goes as the input; what only the bot should read goes apart.
         target.run_context = "\n\n".join(p for p in (rule, tools, knowledge, room, files, room_rules) if p) or None
@@ -249,7 +261,8 @@ async def invoke_run_agent(db, workspace_id: str, event_data: dict, cloud_config
         answer = await run_ledger.heartbeat_while(trigger_id, _run(target, text, session_key, trigger_id, notes))
     finally:
         run_ledger.finished(trigger_id)
-    if notes:
+    from app.services.reply_rule import is_no_reply
+    if notes and not (virtual and is_no_reply(answer)):
         answer = (answer + "\n\n" if answer else "") + "\n".join(notes)
     await deliver_answer(db, workspace_id, event_data, cloud_config, depth, target, answer, [])
 
@@ -262,6 +275,11 @@ async def deliver_answer(db, workspace_id: str, event_data: dict, cloud_config, 
 
     agent_name = cloud_config.agent_name
     channel_target = event_data.get("target", "")
+    from app.services.virtual_rooms import is_virtual_target
+    if is_virtual_target(channel_target) and not EventStore(db, workspace_id, Service()).confirm_virtual_read(
+        channel_target.removeprefix("channel/"), agent_name, event_data.get("id"), completed=True,
+    ):
+        return
     # A run that finished with nothing to say is no reply (reply_rule.py, as
     # NO_REPLY is); one that failed raised before this. Erawan Builder answers
     # a coding agent's line that is not a command with nothing too
@@ -288,6 +306,7 @@ async def deliver_answer(db, workspace_id: str, event_data: dict, cloud_config, 
         trigger_source=event_data.get("source"),
         explicit_targets=called or None,
         dispatch_room_mentions=bool(called),
+        only_if_unanswered=True,
     )
 
 
@@ -299,6 +318,19 @@ def answered_already(db, workspace_id: str, agent_name: str, event_data: dict) -
     reply_to = (reaction_of(event_data) or {}).get("message_id") or event_data.get("id")
     if not reply_to:
         return False
+    from app.services import virtual_rooms
+    target = event_data.get("target", "")
+    if virtual_rooms.is_virtual_target(target):
+        from app.services.event_store import DirectPair, ReplyTo, Whole
+        room = virtual_rooms.find(workspace_id, target.removeprefix("channel/"))
+        if room is not None and room.answered:
+            return True
+        source = event_data.get("source", "")
+        return EventStore(db, str(workspace_id), Service()).read_events(
+            DirectPair(source, f"openagents:{agent_name}"), Whole(),
+            EventMatch(type=POSTED, source=f"openagents:{agent_name}", relation=ReplyTo(reply_to)),
+            Projection.EXISTS,
+        )
     rows = EventStore(db, str(workspace_id), Service()).read_events(
         ExactTarget(event_data.get("target", "")), Latest(100, Order.NEWEST_BY_TIME),
         EventMatch(type=POSTED, source=f"openagents:{agent_name}"), Projection.METADATA,
@@ -310,9 +342,12 @@ async def post_interrupted(db, workspace_id: str, event_data: dict, cloud_config
                            target: "RunTarget") -> None:
     """A run a restart cut off and the bot's side no longer knows: say so, not silence."""
     from app.services.cloud_agent import _post_response
+    from app.services.virtual_rooms import is_virtual_target
+    channel_target = event_data.get("target", "")
+    message = f"({target.label}: งานนี้ถูกตัดระหว่างที่เซิร์ฟเวอร์อัปเดต ลองถามอีกครั้ง)"
     await _post_response(
-        db, workspace_id, event_data.get("target", ""), cloud_config.agent_name,
-        f"({target.label}: งานนี้ถูกตัดระหว่างที่เซิร์ฟเวอร์อัปเดต ลองถามอีกครั้ง)", depth,
+        db, workspace_id, channel_target, cloud_config.agent_name,
+        f"[Error] {message}" if is_virtual_target(channel_target) else message, depth,
         status_kind="error", in_reply_to=event_data.get("id"),
         trigger_source=event_data.get("source"),
     )
@@ -338,23 +373,25 @@ async def poll_run(target: "RunTarget", run_id: str, session_key: str):
         return await _poll(http, target, headers, run_id, time.monotonic() + _RUN_TIMEOUT)
 
 
-def _compose_input(history: list[dict], speaker: str, content: str) -> str:
+def _compose_input(history: list[dict], speaker: str, content: str, *, anchored: bool = False) -> str:
     """The trigger, preceded by what others said since the agent's last reply.
 
     Hermes already holds its own earlier turns in this thread's session, so
     resending them would only spend its context.
     """
     since = history
-    for i in range(len(history) - 1, -1, -1):
-        if history[i].get("role") == "assistant":
-            since = history[i + 1:]
-            break
+    if not anchored:
+        for i in range(len(history) - 1, -1, -1):
+            if history[i].get("role") == "assistant":
+                since = history[i + 1:]
+                break
     lines = [m.get("content", "") for m in since if m.get("content")]
     message = f"[{speaker}] {content}" if speaker else content
     if not lines:
         return message
     return (
-        "Messages in this workspace thread since your last reply, oldest first:\n"
+        ("Messages around the original workspace message, oldest first:\n" if anchored else
+         "Messages in this workspace thread since your last reply, oldest first:\n")
         + "\n".join(lines)
         + "\n\nThe message addressed to you:\n"
         + message

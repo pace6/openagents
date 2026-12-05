@@ -29,11 +29,12 @@ interface ChatMessageProps {
   onReply?: (message: WorkspaceMessage) => void;
   onSaveKnowledge?: (message: WorkspaceMessage) => void;
   onRecall?: (message: WorkspaceMessage) => Promise<void>;
+  allowAssistantNote?: boolean;
   /** OpenAgents Share: where a guest's held request stands (decisions seen in the thread). */
   shareRequestStatus?: ShareRequestStatus;
 }
 
-export const ChatMessage = memo(function ChatMessage({ message, agents = [], fallbackLabel, isLast = false, onSuggestion, onMentionPerson, onReply, onSaveKnowledge, onRecall, shareRequestStatus }: ChatMessageProps) {
+export const ChatMessage = memo(function ChatMessage({ message, agents = [], fallbackLabel, isLast = false, onSuggestion, onMentionPerson, onReply, onSaveKnowledge, onRecall, shareRequestStatus, allowAssistantNote }: ChatMessageProps) {
   const { currentUser } = useWorkspace();
   const t = useT();
   const { formatTime } = useFormatters();
@@ -88,7 +89,8 @@ export const ChatMessage = memo(function ChatMessage({ message, agents = [], fal
     );
   }
 
-  const shared = { message, agents, agentNames, agentLabels, humanNames, selfMention, timestamp, attachments, approval };
+  const shared = { message, agents, agentNames, agentLabels, humanNames, selfMention, timestamp, attachments, approval,
+    allowAssistantNote: allowAssistantNote && (!message.messageType || message.messageType === 'chat') && !message.metadata.recalled };
 
   if (isHuman) {
     return <HumanMessageRow {...shared} onMentionPerson={onMentionPerson} onReply={onReply} onRecall={onRecall} shareRequestStatus={shareRequestStatus} />;

@@ -57,7 +57,8 @@ def mark(workspace_id: str, agent_name: str, channel: str, busy: bool) -> None:
 @asynccontextmanager
 async def running(workspace_id: str, agent_name: str, channel_target: str):
     """Working in this room for as long as the block runs."""
-    channel = (channel_target or "").removeprefix("channel/")
+    from app.services.virtual_rooms import presence_room
+    channel = presence_room(workspace_id, (channel_target or "").removeprefix("channel/"), agent_name)
     mark(workspace_id, agent_name, channel, True)
     try:
         yield

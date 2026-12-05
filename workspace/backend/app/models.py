@@ -29,7 +29,7 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import relationship, validates
 
 from app.database import Base
 
@@ -261,6 +261,16 @@ class Channel(Base):
     id = Column(UUID(as_uuid=False), primary_key=True, default=_uuid, server_default=text("gen_random_uuid()"))
     workspace_id = Column(UUID(as_uuid=False), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False)
     name = Column(Text, nullable=False)              # e.g. "session-{uuid}"
+
+    @validates("name")
+    def _check_room_name(self, _key, name):
+        from fastapi import HTTPException
+        from app.channel_names import is_assistant_room
+
+        if is_assistant_room(name):
+            raise HTTPException(403, "Reserved room name")
+        return name
+
     service_id = Column(Text, ForeignKey("agent_services.id", ondelete="SET NULL"), nullable=True)
     icon = Column(Text, nullable=True)
     pinned_artifact = Column(JSONB, nullable=True)  # {kind: file|knowledge|browser, id}

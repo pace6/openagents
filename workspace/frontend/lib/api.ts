@@ -1911,6 +1911,16 @@ class WorkspaceApi {
     return this.request(`/v1/events/${encodeURIComponent(messageId)}/recall?network=${encodeURIComponent(this.requireWorkspace())}`, { method: 'POST' });
   }
 
+  async assistantCandidates(messageId: string): Promise<{ bots: { name: string; display_name: string }[] }> {
+    return this.request(`/v1/events/${encodeURIComponent(messageId)}/assistant?network=${encodeURIComponent(this.requireWorkspace())}`);
+  }
+
+  async sendAssistantNote(messageId: string, agent: string, note: string): Promise<{ assistant_agents: import('./message-merge').AssistantReceipts }> {
+    return this.request(`/v1/events/${encodeURIComponent(messageId)}/assistant?network=${encodeURIComponent(this.requireWorkspace())}`, {
+      method: 'POST', body: JSON.stringify({ agent, note }),
+    });
+  }
+
   async resolveRoutingChoice(messageId: string, agent: string | null, reclassify = false): Promise<{ status: string; agent?: string }> {
     return this.request(`/v1/events/${encodeURIComponent(messageId)}/routing?network=${encodeURIComponent(this.requireWorkspace())}`, {
       method: 'POST', body: JSON.stringify({ agent, ...(reclassify ? { reclassify: true } : {}) }),

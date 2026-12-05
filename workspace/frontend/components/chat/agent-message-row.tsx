@@ -21,6 +21,7 @@ import { MessageAttachments, type MessageAttachment } from './message-attachment
 import { LinkPreviewCard } from './link-preview-card';
 import { CompletionAudience } from './message-audience';
 import { MessageReactions } from './message-reactions';
+import { AssistantChips, AssistantNote, useAssistantReceipts } from './assistant-note';
 import { useReactionPress } from './use-reaction-press';
 import { ReplyCitation, type ReplyCitationData } from './reply-citation';
 import { YumiAgentLocation } from './yumi-agent-location';
@@ -44,13 +45,15 @@ export interface AgentMessageRowProps {
   fallbackLabel?: string;
   onSuggestion?: (text: string) => void;
   onReply?: (message: WorkspaceMessage) => void;
+  allowAssistantNote?: boolean;
   /** Ask this agent to rewrite the message and save it to shared knowledge. */
   onSaveKnowledge?: (message: WorkspaceMessage) => void;
 }
 
 // Full-bleed, no bubble — ChatGPT's assistant turn. The avatar and name stay:
 // a thread can have several agents, so the author still has to be readable.
-export function AgentMessageRow({ message, agents, agent, agentNames, agentLabels, humanNames, selfMention, timestamp, attachments, approval, handoff, displayContent, yumiWelcome, isLast, fallbackLabel, onSuggestion, onReply, onSaveKnowledge }: AgentMessageRowProps) {
+export function AgentMessageRow({ message, agents, agent, agentNames, agentLabels, humanNames, selfMention, timestamp, attachments, approval, handoff, displayContent, yumiWelcome, isLast, fallbackLabel, onSuggestion, onReply, onSaveKnowledge, allowAssistantNote }: AgentMessageRowProps) {
+  const { receipts, onSent } = useAssistantReceipts(message.metadata.assistant_agents);
   const t = useT();
   const reactionPress = useReactionPress(message.messageId, !approval && message.messageType === 'chat');
   const review = message.metadata?.review_handoff as { reviewers?: string[]; blocked?: string[] } | undefined;
@@ -129,8 +132,10 @@ export function AgentMessageRow({ message, agents, agent, agentNames, agentLabel
 
           </BubbleContent>
         </Bubble>
+        <AssistantChips value={receipts} />
         {/* The same hover menu and reactions as a person's message, with the bot's own actions in it. */}
         {!approval && <MessageReactions messageId={message.messageId} onReply={onReply ? () => onReply(message) : undefined}>
+          {allowAssistantNote && <AssistantNote messageId={message.messageId} onSent={onSent} />}
           {onSaveKnowledge && !handoff && displayContent.trim() && (
             <WithTooltip label={t('reactions.saveKnowledge')}>
               <Button variant="ghost" size="icon-xs" className="text-muted-foreground" onClick={() => onSaveKnowledge(message)} aria-label={t('reactions.saveKnowledge')}>

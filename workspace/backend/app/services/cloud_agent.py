@@ -185,6 +185,12 @@ async def _invoke_target(workspace_id: str, event_data: dict, agent_name: str, d
             from app.services.bot_presence import running
             async with running(workspace_id, agent_name, event_data.get("target", "")):
                 await _invoke_single(db, workspace_id, event_data, cloud_config, depth)
+        except asyncio.CancelledError:
+            from app.services.virtual_rooms import is_virtual_target
+            if is_virtual_target(event_data.get("target")) and cloud_config.provider in ("hermes", "changbot"):
+                db.rollback()
+                await _post_error_message(workspace_id, event_data, agent_name, "The run was cancelled")
+            raise
         except Exception as exc:
             logger.exception("cloud_agent: failed to invoke %s (%s/%s)",
                              agent_name, cloud_config.provider, cloud_config.model)
@@ -198,6 +204,7 @@ async def _invoke_target(workspace_id: str, event_data: dict, agent_name: str, d
                 error_detail = str(exc)[:200] if str(exc) else "Unknown error"
                 message = f"Failed to get a response from {cloud_config.provider}/{cloud_config.model}: {error_detail}"
             # Error posting owns a fresh session after a failed invocation.
+            db.rollback()
             await _post_error_message(workspace_id, event_data, agent_name, message)
     finally:
         db.close()
@@ -735,6 +742,22 @@ def _build_conversation_context(
     used_chars = 0
     offset = 0
     drop_newest = exclude_event_id is None and before_timestamp is None
+    from app.services.virtual_rooms import describe_attachments, is_virtual_target
+    virtual = is_virtual_target(channel_target)
+    if virtual:
+        from app.services.access_model import Principal
+        from app.services.event_store import Agent, VirtualRoom
+
+        history = EventStore(db, workspace_id, Agent(Principal("agent", agent_name=agent_name))).read_virtual_history(
+            VirtualRoom(channel_target.removeprefix("channel/")),
+        )
+        if history is None:
+            from fastapi import HTTPException
+            raise HTTPException(410, "Room no longer exists")
+        virtual_history, _ = history
+        virtual_history.reverse()
+        max_messages = max(max_messages, len(virtual_history))
+        drop_newest = False
 
     while len(collected) < max_messages and offset < max_scanned:
         if channel_target.startswith("channel/"):
@@ -746,7 +769,8 @@ def _build_conversation_context(
             scope = DirectPair(conversation_source, channel_target)
         window = (BeforeTime(before_timestamp, batch_size, offset) if before_timestamp is not None
                   else Latest(batch_size, offset=offset))
-        rows = EventStore(db, workspace_id, Service()).read_messages(scope, window)
+        rows = (virtual_history[offset:offset + batch_size] if virtual else
+                EventStore(db, workspace_id, Service()).read_messages(scope, window))
         if not rows:
             break
 
@@ -762,6 +786,8 @@ def _build_conversation_context(
             if payload.get("message_type", "chat") != "chat":
                 continue
             content = payload.get("content", "")
+            if virtual:
+                content = (content or "") + describe_attachments(payload)
             if not content:
                 continue
 
@@ -969,6 +995,8 @@ async def _post_response(
     trigger_source: Optional[str] = None,
     extra_metadata: Optional[dict] = None,
     dispatch_room_mentions: bool = False,
+    *,
+    only_if_unanswered: bool = False,
 ) -> None:
     """Post the cloud agent's response back through the event pipeline.
 
@@ -983,8 +1011,10 @@ async def _post_response(
     from openagents.core.onm_events import Event
     from openagents.core.onm_mods import EventRejected, PipelineContext
 
-    from app.services.reply_rule import NO_REPLY
-    if (content or "").strip() == NO_REPLY:
+    from app.services.reply_rule import is_no_reply
+    from app.services.virtual_rooms import is_virtual_target
+    virtual = is_virtual_target(channel_target)
+    if not virtual and is_no_reply(content):
         # The bot chose not to answer (reply_rule.py).
         logger.info("cloud_agent: %s left %s unanswered", agent_name, in_reply_to or channel_target)
         return
@@ -993,6 +1023,20 @@ async def _post_response(
 
     if not workspace:
         logger.error("cloud_agent: workspace %s not found", workspace_id)
+        return
+
+    if virtual:
+        from app.services.virtual_replies import deliver
+        from app.services.push import fanout_for_event
+
+        payload = {"content": content, "message_type": "chat"}
+        if attachments:
+            payload["attachments"] = attachments
+        event = Event(type="workspace.message.posted", source=f"openagents:{agent_name}", target=channel_target,
+                      payload=payload, metadata={"status_kind": status_kind}, visibility="channel", network=workspace_id)
+        _, dm = await deliver(db, workspace, event, only_if_unanswered=only_if_unanswered)
+        if dm is not None:
+            await asyncio.to_thread(fanout_for_event, workspace_id, dm)
         return
 
     route = _reply_route(channel_target, trigger_source)

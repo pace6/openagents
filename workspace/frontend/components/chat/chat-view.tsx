@@ -219,6 +219,7 @@ export function ChatView() {
             hasOlder={hasOlder}
             loadingOlder={loadingOlder}
             targetSessionId={currentSessionId}
+            allowAssistantNote={!isDM && !!me?.role && me.role !== 'viewer'}
             onReply={canCompose ? (message) => {
               setReplyTargets(previous => ({ ...previous, [currentSessionId]: message }));
               const email = message.senderType === 'agent' ? normalizeAgentAddress(message.senderAddress || message.senderName) : (message.senderAddress || '').replace(/^human:/, '');

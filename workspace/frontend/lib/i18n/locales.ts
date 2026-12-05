@@ -12,7 +12,7 @@
  * `next/*` imports so both environments can pull it in.
  */
 
-export const LOCALES = ['en-US', 'zh-CN'] as const;
+export const LOCALES = ['en-US', 'zh-CN', 'th-TH'] as const;
 
 export type Locale = (typeof LOCALES)[number];
 
@@ -28,6 +28,7 @@ export const LOCALE_COOKIE_MAX_AGE = 60 * 60 * 24 * 365;
 export const LOCALE_LABELS: Record<Locale, string> = {
   'en-US': 'English',
   'zh-CN': '简体中文',
+  'th-TH': 'ไทย',
 };
 
 export function isLocale(value: unknown): value is Locale {
@@ -45,6 +46,7 @@ export function isLocale(value: unknown): value is Locale {
 const LANGUAGE_FALLBACK: Record<string, Locale> = {
   en: 'en-US',
   zh: 'zh-CN',
+  th: 'th-TH',
 };
 
 /**

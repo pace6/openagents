@@ -402,6 +402,11 @@ async def upload_file(
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
 
     _viewer = _viewer_for(db, workspace, x_workspace_token, authorization, source)
+    from app.services import virtual_rooms
+    virtual = virtual_rooms.upload_room(workspace.id, channel_name, _viewer.agent_name)
+    if virtual:
+        channel_name = None
+        uploaded_by = f"openagents:{virtual.bot}"
     filename = _organize_filename(filename, content_type, default_file_folder(db, workspace.id, _viewer, channel_name))
     # Save to storage backend (use basename for physical storage, full path for DB)
     file_id = str(uuid.uuid4())
@@ -416,7 +421,6 @@ async def upload_file(
         return json_response(ResponseCode.BAD_REQUEST, str(exc))
 
     # Insert DB record
-    _viewer = _viewer_for(db, workspace, x_workspace_token, authorization, source)
     record = FileRecord(
         id=file_id,
         workspace_id=str(workspace.id),
@@ -427,7 +431,7 @@ async def upload_file(
         uploaded_by=uploaded_by,
         channel_name=channel_name,
         owner=_owner_for(_viewer, uploaded_by),
-        visibility=_visibility_for(_viewer, channel_name, visibility),
+        visibility="private" if virtual else _visibility_for(_viewer, channel_name, visibility),
     )
     db.add(record)
 
@@ -443,7 +447,10 @@ async def upload_file(
             "size": len(data),
         },
     )
-    await _emit_event(event, workspace, db, token=x_workspace_token or workspace.password_hash)
+    if virtual:
+        await virtual_rooms.commit_upload(db, workspace.id, virtual, store, storage_key)
+    else:
+        await _emit_event(event, workspace, db, token=x_workspace_token or workspace.password_hash)
 
     return success_response({
         "id": file_id,
@@ -463,6 +470,8 @@ async def _post_attachment_message(
     record: FileRecord,
     caption: Optional[str],
     token: Optional[str],
+    *,
+    virtual=None,
 ) -> bool:
     """Post a chat message carrying the file as an inline attachment.
 
@@ -470,12 +479,12 @@ async def _post_attachment_message(
     which the frontend already renders inline. Returns False when the file
     has no channel to post into.
     """
-    if not record.channel_name:
+    if not record.channel_name and virtual is None:
         return False
     event = Event(
         type="workspace.message.posted",
         source=record.uploaded_by,
-        target=f"channel/{record.channel_name}",
+        target=virtual.target if virtual else f"channel/{record.channel_name}",
         payload={
             "content": caption or record.filename.rsplit("/", 1)[-1],
             "message_type": "chat",
@@ -487,7 +496,15 @@ async def _post_attachment_message(
             }],
         },
     )
-    await _emit_event(event, workspace, db, token=token or workspace.password_hash)
+    if virtual:
+        from app.services.push import fanout_for_event
+        from app.services.virtual_replies import deliver
+
+        _, dm = await deliver(db, workspace, event)
+        if dm:
+            await asyncio.to_thread(fanout_for_event, str(workspace.id), dm)
+    else:
+        await _emit_event(event, workspace, db, token=token or workspace.password_hash)
     return True
 
 
@@ -522,7 +539,11 @@ async def upload_file_base64(
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
 
     _viewer = _viewer_for(db, workspace, x_workspace_token, authorization, body.source)
-    organized_filename = _organize_filename(body.filename, body.content_type, default_file_folder(db, workspace.id, _viewer, body.channel_name))
+    from app.services import virtual_rooms
+    virtual = virtual_rooms.upload_room(workspace.id, body.channel_name, _viewer.agent_name)
+    channel_name = None if virtual else body.channel_name
+    source = f"openagents:{virtual.bot}" if virtual else body.source or "human:user"
+    organized_filename = _organize_filename(body.filename, body.content_type, default_file_folder(db, workspace.id, _viewer, channel_name))
 
     file_id = str(uuid.uuid4())
     store = get_file_store()
@@ -535,7 +556,6 @@ async def upload_file_base64(
     except ValueError as exc:
         return json_response(ResponseCode.BAD_REQUEST, str(exc))
 
-    _viewer = _viewer_for(db, workspace, x_workspace_token, authorization, body.source)
     record = FileRecord(
         id=file_id,
         workspace_id=str(workspace.id),
@@ -543,17 +563,17 @@ async def upload_file_base64(
         content_type=body.content_type,
         size=len(data),
         storage_key=storage_key,
-        uploaded_by=body.source or "human:user",
-        channel_name=body.channel_name,
+        uploaded_by=source,
+        channel_name=channel_name,
         owner=_owner_for(_viewer, body.source),
-        visibility=_visibility_for(_viewer, body.channel_name, body.visibility),
+        visibility="private" if virtual else _visibility_for(_viewer, channel_name, body.visibility),
     )
     db.add(record)
 
     event = Event(
         type="workspace.file.uploaded",
-        source=body.source or "human:user",
-        target=f"channel/{body.channel_name}" if body.channel_name else "core",
+        source=source,
+        target=f"channel/{channel_name}" if channel_name else "core",
         payload={
             "file_id": file_id,
             "filename": organized_filename,
@@ -561,19 +581,22 @@ async def upload_file_base64(
             "size": len(data),
         },
     )
-    await _emit_event(event, workspace, db, token=x_workspace_token or workspace.password_hash)
+    if virtual:
+        await virtual_rooms.commit_upload(db, workspace.id, virtual, store, storage_key)
+    else:
+        await _emit_event(event, workspace, db, token=x_workspace_token or workspace.password_hash)
 
     posted = False
     if body.post_to_channel:
-        posted = await _post_attachment_message(db, workspace, record, body.caption, x_workspace_token)
+        posted = await _post_attachment_message(db, workspace, record, body.caption, x_workspace_token, virtual=virtual)
 
     return success_response({
         "id": file_id,
         "filename": organized_filename,
         "content_type": body.content_type,
         "size": len(data),
-        "uploaded_by": body.source or "human:user",
-        "channel_name": body.channel_name,
+        "uploaded_by": source,
+        "channel_name": channel_name,
         "created_at": record.created_at.isoformat() if record.created_at else None,
         "posted_to_channel": posted,
         **_access_meta(db, workspace.id, _viewer, record),
@@ -605,14 +628,19 @@ async def upload_file_from_url(
     if not _verify_workspace_access(workspace, x_workspace_token, authorization):
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
 
+    _viewer = _viewer_for(db, workspace, x_workspace_token, authorization, body.source)
+    from app.services import virtual_rooms
+    virtual = virtual_rooms.upload_room(workspace.id, body.channel_name, _viewer.agent_name)
+    channel_name = None if virtual else body.channel_name
+    source = f"openagents:{virtual.bot}" if virtual else body.source or "human:user"
+
     try:
         data, content_type, url_name = await files_write.fetch_url(body.url)
     except Refused as r:
         return _refused(r)
 
     filename = body.filename or url_name
-    _viewer = _viewer_for(db, workspace, x_workspace_token, authorization, body.source)
-    organized_filename = _organize_filename(filename, content_type, default_file_folder(db, workspace.id, _viewer, body.channel_name))
+    organized_filename = _organize_filename(filename, content_type, default_file_folder(db, workspace.id, _viewer, channel_name))
 
     file_id = str(uuid.uuid4())
     store = get_file_store()
@@ -625,7 +653,6 @@ async def upload_file_from_url(
     except ValueError as exc:
         return json_response(ResponseCode.BAD_REQUEST, str(exc))
 
-    _viewer = _viewer_for(db, workspace, x_workspace_token, authorization, body.source)
     record = FileRecord(
         id=file_id,
         workspace_id=str(workspace.id),
@@ -633,17 +660,17 @@ async def upload_file_from_url(
         content_type=content_type,
         size=len(data),
         storage_key=storage_key,
-        uploaded_by=body.source or "human:user",
-        channel_name=body.channel_name,
+        uploaded_by=source,
+        channel_name=channel_name,
         owner=_owner_for(_viewer, body.source),
-        visibility=_visibility_for(_viewer, body.channel_name, body.visibility),
+        visibility="private" if virtual else _visibility_for(_viewer, channel_name, body.visibility),
     )
     db.add(record)
 
     event = Event(
         type="workspace.file.uploaded",
-        source=body.source or "human:user",
-        target=f"channel/{body.channel_name}" if body.channel_name else "core",
+        source=source,
+        target=f"channel/{channel_name}" if channel_name else "core",
         payload={
             "file_id": file_id,
             "filename": organized_filename,
@@ -652,19 +679,22 @@ async def upload_file_from_url(
             "source_url": body.url,
         },
     )
-    await _emit_event(event, workspace, db, token=x_workspace_token or workspace.password_hash)
+    if virtual:
+        await virtual_rooms.commit_upload(db, workspace.id, virtual, store, storage_key)
+    else:
+        await _emit_event(event, workspace, db, token=x_workspace_token or workspace.password_hash)
 
     posted = False
     if body.post_to_channel:
-        posted = await _post_attachment_message(db, workspace, record, body.caption, x_workspace_token)
+        posted = await _post_attachment_message(db, workspace, record, body.caption, x_workspace_token, virtual=virtual)
 
     return success_response({
         "id": file_id,
         "filename": organized_filename,
         "content_type": content_type,
         "size": len(data),
-        "uploaded_by": body.source or "human:user",
-        "channel_name": body.channel_name,
+        "uploaded_by": source,
+        "channel_name": channel_name,
         "source_url": body.url,
         "posted_to_channel": posted,
         **_access_meta(db, workspace.id, _viewer, record),

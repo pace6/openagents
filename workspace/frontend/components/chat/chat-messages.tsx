@@ -44,9 +44,10 @@ interface ChatMessagesProps {
   onSaveKnowledge?: (message: WorkspaceMessage) => void;
   /** The thread shown, when this is the main view: message links opened in-app scroll here. */
   targetSessionId?: string | null;
+  allowAssistantNote?: boolean;
 }
 
-function ChatMessagesContent({ messages, agents, agentDisplayFallback, className, scrollKey, loadOlder, hasOlder, loadingOlder, onSuggestion, onMentionPerson, onReply, onSaveKnowledge, targetSessionId }: ChatMessagesProps) {
+function ChatMessagesContent({ messages, agents, agentDisplayFallback, className, scrollKey, loadOlder, hasOlder, loadingOlder, onSuggestion, onMentionPerson, onReply, onSaveKnowledge, targetSessionId, allowAssistantNote }: ChatMessagesProps) {
   const t = useT();
   const target = useMessageTarget(targetSessionId);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -190,6 +191,7 @@ function ChatMessagesContent({ messages, agents, agentDisplayFallback, className
                       onReply={onReply}
                       onSaveKnowledge={onSaveKnowledge}
                       onRecall={recall}
+                      allowAssistantNote={allowAssistantNote}
                       shareRequestStatus={(() => { const req = shareRequestOf(group.message); return req ? requestStatus(req, shareDecisions) : undefined; })()}
                     />
                   ) : (

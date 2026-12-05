@@ -16,6 +16,7 @@ import { MessageAttachments, type MessageAttachment } from './message-attachment
 import { LinkPreviewCard } from './link-preview-card';
 import { MessageAudience } from './message-audience';
 import { MessageReactions } from './message-reactions';
+import { AssistantChips, AssistantNote, useAssistantReceipts } from './assistant-note';
 import { useReactionPress } from './use-reaction-press';
 import { ReplyCitation, type ReplyCitationData } from './reply-citation';
 import { Button } from '@/components/ui/button';
@@ -38,6 +39,7 @@ export interface HumanMessageRowProps {
   onMentionPerson?: (email: string) => void;
   onReply?: (message: WorkspaceMessage) => void;
   onRecall?: (message: WorkspaceMessage) => Promise<void>;
+  allowAssistantNote?: boolean;
   /** OpenAgents Share: where this guest's held request stands. */
   shareRequestStatus?: ShareRequestStatus;
 }
@@ -46,7 +48,8 @@ export interface HumanMessageRowProps {
 // agent turns. A shared workspace has several people in it, so your own turns
 // stay in the same column as theirs rather than becoming right-aligned
 // bubbles — the thread reads as one transcript.
-export function HumanMessageRow({ message, agents, agentNames, agentLabels, humanNames, selfMention, timestamp, attachments, approval, onMentionPerson, onReply, onRecall, shareRequestStatus }: HumanMessageRowProps) {
+export function HumanMessageRow({ message, agents, agentNames, agentLabels, humanNames, selfMention, timestamp, attachments, approval, onMentionPerson, onReply, onRecall, shareRequestStatus, allowAssistantNote }: HumanMessageRowProps) {
+  const { receipts, onSent } = useAssistantReceipts(message.metadata.assistant_agents);
   const { currentUser } = useWorkspace();
   const t = useT();
   // In DMs the sender address identifies the viewer too — including legacy
@@ -122,9 +125,12 @@ export function HumanMessageRow({ message, agents, agentNames, agentLabels, huma
             pendingLabel={t('share.requestWaiting')}
           />
         ) : !approval && !recalled && <MessageAudience message={message} isSender={isCurrentUser} agents={agents} />}
+        {!recalled && <AssistantChips value={receipts} />}
         {!approval && !recalled && <MessageReactions messageId={message.messageId}
           onReply={onReply ? () => onReply(message) : undefined}
-          onRecall={canRecall ? () => onRecall(message) : undefined} />}
+          onRecall={canRecall ? () => onRecall(message) : undefined}>
+          {allowAssistantNote && <AssistantNote messageId={message.messageId} onSent={onSent} />}
+        </MessageReactions>}
       </MessageContent>
     </Message>
   );

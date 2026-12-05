@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { compareMessages, mergeMessages } from './message-merge';
+import { compareMessages, mergeAssistantReceipts, mergeMessages, type AssistantReceipts } from './message-merge';
 import type { WorkspaceMessage } from '@/lib/types';
 
 function msg(
@@ -49,6 +49,25 @@ describe('mergeMessages', () => {
     const merged = mergeMessages([pending], [completed]);
     expect(merged).toEqual([{ ...original, metadata: { link_preview: { title: 'Example' }, target_agents: ['bot'] } }]);
     expect(mergeMessages(merged, [pending])).toBe(merged);
+  });
+
+  it('preserves a delivered assistant chip when stale history arrives', () => {
+    const original = msg('a', null);
+    const pending = { ...original, metadata: { assistant_agents: { golf: { display_name: 'Golf', delivered: false, pending_until: 10 } } } };
+    const received = { ...original, metadata: { assistant_agents: { golf: { display_name: 'Golf', delivered: true } } } };
+    const confirmed = mergeMessages([pending], [received]);
+    expect(confirmed).toEqual([received]);
+    expect(mergeMessages(confirmed, [pending])).toBe(confirmed);
+  });
+
+  it('keeps a missed attempt or a newer retry when stale receipt snapshots arrive', () => {
+    const pending: AssistantReceipts = { golf: { display_name: 'Golf', delivered: false, pending_until: 10 } };
+    const missed: AssistantReceipts = { golf: { ...pending.golf, delivered: false, pending_until: 10, missed: true } };
+    const retried: AssistantReceipts = { golf: { display_name: 'Golf', delivered: false, pending_until: 20 } };
+    expect(mergeAssistantReceipts(pending, missed)).toEqual(missed);
+    expect(mergeAssistantReceipts(missed, pending)).toBe(missed);
+    expect(mergeAssistantReceipts(missed, retried)).toEqual(retried);
+    expect(mergeAssistantReceipts(retried, missed)).toBe(retried);
   });
 
   it('keeps chronological order when an older batch lands after a newer message', () => {

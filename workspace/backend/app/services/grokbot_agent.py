@@ -370,11 +370,16 @@ async def _wait_for_wake(workspace_id: str, agent_name: str, fields: dict) -> bo
     from app.database import SessionLocal
 
     target = fields["c"]
+    from app.services import virtual_rooms
     reply_to = target if target.startswith("channel/") else fields["s"]
     deadline = time.monotonic() + _REPLY_TIMEOUT
     while time.monotonic() < deadline:
         if _was_read(fields):
             return True
+        if virtual_rooms.is_virtual_target(target):
+            room = virtual_rooms.find(workspace_id, target.removeprefix("channel/"), best_effort=True)
+            if room is not None and room.note == fields.get("e") and (room.touched is not None or room.answered):
+                return True
         db = SessionLocal()
         try:
             hit = EventStore(db, workspace_id, Service()).read_events(
@@ -537,7 +542,11 @@ async def handle_mcp_message(db, link: Link, message) -> Optional[dict]:
 async def call_tool(db, name: str, cfg, fields: dict, owner: str, args: dict) -> dict:
     """One of CONTEXT_TOOLS for the bot ``cfg`` in the room and message ``fields`` name (Grok Bot, ChatGPT dots)."""
     if name == "workspace_read_thread":
-        text = thread_text(db, cfg, fields)
+        from fastapi import HTTPException
+        try:
+            text = thread_text(db, cfg, fields)
+        except HTTPException as exc:
+            return _tool_text(str(exc.detail), error=True)
         note_read(fields)
         return _tool_text(text)
     if name == "workspace_post_reply":
@@ -568,6 +577,13 @@ def _reference(db, link: Link, reference):
 def thread_text(db, cfg, fields: dict) -> str:
     """The thread a wake points at, as the bot reads it (Grok Bot, ChatGPT dots)."""
     from app.services.cloud_agent import _build_conversation_context, speaker_label
+    from app.services.virtual_rooms import is_virtual_target
+    if is_virtual_target(fields["c"]):
+        from app.services.bot_rooms import read_assistant_room
+
+        text = read_assistant_room(db, cfg, fields["c"].removeprefix("channel/"), {})
+        return (text + "\n\nA reply here goes to your DM with the owner. "
+                f"Call workspace_post_reply with {pass_back(cfg, fields)} and useful text, or exactly NO_REPLY if none is needed.")
 
     history = _build_conversation_context(
         db, cfg.workspace_id, fields["c"], cfg.agent_name,
@@ -644,8 +660,10 @@ async def post_text(db, cfg, fields: dict, text, files=None, owner: Optional[str
     if len(text) > _REPLY_CHARS:
         text = text[:_REPLY_CHARS] + "\n\n(cut at 16,000 characters)"
     target = fields["c"]
+    from app.services import virtual_rooms
+    virtual = virtual_rooms.is_virtual_target(target)
     channel = None
-    if target.startswith("channel/"):
+    if target.startswith("channel/") and not virtual:
         from app.models import Channel, ChannelMember
 
         channel = db.execute(
@@ -658,23 +676,36 @@ async def post_text(db, cfg, fields: dict, text, files=None, owner: Optional[str
         ).scalar_one_or_none()
     attached = []
     if files:
-        if target.startswith("channel/") and channel is None:
+        if target.startswith("channel/") and not virtual and channel is None:
             return _tool_text("Refused: you are not in this room, so you cannot post files in it.", error=True)
         try:
-            attached = bot_files.attachments(db, cfg, owner, channel, fields.get("s"), files)
+            reader = fields.get("s")
+            if virtual:
+                room = virtual_rooms.find(cfg.workspace_id, target.removeprefix("channel/"))
+                if room is None or room.bot != cfg.agent_name:
+                    return _tool_text("Room no longer exists.", error=True)
+                reader = f"human:{room.owner}"
+            attached = bot_files.attachments(db, cfg, owner, channel, reader, files)
         except files_write.Refused as r:
             return _tool_text(f"Refused: {r.message}", error=True)
     called = bot_post.called_room_bots(db, channel, cfg.agent_name, text) if channel else None
     # An @name starts a new request. @bots carries the wake's depth on, so
     # CLOUD_AGENT_MAX_DEPTH ends bots calling each other with it (Pixel Team #53).
     fresh = bool(called) and not bot_post.calls_all_bots(text)
-    await _post_response(
-        db, cfg.workspace_id, target, cfg.agent_name, text or bot_post.files_only_text(attached),
-        0 if fresh else int(fields.get("d") or 0), attachments=attached or None,
-        explicit_targets=called, dispatch_room_mentions=channel is not None,
-        in_reply_to=fields.get("e"), trigger_source=fields.get("s") or None,
-    )
-    return _tool_text("Posted in the thread" + bot_post.with_files(attached) + ".")
+    from fastapi import HTTPException
+    try:
+        await _post_response(
+            db, cfg.workspace_id, target, cfg.agent_name, text or bot_post.files_only_text(attached),
+            0 if fresh else int(fields.get("d") or 0), attachments=attached or None,
+            explicit_targets=called, dispatch_room_mentions=channel is not None,
+            in_reply_to=fields.get("e"), trigger_source=fields.get("s") or None,
+        )
+    except HTTPException as exc:
+        return _tool_text(str(exc.detail), error=True)
+    if virtual and reply_rule.is_no_reply(text) and not attached:
+        return _tool_text("Recorded that no reply was needed.")
+    destination = "your DM with the owner" if virtual else "the thread"
+    return _tool_text(f"Posted in {destination}" + bot_post.with_files(attached) + ".")
 
 
 def _ack(db, link: Link, challenge) -> dict:

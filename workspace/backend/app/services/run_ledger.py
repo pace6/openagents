@@ -164,7 +164,10 @@ async def resume(trigger_id: str, workspace_id: str, agent_name: str, run_id: st
                                                picked_up=True)
         else:
             from app.services.bot_reactions import reaction_of
-            if not reaction_of(trigger) and not hermes_agent.answered_already(db, workspace_id, agent_name, trigger):
+            from app.services.virtual_rooms import is_virtual_target
+            if is_virtual_target(trigger.get("target")) or (
+                not reaction_of(trigger) and not hermes_agent.answered_already(db, workspace_id, agent_name, trigger)
+            ):
                 await hermes_agent.post_interrupted(db, workspace_id, trigger, cfg, depth, target)
     finally:
         db.close()

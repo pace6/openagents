@@ -467,10 +467,13 @@ def _apply_presence_detail(member, payload: dict) -> None:
     if "busy_channels" in payload:
         raw = payload.get("busy_channels")
         if isinstance(raw, list):
+            from app.services.virtual_rooms import presence_room
             seen = []
             for name in raw:
                 if isinstance(name, str) and name.strip() and name not in seen:
-                    seen.append(name.strip()[:200])
+                    name = presence_room(str(member.workspace_id), name.strip()[:200], member.agent_name)
+                    if name and name not in seen:
+                        seen.append(name)
                 if len(seen) >= _MAX_BUSY_CHANNELS:
                     break
             member.busy_channels = seen
@@ -493,6 +496,10 @@ async def _handle_channel_create(event: Event, ctx: PipelineContext) -> Optional
     db = ctx.extra["db"]
     workspace = ctx.extra["workspace"]
     payload = event.payload or {}
+    from app.services.virtual_rooms import PREFIX as VIRTUAL_ROOM_PREFIX
+    name = payload.get("name")
+    if isinstance(name, str) and name.startswith(VIRTUAL_ROOM_PREFIX):
+        raise EventRejected("workspace_mod", "reserved_channel_forbidden")
 
     from app.services.personal_assistant import is_yumi, PERSONAL_ONLY
     requested = set(payload.get("participants") or []) | {payload.get("master")}
@@ -2279,6 +2286,7 @@ async def _handle_message_posted(event: Event, ctx: PipelineContext) -> Optional
     event.metadata.pop("recalled_at", None)
     event.metadata.pop("recalled_message_id", None)
     event.metadata.pop("routing_assignment", None)
+    event.metadata.pop("assistant_agents", None)
     event.metadata.pop("routing_choice", None)
     event.metadata.pop("routing_decision", None)
     event.metadata.pop("orchestration", None)

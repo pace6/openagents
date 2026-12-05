@@ -405,7 +405,15 @@ async def upload(db, cfg, fields: dict, owner_email: Optional[str], args: dict) 
 
     vis = _given(args, "visibility")
     room = (fields.get("c") or "").removeprefix("channel/") if (fields.get("c") or "").startswith("channel/") else None
-    if vis in ("public", "private"):
+    from app.services import virtual_rooms
+    from fastapi import HTTPException
+    try:
+        virtual = virtual_rooms.upload_room(wid, room, cfg.agent_name)
+    except HTTPException as exc:
+        raise fw.Refused(exc.status_code, str(exc.detail)) from exc
+    if virtual:
+        visibility, channel_name = "private", None
+    elif vis in ("public", "private"):
         visibility, channel_name = vis, None
     elif room:
         visibility, channel_name = None, room   # the room's people, as a file put into a thread on the web
@@ -415,18 +423,25 @@ async def upload(db, cfg, fields: dict, owner_email: Optional[str], args: dict) 
     target, _ = fw.upload_target(db, wid, folder, leaf, "rename", fw.active_names(db, wid))
     file_id = str(uuid.uuid4())
     try:
-        storage_key = get_file_store().save(wid, file_id, fw.basename(target), data)
+        store = get_file_store()
+        storage_key = store.save(wid, file_id, fw.basename(target), data)
     except ValueError as exc:
         raise fw.Refused(400, str(exc))
     source = f"openagents:{cfg.agent_name}"
     record, event = fw.add_file(db, wid, file_id, target, data, content_type, storage_key, uploaded_by=source,
                                 owner=source, visibility=visibility, channel_name=channel_name,
                                 source_url=(args["url"].strip() if sources[0] == "url" else None))
-    db.commit()
+    if virtual:
+        try:
+            await virtual_rooms.commit_upload(db, wid, virtual, store, storage_key)
+        except HTTPException as exc:
+            raise fw.Refused(exc.status_code, str(exc.detail)) from exc
+    else:
+        db.commit()
     who = {"public": "everyone in the team", "private": "you and your owner"}.get(visibility, "the people of this room")
     renamed = f' ("{leaf}" was taken)' if fw.basename(target) != leaf else ""
     return (f"Saved {target}{renamed}, {_size(record.size)}, {content_type}: file_id {file_id}. Seen by {who}.",
-            [event])
+            [] if virtual else [event])
 
 
 def manage(db, cfg, owner_email: Optional[str], args: dict) -> tuple:

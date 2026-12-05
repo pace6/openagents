@@ -90,24 +90,26 @@ def _attached(db, workspace_id: str, event_data: dict) -> list:
     return []
 
 
-def has_files(db, workspace_id: str, event_data: dict) -> bool:
+def has_files(db, workspace_id: str, event_data: dict, *, reader_address: str | None = None) -> bool:
     """Whether the message (or the sender's message just before it) has files."""
     try:
-        return bool(_attached(db, workspace_id, event_data))
+        return bool(_readable(db, workspace_id, event_data, reader_address=reader_address)
+                    if reader_address else _attached(db, workspace_id, event_data))
     except Exception:
         return False
 
 
-def _readable(db, workspace_id: str, event_data: dict) -> list:
+def _readable(db, workspace_id: str, event_data: dict, *, reader_address: str | None = None) -> list:
     """(FileRecord, the name it was sent as) for each attached file the sender may
     read, at most _MAX_FILES. The name is the message's own, without folders."""
     from app.models import FileRecord
     from app.services.access_model import can_read_file
-    items = _attached(db, workspace_id, event_data)
+    items = _items(event_data.get("payload")) if reader_address else _attached(db, workspace_id, event_data)
     if not items:
         return []
     sender = _sender(db, workspace_id, event_data.get("source") or "")
-    if sender is None:
+    reader = _sender(db, workspace_id, reader_address) if reader_address else sender
+    if sender is None or reader is None:
         return []
     records = []
     for a in items[:_MAX_FILES]:
@@ -116,13 +118,14 @@ def _readable(db, workspace_id: str, event_data: dict) -> list:
             FileRecord.workspace_id == str(workspace_id),
             FileRecord.status == "active",
         )).scalar_one_or_none()
-        if record is not None and can_read_file(db, str(workspace_id), sender, record):
+        if (record is not None and can_read_file(db, str(workspace_id), sender, record)
+                and (reader is sender or can_read_file(db, str(workspace_id), reader, record))):
             given = a.get("filename") if isinstance(a.get("filename"), str) else ""
             records.append((record, (given or record.filename).rsplit("/", 1)[-1][:255]))
     return records
 
 
-def attachments_note(db, workspace_id: str, event_data: dict, sent=()) -> str:
+def attachments_note(db, workspace_id: str, event_data: dict, sent=(), *, reader_address: str | None = None) -> str:
     """What the message's attached files say, for the run; "" when none.
 
     ``sent``: ids of the files that went with the run itself (run_files); the
@@ -130,7 +133,7 @@ def attachments_note(db, workspace_id: str, event_data: dict, sent=()) -> str:
     """
     try:
         from app.storage import get_file_store
-        records = _readable(db, workspace_id, event_data)
+        records = _readable(db, workspace_id, event_data, reader_address=reader_address)
         if not records:
             return ""
         store = get_file_store()
@@ -159,7 +162,8 @@ def attachments_note(db, workspace_id: str, event_data: dict, sent=()) -> str:
         return ""
 
 
-def run_files(db, workspace_id: str, event_data: dict, max_bytes: int, max_count: int = _MAX_FILES) -> dict:
+def run_files(db, workspace_id: str, event_data: dict, max_bytes: int, max_count: int = _MAX_FILES, *,
+              reader_address: str | None = None) -> dict:
     """The message's files that are not text, themselves, for a run server that
     takes them: {file id: {"name", "mime", "data" (base64)}}. A file over
     ``max_bytes`` stays out, and attachments_note names it as one not opened."""
@@ -167,7 +171,7 @@ def run_files(db, workspace_id: str, event_data: dict, max_bytes: int, max_count
         from app.storage import get_file_store
         store = get_file_store()
         out = {}
-        for record, name in _readable(db, workspace_id, event_data):
+        for record, name in _readable(db, workspace_id, event_data, reader_address=reader_address):
             if len(out) >= max_count:
                 break
             if _is_text(record.content_type, record.filename) or record.size > max_bytes:

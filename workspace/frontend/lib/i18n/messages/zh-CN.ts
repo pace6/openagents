@@ -1,10 +1,11 @@
-import type { Messages } from './en-US';
+import enUS, { type Messages } from './en-US';
 
 /**
  * Simplified Chinese. Typed as `Messages`, so a key that's missing here — or
  * one that no longer exists in English — fails the build.
  */
 export const messages: Messages = {
+  assistantNote: enUS.assistantNote,
   routineHub: {
     heading: "工作区定时任务",
     description: "每个定时任务，都与发起它的对话相连。",

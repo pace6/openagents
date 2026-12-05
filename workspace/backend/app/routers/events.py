@@ -18,7 +18,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, Query, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -361,6 +361,11 @@ def send_event(
     if not workspace:
         return json_response(ResponseCode.NOT_FOUND, "Network not found")
 
+    from app.services import virtual_rooms
+    if virtual_rooms.is_virtual_target(body.target):
+        from app.services.virtual_replies import post_from_connector
+        return post_from_connector(db, workspace, body, x_workspace_token, authorization, background_tasks)
+
     # v1.1 visibility: a person may not post into a private thread they are
     # not a participant of (machines are exempt; the pipeline auth mod still
     # runs its own checks after this).
@@ -675,6 +680,49 @@ def recall_message(
     return success_response({"message_id": original.id, "recalled": True})
 
 
+class AssistantNoteRequest(BaseModel):
+    agent: str = Field(min_length=1, max_length=100)
+    note: str = Field(min_length=1, max_length=4000)
+
+
+def _note_viewer(db, network, token, authorization):
+    from fastapi import HTTPException
+    from app.services.visibility import resolve_viewer
+
+    workspace = db.scalar(select(Workspace).where(_workspace_filter(network)))
+    if workspace is None or not _verify_workspace_access(workspace, token, authorization):
+        raise HTTPException(403, "No access to this workspace")
+    return workspace, resolve_viewer(db, workspace, token, authorization)
+
+
+@router.get("/events/{event_id}/assistant")
+def list_assistants(
+    event_id: str, network: str, db: Session = Depends(get_db, scope="function"),
+    x_workspace_token: Optional[str] = Header(None), authorization: Optional[str] = Header(None),
+):
+    from app.services.assistant_notes import candidates
+
+    workspace, viewer = _note_viewer(db, network, x_workspace_token, authorization)
+    return success_response({"bots": candidates(db, workspace, viewer, event_id)})
+
+
+@router.post("/events/{event_id}/assistant")
+def send_assistant_note(
+    event_id: str, network: str, body: AssistantNoteRequest, background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db, scope="function"),
+    x_workspace_token: Optional[str] = Header(None), authorization: Optional[str] = Header(None),
+):
+    from app.services.assistant_notes import send
+    from app.services.cloud_agent import invoke_cloud_agents
+    from app.services.virtual_rooms import ASSISTANTS, snapshot, publish_source
+
+    workspace, viewer = _note_viewer(db, network, x_workspace_token, authorization)
+    note, source = send(db, workspace, viewer, event_id, body.agent, body.note)
+    background_tasks.add_task(invoke_cloud_agents, str(workspace.id), snapshot(note))
+    publish_source(source)
+    return success_response({"assistant_agents": source.metadata_[ASSISTANTS]})
+
+
 class RoutingChoiceRequest(BaseModel):
     agent: Optional[str] = None  # null dismisses the pending request
     reclassify: bool = False  # Explicit sender action on a human-directed message.
@@ -888,10 +936,35 @@ def _poll_events_impl(
     # single-thread read up front; for cross-thread reads exclude the hidden
     # targets and key the poll cache on the hidden set (below).
     from app.services.visibility import hidden_channel_targets, resolve_viewer
-    from app.services.access_model import Principal
-    viewer = (Principal("machine", workspace_id=workspace_id) if legacy_machine else
+    from app.services.access_model import Principal, get_request_agent_name
+    viewer = (Principal("machine", workspace_id=workspace_id,
+                        agent_name=get_request_agent_name() if _SCOPED_POLL.get() is None else None) if legacy_machine else
               resolve_viewer(db, resolved_workspace if resolved_workspace is not None else str(workspace_id),
                              x_workspace_token, authorization))
+    from app.services.virtual_rooms import is_virtual_target
+    room_target = f"channel/{channel}" if channel else target
+    if is_virtual_target(room_target):
+        from app.services.event_store import VirtualRoom
+        if not viewer.agent_name or viewer.kind == "human" or _SCOPED_POLL.get() is not None:
+            return json_response(ResponseCode.NOT_FOUND, "Room not found")
+        store = EventStore(db, workspace_id, Agent(viewer))
+        room_name = room_target.removeprefix("channel/")
+        history = store.read_virtual_history(VirtualRoom(room_name))
+        if history is None:
+            return json_response(ResponseCode.NOT_FOUND, "Room not found")
+        rows, note = history
+        start = next((i + 1 for i, row in enumerate(rows) if row.id == after), 0)
+        end = next((i for i, row in enumerate(rows) if row.id == before), len(rows))
+        rows = rows[start:end]
+        if sort == "desc":
+            rows.reverse()
+        page = rows[:limit]
+        if any(row.id == note.id for row in page) and not store.confirm_virtual_read(
+            room_name, viewer.agent_name, note.id,
+        ):
+            return json_response(ResponseCode.NOT_FOUND, "Room not found")
+        from app.services.virtual_rooms import snapshot
+        return success_response({"events": [snapshot(row) for row in page], "has_more": len(rows) > limit})
     hidden_targets = hidden_channel_targets(db, workspace_id, viewer) if viewer.is_human else set()
     if hidden_targets:
         if channel and f"channel/{channel}" in hidden_targets:
@@ -1030,7 +1103,7 @@ def _poll_events_impl(
             return json_response(ResponseCode.BAD_REQUEST, "conversation must be two comma-separated addresses")
         rows, after_position, head_snapshot = page.rows, page.after_position, page.head_snapshot
 
-        has_more = len(rows) > limit
+        has_more = page.scanned_more if page.scanned_more is not None else len(rows) > limit
         events = rows[:limit]
 
         composing = False
@@ -1038,6 +1111,7 @@ def _poll_events_impl(
             from app.composing import has_any_composing
             composing = has_any_composing(workspace_id)
 
+        from app.services.virtual_rooms import wire_metadata
         response_data = {
             "events": [
                 {
@@ -1046,7 +1120,7 @@ def _poll_events_impl(
                     "source": e.source,
                     "target": e.target,
                     "payload": e.payload,
-                    "metadata": e.metadata_,
+                    "metadata": wire_metadata(e),
                     "timestamp": e.timestamp,
                     "visibility": e.visibility,
                 }
@@ -1062,7 +1136,7 @@ def _poll_events_impl(
             # jump to the stream tip so it skips past other agents' traffic
             # instead of re-scanning it next poll. Additive field — older clients
             # ignore it and fall back to newest_id.
-            next_cursor = response_data["newest_id"]
+            next_cursor = page.scanned_cursor or response_data["newest_id"]
             if not has_more:
                 newest = (events[0] if sort == "desc" else events[-1]) if events else None
                 next_cursor = resume_cursor(head_snapshot,
@@ -1291,6 +1365,9 @@ def _event_visible_to(event: dict, viewer_email: Optional[str], hidden_channels)
     are treated as direct when they do not target a channel — the safe side.
     """
     target = str(event.get("target") or "")
+    from app.services.virtual_rooms import is_virtual_target
+    if is_virtual_target(target):
+        return False
     if target.startswith("channel/"):
         return target[len("channel/"):] not in hidden_channels
     if str(event.get("type") or "").startswith("network.channel."):

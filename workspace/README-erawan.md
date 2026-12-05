@@ -328,6 +328,25 @@ Every text that tells a bot this is in `services/reply_rule.py`:
   completed with no text posts nothing (it used to post "(… finished without
   a reply)").
 
+## Send to assistant
+
+A workspace member can send a room message with a private note to a bot they
+own that is already in the room. The bot reads the original message, up to
+19 messages before it and 10 after it. Attachment access follows the source
+file's permissions. Any visible reply goes to the owner's DM with the bot.
+`NO_REPLY` records a silent outcome.
+
+The source room shows a chip with the bot's display name and delivery state.
+An unread note shows as pending until the room expires or closes, then as missed.
+The workspace stores the note and keeps the temporary room in Redis. It
+expires after 10 minutes of inactivity following a read, with a two-hour
+limit from the time of sending. Hermes and Pixel Bot confirm delivery on
+successful run completion. Other bots confirm when they receive the note.
+A failed Pixel Bot or Hermes run reports the error in the DM and the member
+can send the note again. A delivered note can be sent to a different eligible
+bot. If Redis is unavailable when an inbox page contains a virtual note,
+the request returns 503 so the connector can retry from the same cursor.
+
 ## What a bot knows of its other rooms
 
 A bot answering in one room can look at the others it is in

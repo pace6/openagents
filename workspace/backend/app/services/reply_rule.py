@@ -23,6 +23,11 @@ drift apart:
 
 NO_REPLY = "NO_REPLY"
 
+
+def is_no_reply(text: str | None) -> bool:
+    return isinstance(text, str) and text.strip() == NO_REPLY
+
+
 _PEOPLE = (
     "When a person addresses you (a question, a request, a remark or a joke), reply as you normally would "
     "in a conversation, naturally and briefly."

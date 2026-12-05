@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.models import EventRecord
 from app.services.access_model import Principal
+from app.services import virtual_rooms
 
 POSTED = "workspace.message.posted"
 
@@ -48,7 +49,12 @@ class DirectPair:
     b: str
 
 
-Room = Channel | DirectPair
+@dataclass(frozen=True)
+class VirtualRoom:
+    name: str
+
+
+Room = Channel | DirectPair | VirtualRoom
 
 
 @dataclass(frozen=True)
@@ -158,6 +164,7 @@ class RowConsistency(Enum):
     SNAPSHOT = auto()
     REFRESH = auto()
     FOR_UPDATE = auto()
+    FOR_UPDATE_REFRESH = auto()
 
 
 class Visibility(Enum):
@@ -453,6 +460,8 @@ class PollResult:
     head_snapshot: dict | None
     empty_membership: bool = False
     invalid_conversation: bool = False
+    scanned_cursor: str | None = None
+    scanned_more: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -774,7 +783,104 @@ class EventStore:
     workspace_id: str
     authority: Authority
 
+    def virtual_source(self, name: str, bot: str, *, lock: bool = False):
+        """Resolve an assigned room and optionally lock its source before making changes."""
+        room = virtual_rooms.find(self.workspace_id, name)
+        if room is None or room.bot != bot:
+            return None, None
+        consistency = RowConsistency.FOR_UPDATE_REFRESH if lock else RowConsistency.SNAPSHOT
+        anchor = self.get_events(MessageIds((room.anchor,), Channel(room.source)), consistency).get(room.anchor)
+        if lock and anchor is not None:
+            room = virtual_rooms.find(self.workspace_id, name)
+        entry = ((anchor.metadata_ or {}).get(virtual_rooms.ASSISTANTS) or {}).get(bot) if anchor else None
+        if not room or not entry:
+            return None, None
+        return room, anchor
+
+    def _read_virtual_note(self, room):
+        return self.db.scalar(select(EventRecord).where(
+            EventRecord.network_id == self.workspace_id, EventRecord.id == room.note,
+            EventRecord.target == room.target, EventRecord.type == POSTED,
+        ))
+
+    def virtual_receipt(self, target: str, bot: str, event_id: str):
+        notes = self.db.scalars(select(EventRecord.metadata_).where(
+            EventRecord.network_id == self.workspace_id, EventRecord.target == target, EventRecord.type == POSTED,
+        )).all()
+        return next((receipt for metadata in notes if (metadata or {}).get("target_agents") == [bot]
+                     and (receipt := (metadata.get("virtual_receipts") or {}).get(event_id))), None)
+
+    def save_virtual_receipt(self, room, event_id: str, fingerprint: str):
+        note = self._read_virtual_note(room)
+        if note is None:
+            return
+        meta = dict(note.metadata_ or {})
+        meta["virtual_receipts"] = {**(meta.get("virtual_receipts") or {}), event_id: fingerprint}
+        note.metadata_ = meta
+
+    def confirm_virtual_read(self, name: str, bot: str, note_id: str, *, completed: bool = False) -> bool:
+        from fastapi import HTTPException
+
+        try:
+            room, anchor = self.virtual_source(name, bot, lock=True)
+            if room is None or room.note != note_id:
+                self.db.rollback()
+                return False
+            if room.confirm_on_completion and not completed:
+                self.db.rollback()
+                return True
+            if virtual_rooms.touch(self.workspace_id, room, read=True) is None:
+                self.db.rollback()
+                return False
+        except HTTPException:
+            self.db.rollback()
+            raise
+
+        reads = dict((anchor.metadata_ or {}).get(virtual_rooms.ASSISTANTS) or {})
+        first_read = not reads[room.bot].get("delivered")
+        if first_read:
+            reads[room.bot] = {"display_name": reads[room.bot]["display_name"], "delivered": True}
+            anchor.metadata_ = {**(anchor.metadata_ or {}), virtual_rooms.ASSISTANTS: reads}
+        self.db.commit()
+        if first_read:
+            virtual_rooms.publish_source(anchor)
+        return True
+
+    def read_virtual_history(self, scope: VirtualRoom, before: int = virtual_rooms.CONTEXT_BEFORE,
+                             after: int = virtual_rooms.CONTEXT_AFTER):
+        principal = self.authority.principal if isinstance(self.authority, Agent) else None
+        if not principal or not principal.agent_name:
+            return None
+        room, anchor = self.virtual_source(scope.name, principal.agent_name)
+        if room is None:
+            return None
+        from app.models import Channel as ChannelRecord, ChannelMember
+
+        member = self.db.scalar(select(ChannelMember.agent_name).join(
+            ChannelRecord, ChannelMember.channel_id == ChannelRecord.id,
+        ).where(ChannelRecord.workspace_id == self.workspace_id, ChannelRecord.name == room.source,
+                ChannelRecord.status != "deleted", ChannelMember.agent_name == room.bot))
+        if not member:
+            return None
+        note = self._read_virtual_note(room)
+        if note is None:
+            return None
+        context = self.read_messages(
+            Channel(room.source), Around(Cursor(anchor.timestamp, anchor.id), before, after),
+            EventMatch(chat=ChatKind.INCLUDING_MISSING, unrecalled=True, exclude_routing=True),
+        )
+        rows = [EventRecord(id=row.id, network_id=self.workspace_id, type=row.type, source=row.source,
+                            target=room.target, payload=row.payload, metadata_=row.metadata_,
+                            timestamp=row.timestamp, visibility="channel") for row in context]
+        rows.append(note)
+        rows.extend(EventRecord(network_id=self.workspace_id, target=room.target, **post["event"])
+                    for post in room.posts)
+        return rows, note
+
     def read_messages(self, scope: Scope, window: MessageWindow, where: EventMatch = EventMatch()) -> list[EventRecord]:
+        if isinstance(scope, VirtualRoom):
+            history = self.read_virtual_history(scope)
+            return history[0] if history else []
         posted = replace(where, type=POSTED)
         if isinstance(window, Around):
             anchor = self.get_events(MessageIds((window.anchor.id,), scope, posted)).get(window.anchor.id)
@@ -807,9 +913,9 @@ class EventStore:
             query = query.where(*_conditions(replace(lookup.where, type=POSTED)))
         id_condition = e.id == lookup.ids[0] if len(lookup.ids) == 1 else e.id.in_(lookup.ids)
         query = query.where(id_condition)
-        if consistency is RowConsistency.FOR_UPDATE:
+        if consistency in (RowConsistency.FOR_UPDATE, RowConsistency.FOR_UPDATE_REFRESH):
             query = query.with_for_update()
-        elif consistency is RowConsistency.REFRESH:
+        if consistency in (RowConsistency.REFRESH, RowConsistency.FOR_UPDATE_REFRESH):
             query = query.execution_options(populate_existing=True)
         return {row.id: row for row in self.db.scalars(query) if self._visible_row(row)}
 
@@ -936,6 +1042,8 @@ class EventStore:
     def _visible_row(self, row):
         from app.services.visibility import can_view_channel_name
 
+        if virtual_rooms.is_virtual_target(row.target):
+            return False
         if isinstance(self.authority, Service):
             return True
         principal = self.authority.principal
@@ -951,12 +1059,13 @@ class EventStore:
     def _visibility_conditions(self):
         from app.services.visibility import hidden_channel_targets
 
+        public_targets = (~EventRecord.target.startswith(virtual_rooms.TARGET_PREFIX),)
         if isinstance(self.authority, Service):
-            return ()
+            return public_targets
         principal = self.authority.principal
         hidden = hidden_channel_targets(self.db, self.workspace_id, principal) if principal.is_human else set()
         addresses = _dm_addresses(principal)
-        conditions = (EventRecord.target.notin_(list(hidden)),) if hidden else ()
+        conditions = (*public_targets, EventRecord.target.notin_(list(hidden))) if hidden else public_targets
         return (*conditions, _dm_privacy_clause(addresses)) if addresses is not None else conditions
 
     def fetch_inbox(
@@ -967,9 +1076,25 @@ class EventStore:
     ) -> PollResult:
         window = PollWindow(after, before, sort, limit)
         match = PollMatch(types, search, exclude_message_types, agent, hidden_targets, dm_addresses)
-        return self._poll(scope, window, match, head)
+        principal = self.authority.principal if not isinstance(self.authority, Service) else None
+        with_virtual = bool(principal and principal.agent_name == agent and principal.kind != "human"
+                            and not any((scope.target, scope.channel, scope.conversation, scope.member, search)))
+        page = self._poll(scope, window, match, head, with_virtual=with_virtual)
+        if not with_virtual or not any(virtual_rooms.is_virtual_target(row.target) for row in page.rows):
+            return page
+        rows = []
+        scanned = page.rows[:limit]
+        for row in scanned:
+            if not virtual_rooms.is_virtual_target(row.target):
+                rows.append(row)
+                continue
+            # A Redis outage must fail this page so the connector retries from
+            # the same cursor instead of skipping a note that is still live.
+            if self.confirm_virtual_read(row.target.removeprefix("channel/"), agent, row.id):
+                rows.append(row)
+        return replace(page, rows=rows, scanned_cursor=scanned[-1].id, scanned_more=len(page.rows) > limit)
 
-    def _poll(self, scope: PollScope, window: PollWindow, match: PollMatch, head=None):
+    def _poll(self, scope: PollScope, window: PollWindow, match: PollMatch, head=None, *, with_virtual=False):
         from sqlalchemy import union_all
         from sqlalchemy.orm import aliased
         from app.models import Channel as ChannelRecord, ChannelMember
@@ -981,7 +1106,13 @@ class EventStore:
             match.event_type, match.search, match.exclude_message_types, match.agent,
         )
         hidden_targets, dm_addresses = match.hidden_targets, match.dm_addresses
+        if virtual_rooms.is_virtual_target(target) or (channel and channel.startswith(virtual_rooms.PREFIX)):
+            return PollResult([], None, None)
         query = select(EventRecord).where(EventRecord.network_id == workspace_id)
+        # Exact targets and direct conversations already exclude the private
+        # notes. Keep the per-type scans for an ordinary room on exact equality.
+        if not with_virtual and not (channel or target or conversation):
+            query = query.where(~EventRecord.target.startswith(virtual_rooms.TARGET_PREFIX))
         if hidden_targets:
             query = query.where(EventRecord.target.notin_(list(hidden_targets)))
         if dm_addresses is not None:

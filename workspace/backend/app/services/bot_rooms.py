@@ -44,13 +44,15 @@ TOOLS = [
     },
     {
         "name": "workspace_read_room",
-        "description": "One room you are in, its recent messages oldest first, by the room's name as listed.",
+        "description": "Read a room you are in, oldest first. For a private note, use this room and optional before/after counts.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "reference": {"type": "string", "description": "The reference you were given, exactly as received."},
                 "room": {"type": "string", "description": "The room's name, as workspace_room_activity lists it."},
                 "limit": {"type": "integer", "description": "How many messages (default 40, at most 150)."},
+                "before": {"type": "integer", "minimum": 0, "maximum": 100, "description": "Messages before a private note's source message."},
+                "after": {"type": "integer", "minimum": 0, "maximum": 100, "description": "Messages after a private note's source message."},
             },
             "required": ["reference", "room"],
             "additionalProperties": False,
@@ -198,12 +200,49 @@ def search(db, cfg, asker: str, args: dict) -> dict:
     return _text("\n".join(lines)[:_TOTAL])
 
 
+def read_assistant_room(db, cfg, name: str, args: dict) -> str:
+    from fastapi import HTTPException
+    from app.services import virtual_rooms
+    from app.services.access_model import Principal
+    from app.services.event_store import Agent, VirtualRoom
+
+    store = EventStore(db, cfg.workspace_id, Agent(Principal("agent", agent_name=cfg.agent_name)))
+    history = store.read_virtual_history(
+        VirtualRoom(name),
+        max(0, min(100, int(args.get("before", virtual_rooms.CONTEXT_BEFORE)))),
+        max(0, min(100, int(args.get("after", virtual_rooms.CONTEXT_AFTER)))),
+    )
+    if history is None:
+        raise HTTPException(404, "Room no longer exists.")
+    rows, note = history
+    note_text = "The private note from your owner:\n" + (note.payload or {}).get("content", "")
+    lines = [_line(row, ((row.payload or {}).get("content") or "")
+                   + virtual_rooms.describe_attachments(row.payload or {})) for row in rows if row.id != note.id]
+    context = "\n".join(lines)[:max(0, _TOTAL - len(note_text) - 2)]
+    text = f"{context}\n\n{note_text}" if context else note_text
+    if not store.confirm_virtual_read(name, cfg.agent_name, note.id):
+        raise HTTPException(404, "Room no longer exists.")
+    return text
+
+
 def call(db, name: str, cfg, fields: dict, args: dict) -> dict:
     """One of the room tools for the bot `cfg`; the asker is the reference's sender."""
     asker = fields.get("s") if isinstance(fields.get("s"), str) else ""
     if name == "workspace_room_activity":
         return activity(db, cfg, asker, args)
     if name == "workspace_read_room":
+        from app.services import virtual_rooms
+        requested = args.get("room")
+        target = "channel/" + requested.removeprefix("channel/") if isinstance(requested, str) else fields.get("c")
+        if virtual_rooms.is_virtual_target(target):
+            from fastapi import HTTPException
+
+            try:
+                return _text(read_assistant_room(db, cfg, target.removeprefix("channel/"), args))
+            except (TypeError, ValueError):
+                return _text("Before and after must be integers.", error=True)
+            except HTTPException as exc:
+                return _text(str(exc.detail), error=True)
         return read_room(db, cfg, asker, args)
     return search(db, cfg, asker, args)
 
