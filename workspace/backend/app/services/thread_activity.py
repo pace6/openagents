@@ -3,7 +3,7 @@ import json
 from app.services.event_store import EventStore, ExactTarget, Latest, MessageIds, Order, Service
 from app.services.message_identity import human_sender_email
 from app.services.unread_window import unread_cutoff_ms
-from app.services.event_store_sql import _unread_summary_query as _unread_summary_query
+from app.services.event_store import _unread_summary_query as _unread_summary_query
 
 
 def read_markers(raw):

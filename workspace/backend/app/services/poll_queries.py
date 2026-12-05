@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from app import cache
 from app.models import EventRecord
-from app.services.event_store_sql import (
+from app.services.event_store import (
     POLL_PREFIXES as POLL_PREFIXES, _TYPES_SKIP_SCAN as _TYPES_SKIP_SCAN, event_type_filter as event_type_filter,
 )
 
