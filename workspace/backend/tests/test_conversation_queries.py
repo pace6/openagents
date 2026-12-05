@@ -6,8 +6,9 @@ from sqlalchemy import bindparam, cast, create_engine, select, text, union_all
 from sqlalchemy.sql.util import ClauseAdapter
 
 from app.models import EventRecord
-from app.routers.events import _dm_privacy_clause
-from app.services.conversation_queries import conversation_pairs_query, conversation_detail_queries
+from app.services.event_store import _dm_privacy_clause
+from app.services.event_store import _conversation_detail_queries as conversation_detail_queries
+from app.services.event_store import _conversation_pairs_query as conversation_pairs_query
 
 WID = '11111111-1111-4111-8111-111111111111'
 OTHER = '22222222-2222-4222-8222-222222222222'

@@ -1,6 +1,7 @@
 """Read events using the caller's session and existing read authority."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, replace
 from enum import Enum, auto
 from typing import Optional
@@ -245,13 +246,14 @@ class RawEventIds:
 
 
 @dataclass(frozen=True)
-class CursorIds:
+class EventTargetIds:
     ids: tuple[str, ...]
+    scope: Scope
 
 
 @dataclass(frozen=True)
 class GuestAnchor:
-    """The guest history's legacy PK cursor, checked against the target by its caller."""
+    """An anchor in this workspace, checked against the target by its caller."""
     id: str
 
 
@@ -261,19 +263,17 @@ class ReceiptId:
     id: str
 
 
-IdLookup = MessageIds | RawEventIds | CursorIds | GuestAnchor | ReceiptId
+IdLookup = MessageIds | RawEventIds | EventTargetIds | GuestAnchor | ReceiptId
 
 
 class Projection(Enum):
     ENVELOPE = auto()
     ID = auto()
     TIMESTAMP = auto()
-    MAX_TIMESTAMP = auto()
     PAYLOAD = auto()
     METADATA = auto()
     TIMESTAMP_AND_PAYLOAD = auto()
     TARGET_AND_METADATA = auto()
-    ID_AND_TARGET = auto()
     EXISTS = auto()
 
 
@@ -283,12 +283,10 @@ def _columns(projection: Projection):
         Projection.ENVELOPE: (e,),
         Projection.ID: (e.id,),
         Projection.TIMESTAMP: (e.timestamp,),
-        Projection.MAX_TIMESTAMP: (func.max(e.timestamp),),
         Projection.PAYLOAD: (e.payload,),
         Projection.METADATA: (e.metadata_,),
         Projection.TIMESTAMP_AND_PAYLOAD: (e.timestamp, e.payload),
         Projection.TARGET_AND_METADATA: (e.target, e.metadata_),
-        Projection.ID_AND_TARGET: (e.id, e.target),
     }[projection]
 
 
@@ -551,7 +549,7 @@ _PYTHON_WHITESPACE = ''.join(chr(i) for i in range(0x3001) if chr(i).isspace())
 POLL_PREFIXES = ('workspace.message.posted', 'workspace.agent.control', 'workspace.tool_result')
 
 
-def event_type_filter(prefix):
+def _event_type_filter(prefix):
     # Constants let PostgreSQL prove the partial-index predicate even with a
     # generic prepared plan. Preserve the API's existing LIKE-prefix semantics
     # (including the underscore in tool_result); never interpolate user input.
@@ -568,7 +566,33 @@ _TYPES_SKIP_SCAN = text(
     ") SELECT type FROM t WHERE type IS NOT NULL"
 )
 
-def latest_channel_query(workspace_id, event_type, visibility_filters=(), *,
+def _like_prefix_regex(prefix):
+    # SQL LIKE semantics for `prefix%`: '_' matches one character, '%' any run.
+    out = []
+    for ch in prefix:
+        out.append('.' if ch == '_' else '.*' if ch == '%' else re.escape(ch))
+    return re.compile(''.join(out), re.S)
+
+
+def _workspace_types_matching(db, workspace_id, prefix):
+    """Event types present in the workspace that `type LIKE prefix%` matches.
+
+    A recursive skip scan over (network_id, type) costs one index probe per
+    distinct type (about 20) instead of reading the workspace's events. Polls
+    then filter with type IN (...) and can range-scan (network_id, type,
+    timestamp); a LIKE with a bound parameter cannot, so a poll for a rare
+    type used to read every heartbeat event in the workspace.
+    """
+    if db.bind.dialect.name == "postgresql":
+        rows = db.execute(_TYPES_SKIP_SCAN, {"w": str(workspace_id)}).scalars().all()
+    else:
+        rows = db.execute(select(EventRecord.type).where(
+            EventRecord.network_id == workspace_id).distinct()).scalars().all()
+    pattern = _like_prefix_regex(prefix)
+    return sorted(t for t in rows if pattern.match(t))
+
+
+def _latest_channel_query(workspace_id, event_type, visibility_filters=(), *,
                          postgres=False, events=None):
     events = events if events is not None else EventRecord.__table__
     e = events.c
@@ -627,7 +651,7 @@ def _scope(events, workspace_id):
     )
 
 
-def conversation_pairs_query(workspace_id, limit, agent=None, visibility_filters=(), *, events=None):
+def _conversation_pairs_query(workspace_id, limit, agent=None, visibility_filters=(), *, events=None):
     events = events if events is not None else EventRecord.__table__
     e = events.c
     a, b = _pair_columns(events)
@@ -641,7 +665,7 @@ def conversation_pairs_query(workspace_id, limit, agent=None, visibility_filters
     return query.group_by(a, b).order_by(func.max(e.timestamp).desc(), a, b).limit(limit)
 
 
-def conversation_detail_queries(workspace_id, pairs, read_markers, own_addresses, cutoff, *, events=None):
+def _conversation_detail_queries(workspace_id, pairs, read_markers, own_addresses, cutoff, *, events=None):
     """At most two queries, independent of the number of returned pairs."""
     if not pairs:
         return None, None
@@ -764,24 +788,24 @@ class EventStore:
 
     def get_events(self, lookup: IdLookup, consistency: RowConsistency = RowConsistency.SNAPSHOT):
         e = EventRecord
-        if isinstance(lookup, (GuestAnchor, ReceiptId)):
+        if isinstance(lookup, GuestAnchor):
+            row = self.db.scalar(select(e).where(e.network_id == self.workspace_id, e.id == lookup.id))
+            return {row.id: row} if row is not None and self._visible_row(row) else {}
+        if isinstance(lookup, ReceiptId):
             row = self.db.get(e, lookup.id)
-            if row is None:
-                return {}
-            if isinstance(lookup, ReceiptId) and str(row.network_id) != str(self.workspace_id):
+            if row is None or str(row.network_id) != str(self.workspace_id):
                 return {}
             return {row.id: row} if self._visible_row(row) else {}
         if not lookup.ids:
             return {}
-        if isinstance(lookup, CursorIds):
-            rows = self.db.execute(select(e.timestamp, e.id).where(
-                e.network_id == self.workspace_id, e.id.in_(lookup.ids), *self._visibility_conditions(),
-            )).all()
-            return {row.id: Cursor(row.timestamp, row.id) for row in rows}
-        id_condition = e.id == lookup.ids[0] if len(lookup.ids) == 1 else e.id.in_(lookup.ids)
-        query = select(e).where(e.network_id == self.workspace_id, *_room_conditions(lookup.scope))
+        conditions = (e.network_id == self.workspace_id, *_room_conditions(lookup.scope))
+        if isinstance(lookup, EventTargetIds):
+            query = select(e.id, e.target).where(*conditions, e.id.in_(lookup.ids), *self._visibility_conditions())
+            return dict(self.db.execute(query).all())
+        query = select(e).where(*conditions)
         if isinstance(lookup, MessageIds):
             query = query.where(*_conditions(replace(lookup.where, type=POSTED)))
+        id_condition = e.id == lookup.ids[0] if len(lookup.ids) == 1 else e.id.in_(lookup.ids)
         query = query.where(id_condition)
         if consistency is RowConsistency.FOR_UPDATE:
             query = query.with_for_update()
@@ -819,6 +843,14 @@ class EventStore:
         rows = self.db.execute(query)
         return rows.scalars().all() if len(columns) == 1 else rows.all()
 
+    def latest_timestamp(self, scope: Scope, match: EventMatch) -> int | None:
+        return self.db.scalar(select(func.max(EventRecord.timestamp)).where(
+            EventRecord.network_id == self.workspace_id,
+            *_room_conditions(scope),
+            *_conditions(match),
+            *self._visibility_conditions(),
+        ))
+
     def count_events_by_room(self, rooms: Channels, types: str | None = None):
         e = EventRecord
         query = select(e.target, func.count()).where(e.network_id == self.workspace_id)
@@ -832,7 +864,7 @@ class EventStore:
         e = EventRecord
         if isinstance(rooms, DiscoveredChannels) and isinstance(pick, LatestEvent):
             filters = self._visibility_conditions()
-            query = latest_channel_query(self.workspace_id, pick.type_prefix, filters,
+            query = _latest_channel_query(self.workspace_id, pick.type_prefix, filters,
                                          postgres=self.db.get_bind().dialect.name == "postgresql")
             return self.db.execute(query).all()
         if isinstance(rooms, Channels) and isinstance(pick, LatestMessage):
@@ -884,7 +916,7 @@ class EventStore:
     def list_conversations(self, request: ConversationRequest):
 
         if isinstance(request, ConversationDetails):
-            latest, unread = conversation_detail_queries(
+            latest, unread = _conversation_detail_queries(
                 self.workspace_id, request.pairs, request.read_markers, request.own_addresses, request.cutoff,
             )
             return (
@@ -899,7 +931,7 @@ class EventStore:
         from app.services.dm_summary import ALL_PAIRS
 
         limit = 1_000_000_000 if isinstance(request, AllConversationPairs) and request.backfill else ALL_PAIRS
-        return self.db.execute(conversation_pairs_query(self.workspace_id, limit, None, filters))
+        return self.db.execute(_conversation_pairs_query(self.workspace_id, limit, None, filters))
 
     def _visible_row(self, row):
         from app.services.visibility import can_view_channel_name
@@ -941,7 +973,6 @@ class EventStore:
         from sqlalchemy import union_all
         from sqlalchemy.orm import aliased
         from app.models import Channel as ChannelRecord, ChannelMember
-        from app.services.poll_queries import workspace_types_matching
 
         db, workspace_id = self.db, self.workspace_id
         target, channel, conversation, member = scope.target, scope.channel, scope.conversation, scope.member
@@ -990,7 +1021,9 @@ class EventStore:
         after_position = None
         if after:
             cursor_row = db.execute(
-                select(EventRecord.timestamp, EventRecord.id).where(EventRecord.id == after)
+                select(EventRecord.timestamp, EventRecord.id).where(
+                    EventRecord.network_id == workspace_id, EventRecord.id == after,
+                )
             ).one_or_none()
             if cursor_row is not None:
                 after_position = {"id": cursor_row.id, "timestamp": cursor_row.timestamp}
@@ -1008,7 +1041,9 @@ class EventStore:
 
         if before:
             cursor_row = db.execute(
-                select(EventRecord.timestamp, EventRecord.id).where(EventRecord.id == before)
+                select(EventRecord.timestamp, EventRecord.id).where(
+                    EventRecord.network_id == workspace_id, EventRecord.id == before,
+                )
             ).one_or_none()
             if cursor_row is not None:
                 query = query.where(
@@ -1027,7 +1062,7 @@ class EventStore:
 
         split_types = None
         if type:
-            matching = None if type in POLL_PREFIXES else workspace_types_matching(db, workspace_id, type)
+            matching = None if type in POLL_PREFIXES else _workspace_types_matching(db, workspace_id, type)
             if matching is not None and len(matching) <= 1:
                 # One concrete type (or none): equality lets PostgreSQL range-scan
                 # (network_id, type, ...) instead of reading every other type.
@@ -1043,7 +1078,7 @@ class EventStore:
             else:
                 # Workspace-wide: the prefix filter walks the timestamp index,
                 # which finds recent messages quickly.
-                query = query.where(event_type_filter(type))
+                query = query.where(_event_type_filter(type))
 
         if exclude_message_types:
             excluded = [t.strip() for t in exclude_message_types.split(",") if t.strip()]
@@ -1152,7 +1187,7 @@ class EventStore:
             query = select(EventRecord.id, EventRecord.timestamp).where(
                 EventRecord.network_id == workspace_id, EventRecord.timestamp <= settled)
             if prefix:
-                query = query.where(event_type_filter(prefix))
+                query = query.where(_event_type_filter(prefix))
             if channel:
                 query = query.where(EventRecord.target == 'channel/' + channel)
             elif target:
@@ -1164,10 +1199,3 @@ class EventStore:
         # common source of repeated cursor-free polls. External SQL writers are
         # bounded by this TTL even if they bypass the ORM commit hook.
         return cache.json_singleflight(key, 1.0, fetch)
-
-    def _distinct_types(self):
-
-        if self.db.bind.dialect.name == "postgresql":
-            return self.db.execute(_TYPES_SKIP_SCAN, {"w": str(self.workspace_id)}).scalars().all()
-        return self.db.execute(select(EventRecord.type).where(
-            EventRecord.network_id == self.workspace_id).distinct()).scalars().all()

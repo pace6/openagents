@@ -608,14 +608,14 @@ def channel_messages(db: Session, workspace: Workspace, channel: Channel, after:
     if after and before:
         raise LinkError(400, "Use either 'after' or 'before', not both")
     if before:
-        anchor = EventStore(db, workspace.id, Service()).get_events(GuestAnchor(before)).get(before)
+        anchor = store.get_events(GuestAnchor(before)).get(before)
         if anchor is None or anchor.target != f"channel/{channel.name}":
             raise LinkError(400, "Unknown 'before' message")
         rows = store.read_messages(room, Before(Cursor(anchor.timestamp, anchor.id), limit + 1), where)
         has_more = len(rows) > limit
         rows = list(reversed(rows[:limit]))
     elif after:
-        anchor = EventStore(db, workspace.id, Service()).get_events(GuestAnchor(after)).get(after)
+        anchor = store.get_events(GuestAnchor(after)).get(after)
         if anchor is None or anchor.target != f"channel/{channel.name}":
             raise LinkError(400, "Unknown 'after' message")
         rows = store.read_messages(room, After(Cursor(anchor.timestamp, anchor.id), limit + 1), where)

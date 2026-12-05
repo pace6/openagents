@@ -33,7 +33,6 @@ from app.routers.network import _verify_workspace_access, _workspace_filter
 from app.services import link_previews
 from app.services.event_store import (
     _dm_addresses,
-    _dm_privacy_clause as _dm_privacy_clause,
     Agent,
     Cites,
     ConversationDetails,
@@ -1286,7 +1285,7 @@ def _is_person_addr(address) -> bool:
 
 
 def _event_visible_to(event: dict, viewer_email: Optional[str], hidden_channels) -> bool:
-    """Python twin of `hidden_channel_targets` + `_dm_privacy_clause`.
+    """Apply the same channel and direct-message visibility rules as the event store.
 
     Events published without a `visibility` field (some producers omit it)
     are treated as direct when they do not target a channel — the safe side.

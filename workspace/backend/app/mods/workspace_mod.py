@@ -33,7 +33,6 @@ from app.services.event_store import (
     Projection,
     Service,
     Since,
-    Whole,
     WorkspaceEvents,
 )
 
@@ -959,12 +958,10 @@ def _agent_chat_stopped(db, workspace, channel) -> bool:
     """
     try:
         store = EventStore(db, workspace.id, Service())
-        max_timestamps = store.read_events(
-            EventChannel(channel.name), Whole(),
+        last_human_ts = store.latest_timestamp(
+            EventChannel(channel.name),
             EventMatch(type=WorkspaceEventTypes.MESSAGE_POSTED, source=Like("human:%")),
-            Projection.MAX_TIMESTAMP,
-        )
-        last_human_ts = max_timestamps[0] or 0
+        ) or 0
 
         # Only controls NEWER than that can still be holding the thread down.
         payloads = store.read_events(

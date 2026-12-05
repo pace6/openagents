@@ -10,7 +10,8 @@ from sqlalchemy.dialects import postgresql
 
 from app import cache
 from app.models import EventRecord
-from app.services.poll_queries import event_type_filter, resume_cursor, stream_head, _generation_key
+from app.services.event_store import _event_type_filter as event_type_filter
+from app.services.poll_queries import resume_cursor, stream_head, _generation_key
 
 WID = '11111111-1111-4111-8111-111111111111'
 

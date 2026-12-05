@@ -27,10 +27,10 @@ from app.services.event_store import (
     ChatKind,
     EventMatch,
     EventStore,
+    EventTargetIds,
     Latest,
     LatestMessage,
     Order,
-    RawEventIds,
     ReceiptId,
     Service,
     StartsWith,
@@ -786,8 +786,7 @@ def _discussion_entries(db, issue, channels, limit=None):
     source_ids = [item["source_event_id"] for item in discussion if item.get("source_event_id")]
     if replyable and source_ids:
         rooms = Channels(tuple(replyable.values()))
-        found = EventStore(db, issue.workspace_id, Service()).get_events(RawEventIds(tuple(source_ids), rooms))
-        origins = {key: event.target for key, event in found.items()}
+        origins = EventStore(db, issue.workspace_id, Service()).get_events(EventTargetIds(tuple(source_ids), rooms))
         for item in discussion:
             item["reply_channel_name"] = replyable.get(origins.get(item.get("source_event_id")))
     return discussion[-limit:] if limit else discussion

@@ -8,7 +8,7 @@ new DM invalidated each viewer's cached list.
 Two observations make this cheap and exact:
 
 * Who may see a conversation depends only on its two participants (see
-  _dm_privacy_clause: a row is readable when neither side is a person, or the
+  direct-message visibility policy: a row is readable when neither side is a person, or the
   viewer is one side), so totals can be computed once per workspace for all
   pairs and filtered per viewer afterwards.
 * History only grows, except for rare edits/deletes (tracked by
@@ -219,7 +219,7 @@ def _is_person(address):
 
 
 def visible_pairs(pairs, viewer_addresses, agent, limit):
-    """Rows like conversation_pairs_query's, filtered for one viewer.
+    """Aggregated conversation pairs visible to one viewer.
 
     viewer_addresses None = unrestricted (machine callers); otherwise a pair
     is visible when neither side is a person or the viewer is one side."""

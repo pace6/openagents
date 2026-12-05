@@ -1,6 +1,4 @@
 """Indexed event polling and short-lived, commit-invalidated stream heads."""
-import json
-import re
 import time
 import uuid
 
@@ -9,34 +7,6 @@ from sqlalchemy.orm import Session
 
 from app import cache
 from app.models import EventRecord
-from app.services.event_store import (
-    POLL_PREFIXES as POLL_PREFIXES, _TYPES_SKIP_SCAN as _TYPES_SKIP_SCAN, event_type_filter as event_type_filter,
-)
-
-
-def _like_prefix_regex(prefix):
-    # SQL LIKE semantics for `prefix%`: '_' matches one character, '%' any run.
-    out = []
-    for ch in prefix:
-        out.append('.' if ch == '_' else '.*' if ch == '%' else re.escape(ch))
-    return re.compile(''.join(out), re.S)
-
-
-
-def workspace_types_matching(db, workspace_id, prefix):
-    """Event types present in the workspace that `type LIKE prefix%` matches.
-
-    A recursive skip scan over (network_id, type) costs one index probe per
-    distinct type (about 20) instead of reading the workspace's events. Polls
-    then filter with type IN (...) and can range-scan (network_id, type,
-    timestamp); a LIKE with a bound parameter cannot, so a poll for a rare
-    type used to read every heartbeat event in the workspace.
-    """
-    from app.services.event_store import EventStore, Service
-
-    rows = EventStore(db, workspace_id, Service())._distinct_types()
-    pattern = _like_prefix_regex(prefix)
-    return sorted(t for t in rows if pattern.match(t))
 
 
 def _generation_key(workspace_id):

@@ -144,7 +144,7 @@ def poll_type(client, workspace, event_type, **params):
 
 
 def test_prefix_type_polls_match_like_semantics(client, db, workspace):
-    from app.services.poll_queries import workspace_types_matching
+    from app.services.event_store import _workspace_types_matching as workspace_types_matching
     for i, kind in enumerate(['workspace.message.posted', 'workspace.messageX', 'workspace.user.heartbeat',
                               'workspace.toolXresult', 'workspace.tool_result']):
         db.add(EventRecord(id=str(uuid4()), network_id=workspace['id'], source='openagents:a', target='channel/general',

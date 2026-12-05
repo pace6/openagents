@@ -18,7 +18,7 @@ from sqlalchemy import create_engine, text
 
 from app.models import DmPairSummary, DmSummaryBackfill, EventRecord
 from app.services import dm_pair_summary
-from app.services.conversation_queries import conversation_pairs_query
+from app.services.event_store import _conversation_pairs_query as conversation_pairs_query
 
 URL = os.getenv("OPENAGENTS_TEST_POSTGRES_SCRATCH_URL")
 pytestmark = pytest.mark.skipif(not URL, reason="requires a scratch PostgreSQL database")

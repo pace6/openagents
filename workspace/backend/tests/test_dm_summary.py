@@ -9,9 +9,9 @@ from sqlalchemy import event
 
 from app import cache
 from app.models import EventRecord
-from app.routers.events import _dm_privacy_clause
+from app.services.event_store import _dm_privacy_clause
 from app.services import dm_summary
-from app.services.conversation_queries import conversation_pairs_query
+from app.services.event_store import _conversation_pairs_query as conversation_pairs_query
 from app.services.poll_queries import dm_generation, dm_rewrite_generation
 from tests.test_people_messaging import people, quiet_side_effects, _as  # noqa: F401
 

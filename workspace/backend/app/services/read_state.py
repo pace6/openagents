@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 READ_STATE_EVENT = 'workspace.read_state.updated'
 MAX_MARKERS = 200
 MAX_SESSION_ID = 512
-MAX_TIMESTAMP = 9007199254740991
+MAX_READ_MARKER_VALUE = 9007199254740991
 SIGNAL_KINDS = ('dm', 'mention', 'issue')
 
 
@@ -56,7 +56,7 @@ def parse_marker_updates(raw):
             raise ValueError('Invalid session id')
         if key.startswith('dm:') and not is_dm_session(key):
             raise ValueError('Invalid DM session id')
-        if value is not None and (type(value) is not int or not 0 <= value <= MAX_TIMESTAMP):
+        if value is not None and (type(value) is not int or not 0 <= value <= MAX_READ_MARKER_VALUE):
             raise ValueError('Invalid read_at')
         out[key] = value
     return out

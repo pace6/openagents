@@ -6,8 +6,8 @@ from sqlalchemy import bindparam, cast, create_engine, select, text, union_all
 from sqlalchemy.sql.util import ClauseAdapter
 
 from app.models import EventRecord
-from app.routers.events import _dm_privacy_clause
-from app.services.channel_previews import latest_channel_query
+from app.services.event_store import _dm_privacy_clause
+from app.services.event_store import _latest_channel_query as latest_channel_query
 
 WID = '11111111-1111-4111-8111-111111111111'
 OTHER = '22222222-2222-4222-8222-222222222222'
