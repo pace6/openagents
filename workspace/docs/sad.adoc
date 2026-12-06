@@ -15,7 +15,7 @@
 [[11-tiers-and-modules]]
 === 1.1 Tiers and modules
 
-Business Logic is split into modules by the concepts in the Domain model and by the use cases in 1.3. Each module owns its driving port, the use-case operations that implement it, and its own driven ports. A driving port is an interface, like a driven port: Boundary depends only on it, and startup binds it to the module's operations. Four driven ports serve several modules and belong to no single one: UnitOfWork, Messages, Delivery and Notifications.
+Business Logic is split into modules by the concepts in the Domain model and by the use cases in 1.3. Each module owns its driving port, the use-case operations that implement it, and its own driven ports. A driving port is an interface, like a driven port: Boundary depends only on it, and startup binds it to the module's operations. Five driven ports serve several modules and belong to no single one: UnitOfWork, Messages, Delivery, Notifications and AgentCommands.
 
 The Room module covers every room the app has today, whether the app labels it a channel or a thread; the Domain model treats both as rooms. A Thread concept of its own is planned; it will get its own module when the Domain model defines it.
 
@@ -40,20 +40,29 @@ package "Boundary" as B {
 package "Business Logic" as BL #D6EAF8 {
   package "Workspace" as KWs #D6EAF8 {
     component OWs [
-    add_agent, connect_agent, invite
+    add_agent, connect_agent, disconnect_agent
+    record_agent_presence, remove_agent
+    change_agent_model, install_skill, uninstall_skill
+    record_person_presence, record_network_event
+    poll_network_events
+    invite
     view_invite, join_workspace, set_role
     ]
     interface "Workspaces" as PWs
+    interface "NetworkEvents" as PNet
+    interface "Presence" as PPre
     interface "InviteEmail" as PIe
   }
   package "Room" as KRoom #D6EAF8 {
     component ORoom [
     create_room, add_member, remove_member
-    join_room, leave_room
+    join_room, leave_room, transfer_room
+    stop_agent_work
     post_message, react
     read_room, mark_read
     ]
     interface "Rooms" as PRoom
+    interface "StopHistory" as PStop
   }
   package "DM" as KDm #D6EAF8 {
     component ODm [
@@ -95,6 +104,7 @@ package "Business Logic" as BL #D6EAF8 {
     component OKn [
     write_entry, edit_entry, delete_entry
     restore_entry, search_knowledge, read_entry
+    organise_entry_folders
     ]
     interface "Entries" as PKn
   }
@@ -102,9 +112,17 @@ package "Business Logic" as BL #D6EAF8 {
     component OSh [
     share, revoke, create_group
     add_group_member, remove_group_member
+    move_guest_conversation
     ]
     interface "Grants" as PSh
     interface "Groups" as PGr
+  }
+  package "Browser" as KBr #D6EAF8 {
+    component OBr [
+    open_tab, navigate_tab, close_tab
+    save_context, delete_context
+    ]
+    interface "BrowserTabs" as PBr
   }
   package "Routine" as KRt #D6EAF8 {
     component ORt [
@@ -124,6 +142,7 @@ package "Business Logic" as BL #D6EAF8 {
     interface "UnitOfWork" as PUow
     interface "Messages" as PMsg
     interface "Delivery" as PDel
+    interface "AgentCommands" as PCmd
     interface "Notifications" as PNo
   }
 }
@@ -144,8 +163,13 @@ Jobs -[hidden]-> OIss
 Svc -[hidden]-> OFi
 
 OWs --> PWs
+OWs --> PNet
+OWs --> PPre
+OWs --> PCmd
 OWs --> PIe
 ORoom --> PRoom
+ORoom --> PCmd
+ORoom --> PStop
 ORoom --> PMsg
 ORoom --> PDel
 ORoom --> PNo
@@ -170,6 +194,10 @@ OFi --> PFc
 OKn --> PKn
 OSh --> PSh
 OSh --> PGr
+OSh --> PRoom
+OSh --> PMsg
+OSh --> PCmd
+OBr --> PBr
 ORt --> PRt
 ORt --> PMsg
 ORt --> PDel
@@ -180,6 +208,10 @@ OAp --> PNo
 
 PUow <|.. Pg
 PWs <|.. Pg
+PNet <|.. Pg
+PPre <|.. Pg
+PCmd <|.. Pg
+PStop <|.. Pg
 PRoom <|.. Pg
 PNote <|.. Rd
 PIn <|.. Pg
@@ -189,6 +221,7 @@ PFi <|.. Pg
 PKn <|.. Pg
 PSh <|.. Pg
 PGr <|.. Pg
+PBr <|.. Pg
 PRt <|.. Pg
 PAp <|.. Pg
 PMsg <|.. Pg
@@ -279,7 +312,7 @@ A main use case is an actor's goal and why it matters. Its sub use cases are the
 [cols=",,",options="header",]
 |===
 |Sub use case |Driving port |Driven ports
-|Person: create a room with its members |`create++_++room(person, title, visibility, members)` |`Rooms.create`
+|Person: create a room with its members |`create++_++room(person, title, visibility, members)` |`Rooms.create`, `Rooms.append++_++lifecycle++_++event`, `Grants.save` (initial group access)
 |===
 
 *R2. Person: decide who takes part in a room.* Why: only the right people and agents follow the topic.
@@ -287,9 +320,10 @@ A main use case is an actor's goal and why it matters. Its sub use cases are the
 [cols=",,",options="header",]
 |===
 |Sub use case |Driving port |Driven ports
-|Person: add a person or an agent |`add++_++member(person, room, participant)` |`Rooms.add++_++member`
-|Person: remove a member |`remove++_++member(person, room, participant)` |`Rooms.remove++_++member`
+|Person or Agent: add a member, including an agent joining as itself |`add++_++member(actor, room, participant)` |`Rooms.add++_++member`, `Rooms.append++_++lifecycle++_++event` (agent membership)
+|Person or Agent: remove a member, including an agent leaving as itself |`remove++_++member(actor, room, participant)` |`Rooms.remove++_++member`, `Rooms.append++_++lifecycle++_++event` (agent membership)
 |Person: join or leave an open room |`join++_++room(person, room)`, `leave++_++room(person, room)` |`Rooms.add++_++member`, `Rooms.remove++_++member`
+|Owner or Admin: transfer ownership of a room |`transfer++_++room(actor, room, new++_++owner)` |`Rooms.save++_++owner`, `Rooms.add++_++member`, `Rooms.append++_++lifecycle++_++event`, `Notifications.notify`
 |===
 
 *R3. Person: talk in a room.* Why: discuss with the team and agents.
@@ -321,7 +355,10 @@ A message posted to the workspace address instead of a room or a person (the leg
 |Agent: take the items addressed to it |`take++_++inbox(agent, cursor)` (Inbox) |`Inbox.after`
 |Agent, as a Participant: read the room for context |`read++_++room(participant, room, page)` (R4) |`Messages.page`
 |Agent: answer the item that addressed it |`answer(agent, item, reply, key)` (Inbox) |`Messages.append`, `Delivery.deliver` (agents it mentions), `Notifications.notify`
+|Person: stop work by an agent in a room or across the Workspace |`stop++_++agent++_++work(actor, command)` |`AgentCommands.append`
 |===
+
+Room routing reads whether agent work in a room was stopped through `StopHistory`. A later human message lifts a Stop. A Stop without a room applies to every room. If the Stop history cannot be read, routing continues as before.
 
 `answer` records which item the reply answers. It does not limit the number of answers: an agent may answer an item in several messages, and every agent the item addressed may answer it. Its key makes a retry of the same answer safe (`Messages.append`, 1.4). Choosing the next agent after an answer (completion routing) and moving a Kanban task on an assigned agent's post each run after the commit of the post that caused them, as their own operation in their own unit of work. The answer's response is a receipt of what the answer committed; the person's choice arrives later as an update of the reply. An agent that completion routing chooses is woken the way deferred routing wakes one: by a hidden assignment, saved in the routing operation's unit of work, that points at the visible reply.
 
@@ -392,7 +429,10 @@ When the agent reads the note's private room through `read++_++room`, the operat
 |===
 |Sub use case |Driving port |Driven ports
 |Person: add my agent |`add++_++agent(person, agent)` |`Workspaces.save++_++agent`
-|Agent: connect its runtime to the Workspace |`connect++_++agent(agent, credential)` |`Workspaces.save++_++agent`
+|Agent: connect its runtime to the Workspace |`connect++_++agent(agent, credential)` |`Workspaces.save++_++agent`, `Workspaces.append++_++lifecycle++_++event`
+|Agent: disconnect its runtime |`disconnect++_++agent(agent)` |`Workspaces.save++_++agent`, `Workspaces.append++_++lifecycle++_++event`
+|Agent: report its presence |`record++_++agent++_++presence(agent, presence)` |`Workspaces.save++_++agent++_++presence`
+|Agent: read commands sent to it |`poll++_++network++_++events(actor, page)` |`NetworkEvents.page`
 |Person: put it in a room |`add++_++member(person, room, participant)` (R2) |`Rooms.add++_++member`
 |===
 
@@ -405,6 +445,35 @@ When the agent reads the note's private room through `read++_++room`, the operat
 |Person: see the invite before signing in |`view++_++invite(invite)` |`Workspaces.get++_++invite`
 |Person: accept the invite |`join++_++workspace(person, invite)` |`Workspaces.accept++_++invite`
 |Admin: change a person's role |`set++_++role(admin, person, role)` |`Workspaces.save++_++membership`
+|===
+
+*W4. Admin: run the Workspace.* Why: its settings and agents stay right.
+
+[cols=",,",options="header",]
+|===
+|Sub use case |Driving port |Driven ports
+|Person: remove an agent from the Workspace |`remove++_++agent(actor, agent)` |`Workspaces.save++_++agent`, `Rooms.reassign++_++master`, `Workspaces.append++_++lifecycle++_++event`
+|Person: change an agent's model |`change++_++agent++_++model(actor, agent, model)` |`Workspaces.save++_++agent`, `AgentCommands.append` (a connected runtime)
+|===
+
+*W5. Person: give my agent the skills it needs.* Why: my agent can do the team's kind of work.
+
+[cols=",,",options="header",]
+|===
+|Sub use case |Driving port |Driven ports
+|Person: install a skill for an agent |`install++_++skill(actor, agent, skill)` |`Workspaces.save++_++agent++_++skill`, `AgentCommands.append`
+|Person: uninstall a skill from an agent |`uninstall++_++skill(actor, agent, skill)` |`Workspaces.save++_++agent++_++skill`, `AgentCommands.append`
+|===
+
+*Workspace network operations*
+
+[cols=",,",options="header",]
+|===
+|Sub use case |Driving port |Driven ports
+|Person: report that a browser connection joined, is still present or left |`record++_++person++_++presence(actor, presence)` |`Presence.append`
+|Participant or client: submit an event the open-ended network endpoint accepts |`record++_++network++_++event(actor, event)` |`NetworkEvents.append`
+|Participant or client: read the general event poll |`poll++_++network++_++events(actor, page)` |`NetworkEvents.page`
+|Participant or client: send a command on the agent network |`submit++_++agent++_++command(actor, command)` |`AgentCommands.append`
 |===
 
 *Issues*
@@ -455,9 +524,9 @@ Proposed change: today a comment that tags an agent on the issue's roster, on an
 [cols=",,",options="header",]
 |===
 |Sub use case |Driving port |Driven ports
-|Participant: upload a file, or several |`upload++_++file(participant, folder, files)` |`FileContent.store`, `Files.save`
-|Participant: replace a file's content |`replace++_++file(participant, file, content)` |`FileContent.store`, `Files.replace++_++content`, `FileContent.drop`
-|Participant: organise files (make a folder, rename, move, delete, restore) |`organise++_++files(participant, change)` |`Files.save`
+|Participant: upload a file, or several |`upload++_++file(participant, folder, files)` |`FileContent.store`, `Files.save`, `Files.record++_++change` (where the upload records a file event)
+|Participant: replace a file's content |`replace++_++file(participant, file, content)` |`FileContent.store`, `Files.replace++_++content`, `FileContent.drop`, `Files.record++_++change`
+|Participant: organise files (make a folder, rename, move, delete, restore) |`organise++_++files(participant, change)` |`Files.save`, `Files.record++_++change`
 |Participant: list a folder |`list++_++files(participant, folder)` |`Files.find`
 |Participant: read a file |`read++_++file(participant, file)` |`Files.get`, then `FileContent.load`
 |===
@@ -471,8 +540,9 @@ Attaching a file to a message or a comment is part of posting it (`post++_++mess
 [cols=",,",options="header",]
 |===
 |Sub use case |Driving port |Driven ports
-|Participant: write or edit an entry |`write++_++entry(participant, entry)`, `edit++_++entry(participant, entry, change)` |`Entries.save`
-|Participant: delete an entry, or restore a deleted one |`delete++_++entry(participant, entry)`, `restore++_++entry(participant, entry)` |`Entries.delete`, `Entries.restore`
+|Participant: write or edit an entry |`write++_++entry(participant, entry)`, `edit++_++entry(participant, entry, change)` |`Entries.save`, `Entries.record++_++change`
+|Participant: delete an entry, or restore a deleted one |`delete++_++entry(participant, entry)`, `restore++_++entry(participant, entry)` |`Entries.delete`, `Entries.restore`, `Entries.record++_++change`
+|Participant: organise the folders holding entries |`organise++_++entry++_++folders(participant, change)` |`Entries.record++_++change` (when a folder is renamed or deleted)
 |Participant: search and read entries |`search++_++knowledge(participant, query)`, `read++_++entry(participant, entry)` |`Entries.find`, `Entries.get`
 |===
 
@@ -487,6 +557,25 @@ Attaching a file to a message or a comment is part of posting it (`post++_++mess
 |Sharer: revoke a share |`revoke(sharer, grant)` |`Grants.revoke`
 |Admin: create a group |`create++_++group(admin, name)` |`Groups.save`
 |Admin: add a person or an agent to a group, or remove one |`add++_++group++_++member(admin, group, participant)`, `remove++_++group++_++member(admin, group, participant)` |`Groups.add++_++member`, `Groups.remove++_++member`
+|===
+
+*S3. Sharer: work with people outside the team in one room.* Why: guests join without becoming members.
+
+[cols=",,",options="header",]
+|===
+|Sub use case |Driving port |Driven ports
+|Sharer: move a guest conversation into the Workspace |`move++_++guest++_++conversation(sharer, room, workspace)` |`Rooms.create`, `Messages.append++_++history`, `AgentCommands.append` (relocation in the old Workspace)
+|===
+
+*Browser*
+
+*G1. Person: have an agent work in a browser that people can watch and take over.* Why: web tasks are done in the open, can be checked, and a person can step in.
+
+[cols=",,",options="header",]
+|===
+|Sub use case |Driving port |Driven ports
+|Participant: open, navigate or close a tab |`open++_++tab(participant, tab)`, `navigate++_++tab(participant, tab, url)`, `close++_++tab(participant, tab)` |`BrowserTabs.record++_++change`
+|Participant: save or delete a browser context |`save++_++context(participant, context)`, `delete++_++context(participant, context)` |`BrowserTabs.record++_++change`
 |===
 
 *Routine*
@@ -542,14 +631,19 @@ Each driven port is an interface Business Logic declares and owns. A contract st
 |Inbox: `after(agent, cursor)` |The items waiting for an agent |Returns, in (time, id) order after the cursor, among the items the agent may see: the items addressed to it, and messages people posted without addressing any agent. With a room scope, only items in rooms the agent is a member of. A live assistant note is returned only to the agent it is addressed to, on a read without a scope; if the notes cannot be read, the call fails, so the agent reads again from the same cursor. `take++_++inbox` marks each assistant note on the page as delivered to its agent in its unit of work, so the marks are saved only when the page is returned: all or none. Recording in the note store that the agent has read a note (which starts the note's idle expiry) is an effect after the commit, so a failed page leaves no note read. An agent's control commands are not inbox items (2.3). |An item committed late with a time before the cursor; the stream head settles before it is read, which makes this rarer but does not exclude it
 |Notifications: `notify(person, item)` |Telling a person |Records an in-app notification for the person, with what it points to, in the unit of work. Its push runs after the commit. |The push's arrival or order
 |InviteEmail: `send(invite)` |Sending an invite by email |Runs after the commit. |Arrival
-|Rooms: `create`, `add++_++member`, `remove++_++member`, `members` |A room and its members |`create` makes the room with its initial members, identified within its Workspace. |—
+|Rooms: `create`, `add++_++member`, `remove++_++member`, `members`, `save++_++owner`, `reassign++_++master`, `append++_++lifecycle++_++event` |A room and its members |`create` makes the room with its initial members, identified within its Workspace. Room lifecycle events join the operation's unit of work. |—
 |AssistantNotes: `save`, `read`, `mark++_++delivered`, `finish` |A note handing a room message to an assistant |`read` returns the note's private room: the source message with its context, the note and the assistant's posts there. `mark++_++delivered` marks, on the source message, that the note reached its agent, in the unit of work. `save` reserves the note's slot and keeps the note beside the source message. The note's text and context are visible only to the person and the assistant. The room sees only that the message was handed to an assistant: a mark on the message that every reader of the room sees. A message already handed to the same agent, and not yet finished, is refused. After the note expires the assistant can no longer read it; the mark and the record that it was sent stay. `finish` records the assistant's answer and marks the note answered. |Keeping a note after it expires; a reserved slot left by an operation that failed after `save` (it expires on its own); the read being recorded in the note store: if that after-commit effect fails or is skipped, the note's idle expiry is not refreshed, so the note can expire soon after its agent received it and the agent's answer is then refused
 |Watches: `save`, `matching(item)`, `record++_++fire(watches, now)`, `expired(now, limit)`, `claim++_++expired(watch, now)` |A watch on a participant's progress |`matching` returns the open, unexpired watches on the item's room or sender, never the watcher's own items, never a watch whose origin room is the item's room, and none for an item from a guest's agent; several matches for one watcher and origin room come back as one. `record++_++fire` counts a fire and ends a watch that has reached its limit. `claim++_++expired` closes one expired watch only if it is still open, so two Schedulers never both close it (Proposed change: today expiry closes the watches it reads without a claim). |—
-|Workspaces: `save++_++agent`, `save++_++invite`, `get++_++invite`, `accept++_++invite`, `save++_++membership`, `membership` |An agent in the Workspace, an invite, a membership and its role |`get++_++invite` returns the invite with its status (pending, expired, revoked, accepted); before sign-in only a masked preview is shown. `accept++_++invite` refuses an invite that is expired, revoked, already used where it allows one use, or bound to another email; it applies the invite's access and membership in the same unit of work, and never lowers a role the person already has. |—
+|Workspaces: `save++_++agent`, `save++_++agent++_++presence`, `save++_++agent++_++skill`, `append++_++lifecycle++_++event`, `save++_++invite`, `get++_++invite`, `accept++_++invite`, `save++_++membership`, `membership` |An agent in the Workspace, an invite, a membership and its role |Agent lifecycle records join the unit of work that updates the agent. An agent's heartbeat updates presence without a lifecycle record. `get++_++invite` returns the invite with its status (pending, expired, revoked, accepted); before sign-in only a masked preview is shown. `accept++_++invite` refuses an invite that is expired, revoked, already used where it allows one use, or bound to another email; it applies the invite's access and membership in the same unit of work, and never lowers a role the person already has. |—
+|AgentCommands: `append`, `feed++_++effect` |A command a runtime reads from the network |`append` stages the command in the caller's unit of work. Model, skill and relocation snapshots publish only after that work commits. The network entry for a raw command publishes after commit before replying. |Arrival of a snapshot or wake. A committed command remains available through the event poll.
+|StopHistory: `latest++_++human++_++post++_++at`, `commands++_++after` |The events that show whether agent work in a room was stopped |Returns the last human post time and, in newest-first order, at most 50 Workspace command payloads strictly newer than that time. |When history is unavailable, routing continues as before.
+|NetworkEvents: `append`, `page` |The open-ended records the agent network publishes and reads |`append` keeps the accepted event's envelope. `page` keeps the existing event kinds, type-prefix and target filters, cursors and order. Commands and generic records can appear on the same page. |Arrival of a live feed snapshot.
+|Presence: `append` |A browser connection's join, heartbeat and leave records |Saves the existing presence event with the browser connection ID for the presence poll. |A browser reporting when it leaves.
 |Issues: `create`, `save`, `get`, `find`, `append++_++comment` |An issue and its comments |`create` gives each issue its own number within its Workspace, also under concurrent creation; moving the issue to another board keeps its number. `find` matches text in titles and descriptions, case-insensitive. `append++_++comment` records the comment and its activity together, and once per source when the comment carries an agent's result. |—
-|Files: `save`, `find`, `get`, `replace++_++content(file, old, new)` |A file's place, name and state |`replace++_++content` switches the file's content and its size only while the file is active, still holds `old` and still has the same name; the file keeps its id and links. |—
+|Files: `save`, `find`, `get`, `replace++_++content(file, old, new)`, `record++_++change` |A file's place, name and state |`replace++_++content` switches the file's content and its size only while the file is active, still holds `old` and still has the same name; the file keeps its id and links. `record++_++change` stages the typed file, folder or trash event at the producer's existing commit point. |—
 |FileContent: `store`, `load`, `drop` |A file's content |`store` runs during the operation, before the file record refers to the content (preparation, above). `load` of content that is missing answers "not found". When `Files.replace++_++content` refuses because the file changed, the operation drops the content it stored. |One change across both stores: an operation that fails after `store` for another reason leaves stored content with no file record, a troubleshooting leftover under Article 3
-|Entries: `save`, `delete`, `restore`, `find`, `get` |A knowledge entry |`save` writes an entry's details and body together. `delete` moves the entry to the trash and keeps its slug and body; `restore` brings it back. `find` matches text in title, description, folder, slug and body, case-insensitive, only in entries the reader may see, and ranks matches in the details before body-only matches. `get` takes an id or a slug. |—
+|Entries: `save`, `delete`, `restore`, `find`, `get`, `record++_++change` |A knowledge entry |`save` writes an entry's details and body together. `delete` moves the entry to the trash and keeps its slug and body; `restore` brings it back. `find` matches text in title, description, folder, slug and body, case-insensitive, only in entries the reader may see, and ranks matches in the details before body-only matches. `get` takes an id or a slug. `record++_++change` stages the entry or folder event after the state has committed. |—
+|BrowserTabs: `record++_++change` |Changes to a browser tab or context |Stages a typed record in the producer's existing unit of work. Keep a distinct commit for a change that is already recorded separately from the browser state. |—
 |Grants: `save`, `revoke`, `active(thing)` |A grant to a person, an agent or a group |`active` returns the grants on a thing that are in force. An authorization check that starts after the commit sees a saved or revoked grant once the permission cache has been told of the change, which happens after the commit. |Checks already running when the change commits. If telling the cache fails, checks may use the old answer for as long as a cached answer lives (30 seconds today).
 |Groups: `save`, `add++_++member`, `remove++_++member`, `of(participant)` |A group and the people and agents in it |A custom group holds people and agents of the Workspace. The members of a built-in group follow from the Workspace's roles and cannot be added or removed. `of` returns the groups a participant is in. |—
 |Routines: `save`, `claim++_++due(now)`, `runs(routine)` |A routine |`claim++_++due` hands each due routine to one caller only, once per due time, and moves its next due time on in the same step. `runs` returns the routine's recent runs, read from its fire messages and the agent's answers after them. |—

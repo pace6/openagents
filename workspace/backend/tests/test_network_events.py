@@ -1,0 +1,168 @@
+import json
+from types import SimpleNamespace
+
+import pytest
+from sqlalchemy import select
+
+from app.business.network_events import NetworkEventPage
+from app.database import SessionLocal
+from app.models import EventRecord, Workspace
+from app.mods.workspace_mod import _agent_chat_stopped
+from app.services.agent_commands import stage_agent_command
+
+
+CONTROL = "workspace.agent.control"
+
+
+def post(client, workspace, kind=CONTROL, *, target="openagents:agent-alpha", **fields):
+    return client.post("/v1/events", headers={"X-Workspace-Token": workspace["token"]}, json={
+        "network": workspace["id"], "type": kind, "source": "human:someone",
+        "target": target, **fields,
+    })
+
+
+def test_raw_control_publishes_a_committed_row_before_the_response(client, workspace, monkeypatch):
+    seen = []
+
+    def publish(network, snapshot):
+        with SessionLocal() as reader:
+            row = reader.get(EventRecord, snapshot["id"])
+            seen.append((network, snapshot, row is not None))
+
+    monkeypatch.setattr("app.routers.events.publish_event_snapshot", publish)
+    response = post(client, workspace, target="core", payload={"action": "stop"}, metadata={"opaque": 1})
+
+    assert response.status_code == 200
+    receipt = response.json()["data"]
+    assert receipt == {
+        "id": receipt["id"], "type": CONTROL, "source": "human:someone", "target": "core",
+        "payload": {"action": "stop"}, "metadata": {"opaque": 1}, "timestamp": receipt["timestamp"],
+    }
+    assert seen == [(workspace["id"], {**receipt, "visibility": "channel"}, True)]
+
+
+def test_raw_control_with_session_revoked_metadata_rolls_back(client, workspace, db, monkeypatch):
+    published = []
+    monkeypatch.setattr("app.routers.events.publish_event_snapshot", lambda *args: published.append(args))
+    response = post(client, workspace, metadata={"session_error": "session_revoked"})
+
+    assert response.status_code == 401
+    assert "session_revoked" in response.json()["message"]
+    assert db.scalar(select(EventRecord).where(EventRecord.type == CONTROL)) is None
+    assert published == []
+
+
+def test_generic_poll_keeps_mixed_rows_and_targets(client, workspace):
+    first = post(client, workspace, "external.example.ready", payload={"version": 3}).json()["data"]
+    second = post(client, workspace, payload={"action": "future-command"}, visibility="direct").json()["data"]
+    post(client, workspace, target="openagents:another-agent", payload={"action": "stop"})
+    response = client.get("/v1/events", headers={"X-Workspace-Token": workspace["token"]},
+                          params={"network": workspace["id"], "target": "openagents:agent-alpha"})
+    page = response.json()["data"]
+
+    assert response.status_code == 200
+    assert {row["id"]: row for row in page["events"]} == {
+        first["id"]: {**first, "visibility": "channel"},
+        second["id"]: {**second, "visibility": "direct"},
+    }
+    assert page["oldest_id"] == page["events"][0]["id"]
+    assert page["newest_id"] == page["events"][-1]["id"]
+    assert page["has_more"] is False
+    assert "next_cursor" not in page
+
+
+@pytest.mark.parametrize(("action", "entry", "method"), [
+    ("stop", "_room_work", "stop_agent_work"),
+    ("set_mode", "_workspace_events", "submit_agent_command"),
+])
+def test_raw_control_boundary_dispatches_to_the_bound_port(
+        client, workspace, monkeypatch, action, entry, method):
+    seen = []
+
+    def receive(command):
+        seen.append(command)
+        return command
+
+    monkeypatch.setattr(f"app.boundary.network_events.{entry}", SimpleNamespace(**{method: receive}))
+    response = post(client, workspace, payload={"action": action, "channel": "topic"}, visibility="direct")
+
+    assert response.status_code == 200
+    assert len(seen) == 1
+    command = seen[0]
+    assert command.network_id == workspace["id"]
+    assert (command.target, command.visibility) == ("openagents:agent-alpha", "direct")
+    assert command.payload == {"action": action, "channel": "topic"}
+    assert response.json()["data"]["id"] == command.id
+
+
+def test_generic_poll_boundary_translates_to_the_workspace_port(client, workspace, monkeypatch):
+    seen = []
+
+    def receive(query):
+        seen.append(query)
+        return NetworkEventPage([], None, None, False, False, None, None)
+
+    monkeypatch.setattr("app.boundary.network_events._workspace_events",
+                        SimpleNamespace(poll_network_events=receive))
+    response = client.get("/v1/events", headers={"X-Workspace-Token": workspace["token"]}, params={
+        "network": workspace["id"], "target": "openagents:agent-alpha", "type": CONTROL,
+        "after": "cursor", "sort": "desc", "limit": 10,
+    })
+    assert response.status_code == 200
+    assert response.json()["data"] == {"events": [], "has_more": False, "oldest_id": None, "newest_id": None}
+    assert len(seen) == 1
+    query = seen[0]
+    assert (query.target, query.event_type, query.after, query.sort, query.limit) == (
+        "openagents:agent-alpha", CONTROL, "cursor", "desc", 10,
+    )
+
+
+@pytest.mark.parametrize("commit", [True, False])
+def test_direct_command_snapshot_follows_the_parent_transaction(db, workspace, monkeypatch, commit):
+    seen = []
+
+    def publish(topic, payload):
+        if topic == f"ws:{workspace['id']}:events":
+            snapshot = json.loads(payload)
+            with SessionLocal() as reader:
+                row = reader.get(EventRecord, snapshot["id"])
+                model = reader.get(Workspace, workspace["id"]).name
+            seen.append((snapshot, row is not None, model))
+
+    monkeypatch.setattr("app.cache.publish_event", publish)
+    ws = db.get(Workspace, workspace["id"])
+    ws.name = "Parent value"
+    stage_agent_command(db, ws, "agent-alpha", "model.set", {"model": "next"})
+    assert seen == []
+    if not commit:
+        db.rollback()
+        assert seen == []
+        assert db.scalar(select(EventRecord).where(EventRecord.type == CONTROL)) is None
+        return
+
+    db.commit()
+    assert len(seen) == 1
+    snapshot, saved, model = seen[0]
+    assert saved
+    assert model == "Parent value"
+    assert snapshot == {
+        "id": snapshot["id"], "timestamp": snapshot["timestamp"],
+        "type": CONTROL, "source": "human:system", "target": "openagents:agent-alpha",
+        "payload": {"action": "model.set", "model": "next"}, "metadata": {},
+    }
+
+
+@pytest.mark.parametrize(("scope", "timestamp", "stopped"), [
+    (None, 11, True), ("room", 11, True), ("elsewhere", 11, False), (None, 10, False),
+])
+def test_stop_uses_a_strictly_newer_room_or_workspace_command(db, workspace, scope, timestamp, stopped):
+    db.add_all([
+        EventRecord(id="human", network_id=workspace["id"], type="workspace.message.posted",
+                    source="human:someone", target="channel/room", timestamp=10),
+        EventRecord(id="stop", network_id=workspace["id"], type=CONTROL, source="human:system",
+                    target="openagents:agent-alpha", timestamp=timestamp,
+                    payload={"action": "stop", **({"channel": scope} if scope else {})}),
+    ])
+    db.commit()
+
+    assert _agent_chat_stopped(db, SimpleNamespace(id=workspace["id"]), SimpleNamespace(name="room")) is stopped

@@ -44,8 +44,6 @@ from app.services.event_store import (
     Order,
     Projection,
     Service,
-    Since,
-    WorkspaceEvents,
 )
 
 from openagents.core.onm_events import Event, WorkspaceEventTypes
@@ -878,14 +876,6 @@ def _online_participant_names(db, workspace, channel) -> set:
         return set()
 
 
-AGENT_CONTROL_EVENT = "workspace.agent.control"
-
-# A burst of Stop presses is a handful of events; this only ever scans the
-# controls newer than the channel's last human message, so the cap is a
-# guard against a pathological workspace, not an expected limit.
-_STOP_SCAN_LIMIT = 50
-
-
 def _agent_chat_stopped(db, workspace, channel) -> bool:
     """True when a user pressed Stop in this channel more recently than the
     last human message in it.
@@ -902,34 +892,9 @@ def _agent_chat_stopped(db, workspace, channel) -> bool:
     speaks again. A human message is the only thing that lifts it, which is
     what the button means to the person pressing it.
     """
-    try:
-        store = EventStore(db, workspace.id, Service())
-        last_human_ts = store.latest_timestamp(
-            EventChannel(channel.name),
-            EventMatch(type=WorkspaceEventTypes.MESSAGE_POSTED, source=Like("human:%")),
-        ) or 0
+    from app.services.agent_commands import agent_work_stopped
 
-        # Only controls NEWER than that can still be holding the thread down.
-        payloads = store.read_events(
-            WorkspaceEvents(), Since(last_human_ts, _STOP_SCAN_LIMIT, Order.NEWEST_BY_TIME, inclusive=False),
-            EventMatch(type=AGENT_CONTROL_EVENT), Projection.PAYLOAD,
-        )
-
-        for payload in payloads:
-            payload = payload or {}
-            if payload.get("action") != "stop":
-                continue
-            # A stop carrying no channel is a workspace-wide stop from the
-            # "stop everything" path — it rests every thread.
-            target_channel = payload.get("channel")
-            if not target_channel or target_channel == channel.name:
-                return True
-        return False
-    except Exception:
-        # Never let this gate break message flow — an unreadable stop state
-        # means routing behaves exactly as it did before.
-        logger.warning("workspace_mod: stop-state lookup failed", exc_info=True)
-        return False
+    return agent_work_stopped(db, workspace, channel.name)
 
 
 def _human_request_has_assignee(db, workspace, channel) -> bool:

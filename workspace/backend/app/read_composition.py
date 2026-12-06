@@ -12,9 +12,11 @@ from app.boundary.conversations import (
     bind_task_progress, classify_task_post, post_hosted_direct_reply, post_hosted_room_reply, route_room_completion,
     run_with_async_effects, stage_produced_message,
 )
+from app.boundary import network_events
 from app.business.conversations import ConversationReads
 from app.business.deferred_routing import RouteDeferred
 from app.business.direct_messages import DirectMessages
+from app.business.network_events import RoomAgentWork, WorkspaceEvents
 from app.business.room_completion import RoomCompletion
 from app.business.room_messages import RoomMessages
 from app.business.room_post_rules import RoomPostRules
@@ -26,11 +28,13 @@ from app.infrastructure.postgres.conversations import (
 )
 from app.infrastructure.postgres.direct_messages import PostgresDirectMessageContext
 from app.infrastructure.postgres.deferred_routing import PostgresDeferredRouting
+from app.infrastructure.postgres.network_events import PostgresAgentCommands, PostgresNetworkEvents, PostgresStopHistory
 from app.infrastructure.postgres.room_completion import PostgresRoomCompletion
 from app.infrastructure.postgres.room_messages import PostgresRoomPosting, open_room_post_scope
 from app.infrastructure.postgres.task_progress import PostgresTaskProgress
 from app.infrastructure.room_delivery import RoomDelivery
 from app.services import completion_routing
+from app.services.agent_commands import bind_agent_commands
 from app.services.event_delivery import notify_hosted_reply, notify_posted_people, publish_event_snapshot
 from app.services.message_staging import bind_message_writes
 
@@ -63,6 +67,13 @@ def bind_read_ports():
             schedule_effects(effect)
 
     work = PostgresUnitOfWork(schedule_effects)
+    commands = PostgresAgentCommands(work)
+    network_events.bind_network_events(
+        WorkspaceEvents(work, PostgresNetworkEvents(), commands),
+        RoomAgentWork(work, commands, PostgresStopHistory()),
+        open_read_scope,
+    )
+    bind_agent_commands(network_events.stage_agent_command, network_events.agent_work_stopped)
     messages = PostgresMessages(work)
     assistant_notes = PostgresAssistantNotes(work)
     bind_conversation_reads(

@@ -28,7 +28,6 @@ LEGACY_EDGES = {
     ("app.services.thread_agent_requests", "app.routers.issues"): "Issue participation reads, removed by the Issues slice.",
     ("app.services.guest_links", "app.boundary.conversations"): "Guest chat reads, removed by the Sharing/Access slice.",
     ("app.services.guest_links", "app.routers.network"): "Guest workspace lookup and presence, removed by the Sharing/Access slice.",
-    ("app.services.guest_links", "app.routers.workspaces"): "Guest agent control, removed by the Sharing/Access slice.",
     ("app.services.room_agents", "app.routers.network"): "Scoped agent workspace lookup, removed by the Sharing/Access slice.",
     ("app.services.service_requests", "app.routers.issues"): "Issue participation on an approval release, removed by the Issues slice.",
     ("app.services.agent_sharing_requests", "app.routers.sharing"): "Agent sharing request membership, removed by the Sharing/Access slice.",
@@ -109,7 +108,7 @@ def test_conversation_adapters_do_not_import_boundary_or_routers():
     assert not ordinary, f"Exceptions must end at a forbidden import: {ordinary}"
     violations = []
     used_exceptions = set()
-    for root in (*DIRECT_ADAPTERS, *ROOM_ADAPTERS):
+    for root in (*DIRECT_ADAPTERS, *ROOM_ADAPTERS, "app.infrastructure.postgres.network_events"):
         paths, used = forbidden_paths(root, exceptions if root in ROOM_ADAPTERS else ())
         violations.extend(paths)
         used_exceptions.update(used)

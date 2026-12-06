@@ -6,6 +6,7 @@ import logging
 
 from app import cache
 from app.business.conversations import Message
+from app.business.network_events import NetworkEvent
 from app.database import SessionLocal
 from app.models import Workspace
 from app.services.virtual_rooms import public_metadata
@@ -31,7 +32,7 @@ def publish_message_feed(workspace_id, snapshot, notices=()):
 
 
 def event_payload(event):
-    metadata = event.metadata if isinstance(event, Message) else event.metadata_
+    metadata = event.metadata if isinstance(event, (Message, NetworkEvent)) else event.metadata_
     return {
         "id": event.id,
         "type": event.type,

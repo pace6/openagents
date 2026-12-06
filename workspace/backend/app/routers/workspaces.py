@@ -50,6 +50,7 @@ from app.access import (
 )
 from app.response import ResponseCode, json_response, success_response
 from app.routers.network import _workspace_filter
+from app.services.agent_commands import stage_agent_command
 from app.services.event_store import EventMatch, EventStore, Latest, Order, Service, WorkspaceEvents
 
 logger = logging.getLogger(__name__)
@@ -919,7 +920,7 @@ def update_member(
             # Tell a live adapter about the change; it respawns its CLI with
             # the new model on the next message (launchers without model
             # support ignore unknown control actions).
-            _emit_agent_control_event(
+            stage_agent_command(
                 db, workspace, agent_name, "model.set", {"model": member.model},
             )
 
@@ -1102,57 +1103,6 @@ class CustomSkillVersionRequest(BaseModel):
 def _custom_skills_map(workspace) -> dict:
     """Return a shallow copy of ``settings["custom_skills"]`` (id → metadata)."""
     return dict((workspace.settings or {}).get("custom_skills") or {})
-
-
-def _emit_agent_control_event(db, workspace, agent_name: str, action: str, payload: dict) -> None:
-    """Persist a ``workspace.agent.control`` event targeted at one agent and
-    publish it to the workspace's Redis pub/sub channel.
-
-    The launcher's per-agent control poller
-    (``GET /v1/events?type=workspace.agent.control&target=openagents:<name>``)
-    picks this up and dispatches the action to the adapter. We write the
-    EventRecord directly — mirroring mod/persistence — rather than running the
-    full event pipeline, because the caller has already verified workspace
-    access and there is no human/agent source to authenticate.
-    """
-    from app import cache
-    from app.models import EventRecord
-
-    event_id = str(uuid.uuid4())
-    timestamp = int(time.time() * 1000)
-    full_payload = {"action": action, **(payload or {})}
-    record = EventRecord(
-        id=event_id,
-        network_id=workspace.id,
-        type="workspace.agent.control",
-        source="human:system",
-        target=f"openagents:{agent_name}",
-        payload=full_payload,
-        metadata_={},
-        timestamp=timestamp,
-        visibility="direct",
-    )
-    db.add(record)
-    db.flush()
-
-    try:
-        snapshot = {
-            "id": event_id,
-            "type": "workspace.agent.control",
-            "source": "human:system",
-            "target": f"openagents:{agent_name}",
-            "payload": full_payload,
-            "metadata": {},
-            "timestamp": timestamp,
-        }
-        cache.publish_event(
-            f"ws:{workspace.id}:events",
-            _json.dumps(snapshot, default=str, separators=(",", ":")).encode(),
-        )
-    except Exception:
-        # Pub/sub is a fast-path optimization; the poller still finds the
-        # persisted event. Never fail the request on a cache hiccup.
-        logger.warning("install_skill: failed to publish control event to cache", exc_info=True)
 
 
 def _set_skill_status(skills_data: dict, skill_id: str, state: str,
@@ -1346,7 +1296,7 @@ def install_skill(
         # Custom skill: the agent downloads the uploaded file from workspace
         # storage via WorkspaceClient.readFile. Send only metadata + file_id —
         # NEVER the file contents / base64 in the control event payload.
-        _emit_agent_control_event(db, workspace, agent_name, "skill.install", {
+        stage_agent_command(db, workspace, agent_name, "skill.install", {
             "skill": {
                 "id": custom["id"],
                 "name": custom.get("name", custom["id"]),
@@ -1377,10 +1327,10 @@ def install_skill(
                 "source_repo": registry_version.source_repo,
                 "source_path": registry_version.source_path,
             })
-        _emit_agent_control_event(db, workspace, agent_name, "skill.install", {"skill": event_skill})
+        stage_agent_command(db, workspace, agent_name, "skill.install", {"skill": event_skill})
     else:
         # Carry the catalog metadata the launcher needs to fetch the skill.
-        _emit_agent_control_event(db, workspace, agent_name, "skill.install", {
+        stage_agent_command(db, workspace, agent_name, "skill.install", {
             "skill": {
                 "id": skill["id"],
                 "name": skill.get("name", skill["id"]),
@@ -1623,7 +1573,7 @@ def uninstall_skill(
         "id": registry_skill.slug if registry_skill else body.skill_id,
         "name": registry_skill.name if registry_skill else body.skill_id,
     }
-    _emit_agent_control_event(db, workspace, agent_name, "skill.uninstall", {
+    stage_agent_command(db, workspace, agent_name, "skill.uninstall", {
         "skill": {
             "id": skill["id"],
             "registry_skill_id": registry_skill.id if registry_skill else None,

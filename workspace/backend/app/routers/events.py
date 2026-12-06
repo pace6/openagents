@@ -34,7 +34,9 @@ from app.business.direct_messages import (
     COMPLETED_STATUS_KINDS, FAILED_STATUS_KINDS, SESSION_REVOKED,
     DeliveryConflict, DirectMessageRejected, structured_status_kind,
 )
+from app.boundary.network_events import poll_network_events, post_control_event
 from app.business.conversations import AppendedMessage, AssistantHistory, AssistantTimeline, Poll
+from app.business.network_events import CONTROL_EVENT, CommandSessionRevoked
 from app.business.room_messages import AppendedRoomMessage, RoomMessageRejected, RoutingAssignment
 from app.database import SessionLocal, get_db
 from app.models import Channel, ChannelMember, EventRecord, Node, Workspace
@@ -48,7 +50,6 @@ from app.services.event_delivery import (
 )
 from app.services.event_store import (
     _dm_addresses,
-    Agent,
     Cites,
     ConversationDetails,
     DiscoveredChannels,
@@ -57,9 +58,6 @@ from app.services.event_store import (
     LatestEvent,
     Like,
     MessageIds,
-    PollMatch,
-    PollScope,
-    PollWindow,
     Projection,
     ReplyTo,
     RowConsistency,
@@ -448,9 +446,11 @@ def _post_http_room_message(event, context, background_tasks, key, preview_url):
 
 def _process_event(event, context, background_tasks):
     db, workspace = context.extra["db"], context.extra["workspace"]
-    # The sync endpoint runs the pipeline in a worker with its own event loop.
+    control = event.type == CONTROL_EVENT
     try:
-        result = asyncio.run(pipeline.process(event, context))
+        result = asyncio.run(post_control_event(event, context) if control else pipeline.process(event, context))
+    except CommandSessionRevoked:
+        return json_response(ResponseCode.UNAUTHORIZED, SESSION_REVOKED)
     except EventRejected as exc:
         # Surface the reason so clients can roll back optimistic UI on
         # specific failures (e.g. routine_channel_locked,
@@ -461,16 +461,12 @@ def _process_event(event, context, background_tasks):
             else ResponseCode.UNAUTHORIZED
         return json_response(code, reason)
 
-    # Session revocation: another client has since joined as this agent.
-    # Return a clear error so the stale client can stop its adapter.
-    if result.metadata.get("session_error") == "session_revoked":
-        db.rollback()
-        return json_response(
-            ResponseCode.UNAUTHORIZED,
-            SESSION_REVOKED,
-        )
-
-    db.commit()
+    if not control:
+        # The remaining pipeline handlers still leave the commit to the router.
+        if result.metadata.get("session_error") == "session_revoked":
+            db.rollback()
+            return json_response(ResponseCode.UNAUTHORIZED, SESSION_REVOKED)
+        db.commit()
 
     workspace_id = str(workspace.id)
     event_snapshot = {
@@ -978,9 +974,9 @@ def _poll_events_impl(
 
     def load_response():
         dm_addresses = _dm_addresses(viewer) if dm_scope else None
+        query = Poll(channel, target, conversation, member, after, before, sort, limit, type,
+                     search, exclude_message_types, hidden_targets, dm_addresses)
         if target_agents or conversation or channel or (target and target.startswith("channel/")):
-            query = Poll(channel, target, conversation, member, after, before, sort, limit, type,
-                         search, exclude_message_types, hidden_targets, dm_addresses)
             head = lambda: stream_head(db, workspace_id, type, channel, target)
             with conversation_reads(db, workspace_id, viewer=viewer, head=head) as reads:
                 if target_agents:
@@ -990,11 +986,7 @@ def _poll_events_impl(
                 else:
                     page = reads.read_room(query)
         else:
-            store = EventStore(db, workspace_id, Agent(viewer) if viewer.kind == "agent" else Viewer(viewer))
-            scope = PollScope(target, channel, conversation, member)
-            window = PollWindow(after, before, sort, limit)
-            match = PollMatch(type, search, exclude_message_types, None, hidden_targets, dm_addresses)
-            page = store.read_events(scope, window, match)
+            page = poll_network_events(db, workspace_id, viewer, query)
         if page.empty_membership:
             return success_response({"events": [], "has_more": False})
         if page.invalid_conversation:
