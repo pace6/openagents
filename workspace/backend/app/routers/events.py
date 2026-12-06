@@ -31,7 +31,7 @@ from app.boundary.conversations import (
     stage_produced_message,
 )
 from app.boundary.event_tasks import schedule_event_fanout, schedule_message_followups
-from app.business.agent_lifecycle import AGENT_LIFECYCLE_EVENTS, AgentLifecycleRejected
+from app.business.agent_lifecycle import AGENT_LIFECYCLE_EVENTS, AgentLifecycleKind, AgentLifecycleRejected
 from app.business.direct_messages import (
     COMPLETED_STATUS_KINDS, FAILED_STATUS_KINDS, SESSION_REVOKED,
     DeliveryConflict, DirectMessageRejected, structured_status_kind,
@@ -469,7 +469,11 @@ def _process_event(event, context, background_tasks):
             else ResponseCode.UNAUTHORIZED
         return json_response(code, reason)
 
-    if not (control or lifecycle):
+    if lifecycle and event.type == AgentLifecycleKind.PING and db.in_transaction():
+        # Save the caller's user record if viewer resolution created or
+        # refreshed it and the successful ping had no presence to save.
+        db.commit()
+    elif not (control or lifecycle):
         # The remaining pipeline handlers still leave the commit to the router.
         if result.metadata.get("session_error") == "session_revoked":
             db.rollback()

@@ -12,9 +12,11 @@ import pytest
 
 
 BACKEND = Path(__file__).resolve().parents[1]
-FORBIDDEN = ("app.boundary", "app.main", "app.routers", "app.pipeline_factory")
+COMPOSITION = "app.read_composition"
+FORBIDDEN = ("app.boundary", "app.main", "app.routers", "app.pipeline_factory", COMPOSITION)
 IN_PROCESS_CLIENT = "Calls the HTTP Boundary in-process as a client, like a connector."
 STANDING_EDGES = {
+    ("app.main", COMPOSITION): "Binds ports at application startup.",
     ("app.services.yumi", "app.main"): IN_PROCESS_CLIENT,
     ("app.services.agent_hub", "app.routers.events"): IN_PROCESS_CLIENT,
     ("app.services.agent_hub", "app.routers.network"): IN_PROCESS_CLIENT,
@@ -36,8 +38,8 @@ LEGACY_EDGES = {
     ("app.services.hermes_agent", "app.boundary.conversations"): "Hermes context reads, removed by the agent runtimes slice.",
     ("app.services.hermes_agent", "app.routers.bot_mcp"): "Hermes MCP endpoint lookup, removed by the agent runtimes slice.",
 }
-# These four room adapters reach the same legacy routing and agent services.
-# A different adapter gets none of these edges unless it is explicitly listed.
+# These entry imports converge on the same legacy routing and agent services.
+# Each allowance applies only to the named first import and terminal edge.
 ROOM_ROUTING_EDGES = (
     ("app.services.agent_sharing_requests", "app.routers.sharing"),
     ("app.services.bot_files", "app.routers.network"),
@@ -55,9 +57,21 @@ ROOM_ROUTING_EDGES = (
     ("app.services.thread_agent_requests", "app.routers.issues"),
     ("app.services.yumi", "app.main"),
 )
+ADAPTER_ENTRY_OWNERS = {
+    ("deferred_routing", "app.mods.workspace_mod"): "Room routing, after pipeline extraction.",
+    ("deferred_routing", "app.services.service_requests"): "Approval/Sharing slice.",
+    ("room_completion", "app.services.completion_routing"): "Room completion routing.",
+    ("room_messages", "app.infrastructure.postgres.task_progress"): "Tasks slice.",
+    ("room_messages", "app.mods.workspace_mod"): "Room routing, after pipeline extraction.",
+    ("room_messages", "app.services.review_handoff"): "Workflow slice.",
+    ("room_messages", "app.services.service_requests"): "Approval/Sharing slice.",
+    ("room_messages", "app.services.thread_agent_requests"): "Issues slice.",
+    ("room_messages", "app.services.workflow"): "Workflow slice.",
+    ("task_progress", "app.mods.workspace_mod"): "Tasks slice, after pipeline extraction.",
+}
 ADAPTER_EDGE_EXCEPTIONS = {
-    (f"app.infrastructure.postgres.{root}", edge)
-    for root in ("deferred_routing", "room_completion", "room_messages", "task_progress")
+    (f"app.infrastructure.postgres.{root}", first_import, edge): owner
+    for (root, first_import), owner in ADAPTER_ENTRY_OWNERS.items()
     for edge in ROOM_ROUTING_EDGES
 }
 LEGACY_ADAPTER_IMPORTS = {
@@ -192,15 +206,16 @@ def string_imports(node, loader, module, package, path):
 def forbidden_paths(root, exceptions, imports=None):
     if imports is None:
         imports = {}
-    pending = deque([(root, ())])
+    pending = deque([(root, None, ())])
     visited = set()
     violations = []
     used_exceptions = set()
     while pending:
-        module, via = pending.popleft()
-        if module in visited:
+        module, first_import, via = pending.popleft()
+        state = (module, first_import)
+        if state in visited or (module == root and first_import is not None):
             continue
-        visited.add(module)
+        visited.add(state)
         path = module_file(module)
         if path is None:
             continue
@@ -211,16 +226,17 @@ def forbidden_paths(root, exceptions, imports=None):
                 continue
             edge = f"{path.relative_to(BACKEND).as_posix()}:{line} -> {imported}"
             route = (*via, edge)
-            pair = (module, imported)
+            entry = first_import or imported
+            dependency = (entry, (module, imported))
             if is_forbidden(imported):
-                if pair in exceptions:
-                    used_exceptions.add(pair)
+                if dependency in exceptions:
+                    used_exceptions.add(dependency)
                 else:
                     violations.append(route)
                 continue
             parts = imported.split(".")
             for length in range(1, len(parts) + 1):
-                pending.append((".".join(parts[:length]), route))
+                pending.append((".".join(parts[:length]), entry, route))
     return violations, used_exceptions
 
 
@@ -228,9 +244,9 @@ def test_infrastructure_does_not_import_boundary_or_routers():
     exceptions = {**LEGACY_EDGES, **STANDING_EDGES}
     ordinary = [pair for pair in exceptions if not is_forbidden(pair[1])]
     assert not ordinary, f"Exceptions must end at a forbidden import: {ordinary}"
-    assert all(edge in exceptions for _, edge in ADAPTER_EDGE_EXCEPTIONS)
+    assert all(edge in exceptions for _, _, edge in ADAPTER_EDGE_EXCEPTIONS)
     violations, used = adapter_boundary_imports()
-    assert_listed(used, dict.fromkeys(ADAPTER_EDGE_EXCEPTIONS))
+    assert_listed(used, ADAPTER_EDGE_EXCEPTIONS)
     assert not violations, "\n\n".join("\n".join(path) for path in violations)
 
 
@@ -240,10 +256,10 @@ def adapter_boundary_imports():
     imports = {}
     for root, _ in sources_in("infrastructure"):
         paths, edges = forbidden_paths(
-            root, {edge for allowed_root, edge in ADAPTER_EDGE_EXCEPTIONS if allowed_root == root}, imports,
+            root, {(entry, edge) for allowed_root, entry, edge in ADAPTER_EDGE_EXCEPTIONS if allowed_root == root}, imports,
         )
         violations.extend(paths)
-        used.update((root, edge) for edge in edges)
+        used.update((root, entry, edge) for entry, edge in edges)
     return violations, used
 
 
@@ -264,13 +280,15 @@ def assert_listed(actual, exceptions):
 
 
 def direct_boundary_imports():
-    excluded = ("app.boundary", "app.routers", "app.main", "app.read_composition")
+    boundary_modules = ("app.boundary", "app.routers", "app.main", COMPOSITION)
     return {
         (module, imported)
         for module, path in sources_in()
-        if not any(module == prefix or module.startswith(prefix + ".") for prefix in excluded)
         for _, imported in imported_modules(module, path)
-        if is_forbidden(imported)
+        if is_forbidden(imported) and (
+            imported == COMPOSITION or imported.startswith(COMPOSITION + ".")
+            or not any(module == prefix or module.startswith(prefix + ".") for prefix in boundary_modules)
+        )
     }
 
 
@@ -626,7 +644,7 @@ def test_ordinary_imports_are_walked_even_if_listed_as_exceptions(tmp_path, monk
     (package / "adapter.py").write_text("from app import helper\n", encoding="utf-8")
     (package / "helper.py").write_text(f"def load():\n    from app import {target}\n", encoding="utf-8")
 
-    violations, used = forbidden_paths("app.adapter", {("app.adapter", "app.helper")})
+    violations, used = forbidden_paths("app.adapter", {("app.helper", ("app.adapter", "app.helper"))})
 
     assert violations == [("app/adapter.py:1 -> app.helper", f"app/helper.py:2 -> app.{target}")]
     assert not used
@@ -658,7 +676,8 @@ def test_a_legacy_edge_only_applies_to_its_listed_adapter(tmp_path, monkeypatch)
     monkeypatch.setattr(sys.modules[__name__], "BACKEND", tmp_path)
     owned = "app.infrastructure.old_adapter"
     edge = ("app.services.old_service", "app.boundary")
-    monkeypatch.setattr(sys.modules[__name__], "ADAPTER_EDGE_EXCEPTIONS", {(owned, edge)})
+    allowance = (owned, "app.services.old_service", edge)
+    monkeypatch.setattr(sys.modules[__name__], "ADAPTER_EDGE_EXCEPTIONS", {allowance: "Legacy slice"})
     app = tmp_path / "app"
     (app / "services").mkdir(parents=True)
     (app / "infrastructure").mkdir()
@@ -667,7 +686,64 @@ def test_a_legacy_edge_only_applies_to_its_listed_adapter(tmp_path, monkeypatch)
         (app / "infrastructure" / f"{name}.py").write_text("import app.services.old_service\n", encoding="utf-8")
 
     violations, used = adapter_boundary_imports()
-    assert used == {(owned, edge)}
+    assert used == {allowance}
     assert violations == [
         ("app/infrastructure/new_adapter.py:1 -> app.services.old_service", "app/services/old_service.py:1 -> app.boundary"),
     ]
+
+
+@pytest.mark.parametrize("importer", [
+    "app.probe", "app.services.probe", "app.mods.probe", "app.routers.probe", "app.boundary.probe",
+])
+def test_only_main_can_import_the_composition_module(tmp_path, monkeypatch, importer):
+    monkeypatch.setattr(sys.modules[__name__], "BACKEND", tmp_path)
+    file = tmp_path.joinpath(*importer.split(".")).with_suffix(".py")
+    file.parent.mkdir(parents=True)
+    file.write_text("def bind():\n    from app import read_composition\n", encoding="utf-8")
+    (tmp_path / "app" / "main.py").write_text("import app.read_composition\n", encoding="utf-8")
+
+    actual = direct_boundary_imports()
+    startup = ("app.main", COMPOSITION)
+    assert startup in STANDING_EDGES
+    assert actual == {startup, (importer, COMPOSITION)}
+    with pytest.raises(AssertionError, match=r"Unlisted edges:.*app\.read_composition"):
+        assert_listed(actual, {startup: STANDING_EDGES[startup]})
+
+    if importer == "app.services.probe":
+        infrastructure = tmp_path / "app" / "infrastructure"
+        infrastructure.mkdir()
+        (infrastructure / "probe.py").write_text("import app.services.probe\n", encoding="utf-8")
+        violations, _ = adapter_boundary_imports()
+        assert violations == [
+            ("app/infrastructure/probe.py:1 -> app.services.probe", "app/services/probe.py:2 -> app.read_composition"),
+        ]
+
+
+def test_adapter_allowance_requires_its_own_first_import(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "BACKEND", tmp_path)
+    app = tmp_path / "app"
+    (app / "services").mkdir(parents=True)
+    (app / "infrastructure").mkdir()
+    root = "app.infrastructure.old_adapter"
+    adapter = app / "infrastructure" / "old_adapter.py"
+    allowance = (root, "app.services.original_route", ("app.services.shared_service", "app.boundary"))
+    listed = {allowance: "Legacy slice"}
+    monkeypatch.setattr(sys.modules[__name__], "ADAPTER_EDGE_EXCEPTIONS", listed)
+
+    (app / "services" / "shared_service.py").write_text("import app.boundary\n", encoding="utf-8")
+    for route in ("original_route", "new_route"):
+        (app / "services" / f"{route}.py").write_text("import app.services.shared_service\n", encoding="utf-8")
+
+    adapter.write_text("import app.services.original_route\nimport app.services.new_route\n", encoding="utf-8")
+    violations, used = adapter_boundary_imports()
+    assert_listed(used, listed)
+    assert violations == [(
+        "app/infrastructure/old_adapter.py:2 -> app.services.new_route",
+        "app/services/new_route.py:1 -> app.services.shared_service",
+        "app/services/shared_service.py:1 -> app.boundary",
+    )]
+
+    adapter.write_text("import app.services.new_route\n", encoding="utf-8")
+    _, used = adapter_boundary_imports()
+    with pytest.raises(AssertionError, match=r"Remove stale edges:.*app\.services\.original_route"):
+        assert_listed(used, listed)

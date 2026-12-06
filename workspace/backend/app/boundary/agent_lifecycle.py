@@ -20,16 +20,6 @@ def bind_agent_lifecycle(operations: AgentLifecyclePort, open_scope):
     _open_scope = open_scope
 
 
-def _commit_caller_identity(db):
-    # A successful no-op leaves the shared transaction open for Boundary.
-    if db.in_transaction():
-        try:
-            db.commit()
-        except Exception:
-            db.rollback()
-            raise
-
-
 async def post_agent_lifecycle(event, context, *, rollback_revoked=False):
     if await AuthMod().process(event, context) is None:
         raise EventRejected("auth", "rejected by guard")
@@ -46,9 +36,7 @@ async def post_agent_lifecycle(event, context, *, rollback_revoked=False):
                 return _lifecycle.disconnect_agent(change, rollback_revoked=rollback_revoked)
             if change.type == AgentLifecycleKind.REMOVE:
                 return _lifecycle.remove_agent(change, rollback_revoked=rollback_revoked)
-            result = _lifecycle.record_agent_presence(change, rollback_revoked=rollback_revoked)
-            _commit_caller_identity(db)
-            return result
+            return _lifecycle.record_agent_presence(change, rollback_revoked=rollback_revoked)
         except AgentLifecycleRejected as exc:
             if exc.reason == "built_in_agent":
                 raise HTTPException(status_code=403, detail=exc.detail) from exc
@@ -71,4 +59,3 @@ def emit_agent_lifecycle(event, workspace, db, *, token):
 def release_hosted_agent(db, workspace_id, agent):
     with _open_scope(db, workspace_id):
         _lifecycle.release_hosted_agent(agent)
-        _commit_caller_identity(db)
