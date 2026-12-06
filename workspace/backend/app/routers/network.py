@@ -2,8 +2,7 @@
 """
 ONM Network endpoints — agent lifecycle and discovery.
 
-These endpoints are convenience wrappers that translate REST calls into
-ONM events and push them through the mod pipeline.
+These endpoints translate REST calls into Workspace lifecycle operations.
 
 POST /v1/join         → network.agent.join event
 POST /v1/leave        → network.agent.leave event
@@ -23,6 +22,7 @@ from pydantic import BaseModel
 from sqlalchemy import select, func
 from sqlalchemy.orm import Session, object_session
 
+from app.boundary.agent_lifecycle import emit_agent_lifecycle
 from app.config import config
 from app.database import get_db
 from app.models import Channel, CloudAgentConfig, Workspace, WorkspaceMember
@@ -304,11 +304,9 @@ def join_network(
         payload=payload,
     )
 
-    result = _emit_event_blocking(event, workspace, db, token=body.token)
+    result = emit_agent_lifecycle(event, workspace, db, token=body.token)
     if result is None:
-        # The join handler runs AFTER AuthMod, so validation problems are only
-        # reported to authenticated callers — it stamps the reason on the
-        # event before rejecting (see workspace_mod._handle_agent_join).
+        # The lifecycle Boundary stamps validation details after authorization.
         if event.metadata.get("reject_reason") in ("display_name_conflict", "invalid_agent_name"):
             return json_response(
                 ResponseCode.BAD_REQUEST,
@@ -365,7 +363,7 @@ def leave_network(
     )
 
     # Pass workspace token since leave doesn't carry one — already authenticated by knowing the network
-    result = _emit_event_blocking(event, workspace, db, token=workspace.password_hash)
+    result = emit_agent_lifecycle(event, workspace, db, token=workspace.password_hash)
     if result is None:
         return json_response(ResponseCode.NOT_FOUND, "Agent not in network")
 
@@ -400,7 +398,7 @@ def remove_agent(
         },
     )
 
-    result = _emit_event_blocking(event, workspace, db, token=workspace.password_hash)
+    result = emit_agent_lifecycle(event, workspace, db, token=workspace.password_hash)
     if result is None:
         return json_response(ResponseCode.NOT_FOUND, "Agent not in network")
 
@@ -444,14 +442,14 @@ def heartbeat(
             "agent_name": body.agent_name,
             "session_id": body.session_id,
             # Presence detail (v1.1 M3); keys are present only when sent so
-            # _handle_ping can tell "idle" from "connector too old to say".
+            # The operation distinguishes explicit presence from liveness-only heartbeats.
             **({"presence_state": body.presence_state} if body.presence_state is not None else {}),
             **({"busy_channels": body.busy_channels} if body.busy_channels is not None else {}),
             **({"queue_depth": body.queue_depth} if body.queue_depth is not None else {}),
         },
     )
 
-    result = _emit_event_blocking(event, workspace, db, token=workspace.password_hash)
+    result = emit_agent_lifecycle(event, workspace, db, token=workspace.password_hash)
     if result is None:
         return json_response(ResponseCode.NOT_FOUND, "Agent not in network")
 

@@ -27,12 +27,12 @@ from sqlalchemy.orm import Session
 
 from app import naming
 from app.access import resolve_current_user
+from app.boundary.agent_lifecycle import emit_agent_lifecycle, remove_hosted_runtime
 from app.database import get_db
 from app.models import HostedAgent, Node, WorkspaceMember
 from app.response import ResponseCode, json_response, success_response
 from app.routers.network import (
     HOSTED_DEVICE_TYPE,
-    _emit_event_blocking,
     _resolve_workspace,
     _verify_workspace_access,
     effective_agent_status,
@@ -438,14 +438,12 @@ def remove_hosted_agent(
         denied = _connection_management_error(db, workspace, member, x_workspace_token, authorization)
         if denied is not None:
             return denied
-        # The member-removal handler releases the hosted runtime (see workspace_mod).
-        _emit_event_blocking(
+        emit_agent_lifecycle(
             Event(type="network.agent.remove", source="human:user", target="core",
                   payload={"agent_name": agent_name}),
             workspace, db, token=workspace.password_hash,
         )
     else:
-        hosting.release(db, workspace.id, agent_name)
-        db.commit()
+        remove_hosted_runtime(db, workspace.id, agent_name)
     hosting.schedule_termination(hosted.id)
     return success_response({"agentName": agent_name, "status": "removed"})

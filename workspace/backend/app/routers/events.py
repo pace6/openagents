@@ -25,11 +25,13 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from app import cache
+from app.boundary.agent_lifecycle import post_agent_lifecycle
 from app.boundary.conversations import (
     classify_task_post, conversation_reads, post_direct_event, post_room_event, route_room_completion,
     stage_produced_message,
 )
 from app.boundary.event_tasks import schedule_event_fanout, schedule_message_followups
+from app.business.agent_lifecycle import AGENT_LIFECYCLE_EVENTS, AgentLifecycleRejected
 from app.business.direct_messages import (
     COMPLETED_STATUS_KINDS, FAILED_STATUS_KINDS, SESSION_REVOKED,
     DeliveryConflict, DirectMessageRejected, structured_status_kind,
@@ -447,9 +449,15 @@ def _post_http_room_message(event, context, background_tasks, key, preview_url):
 def _process_event(event, context, background_tasks):
     db, workspace = context.extra["db"], context.extra["workspace"]
     control = event.type == CONTROL_EVENT
+    lifecycle = event.type in AGENT_LIFECYCLE_EVENTS
     try:
-        result = asyncio.run(post_control_event(event, context) if control else pipeline.process(event, context))
-    except CommandSessionRevoked:
+        if control:
+            result = asyncio.run(post_control_event(event, context))
+        elif lifecycle:
+            result = asyncio.run(post_agent_lifecycle(event, context, rollback_revoked=True))
+        else:
+            result = asyncio.run(pipeline.process(event, context))
+    except (CommandSessionRevoked, AgentLifecycleRejected):
         return json_response(ResponseCode.UNAUTHORIZED, SESSION_REVOKED)
     except EventRejected as exc:
         # Surface the reason so clients can roll back optimistic UI on
@@ -461,7 +469,7 @@ def _process_event(event, context, background_tasks):
             else ResponseCode.UNAUTHORIZED
         return json_response(code, reason)
 
-    if not control:
+    if not (control or lifecycle):
         # The remaining pipeline handlers still leave the commit to the router.
         if result.metadata.get("session_error") == "session_revoked":
             db.rollback()

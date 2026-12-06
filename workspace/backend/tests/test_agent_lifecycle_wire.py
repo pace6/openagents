@@ -1,0 +1,101 @@
+import pytest
+from types import SimpleNamespace
+from sqlalchemy import select
+
+from app.business.agent_lifecycle import AgentLifecycleKind
+from app.models import EventRecord, WorkspaceMember
+
+
+@pytest.mark.parametrize(("route", "kind", "status", "persisted"), [
+    ("leave", "network.agent.leave", "offline", True),
+    ("remove", "network.agent.remove", "removed", True),
+    ("heartbeat", "network.ping", "online", False),
+])
+def test_unknown_member_keeps_dedicated_and_raw_receipts(client, db, workspace, route, kind, status, persisted):
+    network, name = workspace["id"], "unregistered-agent"
+    headers = {"X-Workspace-Token": workspace["token"]}
+    response = client.post(f"/v1/{route}", headers=headers, json={"network": network, "agent_name": name})
+    assert response.status_code == 200, response.text
+    assert response.json()["data"] == {"agent_name": name, "status": status}
+
+    raw = client.post("/v1/events", headers=headers, json={
+        "network": network, "type": kind, "source": f"openagents:{name}", "target": "core",
+        "payload": {"agent_name": name}, "metadata": {"marker": "raw"},
+    })
+    assert raw.status_code == 200, raw.text
+    receipt = raw.json()["data"]
+    assert receipt == {
+        "id": receipt["id"], "type": kind, "source": f"openagents:{name}", "target": "core",
+        "payload": {"agent_name": name}, "metadata": {"marker": "raw"}, "timestamp": receipt["timestamp"],
+    }
+    rows = db.scalars(select(EventRecord).where(EventRecord.network_id == network, EventRecord.type == kind)).all()
+    assert len(rows) == (2 if persisted else 0)
+    if persisted:
+        row = next(row for row in rows if row.id == receipt["id"])
+        assert (row.target, row.visibility, row.timestamp) == ("core", "channel", receipt["timestamp"])
+    assert db.get(WorkspaceMember, (network, name)) is None
+
+
+def test_raw_join_without_a_name_still_saves_and_publishes_after_commit(client, db, workspace, monkeypatch):
+    from app.database import SessionLocal
+
+    published = []
+
+    def publish(workspace_id, event):
+        with SessionLocal() as reader:
+            saved = reader.get(EventRecord, event["id"])
+            published.append((workspace_id, event, saved is not None))
+
+    monkeypatch.setattr("app.routers.events.publish_event_snapshot", publish)
+    response = client.post("/v1/events", headers={"X-Workspace-Token": workspace["token"]}, json={
+        "network": workspace["id"], "type": "network.agent.join",
+        "source": "openagents:legacy", "target": "core", "payload": {"opaque": True},
+    })
+    assert response.status_code == 200, response.text
+    receipt = response.json()["data"]
+    assert receipt["metadata"] == {}
+    assert db.get(WorkspaceMember, (workspace["id"], "legacy")) is None
+    assert published == [(workspace["id"], {**receipt, "visibility": "channel"}, True)]
+
+
+def test_raw_session_revoked_metadata_rolls_back_a_lifecycle_write(client, db, workspace, monkeypatch):
+    published = []
+    monkeypatch.setattr("app.routers.events.publish_event_snapshot", lambda *args: published.append(args))
+    response = client.post("/v1/events", headers={"X-Workspace-Token": workspace["token"]}, json={
+        "network": workspace["id"], "type": "network.agent.join", "source": "openagents:rejected",
+        "target": "core", "payload": {"agent_name": "rejected"}, "metadata": {"session_error": "session_revoked"},
+    })
+    assert response.status_code == 401, response.text
+    assert "session_revoked" in response.json()["message"]
+    assert db.get(WorkspaceMember, (workspace["id"], "rejected")) is None
+    assert db.scalar(select(EventRecord).where(EventRecord.source == "openagents:rejected")) is None
+    assert published == []
+
+
+@pytest.mark.parametrize("raw", [True, False])
+def test_join_entries_call_the_workspace_port_with_their_receipt_policy(client, workspace, monkeypatch, raw):
+    calls = []
+
+    def connect(event, token, *, rollback_revoked):
+        calls.append((event, token, rollback_revoked))
+        event.metadata.update(role="observer", session_id="port-session")
+        return event
+
+    monkeypatch.setattr("app.boundary.agent_lifecycle._lifecycle", SimpleNamespace(connect_agent=connect))
+    network, token, name = workspace["id"], workspace["token"], "new-runtime"
+    if raw:
+        response = client.post("/v1/events", headers={"X-Workspace-Token": token}, json={
+            "network": network, "type": "network.agent.join", "source": f"openagents:{name}",
+            "target": "core", "payload": {"agent_name": name},
+        })
+        assert response.json()["data"]["metadata"] == {"role": "observer", "session_id": "port-session"}
+    else:
+        response = client.post("/v1/join", json={"network": network, "token": token, "agent_name": name})
+        assert response.json()["data"]["role"] == "observer"
+        assert response.json()["data"]["session_id"] == "port-session"
+    assert response.status_code == 200, response.text
+    [(joined, supplied_token, rollback_revoked)] = calls
+    assert (joined.type, joined.target, joined.source, joined.network_id) == (
+        AgentLifecycleKind.JOIN, "core", f"openagents:{name}", network,
+    )
+    assert (supplied_token, rollback_revoked) == (token, raw)

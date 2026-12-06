@@ -4,9 +4,11 @@ import json
 import logging
 import time
 from dataclasses import replace
+from typing import TypeVar
 from uuid import uuid4
 
 from app import cache
+from app.business.agent_lifecycle import AgentLifecycleEvent
 from app.business.network_events import CONTROL_EVENT, AgentCommand, NetworkEvent, NetworkEventPage
 from app.infrastructure.postgres.conversations import (
     PostgresUnitOfWork, _scope_state, open_read_scope, schedule_effects,
@@ -19,6 +21,7 @@ from app.services.event_store import (
 
 
 logger = logging.getLogger(__name__)
+EventToAppend = TypeVar("EventToAppend", AgentCommand, AgentLifecycleEvent)
 
 
 class PostgresNetworkEvents:
@@ -37,9 +40,9 @@ class PostgresNetworkEvents:
                                 result.invalid_conversation, result.scanned_cursor, result.scanned_more)
 
 
-def _append_event(event: AgentCommand):
+def _append_event(event: EventToAppend) -> EventToAppend:
     store = _scope_state.get().store
-    saved = replace(event, timestamp=max(event.timestamp, int(time.time() * 1000)))
+    saved = replace(event, timestamp=max(event.timestamp or 0, int(time.time() * 1000)))
     store.db.add(EventRecord(
         id=saved.id, network_id=store.workspace_id, type=saved.type,
         source=saved.source, target=saved.target, timestamp=saved.timestamp,

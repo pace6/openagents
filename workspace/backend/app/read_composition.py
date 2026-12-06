@@ -7,12 +7,14 @@ from contextlib import contextmanager
 from functools import partial
 from inspect import iscoroutinefunction
 
+from app.boundary.agent_lifecycle import bind_agent_lifecycle
 from app.boundary.conversations import (
     bind_conversation_reads, bind_deferred_routing, bind_direct_messages,
     bind_message_staging, bind_room_follow_ups, bind_room_messages, classify_task_post,
     post_hosted_direct_reply, post_hosted_room_reply, route_room_completion, stage_produced_message,
 )
 from app.boundary import network_events
+from app.business.agent_lifecycle import AgentLifecycle
 from app.business.conversations import ConversationReads, Message
 from app.business.deferred_routing import RouteDeferred
 from app.business.direct_messages import DirectMessages
@@ -23,6 +25,7 @@ from app.business.room_post_rules import RoomPostRules
 from app.business.task_progress import TaskProgress, TaskProgressPort
 from app.database import SessionLocal
 from app.infrastructure.direct_message_effects import DirectPostEffects
+from app.infrastructure.postgres.agent_lifecycle import PostgresAgentLifecycle
 from app.infrastructure.postgres.conversations import _effects as _effects
 from app.infrastructure.postgres.conversations import (
     PostgresAssistantNotes, PostgresInbox, PostgresMessages, PostgresUnitOfWork, open_read_scope,
@@ -98,6 +101,11 @@ def bind_read_ports():
             schedule_effects(effect)
 
     work = PostgresUnitOfWork(schedule_effects)
+    lifecycle = PostgresAgentLifecycle()
+    bind_agent_lifecycle(
+        AgentLifecycle(PostgresUnitOfWork(schedule_effects, commit_read_only=True), lifecycle, lifecycle),
+        open_read_scope,
+    )
     commands = PostgresAgentCommands(work)
     network_events.bind_network_events(
         WorkspaceEvents(work, PostgresNetworkEvents(), commands),

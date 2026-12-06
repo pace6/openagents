@@ -445,7 +445,9 @@ def test_virtual_upload_is_private_to_bot_and_owner(scene, client, db, local_fil
 
 
 def test_virtual_state_is_read_from_redis_in_a_fresh_session(scene, client, monkeypatch):
-    from app.mods.workspace_mod import _apply_presence_detail
+    from functools import partial
+
+    from app.business.agent_lifecycle import apply_presence_detail
     from app.services.people_notify import dm_session_id
     from tests.conftest import TestingSessionLocal
 
@@ -457,14 +459,15 @@ def test_virtual_state_is_read_from_redis_in_a_fresh_session(scene, client, monk
     persisted.records = scene.redis.records.copy()
     monkeypatch.setattr(virtual_rooms, "_redis", lambda: persisted)
     member = SimpleNamespace(workspace_id=scene.wid, agent_name="connector", agent_type="codex")
-    _apply_presence_detail(member, {"busy_channels": [name]})
+    resolve_room = partial(virtual_rooms.presence_room, scene.wid)
+    apply_presence_detail(member, {"busy_channels": [name]}, resolve_room)
     assert member.busy_channels == [dm_session_id("human:owner@demo.test", "openagents:connector")]
     with TestingSessionLocal() as fresh:
         cfg = SimpleNamespace(workspace_id=scene.wid, agent_name="connector")
         context = bot_rooms.read_assistant_room(fresh, cfg, name, {})
     assert "Edited note" in context
     scene.clock[0] += virtual_rooms.IDLE_MS + 1
-    _apply_presence_detail(member, {"busy_channels": [name]})
+    apply_presence_detail(member, {"busy_channels": [name]}, resolve_room)
     assert member.busy_channels == []
 
 

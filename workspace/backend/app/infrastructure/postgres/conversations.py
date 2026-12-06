@@ -118,8 +118,9 @@ def _clear_caller_effects(session, transaction):
 class PostgresUnitOfWork:
     """Use the request's session so legacy access checks and ports share a transaction."""
 
-    def __init__(self, schedule):
+    def __init__(self, schedule, *, commit_read_only=False):
         self.schedule = schedule
+        self.commit_read_only = commit_read_only
 
     def open(self):
         state = _scope_state.get()
@@ -152,7 +153,7 @@ class PostgresUnitOfWork:
     def commit(self):
         # A plain history or inbox poll shares the caller's read-only session.
         state = _scope_state.get()
-        if state.needs_commit:
+        if state.needs_commit or self.commit_read_only:
             try:
                 state.store.db.commit()
             except Exception:
