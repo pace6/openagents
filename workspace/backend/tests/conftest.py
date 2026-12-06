@@ -21,6 +21,7 @@ from sqlalchemy.orm import sessionmaker
 # Same SQLite shims the dev server installs (JSONB/UUID compilation, UTC-aware
 # datetimes). The suite used to register its own partial copy, so tests ran
 # against a SQLite that behaved differently from the one developers run.
+from app import database  # noqa: E402
 from app.database import Base, SessionLocal, get_db, install_sqlite_compat  # noqa: E402
 
 install_sqlite_compat()
@@ -31,6 +32,7 @@ def _refuse_database_connection():
 
 
 _inactive_database = create_engine("sqlite://", creator=_refuse_database_connection)
+database.engine = _inactive_database
 SessionLocal.configure(bind=_inactive_database)
 _overdue_jobs = set()
 
@@ -93,7 +95,8 @@ def override_get_db():
 
 @pytest.fixture(autouse=True)
 def setup_database(tmp_path, monkeypatch):
-    if any(not future.done() for future in _overdue_jobs):
+    _, still_running = wait(_overdue_jobs, timeout=15)
+    if still_running:
         pytest.exit("The previous test still has background work running", returncode=1)
     _overdue_jobs.clear()
 
@@ -129,11 +132,15 @@ def drain_workspace_executors(setup_database, monkeypatch):
     submitted = {}
     lock = Lock()
 
+    def remember(future, label, fn):
+        name = getattr(fn, "__qualname__", type(fn).__qualname__)
+        with lock:
+            submitted[future] = (label, name)
+
     def track(submit, label):
         def wrapped(fn, *args, **kwargs):
             future = submit(fn, *args, **kwargs)
-            with lock:
-                submitted[future] = label
+            remember(future, label, fn)
             return future
         return wrapped
 
@@ -144,8 +151,7 @@ def drain_workspace_executors(setup_database, monkeypatch):
 
     def track_callback(fn, label):
         finished = Future()
-        with lock:
-            submitted[finished] = label
+        remember(finished, label, fn)
 
         def wrapped(*args, **kwargs):
             try:
@@ -176,24 +182,35 @@ def drain_workspace_executors(setup_database, monkeypatch):
 
     def drain(*, timeout=15):
         deadline = monotonic() + timeout
+        overdue = set()
         while True:
             with lock:
                 pending = [future for future in submitted if not future.done()]
-                if not pending:
-                    completed = tuple(submitted.items())
-                    submitted.clear()
-                    break
+            if not pending:
+                break
             _, overdue = wait(pending, timeout=max(0, deadline - monotonic()))
             if overdue:
-                _overdue_jobs.update(overdue)
-                labels = ", ".join(sorted({submitted[future] for future in overdue}))
-                pytest.fail(f"Workspace background work exceeded {timeout} seconds: {labels}")
+                break
 
-        failures = [(label, future.exception()) for future, label in completed if not future.cancelled()]
-        failed = [(label, error) for label, error in failures if error is not None]
-        if failed:
-            labels, errors = zip(*failed)
-            raise BaseExceptionGroup(f"Workspace background work failed: {', '.join(labels)}", errors)
+        with lock:
+            overdue_labels = sorted({submitted[future][0] for future in overdue})
+            completed = {future: name for future, name in submitted.items() if future.done()}
+            _overdue_jobs.update(future for future in submitted if not future.done())
+            for future in completed:
+                del submitted[future]
+
+        failures = []
+        for future, (label, name) in completed.items():
+            if not future.cancelled() and (error := future.exception()) is not None:
+                error.add_note(f"Workspace background job: {label} ({name})")
+                failures.append(error)
+        errors = BaseExceptionGroup("Workspace background work failed", failures) if failures else None
+        if overdue:
+            raise pytest.fail.Exception(
+                f"Workspace background work exceeded {timeout} seconds: {', '.join(overdue_labels)}",
+            ) from errors
+        if errors is not None:
+            raise errors
 
     yield drain
     drain()
