@@ -276,10 +276,12 @@ async def deliver_answer(db, workspace_id: str, event_data: dict, cloud_config, 
     agent_name = cloud_config.agent_name
     channel_target = event_data.get("target", "")
     from app.services.virtual_rooms import is_virtual_target
-    if is_virtual_target(channel_target) and not EventStore(db, workspace_id, Service()).confirm_virtual_read(
-        channel_target.removeprefix("channel/"), agent_name, event_data.get("id"), completed=True,
-    ):
-        return
+    if is_virtual_target(channel_target):
+        from app.boundary.conversations import conversation_reads
+
+        with conversation_reads(db, workspace_id) as reads:
+            if not reads.complete_assistant_read(channel_target.removeprefix("channel/"), agent_name, event_data.get("id")):
+                return
     # A run that finished with nothing to say is no reply (reply_rule.py, as
     # NO_REPLY is); one that failed raised before this. Erawan Builder answers
     # a coding agent's line that is not a command with nothing too

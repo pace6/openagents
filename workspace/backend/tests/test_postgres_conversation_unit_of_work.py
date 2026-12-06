@@ -1,0 +1,73 @@
+from unittest.mock import Mock
+
+import pytest
+
+from app.infrastructure.postgres.conversations import PostgresUnitOfWork, open_read_scope
+
+
+def test_effect_is_scheduled_after_commit():
+    session = Mock()
+    pending = []
+    effect = Mock()
+    work = PostgresUnitOfWork(pending.append)
+    with open_read_scope(session, "space"):
+        work.open()
+        work.after_commit(effect)
+        assert pending == []
+        work.commit()
+        session.commit.assert_called_once_with()
+        effect.assert_not_called()
+    pending.pop()()
+    effect.assert_called_once_with()
+
+
+def test_rollback_discards_effects():
+    session, schedule, effect = Mock(), Mock(), Mock()
+    work = PostgresUnitOfWork(schedule)
+    with open_read_scope(session, "space"):
+        work.open()
+        work.after_commit(effect)
+        work.rollback()
+        work.commit()
+    session.rollback.assert_called_once_with()
+    session.commit.assert_not_called()
+    schedule.assert_not_called()
+
+
+def test_a_failed_commit_discards_effects():
+    session, schedule, effect = Mock(), Mock(), Mock()
+    session.commit.side_effect = [OSError("database connection lost"), None]
+    work = PostgresUnitOfWork(schedule)
+    with open_read_scope(session, "space"):
+        work.open()
+        work.after_commit(effect)
+        with pytest.raises(OSError, match="database connection lost"):
+            work.commit()
+        work.rollback()
+        work.commit()
+    session.rollback.assert_called_once_with()
+    session.commit.assert_called_once_with()
+    schedule.assert_not_called()
+
+
+def test_effect_failure_does_not_fail_operation_or_block_later_effects(caplog):
+    session, later = Mock(), Mock()
+    work = PostgresUnitOfWork(lambda run: run())
+    with open_read_scope(session, "space"):
+        work.open()
+        work.after_commit(Mock(side_effect=OSError("Redis unavailable")))
+        work.after_commit(later)
+        work.commit()
+    session.commit.assert_called_once_with()
+    later.assert_called_once_with()
+    assert "Conversation effect failed after commit" in caplog.text
+
+
+def test_read_only_work_does_not_commit():
+    session, schedule = Mock(), Mock()
+    with open_read_scope(session, "space"):
+        work = PostgresUnitOfWork(schedule)
+        work.open()
+        work.commit()
+    session.commit.assert_not_called()
+    schedule.assert_not_called()

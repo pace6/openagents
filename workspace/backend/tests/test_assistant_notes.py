@@ -47,6 +47,7 @@ def scene(monkeypatch, db, workspace):
     wid = workspace["id"]
     clock = [1_790_000_000_000]
     fake = RedisRecords(clock)
+    monkeypatch.setattr("app.read_composition._effects.submit", lambda effect: effect())
     monkeypatch.setattr(virtual_rooms, "_redis", lambda: fake)
     monkeypatch.setattr(virtual_rooms, "now_ms", lambda: clock[0])
     monkeypatch.setattr(config, "WORKSPACE_SESSION_SECRET", "assistant-note-tests-only-secret")
@@ -641,12 +642,20 @@ def test_inbox_commits_and_publishes_delivery_marks_for_the_whole_page(scene, cl
     first_room = first["target"].removeprefix("channel/")
     second_room = second["target"].removeprefix("channel/")
     second_slot = second_room.rsplit("-", 1)[0]
-    original_set = scene.redis.set
+    original_get = scene.redis.get
+    scheduled = []
+    monkeypatch.setattr("app.read_composition._effects.submit", scheduled.append)
+    second_checks = 0
 
-    def fail_second(key, *args, **kwargs):
+    def fail_second(key):
+        nonlocal second_checks
         if key.endswith(second_slot):
-            raise RedisConnectionError("second confirmation unavailable")
-        return original_set(key, *args, **kwargs)
+            second_checks += 1
+            # The first lookup locates the source for lock ordering. Fail the
+            # second note's delivery check after the first note was staged.
+            if second_checks == 2:
+                raise RedisConnectionError("second confirmation unavailable")
+        return original_get(key)
 
     def delivered(anchor):
         return db.get(EventRecord, anchor).metadata_["assistant_agents"]["connector"]["delivered"]
@@ -657,16 +666,18 @@ def test_inbox_commits_and_publishes_delivery_marks_for_the_whole_page(scene, cl
 
     scene.emitted.clear()
     with monkeypatch.context() as patch:
-        patch.setattr(scene.redis, "set", fail_second)
+        patch.setattr(scene.redis, "get", fail_second)
         failed = _poll(client, scene, _agent(scene), target_agents="connector", after=scene.tail)
     assert failed.status_code == 503
     assert "next_cursor" not in failed.json()
     db.expire_all()
     assert not delivered(first_anchor) and not delivered(scene.anchor)
     assert published_anchors() == []
-    assert virtual_rooms.find(scene.wid, first_room).touched == scene.clock[0]
+    assert scheduled == []
+    assert virtual_rooms.find(scene.wid, first_room).touched is None
     assert virtual_rooms.find(scene.wid, second_room).touched is None
 
+    scene.clock[0] += virtual_rooms.IDLE_MS + 1
     read = _poll(client, scene, _agent(scene), target_agents="connector", after=scene.tail)
     assert read.status_code == 200
     data = read.json()["data"]
@@ -674,6 +685,13 @@ def test_inbox_commits_and_publishes_delivery_marks_for_the_whole_page(scene, cl
     assert data["next_cursor"] == second["id"]
     db.expire_all()
     assert delivered(first_anchor) and delivered(scene.anchor)
+    assert published_anchors() == []
+    assert virtual_rooms.find(scene.wid, first_room).touched is None
+    assert virtual_rooms.find(scene.wid, second_room).touched is None
+    assert len(scheduled) == 1
+    scheduled.pop()()
+    assert virtual_rooms.find(scene.wid, first_room).touched == scene.clock[0]
+    assert virtual_rooms.find(scene.wid, second_room).touched == scene.clock[0]
     assert published_anchors() == [first_anchor, scene.anchor]
 
 
@@ -682,17 +700,52 @@ def test_virtual_room_read_returns_503_on_failed_confirmation_and_404_on_expiry(
     note = _assignment(scene)
     channel = note["target"][8:]
 
-    def unavailable(*_args, **_kwargs):
-        raise RedisConnectionError("test Redis dropped during confirmation")
+    from app.services.event_store import EventStore
+    confirm = EventStore.confirm_virtual_read
+
+    def unavailable(store, *args, **kwargs):
+        def fail_get(_key):
+            raise RedisConnectionError("test Redis dropped during confirmation")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(scene.redis, "get", fail_get)
+            return confirm(store, *args, **kwargs)
 
     with monkeypatch.context() as patch:
-        patch.setattr(scene.redis, "set", unavailable)
+        patch.setattr(EventStore, "confirm_virtual_read", unavailable)
         reply = _poll(client, scene, _agent(scene), channel=channel)
         assert reply.status_code == 503 and "temporarily unavailable" in reply.text
     assert _chip(client, scene, "connector")["delivered"] is False
     scene.clock[0] += virtual_rooms.LIFETIME_MS
     missing = _poll(client, scene, _agent(scene), channel=channel)
     assert missing.status_code == 404 and "Room not found" in missing.text
+
+
+def test_virtual_room_only_schedules_delivery_for_the_page_with_the_note(scene, client, monkeypatch):
+    assert _note(client, scene).status_code == 200
+    note = _assignment(scene)
+    channel = note["target"].removeprefix("channel/")
+    scheduled = []
+    monkeypatch.setattr("app.read_composition._effects.submit", scheduled.append)
+    scene.emitted.clear()
+
+    earlier = _poll(client, scene, _agent(scene), channel=channel, before=note["id"])
+    assert earlier.status_code == 200
+    assert all(row["id"] != note["id"] for row in earlier.json()["data"]["events"])
+    assert not _chip(client, scene, "connector")["delivered"]
+    assert not scheduled
+    assert virtual_rooms.find(scene.wid, channel).touched is None
+
+    page = _poll(client, scene, _agent(scene), channel=channel)
+    assert page.status_code == 200
+    assert any(row["id"] == note["id"] for row in page.json()["data"]["events"])
+    assert _chip(client, scene, "connector")["delivered"]
+    assert virtual_rooms.find(scene.wid, channel).touched is None
+    assert not [event for _, event in scene.emitted if event.get("id") == scene.anchor]
+    assert len(scheduled) == 1
+    scheduled.pop()()
+    assert virtual_rooms.find(scene.wid, channel).touched == scene.clock[0]
+    assert len([event for _, event in scene.emitted if event.get("id") == scene.anchor]) == 1
 
 
 def test_relay_commits_even_when_room_expires_during_pipeline(scene, client, monkeypatch, db):

@@ -829,41 +829,23 @@ class EventStore:
         meta["virtual_receipts"] = {**(meta.get("virtual_receipts") or {}), event_id: fingerprint}
         note.metadata_ = meta
 
-    def confirm_virtual_read(self, name: str, bot: str, note_id: str, *, completed: bool = False,
-                             after_commit=None) -> bool:
-        from fastapi import HTTPException
-
-        try:
-            room, anchor = self.virtual_source(name, bot, lock=True)
-            if room is None or room.note != note_id:
-                if after_commit is None:
-                    self.db.rollback()
-                return False
-            if room.confirm_on_completion and not completed:
-                if after_commit is None:
-                    self.db.rollback()
-                return True
-            if virtual_rooms.touch(self.workspace_id, room, read=True) is None:
-                if after_commit is None:
-                    self.db.rollback()
-                return False
-        except HTTPException:
-            if after_commit is None:
-                self.db.rollback()
-            raise
+    def confirm_virtual_read(self, name: str, bot: str, note_id: str, *, after_commit,
+                             completed: bool = False) -> bool:
+        room, anchor = self.virtual_source(name, bot, lock=True)
+        if room is None or room.note != note_id:
+            return False
+        if room.confirm_on_completion and not completed:
+            return True
 
         reads = dict((anchor.metadata_ or {}).get(virtual_rooms.ASSISTANTS) or {})
         first_read = not reads[room.bot].get("delivered")
+        workspace = self.workspace_id
+        after_commit(lambda: virtual_rooms.touch_confirmed_read(workspace, name, bot, note_id))
         if first_read:
             reads[room.bot] = {"display_name": reads[room.bot]["display_name"], "delivered": True}
             anchor.metadata_ = {**(anchor.metadata_ or {}), virtual_rooms.ASSISTANTS: reads}
-        if after_commit is None:
-            self.db.commit()
-            if first_read:
-                virtual_rooms.publish_source(anchor)
-        elif first_read:
             event = virtual_rooms.snapshot(anchor)
-            after_commit(lambda: virtual_rooms.publish_snapshot(self.workspace_id, event))
+            after_commit(lambda: virtual_rooms.publish_snapshot(workspace, event))
         return True
 
     def read_virtual_history(self, scope: VirtualRoom, before: int = virtual_rooms.CONTEXT_BEFORE,

@@ -1,8 +1,11 @@
 """Reading conversations and keeping a participant's place in them."""
 
 from collections.abc import Callable
-from dataclasses import dataclass
-from typing import Protocol
+from dataclasses import dataclass, replace
+from typing import Protocol, TypeVar
+
+
+Result = TypeVar("Result")
 
 
 @dataclass(frozen=True)
@@ -64,6 +67,27 @@ class AssistantHistory:
 
 
 @dataclass(frozen=True)
+class AssistantTimeline:
+    after: str | None
+    before: str | None
+    sort: str
+    limit: int
+
+
+@dataclass(frozen=True)
+class AssistantTextPage:
+    offset: int
+
+
+@dataclass(frozen=True)
+class HistorySelection:
+    exclude_routing: bool = False
+    unrecalled: bool = False
+    participant_senders: bool = False
+    channel_history: bool = False
+
+
+@dataclass(frozen=True)
 class RoomHistory:
     room: str
     window: LatestHistory | SnapshotHistory | GuestHistory
@@ -100,7 +124,8 @@ class UnitOfWork(Protocol):
 
 
 class Messages(Protocol):
-    def page(self, request: Poll | RoomHistory | DirectHistory | AssistantHistory) -> Page: ...
+    def page(self, request: Poll | RoomHistory | DirectHistory,
+             selection: HistorySelection = HistorySelection()) -> Page: ...
 
     def save_read_marker(self, person: str, markers: dict[str, int | None]) -> tuple[dict, dict]: ...
 
@@ -109,11 +134,20 @@ class Inbox(Protocol):
     def after(self, agent: str, request: Poll) -> Page: ...
 
 
+class AssistantNotes(Protocol):
+    def read(self, request: AssistantHistory) -> Page: ...
+
+    def mark_delivered(self, room: str, note: str) -> bool: ...
+
+    def complete_read(self, room: str, agent: str, note: str) -> bool: ...
+
+
 class ConversationReads:
-    def __init__(self, work: UnitOfWork, messages: Messages, inbox: Inbox):
+    def __init__(self, work: UnitOfWork, messages: Messages, inbox: Inbox, notes: AssistantNotes):
         self.work = work
         self.messages = messages
         self.inbox = inbox
+        self.notes = notes
 
     def _run(self, operation, *args):
         self.work.open()
@@ -125,11 +159,50 @@ class ConversationReads:
             raise
         return result
 
-    def read_room(self, request: Poll | RoomHistory | AssistantHistory, *, may_read: bool) -> Page:
-        return self._run(self.messages.page, request) if may_read else Page([])
+    def read_room(self, request: Poll | RoomHistory | AssistantHistory, *,
+                  assistant_page: AssistantTimeline | AssistantTextPage = AssistantTextPage(0),
+                  present: Callable[[Page], Result] | None = None) -> Page | Result | None:
+        if isinstance(request, AssistantHistory):
+            return self._run(self._read_assistant_room, request, assistant_page, present)
+        if isinstance(request, Poll):
+            return self._run(self.messages.page, request)
+        return self._run(self.messages.page, request, self._history_selection(request.window))
+
+    def _read_assistant_room(self, request, window, present):
+        page = self.notes.read(request)
+        note = page.private_note
+        if note is None:
+            return None
+        if isinstance(window, AssistantTimeline):
+            start = next((i + 1 for i, row in enumerate(page.rows) if row.id == window.after), 0)
+            end = next((i for i, row in enumerate(page.rows) if row.id == window.before), len(page.rows))
+            rows = page.rows[start:end]
+            if window.sort == "desc":
+                rows.reverse()
+            page = replace(page, rows=rows[:window.limit], scanned_more=len(rows) > window.limit)
+            includes_note = any(row.id == note.id for row in page.rows)
+        else:
+            # The bot text page always starts with the note before its context.
+            includes_note = window.offset == 0
+        result = present(page) if present is not None else page
+        if includes_note and not self.notes.mark_delivered(request.room, note.id):
+            return None
+        return result
+
+    @staticmethod
+    def _history_selection(window):
+        if isinstance(window, GuestHistory):
+            return HistorySelection(channel_history=True)
+        return HistorySelection(exclude_routing=True, unrecalled=True,
+                                participant_senders=isinstance(window, SnapshotHistory))
 
     def read_dm(self, request: Poll | DirectHistory) -> Page:
-        return self._run(self.messages.page, request)
+        if isinstance(request, Poll):
+            return self._run(self.messages.page, request)
+        return self._run(self.messages.page, request, self._history_selection(request.window))
+
+    def complete_assistant_read(self, room: str, agent: str, note: str) -> bool:
+        return self._run(self.notes.complete_read, room, agent, note)
 
     def take_inbox(self, agent: str, request: Poll) -> Page:
         return self._run(self.inbox.after, agent, request)

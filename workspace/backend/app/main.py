@@ -24,6 +24,7 @@ from app.services.routine_backoff import ROUTINE_STUCK_MS
 # Registers the commit hooks that invalidate cached permission results; it must
 # load before any request can write permission rows.
 import app.services.permission_cache  # noqa: E402,F401
+from app.read_composition import bind_read_ports
 from app.routers import jam_setup
 from app.routers import glance
 from app.routers import shared_in_chat
@@ -512,6 +513,8 @@ async def lifespan(app: FastAPI):
         from app.browser import BrowserManager
         await BrowserManager.get().shutdown()
 
+
+bind_read_ports()
 
 app = FastAPI(
     title="OpenAgents Workspace",

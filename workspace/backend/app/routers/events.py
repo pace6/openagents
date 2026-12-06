@@ -25,12 +25,11 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from app import cache
-from app.boundary.conversations import event_payload
-from app.business.conversations import AssistantHistory, Poll
+from app.boundary.conversations import conversation_reads, event_payload
+from app.business.conversations import AssistantHistory, AssistantTimeline, Poll
 from app.database import SessionLocal, get_db
 from app.models import Channel, ChannelMember, EventRecord, Node, Workspace
 from app.pipeline_factory import pipeline
-from app.read_composition import conversation_reads
 from app.response import ResponseCode, json_response, success_response
 from app.routers.network import _verify_workspace_access, _workspace_filter
 from app.services import link_previews
@@ -950,22 +949,12 @@ def _poll_events_impl(
         if not viewer.agent_name or viewer.kind == "human" or _SCOPED_POLL.get() is not None:
             return json_response(ResponseCode.NOT_FOUND, "Room not found")
         room_name = room_target.removeprefix("channel/")
-        reads = conversation_reads(db, workspace_id, viewer=viewer, as_agent=True)
-        history = reads.read_room(AssistantHistory(room_name, CONTEXT_BEFORE, CONTEXT_AFTER), may_read=True)
-        if history.private_note is None:
+        with conversation_reads(db, workspace_id, viewer=viewer, as_agent=True) as reads:
+            page = reads.read_room(AssistantHistory(room_name, CONTEXT_BEFORE, CONTEXT_AFTER),
+                                   assistant_page=AssistantTimeline(after, before, sort, limit))
+        if page is None:
             return json_response(ResponseCode.NOT_FOUND, "Room not found")
-        rows, note = history.rows, history.private_note
-        start = next((i + 1 for i, row in enumerate(rows) if row.id == after), 0)
-        end = next((i for i, row in enumerate(rows) if row.id == before), len(rows))
-        rows = rows[start:end]
-        if sort == "desc":
-            rows.reverse()
-        page = rows[:limit]
-        if any(row.id == note.id for row in page) and not EventStore(db, workspace_id, Agent(viewer)).confirm_virtual_read(
-            room_name, viewer.agent_name, note.id,
-        ):
-            return json_response(ResponseCode.NOT_FOUND, "Room not found")
-        return success_response({"events": [event_payload(row) for row in page], "has_more": len(rows) > limit})
+        return success_response({"events": [event_payload(row) for row in page.rows], "has_more": page.scanned_more})
     hidden_targets = hidden_channel_targets(db, workspace_id, viewer) if viewer.is_human else set()
     if hidden_targets:
         if channel and f"channel/{channel}" in hidden_targets:
@@ -1088,13 +1077,13 @@ def _poll_events_impl(
             query = Poll(channel, target, conversation, member, after, before, sort, limit, type,
                          search, exclude_message_types, hidden_targets, dm_addresses)
             head = lambda: stream_head(db, workspace_id, type, channel, target)
-            reads = conversation_reads(db, workspace_id, viewer=viewer, head=head)
-            if target_agents:
-                page = reads.take_inbox(target_agents, query)
-            elif conversation:
-                page = reads.read_dm(query)
-            else:
-                page = reads.read_room(query, may_read=True)
+            with conversation_reads(db, workspace_id, viewer=viewer, head=head) as reads:
+                if target_agents:
+                    page = reads.take_inbox(target_agents, query)
+                elif conversation:
+                    page = reads.read_dm(query)
+                else:
+                    page = reads.read_room(query)
         else:
             store = EventStore(db, workspace_id, Agent(viewer) if viewer.kind == "agent" else Viewer(viewer))
             scope = PollScope(target, channel, conversation, member)

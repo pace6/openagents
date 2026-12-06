@@ -115,6 +115,18 @@ def touch(workspace_id: str, room: VirtualRoom, post: dict | None = None, *,
     return updated if room.expires > now and save(workspace_id, updated) else None
 
 
+def touch_confirmed_read(workspace_id: str, name: str, bot: str, note_id: str) -> None:
+    from app.database import SessionLocal
+    from app.services.event_store import EventStore, Service
+
+    # Use the same source lock as other room updates, and reload the Redis
+    # record under it so a delayed touch cannot overwrite a newer post.
+    with SessionLocal() as db:
+        room, _ = EventStore(db, workspace_id, Service()).virtual_source(name, bot, lock=True)
+        if room is not None and room.note == note_id:
+            touch(workspace_id, room, read=True)
+
+
 def finish_activity(db, workspace_id: str, room: VirtualRoom, post: dict | None = None, *,
                     answered: bool = False, close: bool = False) -> None:
     """Re-check the attempt before updating Redis after a durable write."""

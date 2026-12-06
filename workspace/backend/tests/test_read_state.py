@@ -127,10 +127,15 @@ def test_reading_clears_signals_up_to_the_marker_only(client, workspace, people,
     assert db.get(NotificationRecord, 'newer').is_read is False
 
 
-def test_change_is_published_for_the_readers_other_devices(client, workspace, people, db, published):
+def test_change_is_published_for_the_readers_other_devices(client, workspace, people, db, published, monkeypatch):
+    scheduled = []
+    monkeypatch.setattr("app.read_composition._effects.submit", scheduled.append)
     name = workspace['channel']['name']
     _mark(client, workspace, 'adam', {name: 300_000})
     _mark(client, workspace, 'adam', {name: 250_000})  # no change, no event
+    assert published == []
+    for effect in scheduled:
+        effect()
     assert len(published) == 1
     channel, event = published[0]
     assert channel == f"ws:{workspace['id']}:events"

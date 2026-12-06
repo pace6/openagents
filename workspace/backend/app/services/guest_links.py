@@ -51,7 +51,7 @@ from app.models import (
     WorkspaceMembership,
 )
 from app.naming import has_unsafe_chars, sanitize_inline
-from app.read_composition import conversation_reads
+from app.boundary.conversations import conversation_reads
 from app.services.event_store import (
     Channel as EventChannel,
     EventMatch,
@@ -601,9 +601,8 @@ def channel_messages(db: Session, workspace: Workspace, channel: Channel, after:
     if after and before:
         raise LinkError(400, "Use either 'after' or 'before', not both")
     try:
-        rows = conversation_reads(db, workspace.id).read_room(
-            RoomHistory(channel.name, GuestHistory(limit + 1, after, before)), may_read=True,
-        ).rows
+        with conversation_reads(db, workspace.id) as reads:
+            rows = reads.read_room(RoomHistory(channel.name, GuestHistory(limit + 1, after, before))).rows
     except UnknownHistoryCursor as exc:
         raise LinkError(400, str(exc)) from exc
     page = rows[:limit]
