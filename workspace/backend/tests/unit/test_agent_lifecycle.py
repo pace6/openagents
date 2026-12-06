@@ -1,32 +1,46 @@
 from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
 
 from app.business.agent_lifecycle import (
-    AgentConnection, AgentLifecycle, AgentLifecycleEvent, AgentLifecycleKind, AgentLifecycleRejected,
-    HostedRuntimeRemoval,
+    AgentConnection, AgentJoinFacts, AgentLifecycle, AgentLifecycleEvent, AgentLifecycleKind, AgentLifecycleRejected,
+    JoinRefusal, PresenceRefusal,
 )
 
 
 class MemoryWork:
     def __init__(self, trace):
         self.trace = trace
+        self.staged = False
+        self.marked = False
 
     def open(self):
         self.trace.append("open")
+        self.staged = self.marked = False
+
+    def write(self):
+        assert self.staged
+        self.marked = True
 
     def commit(self):
+        assert self.staged and self.marked
         self.trace.append("commit")
+
+    def commit_read(self):
+        assert not self.staged and not self.marked
+        self.trace.append("commit-read")
 
     def rollback(self):
         self.trace.append("rollback")
 
 
 class MemoryWorkspaces:
-    def __init__(self, trace):
-        self.trace = trace
+    def __init__(self, work):
+        self.work = work
+        self.trace = work.trace
         self.members = {}
         self.connections = {}
         self.legacy_connections = {}
@@ -37,46 +51,46 @@ class MemoryWorkspaces:
         self.events = []
         self.activity = None
 
-    def lock_agent_namespace(self):
+    def agent_join_facts(self, name, token, claimed_node):
         self.trace.append("lock")
+        member = self.find_agent(name)
+        if member and member.status == "removed":
+            return JoinRefusal.REMOVED_AGENT
+        connection = self.connections.get(token)
+        if connection is None and token == "shared":
+            legacy_id = member.node_id if member and member.node_id else claimed_node
+            if legacy_id:
+                try:
+                    connection = self.legacy_connections.get(str(UUID(str(legacy_id))))
+                except ValueError:
+                    return JoinRefusal.INVALID_LEGACY_CONNECTION
+        return AgentJoinFacts(member, connection, self.allow_unowned, datetime.now(timezone.utc))
 
     def find_agent(self, name):
         self.trace.append(("read", name))
         return self.members.get(name)
 
-    def name_in_use_by(self, _name):
+    def name_claimed_by(self, _name):
         return self.clash
-
-    def connection_for(self, token):
-        return self.connections.get(token)
-
-    def uses_shared_credential(self, token):
-        return token == "shared"
-
-    def find_legacy_connection(self, connection_id):
-        return self.legacy_connections.get(connection_id)
-
-    def allows_unowned_connection(self):
-        return self.allow_unowned
 
     def legacy_owner(self):
         return "owner@example.test"
 
-    def record_activity(self, at):
-        self.activity = at
-
-    def save_agent(self, agent):
+    def save_agent(self, agent, *, activity_at=None):
+        if activity_at is not None:
+            self.activity = activity_at
         self.trace.append(("save", agent.agent_name, agent.status))
+        self.work.staged = True
         self.members[agent.agent_name] = agent
 
     def save_agent_presence(self, agent):
         self.save_agent(agent)
 
-    def check_session(self, name, session):
+    def agent_for_presence(self, name, session):
         member = self.members.get(name)
         if member and member.session_id and session and session != member.session_id:
-            return "session_revoked"
-        return None
+            return PresenceRefusal.REVOKED_SESSION
+        return self.find_agent(name)
 
     def resolve_busy_room(self, name, agent):
         if name == "virtual":
@@ -85,10 +99,13 @@ class MemoryWorkspaces:
 
     def release_hosted_runtime(self, name):
         self.trace.append(("release", name))
-        return self.hosted.pop(name, None)
+        hosted = self.hosted.pop(name, None)
+        if hosted is not None:
+            self.work.staged = True
+        return hosted
 
-    def find_master_successor(self):
-        return next((agent for agent in self.members.values() if agent.status != "removed"), None)
+    def master_candidates(self):
+        return [agent for agent in self.members.values() if agent.status != "removed"]
 
     def reassign_master(self, removed, successor):
         self.trace.append(("rooms", removed, successor))
@@ -96,6 +113,7 @@ class MemoryWorkspaces:
 
     def append_lifecycle_event(self, event):
         self.trace.append(("event", event.type))
+        self.work.staged = True
         saved = replace(event, timestamp=45)
         self.events.append(saved)
         return saved
@@ -104,8 +122,13 @@ class MemoryWorkspaces:
 @pytest.fixture
 def ports():
     trace = []
-    store = MemoryWorkspaces(trace)
-    return AgentLifecycle(MemoryWork(trace), store, store), store, trace
+    work = MemoryWork(trace)
+    store = MemoryWorkspaces(work)
+    return AgentLifecycle(work, store, store, AmbiguousSuccessor), store, trace
+
+
+class AmbiguousSuccessor(Exception):
+    pass
 
 
 def change(kind, agent="helper", **details):
@@ -219,7 +242,7 @@ def test_stale_or_removed_agent_ping_never_updates_the_member_or_writes_an_event
         assert trace[-1] == "rollback"
     else:
         assert operation.record_agent_presence(event, rollback_revoked=False).metadata == {"session_error": "session_revoked"}
-        assert trace[-1] == "commit"
+        assert trace[-1] == "commit-read"
     assert (saved.status, saved.last_heartbeat) == (status, before)
     assert saved.presence_state == "working" and store.events == []
     assert not any(isinstance(step, tuple) and step[0] == "save" for step in trace)
@@ -258,7 +281,7 @@ def test_lifecycle_with_no_agent_name_keeps_the_legacy_noop_receipt(ports, kind)
             result = operation.record_agent_presence(event, rollback_revoked=False)
     assert result.payload == {"agent_name": None, "opaque": "legacy"}
     assert result.metadata == {}
-    assert trace[-1] == "commit"
+    assert trace[-1] == ("commit-read" if kind == AgentLifecycleKind.PING else "commit")
     assert store.events == ([] if kind == AgentLifecycleKind.PING else [result])
 
 
@@ -287,6 +310,19 @@ def test_remove_releases_runtime_and_reassigns_master_in_the_same_commit(ports, 
 def test_hosted_runtime_without_a_member_is_released_without_an_event(ports):
     operation, store, trace = ports
     store.hosted["orphan"] = "hosted-runtime"
-    assert operation.remove_agent(HostedRuntimeRemoval("orphan")) is None
+    operation.release_hosted_agent("orphan")
     assert trace == ["open", ("release", "orphan"), "commit"]
     assert store.events == []
+
+
+def test_multiple_master_candidates_refuse_to_select_or_publish_a_successor(ports):
+    operation, store, trace = ports
+    store.members["helper"] = member(role="master")
+    store.members["next-a"] = member(agent_name="next-a")
+    store.members["next-b"] = member(agent_name="next-b")
+    store.rooms["owned"] = "helper"
+    with pytest.raises(AmbiguousSuccessor):
+        operation.remove_agent(change(AgentLifecycleKind.REMOVE))
+    assert trace[-1] == "rollback"
+    assert store.rooms == {"owned": "helper"} and store.events == []
+    assert [store.members[name].role for name in ("next-a", "next-b")] == ["member", "member"]

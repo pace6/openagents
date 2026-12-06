@@ -6,6 +6,27 @@ from app.business.agent_lifecycle import AgentLifecycleKind
 from app.models import EventRecord, WorkspaceMember
 
 
+def test_agent_heartbeat_writes_through_the_shared_postgres_unit_of_work(db, workspace):
+    from app.business.agent_lifecycle import AgentLifecycle, AgentLifecycleEvent
+    from app.database import SessionLocal
+    from app.infrastructure.postgres.agent_lifecycle import PostgresAgentLifecycle
+    from app.infrastructure.postgres.conversations import PostgresUnitOfWork, open_read_scope
+    from app.infrastructure.postgres.rooms import PostgresRooms
+
+    network, agent = workspace["id"], "agent-alpha"
+    adapter = PostgresAgentLifecycle()
+    operation = AgentLifecycle(PostgresUnitOfWork(lambda _: None), adapter, PostgresRooms(), ValueError)
+    with open_read_scope(db, network):
+        change = AgentLifecycleEvent("heartbeat", network, AgentLifecycleKind.PING, f"openagents:{agent}", "core",
+                                     1, {"agent_name": agent, "presence_state": "working"}, {}, "channel")
+        operation.record_agent_presence(change, rollback_revoked=False)
+    with SessionLocal() as reader:
+        member = reader.get(WorkspaceMember, (network, agent))
+        assert member.presence_state == "working"
+        assert member.last_heartbeat is not None
+        assert reader.get(EventRecord, change.id) is None
+
+
 @pytest.mark.parametrize(("route", "kind", "status", "persisted"), [
     ("leave", "network.agent.leave", "offline", True),
     ("remove", "network.agent.remove", "removed", True),

@@ -17,20 +17,15 @@ DIRECT_ADAPTERS = (
     "app.infrastructure.postgres.conversations",
     "app.infrastructure.postgres.direct_messages",
 )
-ROOM_ADAPTERS = (
-    "app.infrastructure.postgres.room_messages",
-    "app.infrastructure.postgres.room_completion",
-    "app.infrastructure.postgres.deferred_routing",
-    "app.infrastructure.postgres.task_progress",
-    "app.infrastructure.room_delivery",
-)
 FORBIDDEN = ("app.boundary", "app.main", "app.routers", "app.pipeline_factory")
+IN_PROCESS_CLIENT = "Calls the HTTP Boundary in-process as a client, like a connector."
 STANDING_EDGES = {
-    ("app.services.yumi", "app.main"): "An agent runtime calls the HTTP Boundary as a client, like a connector.",
+    ("app.services.yumi", "app.main"): IN_PROCESS_CLIENT,
+    ("app.services.agent_hub", "app.routers.events"): IN_PROCESS_CLIENT,
+    ("app.services.agent_hub", "app.routers.network"): IN_PROCESS_CLIENT,
 }
 LEGACY_EDGES = {
-    ("app.services.agent_hub", "app.routers.events"): "Hub message and event entry, removed by the Hub boundary slice.",
-    ("app.services.agent_hub", "app.routers.network"): "Hub discovery entry, removed by the Hub boundary slice.",
+    ("app.browser_maintenance", "app.routers.network"): "Browser event recording, removed by #148 push 4.",
     ("app.services.thread_agent_requests", "app.routers.issues"): "Issue participation reads, removed by the Issues slice.",
     ("app.services.guest_links", "app.boundary.conversations"): "Guest chat reads, removed by the Sharing/Access slice.",
     ("app.services.guest_links", "app.routers.network"): "Guest workspace lookup and presence, removed by the Sharing/Access slice.",
@@ -114,7 +109,9 @@ def imported_modules(module, path):
                     yield node.lineno, candidate
 
 
-def forbidden_paths(root, exceptions):
+def forbidden_paths(root, exceptions, imports=None):
+    if imports is None:
+        imports = {}
     pending = deque([(root, ())])
     visited = set()
     violations = []
@@ -127,7 +124,9 @@ def forbidden_paths(root, exceptions):
         path = module_file(module)
         if path is None:
             continue
-        for line, imported in imported_modules(module, path):
+        if module not in imports:
+            imports[module] = list(imported_modules(module, path))
+        for line, imported in imports[module]:
             if imported != "app" and not imported.startswith("app."):
                 continue
             edge = f"{path.relative_to(BACKEND).as_posix()}:{line} -> {imported}"
@@ -145,18 +144,20 @@ def forbidden_paths(root, exceptions):
     return violations, used_exceptions
 
 
-def test_conversation_adapters_do_not_import_boundary_or_routers():
+def test_infrastructure_does_not_import_boundary_or_routers():
     exceptions = {**LEGACY_EDGES, **STANDING_EDGES}
     ordinary = [pair for pair in exceptions if not is_forbidden(pair[1])]
     assert not ordinary, f"Exceptions must end at a forbidden import: {ordinary}"
     violations = []
-    for root in (*DIRECT_ADAPTERS, *ROOM_ADAPTERS, "app.infrastructure.postgres.network_events"):
-        paths, _ = forbidden_paths(root, exceptions if root in ROOM_ADAPTERS else ())
+    strict = {*DIRECT_ADAPTERS, "app.infrastructure.postgres.network_events"}
+    imports = {}
+    for root, _ in sources_in("infrastructure"):
+        paths, _ = forbidden_paths(root, () if root in strict else exceptions, imports)
         violations.extend(paths)
     assert not violations, "\n\n".join("\n".join(path) for path in violations)
 
 
-def sources_in(package):
+def sources_in(package=""):
     location = BACKEND / "app" / package
     paths = location.rglob("*.py") if location.is_dir() else (location.with_suffix(".py"),)
     for path in paths:
@@ -173,16 +174,17 @@ def assert_listed(actual, exceptions):
 
 
 def direct_boundary_imports():
+    excluded = ("app.boundary", "app.routers", "app.main", "app.read_composition")
     return {
         (module, imported)
-        for package in ("services", "mods", "infrastructure")
-        for module, path in sources_in(package)
+        for module, path in sources_in()
+        if not any(module == prefix or module.startswith(prefix + ".") for prefix in excluded)
         for _, imported in imported_modules(module, path)
         if is_forbidden(imported)
     }
 
 
-def test_service_mod_and_adapter_boundary_imports_are_listed():
+def test_direct_boundary_imports_are_listed():
     assert_listed(direct_boundary_imports(), {**LEGACY_EDGES, **STANDING_EDGES})
 
 

@@ -27,7 +27,7 @@ from sqlalchemy.orm import Session
 
 from app import naming
 from app.access import resolve_current_user
-from app.boundary.agent_lifecycle import emit_agent_lifecycle, remove_hosted_runtime
+from app.boundary.agent_lifecycle import emit_agent_lifecycle, release_hosted_agent
 from app.database import get_db
 from app.models import HostedAgent, Node, WorkspaceMember
 from app.response import ResponseCode, json_response, success_response
@@ -444,6 +444,6 @@ def remove_hosted_agent(
             workspace, db, token=workspace.password_hash,
         )
     else:
-        remove_hosted_runtime(db, workspace.id, agent_name)
+        release_hosted_agent(db, workspace.id, agent_name)
     hosting.schedule_termination(hosted.id)
     return success_response({"agentName": agent_name, "status": "removed"})

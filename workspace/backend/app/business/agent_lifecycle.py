@@ -7,11 +7,12 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Protocol
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 from app.business.agent_names import ALLOWED_ROLES, agent_name_problem
 from app.business.conversations import UnitOfWork
 from app.business.direct_messages import SESSION_REVOKED
+from app.business.rooms import Rooms
 
 
 logger = logging.getLogger(__name__)
@@ -42,11 +43,6 @@ class AgentLifecycleEvent:
 
 
 @dataclass(frozen=True)
-class HostedRuntimeRemoval:
-    agent: str
-
-
-@dataclass(frozen=True)
 class AgentConnection:
     id: str
     owner_email: str | None
@@ -68,6 +64,23 @@ class AgentMembership(Protocol):
     presence_state: str | None
     busy_channels: list[str] | None
     queue_depth: int | None
+
+
+@dataclass(frozen=True)
+class AgentJoinFacts:
+    member: AgentMembership | None
+    connection: AgentConnection | None
+    allows_unowned_connection: bool
+    at: datetime
+
+
+class JoinRefusal(StrEnum):
+    REMOVED_AGENT = "agent_removed"
+    INVALID_LEGACY_CONNECTION = "invalid_connection"
+
+
+class PresenceRefusal(StrEnum):
+    REVOKED_SESSION = "session_revoked"
 
 
 @dataclass
@@ -95,41 +108,28 @@ class AgentLifecycleRejected(Exception):
 
 
 class Workspaces(Protocol):
-    def lock_agent_namespace(self) -> None: ...
+    def agent_join_facts(self, name: str, token: str | None, claimed_node: object
+                         ) -> AgentJoinFacts | JoinRefusal: ...
 
     def find_agent(self, name: str) -> AgentMembership | None: ...
 
-    def name_in_use_by(self, name: str) -> str | None: ...
+    def name_claimed_by(self, name: str) -> str | None: ...
 
-    def connection_for(self, token: str | None) -> AgentConnection | None: ...
-
-    def uses_shared_credential(self, token: str | None) -> bool: ...
-
-    def find_legacy_connection(self, connection_id: str) -> AgentConnection | None: ...
-
-    def allows_unowned_connection(self) -> bool: ...
+    def agent_for_presence(self, name: str, session: str | None) -> AgentMembership | PresenceRefusal | None: ...
 
     def legacy_owner(self) -> str | None: ...
 
-    def record_activity(self, at: datetime) -> None: ...
-
-    def save_agent(self, agent: AgentMembership | ConnectedAgent) -> None: ...
+    def save_agent(self, agent: AgentMembership | ConnectedAgent, *, activity_at: datetime | None = None) -> None: ...
 
     def save_agent_presence(self, agent: AgentMembership) -> None: ...
-
-    def check_session(self, name: str, session: str | None) -> str | None: ...
 
     def resolve_busy_room(self, name: str, agent: str) -> str | None: ...
 
     def release_hosted_runtime(self, agent: str) -> str | None: ...
 
-    def find_master_successor(self) -> AgentMembership | None: ...
+    def master_candidates(self) -> list[AgentMembership]: ...
 
     def append_lifecycle_event(self, event: AgentLifecycleEvent) -> AgentLifecycleEvent: ...
-
-
-class RoomMasters(Protocol):
-    def reassign_master(self, removed: str, successor: str | None) -> None: ...
 
 
 class AgentLifecyclePort(Protocol):
@@ -140,8 +140,9 @@ class AgentLifecyclePort(Protocol):
 
     def record_agent_presence(self, event: AgentLifecycleEvent, *, rollback_revoked: bool) -> AgentLifecycleEvent: ...
 
-    def remove_agent(self, request: AgentLifecycleEvent | HostedRuntimeRemoval, *, rollback_revoked: bool = False
-                     ) -> AgentLifecycleEvent | None: ...
+    def remove_agent(self, event: AgentLifecycleEvent, *, rollback_revoked: bool = False) -> AgentLifecycleEvent: ...
+
+    def release_hosted_agent(self, agent: str) -> None: ...
 
 
 def apply_presence_detail(member: AgentMembership, payload: dict, resolve_room: Callable[[str, str], str | None]) -> None:
@@ -184,26 +185,34 @@ def apply_presence_detail(member: AgentMembership, payload: dict, resolve_room: 
 
 
 class AgentLifecycle:
-    def __init__(self, work: UnitOfWork, workspaces: Workspaces, rooms: RoomMasters):
+    def __init__(self, work: UnitOfWork, workspaces: Workspaces, rooms: Rooms,
+                 ambiguous_successor: Callable[[], Exception]):
         self.work = work
         self.workspaces = workspaces
         self.rooms = rooms
+        self.ambiguous_successor = ambiguous_successor
 
     @contextmanager
     def _transaction(self):
         self.work.open()
         try:
             yield
-            self.work.commit()
         except Exception:
             self.work.rollback()
             raise
 
-    def _finish_event(self, event: AgentLifecycleEvent, rollback_revoked: bool) -> AgentLifecycleEvent:
-        if event.type != AgentLifecycleKind.PING:
+    def _finish_event(self, event: AgentLifecycleEvent, rollback_revoked: bool, *,
+                      presence_saved: bool = False) -> AgentLifecycleEvent:
+        saved = event.type != AgentLifecycleKind.PING
+        if saved:
             event = self.workspaces.append_lifecycle_event(event)
+            self.work.write()
         if rollback_revoked and event.metadata.get("session_error") == "session_revoked":
             raise AgentLifecycleRejected("session_revoked", SESSION_REVOKED)
+        if saved or presence_saved:
+            self.work.commit()
+        else:
+            self.work.commit_read()
         return event
 
     def connect_agent(self, event: AgentLifecycleEvent, token: str | None, *, rollback_revoked: bool
@@ -217,15 +226,12 @@ class AgentLifecycle:
             if problem := agent_name_problem(name):
                 raise AgentLifecycleRejected("invalid_agent_name", f"Invalid agent name: {problem}")
 
-            self.workspaces.lock_agent_namespace()
-            member = self.workspaces.find_agent(name)
-            if member and member.status == "removed":
-                raise AgentLifecycleRejected("agent_removed")
-
-            now = datetime.now(timezone.utc)
-            connection = self._join_connection(token, member, payload.get("node_id"))
+            facts = self.workspaces.agent_join_facts(name, token, payload.get("node_id"))
+            if isinstance(facts, JoinRefusal):
+                raise AgentLifecycleRejected(facts.value)
+            member, connection, now = facts.member, facts.connection, facts.at
             node_id = connection.id if connection else None
-            if connection and not connection.owner_email and not self.workspaces.allows_unowned_connection():
+            if connection and not connection.owner_email and not facts.allows_unowned_connection:
                 raise AgentLifecycleRejected("connection_owner_required")
             if member and member.node_id and member.node_id != node_id:
                 raise AgentLifecycleRejected("agent_connection_mismatch")
@@ -240,7 +246,7 @@ class AgentLifecycle:
             if member:
                 self._reconnect(member, connection, agent_type, host, directory, capabilities, session, now)
             else:
-                clash = self.workspaces.name_in_use_by(name)
+                clash = self.workspaces.name_claimed_by(name)
                 if clash:
                     raise AgentLifecycleRejected("display_name_conflict",
                         f"Agent name '{name}' conflicts with the display name of member '{clash}'")
@@ -254,22 +260,10 @@ class AgentLifecycle:
                     server_host=host, working_dir=directory,
                 )
 
-            self.workspaces.record_activity(now)
-            self.workspaces.save_agent(member)
+            self.workspaces.save_agent(member, activity_at=now)
+            self.work.write()
             event.metadata.update(role=member.role, network_id=event.network_id, session_id=session)
             return self._finish_event(event, rollback_revoked)
-
-    def _join_connection(self, token, member, claimed_node):
-        connection = self.workspaces.connection_for(token)
-        if connection is None and self.workspaces.uses_shared_credential(token):
-            legacy_id = member.node_id if member and member.node_id else claimed_node
-            if legacy_id:
-                try:
-                    legacy_id = str(UUID(str(legacy_id)))
-                except (ValueError, TypeError, AttributeError) as exc:
-                    raise AgentLifecycleRejected("invalid_connection") from exc
-                connection = self.workspaces.find_legacy_connection(legacy_id)
-        return connection
 
     def _reconnect(self, member, connection, agent_type, host, directory, capabilities, session, now):
         prior_session = member.session_id
@@ -300,49 +294,58 @@ class AgentLifecycle:
             if member:
                 member.status = "offline"
                 self.workspaces.save_agent(member)
+                self.work.write()
             return self._finish_event(event, rollback_revoked)
 
     def record_agent_presence(self, event: AgentLifecycleEvent, *, rollback_revoked: bool) -> AgentLifecycleEvent:
         with self._transaction():
             payload = event.payload or {}
             name = payload.get("agent_name")
-            if name:
-                revoked = self.workspaces.check_session(name, payload.get("session_id")) == "session_revoked"
-                member = None if revoked else self.workspaces.find_agent(name)
-                if revoked or (member and member.status == "removed"):
-                    event.metadata["session_error"] = "session_revoked"
-                    logger.info("Rejected heartbeat for %s in %s (session revoked)", name, event.network_id)
-                elif member:
-                    member.status = "online"
-                    member.last_heartbeat = datetime.now(timezone.utc)
-                    apply_presence_detail(member, payload, self.workspaces.resolve_busy_room)
-                    self.workspaces.save_agent_presence(member)
+            target = self.workspaces.agent_for_presence(name, payload.get("session_id")) if name else None
+            if target is PresenceRefusal.REVOKED_SESSION or (target and target.status == "removed"):
+                event.metadata["session_error"] = "session_revoked"
+                logger.info("Rejected heartbeat for %s in %s (session revoked)", name, event.network_id)
+            elif target:
+                target.status = "online"
+                target.last_heartbeat = datetime.now(timezone.utc)
+                apply_presence_detail(target, payload, self.workspaces.resolve_busy_room)
+                self.workspaces.save_agent_presence(target)
+                self.work.write()
+                return self._finish_event(event, rollback_revoked, presence_saved=True)
             return self._finish_event(event, rollback_revoked)
 
-    def remove_agent(self, request: AgentLifecycleEvent | HostedRuntimeRemoval, *, rollback_revoked: bool = False
-                     ) -> AgentLifecycleEvent | None:
+    def remove_agent(self, event: AgentLifecycleEvent, *, rollback_revoked: bool = False) -> AgentLifecycleEvent:
         with self._transaction():
-            if isinstance(request, HostedRuntimeRemoval):
-                self.workspaces.release_hosted_runtime(request.agent)
-                return None
-            name = (request.payload or {}).get("agent_name")
+            name = (event.payload or {}).get("agent_name")
             member = self.workspaces.find_agent(name) if name else None
             if member:
-                self._remove_member(request, name, member)
+                self._remove_member(event, name, member)
             elif not name:
                 logger.warning("agent.remove missing agent_name in payload")
-            return self._finish_event(request, rollback_revoked)
+            return self._finish_event(event, rollback_revoked)
+
+    def release_hosted_agent(self, agent: str) -> None:
+        with self._transaction():
+            if self.workspaces.release_hosted_runtime(agent) is None:
+                self.work.commit_read()
+                return
+            self.work.write()
+            self.work.commit()
 
     def _remove_member(self, event, name, member):
         if member.agent_type == "cloud:openagents":
             raise AgentLifecycleRejected("built_in_agent", BUILT_IN_REMOVAL)
         member.status = "removed"
         self.workspaces.save_agent(member)
+        self.work.write()
 
         if hosted_id := self.workspaces.release_hosted_runtime(name):
             event.metadata["hosted_agent_id"] = hosted_id
-        successor = self.workspaces.find_master_successor() if member.role == "master" else None
-        if successor:
+        candidates = self.workspaces.master_candidates() if member.role == "master" else []
+        if len(candidates) > 1:
+            raise self.ambiguous_successor()
+        successor = candidates[0] if candidates else None
+        if successor is not None:
             successor.role = "master"
             self.workspaces.save_agent(successor)
 

@@ -7,6 +7,8 @@ from contextlib import contextmanager
 from functools import partial
 from inspect import iscoroutinefunction
 
+from sqlalchemy.exc import MultipleResultsFound
+
 from app.boundary.agent_lifecycle import bind_agent_lifecycle
 from app.boundary.conversations import (
     bind_conversation_reads, bind_deferred_routing, bind_direct_messages,
@@ -36,6 +38,7 @@ from app.infrastructure.postgres.deferred_routing import PostgresDeferredRouting
 from app.infrastructure.postgres.network_events import PostgresAgentCommands, PostgresNetworkEvents
 from app.infrastructure.postgres.room_completion import PostgresRoomCompletion
 from app.infrastructure.postgres.room_messages import PostgresRoomPosting, open_room_post_scope
+from app.infrastructure.postgres.rooms import PostgresRooms
 from app.infrastructure.postgres.task_progress import PostgresTaskProgress
 from app.infrastructure.room_delivery import RoomDelivery
 from app.services import completion_routing
@@ -102,8 +105,9 @@ def bind_read_ports():
 
     work = PostgresUnitOfWork(schedule_effects)
     lifecycle = PostgresAgentLifecycle()
+    ambiguous_successor = partial(MultipleResultsFound, "Multiple rows were found when one or none was required")
     bind_agent_lifecycle(
-        AgentLifecycle(PostgresUnitOfWork(schedule_effects, commit_read_only=True), lifecycle, lifecycle),
+        AgentLifecycle(work, lifecycle, PostgresRooms(), ambiguous_successor),
         open_read_scope,
     )
     commands = PostgresAgentCommands(work)

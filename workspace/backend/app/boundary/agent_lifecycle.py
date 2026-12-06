@@ -6,7 +6,7 @@ from fastapi import HTTPException
 from openagents.core.onm_mods import EventRejected, PipelineContext
 
 from app.business.agent_lifecycle import (
-    AgentLifecycleEvent, AgentLifecycleKind, AgentLifecyclePort, AgentLifecycleRejected, HostedRuntimeRemoval,
+    AgentLifecycleEvent, AgentLifecycleKind, AgentLifecyclePort, AgentLifecycleRejected,
 )
 from app.mods.auth import AuthMod
 
@@ -55,6 +55,6 @@ def emit_agent_lifecycle(event, workspace, db, *, token):
         return None
 
 
-def remove_hosted_runtime(db, workspace_id, agent):
+def release_hosted_agent(db, workspace_id, agent):
     with _open_scope(db, workspace_id):
-        _lifecycle.remove_agent(HostedRuntimeRemoval(agent))
+        _lifecycle.release_hosted_agent(agent)

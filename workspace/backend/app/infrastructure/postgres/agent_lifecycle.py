@@ -1,13 +1,16 @@
 """Persist Workspace membership and the corresponding lifecycle events."""
 
+from datetime import datetime, timezone
+from uuid import UUID
+
 from sqlalchemy import select
 
 from app import naming
 from app.access import resolve_machine_token
-from app.business.agent_lifecycle import AgentConnection, ConnectedAgent
+from app.business.agent_lifecycle import AgentConnection, AgentJoinFacts, ConnectedAgent, JoinRefusal, PresenceRefusal
 from app.infrastructure.postgres.conversations import _scope_state
 from app.infrastructure.postgres.network_events import _append_event
-from app.models import Channel, Node, Workspace, WorkspaceMember
+from app.models import Node, Workspace, WorkspaceMember
 from app.services import hosted_agents
 from app.services.agent_sessions import validate_session
 from app.services.legacy_ownership import workspace_owner_email
@@ -15,9 +18,31 @@ from app.services.virtual_rooms import presence_room
 
 
 class PostgresAgentLifecycle:
-    def lock_agent_namespace(self):
+    def agent_join_facts(self, name, token, claimed_node):
         store = _scope_state.get().store
         naming.lock_member_namespace(store.db, store.workspace_id)
+        member = self.find_agent(name)
+        if member and member.status == "removed":
+            return JoinRefusal.REMOVED_AGENT
+
+        now = datetime.now(timezone.utc)
+        workspace = store.db.get(Workspace, store.workspace_id)
+        _, node = resolve_machine_token(store.db, token)
+        if node is None and token and token == workspace.password_hash:
+            # Old connectors can claim only a migrated connection in this Workspace.
+            legacy_id = member.node_id if member and member.node_id else claimed_node
+            if legacy_id:
+                try:
+                    legacy_id = str(UUID(str(legacy_id)))
+                except (ValueError, TypeError, AttributeError):
+                    return JoinRefusal.INVALID_LEGACY_CONNECTION
+                node = store.db.execute(select(Node).where(
+                    Node.id == legacy_id,
+                    Node.workspace_id == store.workspace_id,
+                    Node.legacy_workspace_token.is_(True),
+                )).scalar_one_or_none()
+        connection = AgentConnection(str(node.id), node.owner_email) if node else None
+        return AgentJoinFacts(member, connection, workspace.legacy_machine_access, now)
 
     def find_agent(self, name):
         store = _scope_state.get().store
@@ -26,42 +51,18 @@ class PostgresAgentLifecycle:
             WorkspaceMember.agent_name == name,
         )).scalar_one_or_none()
 
-    def name_in_use_by(self, name):
+    def name_claimed_by(self, name):
         store = _scope_state.get().store
         return naming.find_alias_clash(store.db, store.workspace_id, name, exclude_agent=name)
-
-    def connection_for(self, token):
-        store = _scope_state.get().store
-        _, node = resolve_machine_token(store.db, token)
-        return AgentConnection(str(node.id), node.owner_email) if node else None
-
-    def uses_shared_credential(self, token):
-        store = _scope_state.get().store
-        return bool(token and token == store.db.get(Workspace, store.workspace_id).password_hash)
-
-    def find_legacy_connection(self, connection_id):
-        store = _scope_state.get().store
-        node = store.db.execute(select(Node).where(
-            Node.id == connection_id,
-            Node.workspace_id == store.workspace_id,
-            Node.legacy_workspace_token.is_(True),
-        )).scalar_one_or_none()
-        return AgentConnection(str(node.id), node.owner_email) if node else None
-
-    def allows_unowned_connection(self):
-        store = _scope_state.get().store
-        return store.db.get(Workspace, store.workspace_id).legacy_machine_access
 
     def legacy_owner(self):
         store = _scope_state.get().store
         return workspace_owner_email(store.db, store.db.get(Workspace, store.workspace_id))
 
-    def record_activity(self, at):
+    def save_agent(self, agent, *, activity_at=None):
         store = _scope_state.get().store
-        store.db.get(Workspace, store.workspace_id).last_activity_at = at
-
-    def save_agent(self, agent):
-        store = _scope_state.get().store
+        if activity_at is not None:
+            store.db.get(Workspace, store.workspace_id).last_activity_at = activity_at
         if isinstance(agent, ConnectedAgent):
             store.db.add(WorkspaceMember(workspace_id=store.workspace_id, **vars(agent)))
         store.db.flush()
@@ -69,9 +70,11 @@ class PostgresAgentLifecycle:
     def save_agent_presence(self, agent):
         self.save_agent(agent)
 
-    def check_session(self, name, session):
+    def agent_for_presence(self, name, session):
         store = _scope_state.get().store
-        return validate_session(store.db, store.workspace_id, name, session)
+        if validate_session(store.db, store.workspace_id, name, session) == "session_revoked":
+            return PresenceRefusal.REVOKED_SESSION
+        return self.find_agent(name)
 
     def resolve_busy_room(self, name, agent):
         return presence_room(_scope_state.get().store.workspace_id, name, agent)
@@ -81,23 +84,12 @@ class PostgresAgentLifecycle:
         hosted = hosted_agents.release(store.db, store.workspace_id, agent)
         return hosted.id if hosted is not None else None
 
-    def find_master_successor(self):
+    def master_candidates(self):
         store = _scope_state.get().store
-        # Preserve the legacy failure when more than one candidate is eligible.
         return store.db.execute(select(WorkspaceMember).where(
             WorkspaceMember.workspace_id == store.workspace_id,
             WorkspaceMember.status != "removed",
-        ).order_by(WorkspaceMember.joined_at.asc())).scalar_one_or_none()
-
-    def reassign_master(self, removed, successor):
-        store = _scope_state.get().store
-        rooms = store.db.execute(select(Channel).where(
-            Channel.workspace_id == store.workspace_id,
-            Channel.master_agent == removed,
-        )).scalars().all()
-        for room in rooms:
-            room.master_agent = successor
-        store.db.flush()
+        ).order_by(WorkspaceMember.joined_at.asc())).scalars().all()
 
     def append_lifecycle_event(self, event):
         return _append_event(event)
