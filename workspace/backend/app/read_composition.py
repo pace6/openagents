@@ -2,7 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 
-from app.boundary.conversations import bind_conversation_reads, bind_direct_messages
+from app.boundary.conversations import bind_conversation_reads, bind_direct_messages, bind_legacy_message_writes
 from app.business.conversations import ConversationReads
 from app.business.direct_messages import DirectMessages
 from app.infrastructure.direct_message_effects import HostedDirectMessageEffects, HttpDirectMessageEffects
@@ -26,6 +26,7 @@ def bind_read_ports():
         ConversationReads(work, messages, PostgresInbox(work), PostgresAssistantNotes(work)),
         open_read_scope,
     )
+    bind_legacy_message_writes(work, messages)
     context = PostgresDirectMessageContext()
     http = HttpDirectMessageEffects()
     hosted = HostedDirectMessageEffects()

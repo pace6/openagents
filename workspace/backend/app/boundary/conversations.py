@@ -1,26 +1,34 @@
 """Translate conversation-read results to the existing event response shape."""
 
 import json
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from functools import partial
 
 from app import cache
-from app.business.conversations import Message
+from app.business.conversations import ConversationReadPort, Message
+from app.business.direct_messages import DirectMessagePort
 from app.services.virtual_rooms import public_metadata
 
 
-_binding = None
-_direct_posts = None
+_binding: tuple[ConversationReadPort, Callable[..., AbstractContextManager]]
+_direct_posts: tuple[DirectMessagePort, DirectMessagePort]
+_legacy_writes = None
 
 
-def bind_conversation_reads(operations, open_scope):
+def bind_conversation_reads(operations: ConversationReadPort, open_scope: Callable[..., AbstractContextManager]):
     global _binding
     _binding = (operations, open_scope)
 
 
-def bind_direct_messages(rest, hosted):
+def bind_direct_messages(rest: DirectMessagePort, hosted: DirectMessagePort):
     global _direct_posts
     _direct_posts = (rest, hosted)
+
+
+def bind_legacy_message_writes(work, messages):
+    global _legacy_writes
+    _legacy_writes = (work, messages)
 
 
 async def post_direct_event(event, context, *, key=None, item=None, hosted=False, schedule=None):
@@ -43,7 +51,7 @@ async def post_direct_event(event, context, *, key=None, item=None, hosted=False
 
 
 @contextmanager
-def conversation_reads(session, workspace_id, **scope):
+def conversation_reads(session, workspace_id, **scope) -> Iterator[ConversationReadPort]:
     operations, open_scope = _binding
     with open_scope(session, workspace_id, **scope):
         yield operations
@@ -51,9 +59,9 @@ def conversation_reads(session, workspace_id, **scope):
 
 @contextmanager
 def conversation_writes(session, workspace_id, **scope):
-    operations, open_scope = _binding
+    _, open_scope = _binding
     with open_scope(session, workspace_id, **scope):
-        yield operations.work, operations.messages
+        yield _legacy_writes
 
 
 def publish_notices(workspace_id, notices):

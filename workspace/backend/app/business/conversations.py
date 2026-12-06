@@ -150,6 +150,20 @@ class AssistantNotes(Protocol):
     def complete_read(self, room: str, agent: str, note: str) -> bool: ...
 
 
+class ConversationReadPort(Protocol):
+    def read_room(self, request: Poll | RoomHistory | AssistantHistory, *,
+                  assistant_page: AssistantTimeline | AssistantTextPage = AssistantTextPage(0),
+                  present: Callable[[Page], Result] | None = None) -> Page | Result | None: ...
+
+    def read_dm(self, request: Poll | DirectHistory) -> Page: ...
+
+    def complete_assistant_read(self, room: str, agent: str, note: str) -> bool: ...
+
+    def take_inbox(self, agent: str, request: Poll) -> Page: ...
+
+    def mark_read(self, person: str, markers: dict[str, int | None]) -> tuple[dict, dict]: ...
+
+
 class ConversationReads:
     def __init__(self, work: UnitOfWork, messages: Messages, inbox: Inbox, notes: AssistantNotes):
         self.work = work

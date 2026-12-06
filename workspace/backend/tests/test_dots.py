@@ -252,8 +252,7 @@ def test_a_mention_is_an_event_the_dot_answers_through_its_tools(client, workspa
     assert (reply.metadata_ or {}).get("in_reply_to") == event["id"]
 
 
-def test_signed_dot_reply_in_a_dm_uses_answer(client, workspace, chatgpt, db, monkeypatch):
-    from app.business.direct_messages import DirectMessages
+def test_signed_dot_reply_in_a_dm_saves_a_correlated_answer(client, workspace, chatgpt, db, monkeypatch):
     from app.pipeline_factory import pipeline
 
     _add_dot(client, workspace)
@@ -267,16 +266,8 @@ def test_signed_dot_reply_in_a_dm_uses_answer(client, workspace, chatgpt, db, mo
     async def unexpected_pipeline(*args):
         pytest.fail("signed DM reply reached the legacy pipeline")
 
-    answers = []
-    answer = DirectMessages.answer
-
-    async def record(self, item, message, key=None):
-        answers.append(item)
-        return await answer(self, item, message, key)
-
     monkeypatch.setattr(grok, "_wait_for_wake", acknowledged)
     monkeypatch.setattr(pipeline, "process", unexpected_pipeline)
-    monkeypatch.setattr(DirectMessages, "answer", record)
     asyncio.run(dots.invoke_dots_agent(db, workspace["id"], event, _cfg(db), 0))
     reference = chatgpt.events[-1]["data"]["reference"]
 
@@ -288,7 +279,39 @@ def test_signed_dot_reply_in_a_dm_uses_answer(client, workspace, chatgpt, db, mo
     assert reply.visibility == "direct"
     assert reply.payload["content"] == "Private answer."
     assert reply.metadata_["in_reply_to"] == event["id"]
-    assert answers == [event["id"]]
+
+
+def test_signed_dot_thread_read_translates_the_dm_port_page(client, workspace, chatgpt, db, monkeypatch):
+    from app.boundary import conversations
+    from app.business.conversations import DirectHistory, Message, Page
+
+    _add_dot(client, workspace)
+    key = _key(_setup(client, workspace))
+    _subscribe(client, key)
+    event = _trigger(db, workspace, content="Private question", target="openagents:dot")
+
+    async def acknowledged(*args):
+        return True
+
+    monkeypatch.setattr(grok, "_wait_for_wake", acknowledged)
+    asyncio.run(dots.invoke_dots_agent(db, workspace["id"], event, _cfg(db), 0))
+    reference = chatgpt.events[-1]["data"]["reference"]
+    calls = []
+
+    class ReadPort:
+        def read_dm(self, request):
+            calls.append(request)
+            return Page([Message("from-read-port", workspace["id"], "workspace.message.posted", HUMAN,
+                                 "openagents:dot", 123, {"content": "Context from the driving port"}, {}, "direct")])
+
+    _, open_scope = conversations._binding
+    monkeypatch.setattr(conversations, "_binding", (ReadPort(), open_scope))
+    result = _call(client, key, "workspace_read_thread", {"reference": reference})
+    assert result["isError"] is False
+    assert "Context from the driving port" in result["content"][0]["text"]
+    (request,) = calls
+    assert isinstance(request, DirectHistory)
+    assert (request.sender, request.recipient, request.window.exclude_message) == (HUMAN, "openagents:dot", event["id"])
 
 
 def test_a_dot_that_read_the_message_and_posted_nothing_chose_not_to_answer(client, workspace, chatgpt, db, monkeypatch):

@@ -83,6 +83,12 @@ class DirectNotifications(Protocol):
     def notify(self, message: Message) -> None: ...
 
 
+class DirectMessagePort(Protocol):
+    async def send_message(self, message: Message, key: str | None = None) -> Message: ...
+
+    async def answer(self, item: str, reply: Message, key: str | None = None) -> Message: ...
+
+
 class DirectMessages:
     def __init__(self, work: UnitOfWork, messages: DirectMessageStore, context: DirectMessageContext,
                  delivery: DirectDelivery, notifications: DirectNotifications, *, hosted: bool = False):

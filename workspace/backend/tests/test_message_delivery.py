@@ -1,5 +1,6 @@
 """Final-answer retry receipts must not route or notify twice."""
 import asyncio
+from dataclasses import replace
 import json
 import uuid
 import pytest
@@ -230,21 +231,20 @@ def test_dm_notification_is_written_once_by_the_correct_delivery_path(client, wo
 def test_connector_dm_uses_driving_port_and_only_answers_a_completion(
     client, workspace, monkeypatch, status, operation,
 ):
-    from app.business.direct_messages import DirectMessages
-    from app.pipeline_factory import pipeline
+    from app.boundary import conversations
 
-    async def unexpected_pipeline(*args):
-        pytest.fail("connector DM reached the legacy pipeline")
-
-    monkeypatch.setattr(pipeline, "process", unexpected_pipeline)
     calls = []
-    original = getattr(DirectMessages, operation)
 
-    async def call(self, *args, **kwargs):
-        calls.append(args)
-        return await original(self, *args, **kwargs)
+    class DirectPostPort:
+        async def send_message(self, message, key):
+            calls.append(("send_message", None, message, key))
+            return replace(message, id="from-port", timestamp=999)
 
-    monkeypatch.setattr(DirectMessages, operation, call)
+        async def answer(self, item, reply, key):
+            calls.append(("answer", item, reply, key))
+            return replace(reply, id="from-port", timestamp=999)
+
+    monkeypatch.setattr(conversations, "_direct_posts", (DirectPostPort(), DirectPostPort()))
     parent = str(uuid.uuid4())
     metadata = {"in_reply_to": parent}
     if status:
@@ -254,10 +254,44 @@ def test_connector_dm_uses_driving_port_and_only_answers_a_completion(
 
     response = client.post("/v1/events", json=body, headers=headers)
     assert response.status_code == 200, response.text
-    assert response.json()["data"]["metadata"]["in_reply_to"] == parent
-    assert len(calls) == 1
-    if status:
-        assert calls[0][0] == parent
+    actual = response.json()["data"]
+    assert actual == {"id": "from-port", "type": body["type"], "source": body["source"],
+                      "target": body["target"], "payload": body["payload"], "metadata": metadata,
+                      "timestamp": 999}
+    (called, item, request, key), = calls
+    assert called == operation and item == (parent if status else None)
+    assert request.network_id == workspace["id"] and request.visibility == "direct"
+    assert request.payload == body["payload"] and request.metadata == metadata
+    assert key == body["idempotency_key"]
+
+
+def test_dm_poll_uses_the_read_driving_port_and_returns_its_page(client, workspace, monkeypatch):
+    from app.boundary import conversations
+    from app.business.conversations import Message, Page, Poll
+
+    pair = "human:sender@example.test,openagents:agent-alpha"
+    expected = Message("from-read-port", workspace["id"], "workspace.message.posted",
+                       "human:sender@example.test", "openagents:agent-alpha", 123,
+                       {"content": "from reader"}, {}, "direct")
+    calls = []
+
+    class ReadPort:
+        def read_dm(self, request):
+            calls.append(request)
+            return Page([expected])
+
+    _, open_scope = conversations._binding
+    monkeypatch.setattr(conversations, "_binding", (ReadPort(), open_scope))
+    response = client.get("/v1/events", params={"network": workspace["id"], "conversation": pair, "limit": 7},
+                          headers={"X-Workspace-Token": workspace["token"]})
+    assert response.status_code == 200, response.text
+    (request,) = calls
+    assert isinstance(request, Poll) and request.conversation == pair and request.limit == 7
+    assert response.json()["data"] == {
+        "events": [{"id": expected.id, "type": expected.type, "source": expected.source, "target": expected.target,
+                    "payload": expected.payload, "metadata": {}, "timestamp": 123, "visibility": "direct"}],
+        "has_more": False, "oldest_id": expected.id, "newest_id": expected.id,
+    }
 
 
 @pytest.mark.parametrize("commit", [True, False])

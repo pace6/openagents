@@ -15,7 +15,7 @@
 [[11-tiers-and-modules]]
 === 1.1 Tiers and modules
 
-Business Logic is split into modules by the concepts in the Domain model and by the use cases in 1.3. Each module owns its use-case operations (driving ports) and its own driven ports. Four driven ports serve several modules and belong to no single one: UnitOfWork, Messages, Delivery and Notifications.
+Business Logic is split into modules by the concepts in the Domain model and by the use cases in 1.3. Each module owns its driving port, the use-case operations that implement it, and its own driven ports. A driving port is an interface, like a driven port: Boundary depends only on it, and startup binds it to the module's operations. Four driven ports serve several modules and belong to no single one: UnitOfWork, Messages, Delivery and Notifications.
 
 The Room module covers every room the app has today, whether the app labels it a channel or a thread; the Domain model treats both as rooms. A Thread concept of its own is planned; it will get its own module when the Domain model defines it.
 
@@ -199,8 +199,8 @@ PDel <|.. Rt
 
 legend right
   Light blue: Business Logic, one box per module
-  In a module: the rectangle lists its use-case operations
-  (driving ports); a circle is a driven port it owns
+  In a module: the rectangle lists its use-case operations,
+  the methods of its driving port; a circle is a driven port it owns
   Solid arrow: calls
   Dashed arrow: implements
   Not drawn: every operation uses UnitOfWork
@@ -270,7 +270,7 @@ Person <|-- Approver
 [[13-use-cases-and-their-ports]]
 === 1.3 Use cases and their ports
 
-A main use case is an actor's goal and why it matters. Its sub use cases are the steps actors take to reach it; each sub use case is one use-case operation, a driving port that Boundary calls. Where one sub use case has several entry paths, they all call the same operation (item 4 of "Ports and Their Contracts" in Three Tiers). The driven ports it needs are written `Port.method`; every operation also uses UnitOfWork (1.4).
+A main use case is an actor's goal and why it matters. Its sub use cases are the steps actors take to reach it; each sub use case is one use-case operation, a method of its module's driving port, which Boundary calls. Where one sub use case has several entry paths, they all call the same operation (item 4 of "Ports and Their Contracts" in Three Tiers). The driven ports it needs are written `Port.method`; every operation also uses UnitOfWork (1.4).
 
 *Room*
 
