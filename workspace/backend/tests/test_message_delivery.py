@@ -224,3 +224,87 @@ def test_dm_notification_is_written_once_by_the_correct_delivery_path(client, wo
     assert steps == (["notify", ("fanout", 1)] if source.startswith("human:")
                      else [("fanout", 0), "notify"])
     assert pushed == [db.scalars(query).one().id]
+
+
+@pytest.mark.parametrize("status, operation", [(None, "send_message"), ("completed", "answer")])
+def test_connector_dm_uses_driving_port_and_only_answers_a_completion(
+    client, workspace, monkeypatch, status, operation,
+):
+    from app.business.direct_messages import DirectMessages
+    from app.pipeline_factory import pipeline
+
+    async def unexpected_pipeline(*args):
+        pytest.fail("connector DM reached the legacy pipeline")
+
+    monkeypatch.setattr(pipeline, "process", unexpected_pipeline)
+    calls = []
+    original = getattr(DirectMessages, operation)
+
+    async def call(self, *args, **kwargs):
+        calls.append(args)
+        return await original(self, *args, **kwargs)
+
+    monkeypatch.setattr(DirectMessages, operation, call)
+    parent = str(uuid.uuid4())
+    metadata = {"in_reply_to": parent}
+    if status:
+        metadata["status_kind"] = status
+    body = message(workspace, target="human:recipient@example.test", visibility="direct", metadata=metadata)
+    headers = {"X-Workspace-Token": workspace["token"]}
+
+    response = client.post("/v1/events", json=body, headers=headers)
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["metadata"]["in_reply_to"] == parent
+    assert len(calls) == 1
+    if status:
+        assert calls[0][0] == parent
+
+
+@pytest.mark.parametrize("commit", [True, False])
+def test_gated_dm_and_its_card_share_the_operation_commit(
+    client, workspace, db, monkeypatch, observed_appends, commit,
+):
+    from app.infrastructure.postgres.conversations import PostgresUnitOfWork
+    from app.models import ApprovalRequest
+    from app.pipeline_factory import pipeline
+
+    recipient = "openagents:agent-alpha"
+    member = db.get(WorkspaceMember, (workspace["id"], "agent-alpha"))
+    member.request_approver_email = "test@example.com"
+    db.commit()
+
+    async def unexpected_pipeline(*args):
+        pytest.fail("gated DM or its card reached the legacy pipeline")
+
+    monkeypatch.setattr(pipeline, "process", unexpected_pipeline)
+    if not commit:
+        def fail(_work):
+            raise RuntimeError("cannot commit the DM")
+
+        monkeypatch.setattr(PostgresUnitOfWork, "commit", fail)
+    body = message(workspace, source="human:sender@example.test", target=recipient, visibility="direct", metadata={})
+    headers = {"X-Workspace-Token": workspace["token"]}
+    with patch("app.services.push.fanout_for_event") as push, patch("app.services.notify._dispatch") as notify:
+        if commit:
+            response = client.post("/v1/events", json=body, headers=headers)
+            assert response.status_code == 200, response.text
+        else:
+            with pytest.raises(RuntimeError, match="cannot commit the DM"):
+                client.post("/v1/events", json=body, headers=headers)
+
+    card, parent = observed_appends
+    if commit:
+        assert parent == response.json()["data"]["id"]
+        assert db.get(EventRecord, parent).metadata_["target_agents"] == ["__no_response__"]
+        assert db.get(EventRecord, card).payload["message_type"] == "approval"
+        approval = db.scalars(select(ApprovalRequest)).one()
+        assert approval.request_event_id == card
+        assert approval.policy_requirements["trigger_event_id"] == parent
+        push.assert_called_once()
+        notify.assert_called_once()
+    else:
+        assert db.get(EventRecord, parent) is None and db.get(EventRecord, card) is None
+        assert db.scalars(select(ApprovalRequest)).all() == []
+        assert db.scalars(select(NotificationRecord)).all() == []
+        push.assert_not_called()
+        notify.assert_not_called()

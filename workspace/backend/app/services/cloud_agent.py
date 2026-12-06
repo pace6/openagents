@@ -998,7 +998,7 @@ async def _post_response(
     *,
     only_if_unanswered: bool = False,
 ) -> None:
-    """Post the cloud agent's response back through the event pipeline.
+    """Post the cloud agent's response back to the conversation.
 
     ``explicit_targets`` (a list, possibly empty) declares exactly which
     agents the message addresses; the routing mod honors it instead of
@@ -1060,14 +1060,6 @@ async def _post_response(
     if extra_metadata:
         # Stored with the message, for the caller to find it again (bot_post's retry key).
         metadata.update({k: v for k, v in extra_metadata.items() if k not in metadata})
-    if reply_visibility == "direct" and reply_target.startswith("openagents:"):
-        # A DM reply to another agent must not wake it. The DM routing branch
-        # would otherwise target the recipient, whose own reply comes straight
-        # back here at depth 0 (node agents don't carry cloud_agent_depth), so
-        # CLOUD_AGENT_MAX_DEPTH never stops the ping-pong. The reply is still
-        # stored and visible in the DM; it just doesn't trigger another turn.
-        metadata["target_agents"] = ["__no_response__"]
-
     event = Event(
         type="workspace.message.posted",
         source=f"openagents:{agent_name}",
@@ -1089,6 +1081,17 @@ async def _post_response(
         context.extra["route_room_mentions"] = True
 
     try:
+        if reply_visibility == "direct":
+            from app.boundary.conversations import post_direct_event
+
+            effects = []
+            await post_direct_event(event, context, item=in_reply_to, hosted=True,
+                                    schedule=effects.append)
+            # Keep successive cloud answers ordered for the DM notification's
+            # unread-burst collapse. The operation has already committed.
+            for effect in effects:
+                await asyncio.to_thread(effect)
+            return
         event = await pipeline.process(event, context)
     except EventRejected as exc:
         logger.warning("cloud_agent: response event rejected: %s", exc.reason)
@@ -1107,22 +1110,20 @@ async def _post_response(
         "visibility": getattr(event.visibility, "value", event.visibility),
     }
 
-    # Push. Not automatic: the fan-out is scheduled by the `POST /v1/events`
-    # handler, and this path reaches the pipeline directly — so without this
-    # call the identical reply notifies the user when it comes from an agent
-    # running on a node, and silently does not when it comes from a cloud
-    # agent. `_should_push` still decides whether it is worth sending.
-    #
-    # Off-loop because the FCM client is blocking, and best-effort because the
-    # reply is already committed — a failed notification must not turn into a
-    # failed response.
+    await asyncio.to_thread(_notify_cloud_reply, workspace_id, snapshot)
+    await _deliver_cloud_reply(workspace_id, snapshot, dispatch_room_mentions, explicit_targets)
+
+
+def _notify_cloud_reply(workspace_id, snapshot):
     try:
         from app.services.push import fanout_for_event
 
-        await asyncio.to_thread(fanout_for_event, workspace_id, snapshot)
+        fanout_for_event(workspace_id, snapshot)
     except Exception:
-        logger.exception("cloud_agent: push fan-out failed for %s", agent_name)
+        logger.exception("cloud_agent: push fan-out failed for %s", snapshot["source"])
 
+
+async def _deliver_cloud_reply(workspace_id, snapshot, dispatch_room_mentions=False, explicit_targets=None):
     # Publish to Redis so SSE clients receive the event in real-time
     try:
         from app import cache
@@ -1142,10 +1143,7 @@ async def _post_response(
         from app.services.workflow import advance_workflow
 
         wf_event = {
-            "target": event.target,
-            "source": event.source,
-            "payload": event.payload,
-            "metadata": event.metadata,
+            name: snapshot[name] for name in ("target", "source", "payload", "metadata")
         }
         _followup_executor.submit(
             advance_workflow,
@@ -1185,17 +1183,13 @@ async def _post_response(
     # dispatch hook. Continue the server-authorized chain here as well.
     # completion_routing owns its persisted per-request handoff limit.
     if dispatch_room_mentions and explicit_targets and set(explicit_targets).intersection(
-        event.metadata.get("target_agents") or []
+        snapshot["metadata"].get("target_agents") or []
     ):
         # Queue after commit so an answering webhook can return before the next
         # bot runs. Explicit MCP room mentions start a new addressed request.
         _cloud_executor.submit(_run_cloud_invocation, workspace_id, snapshot)
-    elif _coordinated_handoff(event.metadata):
-        await invoke_cloud_agents(workspace_id, {
-            'id': event.id, 'type': event.type, 'source': event.source,
-            'target': event.target, 'payload': event.payload,
-            'metadata': event.metadata, 'timestamp': event.timestamp,
-        })
+    elif _coordinated_handoff(snapshot["metadata"]):
+        await invoke_cloud_agents(workspace_id, {k: v for k, v in snapshot.items() if k != "visibility"})
 
 
 async def _post_error_message(

@@ -1,0 +1,186 @@
+"""Send a private message or answer an item in a direct conversation."""
+
+from collections.abc import Callable
+from dataclasses import replace
+from functools import partial
+from typing import Protocol
+
+from app.business.conversations import AppendedMessage, Message, UnitOfWork
+
+
+NO_RESPONSE = "__no_response__"
+SESSION_REVOKED = "session_revoked: another client is now running as this agent"
+COMPLETED_STATUS_KINDS = frozenset({"completed", "complete", "succeeded", "success", "finished"})
+FAILED_STATUS_KINDS = frozenset({"failed", "error", "errored", "cancelled", "canceled"})
+PRIVATE_METADATA = (
+    "recalled", "recalled_at", "recalled_message_id", "routing_assignment", "assistant_agents",
+    "routing_choice", "routing_decision", "orchestration", "orchestration_state",
+    "thread_agent_instructions",
+)
+
+
+def structured_status_kind(payload, metadata):
+    for container in (payload, metadata):
+        if isinstance(container, dict) and (kind := container.get("status_kind")):
+            return str(kind).strip().lower()
+    return ""
+
+
+def dm_session_id(source: str, target: str) -> str:
+    return "dm:" + ",".join(sorted((source, target)))
+
+
+def reply_citation(original: Message, thread_id: str) -> dict:
+    payload = original.payload or {}
+    text = str(payload.get("content") or "")
+    if not text:
+        text = ", ".join(str(a.get("filename") or "") for a in payload.get("attachments", []) if isinstance(a, dict))
+    return {
+        "message_id": original.id,
+        "sender_name": payload.get("sender_name") or original.source.split(":", 1)[-1],
+        "sender_address": original.source,
+        "content": text[:500],
+        "recalled": bool((original.metadata or {}).get("recalled")),
+        "thread_id": thread_id,
+    }
+
+
+class DirectMessageRejected(ValueError):
+    pass
+
+
+class DeliveryConflict(ValueError):
+    pass
+
+
+class DirectMessageStore(Protocol):
+    def append(self, message: Message) -> AppendedMessage: ...
+
+    def get(self, message_id: str) -> Message | None: ...
+
+    def receipt(self, message: Message, key: str, *, claim: bool) -> tuple[Message, Message | None]: ...
+
+
+class DirectMessageContext(Protocol):
+    def session_revoked(self, message: Message) -> bool: ...
+
+    def guest_agent(self, source: str) -> bool: ...
+
+    def guest_person(self, source: str) -> bool: ...
+
+    def display_name(self, message: Message) -> str: ...
+
+    def quiet_agent_pair(self, source: str, target: str) -> bool: ...
+
+    async def gate(self, message: Message, stage_card: Callable[[Message], AppendedMessage]) -> Message: ...
+
+
+class DirectDelivery(Protocol):
+    def deliver(self, posted: AppendedMessage) -> None: ...
+
+
+class DirectNotifications(Protocol):
+    def notify(self, message: Message) -> None: ...
+
+
+class DirectMessages:
+    def __init__(self, work: UnitOfWork, messages: DirectMessageStore, context: DirectMessageContext,
+                 delivery: DirectDelivery, notifications: DirectNotifications, *, hosted: bool = False):
+        self.work = work
+        self.messages = messages
+        self.context = context
+        self.delivery = delivery
+        self.notifications = notifications
+        self.hosted = hosted
+
+    async def send_message(self, message: Message, key: str | None = None) -> Message:
+        return await self._post(message, key)
+
+    async def answer(self, item: str, reply: Message, key: str | None = None) -> Message:
+        return await self._post(replace(reply, metadata={**(reply.metadata or {}), "in_reply_to": item}), key)
+
+    async def _post(self, message, key):
+        self.work.open()
+        try:
+            if key:
+                if self.context.session_revoked(message):
+                    raise DirectMessageRejected(SESSION_REVOKED)
+                _, existing = self.messages.receipt(message, key, claim=False)
+                if existing is None:
+                    # Serialize at the write boundary and return the winner on retry.
+                    message, existing = self.messages.receipt(message, key, claim=True)
+                if existing is not None:
+                    self.work.rollback()
+                    return existing
+
+            message = self._prepare(message)
+            message = await self.context.gate(message, self.messages.append)
+            posted = self.messages.append(message)
+            if not self.hosted and (message.metadata or {}).get("session_error") == "session_revoked":
+                raise DirectMessageRejected(SESSION_REVOKED)
+            if self.hosted or not posted.message.source.startswith("openagents:"):
+                self.work.after_commit(partial(self.notifications.notify, posted.message))
+            self.work.after_commit(partial(self.delivery.deliver, posted))
+            self.work.commit()
+            return posted.message
+        except Exception:
+            self.work.rollback()
+            raise
+
+    def _prepare(self, message):
+        metadata = {k: v for k, v in (message.metadata or {}).items() if k not in PRIVATE_METADATA}
+        message = replace(message, metadata=metadata)
+        payload = message.payload or {}
+        kind = payload.get("message_type", "chat")
+        source, target = message.source, message.target
+        agent = source.startswith("openagents:")
+
+        if self.hosted and target.startswith("openagents:"):
+            metadata["target_agents"] = [NO_RESPONSE]
+        if agent and self.context.session_revoked(message):
+            metadata["session_error"] = "session_revoked"
+            return message
+        if agent and self.context.guest_agent(source):
+            metadata["target_agents"] = [NO_RESPONSE]
+            return message
+        if kind in ("thinking", "status", "todos", "approval", "artifact"):
+            return message
+        if metadata.get("share_hold") and self.context.guest_person(source):
+            metadata["target_agents"] = [NO_RESPONSE]
+            return message
+        if agent and (kind == "error" or structured_status_kind(payload, metadata) in FAILED_STATUS_KINDS):
+            metadata["target_agents"] = [NO_RESPONSE]
+            return message
+
+        if source.startswith("human:"):
+            name = self.context.display_name(message)
+            if name and isinstance(message.payload, dict):
+                message = replace(message, payload={**message.payload, "sender_display_name": name})
+            self._attach_reply(message)
+        elif not agent:
+            return message
+
+        if not metadata.get("target_agents"):
+            if target.startswith("openagents:"):
+                metadata["target_agents"] = [target.removeprefix("openagents:")]
+            elif target.startswith("human:"):
+                metadata["target_agents"] = [NO_RESPONSE]
+        if (kind or "chat") == "chat" and agent and target.startswith("openagents:"):
+            if self.context.quiet_agent_pair(source, target):
+                metadata["target_agents"] = [NO_RESPONSE]
+                metadata["loop_guard"] = "agent_dm"
+        return message
+
+    def _attach_reply(self, message):
+        message.metadata.pop("reply_to", None)
+        reference = (message.payload or {}).get("reply_to")
+        if not reference:
+            return
+        if not isinstance(reference, str):
+            raise DirectMessageRejected("invalid_reply")
+        original = self.messages.get(reference)
+        if (original is None or original.target.startswith("channel/")
+                or {original.source, original.target} != {message.source, message.target}):
+            raise DirectMessageRejected("reply_message_unavailable")
+        message.metadata["reply_to"] = reply_citation(original, dm_session_id(original.source, original.target))
+        message.metadata["in_reply_to"] = original.id

@@ -14,7 +14,7 @@ THREAD_KIND = "thread_agent_request"
 ISSUE_KIND = "issue_agent_request"
 
 
-async def gate_requests(event, context):
+async def gate_requests(event, context, *, stage_card=None):
     if event.type != "workspace.message.posted" or (event.payload or {}).get("message_type", "chat") != "chat":
         return event
     db, workspace = context.extra["db"], context.extra["workspace"]
@@ -60,7 +60,6 @@ async def gate_requests(event, context):
     members = gated
     if not members:
         return event
-    from app.pipeline_factory import pipeline
     channel = event.target[8:] if event.target.startswith("channel/") else dm_session_id(event.source, event.target)
     snapshot = {"source": event.source, "target": event.target, "payload": deepcopy(event.payload),
                 "metadata": deepcopy(event.metadata), "visibility": getattr(event.visibility, "value", event.visibility)}
@@ -82,7 +81,16 @@ async def gate_requests(event, context):
         card_context = PipelineContext(network_id=str(workspace.id), agent_address=card.source,
             db=db, workspace=workspace, token=workspace.password_hash,
             append_message=context.extra.get("append_message"))
-        await pipeline.process(card, card_context)
+        if stage_card is None:
+            from app.pipeline_factory import pipeline
+            await pipeline.process(card, card_context)
+        else:
+            from openagents.core.onm_mods import EventRejected
+            from app.mods.auth import AuthMod
+
+            if await AuthMod().process(card, card_context) is None:
+                raise EventRejected("auth", "rejected by guard")
+            stage_card(card)
         task = approvals._linked_task(db, str(workspace.id), channel)
         if task is not None:
             task.status = "need_input"

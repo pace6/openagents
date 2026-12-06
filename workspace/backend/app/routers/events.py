@@ -26,7 +26,11 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from app import cache
-from app.boundary.conversations import conversation_reads, conversation_writes, event_payload, publish_message_feed
+from app.boundary.conversations import conversation_reads, conversation_writes, event_payload, post_direct_event, publish_message_feed
+from app.business.direct_messages import (
+    COMPLETED_STATUS_KINDS, FAILED_STATUS_KINDS, SESSION_REVOKED,
+    DeliveryConflict, DirectMessageRejected, structured_status_kind,
+)
 from app.business.conversations import AssistantHistory, AssistantTimeline, Poll
 from app.database import SessionLocal, get_db
 from app.models import Channel, ChannelMember, EventRecord, Node, Workspace
@@ -457,6 +461,11 @@ def send_event(
         defer_routing=body.type == "workspace.message.posted" and str(source).startswith("human:"),
     )
 
+    if event.type == "workspace.message.posted" and not event.target.startswith("channel/") and (
+        event.target.startswith(("human:", "openagents:")) or event.visibility == "direct"
+    ):
+        return _post_http_direct_message(event, context, background_tasks, body.idempotency_key)
+
     if body.idempotency_key:
         if body.type != "workspace.message.posted":
             return json_response(ResponseCode.BAD_REQUEST, "Idempotency keys are supported only for messages")
@@ -500,6 +509,34 @@ def send_event(
             raise
 
 
+def _post_http_direct_message(event, context, background_tasks, key):
+    item = event.metadata.get("in_reply_to")
+    status = structured_status_kind(event.payload, event.metadata)
+    correlated = (event.source.startswith("openagents:") and isinstance(item, str)
+                  and status in COMPLETED_STATUS_KINDS | FAILED_STATUS_KINDS)
+    try:
+        result = asyncio.run(post_direct_event(
+            event, context, key=key, item=item if correlated else None,
+            schedule=background_tasks.add_task,
+        ))
+    except DeliveryConflict as exc:
+        return json_response(ResponseCode.CONFLICT, str(exc))
+    except DirectMessageRejected as exc:
+        return json_response(ResponseCode.UNAUTHORIZED, str(exc))
+    except EventRejected as exc:
+        reason = exc.reason or "rejected"
+        if key and reason == "rejected by guard":
+            reason = "Invalid workspace credentials"
+        code = ResponseCode.FORBIDDEN if "forbidden" in reason or "locked" in reason else ResponseCode.UNAUTHORIZED
+        return json_response(code, reason)
+
+    response = event_payload(result)
+    del response["visibility"]
+    return _scrub_if_guest_agent(
+        context.extra["db"], context.extra["workspace"], result.source, success_response(response),
+    )
+
+
 def _process_event(event, context, background_tasks, preview_url=None, *, work=None, notices=()):
     db, workspace = context.extra["db"], context.extra["workspace"]
     # The sync endpoint runs the pipeline in a worker with its own event loop.
@@ -524,13 +561,12 @@ def _process_event(event, context, background_tasks, preview_url=None, *, work=N
             work.rollback()
         return json_response(
             ResponseCode.UNAUTHORIZED,
-            "session_revoked: another client is now running as this agent",
+            SESSION_REVOKED,
         )
 
     if work is None:
         db.commit()
 
-    from app.services.push import fanout_for_event
     workspace_id = str(workspace.id)
     event_snapshot = {
         "id": result.id,
@@ -546,30 +582,13 @@ def _process_event(event, context, background_tasks, preview_url=None, *, work=N
     if work is not None:
         work.after_commit(partial(_deliver_posted_snapshot, workspace_id, event_snapshot, tuple(notices)))
         work.commit()
-    background_tasks.add_task(fanout_for_event, workspace_id, event_snapshot)
-    if (result.metadata or {}).get("routing_deferred"):
-        from app.services.deferred_routing import route_deferred
-        background_tasks.add_task(route_deferred, workspace_id, result.id)
+    _schedule_event_fanout(background_tasks, workspace_id, event_snapshot)
 
     if work is None:
         _publish_event_snapshot(workspace_id, event_snapshot)
 
-    # Invoke cloud agents if any are targeted by this message.
     if result.type == "workspace.message.posted":
-        from app.services.cloud_agent import invoke_cloud_agents
-        background_tasks.add_task(invoke_cloud_agents, workspace_id, event_snapshot)
-        # Erawan Builder: a coding worker's progress line reaches the customer's page.
-        from app.routers.erawan_builder import forward_progress
-        background_tasks.add_task(forward_progress, workspace_id, event_snapshot)
-        # Drive any workflow run bound to this channel (advance to the next step).
-        from app.services.workflow import advance_workflow
-        background_tasks.add_task(advance_workflow, workspace_id, event_snapshot)
-        # Relay chat messages in bridged channels out to Slack/Telegram.
-        from app.services.integrations import relay_for_event
-        background_tasks.add_task(relay_for_event, workspace_id, event_snapshot)
-        # Wake agents watching this thread / this sender (bounded subscriptions).
-        from app.services.watches import notify_watchers
-        background_tasks.add_task(notify_watchers, workspace_id, event_snapshot)
+        _schedule_message_followups(background_tasks, workspace_id, event_snapshot)
 
     if preview_url and result.type == "workspace.message.posted":
         other_tasks = BackgroundTasks(tuple(background_tasks.tasks))
@@ -588,6 +607,31 @@ def _process_event(event, context, background_tasks, preview_url=None, *, work=N
 
 
 def _deliver_posted_snapshot(workspace_id, snapshot, notices):
+    _notify_posted_people(workspace_id, snapshot)
+    _publish_event_snapshot(workspace_id, snapshot, notices)
+
+
+def _schedule_event_fanout(background_tasks, workspace_id, snapshot):
+    from app.services.push import fanout_for_event
+
+    background_tasks.add_task(fanout_for_event, workspace_id, snapshot)
+    if (snapshot["metadata"] or {}).get("routing_deferred"):
+        from app.services.deferred_routing import route_deferred
+        background_tasks.add_task(route_deferred, workspace_id, snapshot["id"])
+
+
+def _schedule_message_followups(background_tasks, workspace_id, snapshot):
+    from app.routers.erawan_builder import forward_progress
+    from app.services.cloud_agent import invoke_cloud_agents
+    from app.services.integrations import relay_for_event
+    from app.services.watches import notify_watchers
+    from app.services.workflow import advance_workflow
+
+    for followup in (invoke_cloud_agents, forward_progress, advance_workflow, relay_for_event, notify_watchers):
+        background_tasks.add_task(followup, workspace_id, snapshot)
+
+
+def _notify_posted_people(workspace_id, snapshot):
     # Bot-addressed notifications still run through the existing fanout path.
     if not snapshot["source"].startswith("openagents:"):
         try:
@@ -599,7 +643,6 @@ def _deliver_posted_snapshot(workspace_id, snapshot, notices):
                     notify_people_for_event(db, workspace, snapshot)
         except Exception:
             logger.exception("Could not write notifications for posted event")
-    _publish_event_snapshot(workspace_id, snapshot, notices)
 
 
 def _publish_event_snapshot(workspace_id, snapshot, notices=()):

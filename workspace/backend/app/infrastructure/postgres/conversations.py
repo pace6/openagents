@@ -5,7 +5,7 @@ import time
 from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from sqlalchemy import event, update
 from sqlalchemy.orm import Session
@@ -14,11 +14,12 @@ from app.business.conversations import (
     AppendedMessage, AssistantHistory, GuestHistory, HistorySelection, Message, Page,
     Poll, RoomHistory, SnapshotHistory, UnknownHistoryCursor,
 )
+from app.business.direct_messages import DeliveryConflict
 from app.models import Channel as ChannelRecord, EventRecord
 from app.services import read_state
 from app.services.event_store import (
     After, Agent, Before, BeforeTime, Channel, ChatKind, Cursor, DirectPair, EventMatch,
-    EventStore, GuestAnchor, Latest, Like, PollMatch, PollResult, PollScope,
+    EventStore, GuestAnchor, Latest, Like, MessageIds, PollMatch, PollResult, PollScope,
     PollWindow, Service, Viewer, VirtualRoom, Visibility,
 )
 
@@ -149,6 +150,24 @@ def _scope(query: Poll):
 class PostgresMessages:
     def __init__(self, work: PostgresUnitOfWork):
         self.work = work
+
+    def get(self, message_id):
+        row = _scope_state.get().store.get_events(MessageIds((message_id,))).get(message_id)
+        return _message(row) if row is not None else None
+
+    def receipt(self, message, key, *, claim):
+        from app.services.message_delivery import describe_delivery, find_delivery
+
+        store = _scope_state.get().store
+        identity = describe_delivery(store.workspace_id, message, key)
+        try:
+            row = find_delivery(store.db, store.workspace_id, identity, claim=claim)
+        except ValueError as exc:
+            raise DeliveryConflict(str(exc)) from exc
+        prepared = replace(message, id=identity.message_id, metadata={
+            **(message.metadata or {}), "_delivery_hash": identity.fingerprint,
+        })
+        return prepared, _message(row) if row is not None else None
 
     def append(self, message: Message) -> AppendedMessage:
         store = _scope_state.get().store

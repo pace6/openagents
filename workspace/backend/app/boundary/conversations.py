@@ -10,11 +10,36 @@ from app.services.virtual_rooms import public_metadata
 
 
 _binding = None
+_direct_posts = None
 
 
 def bind_conversation_reads(operations, open_scope):
     global _binding
     _binding = (operations, open_scope)
+
+
+def bind_direct_messages(rest, hosted):
+    global _direct_posts
+    _direct_posts = (rest, hosted)
+
+
+async def post_direct_event(event, context, *, key=None, item=None, hosted=False, schedule=None):
+    """Authorize an event and translate it to the direct-message driving ports."""
+    from openagents.core.onm_mods import EventRejected
+    from app.mods.auth import AuthMod
+
+    if await AuthMod().process(event, context) is None:
+        raise EventRejected("auth", "rejected by guard")
+    message = Message(event.id, event.network, event.type, event.source, event.target,
+                      event.timestamp, event.payload, event.metadata, event.visibility)
+    key = str(key) if key else None
+    _, open_scope = _binding
+    rest, cloud = _direct_posts
+    with open_scope(context.extra["db"], event.network, schedule=schedule):
+        operations = cloud if hosted else rest
+        if item:
+            return await operations.answer(item, message, key)
+        return await operations.send_message(message, key)
 
 
 @contextmanager

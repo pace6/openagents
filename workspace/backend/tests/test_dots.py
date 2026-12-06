@@ -252,6 +252,45 @@ def test_a_mention_is_an_event_the_dot_answers_through_its_tools(client, workspa
     assert (reply.metadata_ or {}).get("in_reply_to") == event["id"]
 
 
+def test_signed_dot_reply_in_a_dm_uses_answer(client, workspace, chatgpt, db, monkeypatch):
+    from app.business.direct_messages import DirectMessages
+    from app.pipeline_factory import pipeline
+
+    _add_dot(client, workspace)
+    key = _key(_setup(client, workspace))
+    _subscribe(client, key)
+    event = _trigger(db, workspace, content="Private question", target="openagents:dot")
+
+    async def acknowledged(*args):
+        return True
+
+    async def unexpected_pipeline(*args):
+        pytest.fail("signed DM reply reached the legacy pipeline")
+
+    answers = []
+    answer = DirectMessages.answer
+
+    async def record(self, item, message, key=None):
+        answers.append(item)
+        return await answer(self, item, message, key)
+
+    monkeypatch.setattr(grok, "_wait_for_wake", acknowledged)
+    monkeypatch.setattr(pipeline, "process", unexpected_pipeline)
+    monkeypatch.setattr(DirectMessages, "answer", record)
+    asyncio.run(dots.invoke_dots_agent(db, workspace["id"], event, _cfg(db), 0))
+    reference = chatgpt.events[-1]["data"]["reference"]
+
+    posted = _call(client, key, "workspace_post_reply", {"reference": reference, "text": "Private answer."})
+    assert posted["isError"] is False
+    assert posted["content"][0]["text"] == "Posted in the thread."
+    reply = db.scalars(select(EventRecord).where(EventRecord.source == "openagents:dot",
+                                                EventRecord.target == HUMAN)).one()
+    assert reply.visibility == "direct"
+    assert reply.payload["content"] == "Private answer."
+    assert reply.metadata_["in_reply_to"] == event["id"]
+    assert answers == [event["id"]]
+
+
 def test_a_dot_that_read_the_message_and_posted_nothing_chose_not_to_answer(client, workspace, chatgpt, db, monkeypatch):
     # Pixel Team #72: posting nothing is the dot's answer; never reading it is a failure the room hears of.
     _add_dot(client, workspace)
