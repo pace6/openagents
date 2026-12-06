@@ -1,4 +1,5 @@
 import ast
+import sys
 from collections import deque
 from importlib.util import resolve_name
 from pathlib import Path
@@ -18,12 +19,20 @@ ROOM_ADAPTERS = (
     "app.infrastructure.room_delivery",
 )
 FORBIDDEN = ("app.boundary", "app.routers", "app.pipeline_factory")
+STARTUP_ROUTERS = (
+    "account", "agent_profile", "agent_services", "app_version", "approvals", "auth", "bot_mcp", "bot_tools", "briefs",
+    "browser", "cloud_agents", "devices", "door_auth", "dots", "erawan_builder", "events", "feedback", "fetch", "files",
+    "glance", "grants", "grokbot", "groups", "guest_links", "hosted_agents", "hub", "imported_sessions", "integrations",
+    "invites", "issues", "jam_setup", "knowledge", "live_previews", "mcp", "model_access", "network", "nodes",
+    "notifications", "oauth", "onboarding", "personal_settings", "pictures", "public_shares", "reactions", "read_state",
+    "registry", "routines", "search", "shared_in_chat", "shares", "sharing", "tasks", "thread_access", "timers", "todos",
+    "watches", "web_projects", "workflows", "workspaces",
+)
 LEGACY_EDGES = {
     ("app.services.thread_agent_requests", "app.routers.issues"): "Issue participation reads, removed by the Issues slice.",
     ("app.services.guest_links", "app.boundary.conversations"): "Guest chat reads, removed by the Sharing/Access slice.",
     ("app.services.guest_links", "app.routers.network"): "Guest workspace lookup and presence, removed by the Sharing/Access slice.",
     ("app.services.guest_links", "app.routers.workspaces"): "Guest agent control, removed by the Sharing/Access slice.",
-    ("app.services.guest_links", "app.services.onboarding"): "Guest copy provisions Yumi through the legacy runtime, removed by the Sharing/Access slice.",
     ("app.services.room_agents", "app.routers.network"): "Scoped agent workspace lookup, removed by the Sharing/Access slice.",
     ("app.services.service_requests", "app.pipeline_factory"): "Legacy approval card and release posts, removed by push 4.",
     ("app.services.service_requests", "app.routers.issues"): "Issue participation on an approval release, removed by the Issues slice.",
@@ -32,7 +41,24 @@ LEGACY_EDGES = {
     ("app.services.agent_sharing_requests", "app.routers.sharing"): "Agent sharing request membership, removed by the Sharing/Access slice.",
     ("app.services.public_shares", "app.routers.web_projects"): "Shared project archive reads, removed by the Sharing/Access slice.",
     ("app.services.workflow", "app.routers.network"): "Legacy workflow posts, removed by push 4.",
-    ("app.services.workflow", "app.services.cloud_agent"): "Legacy workflow invocation reaches the runtime and bot entry paths, removed by the Workflow slice.",
+    ("app.services.bot_files", "app.routers.network"): "Bot file posting, removed by the Files slice.",
+    ("app.services.bot_issues", "app.routers.issues"): "Bot issue operations, removed by the Issues slice.",
+    ("app.services.bot_knowledge", "app.routers.network"): "Bot knowledge posting, removed by the Knowledge slice.",
+    ("app.services.bot_rooms", "app.boundary.conversations"): "Bot room reads, removed by the bot tools boundary slice.",
+    ("app.services.grokbot_agent", "app.boundary.conversations"): "Grok context reads, removed by the agent runtimes slice.",
+    ("app.services.hermes_agent", "app.boundary.conversations"): "Hermes context reads, removed by the agent runtimes slice.",
+    ("app.services.hermes_agent", "app.routers.bot_mcp"): "Hermes MCP endpoint lookup, removed by the agent runtimes slice.",
+    ("app.services.integrations", "app.pipeline_factory"): "Legacy integration posts, removed by push 4.",
+    ("app.services.virtual_replies", "app.pipeline_factory"): "Legacy assistant relay posts, removed by push 4.",
+    ("app.services.watches", "app.pipeline_factory"): "Legacy watch posts, removed by push 4.",
+    ("app.browser_maintenance", "app.routers.network"): "Browser maintenance publishing, removed by the Browser slice.",
+    # Yumi's in-process API calls import startup. These entries go stale when
+    # the Yumi runtime stops importing startup, including its composition.
+    ("app.main", "app.pipeline_factory"): "In-process startup import, removed by the Yumi runtime slice.",
+    ("app.main", "app.routers"): "In-process startup import, removed by the Yumi runtime slice.",
+    ("app.read_composition", "app.boundary.conversations"): "In-process startup import, removed by the Yumi runtime slice.",
+    **{("app.main", f"app.routers.{name}"): "In-process startup import, removed by the Yumi runtime slice."
+       for name in STARTUP_ROUTERS},
 }
 
 
@@ -84,11 +110,11 @@ def forbidden_paths(root, exceptions):
             edge = f"{path.relative_to(BACKEND).as_posix()}:{line} -> {imported}"
             route = (*via, edge)
             pair = (module, imported)
-            if pair in exceptions:
-                used_exceptions.add(pair)
-                continue
             if is_forbidden(imported):
-                violations.append(route)
+                if pair in exceptions:
+                    used_exceptions.add(pair)
+                else:
+                    violations.append(route)
                 continue
             parts = imported.split(".")
             for length in range(1, len(parts) + 1):
@@ -97,6 +123,8 @@ def forbidden_paths(root, exceptions):
 
 
 def test_conversation_adapters_do_not_import_boundary_or_routers():
+    ordinary = [pair for pair in LEGACY_EDGES if not is_forbidden(pair[1])]
+    assert not ordinary, f"Exceptions must end at a forbidden import: {ordinary}"
     violations = []
     used_exceptions = set()
     for root in (*DIRECT_ADAPTERS, *ROOM_ADAPTERS):
@@ -105,3 +133,16 @@ def test_conversation_adapters_do_not_import_boundary_or_routers():
         used_exceptions.update(used)
     assert not violations, "\n\n".join("\n".join(path) for path in violations)
     assert used_exceptions == LEGACY_EDGES.keys(), f"Remove stale import exceptions: {LEGACY_EDGES.keys() - used_exceptions}"
+
+
+def test_ordinary_imports_are_walked_even_if_listed_as_exceptions(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "BACKEND", tmp_path)
+    package = tmp_path / "app"
+    package.mkdir()
+    (package / "adapter.py").write_text("from app import helper\n", encoding="utf-8")
+    (package / "helper.py").write_text("def load():\n    from app import boundary\n", encoding="utf-8")
+
+    violations, used = forbidden_paths("app.adapter", {("app.adapter", "app.helper")})
+
+    assert violations == [("app/adapter.py:1 -> app.helper", "app/helper.py:2 -> app.boundary")]
+    assert not used

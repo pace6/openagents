@@ -1,6 +1,5 @@
 """Bind conversation operations and their adapters."""
 
-import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import partial
@@ -38,9 +37,8 @@ _effects = ThreadPoolExecutor(max_workers=1, thread_name_prefix="conversation-ef
 
 def schedule_effects(effect):
     if iscoroutinefunction(effect):
-        _effects.submit(lambda: asyncio.run(effect()))
-    else:
-        _effects.submit(effect)
+        raise TypeError("Async conversation effects require an async scheduler")
+    _effects.submit(effect)
 
 
 @contextmanager

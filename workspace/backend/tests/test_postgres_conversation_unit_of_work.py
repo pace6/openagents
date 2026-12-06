@@ -5,6 +5,7 @@ import pytest
 
 from app.business.conversations import AsyncEffect
 from app.infrastructure.postgres.conversations import PostgresUnitOfWork, open_read_scope
+from app.read_composition import schedule_effects
 
 
 def test_effect_is_scheduled_after_commit():
@@ -98,6 +99,17 @@ def test_read_only_work_does_not_commit():
         work.commit()
     session.commit.assert_not_called()
     schedule.assert_not_called()
+
+
+def test_sync_scheduler_refuses_async_effects(monkeypatch):
+    async def effect():
+        pytest.fail("The sync effects worker must not run this coroutine")
+
+    submit = Mock()
+    monkeypatch.setattr("app.read_composition._effects.submit", submit)
+    with pytest.raises(TypeError, match="require an async scheduler"):
+        schedule_effects(effect)
+    submit.assert_not_called()
 
 
 def test_read_only_confirmation_releases_its_locks_without_a_commit():

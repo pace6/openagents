@@ -58,7 +58,8 @@ def _room_row(name, *, lock=False):
     store = _scope_state.get().store
     query = select(Channel).where(Channel.workspace_id == store.workspace_id, Channel.name == name)
     if lock:
-        query = query.with_for_update().execution_options(populate_existing=True)
+        # Serialize room updates without blocking the FK check of a membership insert.
+        query = query.with_for_update(key_share=True).execution_options(populate_existing=True)
     return store.db.scalar(query)
 
 
