@@ -168,13 +168,6 @@ class PostgresUnitOfWork:
         effects, state.effects = state.effects, []
         _schedule_effects(state.schedule or self.schedule, effects)
 
-    def commit_read(self):
-        # Legacy lifecycle no-ops ended their read transaction with a commit.
-        state = _scope_state.get()
-        if state.needs_commit:
-            raise ValueError("Commit marked writes with commit()")
-        state.store.db.commit()
-
     def rollback(self):
         state = _scope_state.get()
         state.effects.clear()

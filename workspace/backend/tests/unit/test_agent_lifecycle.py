@@ -1,13 +1,12 @@
 from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from uuid import UUID
 
 import pytest
 
 from app.business.agent_lifecycle import (
     AgentConnection, AgentJoinFacts, AgentLifecycle, AgentLifecycleEvent, AgentLifecycleKind, AgentLifecycleRejected,
-    JoinRefusal, PresenceRefusal,
+    AmbiguousMasterSuccessor, ClaimedConnection, ConnectionClaimState, PresenceRefusal,
 )
 
 
@@ -29,10 +28,6 @@ class MemoryWork:
         assert self.staged and self.marked
         self.trace.append("commit")
 
-    def commit_read(self):
-        assert not self.staged and not self.marked
-        self.trace.append("commit-read")
-
     def rollback(self):
         self.trace.append("rollback")
 
@@ -43,7 +38,7 @@ class MemoryWorkspaces:
         self.trace = work.trace
         self.members = {}
         self.connections = {}
-        self.legacy_connections = {}
+        self.connection_claims = {}
         self.clash = None
         self.allow_unowned = False
         self.hosted = {}
@@ -51,20 +46,14 @@ class MemoryWorkspaces:
         self.events = []
         self.activity = None
 
-    def agent_join_facts(self, name, token, claimed_node):
+    def agent_join_facts(self, name, token):
         self.trace.append("lock")
-        member = self.find_agent(name)
-        if member and member.status == "removed":
-            return JoinRefusal.REMOVED_AGENT
-        connection = self.connections.get(token)
-        if connection is None and token == "shared":
-            legacy_id = member.node_id if member and member.node_id else claimed_node
-            if legacy_id:
-                try:
-                    connection = self.legacy_connections.get(str(UUID(str(legacy_id))))
-                except ValueError:
-                    return JoinRefusal.INVALID_LEGACY_CONNECTION
-        return AgentJoinFacts(member, connection, self.allow_unowned, datetime.now(timezone.utc))
+        return AgentJoinFacts(self.find_agent(name), self.connections.get(token), token == "shared",
+                              self.allow_unowned, datetime.now(timezone.utc))
+
+    def lookup_connection_claim(self, claimed_id):
+        self.trace.append(("claim", claimed_id))
+        return self.connection_claims[claimed_id]
 
     def find_agent(self, name):
         self.trace.append(("read", name))
@@ -97,7 +86,7 @@ class MemoryWorkspaces:
             return f"dm:{agent}"
         return name
 
-    def release_hosted_runtime(self, name):
+    def release_hosted_agent(self, name):
         self.trace.append(("release", name))
         hosted = self.hosted.pop(name, None)
         if hosted is not None:
@@ -124,11 +113,7 @@ def ports():
     trace = []
     work = MemoryWork(trace)
     store = MemoryWorkspaces(work)
-    return AgentLifecycle(work, store, store, AmbiguousSuccessor), store, trace
-
-
-class AmbiguousSuccessor(Exception):
-    pass
+    return AgentLifecycle(work, store, store), store, trace
 
 
 def change(kind, agent="helper", **details):
@@ -156,7 +141,6 @@ def test_join_rejects_invalid_names_before_taking_the_namespace_lock(ports, name
 
 
 @pytest.mark.parametrize(("carrier", "connection", "reason"), [
-    ({"status": "removed"}, None, "agent_removed"),
     ({"node_id": "earlier"}, AgentConnection("new", "owner@example.test"), "agent_connection_mismatch"),
     ({"owner_email": "different@example.test"}, AgentConnection("new", "owner@example.test"), "agent_owner_mismatch"),
     ({}, AgentConnection("new", None), "connection_owner_required"),
@@ -181,27 +165,65 @@ def test_new_join_rejects_an_alias_already_used_by_another_member(ports):
     assert trace[-1] == "rollback"
 
 
-def test_join_uses_only_the_authenticated_or_legacy_migrated_connection(ports):
-    operation, store, _ = ports
-    token_node = "authenticated-node"
-    store.connections["token"] = AgentConnection(token_node, "device-owner@example.test")
-    store.legacy_connections["ff0bcaee-3413-460c-b70f-6d133007a80b"] = AgentConnection(
-        "ff0bcaee-3413-460c-b70f-6d133007a80b", "legacy-owner@example.test",
-    )
+def test_removed_member_cannot_join_even_with_a_claimed_connection(ports):
+    operation, store, trace = ports
+    store.members["helper"] = member(status="removed")
+    with pytest.raises(AgentLifecycleRejected, match="agent_removed"):
+        operation.connect_agent(change(AgentLifecycleKind.JOIN, node_id="otherwise-invalid"), "shared",
+                                rollback_revoked=False)
+    assert trace == ["open", "lock", ("read", "helper"), "rollback"]
+    assert store.members["helper"].session_id == "current"
+    assert store.events == []
+
+
+def test_join_ignores_the_claim_when_the_credential_authenticates_a_connection(ports):
+    operation, store, trace = ports
+    connection = AgentConnection("authenticated-node", "device-owner@example.test")
+    store.connections["token"] = connection
     operation.connect_agent(change(AgentLifecycleKind.JOIN, node_id="ignored"), "token", rollback_revoked=False)
     assert (store.members["helper"].node_id, store.members["helper"].owner_email) == (
-        token_node, "device-owner@example.test",
+        connection.id, connection.owner_email,
     )
+    assert ("claim", "ignored") not in trace
+
+
+def test_join_ignores_the_claim_without_the_shared_credential(ports):
+    operation, store, trace = ports
+    operation.connect_agent(change(AgentLifecycleKind.JOIN, node_id="ignored"), None, rollback_revoked=False)
+    assert store.members["helper"].node_id is None
+    assert ("claim", "ignored") not in trace
+
+
+def test_shared_credential_rejects_a_claim_reported_as_an_invalid_id(ports):
+    operation, store, trace = ports
+    store.connection_claims["invalid"] = ConnectionClaimState.INVALID_ID
     with pytest.raises(AgentLifecycleRejected, match="invalid_connection"):
-        operation.connect_agent(change(AgentLifecycleKind.JOIN, "other", node_id="invalid"), "shared",
-                                rollback_revoked=False)
-    operation.connect_agent(
-        change(AgentLifecycleKind.JOIN, "other", node_id="FF0BCAEE-3413-460C-B70F-6D133007A80B"),
-        "shared", rollback_revoked=False,
+        operation.connect_agent(change(AgentLifecycleKind.JOIN, node_id="invalid"), "shared", rollback_revoked=False)
+    assert trace[-2:] == [("claim", "invalid"), "rollback"]
+    assert store.members == {} and store.events == []
+
+
+@pytest.mark.parametrize("migrated", [True, False])
+def test_shared_credential_only_claims_a_migrated_connection(ports, migrated):
+    operation, store, trace = ports
+    connection = AgentConnection("legacy-node", "legacy-owner@example.test")
+    store.connection_claims[connection.id] = ClaimedConnection(connection, migrated)
+    operation.connect_agent(change(AgentLifecycleKind.JOIN, node_id=connection.id), "shared", rollback_revoked=False)
+    joined = store.members["helper"]
+    assert (joined.node_id, joined.owner_email) == (
+        (connection.id, connection.owner_email) if migrated else (None, "owner@example.test")
     )
-    assert store.members["other"].owner_email == "legacy-owner@example.test"
-    operation.connect_agent(change(AgentLifecycleKind.JOIN, "unbound", node_id="ignored"), None, rollback_revoked=False)
-    assert store.members["unbound"].node_id is None
+    assert ("claim", connection.id) in trace
+
+
+def test_shared_credential_uses_the_members_established_connection_before_the_claim(ports):
+    operation, store, trace = ports
+    connection = AgentConnection("established-node", "legacy-owner@example.test")
+    store.members["helper"] = member(node_id=connection.id)
+    store.connection_claims[connection.id] = ClaimedConnection(connection, True)
+    operation.connect_agent(change(AgentLifecycleKind.JOIN, node_id="ignored"), "shared", rollback_revoked=False)
+    assert store.members["helper"].node_id == connection.id
+    assert ("claim", connection.id) in trace and ("claim", "ignored") not in trace
 
 
 def test_connect_and_reconnect_save_receipts_and_keep_the_established_role(ports):
@@ -242,7 +264,7 @@ def test_stale_or_removed_agent_ping_never_updates_the_member_or_writes_an_event
         assert trace[-1] == "rollback"
     else:
         assert operation.record_agent_presence(event, rollback_revoked=False).metadata == {"session_error": "session_revoked"}
-        assert trace[-1] == "commit-read"
+        assert "commit" not in trace
     assert (saved.status, saved.last_heartbeat) == (status, before)
     assert saved.presence_state == "working" and store.events == []
     assert not any(isinstance(step, tuple) and step[0] == "save" for step in trace)
@@ -281,7 +303,7 @@ def test_lifecycle_with_no_agent_name_keeps_the_legacy_noop_receipt(ports, kind)
             result = operation.record_agent_presence(event, rollback_revoked=False)
     assert result.payload == {"agent_name": None, "opaque": "legacy"}
     assert result.metadata == {}
-    assert trace[-1] == ("commit-read" if kind == AgentLifecycleKind.PING else "commit")
+    assert ("commit" in trace) == (kind != AgentLifecycleKind.PING)
     assert store.events == ([] if kind == AgentLifecycleKind.PING else [result])
 
 
@@ -315,13 +337,20 @@ def test_hosted_runtime_without_a_member_is_released_without_an_event(ports):
     assert store.events == []
 
 
+def test_missing_hosted_agent_leaves_the_unit_of_work_uncommitted(ports):
+    operation, store, trace = ports
+    operation.release_hosted_agent("missing")
+    assert trace == ["open", ("release", "missing")]
+    assert store.events == []
+
+
 def test_multiple_master_candidates_refuse_to_select_or_publish_a_successor(ports):
     operation, store, trace = ports
     store.members["helper"] = member(role="master")
     store.members["next-a"] = member(agent_name="next-a")
     store.members["next-b"] = member(agent_name="next-b")
     store.rooms["owned"] = "helper"
-    with pytest.raises(AmbiguousSuccessor):
+    with pytest.raises(AmbiguousMasterSuccessor):
         operation.remove_agent(change(AgentLifecycleKind.REMOVE))
     assert trace[-1] == "rollback"
     assert store.rooms == {"owned": "helper"} and store.events == []

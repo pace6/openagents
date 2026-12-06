@@ -7,7 +7,9 @@ from sqlalchemy import select
 
 from app import naming
 from app.access import resolve_machine_token
-from app.business.agent_lifecycle import AgentConnection, AgentJoinFacts, ConnectedAgent, JoinRefusal, PresenceRefusal
+from app.business.agent_lifecycle import (
+    AgentConnection, AgentJoinFacts, ClaimedConnection, ConnectedAgent, ConnectionClaimState, PresenceRefusal,
+)
 from app.infrastructure.postgres.conversations import _scope_state
 from app.infrastructure.postgres.network_events import _append_event
 from app.models import Node, Workspace, WorkspaceMember
@@ -18,31 +20,30 @@ from app.services.virtual_rooms import presence_room
 
 
 class PostgresAgentLifecycle:
-    def agent_join_facts(self, name, token, claimed_node):
+    def agent_join_facts(self, name, token):
         store = _scope_state.get().store
         naming.lock_member_namespace(store.db, store.workspace_id)
         member = self.find_agent(name)
-        if member and member.status == "removed":
-            return JoinRefusal.REMOVED_AGENT
-
         now = datetime.now(timezone.utc)
         workspace = store.db.get(Workspace, store.workspace_id)
         _, node = resolve_machine_token(store.db, token)
-        if node is None and token and token == workspace.password_hash:
-            # Old connectors can claim only a migrated connection in this Workspace.
-            legacy_id = member.node_id if member and member.node_id else claimed_node
-            if legacy_id:
-                try:
-                    legacy_id = str(UUID(str(legacy_id)))
-                except (ValueError, TypeError, AttributeError):
-                    return JoinRefusal.INVALID_LEGACY_CONNECTION
-                node = store.db.execute(select(Node).where(
-                    Node.id == legacy_id,
-                    Node.workspace_id == store.workspace_id,
-                    Node.legacy_workspace_token.is_(True),
-                )).scalar_one_or_none()
         connection = AgentConnection(str(node.id), node.owner_email) if node else None
-        return AgentJoinFacts(member, connection, workspace.legacy_machine_access, now)
+        return AgentJoinFacts(
+            member, connection, bool(token and token == workspace.password_hash), workspace.legacy_machine_access, now,
+        )
+
+    def lookup_connection_claim(self, claimed_id):
+        try:
+            node_id = str(UUID(str(claimed_id)))
+        except (ValueError, TypeError, AttributeError):
+            return ConnectionClaimState.INVALID_ID
+        store = _scope_state.get().store
+        node = store.db.execute(select(Node).where(
+            Node.id == node_id, Node.workspace_id == store.workspace_id,
+        )).scalar_one_or_none()
+        if node is None:
+            return None
+        return ClaimedConnection(AgentConnection(str(node.id), node.owner_email), node.legacy_workspace_token)
 
     def find_agent(self, name):
         store = _scope_state.get().store
@@ -79,7 +80,7 @@ class PostgresAgentLifecycle:
     def resolve_busy_room(self, name, agent):
         return presence_room(_scope_state.get().store.workspace_id, name, agent)
 
-    def release_hosted_runtime(self, agent):
+    def release_hosted_agent(self, agent):
         store = _scope_state.get().store
         hosted = hosted_agents.release(store.db, store.workspace_id, agent)
         return hosted.id if hosted is not None else None

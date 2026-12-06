@@ -12,11 +12,6 @@ import pytest
 
 
 BACKEND = Path(__file__).resolve().parents[1]
-DIRECT_ADAPTERS = (
-    "app.infrastructure.direct_message_effects",
-    "app.infrastructure.postgres.conversations",
-    "app.infrastructure.postgres.direct_messages",
-)
 FORBIDDEN = ("app.boundary", "app.main", "app.routers", "app.pipeline_factory")
 IN_PROCESS_CLIENT = "Calls the HTTP Boundary in-process as a client, like a connector."
 STANDING_EDGES = {
@@ -40,6 +35,30 @@ LEGACY_EDGES = {
     ("app.services.grokbot_agent", "app.boundary.conversations"): "Grok context reads, removed by the agent runtimes slice.",
     ("app.services.hermes_agent", "app.boundary.conversations"): "Hermes context reads, removed by the agent runtimes slice.",
     ("app.services.hermes_agent", "app.routers.bot_mcp"): "Hermes MCP endpoint lookup, removed by the agent runtimes slice.",
+}
+# These four room adapters reach the same legacy routing and agent services.
+# A different adapter gets none of these edges unless it is explicitly listed.
+ROOM_ROUTING_EDGES = (
+    ("app.services.agent_sharing_requests", "app.routers.sharing"),
+    ("app.services.bot_files", "app.routers.network"),
+    ("app.services.bot_issues", "app.routers.issues"),
+    ("app.services.bot_knowledge", "app.routers.network"),
+    ("app.services.bot_rooms", "app.boundary.conversations"),
+    ("app.services.grokbot_agent", "app.boundary.conversations"),
+    ("app.services.guest_links", "app.boundary.conversations"),
+    ("app.services.guest_links", "app.routers.network"),
+    ("app.services.hermes_agent", "app.boundary.conversations"),
+    ("app.services.hermes_agent", "app.routers.bot_mcp"),
+    ("app.services.public_shares", "app.routers.web_projects"),
+    ("app.services.room_agents", "app.routers.network"),
+    ("app.services.service_requests", "app.routers.issues"),
+    ("app.services.thread_agent_requests", "app.routers.issues"),
+    ("app.services.yumi", "app.main"),
+)
+ADAPTER_EDGE_EXCEPTIONS = {
+    (f"app.infrastructure.postgres.{root}", edge)
+    for root in ("deferred_routing", "room_completion", "room_messages", "task_progress")
+    for edge in ROOM_ROUTING_EDGES
 }
 LEGACY_ADAPTER_IMPORTS = {
     ("app.routers.workspaces", "app.infrastructure.postgres.network_events"): "W4/W5 model and skill commands.",
@@ -93,8 +112,36 @@ def module_file(module):
 
 def imported_modules(module, path):
     package = module if path.name == "__init__.py" else module.rpartition(".")[0]
-    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))):
+    nodes = tuple(ast.walk(ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))))
+    loaders = {
+        "__import__": "__import__",
+        "builtins.__import__": "__import__",
+        "importlib.import_module": "import_module",
+    }
+    for node in nodes:
         if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "importlib":
+                    loaders[f"{alias.asname or alias.name}.import_module"] = "import_module"
+                if alias.name == "builtins":
+                    loaders[f"{alias.asname or alias.name}.__import__"] = "__import__"
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if (node.module, alias.name) in (("importlib", "import_module"), ("builtins", "__import__")):
+                    loaders[alias.asname or alias.name] = alias.name
+
+    for node in nodes:
+        if isinstance(node, ast.Call):
+            function = node.func
+            if isinstance(function, ast.Name):
+                loader = loaders.get(function.id)
+            elif isinstance(function, ast.Attribute) and isinstance(function.value, ast.Name):
+                loader = loaders.get(f"{function.value.id}.{function.attr}")
+            else:
+                loader = None
+            if loader:
+                yield from string_imports(node, loader, module, package, path)
+        elif isinstance(node, ast.Import):
             for alias in node.names:
                 yield node.lineno, alias.name
         elif isinstance(node, ast.ImportFrom):
@@ -107,6 +154,39 @@ def imported_modules(module, path):
                 if (candidate.startswith("app.") and alias.name != "*"
                         and (candidate in FORBIDDEN or module_file(candidate) is not None)):
                     yield node.lineno, candidate
+
+
+def string_imports(node, loader, module, package, path):
+    keywords = {keyword.arg: keyword.value for keyword in node.keywords}
+    name = node.args[0] if node.args else keywords.get("name")
+    location = f"{path}:{node.lineno}"
+    assert isinstance(name, ast.Constant) and isinstance(name.value, str), f"{location}: non-literal import"
+    imported = name.value
+    if loader == "import_module" and imported.startswith("."):
+        relative_to = node.args[1] if len(node.args) > 1 else keywords.get("package")
+        if isinstance(relative_to, ast.Name) and relative_to.id in ("__package__", "__name__"):
+            relative_to = package if relative_to.id == "__package__" else module
+        else:
+            assert isinstance(relative_to, ast.Constant) and isinstance(relative_to.value, str), (
+                f"{location}: non-literal import package"
+            )
+            relative_to = relative_to.value
+        imported = resolve_name(imported, relative_to)
+
+    if loader == "__import__":
+        level = node.args[4] if len(node.args) > 4 else keywords.get("level", ast.Constant(0))
+        assert isinstance(level, ast.Constant) and isinstance(level.value, int), f"{location}: non-literal import level"
+        if level.value:
+            imported = resolve_name("." * level.value + imported, package)
+        fromlist = node.args[3] if len(node.args) > 3 else keywords.get("fromlist", ast.Tuple(elts=[]))
+        if not (isinstance(fromlist, ast.Constant) and fromlist.value is None):
+            assert isinstance(fromlist, (ast.List, ast.Tuple)), f"{location}: non-literal import fromlist"
+            for item in fromlist.elts:
+                assert isinstance(item, ast.Constant) and isinstance(item.value, str), f"{location}: non-literal import member"
+                candidate = f"{imported}.{item.value}"
+                if is_forbidden(candidate) or module_file(candidate) is not None:
+                    yield node.lineno, candidate
+    yield node.lineno, imported
 
 
 def forbidden_paths(root, exceptions, imports=None):
@@ -148,13 +228,23 @@ def test_infrastructure_does_not_import_boundary_or_routers():
     exceptions = {**LEGACY_EDGES, **STANDING_EDGES}
     ordinary = [pair for pair in exceptions if not is_forbidden(pair[1])]
     assert not ordinary, f"Exceptions must end at a forbidden import: {ordinary}"
+    assert all(edge in exceptions for _, edge in ADAPTER_EDGE_EXCEPTIONS)
+    violations, used = adapter_boundary_imports()
+    assert_listed(used, dict.fromkeys(ADAPTER_EDGE_EXCEPTIONS))
+    assert not violations, "\n\n".join("\n".join(path) for path in violations)
+
+
+def adapter_boundary_imports():
     violations = []
-    strict = {*DIRECT_ADAPTERS, "app.infrastructure.postgres.network_events"}
+    used = set()
     imports = {}
     for root, _ in sources_in("infrastructure"):
-        paths, _ = forbidden_paths(root, () if root in strict else exceptions, imports)
+        paths, edges = forbidden_paths(
+            root, {edge for allowed_root, edge in ADAPTER_EDGE_EXCEPTIONS if allowed_root == root}, imports,
+        )
         violations.extend(paths)
-    assert not violations, "\n\n".join("\n".join(path) for path in violations)
+        used.update((root, edge) for edge in edges)
+    return violations, used
 
 
 def sources_in(package=""):
@@ -540,3 +630,44 @@ def test_ordinary_imports_are_walked_even_if_listed_as_exceptions(tmp_path, monk
 
     assert violations == [("app/adapter.py:1 -> app.helper", f"app/helper.py:2 -> app.{target}")]
     assert not used
+
+
+@pytest.mark.parametrize("statement", [
+    'import importlib; importlib.import_module("app.boundary")',
+    'from importlib import import_module as load; load("..boundary", __package__)',
+    'import builtins as py; py.__import__("app", fromlist=["boundary"])',
+    '__import__("app.boundary")',
+])
+def test_both_static_scans_follow_string_imports_through_a_service(tmp_path, monkeypatch, statement):
+    monkeypatch.setattr(sys.modules[__name__], "BACKEND", tmp_path)
+    app = tmp_path / "app"
+    (app / "services").mkdir(parents=True)
+    (app / "infrastructure").mkdir()
+    (app / "services" / "probe.py").write_text(f"def load_boundary():\n    {statement}\n", encoding="utf-8")
+    (app / "infrastructure" / "probe.py").write_text("import app.services.probe\n", encoding="utf-8")
+
+    assert direct_boundary_imports() == {("app.services.probe", "app.boundary")}
+    violations, used = adapter_boundary_imports()
+    assert violations == [
+        ("app/infrastructure/probe.py:1 -> app.services.probe", "app/services/probe.py:2 -> app.boundary"),
+    ]
+    assert not used
+
+
+def test_a_legacy_edge_only_applies_to_its_listed_adapter(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "BACKEND", tmp_path)
+    owned = "app.infrastructure.old_adapter"
+    edge = ("app.services.old_service", "app.boundary")
+    monkeypatch.setattr(sys.modules[__name__], "ADAPTER_EDGE_EXCEPTIONS", {(owned, edge)})
+    app = tmp_path / "app"
+    (app / "services").mkdir(parents=True)
+    (app / "infrastructure").mkdir()
+    (app / "services" / "old_service.py").write_text("import app.boundary\n", encoding="utf-8")
+    for name in ("old_adapter", "new_adapter"):
+        (app / "infrastructure" / f"{name}.py").write_text("import app.services.old_service\n", encoding="utf-8")
+
+    violations, used = adapter_boundary_imports()
+    assert used == {(owned, edge)}
+    assert violations == [
+        ("app/infrastructure/new_adapter.py:1 -> app.services.old_service", "app/services/old_service.py:1 -> app.boundary"),
+    ]

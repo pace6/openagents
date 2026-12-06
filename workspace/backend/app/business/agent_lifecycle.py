@@ -69,14 +69,20 @@ class AgentMembership(Protocol):
 @dataclass(frozen=True)
 class AgentJoinFacts:
     member: AgentMembership | None
-    connection: AgentConnection | None
-    allows_unowned_connection: bool
+    credential_connection: AgentConnection | None
+    shared_workspace_credential: bool
+    legacy_machine_access: bool
     at: datetime
 
 
-class JoinRefusal(StrEnum):
-    REMOVED_AGENT = "agent_removed"
-    INVALID_LEGACY_CONNECTION = "invalid_connection"
+@dataclass(frozen=True)
+class ClaimedConnection:
+    connection: AgentConnection
+    migrated_with_workspace_credential: bool
+
+
+class ConnectionClaimState(StrEnum):
+    INVALID_ID = "invalid_id"
 
 
 class PresenceRefusal(StrEnum):
@@ -107,9 +113,14 @@ class AgentLifecycleRejected(Exception):
         self.detail = detail
 
 
+class AmbiguousMasterSuccessor(Exception):
+    """More than one remaining member could become the Workspace master."""
+
+
 class Workspaces(Protocol):
-    def agent_join_facts(self, name: str, token: str | None, claimed_node: object
-                         ) -> AgentJoinFacts | JoinRefusal: ...
+    def agent_join_facts(self, name: str, token: str | None) -> AgentJoinFacts: ...
+
+    def lookup_connection_claim(self, claimed_id: object) -> ClaimedConnection | ConnectionClaimState | None: ...
 
     def find_agent(self, name: str) -> AgentMembership | None: ...
 
@@ -125,7 +136,7 @@ class Workspaces(Protocol):
 
     def resolve_busy_room(self, name: str, agent: str) -> str | None: ...
 
-    def release_hosted_runtime(self, agent: str) -> str | None: ...
+    def release_hosted_agent(self, agent: str) -> str | None: ...
 
     def master_candidates(self) -> list[AgentMembership]: ...
 
@@ -185,12 +196,10 @@ def apply_presence_detail(member: AgentMembership, payload: dict, resolve_room: 
 
 
 class AgentLifecycle:
-    def __init__(self, work: UnitOfWork, workspaces: Workspaces, rooms: Rooms,
-                 ambiguous_successor: Callable[[], Exception]):
+    def __init__(self, work: UnitOfWork, workspaces: Workspaces, rooms: Rooms):
         self.work = work
         self.workspaces = workspaces
         self.rooms = rooms
-        self.ambiguous_successor = ambiguous_successor
 
     @contextmanager
     def _transaction(self):
@@ -211,8 +220,6 @@ class AgentLifecycle:
             raise AgentLifecycleRejected("session_revoked", SESSION_REVOKED)
         if saved or presence_saved:
             self.work.commit()
-        else:
-            self.work.commit_read()
         return event
 
     def connect_agent(self, event: AgentLifecycleEvent, token: str | None, *, rollback_revoked: bool
@@ -226,12 +233,23 @@ class AgentLifecycle:
             if problem := agent_name_problem(name):
                 raise AgentLifecycleRejected("invalid_agent_name", f"Invalid agent name: {problem}")
 
-            facts = self.workspaces.agent_join_facts(name, token, payload.get("node_id"))
-            if isinstance(facts, JoinRefusal):
-                raise AgentLifecycleRejected(facts.value)
-            member, connection, now = facts.member, facts.connection, facts.at
+            facts = self.workspaces.agent_join_facts(name, token)
+            member, now = facts.member, facts.at
+            if member and member.status == "removed":
+                raise AgentLifecycleRejected("agent_removed")
+
+            connection = facts.credential_connection
+            if connection is None and facts.shared_workspace_credential:
+                claimed_id = member.node_id if member and member.node_id else payload.get("node_id")
+                if claimed_id:
+                    claim = self.workspaces.lookup_connection_claim(claimed_id)
+                    if claim is ConnectionClaimState.INVALID_ID:
+                        raise AgentLifecycleRejected("invalid_connection")
+                    if claim is not None and claim.migrated_with_workspace_credential:
+                        connection = claim.connection
+
             node_id = connection.id if connection else None
-            if connection and not connection.owner_email and not facts.allows_unowned_connection:
+            if connection and not connection.owner_email and not facts.legacy_machine_access:
                 raise AgentLifecycleRejected("connection_owner_required")
             if member and member.node_id and member.node_id != node_id:
                 raise AgentLifecycleRejected("agent_connection_mismatch")
@@ -326,8 +344,7 @@ class AgentLifecycle:
 
     def release_hosted_agent(self, agent: str) -> None:
         with self._transaction():
-            if self.workspaces.release_hosted_runtime(agent) is None:
-                self.work.commit_read()
+            if self.workspaces.release_hosted_agent(agent) is None:
                 return
             self.work.write()
             self.work.commit()
@@ -339,11 +356,11 @@ class AgentLifecycle:
         self.workspaces.save_agent(member)
         self.work.write()
 
-        if hosted_id := self.workspaces.release_hosted_runtime(name):
+        if hosted_id := self.workspaces.release_hosted_agent(name):
             event.metadata["hosted_agent_id"] = hosted_id
         candidates = self.workspaces.master_candidates() if member.role == "master" else []
         if len(candidates) > 1:
-            raise self.ambiguous_successor()
+            raise AmbiguousMasterSuccessor(event.network_id)
         successor = candidates[0] if candidates else None
         if successor is not None:
             successor.role = "master"

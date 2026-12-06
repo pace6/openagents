@@ -5,7 +5,6 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
-from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -14,7 +13,7 @@ from app.routers.network import JoinRequest, join_network
 
 
 @pytest.mark.parametrize("entry", ["dedicated", "raw", "hosted"])
-def test_legacy_master_removal_with_multiple_successors_raises_and_rolls_back(
+def test_master_removal_with_multiple_successors_returns_500_and_rolls_back(
         postgres_scratch, integration_app, monkeypatch, entry):
     engine, _ = postgres_scratch
     network = str(uuid4())
@@ -57,15 +56,11 @@ def test_legacy_master_removal_with_multiple_successors_raises_and_rolls_back(
         return client.delete(f"/v1/hosted-agents/old?network={network}", headers=headers)
 
     http = TestClient(integration_app, raise_server_exceptions=False)
-    errors = TestClient(integration_app)
     try:
         response = remove(http)
         assert (response.status_code, response.text) == (500, "Internal Server Error")
-        with pytest.raises(MultipleResultsFound, match="Multiple rows were found when one or none was required"):
-            remove(errors)
     finally:
         http.close()
-        errors.close()
 
     with Session(engine) as db:
         old = db.get(WorkspaceMember, (network, "old"))
