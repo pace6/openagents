@@ -34,13 +34,3 @@ async def post_control_event(event, context):
         if (command.payload or {}).get("action") == "stop":
             return _room_work.stop_agent_work(command)
         return _workspace_events.submit_agent_command(command)
-
-
-def stage_agent_command(db, workspace, agent, action, payload):
-    with _open_scope(db, workspace, parent_owns_commit=True):
-        _workspace_events.stage_agent_command(workspace, agent, action, payload)
-
-
-def agent_work_stopped(db, workspace, room):
-    with _open_scope(db, workspace):
-        return _room_work.agent_work_stopped(room)

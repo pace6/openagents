@@ -982,7 +982,7 @@ def import_into(db: Session, source: Workspace, token: Optional[str], user, targ
     from app.access import _role_for_email
     from app.models import ChannelHumanMember, Node
     from app.routers.network import _resolve_workspace
-    from app.services.agent_commands import stage_agent_command
+    from app.infrastructure.postgres.network_events import stage_agent_command
 
     workspace, channel = owner_room(db, str(source.id), token, authorization)
     target = _resolve_workspace(db, target_id) if target_id else None

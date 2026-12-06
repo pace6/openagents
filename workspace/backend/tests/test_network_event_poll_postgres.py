@@ -6,9 +6,11 @@ from sqlalchemy.orm import Session
 
 from app.boundary.network_events import poll_network_events
 from app.business.conversations import Poll
+from app.business.room_post_rules import agent_work_stopped
+from app.infrastructure.postgres.network_events import PostgresStopHistory
 from app.models import EventRecord, Workspace
 from app.services.access_model import Principal
-from app.services.event_store import EventStore, PollMatch, PollScope, PollWindow, Viewer
+from app.services.event_store import EventStore, PollMatch, PollScope, PollWindow, Service, Viewer
 
 
 @pytest.mark.parametrize(("event_type", "expected"), [
@@ -71,3 +73,35 @@ def test_network_poll_keeps_legacy_postgres_statements_and_cursor_order(
             assert any("UNION ALL" in sql for sql, _ in statements)
     finally:
         event.remove(engine, "before_cursor_execute", capture)
+
+
+@pytest.mark.parametrize(("commands_newer_than_stop", "stopped"), [(49, True), (50, False)])
+def test_stop_history_reads_only_the_50_newest_commands_after_the_human_post(
+        postgres_scratch, commands_newer_than_stop, stopped):
+    engine, _ = postgres_scratch
+    workspace = str(uuid4())
+    with Session(engine) as db:
+        db.add(Workspace(id=workspace, name="Stop history"))
+        db.flush()
+        db.add_all([
+            EventRecord(id=f"{workspace}:human", network_id=workspace, type="workspace.message.posted",
+                        source="human:member", target="channel/room", timestamp=10),
+            EventRecord(id=f"{workspace}:stop", network_id=workspace, type="workspace.agent.control",
+                        source="human:member", target="openagents:worker", timestamp=11,
+                        payload={"action": "stop", "channel": "room"}),
+        ])
+        db.add_all(
+            EventRecord(id=f"{workspace}:{i}", network_id=workspace, type="workspace.agent.control",
+                        source="human:system", target="openagents:worker", timestamp=12 + i,
+                        payload={"action": "model.set", "sequence": i})
+            for i in range(commands_newer_than_stop)
+        )
+        db.commit()
+
+        history = PostgresStopHistory(EventStore(db, workspace, Service()))
+        expected = [{"action": "model.set", "sequence": i}
+                    for i in reversed(range(commands_newer_than_stop))]
+        if stopped:
+            expected.append({"action": "stop", "channel": "room"})
+        assert history.commands_after(10, 50) == expected
+        assert agent_work_stopped(history, "room") is stopped

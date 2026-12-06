@@ -1,10 +1,12 @@
 """Prepare room routing and the changes it will stage with the post."""
 
+import logging
 from dataclasses import dataclass, replace
 from typing import Protocol
 
 from app.business.conversations import Message
 from app.business.direct_messages import NO_RESPONSE, PRIVATE_METADATA
+from app.business.network_events import StopHistory
 from app.business.room_messages import PreparedRoomPost, RoomAddress, RoomChanges, RoomNotice, RoomPostMessage
 from app.business.room_routing import (
     TASK_CHANNEL_PREFIX,
@@ -14,6 +16,24 @@ from app.business.room_routing import (
     fallback_targets,
     title_from_message,
 )
+
+logger = logging.getLogger(__name__)
+
+
+def agent_work_stopped(history: StopHistory, room: str) -> bool:
+    """Keep a late agent reply from restarting work after a person presses Stop."""
+    try:
+        last_human = history.latest_human_post_at(room) or 0
+        for payload in history.commands_after(last_human, 50):
+            payload = payload or {}
+            if payload.get("action") == "stop":
+                channel = payload.get("channel")
+                if not channel or channel == room:
+                    return True
+        return False
+    except Exception:
+        logger.warning("Stop-state lookup failed", exc_info=True)
+        return False
 
 
 @dataclass(frozen=True)

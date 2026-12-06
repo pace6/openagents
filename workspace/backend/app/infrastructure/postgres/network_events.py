@@ -4,10 +4,13 @@ import json
 import logging
 import time
 from dataclasses import replace
+from uuid import uuid4
 
 from app import cache
 from app.business.network_events import CONTROL_EVENT, AgentCommand, NetworkEvent, NetworkEventPage
-from app.infrastructure.postgres.conversations import PostgresUnitOfWork, _scope_state
+from app.infrastructure.postgres.conversations import (
+    PostgresUnitOfWork, _scope_state, open_read_scope, schedule_effects,
+)
 from app.models import EventRecord
 from app.services.event_store import (
     Channel, EventMatch, Like, Order, PollMatch, PollScope, PollWindow, Projection,
@@ -55,31 +58,48 @@ class PostgresAgentCommands:
         self.work.write()
         return saved
 
-    def feed_effect(self, saved):
-        # The existing system command snapshot does not include visibility.
-        data = json.dumps({
-            "id": saved.id, "type": saved.type, "source": saved.source, "target": saved.target,
-            "payload": saved.payload, "metadata": saved.metadata, "timestamp": saved.timestamp,
-        }, default=str, separators=(",", ":")).encode()
-        topic = f"ws:{saved.network_id}:events"
 
-        def publish():
-            try:
-                cache.publish_event(topic, data)
-            except Exception:
-                logger.warning("Could not publish agent command", exc_info=True)
+def _command_snapshot_effect(saved: AgentCommand):
+    # The system command snapshot does not include visibility.
+    data = json.dumps({
+        "id": saved.id, "type": saved.type, "source": saved.source, "target": saved.target,
+        "payload": saved.payload, "metadata": saved.metadata, "timestamp": saved.timestamp,
+    }, default=str, separators=(",", ":")).encode()
+    topic = f"ws:{saved.network_id}:events"
 
-        return publish
+    def publish():
+        try:
+            cache.publish_event(topic, data)
+        except Exception:
+            logger.warning("Could not publish agent command", exc_info=True)
+
+    return publish
+
+
+def stage_agent_command(db, workspace, agent, action, payload):
+    """Append a system command and let the legacy parent's session commit it."""
+    workspace_id = str(workspace.id)
+    command = AgentCommand(
+        str(uuid4()), workspace_id, "human:system", f"openagents:{agent}", 0,
+        {"action": action, **(payload or {})}, {}, "direct",
+    )
+    with open_read_scope(db, workspace_id):
+        work = PostgresUnitOfWork(schedule_effects)
+        saved = PostgresAgentCommands(work).append(command)
+        work.after_caller_commit(_command_snapshot_effect(saved))
 
 
 class PostgresStopHistory:
+    def __init__(self, store):
+        self.store = store
+
     def latest_human_post_at(self, room):
-        return _scope_state.get().store.latest_timestamp(
+        return self.store.latest_timestamp(
             Channel(room), EventMatch(type="workspace.message.posted", source=Like("human:%")),
         )
 
     def commands_after(self, timestamp, limit):
-        return _scope_state.get().store.read_events(
+        return self.store.read_events(
             WorkspaceEvents(), Since(timestamp, limit, Order.NEWEST_BY_TIME, inclusive=False),
             EventMatch(type=CONTROL_EVENT), Projection.PAYLOAD,
         )

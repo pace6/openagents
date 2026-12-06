@@ -892,9 +892,11 @@ def _agent_chat_stopped(db, workspace, channel) -> bool:
     speaks again. A human message is the only thing that lifts it, which is
     what the button means to the person pressing it.
     """
-    from app.services.agent_commands import agent_work_stopped
+    from app.business.room_post_rules import agent_work_stopped
+    from app.infrastructure.postgres.network_events import PostgresStopHistory
+    from app.services.event_store import EventStore, Service
 
-    return agent_work_stopped(db, workspace, channel.name)
+    return agent_work_stopped(PostgresStopHistory(EventStore(db, str(workspace.id), Service())), channel.name)
 
 
 def _human_request_has_assignee(db, workspace, channel) -> bool:

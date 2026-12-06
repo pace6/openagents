@@ -1,7 +1,6 @@
 """Bind conversation operations and their adapters."""
 
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import partial
 from inspect import iscoroutinefunction
@@ -23,29 +22,21 @@ from app.business.room_post_rules import RoomPostRules
 from app.business.task_progress import TaskProgress
 from app.database import SessionLocal
 from app.infrastructure.direct_message_effects import DirectPostEffects
+from app.infrastructure.postgres.conversations import _effects as _effects
 from app.infrastructure.postgres.conversations import (
     PostgresAssistantNotes, PostgresInbox, PostgresMessages, PostgresUnitOfWork, open_read_scope,
+    schedule_effects,
 )
 from app.infrastructure.postgres.direct_messages import PostgresDirectMessageContext
 from app.infrastructure.postgres.deferred_routing import PostgresDeferredRouting
-from app.infrastructure.postgres.network_events import PostgresAgentCommands, PostgresNetworkEvents, PostgresStopHistory
+from app.infrastructure.postgres.network_events import PostgresAgentCommands, PostgresNetworkEvents
 from app.infrastructure.postgres.room_completion import PostgresRoomCompletion
 from app.infrastructure.postgres.room_messages import PostgresRoomPosting, open_room_post_scope
 from app.infrastructure.postgres.task_progress import PostgresTaskProgress
 from app.infrastructure.room_delivery import RoomDelivery
 from app.services import completion_routing
-from app.services.agent_commands import bind_agent_commands
 from app.services.event_delivery import notify_hosted_reply, notify_posted_people, publish_event_snapshot
 from app.services.message_staging import bind_message_writes
-
-
-_effects = ThreadPoolExecutor(max_workers=1, thread_name_prefix="conversation-effects")
-
-
-def schedule_effects(effect):
-    if iscoroutinefunction(effect):
-        raise TypeError("Async conversation effects require an async scheduler")
-    _effects.submit(effect)
 
 
 @contextmanager
@@ -70,10 +61,9 @@ def bind_read_ports():
     commands = PostgresAgentCommands(work)
     network_events.bind_network_events(
         WorkspaceEvents(work, PostgresNetworkEvents(), commands),
-        RoomAgentWork(work, commands, PostgresStopHistory()),
+        RoomAgentWork(work, commands),
         open_read_scope,
     )
-    bind_agent_commands(network_events.stage_agent_command, network_events.agent_work_stopped)
     messages = PostgresMessages(work)
     assistant_notes = PostgresAssistantNotes(work)
     bind_conversation_reads(

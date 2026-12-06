@@ -4,9 +4,11 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from inspect import iscoroutinefunction
 
 from sqlalchemy import event, update
 from sqlalchemy.orm import Session, SessionTransaction
@@ -26,6 +28,13 @@ from app.services.event_store import (
 )
 
 logger = logging.getLogger(__name__)
+_effects = ThreadPoolExecutor(max_workers=1, thread_name_prefix="conversation-effects")
+
+
+def schedule_effects(effect):
+    if iscoroutinefunction(effect):
+        raise TypeError("Async conversation effects require an async scheduler")
+    _effects.submit(effect)
 
 
 @dataclass

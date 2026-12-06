@@ -6,12 +6,27 @@ from sqlalchemy import select
 
 from app.business.network_events import NetworkEventPage
 from app.database import SessionLocal
+from app.infrastructure.postgres.conversations import _scope_state, open_read_scope
+from app.infrastructure.postgres.network_events import stage_agent_command
+from app.infrastructure.postgres.room_messages import PostgresRoomPosting
 from app.models import EventRecord, Workspace
 from app.mods.workspace_mod import _agent_chat_stopped
-from app.services.agent_commands import stage_agent_command
 
 
 CONTROL = "workspace.agent.control"
+
+
+@pytest.fixture
+def no_network_boundary(monkeypatch):
+    calls = []
+
+    def reject(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise AssertionError("Internal command work crossed the network Boundary")
+
+    monkeypatch.setattr("app.boundary.network_events._open_scope", reject)
+    yield
+    assert calls == []
 
 
 def post(client, workspace, kind=CONTROL, *, target="openagents:agent-alpha", **fields):
@@ -118,7 +133,14 @@ def test_generic_poll_boundary_translates_to_the_workspace_port(client, workspac
 
 
 @pytest.mark.parametrize("commit", [True, False])
-def test_direct_command_snapshot_follows_the_parent_transaction(db, workspace, monkeypatch, commit):
+@pytest.mark.parametrize(("action", "payload"), [
+    ("model.set", {"model": "next"}),
+    ("skill.install", {"skill": "review"}),
+    ("skill.uninstall", {"skill": "review"}),
+    ("relocate", {"relocation_id": "move"}),
+])
+def test_direct_command_snapshot_follows_the_parent_transaction(
+        db, workspace, monkeypatch, no_network_boundary, commit, action, payload):
     seen = []
 
     def publish(topic, payload):
@@ -132,8 +154,10 @@ def test_direct_command_snapshot_follows_the_parent_transaction(db, workspace, m
     monkeypatch.setattr("app.cache.publish_event", publish)
     ws = db.get(Workspace, workspace["id"])
     ws.name = "Parent value"
-    stage_agent_command(db, ws, "agent-alpha", "model.set", {"model": "next"})
+    stage_agent_command(db, ws, "agent-alpha", action, payload)
     assert seen == []
+    staged = db.scalar(select(EventRecord).where(EventRecord.type == CONTROL))
+    assert (staged.visibility, staged.payload) == ("direct", {"action": action, **payload})
     if not commit:
         db.rollback()
         assert seen == []
@@ -148,14 +172,15 @@ def test_direct_command_snapshot_follows_the_parent_transaction(db, workspace, m
     assert snapshot == {
         "id": snapshot["id"], "timestamp": snapshot["timestamp"],
         "type": CONTROL, "source": "human:system", "target": "openagents:agent-alpha",
-        "payload": {"action": "model.set", "model": "next"}, "metadata": {},
+        "payload": {"action": action, **payload}, "metadata": {},
     }
 
 
 @pytest.mark.parametrize(("scope", "timestamp", "stopped"), [
     (None, 11, True), ("room", 11, True), ("elsewhere", 11, False), (None, 10, False),
 ])
-def test_stop_uses_a_strictly_newer_room_or_workspace_command(db, workspace, scope, timestamp, stopped):
+def test_stop_uses_a_strictly_newer_room_or_workspace_command(
+        db, workspace, no_network_boundary, scope, timestamp, stopped):
     db.add_all([
         EventRecord(id="human", network_id=workspace["id"], type="workspace.message.posted",
                     source="human:someone", target="channel/room", timestamp=10),
@@ -166,3 +191,23 @@ def test_stop_uses_a_strictly_newer_room_or_workspace_command(db, workspace, sco
     db.commit()
 
     assert _agent_chat_stopped(db, SimpleNamespace(id=workspace["id"]), SimpleNamespace(name="room")) is stopped
+
+
+def test_room_routing_reads_stop_history_from_its_current_store(
+        db, workspace, monkeypatch, no_network_boundary):
+    with open_read_scope(db, workspace["id"]):
+        store = _scope_state.get().store
+        reads = []
+
+        def latest_timestamp(current_store, *args):
+            reads.append(("human", current_store is store))
+            return 10
+
+        def read_events(current_store, *args):
+            reads.append(("commands", current_store is store))
+            return [{"action": "stop", "channel": "room"}]
+
+        monkeypatch.setattr(type(store), "latest_timestamp", latest_timestamp)
+        monkeypatch.setattr(type(store), "read_events", read_events)
+        assert PostgresRoomPosting().stopped(SimpleNamespace(name="room")) is True
+        assert reads == [("human", True), ("commands", True)]

@@ -50,7 +50,7 @@ from app.access import (
 )
 from app.response import ResponseCode, json_response, success_response
 from app.routers.network import _workspace_filter
-from app.services.agent_commands import stage_agent_command
+from app.infrastructure.postgres.network_events import stage_agent_command
 from app.services.event_store import EventMatch, EventStore, Latest, Order, Service, WorkspaceEvents
 
 logger = logging.getLogger(__name__)

@@ -1,16 +1,12 @@
 """Workspace event reads and commands sent to agent runtimes."""
 
-import logging
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import ClassVar, Protocol
-from uuid import uuid4
 
 from app.business.conversations import Poll, UnitOfWork
 
 
 CONTROL_EVENT = "workspace.agent.control"
-logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -62,8 +58,6 @@ class NetworkEvents(Protocol):
 class AgentCommands(Protocol):
     def append(self, command: AgentCommand) -> AgentCommand: ...
 
-    def feed_effect(self, saved: AgentCommand) -> Callable[[], None]: ...
-
 
 class StopHistory(Protocol):
     def latest_human_post_at(self, room: str) -> int | None: ...
@@ -76,13 +70,9 @@ class WorkspaceEventPort(Protocol):
 
     def submit_agent_command(self, command: AgentCommand) -> AgentCommand: ...
 
-    def stage_agent_command(self, workspace: str, agent: str, action: str, payload: dict) -> None: ...
-
 
 class RoomAgentWorkPort(Protocol):
     def stop_agent_work(self, command: AgentCommand) -> AgentCommand: ...
-
-    def agent_work_stopped(self, room: str) -> bool: ...
 
 
 def _commit_command(work: UnitOfWork, commands: AgentCommands, command: AgentCommand) -> AgentCommand:
@@ -117,34 +107,11 @@ class WorkspaceEvents:
     def submit_agent_command(self, command: AgentCommand) -> AgentCommand:
         return _commit_command(self.work, self.commands, command)
 
-    def stage_agent_command(self, workspace: str, agent: str, action: str, payload: dict) -> None:
-        """Stage a command in the model, skill or relocation operation's transaction."""
-        saved = self.commands.append(AgentCommand(
-            str(uuid4()), workspace, "human:system", f"openagents:{agent}", 0,
-            {"action": action, **(payload or {})}, {}, "direct",
-        ))
-        self.work.after_commit(self.commands.feed_effect(saved))
-
 
 class RoomAgentWork:
-    def __init__(self, work: UnitOfWork, commands: AgentCommands, history: StopHistory):
+    def __init__(self, work: UnitOfWork, commands: AgentCommands):
         self.work = work
         self.commands = commands
-        self.history = history
 
     def stop_agent_work(self, command: AgentCommand) -> AgentCommand:
         return _commit_command(self.work, self.commands, command)
-
-    def agent_work_stopped(self, room: str) -> bool:
-        try:
-            last_human = self.history.latest_human_post_at(room) or 0
-            for payload in self.history.commands_after(last_human, 50):
-                payload = payload or {}
-                if payload.get("action") == "stop":
-                    channel = payload.get("channel")
-                    if not channel or channel == room:
-                        return True
-            return False
-        except Exception:
-            logger.warning("Stop-state lookup failed", exc_info=True)
-            return False

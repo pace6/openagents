@@ -12,9 +12,12 @@ from openagents.core.onm_mods import EventRejected, PipelineContext
 from app.business.conversations import AsyncEffect, Message
 from app.business.direct_messages import NO_RESPONSE
 from app.business.room_messages import RoomNotice, RoomWriteState
-from app.business.room_post_rules import ActiveRoomWorkflow, PostingRoom, RoomAgent, RoomPostingIdentity
+from app.business.room_post_rules import (
+    ActiveRoomWorkflow, PostingRoom, RoomAgent, RoomPostingIdentity, agent_work_stopped,
+)
 from app.config import config
 from app.infrastructure.postgres.conversations import _scope_state, open_read_scope
+from app.infrastructure.postgres.network_events import PostgresStopHistory
 from app.infrastructure.postgres.task_progress import read_task_progress
 from app.models import AgentService, Channel, ChannelMember, KanbanTask, User, Workspace, WorkspaceMember
 from app.mods import workspace_mod as routing
@@ -195,8 +198,7 @@ class PostgresRoomPosting:
         return routing._online_participant_names(db, workspace, room)
 
     def stopped(self, room):
-        db, workspace = _database()
-        return routing._agent_chat_stopped(db, workspace, room)
+        return agent_work_stopped(PostgresStopHistory(_scope_state.get().store), room.name)
 
     def review_handoff(self, message, room):
         from app.services.review_handoff import reviewer_targets
