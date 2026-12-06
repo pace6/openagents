@@ -1,25 +1,26 @@
 """Bind conversation operations and their adapters."""
 
 import asyncio
+import logging
+from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
 from functools import partial
 from inspect import iscoroutinefunction
 
 from app.boundary.conversations import (
     bind_conversation_reads, bind_deferred_routing, bind_direct_messages,
-    bind_message_staging, bind_room_completion, bind_room_messages,
-    bind_task_progress, classify_task_post, post_hosted_direct_reply, post_hosted_room_reply, route_room_completion,
-    run_with_async_effects, stage_produced_message,
+    bind_message_staging, bind_room_follow_ups, bind_room_messages, classify_task_post,
+    post_hosted_direct_reply, post_hosted_room_reply, route_room_completion, stage_produced_message,
 )
 from app.boundary import network_events
-from app.business.conversations import ConversationReads
+from app.business.conversations import ConversationReads, Message
 from app.business.deferred_routing import RouteDeferred
 from app.business.direct_messages import DirectMessages
 from app.business.network_events import RoomAgentWork, WorkspaceEvents
-from app.business.room_completion import RoomCompletion
+from app.business.room_completion import RoomCompletion, RoomCompletionPort
 from app.business.room_messages import RoomMessages
 from app.business.room_post_rules import RoomPostRules
-from app.business.task_progress import TaskProgress
+from app.business.task_progress import TaskProgress, TaskProgressPort
 from app.database import SessionLocal
 from app.infrastructure.direct_message_effects import DirectPostEffects
 from app.infrastructure.postgres.conversations import _effects as _effects
@@ -39,10 +40,49 @@ from app.services.event_delivery import notify_hosted_reply, notify_posted_peopl
 from app.services.message_staging import bind_message_writes
 
 
+logger = logging.getLogger(__name__)
+
+
 @contextmanager
 def _background_scope(workspace_id, *, schedule):
     with SessionLocal() as db, open_read_scope(db, workspace_id, schedule=schedule):
         yield
+
+
+async def run_with_async_effects(open_scope, operation, workspace_id, request):
+    def commit():
+        effects = []
+        with open_scope(workspace_id, schedule=effects.append):
+            asyncio.run(operation(request))
+        return effects
+
+    for effect in await asyncio.to_thread(commit):
+        if iscoroutinefunction(effect):
+            await effect()
+        else:
+            await asyncio.to_thread(effect)
+
+
+class RoomFollowUpRunner:
+    def __init__(self, completion: RoomCompletionPort, tasks: TaskProgressPort,
+                 run: Callable[[Callable[[Message], Awaitable[object]], str, Message], Awaitable[None]]):
+        if not iscoroutinefunction(run):
+            raise TypeError("Room routing requires an async effect scheduler")
+        self.completion = completion
+        self.tasks = tasks
+        self.run = run
+
+    async def complete_room(self, answer: Message) -> None:
+        try:
+            await self.run(self.completion.route_completion, answer.network_id, answer)
+        except Exception:
+            logger.exception("Completion routing failed for %s", answer.id)
+
+    async def classify_task_post(self, message: Message) -> None:
+        try:
+            await self.run(self.tasks.classify_post, message.network_id, message)
+        except Exception:
+            logger.exception("Kanban task progress hook failed for %s", message.id)
 
 
 def bind_read_ports():
@@ -80,7 +120,13 @@ def bind_read_ports():
         partial(open_read_scope, direct_effects=hosted),
     )
     cloud_agent.bind_direct_reply(post_hosted_direct_reply)
-    room = PostgresRoomPosting(route_room_completion, classify_task_post)
+    delivery = RoomDelivery(invoke_hosted)
+    run_routing = partial(run_with_async_effects, _background_scope)
+    completion = RoomCompletion(work, PostgresRoomCompletion(messages), completion_routing, delivery)
+    tasks = PostgresTaskProgress(work)
+    follow_ups = RoomFollowUpRunner(completion, TaskProgress(work, tasks, tasks), run_routing)
+    bind_room_follow_ups(follow_ups)
+    room = PostgresRoomPosting(follow_ups)
     posts = RoomMessages(work, messages, RoomPostRules(room), room, room)
     bind_room_messages(posts, open_room_post_scope)
     bind_message_staging(posts, direct, open_read_scope, schedule_parent_post)
@@ -94,11 +140,6 @@ def bind_read_ports():
             assistant_notes.append_note(message)
 
     bind_message_writes(stage_produced_message, append_history, append_assistant_note)
-    delivery = RoomDelivery(invoke_hosted)
-    run_routing = partial(run_with_async_effects, _background_scope)
-    bind_room_completion(RoomCompletion(work, PostgresRoomCompletion(messages), completion_routing, delivery), run_routing)
     deferred = PostgresDeferredRouting(work, messages)
     bind_deferred_routing(RouteDeferred(work, deferred, deferred, delivery), run_routing)
-    tasks = PostgresTaskProgress(work)
-    bind_task_progress(TaskProgress(work, tasks, tasks), _background_scope)
     cloud_agent.bind_room_reply(post_hosted_room_reply, route_room_completion, classify_task_post)

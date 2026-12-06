@@ -1,7 +1,9 @@
 import ast
 import sys
 from collections import deque
+from functools import partial
 from importlib.util import resolve_name
+from inspect import getargvalues
 from pathlib import Path
 
 import pytest
@@ -39,6 +41,37 @@ LEGACY_EDGES = {
     ("app.services.grokbot_agent", "app.boundary.conversations"): "Grok context reads, removed by the agent runtimes slice.",
     ("app.services.hermes_agent", "app.boundary.conversations"): "Hermes context reads, removed by the agent runtimes slice.",
     ("app.services.hermes_agent", "app.routers.bot_mcp"): "Hermes MCP endpoint lookup, removed by the agent runtimes slice.",
+}
+LEGACY_ADAPTER_IMPORTS = {
+    ("app.routers.workspaces", "app.infrastructure.postgres.network_events"): "W4/W5 model and skill commands.",
+    ("app.services.guest_links", "app.infrastructure.postgres.network_events"): "Sharing relocation commands.",
+}
+MESSAGE_STAGING_OWNERS = {
+    "app.services.approvals": "Approval/Sharing",
+    "app.services.service_requests": "Approval/Sharing",
+    "app.services.public_shares": "Approval/Sharing",
+    "app.services.agent_sharing_requests": "Approval/Sharing",
+    "app.services.guest_links": "Sharing/Access",
+    "app.services.workflow": "Workflow",
+    "app.services.watches": "Watch",
+    "app.services.integrations": "Service integrations",
+    "app.services.virtual_replies": "DM assistant notes",
+    "app.main": "Routine (timer and routine loop)",
+}
+# Receiver and parameter name identify where startup supplies each callable.
+LEGACY_STARTUP_BRIDGES = {
+    # services.message_staging.stage_message
+    ("app.services.message_staging.bind_message_writes", "entry",
+     "app.boundary.conversations.stage_produced_message"): MESSAGE_STAGING_OWNERS,
+    # services.cloud_agent._post_direct_reply, _post_room_reply, _route_room_completion, _classify_task_post
+    ("app.services.cloud_agent.bind_direct_reply", "post",
+     "app.boundary.conversations.post_hosted_direct_reply"): "Agent runtimes",
+    ("app.services.cloud_agent.bind_room_reply", "post",
+     "app.boundary.conversations.post_hosted_room_reply"): "Agent runtimes",
+    ("app.services.cloud_agent.bind_room_reply", "route_completion",
+     "app.boundary.conversations.route_room_completion"): "Agent runtimes",
+    ("app.services.cloud_agent.bind_room_reply", "classify_task",
+     "app.boundary.conversations.classify_task_post"): "Agent runtimes",
 }
 
 
@@ -114,6 +147,104 @@ def test_conversation_adapters_do_not_import_boundary_or_routers():
         used_exceptions.update(used)
     assert not violations, "\n\n".join("\n".join(path) for path in violations)
     assert used_exceptions == exceptions.keys(), f"Remove stale import exceptions: {exceptions.keys() - used_exceptions}"
+
+
+def sources_in(package):
+    for path in (BACKEND / "app" / package).rglob("*.py"):
+        module = ".".join(path.relative_to(BACKEND).with_suffix("").parts).removesuffix(".__init__")
+        yield module, path
+
+
+def assert_listed(actual, exceptions):
+    unlisted = actual - exceptions.keys()
+    stale = exceptions.keys() - actual
+    assert not (unlisted or stale), f"Unlisted edges: {sorted(unlisted)}\nRemove stale edges: {sorted(stale)}"
+
+
+def test_legacy_adapter_imports_are_listed():
+    edges = {
+        (module, imported)
+        for package in ("routers", "boundary", "services")
+        for module, path in sources_in(package)
+        for _, imported in imported_modules(module, path)
+        if imported == "app.infrastructure" or imported.startswith("app.infrastructure.")
+    }
+    assert_listed(edges, LEGACY_ADAPTER_IMPORTS)
+
+
+def _boundary_callables(value):
+    if isinstance(value, partial):
+        yield from _boundary_callables(value.func)
+        yield from _boundary_callables(value.args)
+        yield from _boundary_callables(value.keywords)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _boundary_callables(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _boundary_callables(item)
+    elif callable(value):
+        module = getattr(value, "__module__", "")
+        if module and is_forbidden(module):
+            name = getattr(value, "__qualname__", type(value).__qualname__)
+            yield f"{module}.{name}"
+
+
+def startup_bridges(bind):
+    """See the arguments to real service and adapter calls during composition."""
+    bridges = set()
+
+    def observe(frame, event, arg):
+        if event != "call":
+            return
+        module = frame.f_globals.get("__name__", "")
+        if not module.startswith(("app.services.", "app.infrastructure.")):
+            return
+        receiver = f"{module}.{frame.f_code.co_qualname}"
+        names, varargs, keywords, values = getargvalues(frame)
+        for name in [*names, varargs, keywords]:
+            if name and name != "self":
+                bridges.update((receiver, name, target) for target in _boundary_callables(values[name]))
+
+    previous = sys.getprofile()
+    sys.setprofile(observe)
+    try:
+        bind()
+    finally:
+        sys.setprofile(previous)
+    return bridges
+
+
+def test_startup_boundary_bridges_are_listed(integration_app):
+    from app.read_composition import bind_read_ports
+
+    assert_listed(startup_bridges(bind_read_ports), LEGACY_STARTUP_BRIDGES)
+
+
+def test_startup_audit_detects_a_boundary_callback_given_to_an_adapter():
+    from app.boundary.conversations import route_room_completion
+    from app.infrastructure.postgres.room_messages import PostgresRoomPosting
+
+    bridges = startup_bridges(lambda: PostgresRoomPosting(partial(route_room_completion)))
+    with pytest.raises(AssertionError, match=r"Unlisted edges:.*PostgresRoomPosting.__init__"):
+        assert_listed(bridges, {})
+
+
+def test_message_staging_bridge_owners_match_its_legacy_callers():
+    callers = set()
+    for module, path in (*sources_in("services"), ("app.main", BACKEND / "app" / "main.py")):
+        if module == "app.services.message_staging":
+            continue
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))):
+            if (isinstance(node, ast.ImportFrom) and node.module == "app.services.message_staging"
+                    and any(name.name in {"stage_message", "try_stage_message", "try_stage_message_blocking"}
+                            for name in node.names)):
+                callers.add(module)
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name) and node.func.value.id == "approvals"
+                    and node.func.attr == "_emit"):
+                callers.add(module)
+    assert_listed(callers, MESSAGE_STAGING_OWNERS)
 
 
 @pytest.mark.parametrize("target", ["boundary", "main"])

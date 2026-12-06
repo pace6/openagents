@@ -1,10 +1,12 @@
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from sqlalchemy import select
 
 from app.business.network_events import NetworkEventPage
+from app.business.room_messages import RoomFollowUps
 from app.database import SessionLocal
 from app.infrastructure.postgres.conversations import _scope_state, open_read_scope
 from app.infrastructure.postgres.network_events import stage_agent_command
@@ -209,5 +211,5 @@ def test_room_routing_reads_stop_history_from_its_current_store(
 
         monkeypatch.setattr(type(store), "latest_timestamp", latest_timestamp)
         monkeypatch.setattr(type(store), "read_events", read_events)
-        assert PostgresRoomPosting().stopped(SimpleNamespace(name="room")) is True
+        assert PostgresRoomPosting(Mock(spec=RoomFollowUps)).stopped(SimpleNamespace(name="room")) is True
         assert reads == [("human", True), ("commands", True)]

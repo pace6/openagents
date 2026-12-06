@@ -329,13 +329,14 @@ def test_completion_failure_does_not_end_the_http_background_queue(monkeypatch, 
     from starlette.background import BackgroundTasks
     from app.boundary import conversations
     from app.business.conversations import Message
+    from app.read_composition import RoomFollowUpRunner, run_with_async_effects
 
     class FailingCompletion:
         async def route_completion(self, message):
             raise RuntimeError("could not save the routing decision")
 
-    run = partial(conversations.run_with_async_effects, lambda *_args, **_kw: nullcontext())
-    monkeypatch.setattr(conversations, "_room_completion", (FailingCompletion(), run))
+    run = partial(run_with_async_effects, lambda *_args, **_kw: nullcontext())
+    monkeypatch.setattr(conversations, "_room_follow_ups", RoomFollowUpRunner(FailingCompletion(), MagicMock(), run))
     message = Message("saved-answer", "workspace", "workspace.message.posted", "openagents:agent",
                       "channel/test", 100, {}, {}, "channel")
     ran = []

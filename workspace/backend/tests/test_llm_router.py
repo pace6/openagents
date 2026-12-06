@@ -15,7 +15,7 @@ from app.mods.workspace_mod import _anthropic_text, _route_with_llm
 
 
 async def prepare_room_post(event, context):
-    from app.business.room_messages import RoomAddress, RoomPostMessage
+    from app.business.room_messages import RoomAddress, RoomFollowUps, RoomPostMessage
     from app.business.room_post_rules import RoomPostRules
     from app.infrastructure.postgres.room_messages import PostgresRoomPosting, open_room_post_scope
 
@@ -25,7 +25,7 @@ async def prepare_room_post(event, context):
                               event.timestamp, event.payload, event.metadata, event.visibility)
     with open_room_post_scope(extra["db"], workspace.id, token=extra.get("token"),
                               bearer=extra.get("bearer_token"), defer_routing=bool(extra.get("defer_routing"))):
-        plan = await RoomPostRules(PostgresRoomPosting()).prepare(message)
+        plan = await RoomPostRules(PostgresRoomPosting(MagicMock(spec=RoomFollowUps))).prepare(message)
     event.payload, event.metadata = plan.message.payload, plan.message.metadata
     return plan
 

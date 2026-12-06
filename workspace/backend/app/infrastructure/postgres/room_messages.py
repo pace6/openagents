@@ -11,7 +11,7 @@ from openagents.core.onm_mods import EventRejected, PipelineContext
 
 from app.business.conversations import AsyncEffect, Message
 from app.business.direct_messages import NO_RESPONSE
-from app.business.room_messages import RoomNotice, RoomWriteState
+from app.business.room_messages import RoomFollowUps, RoomNotice, RoomWriteState
 from app.business.room_post_rules import (
     ActiveRoomWorkflow, PostingRoom, RoomAgent, RoomPostingIdentity, agent_work_stopped,
 )
@@ -79,9 +79,8 @@ def _prospective_person(message, identity):
 
 
 class PostgresRoomPosting:
-    def __init__(self, complete_room=None, classify_task=None):
-        self.complete_room = complete_room
-        self.classify_task = classify_task
+    def __init__(self, follow_ups: RoomFollowUps):
+        self.follow_ups = follow_ups
 
     def session_revoked(self, message):
         if not message.source.startswith("openagents:"):
@@ -311,9 +310,9 @@ class PostgresRoomPosting:
             if posted.notices and not _entry.get().collect_notices:
                 effects.append(partial(publish_notices, workspace_id, posted.notices))
             if plan.classify_task and message.source.startswith("openagents:"):
-                effects.append(AsyncEffect(partial(self.classify_task, message)))
+                effects.append(AsyncEffect(partial(self.follow_ups.classify_task_post, message)))
             if plan.route_completion:
-                effects.append(AsyncEffect(partial(self.complete_room, message)))
+                effects.append(AsyncEffect(partial(self.follow_ups.complete_room, message)))
             return tuple(effects)
         if _entry.get().runtime_sender == message.source:
             return (partial(notify_hosted_reply, workspace_id, snapshot),
