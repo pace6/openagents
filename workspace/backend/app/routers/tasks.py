@@ -24,6 +24,7 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models import Channel, KanbanTask, Workflow, Workspace, WorkspaceMember
 from app.response import ResponseCode, json_response, success_response
+from app.services.message_staging import try_stage_message_blocking
 from app.routers.network import (
     _emit_event_blocking,
     _resolve_workspace,
@@ -709,7 +710,8 @@ def assign_task(
         },
         metadata={"target_agents": [agent]},
     )
-    _emit_event_blocking(kickoff, workspace, db, token=x_workspace_token)
+    if try_stage_message_blocking(kickoff, workspace, db, token=x_workspace_token) is not None:
+        db.commit()
 
     # 3. Move the card to In Progress.
     task.assignee = agent

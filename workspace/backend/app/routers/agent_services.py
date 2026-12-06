@@ -10,6 +10,7 @@ from app.database import get_db
 from app.models import AgentService, Channel, WorkspaceMember, WorkspaceMembership, User
 from app.response import success_response
 from app.routers.sharing import _load, _person_only, _after_message_hooks
+from app.services.message_staging import try_stage_message_blocking
 from app.routers.network import _emit_event_blocking
 from app.services.access_model import can_use_service, service_resource
 from openagents.core.onm_events import Event
@@ -115,10 +116,11 @@ def start_service_request(sid: str, body: RequestInput, network: str, background
     channel.service_id = service.id
     db.commit()
     notices = []
-    posted = _emit_event_blocking(Event(type="workspace.message.posted", source=source, target=f"channel/{name}",
+    posted = try_stage_message_blocking(Event(type="workspace.message.posted", source=source, target=f"channel/{name}",
         payload={"content": f"@{service.agent_name} {content}", "sender_email": email, "message_type": "chat"},
-        metadata={"sender_email": email}), ctx.workspace, db, token=ctx.workspace.password_hash, notice_output=notices)
+        metadata={"sender_email": email}), ctx.workspace, db, token=ctx.workspace.password_hash, notices=notices)
     if posted is None:
         raise HTTPException(502, "Request created but could not be delivered")
+    db.commit()
     _after_message_hooks(background_tasks, ctx.wid, posted, notices)
     return success_response({"channel": name, "title": service.name})

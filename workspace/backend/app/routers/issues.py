@@ -21,6 +21,7 @@ from app.access import resolve_current_user, role_at_least, verify_workspace_acc
 from app.database import get_db
 from app.models import Channel, Issue, IssueBoard, IssueComment, IssueThread, IssueAgentSharing, ApprovalRequest, NotificationRecord, WorkspaceMember, WorkspaceMembership, User, Workspace
 from app.response import success_response
+from app.services.message_staging import try_stage_message_blocking
 from app.routers.network import _emit_event_blocking, _resolve_workspace
 from app.services.event_store import (
     Channels,
@@ -1254,7 +1255,7 @@ def _comment_attachments(db, workspace, file_ids):
 
 def _continue_issue_work(db, workspace, issue, channel, actor, actor_name, agents, content, background_tasks, file_ids=()):
     attachments = _comment_attachments(db, workspace, list(file_ids))
-    sent = _emit_event_blocking(Event(
+    sent = try_stage_message_blocking(Event(
         type="workspace.message.posted", source=actor, target=f"channel/{channel.name}",
         payload={"content": content, "message_type": "chat", "sender_name": actor_name,
                  **({"attachments": attachments} if attachments else {}),
@@ -1263,6 +1264,7 @@ def _continue_issue_work(db, workspace, issue, channel, actor, actor_name, agent
     ), workspace, db, token=workspace.password_hash)
     if sent is None:
         raise HTTPException(502, "Could not deliver the reply to the linked thread")
+    db.commit()
     db.refresh(issue, with_for_update=True)
     if issue.status == "open":
         issue.set_status("in_progress")
@@ -1336,12 +1338,13 @@ def _start_issue_work(db, workspace, issue, actor, actor_name, agents, instructi
         },
         metadata={"target_agents": agents},
     )
-    sent = _emit_event_blocking(kickoff, workspace, db, token=workspace.password_hash)
+    sent = try_stage_message_blocking(kickoff, workspace, db, token=workspace.password_hash)
     if sent is None:
         raise HTTPException(
             502,
             "Thread created, but the request could not be delivered. Open the linked thread to retry.",
         )
+    db.commit()
     db.refresh(issue, with_for_update=True)
     if issue.status == "open":
         issue.set_status("in_progress")

@@ -75,7 +75,7 @@ def test_operations_on_existing_tab_publish_preview(client, db, workspace, setup
 
 def test_rejected_card_can_be_retried(db, setup, monkeypatch):
     ws,tab=setup
-    monkeypatch.setattr(browser, '_emit_event', AsyncMock(return_value=None))
+    monkeypatch.setattr(browser, 'try_stage_message', AsyncMock(return_value=None))
     asyncio.run(browser._record_browser_work(db,ws,tab,tab.created_by,'browser-demo','click'))
     db.refresh(tab)
     assert tab.artifact_channels == []

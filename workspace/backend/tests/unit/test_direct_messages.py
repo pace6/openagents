@@ -5,7 +5,7 @@ from dataclasses import replace
 
 import pytest
 
-from app.business.conversations import AppendedMessage, Message
+from app.business.conversations import AppendedMessage, ApprovedTarget, Message
 from app.business.direct_messages import (
     PRIVATE_METADATA,
     DeliveryConflict,
@@ -61,6 +61,9 @@ class MemoryMessages:
         assert message.id not in self.work.saved
         self.work.writes[message.id] = message
         return AppendedMessage(message, ())
+
+    def append_notice(self, message):
+        return self.append(message)
 
     def get(self, message_id):
         return self.work.saved.get(message_id)
@@ -141,6 +144,35 @@ def ports():
 def operations(ports):
     work, messages, context, effects = ports
     return DirectMessages(work, messages, context, effects, effects)
+
+
+def test_assistant_relay_stages_one_correlated_dm_for_its_parent(ports):
+    work, _, _, effects = ports
+    reply = message(source="openagents:bot", target="human:owner@example.test", metadata={
+        "target_agents": ["__no_response__"], "_delivery_hash": "receipt",
+    })
+    posted = asyncio.run(operations(ports).stage_message(reply, item="note")).message
+
+    assert posted.metadata == {**reply.metadata, "in_reply_to": "note"}
+    assert posted.visibility == "direct"
+    assert work.writes == {posted.id: posted}
+    assert not work.commits and not work.pending_effects
+    work.commit()
+    work.run_effects()
+    assert work.saved == {posted.id: posted}
+    assert effects.calls == []
+
+
+def test_approved_dm_is_staged_without_a_second_gate(ports):
+    work, _, context, _ = ports
+    context.approval_card = message(id="second-approval")
+    request = message(target="openagents:worker", metadata={"thread_agent_instructions": {"spoofed": ""}})
+
+    staged = asyncio.run(operations(ports).stage_message(request, approved=ApprovedTarget("worker"))).message
+
+    assert staged.metadata == {"target_agents": ["worker"]}
+    assert work.writes == {staged.id: staged}
+    assert not work.commits and not work.pending_effects
 
 
 def message(**changes):

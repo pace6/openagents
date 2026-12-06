@@ -49,6 +49,7 @@ from app.config import config
 from app.database import get_db
 from app.models import AgentPin, Channel, ChannelHumanMember, ChannelMember, FileRecord, User, Workspace, WorkspaceCollaborator, WorkspaceInvite, WorkspaceMember, WorkspaceMembership
 from app.response import ResponseCode, json_response, success_response
+from app.services.message_staging import try_stage_message_blocking
 from app.routers.network import (
     _emit_event_blocking,
     _resolve_workspace,
@@ -978,9 +979,10 @@ def start_request(
         metadata={"sender_email": email},
     )
     notices = []
-    posted = _emit_event_blocking(post_evt, ctx.workspace, db, token=machine_token, notice_output=notices)
+    posted = try_stage_message_blocking(post_evt, ctx.workspace, db, token=machine_token, notices=notices)
     if posted is None:
         return json_response(ResponseCode.INTERNAL_ERROR, "Thread created but the first message was rejected")
+    db.commit()
 
     ch = _get_channel(db, ctx, channel_name)
     if ch is not None and _norm(ch.director_email) != email:

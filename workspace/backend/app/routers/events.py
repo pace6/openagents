@@ -12,7 +12,6 @@ import hashlib
 import json as _json
 import logging
 import time
-from functools import partial
 from types import SimpleNamespace
 from typing import Optional
 from uuid import UUID
@@ -27,7 +26,8 @@ from starlette.concurrency import run_in_threadpool
 
 from app import cache
 from app.boundary.conversations import (
-    classify_task_post, conversation_reads, conversation_writes, post_direct_event, post_room_event, route_room_completion,
+    classify_task_post, conversation_reads, post_direct_event, post_room_event, route_room_completion,
+    stage_produced_message,
 )
 from app.boundary.event_tasks import schedule_event_fanout, schedule_message_followups
 from app.business.direct_messages import (
@@ -35,7 +35,7 @@ from app.business.direct_messages import (
     DeliveryConflict, DirectMessageRejected, structured_status_kind,
 )
 from app.business.conversations import AppendedMessage, AssistantHistory, AssistantTimeline, Poll
-from app.business.room_messages import AppendedRoomMessage, RoomMessageRejected
+from app.business.room_messages import AppendedRoomMessage, RoomMessageRejected, RoutingAssignment
 from app.database import SessionLocal, get_db
 from app.models import Channel, ChannelMember, EventRecord, Node, Workspace
 from app.pipeline_factory import pipeline
@@ -43,7 +43,7 @@ from app.response import ResponseCode, json_response, success_response
 from app.routers.network import _verify_workspace_access, _workspace_filter
 from app.services import link_previews
 from app.services.event_delivery import (
-    deliver_posted_snapshot, event_payload, invalidate_poll_cache, poll_filter_hash,
+    event_payload, invalidate_poll_cache, poll_filter_hash,
     publish_event_snapshot, publish_message_feed,
 )
 from app.services.event_store import (
@@ -366,50 +366,12 @@ def send_event(
         event.target.startswith(("human:", "openagents:")) or event.visibility == "direct"
     ):
         return _post_http_direct_message(event, context, background_tasks, body.idempotency_key)
-    if event.type == "workspace.message.posted" and event.target.startswith("channel/"):
+    if event.type == "workspace.message.posted":
         return _post_http_room_message(event, context, background_tasks, body.idempotency_key, preview_url)
 
     if body.idempotency_key:
-        if body.type != "workspace.message.posted":
-            return json_response(ResponseCode.BAD_REQUEST, "Idempotency keys are supported only for messages")
-        # A receipt lookup must not bypass auth or let a replaced session keep
-        # posting. Normal first delivery still runs the complete pipeline below.
-        from app.mods.auth import AuthMod
-        if asyncio.run(AuthMod().process(event, context)) is None:
-            return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
-        if source.startswith("openagents:"):
-            from app.services.agent_sessions import validate_session
-            if validate_session(db, workspace.id, source[len("openagents:"):], event.metadata.get("session_id")):
-                return json_response(ResponseCode.UNAUTHORIZED, "session_revoked: another client is now running as this agent")
-        from app.services.message_delivery import prepare_delivery
-        try:
-            receipt = prepare_delivery(db, event, body.idempotency_key)
-        except ValueError as exc:
-            return json_response(ResponseCode.CONFLICT, str(exc))
-        if receipt:
-            return _scrub_if_guest_agent(db, workspace, receipt.source, success_response({
-                "id": receipt.id, "type": receipt.type, "source": receipt.source,
-                "target": receipt.target, "payload": receipt.payload,
-                "timestamp": receipt.timestamp, "metadata": receipt.metadata_,
-            }))
-
-    if event.type != "workspace.message.posted":
-        return _process_event(event, context, background_tasks)
-
-    notices = []
-    with conversation_writes(db, workspace.id, schedule=background_tasks.add_task) as (work, messages):
-        def append(message):
-            appended = messages.append(message)
-            notices.extend(appended.notices)
-            return appended.message
-
-        context.extra["append_message"] = append
-        work.open()
-        try:
-            return _process_event(event, context, background_tasks, preview_url, work=work, notices=notices)
-        except Exception:
-            work.rollback()
-            raise
+        return json_response(ResponseCode.BAD_REQUEST, "Idempotency keys are supported only for messages")
+    return _process_event(event, context, background_tasks)
 
 
 def _post_http_direct_message(event, context, background_tasks, key):
@@ -448,7 +410,7 @@ def _post_http_direct_message(event, context, background_tasks, key):
 
 def _post_http_room_message(event, context, background_tasks, key, preview_url):
     item = event.metadata.get("in_reply_to")
-    correlated = (event.source.startswith("openagents:") and isinstance(item, str)
+    correlated = (event.target.startswith("channel/") and event.source.startswith("openagents:") and isinstance(item, str)
                   and event.metadata.get("status_kind") == "completed")
     try:
         result = asyncio.run(post_room_event(
@@ -486,7 +448,7 @@ def _post_http_room_message(event, context, background_tasks, key, preview_url):
     )
 
 
-def _process_event(event, context, background_tasks, preview_url=None, *, work=None, notices=()):
+def _process_event(event, context, background_tasks):
     db, workspace = context.extra["db"], context.extra["workspace"]
     # The sync endpoint runs the pipeline in a worker with its own event loop.
     try:
@@ -504,17 +466,13 @@ def _process_event(event, context, background_tasks, preview_url=None, *, work=N
     # Session revocation: another client has since joined as this agent.
     # Return a clear error so the stale client can stop its adapter.
     if result.metadata.get("session_error") == "session_revoked":
-        if work is None:
-            db.rollback()
-        else:
-            work.rollback()
+        db.rollback()
         return json_response(
             ResponseCode.UNAUTHORIZED,
             SESSION_REVOKED,
         )
 
-    if work is None:
-        db.commit()
+    db.commit()
 
     workspace_id = str(workspace.id)
     event_snapshot = {
@@ -528,23 +486,8 @@ def _process_event(event, context, background_tasks, preview_url=None, *, work=N
         "visibility": getattr(getattr(result, "visibility", None), "value", None)
         or str(getattr(result, "visibility", None) or event.visibility or "channel"),
     }
-    if work is not None:
-        work.after_commit(partial(deliver_posted_snapshot, workspace_id, event_snapshot, tuple(notices)))
-        work.commit()
     schedule_event_fanout(background_tasks, workspace_id, event_snapshot)
-
-    if work is None:
-        publish_event_snapshot(workspace_id, event_snapshot)
-
-    if result.type == "workspace.message.posted":
-        from app.routers.erawan_builder import forward_progress
-
-        schedule_message_followups(background_tasks, workspace_id, event_snapshot, builder_progress=forward_progress)
-
-    if preview_url and result.type == "workspace.message.posted":
-        other_tasks = BackgroundTasks(tuple(background_tasks.tasks))
-        background_tasks.tasks.clear()
-        background_tasks.add_task(link_previews.alongside, other_tasks, workspace_id, result.id, preview_url)
+    publish_event_snapshot(workspace_id, event_snapshot)
 
     return _scrub_if_guest_agent(db, workspace, result.source, success_response({
         "id": result.id,
@@ -681,11 +624,11 @@ def send_assistant_note(
 ):
     from app.services.assistant_notes import send
     from app.services.cloud_agent import invoke_cloud_agents
-    from app.services.virtual_rooms import ASSISTANTS, snapshot, publish_source
+    from app.services.virtual_rooms import ASSISTANTS, publish_source
 
     workspace, viewer = _note_viewer(db, network, x_workspace_token, authorization)
     note, source = send(db, workspace, viewer, event_id, body.agent, body.note)
-    background_tasks.add_task(invoke_cloud_agents, str(workspace.id), snapshot(note))
+    background_tasks.add_task(invoke_cloud_agents, str(workspace.id), event_payload(note))
     publish_source(source)
     return success_response({"assistant_agents": source.metadata_[ASSISTANTS]})
 
@@ -783,13 +726,11 @@ def resolve_routing_choice(
     updated.update(status="assigned", agent=body.agent, assignment_event_id=event.id)
     original.metadata_ = {**(original.metadata_ or {}), "routing_choice": updated}
     notices = []
-    context = PipelineContext(network_id=str(workspace.id), agent_address=event.source,
-        db=db, workspace=workspace, token=x_workspace_token, bearer_token=_extract_bearer(authorization),
-        routing_assignment_agent=body.agent, notice_output=notices)
     try:
-        result = asyncio.run(pipeline.process(event, context))
-        if result is None:
-            raise HTTPException(403, "Could not assign this request")
+        result = asyncio.run(stage_produced_message(
+            event, workspace, db, token=x_workspace_token, bearer=_extract_bearer(authorization),
+            pinned=RoutingAssignment((body.agent,)), notices=notices,
+        ))
         db.commit()
     except EventRejected as exc:
         db.rollback()

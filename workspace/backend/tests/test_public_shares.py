@@ -6,7 +6,8 @@ serve."""
 import base64
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import delete
+import pytest
+from sqlalchemy import delete, event
 
 import app.routers.public_shares as public_routes
 from app.config import config
@@ -334,6 +335,48 @@ def test_an_agent_request_publishes_only_once_a_person_approves(client, db, work
     assert link.approval_id == approval["id"]
     assert link.token in done.json()["data"]["note"], "the agent is told the link"
     assert client.get(f"/v1/public/shares/{link.token}/content").content == b"# done"
+
+
+@pytest.mark.parametrize("replace_expired", [False, True])
+def test_approval_prepares_storage_before_flushing_its_rows(client, db, workspace, people, monkeypatch, replace_expired):
+    from app.services import public_shares
+
+    mia = _bearer("mia", workspace)
+    fid = _upload(client, workspace, mia, "report.md", b"# done", "text/markdown")
+    assert client.patch(f"/v1/files/{fid}", json={"network": workspace["id"], "visibility": "public"}, headers=mia).status_code == 200
+    old = None
+    if replace_expired:
+        token = _token(_create(client, workspace, fid, mia))
+        old = db.query(PublicShare).filter_by(token=token).one()
+        old.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+        db.commit()
+    approval = _agent_request(client, workspace, fid).json()["data"]
+    order = []
+    save = public_shares._write_snapshot
+
+    def save_snapshot(*args):
+        order.append("storage")
+        return save(*args)
+
+    def observe_write(conn, cursor, statement, parameters, context, executemany):
+        sql = statement.lower().lstrip()
+        if sql.startswith(("update approval_requests", "update public_shares", "insert into public_shares")):
+            order.append("write")
+
+    monkeypatch.setattr(public_shares, "_write_snapshot", save_snapshot)
+    engine = db.get_bind()
+    event.listen(engine, "before_cursor_execute", observe_write)
+    try:
+        done = client.post(f"/v1/approvals/{approval['id']}/approve", json={"network": workspace["id"]}, headers=mia)
+    finally:
+        event.remove(engine, "before_cursor_execute", observe_write)
+    assert done.status_code == 200, done.text
+    assert order[0] == "storage" and "write" in order[1:]
+    if old is not None:
+        db.refresh(old)
+        assert old.revoked_at is not None
+    link = db.query(PublicShare).filter_by(resource_id=fid, revoked_at=None).one()
+    assert link.approval_id == approval["id"]
 
 
 def test_an_approver_must_be_able_to_manage_the_artifact(client, db, workspace, people):

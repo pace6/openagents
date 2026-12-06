@@ -38,6 +38,7 @@ class ReadScope:
     schedule: Callable | None = None
     direct_effects: DirectPostEffects | None = None
     runtime_sender: str | None = None
+    parent_owns_commit: bool = False
     reply_savepoint: SessionTransaction | None = None
 
 
@@ -46,11 +47,12 @@ _scope_state: ContextVar[ReadScope] = ContextVar("conversation_read_scope")
 
 @contextmanager
 def open_read_scope(session: Session, workspace_id, *, viewer=None, as_agent=False, head=None, schedule=None,
-                    direct_effects=None, runtime_sender=None):
+                    direct_effects=None, runtime_sender=None, parent_owns_commit=False):
     authority = (Service() if viewer is None else
                  Agent(viewer) if as_agent or viewer.kind == "agent" else Viewer(viewer))
     token = _scope_state.set(ReadScope(EventStore(session, str(workspace_id), authority), head, schedule=schedule,
-                                       direct_effects=direct_effects, runtime_sender=runtime_sender))
+                                       direct_effects=direct_effects, runtime_sender=runtime_sender,
+                                       parent_owns_commit=parent_owns_commit))
     try:
         yield
     finally:
@@ -126,13 +128,17 @@ class PostgresUnitOfWork:
         _scope_state.get().release_on_read = True
 
     def after_commit(self, effect):
-        _scope_state.get().effects.append(effect)
+        state = _scope_state.get()
+        if state.parent_owns_commit:
+            self.after_caller_commit(effect)
+            return
+        state.effects.append(effect)
         self.write()
 
     def after_caller_commit(self, effect):
         """Stage an effect when a legacy caller still owns the session commit."""
-        session = _scope_state.get().store.db
-        session.info.setdefault("conversation_caller_effects", []).append((self.schedule, effect))
+        state = _scope_state.get()
+        state.store.db.info.setdefault("conversation_caller_effects", []).append((state.schedule or self.schedule, effect))
 
     def commit(self):
         # A plain history or inbox poll shares the caller's read-only session.
@@ -171,6 +177,12 @@ def _message(row):
                    row.timestamp, row.payload, row.metadata_, row.visibility)
 
 
+def _event_row(message: Message, workspace_id, timestamp) -> EventRecord:
+    return EventRecord(id=message.id, network_id=workspace_id, type=message.type,
+                       source=message.source, target=message.target, payload=message.payload,
+                       metadata_=message.metadata, timestamp=timestamp, visibility=message.visibility)
+
+
 def _page(result: PollResult):
     return Page([_message(row) for row in result.rows], result.after_position, result.head_snapshot,
                 result.empty_membership, result.invalid_conversation, result.scanned_cursor, result.scanned_more)
@@ -203,15 +215,17 @@ class PostgresMessages:
         return prepared, _message(row) if row is not None else None
 
     def append(self, message: Message) -> AppendedMessage:
-        store = _scope_state.get().store
-        db = store.db
         # A slow routing decision must not save the message behind a reader's cursor.
         timestamp = max(message.timestamp or 0, int(time.time() * 1000))
-        row = EventRecord(
-            id=message.id, network_id=store.workspace_id, type=message.type,
-            source=message.source, target=message.target, payload=message.payload,
-            metadata_=message.metadata, timestamp=timestamp, visibility=message.visibility,
-        )
+        return self._append(message, timestamp)
+
+    def append_notice(self, message: Message) -> AppendedMessage:
+        return self._append(message, message.timestamp)
+
+    def _append(self, message: Message, timestamp: int) -> AppendedMessage:
+        store = _scope_state.get().store
+        db = store.db
+        row = _event_row(message, store.workspace_id, timestamp)
         db.add(row)
         notices = db.info.get("message_notices", {}).pop(message.id, ())
         for notice in notices:
@@ -229,6 +243,11 @@ class PostgresMessages:
             db.flush()
         self.work.write()
         return AppendedMessage(_message(row), tuple(_message(notice) for notice in notices))
+
+    def append_history(self, message: Message) -> None:
+        store = _scope_state.get().store
+        store.db.add(_event_row(message, store.workspace_id, message.timestamp))
+        self.work.write()
 
     def page(self, request, selection=HistorySelection()):
         store = _scope_state.get().store
@@ -297,6 +316,11 @@ class PostgresInbox:
 class PostgresAssistantNotes:
     def __init__(self, work: PostgresUnitOfWork):
         self.work = work
+
+    def append_note(self, note: Message) -> None:
+        store = _scope_state.get().store
+        store.db.add(_event_row(note, store.workspace_id, note.timestamp))
+        self.work.write()
 
     def read(self, request: AssistantHistory):
         store = _scope_state.get().store

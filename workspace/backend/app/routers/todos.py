@@ -17,8 +17,8 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models import TodoRecord, Workspace
 from app.response import ResponseCode, json_response, success_response
+from app.services.message_staging import try_stage_message_blocking
 from app.routers.network import (
-    _emit_event_blocking,
     _resolve_workspace,
     _verify_workspace_access,
 )
@@ -141,7 +141,8 @@ def put_todos(
         },
         metadata={},
     )
-    _emit_event_blocking(event, workspace, db, token=x_workspace_token)
+    if try_stage_message_blocking(event, workspace, db, token=x_workspace_token) is not None:
+        db.commit()
 
     db.commit()
     return success_response({"todos": [_serialize_todo(r) for r in records]})

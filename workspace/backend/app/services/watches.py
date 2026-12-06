@@ -180,16 +180,16 @@ async def _emit_wake(
 ) -> None:
     """Post the wake-up into the origin thread and make it reach the watcher.
 
-    Mirrors what ``POST /v1/events`` does after the pipeline (commit, poll
+    After staging the post, commit it, invalidate the poll
     cache, Redis publish, cloud-agent invoke). ``invoke_inline`` awaits the
     cloud-agent run (background-thread callers); the timer loop passes False
     so a multi-second LLM call never blocks timer firing.
     """
-    from app.pipeline_factory import pipeline
     from app.services.event_delivery import invalidate_poll_cache
+    from app.services.message_staging import stage_message
     from app.services import cloud_agent
     from openagents.core.onm_events import Event
-    from openagents.core.onm_mods import EventRejected, PipelineContext
+    from openagents.core.onm_mods import EventRejected
 
     # A wake-up in someone's personal conversation is the assistant working for
     # that person, so its tools keep that person's access (and no more).
@@ -218,15 +218,8 @@ async def _emit_wake(
         visibility="channel",
         network=str(workspace.id),
     )
-    ctx = PipelineContext(
-        network_id=str(workspace.id),
-        agent_address=WATCH_SOURCE,
-        db=db,
-        workspace=workspace,
-        token=workspace.password_hash,
-    )
     try:
-        await pipeline.process(event, ctx)
+        await stage_message(event, workspace, db, token=workspace.password_hash)
     except EventRejected as exc:
         logger.warning("watches: wake-up rejected: %s", exc.reason)
         db.rollback()

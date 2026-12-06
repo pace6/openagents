@@ -167,11 +167,10 @@ async def _fire_due_in_thread():
     from sqlalchemy import select, update
     from app.database import SessionLocal
     from app.models import RoutineRecord, TimerRecord, Workspace
-    from app.pipeline_factory import pipeline
     from app.routers.routines import _compute_next_fires_at
+    from app.services.message_staging import stage_message
     from app.services.routine_backoff import backoff_wait_ms, consecutive_failed_runs
     from openagents.core.onm_events import Event
-    from openagents.core.onm_mods import PipelineContext
 
     db = SessionLocal()
     try:
@@ -203,15 +202,8 @@ async def _fire_due_in_thread():
                 },
                 metadata={"target_agents": [agent_name]},
             )
-            ctx = PipelineContext(
-                network_id=str(workspace.id),
-                agent_address=timer.created_by,
-                db=db,
-                workspace=workspace,
-                token=workspace.password_hash,
-            )
             try:
-                await pipeline.process(event, ctx)
+                await stage_message(event, workspace, db, token=workspace.password_hash)
             except Exception:
                 logger.exception("Timer fire failed for %s", timer.id)
 
@@ -336,13 +328,6 @@ async def _fire_due_in_thread():
                     )
                     continue
 
-            ctx = PipelineContext(
-                network_id=str(workspace.id),
-                agent_address=created_by,
-                db=db,
-                workspace=workspace,
-                token=workspace.password_hash,
-            )
             try:
                 content = f"Routine \"{r_name}\" fired: {r_message}"
                 if r_context:
@@ -372,7 +357,7 @@ async def _fire_due_in_thread():
                     },
                     metadata={"target_agents": [agent_name]},
                 )
-                await pipeline.process(fire_event, ctx)
+                await stage_message(fire_event, workspace, db, token=workspace.password_hash)
             except Exception:
                 logger.exception("Routine fire failed for %s", routine_id)
 

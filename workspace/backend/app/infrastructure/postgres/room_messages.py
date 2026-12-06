@@ -9,7 +9,7 @@ from sqlalchemy import select
 
 from openagents.core.onm_mods import EventRejected, PipelineContext
 
-from app.business.conversations import Message
+from app.business.conversations import AsyncEffect, Message
 from app.business.direct_messages import NO_RESPONSE
 from app.business.room_messages import RoomNotice, RoomWriteState
 from app.business.room_post_rules import ActiveRoomWorkflow, PostingRoom, RoomAgent, RoomPostingIdentity
@@ -20,7 +20,7 @@ from app.models import AgentService, Channel, ChannelMember, KanbanTask, User, W
 from app.mods import workspace_mod as routing
 from app.services.access_model import can_use_service, resolve_principal
 from app.services.agent_sessions import validate_session
-from app.services.event_delivery import deliver_posted_snapshot, event_payload, notify_hosted_reply, publish_event_snapshot
+from app.services.event_delivery import deliver_posted_snapshot, event_payload, notify_hosted_reply, publish_event_snapshot, publish_notices
 from app.services.guest_identity import is_guest_agent, is_guest_source
 from app.services.message_identity import human_sender_email
 from app.services.visibility import Viewer, can_view_channel, hidden_agent_names
@@ -33,17 +33,19 @@ class RoomEntry:
     runtime_sender: str | None = None
     defer_routing: bool = False
     route_explicit_mentions: bool = False
+    collect_notices: bool = False
 
 
 _entry: ContextVar[RoomEntry] = ContextVar("room_post_entry")
 
 
 @contextmanager
-def open_room_post_scope(db, workspace_id, *, schedule, **entry_fields):
+def open_room_post_scope(db, workspace_id, *, schedule=None, parent_owns_commit=False, **entry_fields):
     entry = RoomEntry(**entry_fields)
     token = _entry.set(entry)
     try:
-        with open_read_scope(db, workspace_id, schedule=schedule, runtime_sender=entry.runtime_sender):
+        with open_read_scope(db, workspace_id, schedule=schedule, runtime_sender=entry.runtime_sender,
+                             parent_owns_commit=parent_owns_commit):
             yield
     finally:
         _entry.reset(token)
@@ -74,6 +76,10 @@ def _prospective_person(message, identity):
 
 
 class PostgresRoomPosting:
+    def __init__(self, complete_room=None, classify_task=None):
+        self.complete_room = complete_room
+        self.classify_task = classify_task
+
     def session_revoked(self, message):
         if not message.source.startswith("openagents:"):
             return False
@@ -82,7 +88,7 @@ class PostgresRoomPosting:
                                 (message.metadata or {}).get("session_id")) == "session_revoked"
 
     def allow_stale_session(self, message):
-        return _entry.get().runtime_sender == message.source
+        return _scope_state.get().parent_owns_commit or _entry.get().runtime_sender == message.source
 
     def reply_requester(self, message):
         from app.services.thread_activity import reply_requester
@@ -230,6 +236,8 @@ class PostgresRoomPosting:
         return RoomWriteState(room.status, room.title, room.title_manually_set) if room else None
 
     def stage(self, message, changes):
+        if not message.target.startswith("channel/"):
+            return
         db, workspace = _database()
         room = _room_row(message.target.removeprefix("channel/"))
         if room is not None:
@@ -296,6 +304,15 @@ class PostgresRoomPosting:
     def after_save(self, posted, plan):
         message = posted.message
         workspace_id, snapshot = message.network_id, event_payload(message)
+        if _scope_state.get().parent_owns_commit:
+            effects = []
+            if posted.notices and not _entry.get().collect_notices:
+                effects.append(partial(publish_notices, workspace_id, posted.notices))
+            if plan.classify_task and message.source.startswith("openagents:"):
+                effects.append(AsyncEffect(partial(self.classify_task, message)))
+            if plan.route_completion:
+                effects.append(AsyncEffect(partial(self.complete_room, message)))
+            return tuple(effects)
         if _entry.get().runtime_sender == message.source:
             return (partial(notify_hosted_reply, workspace_id, snapshot),
                     partial(publish_event_snapshot, workspace_id, snapshot, posted.notices, invalidate=False))

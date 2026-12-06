@@ -4,9 +4,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from app.config import config
 from app.models import Channel, ChannelHumanMember, ChannelMember, WorkspaceCollaborator
-from app.mods.workspace_mod import _conversation_targets, _handle_message_posted, _route_with_llm
+from app.mods.workspace_mod import _conversation_targets, _route_with_llm
 from openagents.core.onm_mods import PipelineContext
-from tests.test_llm_router import multi_agent_workspace as router_workspace, _make_event, _mock_anthropic_response, _run
+from tests.test_llm_router import multi_agent_workspace as router_workspace, _make_event, _mock_anthropic_response, _run, route_room_post
 
 
 @pytest.fixture
@@ -26,7 +26,6 @@ def isolated_router(monkeypatch):
     # Tests never call a live model or title generator.
     monkeypatch.setattr(config, 'ROUTER_LLM_ENABLED', True)
     monkeypatch.setattr('app.mods.workspace_mod._get_router_api_key', lambda: 'test-key')
-    monkeypatch.setattr('app.mods.workspace_mod._auto_title_channel', lambda *args: None)
 
 
 def route(db, setup, content, source='human:user'):
@@ -35,7 +34,7 @@ def route(db, setup, content, source='human:user'):
     if source.startswith('human:'):
         event.payload['sender_email'] = ws.creator_email
     ctx = PipelineContext(network_id=str(ws.id), agent_address=source, db=db, workspace=ws)
-    return _run(_handle_message_posted(event, ctx)).metadata['target_agents']
+    return _run(route_room_post(event, ctx)).metadata['target_agents']
 
 
 @pytest.mark.parametrize('content,expected', [
@@ -83,7 +82,7 @@ def test_agent_failure_report_wakes_no_agent(db, multi_agent_workspace, marker):
     event.payload.update(marker.get('payload', {}))
     ctx = PipelineContext(network_id=str(ws.id), agent_address=event.source, db=db, workspace=ws)
     with patch('app.mods.workspace_mod._route_with_llm', new_callable=AsyncMock) as router:
-        assert _run(_handle_message_posted(event, ctx)).metadata['target_agents'] == ['__no_response__']
+        assert _run(route_room_post(event, ctx)).metadata['target_agents'] == ['__no_response__']
         router.assert_not_called()
 
 
@@ -134,11 +133,13 @@ def test_proactive_explicit_address_works_without_model(db, multi_agent_workspac
 
 @pytest.mark.parametrize('mode', ['proactive', 'passive'])
 def test_direct_agent_messages_keep_normal_behavior(db, multi_agent_workspace, mode):
+    from app.boundary.conversations import stage_produced_message
+
     ws, ch = multi_agent_workspace['workspace'], multi_agent_workspace['channel']
     ch.response_mode = mode
     event = _make_event('human:user', 'openagents:agent-worker', 'hi')
-    ctx = PipelineContext(network_id=str(ws.id), agent_address='human:user', db=db, workspace=ws)
-    assert _run(_handle_message_posted(event, ctx)).metadata['target_agents'] == ['agent-worker']
+    posted = _run(stage_produced_message(event, ws, db, token=ws.password_hash))
+    assert posted.metadata['target_agents'] == ['agent-worker']
 
 
 @pytest.mark.parametrize('prefix', ['task:', 'routines:', 'routine:', 'dm:'])
@@ -284,7 +285,7 @@ def test_uncertainty_prompts_sender_but_clear_group_conversation_does_not(db, mu
     model.messages.create.return_value = _mock_anthropic_response(decision)
     ctx = PipelineContext(network_id=str(ws.id), agent_address=event.source, db=db, workspace=ws)
     with patch('app.mods.workspace_mod._get_llm_client', return_value=(model, 'anthropic')):
-        result = _run(_handle_message_posted(event, ctx))
+        result = _run(route_room_post(event, ctx))
     assert result.metadata['target_agents'] == ['__no_response__']
     if decision == 'stop':
         assert 'routing_choice' not in result.metadata
@@ -301,7 +302,7 @@ def test_router_unavailable_produces_a_choice(db, multi_agent_workspace, monkeyp
     event = _make_event('human:user', f'channel/{ch.name}', 'Need help')
     event.payload['sender_email'] = ws.creator_email
     ctx = PipelineContext(network_id=str(ws.id), agent_address=event.source, db=db, workspace=ws)
-    assert _run(_handle_message_posted(event, ctx)).metadata['routing_choice']['status'] == 'pending'
+    assert _run(route_room_post(event, ctx)).metadata['routing_choice']['status'] == 'pending'
 
 
 @pytest.mark.parametrize('manual', [True, False])

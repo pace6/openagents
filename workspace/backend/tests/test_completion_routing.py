@@ -11,10 +11,9 @@ from app.services import completion_routing as routing
 
 decide_original = routing.decide
 from app.services.thread_collaboration import apply_instructions, save
-from app.mods.workspace_mod import _handle_message_posted
 from openagents.core.onm_mods import PipelineContext
 from tests.test_response_mode import multi_agent_workspace, router_workspace
-from tests.test_llm_router import _make_event, _mock_anthropic_response
+from tests.test_llm_router import _make_event, _mock_anthropic_response, prepare_room_post
 
 @pytest.fixture
 def setup(db, multi_agent_workspace, monkeypatch):
@@ -43,10 +42,13 @@ def route(db, setup, event):
     ws, ch, _, _ = setup
     db.flush()
     ctx = PipelineContext(network_id=ws.id, agent_address=event.source, db=db, workspace=ws)
-    result = asyncio.run(_handle_message_posted(event, ctx))
-    apply_instructions(result, ctx)
+    plan = asyncio.run(prepare_room_post(event, ctx))
+    if plan.route_completion:
+        targets = asyncio.run(routing.completion_targets(db, ws, ch, event))
+        event.metadata['target_agents'] = targets or ['__no_response__']
+    apply_instructions(event, ctx)
     db.flush()
-    return result.metadata.get('target_agents')
+    return event.metadata.get('target_agents')
 
 
 def persist(db, ws, event, timestamp):

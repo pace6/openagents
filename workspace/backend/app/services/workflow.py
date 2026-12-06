@@ -357,7 +357,7 @@ def _gate_met(step: dict, output: str) -> bool:
 
 def _emit(db, workspace, channel_name: str, content: str, metadata: Optional[dict] = None,
           source: str = WORKFLOW_SOURCE, attachments: Optional[list] = None) -> None:
-    from app.routers.network import _emit_event_blocking
+    from app.services.message_staging import try_stage_message_blocking
 
     payload: dict = {"content": content, "message_type": "chat"}
     if attachments:
@@ -369,7 +369,8 @@ def _emit(db, workspace, channel_name: str, content: str, metadata: Optional[dic
         payload=payload,
         metadata=metadata or {},
     )
-    _emit_event_blocking(event, workspace, db, token=workspace.password_hash)
+    if try_stage_message_blocking(event, workspace, db, token=workspace.password_hash) is not None:
+        db.commit()
 
 
 def _ensure_member(db, channel: Channel, agent: str) -> None:

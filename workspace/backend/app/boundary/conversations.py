@@ -4,16 +4,14 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
-from functools import partial
 from inspect import iscoroutinefunction
 
-from app.business.conversations import ConversationReadPort, Message
+from app.business.conversations import ApprovedTarget, ConversationReadPort, Message
 from app.business.deferred_routing import DeferredRoutingPort
-from app.business.direct_messages import DirectMessagePort
+from app.business.direct_messages import DirectMessagePort, DirectMessageStaging
 from app.business.room_completion import RoomCompletionPort
-from app.business.room_messages import RoomMessagePort
+from app.business.room_messages import RecordedNotice, RoomMessagePort, RoomMessageStaging
 from app.business.task_progress import TaskProgressPort
-from app.services.event_delivery import publish_notices
 
 
 _binding: tuple[ConversationReadPort, Callable[..., AbstractContextManager]]
@@ -22,7 +20,7 @@ _room_posts: tuple[RoomMessagePort, Callable[..., AbstractContextManager]]
 _room_completion: tuple[RoomCompletionPort, Callable[..., Awaitable[None]]]
 _task_progress: tuple[TaskProgressPort, Callable[..., AbstractContextManager]]
 _deferred_routing: tuple[DeferredRoutingPort, Callable[..., Awaitable[None]]]
-_legacy_writes = None
+_staging: tuple[RoomMessageStaging, DirectMessageStaging, Callable[..., AbstractContextManager], Callable]
 logger = logging.getLogger(__name__)
 
 
@@ -39,6 +37,43 @@ def bind_direct_messages(operations: DirectMessagePort, http_scope, hosted_scope
 def bind_room_messages(operations: RoomMessagePort, open_scope):
     global _room_posts
     _room_posts = (operations, open_scope)
+
+
+def bind_message_staging(rooms: RoomMessageStaging, direct: DirectMessageStaging, direct_scope, schedule):
+    global _staging
+    _staging = rooms, direct, direct_scope, schedule
+
+
+async def stage_produced_message(event, workspace, db, *, token=None, bearer=None, pinned=None, item=None,
+                                 notices=None, stage_parent=None):
+    from openagents.core.onm_mods import EventRejected, PipelineContext
+    from app.mods.auth import AuthMod
+
+    context = PipelineContext(network_id=str(workspace.id), agent_address=event.source,
+                              db=db, workspace=workspace, token=token, bearer_token=bearer)
+    if isinstance(pinned, RecordedNotice):
+        # The guest decision already authorized this server-authored line.
+        event.network = str(workspace.id)
+    elif await AuthMod().process(event, context) is None:
+        raise EventRejected("auth", "rejected by guard")
+    message = Message(event.id, event.network, event.type, event.source, event.target,
+                      event.timestamp, event.payload, event.metadata, event.visibility)
+    rooms, direct, direct_scope, schedule = _staging
+    if not event.target.startswith("channel/") and (event.target.startswith(("human:", "openagents:"))
+                                                    or event.visibility == "direct"):
+        with direct_scope(db, event.network, parent_owns_commit=True, schedule=schedule):
+            posted = await direct.stage_message(message, item=item,
+                                                approved=pinned if isinstance(pinned, ApprovedTarget) else None)
+    else:
+        _, room_scope = _room_posts
+        with room_scope(db, event.network, parent_owns_commit=True, schedule=schedule, token=token, bearer=bearer,
+                        collect_notices=notices is not None):
+            posted = await rooms.stage_message(message, pinned, stage_parent=stage_parent)
+    if notices is not None:
+        notices.extend(posted.notices)
+    saved = posted.message
+    event.payload, event.metadata, event.timestamp = saved.payload, saved.metadata, saved.timestamp
+    return event
 
 
 def _require_async_effect_scheduler(run):
@@ -61,11 +96,6 @@ def bind_deferred_routing(operation: DeferredRoutingPort, run):
     global _deferred_routing
     _require_async_effect_scheduler(run)
     _deferred_routing = (operation, run)
-
-
-def bind_legacy_message_writes(work, messages):
-    global _legacy_writes
-    _legacy_writes = (work, messages)
 
 
 async def post_direct_event(event, context, *, key=None, item=None, schedule=None):
@@ -173,21 +203,3 @@ def conversation_reads(session, workspace_id, **scope) -> Iterator[ConversationR
     operations, open_scope = _binding
     with open_scope(session, workspace_id, **scope):
         yield operations
-
-
-@contextmanager
-def conversation_writes(session, workspace_id, **scope):
-    _, open_scope = _binding
-    with open_scope(session, workspace_id, **scope):
-        yield _legacy_writes
-
-
-def append_for_caller(session, message, notice_output=None):
-    with conversation_writes(session, message.network_id) as (work, messages):
-        appended = messages.append(message)
-        if notice_output is not None:
-            notice_output.extend(appended.notices)
-        elif appended.notices:
-            # This caller uses polling for posts and publishes only notices to the feed.
-            work.after_caller_commit(partial(publish_notices, message.network_id, appended.notices))
-        return appended.message

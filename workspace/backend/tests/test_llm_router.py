@@ -11,7 +11,28 @@ from types import SimpleNamespace
 from unittest.mock import patch, MagicMock, AsyncMock
 
 from app.models import Channel, ChannelMember, EventRecord, WorkspaceMember, Workspace
-from app.mods.workspace_mod import _anthropic_text, _route_with_llm, _handle_message_posted
+from app.mods.workspace_mod import _anthropic_text, _route_with_llm
+
+
+async def prepare_room_post(event, context):
+    from app.business.conversations import Message
+    from app.business.room_post_rules import RoomPostRules
+    from app.infrastructure.postgres.room_messages import PostgresRoomPosting, open_room_post_scope
+
+    extra = context.extra
+    workspace = extra["workspace"]
+    message = Message(event.id, str(workspace.id), event.type, event.source, event.target,
+                      event.timestamp, event.payload, event.metadata, event.visibility)
+    with open_room_post_scope(extra["db"], workspace.id, token=extra.get("token"),
+                              bearer=extra.get("bearer_token"), defer_routing=bool(extra.get("defer_routing"))):
+        plan = await RoomPostRules(PostgresRoomPosting()).prepare(message)
+    event.payload, event.metadata = plan.message.payload, plan.message.metadata
+    return plan
+
+
+async def route_room_post(event, context):
+    await prepare_room_post(event, context)
+    return event
 from openagents.core.onm_events import Event
 from openagents.core.onm_mods import PipelineContext
 
@@ -272,7 +293,7 @@ class TestHumanMentionDeterministicRouting:
         mock_router.return_value = ["agent-bystander"]
         event = _make_event("human:user", "channel/session-test", "@agent-worker can you check the logs?")
         ctx = PipelineContext(network_id=str(ws.id), agent_address="human:user", db=db, workspace=ws)
-        out = _run(_handle_message_posted(event, ctx))
+        out = _run(route_room_post(event, ctx))
         assert out.metadata.get("target_agents") == ["agent-worker"]
         mock_router.assert_not_called()
 
@@ -283,7 +304,7 @@ class TestHumanMentionDeterministicRouting:
         mock_router.return_value = ["agent-bystander"]
         event = _make_event("human:user", "channel/session-test", "@agent-master and @agent-worker please pair on this")
         ctx = PipelineContext(network_id=str(ws.id), agent_address="human:user", db=db, workspace=ws)
-        out = _run(_handle_message_posted(event, ctx))
+        out = _run(route_room_post(event, ctx))
         assert out.metadata.get("target_agents") == ["agent-master", "agent-worker"]
         mock_router.assert_not_called()
 
@@ -296,7 +317,7 @@ class TestHumanMentionDeterministicRouting:
         mock_router.return_value = ["agent-worker"]
         event = _make_event("human:user", "channel/session-test", "@nonexistent-style points, who takes this?")
         ctx = PipelineContext(network_id=str(ws.id), agent_address="human:user", db=db, workspace=ws)
-        out = _run(_handle_message_posted(event, ctx))
+        out = _run(route_room_post(event, ctx))
         assert out.metadata.get("target_agents") == ["agent-worker"]
         mock_router.assert_called_once()
 
@@ -311,7 +332,7 @@ class TestHumanMentionDeterministicRouting:
         mock_router.return_value = ["agent-master"]
         event = _make_event("openagents:agent-worker", "channel/session-test", "finished the scan, @agent-master can take the handoff")
         ctx = PipelineContext(network_id=str(ws.id), agent_address="openagents:agent-worker", db=db, workspace=ws)
-        out = _run(_handle_message_posted(event, ctx))
+        out = _run(route_room_post(event, ctx))
         assert out.metadata.get("target_agents") == ["agent-master"]
         mock_router.assert_called_once()
 
@@ -323,7 +344,7 @@ class TestHumanMentionDeterministicRouting:
         db.flush()
         event = _make_event("human:user", "channel/session-test", "@agent-worker can you check the logs?")
         ctx = PipelineContext(network_id=str(ws.id), agent_address="human:user", db=db, workspace=ws)
-        out = _run(_handle_message_posted(event, ctx))
+        out = _run(route_room_post(event, ctx))
         assert out.metadata.get("target_agents") == ["agent-worker"]
 
 
@@ -383,7 +404,7 @@ class TestWorkflowMode:
         db.flush()
         event = _make_event("human:user", "channel/session-test", "go")
         ctx = PipelineContext(network_id=str(ws.id), agent_address="human:user", db=db, workspace=ws)
-        out = _run(_handle_message_posted(event, ctx))
+        out = _run(route_room_post(event, ctx))
         assert out.metadata.get("target_agents") == ["agent-worker"]
         sent_prompt = mock_client.messages.create.call_args.kwargs["messages"][0]["content"]
         assert "Have @agent-worker do the coding first." in sent_prompt
@@ -424,7 +445,7 @@ class TestRouteWithOpenAI:
 
 
 class TestMessagePostedTargetAgents:
-    """_handle_message_posted must ALWAYS set target_agents, even when
+    """Room post preparation must ALWAYS set target_agents, even when
     routing decides nobody should respond. Otherwise legacy clients
     interpret missing target_agents as 'broadcast to all' and every
     agent in the channel replies at once.
@@ -437,7 +458,6 @@ class TestMessagePostedTargetAgents:
         self, _mock_model, _mock_key, mock_get_client, db, multi_agent_workspace,
     ):
         """The router can identify human conversation and choose no agent."""
-        from app.mods.workspace_mod import _handle_message_posted
         from openagents.core.onm_mods import PipelineContext
 
         mock_client = MagicMock()
@@ -448,7 +468,7 @@ class TestMessagePostedTargetAgents:
         event = _make_event("human:user", "channel/session-test", "how about Julia?")
         ctx = PipelineContext(network_id=str(ws.id), agent_address="human:user", db=db, workspace=ws)
 
-        out = _run(_handle_message_posted(event, ctx))
+        out = _run(route_room_post(event, ctx))
         assert out.metadata.get("target_agents") == ["__no_response__"]
 
     @patch("app.mods.workspace_mod._get_llm_client")
@@ -458,7 +478,6 @@ class TestMessagePostedTargetAgents:
         self, _mock_model, _mock_key, mock_get_client, db, multi_agent_workspace,
     ):
         """Agent-sourced 'stop' still produces the sentinel (no human to satisfy)."""
-        from app.mods.workspace_mod import _handle_message_posted
         from openagents.core.onm_mods import PipelineContext
 
         mock_client = MagicMock()
@@ -469,7 +488,7 @@ class TestMessagePostedTargetAgents:
         event = _make_event("openagents:agent-master", "channel/session-test", "done — here is the final answer.")
         ctx = PipelineContext(network_id=str(ws.id), agent_address="openagents:agent-master", db=db, workspace=ws)
 
-        out = _run(_handle_message_posted(event, ctx))
+        out = _run(route_room_post(event, ctx))
         assert out.metadata.get("target_agents") == ["__no_response__"]
 
     @patch("app.mods.workspace_mod._get_llm_client")
@@ -478,7 +497,6 @@ class TestMessagePostedTargetAgents:
     def test_target_agents_set_on_next(
         self, _mock_model, _mock_key, mock_get_client, db, multi_agent_workspace,
     ):
-        from app.mods.workspace_mod import _handle_message_posted
         from openagents.core.onm_mods import PipelineContext
 
         mock_client = MagicMock()
@@ -489,7 +507,7 @@ class TestMessagePostedTargetAgents:
         event = _make_event("human:user", "channel/session-test", "agent-worker please help")
         ctx = PipelineContext(network_id=str(ws.id), agent_address="human:user", db=db, workspace=ws)
 
-        out = _run(_handle_message_posted(event, ctx))
+        out = _run(route_room_post(event, ctx))
         assert out.metadata["target_agents"] == ["agent-worker"]
 
     @patch("app.mods.workspace_mod._get_llm_client")
@@ -499,7 +517,6 @@ class TestMessagePostedTargetAgents:
         self, _mock_model, _mock_key, mock_get_client, db, multi_agent_workspace,
     ):
         """A failed classifier must not arbitrarily interrupt a human conversation."""
-        from app.mods.workspace_mod import _handle_message_posted
         from openagents.core.onm_mods import PipelineContext
 
         mock_client = MagicMock()
@@ -510,7 +527,7 @@ class TestMessagePostedTargetAgents:
         event = _make_event("human:user", "channel/session-test", "some message")
         ctx = PipelineContext(network_id=str(ws.id), agent_address="human:user", db=db, workspace=ws)
 
-        out = _run(_handle_message_posted(event, ctx))
+        out = _run(route_room_post(event, ctx))
         assert out.metadata.get("target_agents") == ["__no_response__"]
 
 
@@ -568,7 +585,7 @@ class TestStopRestsTheThread:
         event = _make_event("openagents:agent-worker", "channel/session-test",
                             "I'll read the channel context first.")
         ctx = PipelineContext(network_id=str(ws.id), agent_address="openagents:agent-worker", db=db, workspace=ws)
-        out = _run(_handle_message_posted(event, ctx))
+        out = _run(route_room_post(event, ctx))
 
         assert out.metadata.get("target_agents") == ["__no_response__"]
 
@@ -585,7 +602,7 @@ class TestStopRestsTheThread:
         event = _make_event("openagents:agent-worker", "channel/session-test",
                             "@agent-master here is what I found")
         ctx = PipelineContext(network_id=str(ws.id), agent_address="openagents:agent-worker", db=db, workspace=ws)
-        out = _run(_handle_message_posted(event, ctx))
+        out = _run(route_room_post(event, ctx))
 
         assert out.metadata.get("target_agents") == ["agent-master"]
 
@@ -597,7 +614,7 @@ class TestStopRestsTheThread:
 
         event = _make_event("openagents:agent-worker", "channel/session-test", "carrying on")
         ctx = PipelineContext(network_id=str(ws.id), agent_address="openagents:agent-worker", db=db, workspace=ws)
-        out = _run(_handle_message_posted(event, ctx))
+        out = _run(route_room_post(event, ctx))
 
         assert out.metadata.get("target_agents") == ["__no_response__"]
 
@@ -612,7 +629,7 @@ class TestStopRestsTheThread:
         event = _make_event("openagents:agent-worker", "channel/session-test",
                             "@agent-master here is what I found")
         ctx = PipelineContext(network_id=str(ws.id), agent_address="openagents:agent-worker", db=db, workspace=ws)
-        out = _run(_handle_message_posted(event, ctx))
+        out = _run(route_room_post(event, ctx))
 
         assert out.metadata.get("target_agents") == ["agent-master"]
 
@@ -626,7 +643,7 @@ class TestStopRestsTheThread:
 
         event = _make_event("human:user", "channel/session-test", "@agent-master kick things off")
         ctx = PipelineContext(network_id=str(ws.id), agent_address="human:user", db=db, workspace=ws)
-        out = _run(_handle_message_posted(event, ctx))
+        out = _run(route_room_post(event, ctx))
 
         assert out.metadata.get("target_agents") == ["agent-master"]
 
@@ -649,7 +666,7 @@ class TestStopRestsTheThread:
         event = _make_event("openagents:agent-worker", "channel/session-test",
                             "@agent-master here is what I found")
         ctx = PipelineContext(network_id=str(ws.id), agent_address="openagents:agent-worker", db=db, workspace=ws)
-        out = _run(_handle_message_posted(event, ctx))
+        out = _run(route_room_post(event, ctx))
 
         assert out.metadata.get("target_agents") == ["agent-master"]
 

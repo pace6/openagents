@@ -17,9 +17,6 @@ from typing import List, Optional
 from openagents.core.onm_events import Event
 from openagents.core.onm_mods import ObserveMod, PipelineContext
 
-from app.boundary.conversations import append_for_caller
-from app.business.conversations import Message
-
 logger = logging.getLogger(__name__)
 
 
@@ -41,16 +38,6 @@ class PersistenceMod(ObserveMod):
         workspace = context.extra.get("workspace")
         if not db or not workspace:
             logger.warning("persistence: no db or workspace in context, skipping")
-            return None
-
-        if event.type == "workspace.message.posted":
-            message = Message(
-                event.id, str(workspace.id), event.type, event.source, event.target,
-                event.timestamp, event.payload, event.metadata, event.visibility,
-            )
-            append = context.extra.get("append_message")
-            saved = append(message) if append else append_for_caller(db, message, context.extra.get("notice_output"))
-            event.timestamp = saved.timestamp
             return None
 
         from app.models import EventRecord

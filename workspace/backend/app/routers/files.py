@@ -37,6 +37,7 @@ from app.file_types import FILTER_GROUPS, KIND_GROUPS, kind_for, video_type
 from app.net_security import OUTBOUND_USER_AGENT
 from app.models import FileRecord, Node, User, Workspace
 from app.response import ResponseCode, json_response, success_response
+from app.services.message_staging import try_stage_message
 from app.routers.network import (
     _emit_event,
     _resolve_workspace,
@@ -503,8 +504,8 @@ async def _post_attachment_message(
         _, dm = await deliver(db, workspace, event)
         if dm:
             await asyncio.to_thread(fanout_for_event, str(workspace.id), dm)
-    else:
-        await _emit_event(event, workspace, db, token=token or workspace.password_hash)
+    elif await try_stage_message(event, workspace, db, token=token or workspace.password_hash) is not None:
+        db.commit()
     return True
 
 

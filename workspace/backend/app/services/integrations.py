@@ -6,7 +6,7 @@ Two directions:
 
 Inbound  (platform → workspace): the webhook routes in ``routers/integrations``
     verify the request, then call :func:`ingest_external_message` in a
-    background task. The message enters the normal event pipeline as a
+    background task. The message enters Workspace as a
     ``human:<platform>-<user>`` source, so routing (@mentions, leader, LLM
     router) applies unchanged. Each external conversation maps to a
     deterministic channel: ``ext-<platform>-<first 8 of binding id>-<chat id>``
@@ -123,7 +123,7 @@ def _record_binding_result(binding_id: str, error: Optional[str]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Inbound: platform message → workspace event pipeline
+# Inbound: platform message → Workspace room post
 # ---------------------------------------------------------------------------
 
 def _ensure_channel(db, workspace, binding: IntegrationBinding,
@@ -176,13 +176,13 @@ def ingest_external_message(
     """Bridge one inbound platform message into the workspace.
 
     Runs in a background task (threadpool) — opens its own DB session and
-    mirrors what ``POST /v1/events`` does after the pipeline: commit, poll-
+    follows the post with a commit, poll-
     cache invalidation, Redis publish, cloud-agent + workflow hooks.
     """
-    from app.pipeline_factory import pipeline
     from app.services.event_delivery import invalidate_poll_cache, publish_message_feed
+    from app.services.message_staging import stage_message
     from openagents.core.onm_events import Event
-    from openagents.core.onm_mods import EventRejected, PipelineContext
+    from openagents.core.onm_mods import EventRejected
 
     if not (text or "").strip():
         return
@@ -218,16 +218,8 @@ def ingest_external_message(
             network=str(workspace.id),
         )
         notices = []
-        context = PipelineContext(
-            network_id=str(workspace.id),
-            agent_address=event.source,
-            db=db,
-            workspace=workspace,
-            token=workspace.password_hash,
-            notice_output=notices,
-        )
         try:
-            asyncio.run(pipeline.process(event, context))
+            asyncio.run(stage_message(event, workspace, db, token=workspace.password_hash, notices=notices))
         except EventRejected as exc:
             logger.warning("integrations: inbound event rejected: %s", exc.reason)
             error = f"event rejected: {exc.reason}"

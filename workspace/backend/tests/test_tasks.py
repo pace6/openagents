@@ -7,12 +7,11 @@ Covers the CRUD surface plus the assign flow (which spins up the hidden
 in the workspace-mod progress hook.
 """
 
-import asyncio
 
 import pytest
 from sqlalchemy import select
 
-from app.mods.workspace_mod import _handle_task_thread_progress
+from app.services.message_staging import try_stage_message_blocking
 from app.models import Channel, KanbanTask, Workspace
 from openagents.core.onm_events import Event
 
@@ -282,26 +281,27 @@ class TestProgressHook:
         row.status = "need_input"
         db.commit()
 
-        asyncio.run(_handle_task_thread_progress(
+        assert try_stage_message_blocking(
             self._event(channel.name, "human:user", "Use the staging database."),
-            channel, "Use the staging database.", db, ws,
-        ))
+            ws, db, token=workspace["token"],
+        ) is not None
         db.commit()
 
         db.expire_all()
         row = db.execute(select(KanbanTask).where(KanbanTask.id == task["id"])).scalar_one()
         assert row.status == "in_progress"
 
-    def test_agent_reply_without_llm_stays_in_progress(self, client, workspace, db):
+    def test_agent_reply_without_llm_stays_in_progress(self, client, workspace, db, drain_workspace_executors):
         # No router API key configured in tests → classifier falls back to
         # in_progress and the card must not crash or move.
         task, ws, channel = self._setup_assigned(client, workspace, db)
 
-        asyncio.run(_handle_task_thread_progress(
+        assert try_stage_message_blocking(
             self._event(channel.name, "openagents:agent-alpha", "Still working on it."),
-            channel, "Still working on it.", db, ws,
-        ))
+            ws, db, token=workspace["token"],
+        ) is not None
         db.commit()
+        drain_workspace_executors()
 
         db.expire_all()
         row = db.execute(select(KanbanTask).where(KanbanTask.id == task["id"])).scalar_one()

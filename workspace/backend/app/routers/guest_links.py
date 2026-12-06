@@ -52,9 +52,11 @@ from sqlalchemy.orm import Session
 from app.access import resolve_current_user, verify_workspace_access
 from app.database import get_db
 from app.response import ResponseCode, json_response, success_response
-from app.routers.network import _emit_event_blocking, _resolve_workspace
+from app.services.message_staging import try_stage_message_blocking
+from app.routers.network import _resolve_workspace
 from app.services import guest_links as svc
 from app.services.event_store import EventStore, ReceiptId, Service
+from app.services.message_delivery import describe_delivery, find_delivery
 from openagents.core.onm_events import Event
 
 logger = logging.getLogger(__name__)
@@ -332,6 +334,36 @@ def guest_messages(token: str, after: Optional[str] = Query(None), before: Optio
         return _fail(e)
 
 
+class _GuestReceipt(Exception):
+    def __init__(self, row):
+        self.row = row
+
+
+def _guest_delivery_identity(event, raw_key):
+    key = (raw_key or "").strip()
+    if not key:
+        return None
+    if len(key) > 128:
+        raise svc.LinkError(400, "idempotency_key is too long")
+    # The guest UI reconciles the receipt and any earlier poll using this key.
+    event.metadata["client_key"] = key
+    delivery = describe_delivery(event.network, event, key)
+    event.id = delivery.message_id
+    event.metadata["_delivery_hash"] = delivery.fingerprint
+    return delivery
+
+
+def _check_guest_receipt(db, event, delivery, *, claim=False):
+    if delivery is None:
+        return
+    try:
+        row = find_delivery(db, event.network, delivery, claim=claim)
+    except ValueError as exc:
+        raise svc.LinkError(409, str(exc)) from exc
+    if row is not None:
+        raise _GuestReceipt(row)
+
+
 @router.post("/guest-links/public/{token}/messages")
 def guest_post(token: str, body: GuestMessage, background_tasks: BackgroundTasks,
                db: Session = Depends(get_db, scope="function"), x_guest_session: Optional[str] = Header(None),
@@ -355,27 +387,24 @@ def guest_post(token: str, body: GuestMessage, background_tasks: BackgroundTasks
         visibility="channel",
         network=str(workspace.id),
     )
-    key = (body.idempotency_key or "").strip()
-    if key:
-        if len(key) > 128:
-            return _fail(svc.LinkError(400, "idempotency_key is too long"))
-        # Echoed so the page can match its pending copy to the stored message,
-        # even when a poll returns it before this request does.
-        event.metadata["client_key"] = key
-        from app.services.message_delivery import prepare_delivery
-        try:
-            receipt = prepare_delivery(db, event, key)
-        except ValueError as exc:
-            db.rollback()
-            return _fail(svc.LinkError(409, str(exc)))
-        if receipt is not None:
-            # A retry of a message already delivered: same message, no second run, no charge.
-            db.rollback()
-            return _ok(svc.serialize_event(receipt))
     try:
-        svc.charge_post(db, link, guest)
+        delivery = _guest_delivery_identity(event, body.idempotency_key)
+        _check_guest_receipt(db, event, delivery)
+        try:
+            checked_at = svc.prepare_post_charge(db, link, guest)
+        finally:
+            # A concurrent retry may have finished while we waited on the quota.
+            _check_guest_receipt(db, event, delivery)
+    except _GuestReceipt as existing:
+        db.rollback()
+        return _ok(svc.serialize_event(existing.row))
     except svc.LinkError as e:
+        db.rollback()
         return _fail(e)
+
+    def stage_charge():
+        _check_guest_receipt(db, event, delivery, claim=True)
+        svc.charge_post(db, link, guest, checked_at)
 
     # The owner approves each request: the message is posted (and seen) now,
     # but held from the agent until they decide.
@@ -387,10 +416,20 @@ def guest_post(token: str, body: GuestMessage, background_tasks: BackgroundTasks
         event.metadata["share_request"] = {"id": hold_id, "status": "pending"}
 
     notices = []
-    posted = _emit_event_blocking(event, workspace, db, token=workspace.password_hash, notice_output=notices)
+    try:
+        posted = try_stage_message_blocking(
+            event, workspace, db, token=workspace.password_hash, notices=notices, stage_parent=stage_charge,
+        )
+    except _GuestReceipt as existing:
+        db.rollback()
+        return _ok(svc.serialize_event(existing.row))
+    except svc.LinkError as e:
+        db.rollback()
+        return _fail(e)
     if posted is None:
         db.rollback()
         return _fail(svc.LinkError(502, "Your message couldn't be delivered. Try again."))
+    db.commit()
     if hold_id:
         from app.models import ThreadGuestRequest
         db.add(ThreadGuestRequest(id=hold_id, link_id=link.id, guest_id=guest.id, event_id=posted.id))
@@ -465,25 +504,24 @@ def owner_room_post(network: str, body: GuestMessage, background_tasks: Backgrou
                  "sender_name": name, "sender_display_name": name},
         metadata={"share_owner": True}, visibility="channel", network=str(workspace.id),
     )
-    key = (body.idempotency_key or "").strip()
-    if key:
-        if len(key) > 128:
-            return _fail(svc.LinkError(400, "idempotency_key is too long"))
-        event.metadata["client_key"] = key
-        from app.services.message_delivery import prepare_delivery
-        try:
-            receipt = prepare_delivery(db, event, key)
-        except ValueError as exc:
-            db.rollback()
-            return _fail(svc.LinkError(409, str(exc)))
-        if receipt is not None:
-            db.rollback()
-            return _ok(svc.serialize_event(receipt))
     notices = []
-    posted = _emit_event_blocking(event, workspace, db, token=workspace.password_hash, notice_output=notices)
+    try:
+        delivery = _guest_delivery_identity(event, body.idempotency_key)
+        _check_guest_receipt(db, event, delivery)
+        posted = try_stage_message_blocking(
+            event, workspace, db, token=workspace.password_hash, notices=notices,
+            stage_parent=lambda: _check_guest_receipt(db, event, delivery, claim=True),
+        )
+    except _GuestReceipt as existing:
+        db.rollback()
+        return _ok(svc.serialize_event(existing.row))
+    except svc.LinkError as e:
+        db.rollback()
+        return _fail(e)
     if posted is None:
         db.rollback()
         return _fail(svc.LinkError(502, "Your message couldn't be delivered. Try again."))
+    db.commit()
     from app.routers.sharing import _after_message_hooks
     _after_message_hooks(background_tasks, str(workspace.id), posted, notices)
     record = EventStore(db, workspace.id, Service()).get_events(ReceiptId(posted.id)).get(posted.id)
@@ -618,8 +656,9 @@ def _release(db, workspace, req, release, background_tasks):
                   payload=release["payload"], metadata=release["metadata"], visibility="channel",
                   network=str(workspace.id))
     notices = []
-    posted = _emit_event_blocking(event, workspace, db, token=workspace.password_hash, notice_output=notices)
+    posted = try_stage_message_blocking(event, workspace, db, token=workspace.password_hash, notices=notices)
     if posted is not None:
+        db.commit()
         from app.models import ThreadGuestRequest
         row = db.get(ThreadGuestRequest, req.id)
         row.released_event_id = posted.id

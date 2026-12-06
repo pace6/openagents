@@ -747,27 +747,26 @@ def test_virtual_room_only_schedules_delivery_for_the_page_with_the_note(scene, 
     assert len([event for _, event in scene.emitted if event.get("id") == scene.anchor]) == 1
 
 
-def test_relay_commits_even_when_room_expires_during_pipeline(scene, client, monkeypatch, db):
+def test_relay_commits_even_when_room_expires_during_staging(scene, client, monkeypatch, db):
     from sqlalchemy import event
-    from app.pipeline_factory import pipeline
+    from app.services import message_staging
 
     assert _note(client, scene).status_code == 200
     note = _assignment(scene)
-    process = pipeline.process
+    stage_message = message_staging.stage_message
 
-    async def expire_after_write(outgoing, context):
+    async def expire_after_write(outgoing, workspace, session, **kwargs):
         committed = Mock()
-        session = context.extra["db"]
         event.listen(session, "after_commit", committed)
         try:
-            result = await process(outgoing, context)
+            result = await stage_message(outgoing, workspace, session, **kwargs)
             committed.assert_not_called()
         finally:
             event.remove(session, "after_commit", committed)
         scene.clock[0] += virtual_rooms.LIFETIME_MS
         return result
 
-    monkeypatch.setattr(pipeline, "process", expire_after_write)
+    monkeypatch.setattr(message_staging, "stage_message", expire_after_write)
     first = _post(client, scene, note["target"], "DM delivered", str(uuid4()))
     assert first.status_code == 200, first.text
     assert db.get(EventRecord, first.json()["data"]["id"]).payload["content"] == "DM delivered"

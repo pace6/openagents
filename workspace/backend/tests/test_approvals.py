@@ -338,7 +338,7 @@ class TestKanban:
 
     def test_pending_gate_outranks_classifier_and_chatter(self, client, workspace, db, people, monkeypatch):
         import app.mods.workspace_mod as wm
-        monkeypatch.setattr(wm, "_classify_task_progress", lambda *a, **k: "in_progress")
+        monkeypatch.setattr(wm, "_classify_task_prompt", lambda *a, **k: "in_progress")
         task = client.post("/v1/tasks", json={"network": workspace["id"], "title": "Email customers"},
                            headers=_tok(workspace)).json()["data"]
         client.post(f"/v1/tasks/{task['id']}/assign",
@@ -346,9 +346,7 @@ class TestKanban:
         channel = f"task:{task['id']}"
         a = _request(client, workspace, channel=channel, kind="external_send", action="Send 38 emails").json()["data"]
 
-        # Drive the pipeline directly (same path the REST layer uses) — the
-        # /v1/events router's background fan-out needs a real Postgres.
-        from app.routers.network import _emit_event_blocking
+        from app.services.message_staging import try_stage_message_blocking
 
         from openagents.core.onm_events import Event
         ws = db.execute(select(Workspace).where(Workspace.id == workspace["id"])).scalar_one()
@@ -356,7 +354,8 @@ class TestKanban:
         def post(source, text):
             evt = Event(type="workspace.message.posted", source=source, target=f"channel/{channel}",
                         payload={"content": text, "message_type": "chat"}, metadata={})
-            _emit_event_blocking(evt, ws, db, token=workspace["token"])
+            assert try_stage_message_blocking(evt, ws, db, token=workspace["token"]) is not None
+            db.commit()
 
         # The agent narrates what it did → classifier says in_progress → card must stay parked.
         post("openagents:agent-alpha", "Approval requested, waiting for a decision.")

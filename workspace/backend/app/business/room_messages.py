@@ -5,7 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Protocol
 
-from app.business.conversations import AppendedMessage, Message, UnitOfWork
+from app.business.conversations import AppendedMessage, ApprovedTarget, Message, UnitOfWork
 from app.business.direct_messages import SESSION_REVOKED
 from app.business.room_approval import RoomApproval, RoomApprovalFacts, plan_approval, request_targets
 from app.business.room_routing import title_from_message
@@ -66,10 +66,25 @@ class PreparedRoomPost:
     check_title: bool = False
 
 
+@dataclass(frozen=True)
+class RoutingAssignment:
+    agents: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class RecordedNotice:
+    """A decision line stored by the parent without addressing an agent."""
+
+
+PreparedDestination = RoutingAssignment | ApprovedTarget | RecordedNotice
+
+
 class RoomMessageStore(Protocol):
     def receipt(self, message: Message, key: str, *, claim: bool) -> tuple[Message, Message | None]: ...
 
     def append(self, message: Message) -> AppendedMessage: ...
+
+    def append_notice(self, notice: Message) -> AppendedMessage: ...
 
 
 class RoomPostPreparation(Protocol):
@@ -107,6 +122,11 @@ class RoomMessagePort(Protocol):
     async def answer(self, item: str, reply: Message, key: str | None = None) -> RoomPostResult: ...
 
 
+class RoomMessageStaging(Protocol):
+    async def stage_message(self, message: Message, prepared: PreparedDestination | None = None, *,
+                            stage_parent: Callable[[], None] | None = None) -> AppendedMessage: ...
+
+
 class RoomMessages:
     def __init__(self, work: UnitOfWork, messages: RoomMessageStore, preparation: RoomPostPreparation,
                  context: RoomPostContext, effects: RoomPostEffects):
@@ -122,6 +142,23 @@ class RoomMessages:
     async def answer(self, item: str, reply: Message, key: str | None = None) -> RoomPostResult:
         reply = replace(reply, metadata={**(reply.metadata or {}), "in_reply_to": item})
         return await self._post(reply, key)
+
+    async def stage_message(self, message: Message, prepared: PreparedDestination | None = None, *,
+                            stage_parent: Callable[[], None] | None = None) -> AppendedMessage:
+        """Post within the calling operation's unit of work."""
+        if isinstance(prepared, RecordedNotice):
+            return self.messages.append_notice(message)
+        if prepared is None:
+            plan = await self.preparation.prepare(message)
+        else:
+            # These callers already assigned or approved a specific target.
+            targets = list(prepared.agents) if isinstance(prepared, RoutingAssignment) else [prepared.agent]
+            metadata = {**(message.metadata or {}), "target_agents": targets}
+            metadata.pop("thread_agent_instructions", None)
+            plan = PreparedRoomPost(replace(message, metadata=metadata))
+        if stage_parent is not None:
+            stage_parent()
+        return await self._save(plan, approved=isinstance(prepared, ApprovedTarget))
 
     async def _post(self, request: Message, key: str | None) -> RoomPostResult:
         if key:
@@ -142,23 +179,27 @@ class RoomMessages:
                 if saved is not None:
                     self.work.rollback()
                     return RoomMessageReceipt(saved)
-            message = plan.message
-            self._stage_room(plan)
-            if targets := request_targets(message):
-                approval = plan_approval(message, targets, self.context.approval_facts(message, targets))
-                await self.context.stage_approval(message, approval, self.messages.append, self.work.after_commit)
-            self.context.stamp_instructions(message)
-            posted = self.messages.append(message)
-            if ((message.metadata or {}).get("session_error") == "session_revoked"
-                    and not self.context.allow_stale_session(message)):
-                raise RoomMessageRejected(SESSION_REVOKED)
-            for effect in self.effects.after_save(posted, plan):
-                self.work.after_commit(effect)
+            posted = await self._save(plan)
             self.work.commit()
-            return AppendedRoomMessage(posted.message, posted.notices, plan.route_completion, plan.classify_task)
+            return posted
         except Exception:
             self.work.rollback()
             raise
+
+    async def _save(self, plan: PreparedRoomPost, *, approved: bool = False) -> AppendedRoomMessage:
+        message = plan.message
+        self._stage_room(plan)
+        if not approved and (targets := request_targets(message)):
+            approval = plan_approval(message, targets, self.context.approval_facts(message, targets))
+            await self.context.stage_approval(message, approval, self.messages.append, self.work.after_commit)
+        self.context.stamp_instructions(message)
+        posted = self.messages.append(message)
+        if ((message.metadata or {}).get("session_error") == "session_revoked"
+                and not self.context.allow_stale_session(message)):
+            raise RoomMessageRejected(SESSION_REVOKED)
+        for effect in self.effects.after_save(posted, plan):
+            self.work.after_commit(effect)
+        return AppendedRoomMessage(posted.message, posted.notices, plan.route_completion, plan.classify_task)
 
     def _stage_room(self, plan: PreparedRoomPost) -> None:
         message, changes = plan.message, plan.changes

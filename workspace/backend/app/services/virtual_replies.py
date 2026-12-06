@@ -28,7 +28,7 @@ def _check_files(db, workspace, owner, attachments):
 
 async def deliver(db, workspace, event, *, only_if_unanswered=False):
     """Return the wire receipt and any new DM snapshot to notify about."""
-    from app.pipeline_factory import pipeline
+    from app.services.message_staging import stage_message
 
     wid = str(workspace.id)
     target, bot = event.target, event.source.removeprefix("openagents:")
@@ -75,9 +75,7 @@ async def deliver(db, workspace, event, *, only_if_unanswered=False):
         **{key: value for key, value in event.metadata.items() if key in ("_delivery_hash", "status_kind", "model")},
         "target_agents": ["__no_response__"], "in_reply_to": room.note,
     }
-    context = PipelineContext(network_id=wid, agent_address=event.source, db=db, workspace=workspace,
-                              token=workspace.password_hash)
-    result = await pipeline.process(event, context)
+    result = await stage_message(event, workspace, db, token=workspace.password_hash, item=room.note)
     stored = {"id": result.id, "type": result.type, "source": result.source, "payload": result.payload,
               "metadata_": result.metadata, "timestamp": result.timestamp, "visibility": "channel"}
     failed = room.confirm_on_completion and result.metadata.get("status_kind") in ("failed", "error")

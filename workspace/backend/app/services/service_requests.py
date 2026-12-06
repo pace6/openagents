@@ -3,8 +3,8 @@ from copy import deepcopy
 
 from sqlalchemy import select
 from openagents.core.onm_events import Event
-from openagents.core.onm_mods import PipelineContext
 from app.business.room_approval import ApprovalCandidate, RoomApprovalFacts, plan_approval
+from app.business.conversations import ApprovedTarget
 from app.models import WorkspaceMember, Channel, AgentService
 from app.services import approvals
 from app.services.service_request_gate import (
@@ -47,7 +47,7 @@ def post_denial_notices(event, db, workspace, denied):
         blocked_notice(db, workspace, channel, member, message_id=event.id)
 
 
-async def gate_requests(event, context, *, stage_card=None, after_commit=None):
+async def gate_requests(event, context, *, stage_card, after_commit=None):
     targets = request_targets(event)
     if not targets:
         return event
@@ -56,22 +56,14 @@ async def gate_requests(event, context, *, stage_card=None, after_commit=None):
     if approval.denied:
         post_denial_notices(event, db, workspace, approval.denied)
 
-    async def post_card(card):
-        from app.pipeline_factory import pipeline
-
-        card_context = PipelineContext(network_id=str(workspace.id), agent_address=card.source,
-            db=db, workspace=workspace, token=workspace.password_hash,
-            append_message=context.extra.get("append_message"))
-        await pipeline.process(card, card_context)
-
-    return await stage_requests(event, db, workspace, list(approval.targets), approval.reviewers, stage_card or post_card,
+    return await stage_requests(event, db, workspace, list(approval.targets), approval.reviewers, stage_card,
                                 after_commit=after_commit)
 
 
 def release_request(db, workspace, approval, actor_label):
     """Called only after the locked request passes its reviewer checks."""
     import asyncio
-    from app.pipeline_factory import pipeline
+    from app.services.message_staging import stage_message
     original = approval.policy_requirements["service_trigger"]
     accepted = approval.status == approvals.STATUS_APPROVED
     channel_row = db.execute(select(Channel).where(Channel.workspace_id == workspace.id, Channel.name == approval.channel_name)).scalar_one_or_none()
@@ -111,10 +103,8 @@ def release_request(db, workspace, approval, actor_label):
         payload=payload, metadata={**original.get("metadata", {}), "approval_id": approval.id,
             "target_agents": [approval.requested_by] if accepted else ["__no_response__"]})
     approval.resolution_event_id = event.id
-    context = PipelineContext(network_id=str(workspace.id), agent_address=event.source, db=db,
-        workspace=workspace, token=workspace.password_hash,
-        approved_service_agent=approval.requested_by if accepted else None)
-    asyncio.run(pipeline.process(event, context))
+    pinned = ApprovedTarget(approval.requested_by) if accepted else None
+    asyncio.run(stage_message(event, workspace, db, token=workspace.password_hash, pinned=pinned))
     task = approvals._linked_task(db, str(workspace.id), approval.channel_name)
     if accepted and task is not None and task.status == "need_input":
         task.status = "in_progress"

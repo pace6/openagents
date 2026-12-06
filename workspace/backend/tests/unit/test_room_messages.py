@@ -3,8 +3,11 @@ from dataclasses import replace
 
 import pytest
 
+from app.business.conversations import ApprovedTarget
 from app.business.room_approval import ApprovalCandidate, RoomApprovalFacts, RequestReviewer, plan_approval
-from app.business.room_messages import PreparedRoomPost, RoomChanges, RoomMessageReceipt, RoomMessages
+from app.business.room_messages import (
+    PreparedRoomPost, RecordedNotice, RoomChanges, RoomMessageReceipt, RoomMessages, RoutingAssignment,
+)
 from app.business.task_progress import TaskProgressState
 from tests.unit.test_direct_messages import MemoryMessages, MemoryWork, message
 
@@ -17,6 +20,7 @@ class RoomPorts:
         self.card = None
         self.task = None
         self.resumed = []
+        self.staged = []
 
     def session_revoked(self, message):
         return False
@@ -31,7 +35,7 @@ class RoomPorts:
         return PreparedRoomPost(post, RoomChanges(unarchive=True), classify_task=self.task is not None)
 
     def stage(self, message, changes):
-        assert changes.unarchive
+        self.staged.append(changes)
 
     def task_state(self, message):
         return self.task
@@ -75,6 +79,7 @@ def test_room_post_prepares_before_the_claim_and_a_retry_reads_the_saved_row(roo
 
     assert retry == RoomMessageReceipt(work.saved[posted.id])
     assert ports.preparations == 1
+    assert ports.staged == [RoomChanges(unarchive=True)]
     assert work.commits == 1
     assert ports.effects == []
     work.run_effects()
@@ -91,6 +96,41 @@ def test_room_answer_records_the_item_and_stages_its_card_in_the_same_commit(roo
     assert posted.metadata["in_reply_to"] == "request"
     assert work.saved == {ports.card.id: ports.card, posted.id: posted}
     assert work.commits == 1
+
+
+@pytest.mark.parametrize("pinned,expects_card", [
+    (RoutingAssignment(("reviewer",)), True),
+    (ApprovedTarget("reviewer"), False),
+])
+def test_trusted_room_post_is_staged_with_the_parents_approval_and_commit(room_posts, pinned, expects_card):
+    posts, work, _, ports = room_posts
+    request = replace(message(target="channel/room"), metadata={"thread_agent_instructions": {"spoofed": ""}})
+    ports.card = replace(request, id="approval", payload={"message_type": "approval"})
+
+    posted = asyncio.run(posts.stage_message(request, pinned)).message
+
+    assert ports.preparations == 0
+    assert work.commits == 0
+    assert (ports.card.id in work.writes) is expects_card
+    assert posted.metadata == {"target_agents": ["reviewer"]}
+    assert posted.id not in work.saved
+    assert ports.effects == []
+    work.commit()
+    work.run_effects()
+    assert ports.effects == [posted.id]
+
+
+def test_recorded_notice_is_stored_without_routing_or_effects(room_posts):
+    posts, work, _, ports = room_posts
+    notice = replace(message(source="system:share", target="channel/jam"), timestamp=123,
+                     metadata={"target_agents": ["__no_response__"]})
+    result = asyncio.run(posts.stage_message(notice, RecordedNotice()))
+
+    assert result.message == notice
+    assert ports.preparations == 0
+    assert ports.staged == []
+    assert work.writes == {notice.id: notice}
+    assert not work.commits and not work.pending_effects
 
 
 def test_room_commit_failure_discards_the_message_card_and_effects(room_posts):

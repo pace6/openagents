@@ -936,10 +936,9 @@ class TestBuiltinPresence:
         self, client, db, yumi_enabled, inline_conversation_effects, monkeypatch, commit,
     ):
         from openagents.core.onm_events import Event
-        from openagents.core.onm_mods import PipelineContext
         from app import cache
+        from app.boundary.conversations import stage_produced_message
         from app.models import Workspace
-        from app.pipeline_factory import pipeline
         from app.read_composition import _effects
 
         data = _create_workspace(client)
@@ -962,9 +961,7 @@ class TestBuiltinPresence:
         monkeypatch.setattr(_effects, "submit", submit)
         post = Event(type="workspace.message.posted", source="human:raphael", target=f"channel/{ch}",
                      payload={"content": "@yumi can you help?", "message_type": "chat"})
-        context = PipelineContext(network_id=wid, agent_address=post.source, db=db,
-                                  workspace=db.get(Workspace, wid), token=data["token"])
-        asyncio.run(pipeline.process(post, context))
+        asyncio.run(stage_produced_message(post, db.get(Workspace, wid), db, token=data["token"]))
         assert not feed
 
         if commit:

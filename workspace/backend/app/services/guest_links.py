@@ -34,7 +34,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional, Tuple
 
-from sqlalchemy import select, update
+from sqlalchemy import inspect, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -218,19 +218,22 @@ def _publish_result(db: Session, link: ThreadGuestLink, created: bool) -> dict:
 
 def _seed(db: Session, workspace_id: str, channel_name: str, source: str, sender_name: str,
           content: str, ts: int, kind: str) -> None:
+    from app.business.conversations import Message
+    from app.services.message_staging import append_history
+
     payload = {"content": content, "message_type": "chat"}
     if source.startswith("human:"):
         payload.update({"sender_type": "human", "sender_name": sender_name, "sender_display_name": sender_name})
     # An agent's excerpt carries no name of its own: clients name and draw it
     # from the agent (as they do its live replies), so both look the same.
-    db.add(EventRecord(
+    append_history(db, Message(
         id=str(uuid.uuid4()),
         network_id=workspace_id,
         type="workspace.message.posted",
         source=source,
         target=f"channel/{channel_name}",
         payload=payload,
-        metadata_={"share_seed": True, "share_seed_kind": kind,
+        metadata={"share_seed": True, "share_seed_kind": kind,
                    **({"share_owner": True} if source.startswith("human:") else {})},
         timestamp=ts,
         visibility="channel",
@@ -490,11 +493,16 @@ def guest_for_user(db: Session, link: ThreadGuestLink, email: str, name: Optiona
     guest = db.execute(select(ThreadGuest).where(ThreadGuest.link_id == link.id,
                                                  ThreadGuest.email == email)).scalar_one_or_none()
     if guest is None and create:
-        guest = ThreadGuest(link_id=link.id, email=email, display_name=clean_name(name, 40) or email.split("@")[0],
-                            session_hash=_sha(secrets.token_urlsafe(32)), last_seen_at=_now())
+        guest = _new_invited_guest(link, email, name)
         db.add(guest)
         db.flush()
     return guest
+
+
+def _new_invited_guest(link: ThreadGuestLink, email: str, name: Optional[str] = None) -> ThreadGuest:
+    return ThreadGuest(id=str(uuid.uuid4()), link_id=link.id, email=email,
+                       display_name=clean_name(name, 40) or email.split("@")[0],
+                       session_hash=_sha(secrets.token_urlsafe(32)), last_seen_at=_now())
 
 
 def describe(db: Session, token: str, session: Optional[str], authorization: Optional[str] = None) -> dict:
@@ -629,9 +637,8 @@ def serialize_event(r: EventRecord | Message) -> dict:
 # Posting
 # ---------------------------------------------------------------------------
 
-def _take_budget(db: Session, model, row_id: str, per_hour: int) -> bool:
+def _take_budget(db: Session, model, row_id: str, per_hour: int, now: datetime) -> bool:
     """Count one post against a rolling hourly window; False when it's spent."""
-    now = _now()
     window_start = now - WINDOW
     reset = db.execute(update(model).where(
         model.id == row_id,
@@ -643,6 +650,12 @@ def _take_budget(db: Session, model, row_id: str, per_hour: int) -> bool:
         model.id == row_id, model.post_window_count < per_hour,
     ).values(post_window_count=model.post_window_count + 1))
     return bool(took.rowcount)
+
+
+def _budget_available(db: Session, model, row_id: str, per_hour: int, now: datetime) -> bool:
+    available = or_(model.post_window_started_at.is_(None), model.post_window_started_at < now - WINDOW,
+                    model.post_window_count < per_hour)
+    return bool(db.scalar(select(available).where(model.id == row_id).with_for_update(key_share=True)))
 
 
 _MENTION = re.compile(r"(?<![\w@.])@([\w-]+)")
@@ -689,7 +702,8 @@ def prepare_guest_post(db: Session, token: str, session: Optional[str], content:
         raise LinkError(403, "This link is read-only")
     guest = guest_for_session(db, link, session)
     if guest is None and (link.access or "link") == "invited":
-        guest = guest_for_user(db, link, viewer_email(db, authorization), create=True)
+        email = viewer_email(db, authorization)
+        guest = guest_for_user(db, link, email) or _new_invited_guest(link, email)
         if guest.revoked_at is not None:
             raise LinkError(403, "The owner removed you from this conversation. You can still read it.")
     if guest is None:
@@ -708,14 +722,29 @@ def prepare_guest_post(db: Session, token: str, session: Optional[str], content:
     return link, workspace, channel, guest, text
 
 
-def charge_post(db: Session, link: ThreadGuestLink, guest: ThreadGuest) -> None:
-    if not _take_budget(db, ThreadGuest, guest.id, GUEST_POSTS_PER_HOUR):
+def prepare_post_charge(db: Session, link: ThreadGuestLink, guest: ThreadGuest) -> tuple[datetime, datetime]:
+    """Check both locked quotas before routing, without recording a charge yet."""
+    guest_time = _now()
+    if not inspect(guest).transient and not _budget_available(db, ThreadGuest, guest.id, GUEST_POSTS_PER_HOUR, guest_time):
+        raise LinkError(429, "You're posting too fast. Try again in a while.")
+    link_time = _now()
+    if not _budget_available(db, ThreadGuestLink, link.id, LINK_POSTS_PER_HOUR, link_time):
+        raise LinkError(429, "This thread is busy. Try again in a while.")
+    return guest_time, link_time
+
+
+def charge_post(db: Session, link: ThreadGuestLink, guest: ThreadGuest, checked_at: tuple[datetime, datetime]) -> None:
+    guest_time, link_time = checked_at
+    if inspect(guest).transient:
+        db.add(guest)
+        db.flush()
+    if not _take_budget(db, ThreadGuest, guest.id, GUEST_POSTS_PER_HOUR, guest_time):
         db.rollback()
         raise LinkError(429, "You're posting too fast. Try again in a while.")
-    if not _take_budget(db, ThreadGuestLink, link.id, LINK_POSTS_PER_HOUR):
+    if not _take_budget(db, ThreadGuestLink, link.id, LINK_POSTS_PER_HOUR, link_time):
         db.rollback()
         raise LinkError(429, "This thread is busy. Try again in a while.")
-    guest.last_seen_at = _now()
+    guest.last_seen_at = link_time
 
 
 # ---------------------------------------------------------------------------
@@ -1002,6 +1031,9 @@ def import_into(db: Session, source: Workspace, token: Optional[str], user, targ
                             "session_id": m.session_id})
 
     # History: the same messages, now in the new thread.
+    from app.business.conversations import Message
+    from app.services.message_staging import append_history
+
     records = EventStore(db, str(workspace.id), Service()).read_messages(
         EventChannel(channel.name), Whole(Order.OLDEST),
     )
@@ -1009,9 +1041,9 @@ def import_into(db: Session, source: Workspace, token: Optional[str], user, targ
         meta = dict(r.metadata_ or {})
         meta["imported_from_event_id"] = r.id
         meta.pop("_delivery_hash", None)
-        db.add(EventRecord(id=str(uuid.uuid4()), network_id=str(target.id), type=r.type,
+        append_history(db, Message(id=str(uuid.uuid4()), network_id=str(target.id), type=r.type,
                            source=f"human:{email}" if (meta.get("share_owner") or r.source == "human:owner") else r.source,
-                           target=f"channel/{now_name}", payload=dict(r.payload or {}), metadata_=meta,
+                           target=f"channel/{now_name}", payload=dict(r.payload or {}), metadata=meta,
                            timestamp=r.timestamp, visibility=r.visibility))
 
     # The guest link follows the conversation: same URL, same guests.
@@ -1114,18 +1146,21 @@ def needs_approval(link: ThreadGuestLink, channel: Channel, content: str) -> boo
     return (link.approval_mode or "none") == "owner" and bool(addressed_agents(channel, content))
 
 
-def _notice(db: Session, workspace: Workspace, channel: Channel, content: str, metadata: dict) -> EventRecord:
+def _notice(db: Session, workspace: Workspace, channel: Channel, content: str, metadata: dict) -> None:
     """A small system line in the thread (an approval decision)."""
+    import asyncio
+    from openagents.core.onm_events import Event
+    from app.business.room_messages import RecordedNotice
+    from app.services.message_staging import stage_message
+
     ts = int(time.time() * 1000)
-    rec = EventRecord(
-        id=str(uuid.uuid4()), network_id=str(workspace.id), type="workspace.message.posted",
+    notice = Event(
+        id=str(uuid.uuid4()), network=str(workspace.id), type="workspace.message.posted",
         source="system:share", target=f"channel/{channel.name}",
         payload={"content": content, "message_type": "notice", "sender_name": "OpenAgents"},
-        metadata_={"target_agents": ["__no_response__"], **metadata}, timestamp=ts, visibility="channel",
+        metadata={"target_agents": ["__no_response__"], **metadata}, timestamp=ts, visibility="channel",
     )
-    db.add(rec)
-    channel.last_event_at = ts
-    return rec
+    asyncio.run(stage_message(notice, workspace, db, pinned=RecordedNotice()))
 
 
 def serialize_request(db: Session, req: ThreadGuestRequest, workspace_id: str) -> dict:
@@ -1224,6 +1259,9 @@ def fork_for_guest(db: Session, token: str, user, target_id: Optional[str], auth
     db.flush()
     db.add(ChannelHumanMember(channel_id=copy_channel.id, user_email=email))
     page = channel_messages(db, workspace, channel, None, 200)
+    from app.business.conversations import Message
+    from app.services.message_staging import append_history
+
     last = None
     for m in page["messages"]:
         if (m["payload"] or {}).get("message_type", "chat") not in ("chat", "notice"):
@@ -1231,9 +1269,9 @@ def fork_for_guest(db: Session, token: str, user, target_id: Optional[str], auth
         meta = dict(m["metadata"] or {})
         meta.update({"share_copied_from": m["id"], "target_agents": ["__no_response__"]})
         source = m["source"] if not m["source"].startswith("openagents:") else m["source"]
-        db.add(EventRecord(id=str(uuid.uuid4()), network_id=str(target.id), type="workspace.message.posted",
+        append_history(db, Message(id=str(uuid.uuid4()), network_id=str(target.id), type="workspace.message.posted",
                            source=source, target=f"channel/{name}", payload=dict(m["payload"] or {}),
-                           metadata_=meta, timestamp=m["timestamp"], visibility="channel"))
+                           metadata=meta, timestamp=m["timestamp"], visibility="channel"))
         last = m["timestamp"]
     copy_channel.last_event_at = last
     db.commit()

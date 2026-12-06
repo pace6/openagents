@@ -11,7 +11,6 @@ from tests.test_visibility import no_push  # noqa: F401
 @pytest.fixture
 def thread(db, workspace, two_members, monkeypatch):
     monkeypatch.setattr(config, 'ROUTER_LLM_ENABLED', False)
-    monkeypatch.setattr('app.mods.workspace_mod._auto_title_channel', lambda *args: None)
     agent = db.get(WorkspaceMember, (workspace['id'], 'agent-alpha'))
     agent.owner_email = 'ann@acme.test'
     db.add(WorkspaceMember(workspace_id=workspace['id'], agent_name='agent-beta', owner_email='ann@acme.test', status='online'))

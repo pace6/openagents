@@ -28,6 +28,11 @@ class AppendedMessage:
 
 
 @dataclass(frozen=True)
+class ApprovedTarget:
+    agent: str
+
+
+@dataclass(frozen=True)
 class Poll:
     channel: str | None
     target: str | None
@@ -141,6 +146,8 @@ class Delivery(Protocol):
 class Messages(Protocol):
     def append(self, message: Message) -> AppendedMessage: ...
 
+    def append_history(self, message: Message) -> None: ...
+
     def page(self, request: Poll | RoomHistory | DirectHistory,
              selection: HistorySelection = HistorySelection()) -> Page: ...
 
@@ -152,6 +159,8 @@ class Inbox(Protocol):
 
 
 class AssistantNotes(Protocol):
+    def append_note(self, note: Message) -> None: ...
+
     def read(self, request: AssistantHistory) -> Page: ...
 
     def mark_delivered(self, room: str, note: str) -> bool: ...

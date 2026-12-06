@@ -327,11 +327,18 @@ def publish(db: Session, workspace: Workspace, creator: Principal, kind: str, ob
     title, content_type, data, assets, entrypoint = _snapshot(db, workspace, creator, kind, obj, agent)
 
     link = live_share(db, kind, obj.id)
+    retiring = None
     if link is not None and not usable(db, workspace, link, obj):
         # An expired link, or one whose creator can no longer share it, ends
         # here: sharing again must not hand its old token a new copy.
-        link.revoked_at = _now()
-        db.flush()
+        revoked_at = _now()
+        if commit:
+            link.revoked_at = revoked_at
+            db.flush()
+        else:
+            # Keep the same row lock as the revocation UPDATE while preparing storage.
+            db.execute(select(PublicShare.id).where(PublicShare.id == link.id).with_for_update(key_share=True)).scalar_one()
+            retiring = link, revoked_at
         link = None
     fresh = link is None
     if fresh:
@@ -340,6 +347,10 @@ def publish(db: Session, workspace: Workspace, creator: Principal, kind: str, ob
             token=secrets.token_urlsafe(24),
         )
     old_keys = _write_snapshot(link, title, content_type, data, assets)
+    if retiring is not None:
+        previous, revoked_at = retiring
+        previous.revoked_at = revoked_at
+        db.flush()
     link.entrypoint = entrypoint
     link.created_by = f"human:{creator.email}"
     link.expires_at = expires_at

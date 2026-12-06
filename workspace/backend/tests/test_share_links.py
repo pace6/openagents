@@ -211,6 +211,32 @@ def test_retried_post_is_delivered_once(client, db, no_push):
     assert db.get(ThreadGuest, g["guest"]["id"]).post_window_count == 1, "a retry is not charged twice"
 
 
+def test_guest_routing_precedes_the_charge_and_a_full_quota_never_routes(client, db, no_push, monkeypatch):
+    from app.mods import workspace_mod
+    from app.services import guest_links
+
+    token = _token(_published(client))
+    guest = _guest(client, token)
+    guest_id = guest["guest"]["id"]
+    observed = []
+
+    async def route(message, room, session, workspace, candidates, **kwargs):
+        observed.append(session.get(ThreadGuest, guest_id).post_window_count)
+        return []
+
+    monkeypatch.setattr(workspace_mod, "_conversation_targets", route)
+    monkeypatch.setattr(guest_links, "GUEST_POSTS_PER_HOUR", 1)
+    first = _post(client, token, guest["session"], "Please review", key="first")
+    retry = _post(client, token, guest["session"], "Please review", key="first")
+    limited = _post(client, token, guest["session"], "Also review", key="second")
+
+    assert first.status_code == retry.status_code == 200
+    assert first.json()["data"]["id"] == retry.json()["data"]["id"]
+    assert limited.status_code == 429
+    assert observed == [0]
+    assert db.get(ThreadGuest, guest_id).post_window_count == 1
+
+
 def test_messages_page_forward_with_after(client, no_push):
     data = _published(client)
     token = _token(data)

@@ -331,17 +331,15 @@ def serialize_many(db: Session, workspace_id: str, rows: Iterable[ApprovalReques
 # ---------------------------------------------------------------------------
 
 def _emit(db: Session, workspace: Workspace, event: Event, *, approved_agent=None) -> None:
+    from app.services.message_staging import stage_message, try_stage_message_blocking
+
     if approved_agent:
         import asyncio
-        from app.pipeline_factory import pipeline
-        from openagents.core.onm_mods import PipelineContext
-        context = PipelineContext(network_id=str(workspace.id), agent_address=event.source,
-            db=db, workspace=workspace, token=workspace.password_hash,
-            approved_service_agent=approved_agent)
-        asyncio.run(pipeline.process(event, context))
-    else:
-        from app.routers.network import _emit_event_blocking
-        _emit_event_blocking(event, workspace, db, token=workspace.password_hash)
+        from app.business.conversations import ApprovedTarget
+
+        asyncio.run(stage_message(event, workspace, db, token=workspace.password_hash, pinned=ApprovedTarget(approved_agent)))
+    elif try_stage_message_blocking(event, workspace, db, token=workspace.password_hash) is not None:
+        db.commit()
 
 
 def _resolution_text(a: ApprovalRequest, actor_label: str) -> str:
@@ -556,16 +554,20 @@ def resolve(
     approval.resolved_by_role = actor_role
     approval.resolved_at = _now()
     approval.note = (note or "").strip() or None
+
+    if approval.kind == "public_share_request":
+        from app.services.public_shares import resolve_request as resolve_public_share
+
+        # Stage the snapshot in storage before flushing the approval and its reply.
+        with db.no_autoflush:
+            resolve_public_share(db, workspace, approval, actor_id, actor_label)
+        return approval
+
     db.flush()
 
     if approval.kind in ("agent_sharing_request", "thread_agent_access_request"):
         from app.services.agent_sharing_requests import resolve_request
         resolve_request(db, workspace, approval, actor_id, actor_label)
-        return approval
-
-    if approval.kind == "public_share_request":
-        from app.services.public_shares import resolve_request as resolve_public_share
-        resolve_public_share(db, workspace, approval, actor_id, actor_label)
         return approval
 
     if approval.kind in ("service_request", "thread_agent_request", "issue_agent_request"):
@@ -666,7 +668,7 @@ def expire_stale(db: Session, now: Optional[datetime] = None, *, tell_agents: bo
 
 def expire_and_tell() -> int:
     """The timer's sweep, on a session of its own. Run in a thread: the event
-    emit drives the pipeline with asyncio.run."""
+    emitter runs the posting operation with asyncio.run."""
     from app.database import SessionLocal
 
     db = SessionLocal()

@@ -50,6 +50,7 @@ from app.database import get_db
 from app.net_security import UnsafeURLError
 from app.models import BrowserContext, BrowserTab, BrowserUsage, Channel, Workspace
 from app.response import ResponseCode, json_response, success_response
+from app.services.message_staging import try_stage_message
 from app.routers.network import (
     _emit_event,
     _resolve_workspace,
@@ -510,9 +511,11 @@ async def _record_browser_work(db, workspace, tab, actor, channel, action):
             payload={"content": f"Using a [live browser tab](/v1/browser/tabs/{tab.id}). Preview it to follow along.", "message_type": "artifact"},
             metadata={"target_agents": ["__no_response__"], "explicit_targets": [], "browser_artifact": tab.id},
         )
-        result = await _emit_event(event, workspace, db, token=workspace.password_hash)
+        result = await try_stage_message(event, workspace, db, token=workspace.password_hash)
         if result is None:
             db.rollback()
+        else:
+            db.commit()
     except Exception:
         db.rollback()
         logger.warning("Could not attach browser preview for tab %s", tab.id, exc_info=True)

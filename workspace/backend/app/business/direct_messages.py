@@ -4,7 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Protocol
 
-from app.business.conversations import AppendedMessage, Message, UnitOfWork
+from app.business.conversations import AppendedMessage, ApprovedTarget, Message, UnitOfWork
 
 
 NO_RESPONSE = "__no_response__"
@@ -99,6 +99,11 @@ class DirectMessagePort(Protocol):
     async def answer(self, item: str, reply: Message, key: str | None = None) -> DirectPostResult: ...
 
 
+class DirectMessageStaging(Protocol):
+    async def stage_message(self, message: Message, *, item: str | None = None,
+                            approved: ApprovedTarget | None = None) -> AppendedMessage: ...
+
+
 class DirectMessages:
     def __init__(self, work: UnitOfWork, messages: DirectMessageStore, context: DirectMessageContext,
                  delivery: DirectDelivery, notifications: DirectNotifications):
@@ -114,6 +119,16 @@ class DirectMessages:
     async def answer(self, item: str, reply: Message, key: str | None = None) -> DirectPostResult:
         return await self._post(replace(reply, metadata={**(reply.metadata or {}), "in_reply_to": item}), key)
 
+    async def stage_message(self, message: Message, *, item: str | None = None,
+                            approved: ApprovedTarget | None = None) -> AppendedMessage:
+        if approved is not None:
+            metadata = {**(message.metadata or {}), "target_agents": [approved.agent]}
+            metadata.pop("thread_agent_instructions", None)
+            return self.messages.append(replace(message, metadata=metadata))
+        if item:
+            message = replace(message, metadata={**(message.metadata or {}), "in_reply_to": item})
+        return await self._save(message, supported_ingress=False)
+
     async def _post(self, message, key):
         self.work.open()
         try:
@@ -128,20 +143,25 @@ class DirectMessages:
                     self.work.rollback()
                     return DirectMessageReceipt(existing)
 
-            hosted_sender = self.context.hosted_sender(message)
-            message = self._prepare(message, hosted_sender=hosted_sender)
-            message = await self.context.gate(message, self.messages.append, self.work.after_commit)
-            posted = self.messages.append(message)
-            if not hosted_sender and (message.metadata or {}).get("session_error") == "session_revoked":
-                raise DirectMessageRejected(SESSION_REVOKED)
-            if hosted_sender or not posted.message.source.startswith("openagents:"):
-                self.work.after_commit(self.notifications.notification_effect(posted.message))
-            self.work.after_commit(self.delivery.delivery_effect(posted))
+            posted = await self._save(message, supported_ingress=True)
             self.work.commit()
             return posted
         except Exception:
             self.work.rollback()
             raise
+
+    async def _save(self, message: Message, *, supported_ingress: bool) -> AppendedMessage:
+        hosted_sender = self.context.hosted_sender(message)
+        message = self._prepare(message, hosted_sender=hosted_sender)
+        message = await self.context.gate(message, self.messages.append, self.work.after_commit)
+        posted = self.messages.append(message)
+        if supported_ingress:
+            if not hosted_sender and (message.metadata or {}).get("session_error") == "session_revoked":
+                raise DirectMessageRejected(SESSION_REVOKED)
+            if hosted_sender or not posted.message.source.startswith("openagents:"):
+                self.work.after_commit(self.notifications.notification_effect(posted.message))
+            self.work.after_commit(self.delivery.delivery_effect(posted))
+        return posted
 
     def _prepare(self, message, *, hosted_sender):
         metadata = {k: v for k, v in (message.metadata or {}).items() if k not in PRIVATE_METADATA}

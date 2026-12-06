@@ -30,13 +30,9 @@ LEGACY_EDGES = {
     ("app.services.guest_links", "app.routers.network"): "Guest workspace lookup and presence, removed by the Sharing/Access slice.",
     ("app.services.guest_links", "app.routers.workspaces"): "Guest agent control, removed by the Sharing/Access slice.",
     ("app.services.room_agents", "app.routers.network"): "Scoped agent workspace lookup, removed by the Sharing/Access slice.",
-    ("app.services.service_requests", "app.pipeline_factory"): "Legacy approval card and release posts, removed by push 4.",
     ("app.services.service_requests", "app.routers.issues"): "Issue participation on an approval release, removed by the Issues slice.",
-    ("app.services.approvals", "app.pipeline_factory"): "Legacy approval posts, removed by push 4.",
-    ("app.services.approvals", "app.routers.network"): "Legacy approval dispatch, removed by push 4.",
     ("app.services.agent_sharing_requests", "app.routers.sharing"): "Agent sharing request membership, removed by the Sharing/Access slice.",
     ("app.services.public_shares", "app.routers.web_projects"): "Shared project archive reads, removed by the Sharing/Access slice.",
-    ("app.services.workflow", "app.routers.network"): "Legacy workflow posts, removed by push 4.",
     ("app.services.bot_files", "app.routers.network"): "Bot file posting, removed by the Files slice.",
     ("app.services.bot_issues", "app.routers.issues"): "Bot issue operations, removed by the Issues slice.",
     ("app.services.bot_knowledge", "app.routers.network"): "Bot knowledge posting, removed by the Knowledge slice.",
@@ -44,9 +40,6 @@ LEGACY_EDGES = {
     ("app.services.grokbot_agent", "app.boundary.conversations"): "Grok context reads, removed by the agent runtimes slice.",
     ("app.services.hermes_agent", "app.boundary.conversations"): "Hermes context reads, removed by the agent runtimes slice.",
     ("app.services.hermes_agent", "app.routers.bot_mcp"): "Hermes MCP endpoint lookup, removed by the agent runtimes slice.",
-    ("app.services.integrations", "app.pipeline_factory"): "Legacy integration posts, removed by push 4.",
-    ("app.services.virtual_replies", "app.pipeline_factory"): "Legacy assistant relay posts, removed by push 4.",
-    ("app.services.watches", "app.pipeline_factory"): "Legacy watch posts, removed by push 4.",
 }
 
 

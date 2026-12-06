@@ -147,9 +147,34 @@ def test_http_post_and_receipt_retry_append_once(client, workspace, observed_app
     assert observed_appends == [first.json()["data"]["id"]]
 
 
-def test_legacy_emitter_commits_its_callers_writes_without_rest_delivery(workspace, db, observed_appends):
+def test_workspace_broadcast_preserves_receipt_and_agent_inboxes(client, workspace, db):
+    headers = {"X-Workspace-Token": workspace["token"]}
+    assert client.post("/v1/join", headers=headers, json={
+        "agent_name": "agent-beta", "token": workspace["token"], "network": workspace["id"],
+    }).status_code == 200
+    body = message(workspace, source="human:sender", target="core", visibility="network", metadata={})
+    first = client.post("/v1/events", headers=headers, json=body)
+    retry = client.post("/v1/events", headers=headers, json=body)
+    conflict = client.post("/v1/events", headers=headers, json={**body, "payload": {"content": "Different"}})
+
+    assert first.status_code == retry.status_code == 200
+    receipt = first.json()["data"]
+    assert retry.json()["data"] == receipt
+    assert conflict.status_code == 409
+    assert receipt["target"] == "core"
+    assert "target_agents" not in receipt["metadata"]
+    assert db.get(EventRecord, receipt["id"]).visibility == "network"
+    for name in ("agent-alpha", "agent-beta"):
+        poll = client.get("/v1/events", params={
+            "network": workspace["id"], "type": body["type"], "target_agents": name,
+        }, headers=headers)
+        assert poll.status_code == 200
+        assert any(row["id"] == receipt["id"] for row in poll.json()["data"]["events"])
+
+
+def test_parent_commits_its_writes_with_the_staged_post_without_rest_delivery(workspace, db, observed_appends):
     from app.database import SessionLocal
-    from app.routers.network import _emit_event_blocking
+    from app.services.message_staging import try_stage_message_blocking
 
     space = db.get(Workspace, workspace["id"])
     room = db.scalars(select(Channel).where(Channel.workspace_id == space.id,
@@ -160,7 +185,10 @@ def test_legacy_emitter_commits_its_callers_writes_without_rest_delivery(workspa
     post = Event(type=body["type"], source=body["source"], target=body["target"],
                  payload=body["payload"], metadata=body["metadata"], timestamp=4_000_000_000_000)
     with patch("app.cache.publish_event") as publish, patch("app.services.push.fanout_for_event") as push:
-        receipt = _emit_event_blocking(post, space, db, token=workspace["token"])
+        receipt = try_stage_message_blocking(post, space, db, token=workspace["token"])
+        with SessionLocal() as verify:
+            assert verify.get(EventRecord, post.id) is None
+        db.commit()
     assert receipt.id == post.id
     assert observed_appends == [post.id]
     with SessionLocal() as verify:

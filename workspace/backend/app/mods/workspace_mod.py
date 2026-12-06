@@ -5,8 +5,7 @@ mod/workspace — session routing, presence tracking, delegation.
 Transform mod (priority 50). Handles workspace-specific event processing:
 - Agent join/leave/ping → update WorkspaceMember
 - Channel create/join/leave → manage Channel + ChannelMember rows
-- Message posted by human → route to channel master
-- Message posted by agent → LLM router decides next speaker or stop
+The routing helpers below are used by the room-posting adapters.
 
 Expects context.extra to contain:
   - db: SQLAlchemy Session
@@ -30,7 +29,6 @@ from app.business.room_routing import (
     fallback_targets as _fallback_targets,
     has_response_mode as _has_response_mode,
     named_agent_recipient as _named_agent_recipient,
-    title_from_message,
 )
 from app.config import config
 from app.services.agent_sessions import validate_session
@@ -67,37 +65,14 @@ class WorkspaceMod(TransformMod):
     priority = 50
 
     async def process(self, event: Event, context: PipelineContext) -> Optional[Event]:
-        from app.services.thread_collaboration import EVENT_TYPE, apply_instructions
+        from app.services.thread_collaboration import EVENT_TYPE
         if event.type == EVENT_TYPE:
             return None  # Written only by the authorized settings endpoint.
         if event.type == WorkspaceEventTypes.MESSAGE_POSTED:
-            event.metadata.pop('thread_agent_instructions', None)
-        # Only internal approval resolution can supply this context value;
-        # client event metadata never grants an execution bypass.
-        if context.extra.get("approved_service_agent") and event.type == WorkspaceEventTypes.MESSAGE_POSTED:
-            event.metadata["target_agents"] = [context.extra["approved_service_agent"]]
-            apply_instructions(event, context)
-            return event
-        # An authenticated routing-choice endpoint (one agent) or the deferred
-        # router (its picks) supplies this in server
-        # context, never in user-controlled event metadata. Keep approval gates.
-        assigned = context.extra.get("routing_assignment_agents") or (
-            [context.extra["routing_assignment_agent"]] if context.extra.get("routing_assignment_agent") else None)
-        if assigned and event.type == WorkspaceEventTypes.MESSAGE_POSTED:
-            from app.services.service_requests import gate_requests
-            event.metadata["target_agents"] = list(assigned)
-            result = await gate_requests(event, context)
-            apply_instructions(result, context)
-            return result
+            raise EventRejected("workspace_mod", "Messages must use the posting operations")
         handler = _HANDLERS.get(event.type)
         if handler:
-            result = await handler(event, context)
-            if result is not None:
-                from app.services.service_requests import gate_requests
-                result = await gate_requests(result, context)
-                apply_instructions(result, context)
-                return result
-            return result
+            return await handler(event, context)
         # Pass through unhandled event types unchanged
         return event
 
@@ -1772,18 +1747,6 @@ def _next_task_position(db, workspace, status: str) -> int:
     return (max(rows) + 1) if rows else 0
 
 
-def _classify_task_progress(task, latest_content: str, db, workspace) -> str:
-    """Classify a task's column from the assigned agent's latest message.
-
-    Returns one of ``in_progress`` | ``need_input`` | ``done``. Falls back to
-    ``in_progress`` when no LLM is configured or on any error, so a failure
-    never strands a card in the wrong column (the user can still drag it).
-    """
-    if not (config.ROUTER_LLM_ENABLED and _get_router_api_key()):
-        return "in_progress"
-    return _classify_task_prompt(_task_progress_prompt(task, latest_content, db, workspace), task.id)
-
-
 def _task_progress_prompt(task, latest_content, db, workspace, *, exclude_id=None):
     channel_target = f"channel/{task.channel_name}"
     recent = EventStore(db, workspace.id, Service()).read_messages(
@@ -1882,57 +1845,6 @@ def _notify_task_transition(task, new_status: str, db, workspace, *, after_commi
     )
 
 
-async def _handle_task_thread_progress(event: Event, channel, content: str, db, workspace) -> None:
-    """Move a Kanban card based on activity in its `task:<id>` thread.
-
-    - The assigned agent's chat message → classify into in_progress / need_input
-      / done and move the card (with an inbox notification on the terminal-ish
-      transitions).
-    - A human reply while the card is in Need Input → resume: back to In
-      Progress (the human just unblocked the agent).
-    """
-    from app.models import KanbanTask
-
-    task = db.execute(
-        select(KanbanTask).where(
-            KanbanTask.workspace_id == workspace.id,
-            KanbanTask.channel_name == channel.name,
-        )
-    ).scalar_one_or_none()
-    if not task or task.status == "done":
-        return
-
-    source = event.source or ""
-    if source.startswith("openagents:"):
-        sender_name = source[len("openagents:"):]
-        # Only the assigned agent's own replies drive the card.
-        if task.assignee and sender_name == task.assignee:
-            if _task_has_pending_approval(db, workspace, task):
-                # A pending approval gate outranks the classifier: the agent
-                # narrating "I've requested approval" must not read as
-                # "in progress" and pull the card out of Need Input. The
-                # gate's resolution (services/approvals.resolve) unparks it.
-                if task.status != "need_input":
-                    task.status = "need_input"
-                    task.position = _next_task_position(db, workspace, "need_input")
-                return
-            # The classifier waits on a model: off the event loop (see _off_loop).
-            import asyncio
-            new_status = await asyncio.to_thread(_classify_task_progress, task, content, db, workspace)
-            if new_status != task.status:
-                task.status = new_status
-                task.position = _next_task_position(db, workspace, new_status)
-                _notify_task_transition(task, new_status, db, workspace)
-    elif source.startswith("human:") and task.status == "need_input":
-        if _task_has_pending_approval(db, workspace, task):
-            # Chatter in the thread is not the decision; only Approve/Reject
-            # resumes a card parked on an approval gate.
-            return
-        # A human answered the blocker → let the agent resume.
-        task.status = "in_progress"
-        task.position = _next_task_position(db, workspace, "in_progress")
-
-
 def _task_has_pending_approval(db, workspace, task) -> bool:
     from app.models import ApprovalRequest
     if not task.channel_name:
@@ -1944,20 +1856,6 @@ def _task_has_pending_approval(db, workspace, task) -> bool:
             ApprovalRequest.status == "pending",
         )
     ).first() is not None
-
-
-def _stamp_sender_display_name(event, email: Optional[str], db) -> None:
-    """Put the sender's account name (the one they set in their profile) on
-    the message so agents address them by name rather than by email.
-    Clients send only a login-provider name or the email itself, so the
-    server-side profile name wins over whatever the payload carried."""
-    if not email or not isinstance(event.payload, dict):
-        return
-    from app.models import User
-    name = db.execute(select(User.display_name).where(User.email == email)).scalar_one_or_none()
-    name = (name or "").strip()
-    if name:
-        event.payload["sender_display_name"] = name
 
 
 def _upsert_human_collaborator(workspace, payload: dict, db, metadata: dict | None = None) -> None:
@@ -2020,14 +1918,6 @@ def _join_channel_as_human(channel, payload: dict, db, metadata: dict | None = N
     db.flush()
 
 
-def _auto_title_channel(channel, content: str, db) -> None:
-    """Set channel title from message content if still using a default title
-    that nobody chose: a title set by hand stays, whatever it reads."""
-    if (title := title_from_message(channel, content)) is not None:
-        channel.title = title
-        db.flush()
-
-
 async def _non_director_targets(event, channel, db, workspace, known_agents, *, projected_person=None) -> List[str]:
     """Agents a non-director's unmentioned message asks for work, per the router.
 
@@ -2071,470 +1961,6 @@ def _addresses_people_only(event) -> bool:
     content = str(payload.get("content") or "")
     return has_all_mention(content) or bool(_PERSON_MENTION_RE.search(content))
 
-async def _handle_message_posted(event: Event, ctx: PipelineContext) -> Optional[Event]:
-    """
-    workspace.message.posted → route messages to the right agents.
-
-    Routing rules (human messages):
-    - Starts with @agent-name → route to that agent only
-    - Passive: no agent mention anywhere in the message → no agent response
-    - Proactive: classify human vs agent audience and choose an agent or stop
-
-    Routing rules (agent messages in multi-agent threads):
-    - LLM router (Haiku) evaluates the last few messages and decides:
-      - "next:agent-name" → route to that agent
-      - "stop" → no targeting, conversation rests until human speaks
-    - Fallback (single-agent threads or router disabled): no routing needed.
-    """
-    from app.models import Channel, WorkspaceMember
-    from app.config import config
-
-    db = ctx.extra["db"]
-    workspace = ctx.extra["workspace"]
-    payload = event.payload or {}
-    if event.source.startswith("openagents:") and (event.target or "").startswith("channel/") and (payload.get("message_type") or "chat") == "chat":
-        from app.services.thread_activity import reply_requester
-        requester = reply_requester(db, str(workspace.id), event.source, event.target, event.metadata)
-        event.metadata.pop("requester_email", None)
-        if requester:
-            event.metadata["requester_email"] = requester
-
-    event.metadata.pop("recalled", None)
-    event.metadata.pop("recalled_at", None)
-    event.metadata.pop("recalled_message_id", None)
-    event.metadata.pop("routing_assignment", None)
-    event.metadata.pop("assistant_agents", None)
-    event.metadata.pop("routing_choice", None)
-    event.metadata.pop("routing_decision", None)
-    event.metadata.pop("orchestration", None)
-    event.metadata.pop("orchestration_state", None)
-    content = payload.get("content", "")
-    message_type = payload.get("message_type", "chat")
-
-    # Reject posts from stale agent sessions. If the sender is an agent
-    # and its claimed session_id does not match the current one in
-    # WorkspaceMember, drop the event and flag it so the router can
-    # return session_revoked to the client.
-    if event.source and event.source.startswith("openagents:"):
-        sender = event.source[len("openagents:"):]
-        claimed_session = event.metadata.get("session_id") if event.metadata else None
-        err = validate_session(db, workspace.id, sender, claimed_session)
-        if err == "session_revoked":
-            event.metadata["session_error"] = err
-            logger.info(
-                "workspace_mod: rejected message from %s in %s (stale session_id)",
-                sender, workspace.id,
-            )
-            # Return the event with the error flag but no content changes;
-            # the router checks session_error and returns an error response.
-            return event
-
-    # An agent a guest brought into a jam (OpenAgents Share) only replies, whatever the
-    # message type:
-    # what it posts never starts another agent, so a guest can't drive the
-    # owner's agents through it.
-    if event.source.startswith("openagents:"):
-        from app.services.guest_identity import is_guest_agent as _guest_agent
-        if _guest_agent(db.get(WorkspaceMember, (str(workspace.id), event.source[len("openagents:"):]))):
-            event.metadata["target_agents"] = ["__no_response__"]
-            return event
-
-    # "thinking", "status", and "todos" messages are intermediate agent output
-    # — they should NOT trigger other agents. "approval" is an agent asking a
-    # PERSON for permission (see services/approvals): it is addressed to humans,
-    # never routed to agents.
-    if message_type in ("thinking", "status", "todos", "approval", "artifact"):
-        return event
-
-    # A guest's request waiting for the owner's approval (OpenAgents Share):
-    # stored and shown now, run only when approved (it is re-posted then).
-    if (event.metadata or {}).get("share_hold"):
-        from app.services.guest_identity import is_guest_source as _held_guest
-        if _held_guest(event.source):
-            event.metadata["target_agents"] = ["__no_response__"]
-            return event
-
-    # An agent's failure report ends its turn; it is never a request. Routed
-    # like a reply it reached another agent, whose answer @-ing the failed one
-    # ran it again — with nothing counting hops, a Codex on a 429 posted an
-    # error every ~20s for hours.
-    if event.source.startswith("openagents:") and _is_failure_report(event):
-        event.metadata["target_agents"] = ["__no_response__"]
-        return event
-
-    # Parse @mentions from message content (used for human message routing)
-    all_members = db.execute(
-        select(WorkspaceMember).where(
-            WorkspaceMember.workspace_id == workspace.id,
-        )
-    ).scalars().all()
-    known_agents = [m.agent_name for m in all_members]
-    builtin_names = {
-        m.agent_name for m in all_members if (m.agent_type or "") == "cloud:openagents"
-    }
-    _sender_email = None
-    if event.source.startswith("human:"):
-        from app.services.message_identity import human_sender_email
-        _sender_email = human_sender_email(event.payload or {}, event.metadata)
-        _stamp_sender_display_name(event, _sender_email, db)
-
-    # Resolve channel (needed for both agent and human message routing)
-    channel = None
-    if event.target.startswith("channel/"):
-        channel_name = event.target[len("channel/"):]
-        channel = db.execute(
-            select(Channel).where(
-                Channel.workspace_id == workspace.id,
-                Channel.name == channel_name,
-            )
-        ).scalar_one_or_none()
-
-    from app.services.personal_assistant import is_personal_channel
-    personal_channel = channel is not None and is_personal_channel(db, channel)
-
-    # v1.1: a person may not post into a private thread they are not in.
-    # (The REST layer already refuses identified callers; this catches the
-    # pipeline path and token-only clients that still identify the sender.)
-    from app.services.guest_identity import is_guest_source as _guest_src
-    # A guest's post arrives only through its guest link, which already
-    # checked that the link opens exactly this thread.
-    if channel is not None and (personal_channel or (channel.visibility or "workspace") == "private") and event.source.startswith("human:") \
-            and not _guest_src(event.source):
-        from app.services.visibility import Viewer as _Viewer, can_view_channel as _cvc
-        if not _cvc(db, str(workspace.id), _Viewer(False, _sender_email), channel):
-            logger.info("workspace_mod: refused post to private thread %s by %s", channel.name, _sender_email)
-            raise EventRejected("workspace_mod", "private_thread")
-
-    # A person writing in an archived thread is using it again: bring it back
-    # to the active list (agents' and system posts leave it archived).
-    if channel is not None and channel.status == "archived" and event.source.startswith("human:"):
-        channel.status = "active"
-        event.metadata["thread_unarchived"] = True
-        logger.info("workspace_mod: unarchived %s on a new message", channel.name)
-
-    if event.source.startswith("human:"):
-        from app.services.message_replies import attach_reply
-        attach_reply(event, db, workspace, channel)
-
-    if channel is not None and channel.service_id and event.source.startswith("human:"):
-        from app.models import AgentService
-        from app.services.access_model import can_use_service
-        from app.services.visibility import Viewer
-        from app.services.access_model import resolve_principal
-        bearer = ctx.extra.get("bearer_token")
-        principal = resolve_principal(db, workspace, ctx.extra.get("token"), f"Bearer {bearer}" if bearer else None)
-        service_viewer = Viewer(False, _sender_email) if principal.machine else principal
-        if service_viewer.email:
-            event.payload["sender_email"] = service_viewer.email
-        service = db.get(AgentService, channel.service_id)
-        if not service or not can_use_service(db, str(workspace.id), service_viewer, service):
-            raise EventRejected("workspace_mod", "service_access_denied")
-        # A service thread can only route to its backing agent. This never
-        # adds a global agent grant or makes it available in new-thread pickers.
-        event.metadata["target_agents"] = [service.agent_name]
-        return event
-
-    if event.source.startswith("human:") and (_sender_email or ctx.extra.get("bearer_token")):
-        from app.services.thread_agent_requests import request_access, blocked_notice
-        if channel:
-            access = {m.agent_name: request_access(db, workspace.id, channel, m, _sender_email) for m in all_members}
-            # Explain explicit requests to agents already visible in this thread.
-            participant_names = {p.agent_name for p in (channel.participants or [])}
-            blocked = [name for name in _extract_mentions(content, list(participant_names)) if access.get(name) == "no"]
-            for member in all_members:
-                if member.agent_name in blocked:
-                    blocked_notice(db, workspace, channel, member, message_id=event.id)
-            event.metadata["blocked_agents"] = blocked
-            known_agents = [name for name in known_agents if access.get(name) in ("yes", "approval")]
-        else:
-            from app.services.visibility import Viewer, hidden_agent_names
-            hidden = hidden_agent_names(db, str(workspace.id), Viewer(False, _sender_email), all_members)
-            known_agents = [name for name in known_agents if name not in hidden]
-    mentions = _extract_mentions(content, known_agents)
-
-    # Auto-name channel from first human message if title is default/empty
-    from app.services.guest_identity import is_guest_source as _is_guest
-    if event.source.startswith("human:") and channel and _is_guest(event.source):
-        # A guest is never added to the workspace roster or the thread's
-        # people: they hold a link to this thread, not a membership.
-        pass
-    elif event.source.startswith("human:") and channel:
-        _auto_title_channel(channel, content, db)
-        # First post from a human → make sure they're in the workspace
-        # roster so @-mention pushes can find their device tokens later.
-        _upsert_human_collaborator(workspace, event.payload or {}, db, event.metadata)
-        # First post in *this* channel → auto-join so future non-mention
-        # chat in the channel pushes to this human's devices.
-        _join_channel_as_human(channel, event.payload or {}, db, event.metadata)
-
-    if personal_channel:
-        # Mentions and old workflows must never invite specialists into personal
-        # history. Yumi can delegate into a separate work thread instead.
-        event.metadata["target_agents"] = ["yumi"] if event.source.startswith(("human:", "system:watch")) else ["__no_response__"]
-        return event
-
-    # ── Workflow-driven channel: the workflow engine owns routing ──
-    # When a WorkflowRun is active on this channel, a step-instruction message
-    # (posted by the engine under a system: source) is targeted at the current
-    # step's agent; every other message rests (the engine advances the run in a
-    # background task after commit). This bypasses the generic router entirely.
-    if channel is not None:
-        from app.services.workflow import get_active_run
-        wrun = get_active_run(db, str(workspace.id), channel.name)
-        if wrun is not None:
-            targets = ["__no_response__"]
-            source = event.source or ""
-            snap = wrun.snapshot or {}
-            step = next((s for s in snap.get("steps", []) if s.get("id") == wrun.current_step), None)
-            assignee = (step or {}).get("assignee") or {}
-            step_agent = assignee.get("agent") if assignee.get("kind") == "agent" else None
-            # Step instructions (system:workflow) target the step's agent. So
-            # do HUMAN interjections during an agent step — "how's it going?"
-            # must get an answer, not silence. The engine still only treats
-            # the *agent's* replies as step output, so an interjection can't
-            # accidentally advance the run. During a human step, the engine
-            # checks the assignee and requires a clear completion response.
-            from app.services.personal_assistant import is_yumi
-            if is_yumi(db, workspace.id, step_agent):
-                step_agent = None
-            if step_agent and (source.startswith("system:") or source.startswith("human:")):
-                conversation_targets = (await _conversation_targets(event, channel, db, workspace, [step_agent])) if source.startswith("human:") else None
-                targets = conversation_targets if conversation_targets is not None else [step_agent]
-                targets = targets or ["__no_response__"]
-                # Make sure the step's agent is a participant so it polls this channel.
-                from app.models import ChannelMember
-                existing = {p.agent_name for p in (channel.participants or [])}
-                if step_agent not in existing:
-                    db.add(ChannelMember(channel_id=channel.id, agent_name=step_agent))
-                    db.flush()
-            event.metadata["target_agents"] = targets
-            return event
-
-    # Skip non-human, non-agent sources
-    if not event.source.startswith("human:") and not event.source.startswith("openagents:"):
-        return event
-
-    if not channel:
-        # Direct message (target is an address, not a channel). Pin
-        # target_agents explicitly: adapters treat an UN-targeted human
-        # message as broadcast for legacy compat, so a DM without a target
-        # list would wake every agent in the workspace. Agent recipients get
-        # themselves; human recipients get the no-response sentinel.
-        if not event.metadata.get("target_agents"):
-            tgt = event.target or ""
-            if tgt.startswith("openagents:"):
-                event.metadata["target_agents"] = [tgt[len("openagents:"):]]
-            elif tgt.startswith("human:"):
-                event.metadata["target_agents"] = ["__no_response__"]
-        if (message_type or "chat") == "chat" and event.source.startswith("openagents:") and (event.target or "").startswith("openagents:"):
-            from app.services.dm_loop_guard import should_quiet
-            if should_quiet(db, str(workspace.id), event.source, event.target):
-                # Stored and visible as usual; it just no longer wakes the other agent.
-                event.metadata["target_agents"] = ["__no_response__"]
-                event.metadata["loop_guard"] = "agent_dm"
-                logger.info("workspace_mod: agent DM loop quieted %s -> %s", event.source, event.target)
-        return event
-
-    # Online participants — used so routing prefers a live agent over one whose
-    # daemon is down (an offline target just strands the message).
-    online_names = _online_participant_names(db, workspace, channel)
-
-    # Personal Yumi may only respond in a legacy personal/welcome conversation.
-    # Old group memberships do not grant permission to invoke it.
-    protected = builtin_names
-    explicit = _explicit_agent_targets(event, content, known_agents, exclude=protected)
-
-    if protected and any(m in protected for m in mentions):
-        mentions = [m for m in mentions if m not in protected]
-        if event.source.startswith("human:") and not channel.name.startswith("routines:"):
-            names = ", ".join(sorted(protected))
-            _post_system_notice(
-                db, workspace, channel.name,
-                f"ℹ️ {names} is a personal assistant and cannot join team threads. "
-                f"Open a direct conversation with {names} from the sidebar.",
-                notice="builtin_not_in_thread", message_id=event.id,
-            )
-
-    # ── v1.1 M5: information vs execution in directed shared threads ──
-    # Decided after the builtin-mention strip so a mention that was removed
-    # does not count as "asking an agent". An informational post is recorded
-    # and pushed like any message but starts no run, so it returns before the
-    # router, the master fallback and the offline-agent notice.
-    _director_verdict = _director_rule(event, channel, mentions, _sender_email)
-    director_targets = None
-    if _director_verdict == "informational":
-        # A plain message can still ask an agent for work (an answer to its
-        # question, a follow-up). The classifier decides; a concrete
-        # recipient is delivered like a mention, anything else stays
-        # information for the record.
-        director_targets = await _non_director_targets(
-            event, channel, db, workspace, [n for n in known_agents if n not in protected]
-        )
-        if not director_targets:
-            for key in ("routing_choice", "routing_decision", "router_unavailable"):
-                event.metadata.pop(key, None)
-            event.metadata["informational"] = True
-            event.metadata["director_email"] = channel.director_email
-            event.metadata["target_agents"] = ["__no_response__"]
-            return event
-        _director_verdict = "non_director"
-    if _director_verdict == "non_director":
-        event.metadata["from_non_director"] = True
-        event.metadata["director_email"] = channel.director_email
-
-    # ── Multi-agent channel: route per the thread's orchestration mode ──
-    real_participants = [
-        p for p in (channel.participants or [])
-        if p.agent_name != "__no_response__" and p.agent_name not in protected
-    ]
-    conversation_targets = director_targets if director_targets is not None else await _conversation_targets(
-        event, channel, db, workspace, [n for n in known_agents if n not in protected],
-        defer=bool(ctx.extra.get("defer_routing")),
-    )
-    if event.source.startswith("openagents:") and _agent_chat_stopped(db, workspace, channel):
-        # The user stopped this thread. Route nothing from one agent to
-        # another until a human speaks again, or the agent that was mid-post
-        # when the stop landed pulls the stopped one right back up. Checked
-        # before the LLM router so a stopped thread costs no routing call.
-        logger.info(
-            "workspace_mod: %s rests — stopped by user, waiting on a human",
-            channel.name,
-        )
-        targets = []
-    elif ctx.extra.get("route_room_mentions") and explicit is not None:
-        targets = explicit
-    elif (event.source.startswith("openagents:")
-          and config.COMPLETION_ROUTING_ENABLED and len(real_participants) >= 2
-          and (channel.orchestration_mode or 'dynamic') == 'dynamic'
-          and not channel.service_id
-          and not channel.name.startswith(('task:', 'routine:', 'routines:', 'dm:', 'issue-work-'))):
-        from app.services.completion_routing import completion_targets
-        targets = await completion_targets(db, workspace, channel, event)
-    elif conversation_targets is not None:
-        targets = conversation_targets
-    elif event.source.startswith("human:") and not mentions and _addresses_people_only(event):
-        # Slack-style: a person pinging another person ("@maya can you
-        # review?") is not a request to any agent. Without an agent mention
-        # the message would otherwise fall through to the master / router and
-        # wake an agent nobody asked. The mentioned people are notified by
-        # services/people_notify instead.
-        logger.info("workspace_mod: %s message addresses only people — no agent woken", channel.name)
-        targets = []
-    elif (event.source.startswith("openagents:") and explicit is None
-          and _human_request_has_assignee(db, workspace, channel)):
-        # A configured reviewer continues the assignment; unrelated agents rest.
-        from app.services.review_handoff import reviewer_targets
-        targets = reviewer_targets(db, workspace, channel, event)
-    elif len(real_participants) >= 2:
-        from app.config import config
-        mode = (getattr(channel, "orchestration_mode", None) or "dynamic").lower()
-
-        # An explicit @mention from a human is a direct addressing decision,
-        # not a routing question — honor it deterministically instead of
-        # consulting the LLM router, so bystander participants aren't pulled
-        # into the conversation (#333). Agent-authored mentions stay with the
-        # router below, which weighs the conversation when picking the next hop.
-        if mentions and event.source.startswith("human:"):
-            targets = list(mentions)
-        elif mode == "workflow" and config.ROUTER_LLM_ENABLED and _get_router_api_key():
-            # LLM router steered by the user's natural-language plan.
-            targets = await _route_with_llm(
-                channel, event, db, workspace,
-                workflow_instruction=getattr(channel, "orchestration_instruction", None),
-            )
-        elif config.ROUTER_LLM_ENABLED and _get_router_api_key():
-            # "dynamic" (default) — generic LLM router, unless the sending
-            # agent addressed someone explicitly (see _explicit_agent_targets).
-            if explicit is not None:
-                targets = explicit
-            else:
-                targets = await _route_with_llm(channel, event, db, workspace)
-        else:
-            # LLM router not available — fallback to mention or master.
-            if explicit is not None:
-                targets = explicit
-            else:
-                targets = _fallback_targets(event, channel, mentions, online_names)
-    # ── Single-agent channel ────────────────────────────────────────
-    else:
-        if explicit is not None:
-            targets = explicit
-        else:
-            targets = _fallback_targets(event, channel, mentions, online_names)
-
-    targets = [name for name in targets if name not in protected]
-
-    # ALWAYS set target_agents, even when nobody should respond.
-    #
-    # Use a non-empty sentinel list ["__no_response__"] instead of []
-    # because legacy clients (pre-0.2.106) check `!targets.length ||
-    # targets.includes(agentName)` — an empty list is truthy-skipped
-    # and falls through to broadcast, so every agent in the channel
-    # replies at once. A non-empty list that contains no real agent
-    # name causes old clients to reject (they fail the includes check)
-    # and new clients to treat it as "nobody" (the sentinel is ignored).
-    event.metadata["target_agents"] = targets if targets else ["__no_response__"]
-
-    from app.config import config
-    if config.THREAD_COLLABORATION_ENABLED and targets:
-        from app.services.thread_collaboration import instruction_blocks
-        event.metadata['thread_agent_instructions'] = instruction_blocks(db, workspace.id, channel.name, targets)
-
-    # No "no agent online" message is posted here when a human writes to a
-    # thread whose agents all look offline. Liveness is a heartbeat within
-    # AGENT_TIMEOUT_SECONDS, so an agent that had just reconnected drew a
-    # System message saying nobody was there, followed by its own reply in the
-    # same minute. The thread's offline banner (chat-view) follows live status
-    # and says the same without leaving a stale message in the history.
-
-    # Auto-add targeted agents as channel participants so they can poll
-    # for messages on this channel. Three guards:
-    #   1. Never add the `__no_response__` sentinel — it's a routing
-    #      signal, not a real agent.
-    #   2. Only auto-add when the sender is a human. Agent→agent routing
-    #      decisions (from the LLM router or master-fallback) used to
-    #      drag bystander agents into channels they didn't belong in.
-    #   3. Routine channels (`routines:<agent>`) are locked single-agent
-    #      job queues — never add anyone but the owner.
-    #   4. An agent's EXPLICIT hand-off (see _explicit_agent_targets) is a
-    #      deliberate invitation, so its targets are added like a human's.
-    explicitly_addressed = explicit is not None
-    if event.source and (event.source.startswith("human:") or explicitly_addressed) and \
-            not channel.name.startswith("routines:"):
-        from app.models import ChannelMember
-        existing = {p.agent_name for p in (channel.participants or [])}
-        # Clean up any __no_response__ sentinels that leaked into participants
-        if "__no_response__" in existing:
-            bogus = db.execute(
-                select(ChannelMember).where(
-                    ChannelMember.channel_id == channel.id,
-                    ChannelMember.agent_name == "__no_response__",
-                )
-            ).scalar_one_or_none()
-            if bogus:
-                db.delete(bogus)
-            existing.discard("__no_response__")
-        for agent_name in event.metadata.get("target_agents", []):
-            # Never auto-add the built-in: it joins only by deliberate user action.
-            if agent_name == "__no_response__" or agent_name in builtin_names:
-                continue
-            if agent_name not in existing:
-                db.add(ChannelMember(channel_id=channel.id, agent_name=agent_name))
-                existing.add(agent_name)
-        db.flush()
-
-    # ── Kanban task threads: auto-move the card based on progress ──
-    # A `task:<id>` channel is the working thread for a board task. The
-    # assigned agent's replies (or a human unblocking it) drive its column.
-    if channel.name.startswith(TASK_CHANNEL_PREFIX):
-        try:
-            await _handle_task_thread_progress(event, channel, content, db, workspace)
-        except Exception as e:  # never let board bookkeeping break message flow
-            logger.error("Kanban task progress hook failed: %s", e)
-
-    return event
-
-
 # ---------------------------------------------------------------------------
 # Handler dispatch table
 # ---------------------------------------------------------------------------
@@ -2547,5 +1973,4 @@ _HANDLERS = {
     "network.channel.create": _handle_channel_create,
     "network.channel.join": _handle_channel_join,
     "network.channel.leave": _handle_channel_leave,
-    WorkspaceEventTypes.MESSAGE_POSTED: _handle_message_posted,
 }

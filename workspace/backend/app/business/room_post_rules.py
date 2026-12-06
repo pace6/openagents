@@ -120,12 +120,13 @@ class RoomPostRules:
                                     if key not in PRIVATE_METADATA})
         payload, metadata = message.payload, message.metadata
         source = message.source
+        room_target = message.target.startswith("channel/")
         person = source.startswith("human:")
         agent = source.startswith("openagents:")
         content = payload.get("content", "")
         kind = payload.get("message_type", "chat")
 
-        if agent and (kind or "chat") == "chat":
+        if agent and room_target and (kind or "chat") == "chat":
             requester = self.facts.reply_requester(message)
             metadata.pop("requester_email", None)
             if requester:
@@ -146,7 +147,7 @@ class RoomPostRules:
         known = [member.agent_name for member in members]
         protected = {member.agent_name for member in members if member.agent_type == "cloud:openagents"}
         identity = self.facts.identity(message)
-        room = self.facts.room(message)
+        room = self.facts.room(message) if room_target else None
         if person:
             if identity.display_name:
                 payload["sender_display_name"] = identity.display_name

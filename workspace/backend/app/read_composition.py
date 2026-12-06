@@ -1,15 +1,16 @@
 """Bind conversation operations and their adapters."""
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import partial
 from inspect import iscoroutinefunction
 
 from app.boundary.conversations import (
-    bind_conversation_reads, bind_deferred_routing, bind_direct_messages, bind_legacy_message_writes,
-    bind_room_completion, bind_room_messages,
+    bind_conversation_reads, bind_deferred_routing, bind_direct_messages,
+    bind_message_staging, bind_room_completion, bind_room_messages,
     bind_task_progress, classify_task_post, post_hosted_direct_reply, post_hosted_room_reply, route_room_completion,
-    run_with_async_effects,
+    run_with_async_effects, stage_produced_message,
 )
 from app.business.conversations import ConversationReads
 from app.business.deferred_routing import RouteDeferred
@@ -31,6 +32,7 @@ from app.infrastructure.postgres.task_progress import PostgresTaskProgress
 from app.infrastructure.room_delivery import RoomDelivery
 from app.services import completion_routing
 from app.services.event_delivery import notify_hosted_reply, notify_posted_people, publish_event_snapshot
+from app.services.message_staging import bind_message_writes
 
 
 _effects = ThreadPoolExecutor(max_workers=1, thread_name_prefix="conversation-effects")
@@ -54,24 +56,43 @@ def bind_read_ports():
     async def invoke_hosted(workspace_id, event):
         await cloud_agent.invoke_cloud_agents(workspace_id, event)
 
+    def schedule_parent_post(effect):
+        if iscoroutinefunction(effect):
+            cloud_agent._followup_executor.submit(lambda: asyncio.run(effect()))
+        else:
+            schedule_effects(effect)
+
     work = PostgresUnitOfWork(schedule_effects)
     messages = PostgresMessages(work)
+    assistant_notes = PostgresAssistantNotes(work)
     bind_conversation_reads(
-        ConversationReads(work, messages, PostgresInbox(work), PostgresAssistantNotes(work)),
+        ConversationReads(work, messages, PostgresInbox(work), assistant_notes),
         open_read_scope,
     )
-    bind_legacy_message_writes(work, messages)
     context = PostgresDirectMessageContext()
     http = DirectPostEffects(notify_posted_people, publish_event_snapshot)
     hosted = DirectPostEffects(notify_hosted_reply, partial(publish_event_snapshot, invalidate=False))
+    direct = DirectMessages(work, messages, context, context, context)
     bind_direct_messages(
-        DirectMessages(work, messages, context, context, context),
+        direct,
         partial(open_read_scope, direct_effects=http),
         partial(open_read_scope, direct_effects=hosted),
     )
     cloud_agent.bind_direct_reply(post_hosted_direct_reply)
-    room = PostgresRoomPosting()
-    bind_room_messages(RoomMessages(work, messages, RoomPostRules(room), room, room), open_room_post_scope)
+    room = PostgresRoomPosting(route_room_completion, classify_task_post)
+    posts = RoomMessages(work, messages, RoomPostRules(room), room, room)
+    bind_room_messages(posts, open_room_post_scope)
+    bind_message_staging(posts, direct, open_read_scope, schedule_parent_post)
+
+    def append_history(db, message):
+        with open_read_scope(db, message.network_id):
+            messages.append_history(message)
+
+    def append_assistant_note(db, message):
+        with open_read_scope(db, message.network_id):
+            assistant_notes.append_note(message)
+
+    bind_message_writes(stage_produced_message, append_history, append_assistant_note)
     delivery = RoomDelivery(invoke_hosted)
     run_routing = partial(run_with_async_effects, _background_scope)
     bind_room_completion(RoomCompletion(work, PostgresRoomCompletion(messages), completion_routing, delivery), run_routing)
