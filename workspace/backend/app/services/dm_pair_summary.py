@@ -16,6 +16,9 @@ deleted meanwhile. (One accepted edge: if the newest message of a pair is
 deleted during a backfill, that pair's last_ts may stay on the deleted
 message until the pair's next message.)
 
+Other maintenance that rewrites events for several DM pairs must stop
+concurrent writers or use one transaction per pair to avoid lock-order cycles.
+
 Rollout switch ``DM_SUMMARY_TABLE``:
   off     (default) read the existing cached aggregate, as before
   shadow  serve the existing path; for backfilled workspaces also read the
@@ -118,8 +121,6 @@ def backfill_workspace(engine, workspace_id, statement_timeout_ms: int = BACKFIL
 
     # 2. Apply A - C on top of the live rows; claim the workspace first so a
     #    concurrent or repeated backfill can never add the history twice.
-    # Maintenance that rewrites events across DM pairs must stop concurrent
-    # writers or commit each pair separately to avoid reversed key locks.
     if postgres:
         from sqlalchemy.dialects.postgresql import insert
     else:
