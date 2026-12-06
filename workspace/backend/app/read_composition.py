@@ -1,18 +1,32 @@
 """The composition root for the conversation read slice."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from functools import partial
 
 from app.boundary.conversations import (
-    bind_conversation_reads, bind_direct_messages, bind_legacy_message_writes, post_hosted_direct_reply,
+    bind_conversation_reads, bind_deferred_routing, bind_direct_messages, bind_legacy_message_writes,
+    bind_room_completion, bind_room_messages,
+    bind_task_progress, classify_task_post, post_hosted_direct_reply, post_hosted_room_reply, route_room_completion,
 )
 from app.business.conversations import ConversationReads
+from app.business.deferred_routing import RouteDeferred
 from app.business.direct_messages import DirectMessages
+from app.business.room_completion import RoomCompletion
+from app.business.room_messages import RoomMessages
+from app.business.room_post_rules import RoomPostRules
+from app.business.task_progress import TaskProgress
+from app.database import SessionLocal
 from app.infrastructure.direct_message_effects import DirectPostEffects
 from app.infrastructure.postgres.conversations import (
     PostgresAssistantNotes, PostgresInbox, PostgresMessages, PostgresUnitOfWork, open_read_scope,
 )
 from app.infrastructure.postgres.direct_messages import PostgresDirectMessageContext
+from app.infrastructure.postgres.deferred_routing import PostgresDeferredRouting
+from app.infrastructure.postgres.room_completion import PostgresRoomCompletion
+from app.infrastructure.postgres.room_messages import PostgresRoomPosting, open_room_post_scope
+from app.infrastructure.postgres.task_progress import PostgresTaskProgress
+from app.services import completion_routing
 from app.services.event_delivery import notify_hosted_reply, notify_posted_people, publish_event_snapshot
 
 
@@ -23,8 +37,14 @@ def schedule_effects(effect):
     _effects.submit(effect)
 
 
+@contextmanager
+def _background_scope(workspace_id, *, schedule):
+    with SessionLocal() as db, open_read_scope(db, workspace_id, schedule=schedule):
+        yield
+
+
 def bind_read_ports():
-    from app.services.cloud_agent import bind_direct_reply
+    from app.services.cloud_agent import bind_direct_reply, bind_room_reply
 
     work = PostgresUnitOfWork(schedule_effects)
     messages = PostgresMessages(work)
@@ -42,3 +62,11 @@ def bind_read_ports():
         partial(open_read_scope, direct_effects=hosted),
     )
     bind_direct_reply(post_hosted_direct_reply)
+    room = PostgresRoomPosting()
+    bind_room_messages(RoomMessages(work, messages, RoomPostRules(room), room, room), open_room_post_scope)
+    bind_room_completion(RoomCompletion(work, PostgresRoomCompletion(messages), completion_routing), _background_scope)
+    deferred = PostgresDeferredRouting(work, messages)
+    bind_deferred_routing(RouteDeferred(work, deferred, deferred), _background_scope)
+    tasks = PostgresTaskProgress(work)
+    bind_task_progress(TaskProgress(work, tasks, tasks), _background_scope)
+    bind_room_reply(post_hosted_room_reply, route_room_completion, classify_task_post)

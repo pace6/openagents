@@ -28,7 +28,7 @@ from app.services.cloud_providers import (
     chat_completion_tools,
     image_generation,
 )
-from app.services.event_store import BeforeTime, Channel as EventChannel, DirectPair, EventStore, Latest, Service
+from app.services.event_store import BeforeTime, Channel as EventChannel, DirectPair, EventMatch, EventStore, Latest, Service
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +47,13 @@ _in_cloud_worker = ContextVar("in_cloud_worker", default=False)
 def bind_direct_reply(post):
     global _post_direct_reply
     _post_direct_reply = post
+
+
+def bind_room_reply(post, route_completion, classify_task):
+    global _post_room_reply, _route_room_completion, _classify_task_post
+    _post_room_reply = post
+    _route_room_completion = route_completion
+    _classify_task_post = classify_task
 
 # The image prompt composer only needs enough history to resolve references
 # like "the brief above" and runs on a small router model, so it gets a much
@@ -311,7 +318,7 @@ async def _invoke_chat_agent(
         channel_target,
         agent_name,
         conversation_source=event_data.get("source"),
-        exclude_event_id=event_data.get("id"),
+        exclude_event_id=_context_event_id(event_data),
         before_timestamp=_event_order_boundary(event_data),
         max_chars=max(0, total_budget - system_len - len(content)),
     )
@@ -408,7 +415,7 @@ async def _invoke_assistant_agent(
         channel_target,
         agent_name,
         conversation_source=event_data.get("source"),
-        exclude_event_id=event_data.get("id"),
+        exclude_event_id=_context_event_id(event_data),
         before_timestamp=_event_order_boundary(event_data),
         attribute_speakers=True,
     )
@@ -580,7 +587,7 @@ async def _invoke_image_agent(
         channel_target,
         agent_name,
         instruction,
-        exclude_event_id=event_data.get("id"),
+        exclude_event_id=_context_event_id(event_data),
         before_timestamp=_event_order_boundary(event_data),
         conversation_source=event_data.get("source"),
     )
@@ -689,6 +696,16 @@ async def _invoke_audio_agent(
     )
 
 
+def _context_event_id(event_data: dict) -> Optional[str]:
+    metadata = event_data.get("metadata") or {}
+    if (metadata.get("orchestration") or {}).get("action") == "next":
+        # The hidden wake repeats the visible reply, which is the model's
+        # current input and must be excluded from its conversation history.
+        assignment = metadata.get("routing_assignment") or {}
+        return assignment.get("message_id") or event_data.get("id")
+    return event_data.get("id")
+
+
 def _event_order_boundary(event_data: dict) -> Optional[int]:
     """Best-effort extraction of the triggering event's timestamp (unix ms)."""
     try:
@@ -775,7 +792,9 @@ def _build_conversation_context(
         window = (BeforeTime(before_timestamp, batch_size, offset) if before_timestamp is not None
                   else Latest(batch_size, offset=offset))
         rows = (virtual_history[offset:offset + batch_size] if virtual else
-                EventStore(db, workspace_id, Service()).read_messages(scope, window))
+                EventStore(db, workspace_id, Service()).read_messages(
+                    scope, window, EventMatch(exclude_completion_assignments=channel_target.startswith("channel/")),
+                ))
         if not rows:
             break
 
@@ -1013,7 +1032,6 @@ async def _post_response(
     """
     from app.models import Workspace
     from app.business.conversations import AppendedMessage
-    from app.pipeline_factory import pipeline
     from openagents.core.onm_events import Event
     from openagents.core.onm_mods import EventRejected, PipelineContext
 
@@ -1087,36 +1105,26 @@ async def _post_response(
         context.extra["route_room_mentions"] = True
 
     try:
-        if reply_visibility == "direct":
-            from app.services.event_delivery import event_payload
-
-            result = await _post_direct_reply(event, context, item=in_reply_to)
-            if isinstance(result, AppendedMessage):
-                await _follow_up_cloud_reply(workspace_id, event_payload(result.message))
-            return
-        event = await pipeline.process(event, context)
+        post = _post_direct_reply if reply_visibility == "direct" else _post_room_reply
+        result = await post(event, context, item=in_reply_to)
     except EventRejected as exc:
         logger.warning("cloud_agent: response event rejected: %s", exc.reason)
         return
 
-    db.commit()
+    if not isinstance(result, AppendedMessage):
+        return
+    from app.business.room_messages import AppendedRoomMessage
+    from app.services.event_delivery import event_payload
 
-    snapshot = {
-        "id": event.id,
-        "type": event.type,
-        "source": event.source,
-        "target": event.target,
-        "payload": event.payload,
-        "metadata": event.metadata,
-        "timestamp": event.timestamp,
-        "visibility": getattr(event.visibility, "value", event.visibility),
-    }
-
-    from app.services.event_delivery import notify_hosted_reply, publish_event_snapshot
-
-    await asyncio.to_thread(notify_hosted_reply, workspace_id, snapshot)
-    publish_event_snapshot(workspace_id, snapshot, invalidate=False)
+    snapshot = event_payload(result.message)
+    if reply_visibility == "direct":
+        await _follow_up_cloud_reply(workspace_id, snapshot)
+        return
+    if isinstance(result, AppendedRoomMessage) and result.classify_task:
+        await _classify_task_post(result.message)
     await _follow_up_cloud_reply(workspace_id, snapshot, dispatch_room_mentions, explicit_targets)
+    if isinstance(result, AppendedRoomMessage) and result.route_completion:
+        await _route_room_completion(result.message)
 
 
 async def _follow_up_cloud_reply(workspace_id, snapshot, dispatch_room_mentions=False, explicit_targets=None):

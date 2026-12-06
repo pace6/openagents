@@ -1,6 +1,7 @@
 """Regression cases for completion -> context router -> next assignment."""
 import asyncio
 from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
 import pytest
 from app.config import config
 from app.models import EventRecord
@@ -270,6 +271,105 @@ def test_cloud_reply_dispatches_the_next_agent_after_commit(db, setup, monkeypat
     assert snapshot['metadata']['thread_agent_instructions']['agent-worker'].startswith('Next task')
     assert cloud_agent._coordinated_handoff(snapshot['metadata'])
     assert db.get(EventRecord, snapshot['id']) is not None
+    assignment = snapshot['metadata']['routing_assignment']
+    db.refresh(root)
+    assert root.metadata_['orchestration_state']['expected_event_id'] == snapshot['id']
+    visible = db.get(EventRecord, assignment['message_id'])
+    assert visible.metadata_['target_agents'] == ['__no_response__']
+    assert visible.metadata_['orchestration']['agent'] == 'agent-worker'
+    assert cloud_agent._context_event_id(snapshot) == visible.id
+
+
+def test_connector_completion_receipt_and_hidden_assignment_survive_both_inbox_positions(client, db, setup, monkeypatch):
+    from app.boundary.conversations import route_room_completion
+    from app.routers import events
+    from app.services import cloud_agent, event_delivery
+    from tests.test_cloud_agent_dm import _quiet_cloud_side_effects
+
+    ws, ch, root, model = setup
+    _quiet_cloud_side_effects(monkeypatch)
+    monkeypatch.setattr(cloud_agent, 'invoke_cloud_agents', AsyncMock())
+    queued = []
+    published = []
+
+    async def capture_completion(message):
+        queued.append(message)
+
+    monkeypatch.setattr(events, 'route_room_completion', capture_completion)
+    monkeypatch.setattr(event_delivery, 'publish_message_feed',
+                        lambda ws, snapshot, notices=(): published.append(snapshot))
+    headers = {'X-Workspace-Token': ws.password_hash}
+    request = {
+        'network': ws.id, 'type': 'workspace.message.posted', 'source': 'openagents:agent-master',
+        'target': root.target, 'payload': {'content': 'OAuth implemented'},
+        'metadata': {'status_kind': 'completed', 'in_reply_to': root.id}, 'idempotency_key': str(uuid4()),
+    }
+    db.commit()
+
+    def post(body):
+        response = client.post('/v1/events', json=body, headers=headers)
+        assert response.status_code == 200, response.text
+        return response.json()['data']
+
+    def poll(after):
+        response = client.get('/v1/events', headers=headers, params={
+            'network': ws.id, 'type': 'workspace.message.posted', 'target_agents': 'agent-worker',
+            'after': after, 'sort': 'asc', 'limit': 500,
+        })
+        assert response.status_code == 200
+        return response.json()['data']
+
+    provisional = post(request)
+    assert provisional['metadata']['target_agents'] == ['__no_response__']
+    assert {'orchestration', 'routing_choice', 'routing_decision'}.isdisjoint(provisional['metadata'])
+    assert post(request) == provisional
+    assert len(queued) == 1
+    model.assert_not_awaited()
+
+    # A connector can receive a newer event while the completion model is still deciding.
+    newer = EventRecord(id='newer', network_id=ws.id, type=request['type'], source=root.source,
+        target='channel/another-room', payload={'content': 'An unrelated message'},
+        metadata_={'target_agents': ['agent-worker']}, timestamp=provisional['timestamp'] + 1)
+    db.add(newer)
+    db.commit()
+    advanced = poll(root.id)
+    assert advanced['next_cursor'] == newer.id
+    assert [item['id'] for item in advanced['events']] == [newer.id]
+
+    asyncio.run(route_room_completion(queued[0]))
+    updated = post(request)
+    assert updated['id'] == provisional['id']
+    assert updated['metadata']['orchestration']['action'] == 'next'
+    assert updated['metadata']['target_agents'] == ['__no_response__']
+    assert len(queued) == 1
+    model.assert_awaited_once()
+    reply_snapshots = [item for item in published if item['id'] == provisional['id']]
+    assert len(reply_snapshots) == 2
+    assert 'orchestration' not in reply_snapshots[0]['metadata']
+    assert reply_snapshots[1]['metadata']['orchestration'] == updated['metadata']['orchestration']
+
+    [assignment] = poll(advanced['next_cursor'])['events']
+    assert assignment['metadata']['routing_assignment']['message_id'] == provisional['id']
+    assert assignment['metadata']['orchestration']['root_id'] == root.id
+    # SQLite's poll prefilter can include a reply mentioning the agent in
+    # orchestration metadata. The connector only does work for target_agents.
+    behind = [item['id'] for item in poll(root.id)['events']
+              if 'agent-worker' in item['metadata']['target_agents']]
+    assert behind == [newer.id, assignment['id']]
+    assert poll(assignment['id'])['events'] == []
+    db.refresh(root)
+    assert root.metadata_['orchestration_state']['expected_event_id'] == assignment['id']
+
+    model.return_value = {'action': 'stop', 'reason': 'Reviewed.'}
+    review = post({**request, 'source': 'openagents:agent-worker', 'payload': {'content': 'Reviewed.'},
+                   'metadata': {'status_kind': 'completed', 'in_reply_to': assignment['id']},
+                   'idempotency_key': str(uuid4())})
+    asyncio.run(route_room_completion(queued[1]))
+    db.refresh(root)
+    assert root.metadata_['orchestration_state']['finished'] is True
+    assert db.get(EventRecord, review['id']).metadata_['orchestration']['root_id'] == root.id
+    assert model.await_count == 2
+    assert [entry['content'] for entry in model.call_args.args[0]['history']].count('OAuth implemented') == 1
 
 
 def test_cloud_continuation_budget_only_applies_to_bounded_server_handoffs(monkeypatch):

@@ -1,5 +1,4 @@
-"""A person's room message answers before the routing model is asked
-(services/deferred_routing.py); the pick is acted on after the response."""
+"""A person's room message answers before deferred routing asks the model."""
 from unittest.mock import patch
 
 import pytest

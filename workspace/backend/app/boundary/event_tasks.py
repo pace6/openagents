@@ -8,7 +8,7 @@ def schedule_event_fanout(background_tasks: BackgroundTasks, workspace_id, snaps
 
     background_tasks.add_task(fanout_for_event, workspace_id, snapshot)
     if (snapshot["metadata"] or {}).get("routing_deferred"):
-        from app.services.deferred_routing import route_deferred
+        from app.boundary.conversations import route_deferred
         background_tasks.add_task(route_deferred, workspace_id, snapshot["id"])
 
 

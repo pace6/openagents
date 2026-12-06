@@ -171,7 +171,7 @@ class TestNonDirectorRouting:
 
         def install(result, decision=None):
             async def fake(channel, event, db, workspace, workflow_instruction=None,
-                           allow_human_stop=False, allowed_agents=None):
+                           allow_human_stop=False, allowed_agents=None, projected_person=None):
                 calls.append({"allowed": allowed_agents, "allow_human_stop": allow_human_stop})
                 if decision:
                     event.metadata["routing_decision"] = decision

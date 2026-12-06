@@ -267,6 +267,42 @@ def test_connector_dm_uses_driving_port_and_only_answers_a_completion(
     assert key == body["idempotency_key"]
 
 
+@pytest.mark.parametrize(("status", "operation"), [(None, "post_message"), ("completed", "answer")])
+def test_connector_room_post_translates_the_driving_port_call_and_receipt(client, workspace, monkeypatch, status, operation):
+    from app.boundary import conversations
+    from app.business.room_messages import RoomMessageReceipt
+
+    calls = []
+
+    class RoomPostPort:
+        async def post_message(self, message, key):
+            calls.append(("post_message", None, message, key))
+            return RoomMessageReceipt(replace(message, id="from-port", timestamp=999))
+
+        async def answer(self, item, reply, key):
+            calls.append(("answer", item, reply, key))
+            return RoomMessageReceipt(replace(reply, id="from-port", timestamp=999))
+
+    _, scope = conversations._room_posts
+    monkeypatch.setattr(conversations, "_room_posts", (RoomPostPort(), scope))
+    parent = str(uuid.uuid4())
+    metadata = {"in_reply_to": parent}
+    if status:
+        metadata["status_kind"] = status
+    body = message(workspace, metadata=metadata)
+    response = client.post("/v1/events", json=body, headers={"X-Workspace-Token": workspace["token"]})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["data"] == {"id": "from-port", "type": body["type"], "source": body["source"],
+                                      "target": body["target"], "payload": body["payload"], "metadata": metadata,
+                                      "timestamp": 999}
+    (called, item, request, key), = calls
+    assert called == operation and item == (parent if status else None)
+    assert request.network_id == workspace["id"] and request.visibility == "channel"
+    assert request.payload == body["payload"] and request.metadata == metadata
+    assert key == body["idempotency_key"]
+
+
 def test_dm_poll_uses_the_read_driving_port_and_returns_its_page(client, workspace, monkeypatch):
     from app.boundary import conversations
     from app.business.conversations import Message, Page, Poll

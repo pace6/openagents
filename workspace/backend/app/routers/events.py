@@ -26,13 +26,16 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from app import cache
-from app.boundary.conversations import conversation_reads, conversation_writes, post_direct_event
+from app.boundary.conversations import (
+    classify_task_post, conversation_reads, conversation_writes, post_direct_event, post_room_event, route_room_completion,
+)
 from app.boundary.event_tasks import schedule_event_fanout, schedule_message_followups
 from app.business.direct_messages import (
     COMPLETED_STATUS_KINDS, FAILED_STATUS_KINDS, SESSION_REVOKED,
     DeliveryConflict, DirectMessageRejected, structured_status_kind,
 )
 from app.business.conversations import AppendedMessage, AssistantHistory, AssistantTimeline, Poll
+from app.business.room_messages import AppendedRoomMessage, RoomMessageRejected
 from app.database import SessionLocal, get_db
 from app.models import Channel, ChannelMember, EventRecord, Node, Workspace
 from app.pipeline_factory import pipeline
@@ -355,7 +358,7 @@ def send_event(
         token=x_workspace_token,
         bearer_token=_extract_bearer(authorization),
         # A person's message answers before the routing model is asked
-        # (services/deferred_routing.py, queued below after the commit).
+        # (the deferred routing operation is queued below after the commit).
         defer_routing=body.type == "workspace.message.posted" and str(source).startswith("human:"),
     )
 
@@ -363,6 +366,8 @@ def send_event(
         event.target.startswith(("human:", "openagents:")) or event.visibility == "direct"
     ):
         return _post_http_direct_message(event, context, background_tasks, body.idempotency_key)
+    if event.type == "workspace.message.posted" and event.target.startswith("channel/"):
+        return _post_http_room_message(event, context, background_tasks, body.idempotency_key, preview_url)
 
     if body.idempotency_key:
         if body.type != "workspace.message.posted":
@@ -436,6 +441,46 @@ def _post_http_direct_message(event, context, background_tasks, key):
         schedule_event_fanout(background_tasks, workspace_id, snapshot)
         schedule_message_followups(background_tasks, workspace_id, snapshot)
     response = {k: v for k, v in snapshot.items() if k != "visibility"}
+    return _scrub_if_guest_agent(
+        context.extra["db"], context.extra["workspace"], result.message.source, success_response(response),
+    )
+
+
+def _post_http_room_message(event, context, background_tasks, key, preview_url):
+    item = event.metadata.get("in_reply_to")
+    correlated = (event.source.startswith("openagents:") and isinstance(item, str)
+                  and event.metadata.get("status_kind") == "completed")
+    try:
+        result = asyncio.run(post_room_event(
+            event, context, key=key, item=item if correlated else None, schedule=background_tasks.add_task,
+        ))
+    except DeliveryConflict as exc:
+        return json_response(ResponseCode.CONFLICT, str(exc))
+    except RoomMessageRejected as exc:
+        return json_response(ResponseCode.UNAUTHORIZED, str(exc))
+    except EventRejected as exc:
+        reason = exc.reason or "rejected"
+        if key and reason == "rejected by guard":
+            reason = "Invalid workspace credentials"
+        code = ResponseCode.FORBIDDEN if "forbidden" in reason or "locked" in reason else ResponseCode.UNAUTHORIZED
+        return json_response(code, reason)
+
+    snapshot = event_payload(result.message)
+    if isinstance(result, AppendedRoomMessage):
+        from app.routers.erawan_builder import forward_progress
+
+        workspace_id = result.message.network_id
+        schedule_event_fanout(background_tasks, workspace_id, snapshot)
+        if result.classify_task and result.message.source.startswith("openagents:"):
+            background_tasks.add_task(classify_task_post, result.message)
+        schedule_message_followups(background_tasks, workspace_id, snapshot, builder_progress=forward_progress)
+        if result.route_completion:
+            background_tasks.add_task(route_room_completion, result.message)
+        if preview_url:
+            other_tasks = BackgroundTasks(tuple(background_tasks.tasks))
+            background_tasks.tasks.clear()
+            background_tasks.add_task(link_previews.alongside, other_tasks, workspace_id, result.message.id, preview_url)
+    response = {key: value for key, value in snapshot.items() if key != "visibility"}
     return _scrub_if_guest_agent(
         context.extra["db"], context.extra["workspace"], result.message.source, success_response(response),
     )
