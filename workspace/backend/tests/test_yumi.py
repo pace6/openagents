@@ -13,9 +13,11 @@ Covers:
 """
 
 import asyncio
+import json
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import event, select, update
+from sqlalchemy.orm import Session
 
 from app.config import config
 from app.models import CloudAgentConfig, EventRecord, WorkspaceMember
@@ -772,6 +774,100 @@ class TestBuiltinPresence:
             and (e.get("metadata") or {}).get("system_notice") == "builtin_not_in_thread"
         ]
         assert notices, "expected a 'not in this thread' notice"
+
+    def test_room_feed_publishes_a_notice_in_its_saved_order(self, client, yumi_enabled, quiet_background, monkeypatch):
+        from app import cache
+
+        data = _create_workspace(client)
+        ch = _make_thread(client, data, "No Yumi here", ["agent-alpha"], master="agent-alpha")
+        topic = f"ws:{data['workspaceId']}:events"
+        feed = []
+
+        def publish(channel, payload):
+            if channel == topic:
+                feed.append(json.loads(payload))
+
+        monkeypatch.setattr(cache, "publish_event", publish)
+        _post(client, data, ch, "human:raphael", "@yumi can you help?")
+
+        rows = sorted(_events(client, data, ch, limit=6), key=lambda row: (row["timestamp"], row["id"]))
+        assert len(rows) == 2
+        assert rows[1]["metadata"]["system_notice"] == "builtin_not_in_thread"
+        assert [(row["id"], row["timestamp"]) for row in feed] == [
+            (row["id"], row["timestamp"]) for row in rows
+        ]
+
+    def test_failed_room_post_rolls_back_both_rows_without_publishing(self, client, yumi_enabled, quiet_background,
+                                                                   monkeypatch):
+        from app import cache
+        from app.services import cloud_agent, push
+
+        data = _create_workspace(client)
+        ch = _make_thread(client, data, "No Yumi here", ["agent-alpha"], master="agent-alpha")
+        effects = []
+        monkeypatch.setattr(cache, "publish_event", lambda *args: effects.append("publish"))
+        monkeypatch.setattr(push, "fanout_for_event", lambda *args: effects.append("push"))
+
+        async def wake(*args):
+            effects.append("wake")
+
+        monkeypatch.setattr(cloud_agent, "invoke_cloud_agents", wake)
+
+        def fail_post_commit(session):
+            rows = session.scalars(select(EventRecord).where(
+                EventRecord.network_id == data["workspaceId"],
+                EventRecord.target == f"channel/{ch}",
+                EventRecord.type == "workspace.message.posted",
+            )).all()
+            assert len(rows) == 2
+            raise RuntimeError("database commit failed")
+
+        event.listen(Session, "before_commit", fail_post_commit)
+        try:
+            with pytest.raises(RuntimeError, match="database commit failed"):
+                _post(client, data, ch, "human:raphael", "@yumi can you help?")
+        finally:
+            event.remove(Session, "before_commit", fail_post_commit)
+
+        assert not _events(client, data, ch, limit=6)
+        assert effects == []
+
+    @pytest.mark.parametrize("commit", [False, True])
+    def test_legacy_room_notice_follows_the_callers_transaction(self, client, db, yumi_enabled, monkeypatch, commit):
+        from openagents.core.onm_events import Event
+        from openagents.core.onm_mods import PipelineContext
+        from app import cache
+        from app.models import Workspace
+        from app.pipeline_factory import pipeline
+
+        data = _create_workspace(client)
+        ch = _make_thread(client, data, "No Yumi here", ["agent-alpha"], master="agent-alpha")
+        wid = data["workspaceId"]
+        topic = f"ws:{wid}:events"
+        feed = []
+
+        def publish(channel, payload):
+            if channel == topic:
+                feed.append(json.loads(payload))
+
+        monkeypatch.setattr(cache, "publish_event", publish)
+        post = Event(type="workspace.message.posted", source="human:raphael", target=f"channel/{ch}",
+                     payload={"content": "@yumi can you help?", "message_type": "chat"})
+        context = PipelineContext(network_id=wid, agent_address=post.source, db=db,
+                                  workspace=db.get(Workspace, wid), token=data["token"])
+        asyncio.run(pipeline.process(post, context))
+        assert not feed
+
+        if commit:
+            db.commit()
+            assert len(feed) == 1
+            assert feed[0]["metadata"]["system_notice"] == "builtin_not_in_thread"
+            assert feed[0]["timestamp"] == post.timestamp + 1
+        else:
+            db.rollback()
+            db.commit()
+            assert not feed
+            assert not _events(client, data, ch, limit=6)
 
     def test_yumi_stays_silent_where_not_a_participant(self, client, yumi_enabled, db, monkeypatch):
         from app.services import cloud_agent

@@ -12,6 +12,7 @@ import hashlib
 import json as _json
 import logging
 import time
+from functools import partial
 from types import SimpleNamespace
 from typing import Optional
 from uuid import UUID
@@ -25,7 +26,7 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from app import cache
-from app.boundary.conversations import conversation_reads, event_payload
+from app.boundary.conversations import conversation_reads, conversation_writes, event_payload, publish_notices
 from app.business.conversations import AssistantHistory, AssistantTimeline, Poll
 from app.database import SessionLocal, get_db
 from app.models import Channel, ChannelMember, EventRecord, Node, Workspace
@@ -480,8 +481,28 @@ def send_event(
                 "timestamp": receipt.timestamp, "metadata": receipt.metadata_,
             }))
 
-    # Run through pipeline (fresh loop in this worker thread — pipeline is
-    # async-shaped but contains only sync I/O, nothing bound to the main loop)
+    if event.type != "workspace.message.posted":
+        return _process_event(event, context, background_tasks)
+
+    notices = []
+    with conversation_writes(db, workspace.id, schedule=background_tasks.add_task) as (work, messages):
+        def append(message):
+            appended = messages.append(message)
+            notices.extend(appended.notices)
+            return appended.message
+
+        context.extra["append_message"] = append
+        work.open()
+        try:
+            return _process_event(event, context, background_tasks, preview_url, work=work, notices=notices)
+        except Exception:
+            work.rollback()
+            raise
+
+
+def _process_event(event, context, background_tasks, preview_url=None, *, work=None, notices=()):
+    db, workspace = context.extra["db"], context.extra["workspace"]
+    # The sync endpoint runs the pipeline in a worker with its own event loop.
     try:
         result = asyncio.run(pipeline.process(event, context))
     except EventRejected as exc:
@@ -497,19 +518,20 @@ def send_event(
     # Session revocation: another client has since joined as this agent.
     # Return a clear error so the stale client can stop its adapter.
     if result.metadata.get("session_error") == "session_revoked":
-        db.rollback()
+        if work is None:
+            db.rollback()
+        else:
+            work.rollback()
         return json_response(
             ResponseCode.UNAUTHORIZED,
             "session_revoked: another client is now running as this agent",
         )
 
-    db.commit()
+    if work is None:
+        db.commit()
 
-    # Fan out push notifications for relevant events. Runs after the
-    # response is sent (FastAPI BackgroundTasks); never blocks event
-    # creation; failures are logged but never raised. The service opens
-    # its own short-lived DB session because `db` here is request-scoped.
     from app.services.push import fanout_for_event
+    workspace_id = str(workspace.id)
     event_snapshot = {
         "id": result.id,
         "type": result.type,
@@ -519,67 +541,40 @@ def send_event(
         "metadata": result.metadata,
         "timestamp": result.timestamp,
         "visibility": getattr(getattr(result, "visibility", None), "value", None)
-        or str(getattr(result, "visibility", None) or body.visibility or "channel"),
+        or str(getattr(result, "visibility", None) or event.visibility or "channel"),
     }
-    background_tasks.add_task(fanout_for_event, str(workspace.id), event_snapshot)
+    if work is not None:
+        work.after_commit(partial(_deliver_posted_snapshot, workspace_id, event_snapshot, tuple(notices)))
+        work.commit()
+    background_tasks.add_task(fanout_for_event, workspace_id, event_snapshot)
     if (result.metadata or {}).get("routing_deferred"):
         from app.services.deferred_routing import route_deferred
-        background_tasks.add_task(route_deferred, str(workspace.id), result.id)
+        background_tasks.add_task(route_deferred, workspace_id, result.id)
 
-    # Slack-like person notifications: a DM to a person, or an @mention of a
-    # person in a thread, files an inbox notification addressed to them (and
-    # pushes to their devices). Best-effort — never breaks event creation.
-    # Bot posts share the background fan-out with bot replies that bypass this route.
-    if result.type == "workspace.message.posted" and not result.source.startswith("openagents:"):
-        try:
-            from app.services.people_notify import notify_people_for_event
-            notify_people_for_event(db, workspace, event_snapshot)
-        except Exception as e:  # pragma: no cover - notify_people_for_event never raises
-            logger.warning("events: people notifications failed: %s", e)
-
-    # Invalidate poll cache head-trackers for this workspace so that
-    # agents polling with `after=<head>` don't keep getting a stale
-    # cached-empty response.  We delete every `v1events:head:*` and
-    # `v1events:athead:*` key that could match ANY filter combination
-    # for this workspace.  Because the filter hash includes
-    # workspace.id as the first component, a wildcard scan would be
-    # expensive — instead we invalidate the two most common poll
-    # patterns that agents use (workspace-wide message poll and
-    # per-agent control poll).
-    try:
-        _invalidate_poll_cache(str(workspace.id), result.type)
-    except Exception:
-        pass
-
-    try:
-        cache.publish_event(
-            f"ws:{workspace.id}:events",
-            _json.dumps(event_snapshot, default=str, separators=(",", ":")).encode(),
-        )
-    except Exception:
-        pass
+    if work is None:
+        _publish_event_snapshot(workspace_id, event_snapshot)
 
     # Invoke cloud agents if any are targeted by this message.
     if result.type == "workspace.message.posted":
         from app.services.cloud_agent import invoke_cloud_agents
-        background_tasks.add_task(invoke_cloud_agents, str(workspace.id), event_snapshot)
+        background_tasks.add_task(invoke_cloud_agents, workspace_id, event_snapshot)
         # Erawan Builder: a coding worker's progress line reaches the customer's page.
         from app.routers.erawan_builder import forward_progress
-        background_tasks.add_task(forward_progress, str(workspace.id), event_snapshot)
+        background_tasks.add_task(forward_progress, workspace_id, event_snapshot)
         # Drive any workflow run bound to this channel (advance to the next step).
         from app.services.workflow import advance_workflow
-        background_tasks.add_task(advance_workflow, str(workspace.id), event_snapshot)
+        background_tasks.add_task(advance_workflow, workspace_id, event_snapshot)
         # Relay chat messages in bridged channels out to Slack/Telegram.
         from app.services.integrations import relay_for_event
-        background_tasks.add_task(relay_for_event, str(workspace.id), event_snapshot)
+        background_tasks.add_task(relay_for_event, workspace_id, event_snapshot)
         # Wake agents watching this thread / this sender (bounded subscriptions).
         from app.services.watches import notify_watchers
-        background_tasks.add_task(notify_watchers, str(workspace.id), event_snapshot)
+        background_tasks.add_task(notify_watchers, workspace_id, event_snapshot)
 
     if preview_url and result.type == "workspace.message.posted":
         other_tasks = BackgroundTasks(tuple(background_tasks.tasks))
         background_tasks.tasks.clear()
-        background_tasks.add_task(link_previews.alongside, other_tasks, str(workspace.id), result.id, preview_url)
+        background_tasks.add_task(link_previews.alongside, other_tasks, workspace_id, result.id, preview_url)
 
     return _scrub_if_guest_agent(db, workspace, result.source, success_response({
         "id": result.id,
@@ -590,6 +585,36 @@ def send_event(
         "timestamp": result.timestamp,
         "metadata": result.metadata,
     }))
+
+
+def _deliver_posted_snapshot(workspace_id, snapshot, notices):
+    # Bot-addressed notifications still run through the existing fanout path.
+    if not snapshot["source"].startswith("openagents:"):
+        try:
+            from app.services.people_notify import notify_people_for_event
+
+            with SessionLocal() as db:
+                workspace = db.get(Workspace, workspace_id)
+                if workspace is not None:
+                    notify_people_for_event(db, workspace, snapshot)
+        except Exception:
+            logger.exception("Could not write notifications for posted event")
+    _publish_event_snapshot(workspace_id, snapshot)
+    publish_notices(workspace_id, notices)
+
+
+def _publish_event_snapshot(workspace_id, snapshot):
+    try:
+        _invalidate_poll_cache(workspace_id, snapshot["type"])
+    except Exception:
+        pass
+    try:
+        cache.publish_event(
+            f"ws:{workspace_id}:events",
+            _json.dumps(snapshot, default=str, separators=(",", ":")).encode(),
+        )
+    except Exception:
+        pass
 
 
 def _scrub_if_guest_agent(db, workspace, source, response):

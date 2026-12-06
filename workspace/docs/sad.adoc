@@ -323,7 +323,7 @@ A main use case is an actor's goal and why it matters. Its sub use cases are the
 
 `answer` records which item the reply answers. It does not limit the number of answers: an agent may answer an item in several messages, and every agent the item addressed may answer it. Its key makes a retry of the same answer safe (`Messages.append`, 1.4).
 
-An operation that appears in several tables with different driven ports (`post++_++message`, `send++_++message`, `answer`) is one operation. It calls the ports that its message needs: a room message, a DM to a person, a DM to an agent, an answer on an issue, an answer to an assistant note. Boundary does not choose a variant. A DM that one agent sends to another wakes no one: it is saved, and the receiving agent finds it when it reads its inbox.
+An operation that appears in several tables with different driven ports (`post++_++message`, `send++_++message`, `answer`) is one operation. It calls the ports that its message needs: a room message, a DM to a person, a DM to an agent, an answer on an issue, an answer to an assistant note. Boundary does not choose a variant. A DM that one agent sends to another starts no bot that Workspace runs. A connector agent finds it when it reads its inbox, until the loop guard quiets two agents that keep messaging each other with no person in between.
 
 *R6. Person: see in a room the work an agent does for its owner.* Why: the room follows progress and results without asking.
 

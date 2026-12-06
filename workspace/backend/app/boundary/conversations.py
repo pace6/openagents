@@ -1,7 +1,10 @@
 """Translate conversation-read results to the existing event response shape."""
 
+import json
 from contextlib import contextmanager
+from functools import partial
 
+from app import cache
 from app.business.conversations import Message
 from app.services.virtual_rooms import public_metadata
 
@@ -19,6 +22,30 @@ def conversation_reads(session, workspace_id, **scope):
     operations, open_scope = _binding
     with open_scope(session, workspace_id, **scope):
         yield operations
+
+
+@contextmanager
+def conversation_writes(session, workspace_id, **scope):
+    operations, open_scope = _binding
+    with open_scope(session, workspace_id, **scope):
+        yield operations.work, operations.messages
+
+
+def publish_notices(workspace_id, notices):
+    for notice in sorted(notices, key=lambda row: (row.timestamp, row.id)):
+        snapshot = event_payload(notice)
+        del snapshot["visibility"]  # The notice feed has always omitted this field.
+        cache.publish_event(f"ws:{workspace_id}:events", json.dumps(
+            snapshot, default=str, separators=(",", ":"),
+        ).encode())
+
+
+def append_for_caller(session, message):
+    with conversation_writes(session, message.network_id) as (work, messages):
+        appended = messages.append(message)
+        if appended.notices:
+            work.after_caller_commit(partial(publish_notices, message.network_id, appended.notices))
+        return appended.message
 
 
 def event_payload(event):

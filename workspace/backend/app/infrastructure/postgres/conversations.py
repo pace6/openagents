@@ -1,17 +1,20 @@
 """Adapt the legacy event and read-marker queries without changing their SQL."""
 
 import logging
+import time
 from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 
+from sqlalchemy import event, update
 from sqlalchemy.orm import Session
 
 from app.business.conversations import (
-    AssistantHistory, GuestHistory, HistorySelection, Message, Page,
+    AppendedMessage, AssistantHistory, GuestHistory, HistorySelection, Message, Page,
     Poll, RoomHistory, SnapshotHistory, UnknownHistoryCursor,
 )
+from app.models import Channel as ChannelRecord, EventRecord
 from app.services import read_state
 from app.services.event_store import (
     After, Agent, Before, BeforeTime, Channel, ChatKind, Cursor, DirectPair, EventMatch,
@@ -29,16 +32,17 @@ class ReadScope:
     effects: list[Callable[[], None]] = field(default_factory=list)
     needs_commit: bool = False
     release_on_read: bool = False
+    schedule: Callable | None = None
 
 
 _scope_state: ContextVar[ReadScope] = ContextVar("conversation_read_scope")
 
 
 @contextmanager
-def open_read_scope(session: Session, workspace_id, *, viewer=None, as_agent=False, head=None):
+def open_read_scope(session: Session, workspace_id, *, viewer=None, as_agent=False, head=None, schedule=None):
     authority = (Service() if viewer is None else
                  Agent(viewer) if as_agent or viewer.kind == "agent" else Viewer(viewer))
-    token = _scope_state.set(ReadScope(EventStore(session, str(workspace_id), authority), head))
+    token = _scope_state.set(ReadScope(EventStore(session, str(workspace_id), authority), head, schedule=schedule))
     try:
         yield
     finally:
@@ -51,6 +55,38 @@ def _apply_effects(effects):
             effect()
         except Exception:
             logger.exception("Conversation effect failed after commit")
+
+
+def _schedule_effects(schedule, effects):
+    if effects:
+        try:
+            schedule(lambda: _apply_effects(effects))
+        except Exception:
+            logger.exception("Could not schedule conversation effects after commit")
+
+
+@event.listens_for(Session, "after_commit")
+def _schedule_caller_effects(session):
+    if not session.in_nested_transaction():
+        for schedule, effect, _ in session.info.pop("conversation_caller_effects", ()):
+            _schedule_effects(schedule, (effect,))
+
+
+@event.listens_for(Session, "after_soft_rollback")
+def _discard_savepoint_effects(session, transaction):
+    if transaction.nested:
+        effects = session.info.get("conversation_caller_effects")
+        if effects is not None:
+            effects[:] = [
+                entry for entry in effects if transaction not in entry[2]
+            ]
+
+
+@event.listens_for(Session, "after_transaction_end")
+def _clear_caller_effects(session, transaction):
+    if transaction.parent is None:
+        session.info.pop("conversation_caller_effects", None)
+        session.info.pop("notices_after_event", None)
 
 
 class PostgresUnitOfWork:
@@ -75,6 +111,16 @@ class PostgresUnitOfWork:
         _scope_state.get().effects.append(effect)
         self.write()
 
+    def after_caller_commit(self, effect):
+        """Stage an effect when a legacy caller still owns the session commit."""
+        session = _scope_state.get().store.db
+        savepoints = []
+        transaction = session.get_nested_transaction()
+        while transaction is not None and transaction.nested:
+            savepoints.append(transaction)
+            transaction = transaction.parent
+        session.info.setdefault("conversation_caller_effects", []).append((self.schedule, effect, savepoints))
+
     def commit(self):
         # A plain history or inbox poll shares the caller's read-only session.
         state = _scope_state.get()
@@ -91,11 +137,7 @@ class PostgresUnitOfWork:
             state.store.db.rollback()
         state.release_on_read = False
         effects, state.effects = state.effects, []
-        if effects:
-            try:
-                self.schedule(lambda: _apply_effects(effects))
-            except Exception:
-                logger.exception("Could not schedule conversation effects after commit")
+        _schedule_effects(state.schedule or self.schedule, effects)
 
     def rollback(self):
         state = _scope_state.get()
@@ -122,6 +164,34 @@ def _scope(query: Poll):
 class PostgresMessages:
     def __init__(self, work: PostgresUnitOfWork):
         self.work = work
+
+    def append(self, message: Message) -> AppendedMessage:
+        store = _scope_state.get().store
+        db = store.db
+        # A slow routing decision must not save the message behind a reader's cursor.
+        timestamp = max(message.timestamp or 0, int(time.time() * 1000))
+        row = EventRecord(
+            id=message.id, network_id=store.workspace_id, type=message.type,
+            source=message.source, target=message.target, payload=message.payload,
+            metadata_=message.metadata, timestamp=timestamp, visibility=message.visibility,
+        )
+        db.add(row)
+        notices = db.info.pop("notices_after_event", [])
+        for notice in notices:
+            if notice.timestamp is not None and notice.timestamp <= timestamp:
+                notice.timestamp = timestamp + 1
+        db.flush()
+
+        if message.target.startswith("channel/"):
+            db.execute(
+                update(ChannelRecord)
+                .where(ChannelRecord.workspace_id == store.workspace_id,
+                       ChannelRecord.name == message.target.removeprefix("channel/"))
+                .values(last_event_at=timestamp)
+            )
+            db.flush()
+        self.work.write()
+        return AppendedMessage(_message(row), tuple(_message(notice) for notice in notices))
 
     def page(self, request, selection=HistorySelection()):
         store = _scope_state.get().store

@@ -22,6 +22,12 @@ class Message:
 
 
 @dataclass(frozen=True)
+class AppendedMessage:
+    message: Message
+    notices: tuple[Message, ...]
+
+
+@dataclass(frozen=True)
 class Poll:
     channel: str | None
     target: str | None
@@ -124,6 +130,8 @@ class UnitOfWork(Protocol):
 
 
 class Messages(Protocol):
+    def append(self, message: Message) -> AppendedMessage: ...
+
     def page(self, request: Poll | RoomHistory | DirectHistory,
              selection: HistorySelection = HistorySelection()) -> Page: ...
 

@@ -1013,15 +1013,10 @@ def _human_request_has_assignee(db, workspace, channel) -> bool:
 
 
 def _post_system_notice(db, workspace, channel_name: str, content: str, notice: str) -> None:
-    """Persist + publish a one-off system message into a channel so the user gets
-    immediate feedback (e.g. "no agent online"). Bypasses the pipeline (no
-    re-routing) and is committed with the current request transaction. Best-effort.
-    """
-    import json as _json
+    """Stage a quiet system message in the transaction of the triggering post."""
     import time as _time
     import uuid as _uuid
 
-    from app import cache
     from app.models import EventRecord
 
     ev_id = str(_uuid.uuid4())
@@ -1042,24 +1037,10 @@ def _post_system_notice(db, workspace, channel_name: str, content: str, notice: 
         )
         db.add(record)
         db.flush()
-        # The message that caused this notice is saved after routing, with a
-        # later timestamp; persistence moves the notice just after it so it
-        # never shows above the message it explains (mods/persistence.py).
+        # The append orders this notice after the triggering message before publication.
         db.info.setdefault("notices_after_event", []).append(record)
     except Exception:
         logger.exception("workspace_mod: failed to persist system notice")
-        return
-    try:
-        cache.publish_event(
-            f"ws:{workspace.id}:events",
-            _json.dumps({
-                "id": ev_id, "type": "workspace.message.posted",
-                "source": "system:workspace", "target": target,
-                "payload": payload, "metadata": metadata, "timestamp": ts,
-            }, default=str, separators=(",", ":")).encode(),
-        )
-    except Exception:
-        pass
 
 
 def _fallback_targets(event, channel, mentions: List[str], online_names: set = None) -> List[str]:

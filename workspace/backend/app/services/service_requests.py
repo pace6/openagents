@@ -80,7 +80,8 @@ async def gate_requests(event, context):
             metadata={"approval_id": request.id, "target_agents": ["__no_response__"]})
         request.request_event_id = card.id
         card_context = PipelineContext(network_id=str(workspace.id), agent_address=card.source,
-            db=db, workspace=workspace, token=workspace.password_hash)
+            db=db, workspace=workspace, token=workspace.password_hash,
+            append_message=context.extra.get("append_message"))
         await pipeline.process(card, card_context)
         task = approvals._linked_task(db, str(workspace.id), channel)
         if task is not None:
