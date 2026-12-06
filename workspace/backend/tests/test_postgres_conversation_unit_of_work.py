@@ -3,6 +3,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from app.boundary.conversations import bind_deferred_routing, bind_room_completion
 from app.business.conversations import AsyncEffect
 from app.infrastructure.postgres.conversations import PostgresUnitOfWork, open_read_scope
 from app.read_composition import schedule_effects
@@ -110,6 +111,12 @@ def test_sync_scheduler_refuses_async_effects(monkeypatch):
     with pytest.raises(TypeError, match="require an async scheduler"):
         schedule_effects(effect)
     submit.assert_not_called()
+
+
+@pytest.mark.parametrize("bind", [bind_room_completion, bind_deferred_routing])
+def test_startup_binding_rejects_the_sync_scheduler_for_routing(bind):
+    with pytest.raises(TypeError, match="requires an async effect scheduler"):
+        bind(Mock(), schedule_effects)
 
 
 def test_read_only_confirmation_releases_its_locks_without_a_commit():

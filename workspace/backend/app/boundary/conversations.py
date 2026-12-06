@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from functools import partial
 from inspect import iscoroutinefunction
@@ -19,9 +19,9 @@ from app.services.event_delivery import publish_notices
 _binding: tuple[ConversationReadPort, Callable[..., AbstractContextManager]]
 _direct_posts: tuple[DirectMessagePort, Callable[..., AbstractContextManager], Callable[..., AbstractContextManager]]
 _room_posts: tuple[RoomMessagePort, Callable[..., AbstractContextManager]]
-_room_completion: tuple[RoomCompletionPort, Callable[..., AbstractContextManager]]
+_room_completion: tuple[RoomCompletionPort, Callable[..., Awaitable[None]]]
 _task_progress: tuple[TaskProgressPort, Callable[..., AbstractContextManager]]
-_deferred_routing: tuple[DeferredRoutingPort, Callable[..., AbstractContextManager]]
+_deferred_routing: tuple[DeferredRoutingPort, Callable[..., Awaitable[None]]]
 _legacy_writes = None
 logger = logging.getLogger(__name__)
 
@@ -41,9 +41,15 @@ def bind_room_messages(operations: RoomMessagePort, open_scope):
     _room_posts = (operations, open_scope)
 
 
-def bind_room_completion(operation: RoomCompletionPort, open_scope):
+def _require_async_effect_scheduler(run):
+    if not iscoroutinefunction(run):
+        raise TypeError("Room routing requires an async effect scheduler")
+
+
+def bind_room_completion(operation: RoomCompletionPort, run):
     global _room_completion
-    _room_completion = (operation, open_scope)
+    _require_async_effect_scheduler(run)
+    _room_completion = (operation, run)
 
 
 def bind_task_progress(operation: TaskProgressPort, open_scope):
@@ -51,9 +57,10 @@ def bind_task_progress(operation: TaskProgressPort, open_scope):
     _task_progress = (operation, open_scope)
 
 
-def bind_deferred_routing(operation: DeferredRoutingPort, open_scope):
+def bind_deferred_routing(operation: DeferredRoutingPort, run):
     global _deferred_routing
-    _deferred_routing = (operation, open_scope)
+    _require_async_effect_scheduler(run)
+    _deferred_routing = (operation, run)
 
 
 def bind_legacy_message_writes(work, messages):
@@ -124,9 +131,9 @@ async def post_hosted_room_reply(event, context, *, item=None):
 
 
 async def route_room_completion(message):
-    operation, open_scope = _room_completion
+    operation, run = _room_completion
     try:
-        await _run_room_operation(operation.route_completion, open_scope, message.network_id, message)
+        await run(operation.route_completion, message.network_id, message)
     except Exception:
         logger.exception("Completion routing failed for %s", message.id)
 
@@ -134,12 +141,12 @@ async def route_room_completion(message):
 async def classify_task_post(message):
     operation, open_scope = _task_progress
     try:
-        await _run_room_operation(operation.classify_post, open_scope, message.network_id, message)
+        await run_with_async_effects(open_scope, operation.classify_post, message.network_id, message)
     except Exception:
         logger.exception("Kanban task progress hook failed for %s", message.id)
 
 
-async def _run_room_operation(operation, open_scope, workspace_id, request):
+async def run_with_async_effects(open_scope, operation, workspace_id, request):
     def commit():
         effects = []
         with open_scope(workspace_id, schedule=effects.append):
@@ -154,9 +161,9 @@ async def _run_room_operation(operation, open_scope, workspace_id, request):
 
 
 async def route_deferred(workspace_id, message_id):
-    operation, open_scope = _deferred_routing
+    operation, run = _deferred_routing
     try:
-        await _run_room_operation(operation.route_deferred, open_scope, workspace_id, message_id)
+        await run(operation.route_deferred, workspace_id, message_id)
     except Exception:
         logger.exception("Deferred routing failed for %s", message_id)
 

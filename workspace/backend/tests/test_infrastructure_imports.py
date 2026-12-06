@@ -4,6 +4,8 @@ from collections import deque
 from importlib.util import resolve_name
 from pathlib import Path
 
+import pytest
+
 
 BACKEND = Path(__file__).resolve().parents[1]
 DIRECT_ADAPTERS = (
@@ -18,16 +20,10 @@ ROOM_ADAPTERS = (
     "app.infrastructure.postgres.task_progress",
     "app.infrastructure.room_delivery",
 )
-FORBIDDEN = ("app.boundary", "app.routers", "app.pipeline_factory")
-STARTUP_ROUTERS = (
-    "account", "agent_profile", "agent_services", "app_version", "approvals", "auth", "bot_mcp", "bot_tools", "briefs",
-    "browser", "cloud_agents", "devices", "door_auth", "dots", "erawan_builder", "events", "feedback", "fetch", "files",
-    "glance", "grants", "grokbot", "groups", "guest_links", "hosted_agents", "hub", "imported_sessions", "integrations",
-    "invites", "issues", "jam_setup", "knowledge", "live_previews", "mcp", "model_access", "network", "nodes",
-    "notifications", "oauth", "onboarding", "personal_settings", "pictures", "public_shares", "reactions", "read_state",
-    "registry", "routines", "search", "shared_in_chat", "shares", "sharing", "tasks", "thread_access", "timers", "todos",
-    "watches", "web_projects", "workflows", "workspaces",
-)
+FORBIDDEN = ("app.boundary", "app.main", "app.routers", "app.pipeline_factory")
+STANDING_EDGES = {
+    ("app.services.yumi", "app.main"): "An agent runtime calls the HTTP Boundary as a client, like a connector.",
+}
 LEGACY_EDGES = {
     ("app.services.thread_agent_requests", "app.routers.issues"): "Issue participation reads, removed by the Issues slice.",
     ("app.services.guest_links", "app.boundary.conversations"): "Guest chat reads, removed by the Sharing/Access slice.",
@@ -51,14 +47,6 @@ LEGACY_EDGES = {
     ("app.services.integrations", "app.pipeline_factory"): "Legacy integration posts, removed by push 4.",
     ("app.services.virtual_replies", "app.pipeline_factory"): "Legacy assistant relay posts, removed by push 4.",
     ("app.services.watches", "app.pipeline_factory"): "Legacy watch posts, removed by push 4.",
-    ("app.browser_maintenance", "app.routers.network"): "Browser maintenance publishing, removed by the Browser slice.",
-    # Yumi's in-process API calls import startup. These entries go stale when
-    # the Yumi runtime stops importing startup, including its composition.
-    ("app.main", "app.pipeline_factory"): "In-process startup import, removed by the Yumi runtime slice.",
-    ("app.main", "app.routers"): "In-process startup import, removed by the Yumi runtime slice.",
-    ("app.read_composition", "app.boundary.conversations"): "In-process startup import, removed by the Yumi runtime slice.",
-    **{("app.main", f"app.routers.{name}"): "In-process startup import, removed by the Yumi runtime slice."
-       for name in STARTUP_ROUTERS},
 }
 
 
@@ -123,26 +111,28 @@ def forbidden_paths(root, exceptions):
 
 
 def test_conversation_adapters_do_not_import_boundary_or_routers():
-    ordinary = [pair for pair in LEGACY_EDGES if not is_forbidden(pair[1])]
+    exceptions = {**LEGACY_EDGES, **STANDING_EDGES}
+    ordinary = [pair for pair in exceptions if not is_forbidden(pair[1])]
     assert not ordinary, f"Exceptions must end at a forbidden import: {ordinary}"
     violations = []
     used_exceptions = set()
     for root in (*DIRECT_ADAPTERS, *ROOM_ADAPTERS):
-        paths, used = forbidden_paths(root, LEGACY_EDGES if root in ROOM_ADAPTERS else ())
+        paths, used = forbidden_paths(root, exceptions if root in ROOM_ADAPTERS else ())
         violations.extend(paths)
         used_exceptions.update(used)
     assert not violations, "\n\n".join("\n".join(path) for path in violations)
-    assert used_exceptions == LEGACY_EDGES.keys(), f"Remove stale import exceptions: {LEGACY_EDGES.keys() - used_exceptions}"
+    assert used_exceptions == exceptions.keys(), f"Remove stale import exceptions: {exceptions.keys() - used_exceptions}"
 
 
-def test_ordinary_imports_are_walked_even_if_listed_as_exceptions(tmp_path, monkeypatch):
+@pytest.mark.parametrize("target", ["boundary", "main"])
+def test_ordinary_imports_are_walked_even_if_listed_as_exceptions(tmp_path, monkeypatch, target):
     monkeypatch.setattr(sys.modules[__name__], "BACKEND", tmp_path)
     package = tmp_path / "app"
     package.mkdir()
     (package / "adapter.py").write_text("from app import helper\n", encoding="utf-8")
-    (package / "helper.py").write_text("def load():\n    from app import boundary\n", encoding="utf-8")
+    (package / "helper.py").write_text(f"def load():\n    from app import {target}\n", encoding="utf-8")
 
     violations, used = forbidden_paths("app.adapter", {("app.adapter", "app.helper")})
 
-    assert violations == [("app/adapter.py:1 -> app.helper", "app/helper.py:2 -> app.boundary")]
+    assert violations == [("app/adapter.py:1 -> app.helper", f"app/helper.py:2 -> app.{target}")]
     assert not used

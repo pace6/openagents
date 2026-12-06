@@ -9,6 +9,7 @@ from app.boundary.conversations import (
     bind_conversation_reads, bind_deferred_routing, bind_direct_messages, bind_legacy_message_writes,
     bind_room_completion, bind_room_messages,
     bind_task_progress, classify_task_post, post_hosted_direct_reply, post_hosted_room_reply, route_room_completion,
+    run_with_async_effects,
 )
 from app.business.conversations import ConversationReads
 from app.business.deferred_routing import RouteDeferred
@@ -72,9 +73,10 @@ def bind_read_ports():
     room = PostgresRoomPosting()
     bind_room_messages(RoomMessages(work, messages, RoomPostRules(room), room, room), open_room_post_scope)
     delivery = RoomDelivery(invoke_hosted)
-    bind_room_completion(RoomCompletion(work, PostgresRoomCompletion(messages), completion_routing, delivery), _background_scope)
+    run_routing = partial(run_with_async_effects, _background_scope)
+    bind_room_completion(RoomCompletion(work, PostgresRoomCompletion(messages), completion_routing, delivery), run_routing)
     deferred = PostgresDeferredRouting(work, messages)
-    bind_deferred_routing(RouteDeferred(work, deferred, deferred, delivery), _background_scope)
+    bind_deferred_routing(RouteDeferred(work, deferred, deferred, delivery), run_routing)
     tasks = PostgresTaskProgress(work)
     bind_task_progress(TaskProgress(work, tasks, tasks), _background_scope)
     cloud_agent.bind_room_reply(post_hosted_room_reply, route_room_completion, classify_task_post)

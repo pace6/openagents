@@ -323,6 +323,7 @@ def test_completion_failure_leaves_a_hosted_reply_and_runs_its_other_effects(db,
 
 def test_completion_failure_does_not_end_the_http_background_queue(monkeypatch, caplog):
     from contextlib import nullcontext
+    from functools import partial
     from starlette.background import BackgroundTasks
     from app.boundary import conversations
     from app.business.conversations import Message
@@ -331,7 +332,8 @@ def test_completion_failure_does_not_end_the_http_background_queue(monkeypatch, 
         async def route_completion(self, message):
             raise RuntimeError("could not save the routing decision")
 
-    monkeypatch.setattr(conversations, "_room_completion", (FailingCompletion(), lambda *_args, **_kw: nullcontext()))
+    run = partial(conversations.run_with_async_effects, lambda *_args, **_kw: nullcontext())
+    monkeypatch.setattr(conversations, "_room_completion", (FailingCompletion(), run))
     message = Message("saved-answer", "workspace", "workspace.message.posted", "openagents:agent",
                       "channel/test", 100, {}, {}, "channel")
     ran = []
@@ -341,6 +343,7 @@ def test_completion_failure_does_not_end_the_http_background_queue(monkeypatch, 
     asyncio.run(tasks())
     assert ran == ["later effect"]
     assert "Completion routing failed for saved-answer" in caplog.text
+    assert "could not save the routing decision" in caplog.text
 
 
 def test_connector_completion_receipt_and_hidden_assignment_survive_both_inbox_positions(client, db, setup, monkeypatch):
