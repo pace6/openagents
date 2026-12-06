@@ -797,6 +797,105 @@ class TestBuiltinPresence:
             (row["id"], row["timestamp"]) for row in rows
         ]
 
+    def test_integration_feed_keeps_the_notice_after_its_parent_with_the_real_worker(
+        self, client, db, yumi_enabled, quiet_background, inline_conversation_effects, monkeypatch,
+    ):
+        from app import cache
+        from app.models import IntegrationBinding
+        from app.read_composition import _effects
+        from app.services import cloud_agent
+        from app.services.integrations import ingest_external_message
+
+        data = _create_workspace(client)
+        wid = data["workspaceId"]
+        binding = IntegrationBinding(workspace_id=wid, platform="telegram", bot_token="test-token",
+                                     default_agent="agent-alpha")
+        db.add(binding)
+        db.commit()
+        feed = []
+
+        def publish(channel, payload):
+            if channel == f"ws:{wid}:events":
+                feed.append(json.loads(payload))
+
+        def submit_and_wait(effect):
+            future = inline_conversation_effects(effect)
+            future.result(timeout=5)
+            return future
+
+        async def skip_cloud(*args):
+            pass
+
+        monkeypatch.setattr(cache, "publish_event", publish)
+        monkeypatch.setattr(_effects, "submit", submit_and_wait)
+        monkeypatch.setattr(cloud_agent, "invoke_cloud_agents", skip_cloud)
+        ingest_external_message(binding.id, "555", "Test chat", "Jane", "@yumi Can you help?")
+
+        assert [row["source"] for row in feed] == ["human:telegram-jane", "system:workspace"]
+        assert feed[1]["metadata"]["system_notice"] == "builtin_not_in_thread"
+        assert feed[1]["timestamp"] > feed[0]["timestamp"]
+
+    @pytest.mark.parametrize("commit", [False, True])
+    def test_gated_post_saves_its_card_and_notice_in_one_transaction(
+        self, client, db, yumi_enabled, quiet_background, monkeypatch, observed_appends, commit,
+    ):
+        from types import SimpleNamespace
+        from app import cache
+        from app.infrastructure.postgres import conversations
+        from app.models import ApprovalRequest
+
+        data = _create_workspace(client)
+        wid = data["workspaceId"]
+        ch = _make_thread(client, data, "No Yumi here", ["agent-alpha"], master="agent-alpha")
+        db.get(WorkspaceMember, (wid, "agent-alpha")).request_approver_email = "reviewer@example.test"
+        db.commit()
+
+        # The parent saves later than the card, even if the test machine is fast.
+        times = iter([4_000_000_000, 4_000_000_001])
+        monkeypatch.setattr(conversations, "time", SimpleNamespace(time=lambda: next(times)))
+        feed = []
+
+        def publish(channel, payload):
+            if channel == f"ws:{wid}:events":
+                feed.append(json.loads(payload))
+
+        monkeypatch.setattr(cache, "publish_event", publish)
+        posts = select(EventRecord).where(
+            EventRecord.network_id == wid, EventRecord.target == f"channel/{ch}",
+            EventRecord.type == "workspace.message.posted",
+        )
+        approvals = select(ApprovalRequest).where(ApprovalRequest.workspace_id == wid)
+
+        def fail_commit(session):
+            assert len(session.scalars(posts).all()) == 3
+            assert session.scalars(approvals).one().request_event_id == observed_appends[0]
+            raise RuntimeError("database commit failed")
+
+        def post():
+            _post(client, data, ch, "human:raphael", "@agent-alpha @yumi Can you help?")
+
+        if not commit:
+            event.listen(Session, "before_commit", fail_commit)
+            try:
+                with pytest.raises(RuntimeError, match="database commit failed"):
+                    post()
+            finally:
+                event.remove(Session, "before_commit", fail_commit)
+            assert db.scalars(posts).all() == []
+            assert db.scalars(approvals).all() == []
+            assert not feed
+            assert len(set(observed_appends)) == len(observed_appends) == 2
+            return
+
+        post()
+        card, parent, notice = sorted(db.scalars(posts).all(), key=lambda row: (row.timestamp, row.id))
+        assert card.payload["message_type"] == "approval"
+        assert db.scalars(approvals).one().request_event_id == card.id
+        assert observed_appends == [card.id, parent.id]
+        assert notice.metadata_["system_notice"] == "builtin_not_in_thread"
+        assert notice.timestamp == parent.timestamp + 1
+        assert [row["id"] for row in feed] == [parent.id, notice.id]
+
     def test_failed_room_post_rolls_back_both_rows_without_publishing(self, client, yumi_enabled, quiet_background,
                                                                    monkeypatch):
         from app import cache
@@ -833,24 +932,34 @@ class TestBuiltinPresence:
         assert effects == []
 
     @pytest.mark.parametrize("commit", [False, True])
-    def test_legacy_room_notice_follows_the_callers_transaction(self, client, db, yumi_enabled, monkeypatch, commit):
+    def test_legacy_room_notice_follows_the_callers_transaction(
+        self, client, db, yumi_enabled, inline_conversation_effects, monkeypatch, commit,
+    ):
         from openagents.core.onm_events import Event
         from openagents.core.onm_mods import PipelineContext
         from app import cache
         from app.models import Workspace
         from app.pipeline_factory import pipeline
+        from app.read_composition import _effects
 
         data = _create_workspace(client)
         ch = _make_thread(client, data, "No Yumi here", ["agent-alpha"], master="agent-alpha")
         wid = data["workspaceId"]
         topic = f"ws:{wid}:events"
         feed = []
+        futures = []
 
         def publish(channel, payload):
             if channel == topic:
                 feed.append(json.loads(payload))
 
+        def submit(effect):
+            future = inline_conversation_effects(effect)
+            futures.append(future)
+            return future
+
         monkeypatch.setattr(cache, "publish_event", publish)
+        monkeypatch.setattr(_effects, "submit", submit)
         post = Event(type="workspace.message.posted", source="human:raphael", target=f"channel/{ch}",
                      payload={"content": "@yumi can you help?", "message_type": "chat"})
         context = PipelineContext(network_id=wid, agent_address=post.source, db=db,
@@ -860,13 +969,16 @@ class TestBuiltinPresence:
 
         if commit:
             db.commit()
-            assert len(feed) == 1
-            assert feed[0]["metadata"]["system_notice"] == "builtin_not_in_thread"
-            assert feed[0]["timestamp"] == post.timestamp + 1
+            assert len(futures) == 1
+            futures[0].result(timeout=5)
+            assert [row["source"] for row in feed] == [post.source, "system:workspace"]
+            assert feed[0]["id"] == post.id
+            assert feed[1]["metadata"]["system_notice"] == "builtin_not_in_thread"
+            assert feed[1]["timestamp"] == post.timestamp + 1
         else:
             db.rollback()
             db.commit()
-            assert not feed
+            assert not futures and not feed
             assert not _events(client, data, ch, limit=6)
 
     def test_yumi_stays_silent_where_not_a_participant(self, client, yumi_enabled, db, monkeypatch):

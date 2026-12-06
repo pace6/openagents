@@ -179,6 +179,7 @@ def ingest_external_message(
     mirrors what ``POST /v1/events`` does after the pipeline: commit, poll-
     cache invalidation, Redis publish, cloud-agent + workflow hooks.
     """
+    from app.boundary.conversations import publish_message_feed
     from app.pipeline_factory import pipeline
     from app.routers.events import _invalidate_poll_cache
     from openagents.core.onm_events import Event
@@ -217,12 +218,14 @@ def ingest_external_message(
             visibility="channel",
             network=str(workspace.id),
         )
+        notices = []
         context = PipelineContext(
             network_id=str(workspace.id),
             agent_address=event.source,
             db=db,
             workspace=workspace,
             token=workspace.password_hash,
+            notice_output=notices,
         )
         try:
             asyncio.run(pipeline.process(event, context))
@@ -247,11 +250,7 @@ def ingest_external_message(
         except Exception:
             pass
         try:
-            import json as _json
-            cache.publish_event(
-                f"ws:{workspace.id}:events",
-                _json.dumps(snapshot, default=str, separators=(",", ":")).encode(),
-            )
+            publish_message_feed(str(workspace.id), snapshot, notices)
         except Exception:
             pass
 

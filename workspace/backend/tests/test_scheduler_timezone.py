@@ -96,7 +96,7 @@ class TestStoredDatetimesKeepTheirZone:
 
 
 class TestFireDue:
-    def test_a_due_routine_actually_fires(self, client, workspace, db, monkeypatch):
+    def test_a_due_routine_actually_fires(self, client, workspace, db, monkeypatch, observed_appends):
         from tests.conftest import TestingSessionLocal
 
         routine_id = _due_routine(db, workspace)
@@ -112,9 +112,10 @@ class TestFireDue:
         fired = db.execute(
             select(EventRecord).where(EventRecord.source == "system:routine")
         ).scalars().all()
-        assert len(fired) == 1
+        assert observed_appends == [row.id for row in fired]
+        assert len(observed_appends) == 1
 
-    def test_a_due_timer_actually_fires(self, client, workspace, db, monkeypatch):
+    def test_a_due_timer_actually_fires(self, client, workspace, db, monkeypatch, observed_appends):
         from tests.conftest import TestingSessionLocal
 
         timer = TimerRecord(
@@ -134,3 +135,6 @@ class TestFireDue:
             select(TimerRecord).where(TimerRecord.id == timer.id)
         ).scalar_one()
         assert refreshed.status == "fired"
+        fired = db.scalars(select(EventRecord).where(EventRecord.source == "system:timer")).all()
+        assert observed_appends == [row.id for row in fired]
+        assert len(observed_appends) == 1

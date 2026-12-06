@@ -26,7 +26,7 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from app import cache
-from app.boundary.conversations import conversation_reads, conversation_writes, event_payload, publish_notices
+from app.boundary.conversations import conversation_reads, conversation_writes, event_payload, publish_message_feed
 from app.business.conversations import AssistantHistory, AssistantTimeline, Poll
 from app.database import SessionLocal, get_db
 from app.models import Channel, ChannelMember, EventRecord, Node, Workspace
@@ -599,20 +599,16 @@ def _deliver_posted_snapshot(workspace_id, snapshot, notices):
                     notify_people_for_event(db, workspace, snapshot)
         except Exception:
             logger.exception("Could not write notifications for posted event")
-    _publish_event_snapshot(workspace_id, snapshot)
-    publish_notices(workspace_id, notices)
+    _publish_event_snapshot(workspace_id, snapshot, notices)
 
 
-def _publish_event_snapshot(workspace_id, snapshot):
+def _publish_event_snapshot(workspace_id, snapshot, notices=()):
     try:
         _invalidate_poll_cache(workspace_id, snapshot["type"])
     except Exception:
         pass
     try:
-        cache.publish_event(
-            f"ws:{workspace_id}:events",
-            _json.dumps(snapshot, default=str, separators=(",", ":")).encode(),
-        )
+        publish_message_feed(workspace_id, snapshot, notices)
     except Exception:
         pass
 
@@ -842,9 +838,10 @@ def resolve_routing_choice(
                   "acting_for": viewer.email.lower()})
     updated.update(status="assigned", agent=body.agent, assignment_event_id=event.id)
     original.metadata_ = {**(original.metadata_ or {}), "routing_choice": updated}
+    notices = []
     context = PipelineContext(network_id=str(workspace.id), agent_address=event.source,
         db=db, workspace=workspace, token=x_workspace_token, bearer_token=_extract_bearer(authorization),
-        routing_assignment_agent=body.agent)
+        routing_assignment_agent=body.agent, notice_output=notices)
     try:
         result = asyncio.run(pipeline.process(event, context))
         if result is None:
@@ -861,10 +858,10 @@ def resolve_routing_choice(
                 "target": result.target, "payload": result.payload, "metadata": result.metadata,
                 "timestamp": result.timestamp}
     try:
-        cache.publish_event(
-            f"ws:{workspace.id}:events",
-            _json.dumps(snapshot, default=str, separators=(",", ":")).encode(),
-        )
+        if notices:
+            background_tasks.add_task(publish_message_feed, str(workspace.id), snapshot, notices)
+        else:
+            publish_message_feed(str(workspace.id), snapshot)
     except Exception:
         pass
     from app.services.cloud_agent import invoke_cloud_agents

@@ -880,7 +880,7 @@ def _request_title(title: Optional[str], content: str) -> str:
     return t or "New request"
 
 
-def _after_message_hooks(background_tasks: BackgroundTasks, workspace_id: str, result: Event) -> None:
+def _after_message_hooks(background_tasks: BackgroundTasks, workspace_id: str, result: Event, notices=()) -> None:
     """The post-commit fan-out POST /v1/events performs for a posted message:
     device push, poll-cache invalidation, live stream publish, cloud-agent
     invocation and watchers. Imported lazily (as the events router does) so
@@ -894,20 +894,18 @@ def _after_message_hooks(background_tasks: BackgroundTasks, workspace_id: str, r
         "metadata": result.metadata,
         "timestamp": result.timestamp,
     }
-    from app.services.push import fanout_for_event
-    background_tasks.add_task(fanout_for_event, workspace_id, snapshot)
     try:
-        import json as _json
-
-        from app import cache
+        from app.boundary.conversations import publish_message_feed
         from app.routers.events import _invalidate_poll_cache
         _invalidate_poll_cache(workspace_id, result.type)
-        cache.publish_event(
-            f"ws:{workspace_id}:events",
-            _json.dumps(snapshot, default=str, separators=(",", ":")).encode(),
-        )
+        if notices:
+            background_tasks.add_task(publish_message_feed, workspace_id, snapshot, notices)
+        else:
+            publish_message_feed(workspace_id, snapshot)
     except Exception:
         pass
+    from app.services.push import fanout_for_event
+    background_tasks.add_task(fanout_for_event, workspace_id, snapshot)
     from app.services.cloud_agent import invoke_cloud_agents
     background_tasks.add_task(invoke_cloud_agents, workspace_id, snapshot)
     from app.services.watches import notify_watchers
@@ -980,7 +978,8 @@ def start_request(
         payload={"content": content, "sender_email": email, "message_type": "chat"},
         metadata={"sender_email": email},
     )
-    posted = _emit_event_blocking(post_evt, ctx.workspace, db, token=machine_token)
+    notices = []
+    posted = _emit_event_blocking(post_evt, ctx.workspace, db, token=machine_token, notice_output=notices)
     if posted is None:
         return json_response(ResponseCode.INTERNAL_ERROR, "Thread created but the first message was rejected")
 
@@ -989,7 +988,7 @@ def start_request(
         ch.director_email = email
         db.commit()
 
-    _after_message_hooks(background_tasks, ctx.wid, posted)
+    _after_message_hooks(background_tasks, ctx.wid, posted, notices)
     return success_response({
         "channel": channel_name,
         "title": (ch.title if ch is not None and ch.title else title),

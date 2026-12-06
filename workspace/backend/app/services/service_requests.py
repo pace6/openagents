@@ -46,7 +46,7 @@ async def gate_requests(event, context):
                 access = request_access(db, workspace.id, channel_row, member, email)
                 if access == "no":
                     if member.agent_name not in (event.metadata.get("blocked_agents") or []):
-                        blocked_notice(db, workspace, channel_row, member)
+                        blocked_notice(db, workspace, channel_row, member, message_id=event.id)
                     targets = [name for name in targets if name != member.agent_name]
                     continue
                 if access == "approval":

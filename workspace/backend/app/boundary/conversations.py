@@ -40,11 +40,23 @@ def publish_notices(workspace_id, notices):
         ).encode())
 
 
-def append_for_caller(session, message):
+def publish_message_feed(workspace_id, snapshot, notices=()):
+    cache.publish_event(f"ws:{workspace_id}:events", json.dumps(
+        snapshot, default=str, separators=(",", ":"),
+    ).encode())
+    publish_notices(workspace_id, notices)
+
+
+def append_for_caller(session, message, notice_output=None):
     with conversation_writes(session, message.network_id) as (work, messages):
         appended = messages.append(message)
-        if appended.notices:
-            work.after_caller_commit(partial(publish_notices, message.network_id, appended.notices))
+        if notice_output is not None:
+            notice_output.extend(appended.notices)
+        elif appended.notices:
+            # Callers with a feed of their own publish this batch with their snapshot.
+            work.after_caller_commit(partial(
+                publish_message_feed, message.network_id, event_payload(appended.message), appended.notices,
+            ))
         return appended.message
 
 

@@ -1,11 +1,12 @@
 """Final-answer retry receipts must not route or notify twice."""
+import asyncio
 import json
 import uuid
 import pytest
 from unittest.mock import patch
 from sqlalchemy import select
 from openagents.core.onm_events import Event
-from app.models import Channel, EventRecord, Workspace, WorkspaceMember
+from app.models import Channel, EventRecord, NotificationRecord, Workspace, WorkspaceMember
 
 
 @pytest.fixture(autouse=True)
@@ -135,27 +136,17 @@ def test_unkeyed_stale_agent_post_leaves_no_message_or_delivery(client, workspac
     push.assert_not_called()
 
 
-def test_http_post_and_receipt_retry_append_once(client, workspace, monkeypatch):
-    from app.infrastructure.postgres.conversations import PostgresMessages
-
-    append = PostgresMessages.append
-    appended = []
-
-    def observe_append(self, item):
-        appended.append(item.id)
-        return append(self, item)
-
-    monkeypatch.setattr(PostgresMessages, "append", observe_append)
+def test_http_post_and_receipt_retry_append_once(client, workspace, observed_appends):
     body = message(workspace)
     headers = {"X-Workspace-Token": workspace["token"]}
     first = client.post("/v1/events", json=body, headers=headers)
     retry = client.post("/v1/events", json=body, headers=headers)
 
     assert first.status_code == retry.status_code == 200
-    assert appended == [first.json()["data"]["id"]]
+    assert observed_appends == [first.json()["data"]["id"]]
 
 
-def test_legacy_emitter_commits_its_callers_writes_without_rest_delivery(workspace, db):
+def test_legacy_emitter_commits_its_callers_writes_without_rest_delivery(workspace, db, observed_appends):
     from app.database import SessionLocal
     from app.routers.network import _emit_event_blocking
 
@@ -170,6 +161,7 @@ def test_legacy_emitter_commits_its_callers_writes_without_rest_delivery(workspa
     with patch("app.cache.publish_event") as publish, patch("app.services.push.fanout_for_event") as push:
         receipt = _emit_event_blocking(post, space, db, token=workspace["token"])
     assert receipt.id == post.id
+    assert observed_appends == [post.id]
     with SessionLocal() as verify:
         assert verify.get(EventRecord, post.id).timestamp == 4_000_000_000_000
         saved_room = verify.get(Channel, room.id)
@@ -177,3 +169,58 @@ def test_legacy_emitter_commits_its_callers_writes_without_rest_delivery(workspa
         assert saved_room.last_event_at == 4_000_000_000_000
     assert all(call.args[0] != f"ws:{workspace['id']}:events" for call in publish.call_args_list)
     push.assert_not_called()
+
+
+def test_cloud_response_appends_once(workspace, db, monkeypatch, observed_appends):
+    from app.services import cloud_agent, push
+
+    snapshots = []
+    monkeypatch.setattr(push, "fanout_for_event", lambda _, snapshot: snapshots.append(snapshot))
+    monkeypatch.setattr(cloud_agent._followup_executor, "submit", lambda *args: None)
+    asyncio.run(cloud_agent._post_response(
+        db, workspace["id"], f"channel/{workspace['channel']['name']}",
+        "agent-alpha", "Answer from the cloud", depth=0, explicit_targets=[],
+    ))
+    snapshot, = snapshots
+    assert observed_appends == [snapshot["id"]]
+    assert db.get(EventRecord, snapshot["id"]).payload["content"] == "Answer from the cloud"
+
+
+@pytest.mark.parametrize("source", ["human:sender@example.test", "openagents:agent-alpha"])
+def test_dm_notification_is_written_once_by_the_correct_delivery_path(client, workspace, db, monkeypatch, source):
+    from app.database import SessionLocal
+    from app.services import notify, people_notify, push
+
+    recipient = "test@example.com"
+    query = select(NotificationRecord).where(
+        NotificationRecord.workspace_id == workspace["id"], NotificationRecord.kind == "dm",
+        NotificationRecord.recipient_email == recipient, NotificationRecord.created_by == source,
+    )
+    notify_people = people_notify.notify_people_for_event
+    fanout = push.fanout_for_event
+    steps = []
+    pushed = []
+
+    def record_notify(*args):
+        steps.append("notify")
+        return notify_people(*args)
+
+    def record_fanout(wid, snapshot):
+        with SessionLocal() as session:
+            count = len(session.scalars(query).all())
+        steps.append(("fanout", count))
+        fanout(wid, snapshot)
+
+    monkeypatch.setattr(people_notify, "notify_people_for_event", record_notify)
+    monkeypatch.setattr(push, "fanout_for_event", record_fanout)
+    monkeypatch.setattr(notify, "_dispatch", lambda snapshot: pushed.append(snapshot["id"]))
+    body = message(workspace, source=source, target=f"human:{recipient}", visibility="direct")
+    headers = {"X-Workspace-Token": workspace["token"]}
+
+    response = client.post("/v1/events", json=body, headers=headers)
+    retry = client.post("/v1/events", json=body, headers=headers)
+    assert response.status_code == retry.status_code == 200
+    assert response.json() == retry.json()
+    assert steps == (["notify", ("fanout", 1)] if source.startswith("human:")
+                     else [("fanout", 0), "notify"])
+    assert pushed == [db.scalars(query).one().id]

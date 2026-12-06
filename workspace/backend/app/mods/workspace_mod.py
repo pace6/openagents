@@ -1012,7 +1012,7 @@ def _human_request_has_assignee(db, workspace, channel) -> bool:
     )
 
 
-def _post_system_notice(db, workspace, channel_name: str, content: str, notice: str) -> None:
+def _post_system_notice(db, workspace, channel_name: str, content: str, notice: str, *, message_id: str) -> None:
     """Stage a quiet system message in the transaction of the triggering post."""
     import time as _time
     import uuid as _uuid
@@ -1038,7 +1038,7 @@ def _post_system_notice(db, workspace, channel_name: str, content: str, notice: 
         db.add(record)
         db.flush()
         # The append orders this notice after the triggering message before publication.
-        db.info.setdefault("notices_after_event", []).append(record)
+        db.info.setdefault("message_notices", {}).setdefault(message_id, []).append(record)
     except Exception:
         logger.exception("workspace_mod: failed to persist system notice")
 
@@ -1434,7 +1434,7 @@ async def _conversation_targets(event, channel, db, workspace, known_agents, def
     if not candidates:
         from app.services.thread_agent_requests import blocked_notice
         for member in members:
-            blocked_notice(db, workspace, channel, member)
+            blocked_notice(db, workspace, channel, member, message_id=event.id)
         return []
     if len(actual) == 1 and len(people) <= 1:
         return candidates  # Direct conversation, even if the agent is offline.
@@ -2407,7 +2407,7 @@ async def _handle_message_posted(event: Event, ctx: PipelineContext) -> Optional
             blocked = [name for name in _extract_mentions(content, list(participant_names)) if access.get(name) == "no"]
             for member in all_members:
                 if member.agent_name in blocked:
-                    blocked_notice(db, workspace, channel, member)
+                    blocked_notice(db, workspace, channel, member, message_id=event.id)
             event.metadata["blocked_agents"] = blocked
             known_agents = [name for name in known_agents if access.get(name) in ("yes", "approval")]
         else:
@@ -2516,7 +2516,7 @@ async def _handle_message_posted(event: Event, ctx: PipelineContext) -> Optional
                 db, workspace, channel.name,
                 f"ℹ️ {names} is a personal assistant and cannot join team threads. "
                 f"Open a direct conversation with {names} from the sidebar.",
-                notice="builtin_not_in_thread",
+                notice="builtin_not_in_thread", message_id=event.id,
             )
 
     # ── v1.1 M5: information vs execution in directed shared threads ──

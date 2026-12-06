@@ -157,7 +157,7 @@ def _check_lifecycle_auth(
     return None
 
 
-async def _emit_event(event: Event, workspace, db: Session, token: str = None):
+async def _emit_event(event: Event, workspace, db: Session, token: str = None, *, notice_output=None):
     """Push an event through the mod pipeline. Returns None on rejection."""
     context = PipelineContext(
         network_id=str(workspace.id),
@@ -165,6 +165,7 @@ async def _emit_event(event: Event, workspace, db: Session, token: str = None):
         db=db,
         workspace=workspace,
         token=token,
+        notice_output=notice_output,
     )
     try:
         result = await pipeline.process(event, context)
@@ -238,7 +239,7 @@ def agent_runtime_fields(member: WorkspaceMember, runtime_by_id: dict, viewer=No
     }
 
 
-def _emit_event_blocking(event: Event, workspace, db: Session, token: str = None):
+def _emit_event_blocking(event: Event, workspace, db: Session, token: str = None, *, notice_output=None):
     """Sync variant of _emit_event for `def` (threadpool) handlers.
 
     The pipeline is async-shaped but everything inside it is synchronous
@@ -250,7 +251,7 @@ def _emit_event_blocking(event: Event, workspace, db: Session, token: str = None
     waits in a thread. Safe because no mod touches the outer loop (no
     create_task / get_running_loop / loop-bound clients).
     """
-    return asyncio.run(_emit_event(event, workspace, db, token=token))
+    return asyncio.run(_emit_event(event, workspace, db, token=token, notice_output=notice_output))
 
 
 # ---------------------------------------------------------------------------

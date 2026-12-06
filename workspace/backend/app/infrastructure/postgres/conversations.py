@@ -68,25 +68,15 @@ def _schedule_effects(schedule, effects):
 @event.listens_for(Session, "after_commit")
 def _schedule_caller_effects(session):
     if not session.in_nested_transaction():
-        for schedule, effect, _ in session.info.pop("conversation_caller_effects", ()):
+        for schedule, effect in session.info.pop("conversation_caller_effects", ()):
             _schedule_effects(schedule, (effect,))
-
-
-@event.listens_for(Session, "after_soft_rollback")
-def _discard_savepoint_effects(session, transaction):
-    if transaction.nested:
-        effects = session.info.get("conversation_caller_effects")
-        if effects is not None:
-            effects[:] = [
-                entry for entry in effects if transaction not in entry[2]
-            ]
 
 
 @event.listens_for(Session, "after_transaction_end")
 def _clear_caller_effects(session, transaction):
     if transaction.parent is None:
         session.info.pop("conversation_caller_effects", None)
-        session.info.pop("notices_after_event", None)
+        session.info.pop("message_notices", None)
 
 
 class PostgresUnitOfWork:
@@ -114,12 +104,7 @@ class PostgresUnitOfWork:
     def after_caller_commit(self, effect):
         """Stage an effect when a legacy caller still owns the session commit."""
         session = _scope_state.get().store.db
-        savepoints = []
-        transaction = session.get_nested_transaction()
-        while transaction is not None and transaction.nested:
-            savepoints.append(transaction)
-            transaction = transaction.parent
-        session.info.setdefault("conversation_caller_effects", []).append((self.schedule, effect, savepoints))
+        session.info.setdefault("conversation_caller_effects", []).append((self.schedule, effect))
 
     def commit(self):
         # A plain history or inbox poll shares the caller's read-only session.
@@ -176,7 +161,7 @@ class PostgresMessages:
             metadata_=message.metadata, timestamp=timestamp, visibility=message.visibility,
         )
         db.add(row)
-        notices = db.info.pop("notices_after_event", [])
+        notices = db.info.get("message_notices", {}).pop(message.id, ())
         for notice in notices:
             if notice.timestamp is not None and notice.timestamp <= timestamp:
                 notice.timestamp = timestamp + 1

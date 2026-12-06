@@ -386,7 +386,8 @@ def guest_post(token: str, body: GuestMessage, background_tasks: BackgroundTasks
         event.metadata["share_hold"] = hold_id
         event.metadata["share_request"] = {"id": hold_id, "status": "pending"}
 
-    posted = _emit_event_blocking(event, workspace, db, token=workspace.password_hash)
+    notices = []
+    posted = _emit_event_blocking(event, workspace, db, token=workspace.password_hash, notice_output=notices)
     if posted is None:
         db.rollback()
         return _fail(svc.LinkError(502, "Your message couldn't be delivered. Try again."))
@@ -396,7 +397,7 @@ def guest_post(token: str, body: GuestMessage, background_tasks: BackgroundTasks
         svc.notify_owner_of_request(db, workspace, channel, guest.display_name, content)
         db.commit()
     from app.routers.sharing import _after_message_hooks
-    _after_message_hooks(background_tasks, str(workspace.id), posted)
+    _after_message_hooks(background_tasks, str(workspace.id), posted, notices)
 
     record = EventStore(db, workspace.id, Service()).get_events(ReceiptId(posted.id)).get(posted.id)
     if record is not None:
@@ -478,12 +479,13 @@ def owner_room_post(network: str, body: GuestMessage, background_tasks: Backgrou
         if receipt is not None:
             db.rollback()
             return _ok(svc.serialize_event(receipt))
-    posted = _emit_event_blocking(event, workspace, db, token=workspace.password_hash)
+    notices = []
+    posted = _emit_event_blocking(event, workspace, db, token=workspace.password_hash, notice_output=notices)
     if posted is None:
         db.rollback()
         return _fail(svc.LinkError(502, "Your message couldn't be delivered. Try again."))
     from app.routers.sharing import _after_message_hooks
-    _after_message_hooks(background_tasks, str(workspace.id), posted)
+    _after_message_hooks(background_tasks, str(workspace.id), posted, notices)
     record = EventStore(db, workspace.id, Service()).get_events(ReceiptId(posted.id)).get(posted.id)
     return _ok(svc.serialize_event(record) if record is not None else {"id": posted.id})
 
@@ -615,14 +617,15 @@ def _release(db, workspace, req, release, background_tasks):
     event = Event(type="workspace.message.posted", source=release["source"], target=release["target"],
                   payload=release["payload"], metadata=release["metadata"], visibility="channel",
                   network=str(workspace.id))
-    posted = _emit_event_blocking(event, workspace, db, token=workspace.password_hash)
+    notices = []
+    posted = _emit_event_blocking(event, workspace, db, token=workspace.password_hash, notice_output=notices)
     if posted is not None:
         from app.models import ThreadGuestRequest
         row = db.get(ThreadGuestRequest, req.id)
         row.released_event_id = posted.id
         db.commit()
         from app.routers.sharing import _after_message_hooks
-        _after_message_hooks(background_tasks, str(workspace.id), posted)
+        _after_message_hooks(background_tasks, str(workspace.id), posted, notices)
 
 
 

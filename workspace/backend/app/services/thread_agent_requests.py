@@ -101,13 +101,13 @@ def request_access(db, workspace_id, channel, member, email, *, room_access=None
     return sharing_mode(setting)
 
 
-def blocked_notice(db, workspace, channel, member):
+def blocked_notice(db, workspace, channel, member, *, message_id):
     from app.mods.workspace_mod import _post_system_notice
     from app.models import User
     from app.services.guest_links import guest_blocked_text
     guest_text = guest_blocked_text(db, workspace, channel, member)
     if guest_text:
-        _post_system_notice(db, workspace, channel.name, guest_text, notice="agent_access_required")
+        _post_system_notice(db, workspace, channel.name, guest_text, notice="agent_access_required", message_id=message_id)
         return
     owner = (member.owner_email or "").strip().lower()
     person = db.execute(select(User).where(User.email == owner)).scalar_one_or_none() if owner else None
@@ -115,7 +115,7 @@ def blocked_notice(db, workspace, channel, member):
     _post_system_notice(db, workspace, channel.name,
         f"Your message was posted, but {member.display_name or member.agent_name} wasn’t asked to work. "
         f"Ask {owner_label} to enable sharing or require approval in this thread’s settings.",
-        notice="agent_access_required")
+        notice="agent_access_required", message_id=message_id)
 
 
 def shared_agent_names(db, workspace_id):

@@ -19,13 +19,12 @@ so an agent polling it never answers it twice.
 """
 
 import asyncio
-import json as _json
 import logging
 from copy import deepcopy
 
 from sqlalchemy import select
 
-from app import cache
+from app.boundary.conversations import publish_message_feed
 from app.database import SessionLocal
 from app.models import Channel, Workspace
 from app.services.event_store import EventStore, MessageIds, RowConsistency, Service
@@ -110,6 +109,7 @@ def _route(workspace_id: str, event_id: str) -> None:
         record.metadata_ = metadata
 
         assignment = None
+        notices = []
         if targets:
             payload = deepcopy(record.payload or {})
             payload["message_type"] = "chat"
@@ -123,7 +123,7 @@ def _route(workspace_id: str, event_id: str) -> None:
             )
             context = PipelineContext(network_id=str(workspace_id), agent_address=record.source,
                                       db=db, workspace=workspace, token=workspace.password_hash,
-                                      routing_assignment_agents=targets)
+                                      routing_assignment_agents=targets, notice_output=notices)
             try:
                 assignment = asyncio.run(pipeline.process(assignment, context))
             except EventRejected as exc:
@@ -133,18 +133,19 @@ def _route(workspace_id: str, event_id: str) -> None:
         logger.info("deferred_routing: %s -> %s", event_id, targets or metadata.get("routing_decision"))
 
         _invalidate_poll_cache(str(workspace_id), record.type)
-        updates = [_snapshot(record.id, record.type, record.source, record.target, record.payload,
-                             record.metadata_, record.timestamp, record.visibility or "channel")]
+        original = _snapshot(record.id, record.type, record.source, record.target, record.payload,
+                             record.metadata_, record.timestamp, record.visibility or "channel")
+        try:
+            publish_message_feed(str(workspace_id), original)
+        except Exception:
+            pass
         if assignment is not None:
-            updates.append(_snapshot(assignment.id, assignment.type, assignment.source, assignment.target,
-                                     assignment.payload, assignment.metadata, assignment.timestamp))
-        for snapshot in updates:
+            snapshot = _snapshot(assignment.id, assignment.type, assignment.source, assignment.target,
+                                 assignment.payload, assignment.metadata, assignment.timestamp)
             try:
-                cache.publish_event(f"ws:{workspace_id}:events",
-                                    _json.dumps(snapshot, default=str, separators=(",", ":")).encode())
+                publish_message_feed(str(workspace_id), snapshot, notices)
             except Exception:
                 pass
-        if assignment is not None:
-            _run_cloud_invocation(str(workspace_id), updates[-1])
+            _run_cloud_invocation(str(workspace_id), snapshot)
     finally:
         db.close()

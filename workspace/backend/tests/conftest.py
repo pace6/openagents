@@ -111,6 +111,21 @@ def inline_conversation_effects(monkeypatch):
     return real_submit
 
 
+@pytest.fixture
+def observed_appends(monkeypatch):
+    from app.infrastructure.postgres.conversations import PostgresMessages
+
+    append = PostgresMessages.append
+    appended = []
+
+    def record(self, message):
+        appended.append(message.id)
+        return append(self, message)
+
+    monkeypatch.setattr(PostgresMessages, "append", record)
+    return appended
+
+
 @pytest.fixture(autouse=True)
 def setup_database():
     """Create all tables before each test, drop after."""

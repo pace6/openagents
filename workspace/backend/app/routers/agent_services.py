@@ -124,10 +124,11 @@ def start_service_request(sid: str, body: RequestInput, network: str, background
     channel = db.execute(select(Channel).where(Channel.workspace_id == ctx.wid, Channel.name == name)).scalar_one()
     channel.service_id = service.id
     db.commit()
+    notices = []
     posted = _emit_event_blocking(Event(type="workspace.message.posted", source=source, target=f"channel/{name}",
         payload={"content": f"@{service.agent_name} {content}", "sender_email": email, "message_type": "chat"},
-        metadata={"sender_email": email}), ctx.workspace, db, token=ctx.workspace.password_hash)
+        metadata={"sender_email": email}), ctx.workspace, db, token=ctx.workspace.password_hash, notice_output=notices)
     if posted is None:
         raise HTTPException(502, "Request created but could not be delivered")
-    _after_message_hooks(background_tasks, ctx.wid, posted)
+    _after_message_hooks(background_tasks, ctx.wid, posted, notices)
     return success_response({"channel": name, "title": service.name})
