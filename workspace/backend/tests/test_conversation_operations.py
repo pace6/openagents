@@ -65,8 +65,7 @@ def test_take_inbox_rolls_back_if_it_cannot_return_the_page():
     operations.work.commit.assert_not_called()
 
 
-def test_mark_read_uses_the_monotonic_marker_write(db, workspace, monkeypatch):
-    monkeypatch.setattr("app.read_composition._effects.submit", lambda effect: effect())
+def test_mark_read_uses_the_monotonic_marker_write(db, workspace):
     wid = workspace["id"]
     person = "member@example.test"
     with conversation_reads(db, wid) as operations:

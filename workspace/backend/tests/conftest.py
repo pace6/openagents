@@ -102,6 +102,16 @@ SessionLocal.configure(bind=engine)
 
 
 @pytest.fixture(autouse=True)
+def inline_conversation_effects(monkeypatch):
+    """Keep background conversation effects within the current test's fixtures."""
+    from app.read_composition import _effects
+
+    real_submit = _effects.submit
+    monkeypatch.setattr(_effects, "submit", lambda effect: effect())
+    return real_submit
+
+
+@pytest.fixture(autouse=True)
 def setup_database():
     """Create all tables before each test, drop after."""
     Base.metadata.create_all(bind=engine)

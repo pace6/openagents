@@ -71,3 +71,17 @@ def test_read_only_work_does_not_commit():
         work.commit()
     session.commit.assert_not_called()
     schedule.assert_not_called()
+
+
+def test_read_only_confirmation_releases_its_locks_without_a_commit():
+    session, schedule = Mock(), Mock()
+    with open_read_scope(session, "space"):
+        work = PostgresUnitOfWork(schedule)
+        work.open()
+        work.release_read_locks()
+        work.commit()
+        work.open()
+        work.commit()
+    session.rollback.assert_called_once_with()
+    session.commit.assert_not_called()
+    schedule.assert_not_called()

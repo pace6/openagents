@@ -28,6 +28,7 @@ class ReadScope:
     head: Callable | None
     effects: list[Callable[[], None]] = field(default_factory=list)
     needs_commit: bool = False
+    release_on_read: bool = False
 
 
 _scope_state: ContextVar[ReadScope] = ContextVar("conversation_read_scope")
@@ -62,9 +63,13 @@ class PostgresUnitOfWork:
         state = _scope_state.get()
         state.effects.clear()
         state.needs_commit = False
+        state.release_on_read = False
 
     def write(self):
         _scope_state.get().needs_commit = True
+
+    def release_read_locks(self):
+        _scope_state.get().release_on_read = True
 
     def after_commit(self, effect):
         _scope_state.get().effects.append(effect)
@@ -80,6 +85,11 @@ class PostgresUnitOfWork:
                 state.effects.clear()
                 raise
             state.needs_commit = False
+        elif state.release_on_read:
+            # Confirmation can lock the anchor and discover there is nothing
+            # to save. Release that lock even if the caller keeps its session.
+            state.store.db.rollback()
+        state.release_on_read = False
         effects, state.effects = state.effects, []
         if effects:
             try:
@@ -91,6 +101,7 @@ class PostgresUnitOfWork:
         state = _scope_state.get()
         state.effects.clear()
         state.needs_commit = False
+        state.release_on_read = False
         state.store.db.rollback()
 
 
@@ -191,9 +202,11 @@ class PostgresAssistantNotes:
     def mark_delivered(self, room, note):
         store = _scope_state.get().store
         agent = store.authority.principal.agent_name
+        self.work.release_read_locks()
         return store.confirm_virtual_read(room, agent, note, after_commit=self.work.after_commit)
 
     def complete_read(self, room, agent, note):
+        self.work.release_read_locks()
         return _scope_state.get().store.confirm_virtual_read(
             room, agent, note, completed=True, after_commit=self.work.after_commit,
         )

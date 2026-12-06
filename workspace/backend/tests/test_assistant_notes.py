@@ -47,7 +47,6 @@ def scene(monkeypatch, db, workspace):
     wid = workspace["id"]
     clock = [1_790_000_000_000]
     fake = RedisRecords(clock)
-    monkeypatch.setattr("app.read_composition._effects.submit", lambda effect: effect())
     monkeypatch.setattr(virtual_rooms, "_redis", lambda: fake)
     monkeypatch.setattr(virtual_rooms, "now_ms", lambda: clock[0])
     monkeypatch.setattr(config, "WORKSPACE_SESSION_SECRET", "assistant-note-tests-only-secret")

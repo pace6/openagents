@@ -4,11 +4,14 @@ import asyncio
 from dataclasses import asdict, dataclass, field, replace
 from hashlib import sha256
 import json
+import logging
 import time
 from uuid import uuid4
 
 from fastapi import HTTPException
 from redis.exceptions import RedisError
+from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 
 from app import cache
 from app.channel_names import ASSISTANT_ROOM_PREFIX as PREFIX, is_assistant_room
@@ -19,6 +22,7 @@ LIFETIME_MS = 2 * 60 * 60 * 1000
 IDLE_MS = 10 * 60 * 1000
 CONTEXT_BEFORE = 19
 CONTEXT_AFTER = 10
+logger = logging.getLogger(__name__)
 
 
 def now_ms() -> int:
@@ -121,10 +125,17 @@ def touch_confirmed_read(workspace_id: str, name: str, bot: str, note_id: str) -
 
     # Use the same source lock as other room updates, and reload the Redis
     # record under it so a delayed touch cannot overwrite a newer post.
-    with SessionLocal() as db:
-        room, _ = EventStore(db, workspace_id, Service()).virtual_source(name, bot, lock=True)
-        if room is not None and room.note == note_id:
-            touch(workspace_id, room, read=True)
+    try:
+        with SessionLocal() as db:
+            if db.get_bind().dialect.name == "postgresql":
+                db.execute(text("SET LOCAL lock_timeout = '200ms'"))
+            room, _ = EventStore(db, workspace_id, Service()).virtual_source(name, bot, lock=True)
+            if room is not None and room.note == note_id:
+                touch(workspace_id, room, read=True)
+    except OperationalError as exc:
+        if "55P03" not in (getattr(exc.orig, "pgcode", None), getattr(exc.orig, "sqlstate", None)):
+            raise
+        logger.warning("Skipped assistant note read touch because its source lock timed out (workspace %s)", workspace_id)
 
 
 def finish_activity(db, workspace_id: str, room: VirtualRoom, post: dict | None = None, *,
