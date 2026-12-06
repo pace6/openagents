@@ -221,7 +221,7 @@ def seed_welcome_thread(db, workspace) -> bool:
     import time
     import uuid
 
-    from app.models import Channel, ChannelHumanMember, ChannelMember, EventRecord
+    from app.models import Channel, ChannelHumanMember, ChannelMember
 
     if not should_provision():
         return False
@@ -252,17 +252,18 @@ def seed_welcome_thread(db, workspace) -> bool:
     if workspace.creator_email:
         db.add(ChannelHumanMember(channel_id=channel.id, user_email=workspace.creator_email.strip().lower()))
 
-    # Persist the greeting directly (same shape as a pipeline-posted Yumi chat
-    # message). No SSE publish needed: the workspace was created milliseconds
-    # ago, nobody is subscribed yet — the first page load reads it from the DB.
-    db.add(EventRecord(
+    from app.business.conversations import Message
+    from app.services.message_staging import append_history
+
+    # The first page load reads the existing greeting from history.
+    append_history(db, Message(
         id=str(uuid.uuid4()),
         network_id=workspace.id,
         type="workspace.message.posted",
         source=f"openagents:{YUMI_AGENT_NAME}",
         target=f"channel/{channel.name}",
         payload={"content": WELCOME_GREETING, "message_type": "chat"},
-        metadata_={
+        metadata={
             "target_agents": ["__no_response__"],
             "suggestions": WELCOME_SUGGESTIONS,
             "onboarding": "agent_location",

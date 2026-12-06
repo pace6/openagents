@@ -5,10 +5,12 @@ from uuid import uuid4
 from fastapi import HTTPException
 from sqlalchemy import select
 
-from app.models import Channel, ChannelMember, CloudAgentConfig, EventRecord, WorkspaceMember
+from app.business.conversations import Message
+from app.models import Channel, ChannelMember, CloudAgentConfig, WorkspaceMember
 from app.services import virtual_rooms
 from app.access import role_at_least
 from app.services.event_store import EventStore, MessageIds, RowConsistency, Viewer
+from app.services.message_staging import append_assistant_note
 from app.services.room_agents import is_guest_agent
 from app.services.visibility import can_view_channel
 
@@ -86,12 +88,12 @@ def send(db, workspace, person, event_id, bot_name: str, note: str):
         "display_name": bot.display_name or bot_name, "delivered": False, "pending_until": room.expires,
     }
     row.metadata_ = {**meta, virtual_rooms.ASSISTANTS: entries}
-    event = EventRecord(
+    event = Message(
         id=room.note, network_id=workspace.id, type="workspace.message.posted", source=f"human:{email}",
         target=room.target, payload={"content": note, "message_type": "chat", "sender_email": email},
-        metadata_={"target_agents": [bot_name], "acting_for": email},
+        metadata={"target_agents": [bot_name], "acting_for": email},
         timestamp=room.created, visibility="channel",
     )
-    db.add(event)
+    append_assistant_note(db, event)
     db.commit()
     return event, row

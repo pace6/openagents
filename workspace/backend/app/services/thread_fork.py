@@ -96,18 +96,21 @@ def fork_channel(db: Session, source: Channel, owner_email: str, *, title: Optio
 
     records = EventStore(db, source.workspace_id, Service()).read_messages(EventChannel(source.name), Whole(Order.OLDEST))
     records = [r for r in records if _forkable(r)]
+    from app.business.conversations import Message
+    from app.services.message_staging import append_history
+
     id_map = {r.id: str(uuid.uuid4()) for r in records}
     for record in records:
         metadata = _remap_reply(record.metadata_, id_map)
         metadata["forked_from_event_id"] = record.id
-        db.add(EventRecord(
+        append_history(db, Message(
             id=id_map[record.id],
             network_id=record.network_id,
             type=record.type,
             source=record.source,
             target=f"channel/{fork.name}",
             payload=copy.deepcopy(record.payload),
-            metadata_=metadata,
+            metadata=metadata,
             timestamp=record.timestamp,
             visibility=record.visibility,
         ))

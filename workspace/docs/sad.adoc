@@ -301,6 +301,8 @@ A main use case is an actor's goal and why it matters. Its sub use cases are the
 |Person: react to a message |`react(person, message, reaction)` |`Messages.save++_++reaction`, `Delivery.deliver` (the agent that wrote the message, when a reaction is added)
 |===
 
+A message posted to the workspace address instead of a room or a person (the legacy broadcast) also goes through `post++_++message`, with the workspace as its destination. It keeps today's behaviour: its saved target and visibility, its receipt, and every agent's inbox reading it as a broadcast.
+
 *R4. Person: catch up on a room.* Why: know what was said since I last looked.
 
 [cols=",,",options="header",]

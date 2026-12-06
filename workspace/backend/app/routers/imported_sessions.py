@@ -39,6 +39,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
+from app.business.conversations import Message
 from app.database import get_db
 from app.models import Channel, ChannelHumanMember, ChannelMember, EventRecord, Node, NodeCommand, Workspace, WorkspaceMember
 from app.response import ResponseCode, json_response, success_response
@@ -113,23 +114,23 @@ def _fold_tool_notes(messages: List[ImportedMessage]) -> List[dict]:
     return out
 
 
-def _publish(workspace_id: str, record: EventRecord) -> None:
+def _publish(workspace_id: str, record: Message) -> None:
     try:
         from app import cache
         cache.publish_event(f"ws:{workspace_id}:events", json.dumps({
             "id": record.id, "type": record.type, "source": record.source, "target": record.target,
-            "payload": record.payload, "metadata": record.metadata_, "timestamp": record.timestamp,
+            "payload": record.payload, "metadata": record.metadata, "timestamp": record.timestamp,
         }, default=str, separators=(",", ":")).encode())
     except Exception:  # noqa: BLE001 — a missed live update; clients still poll
         pass
 
 
-def _event(workspace: Workspace, channel: Channel, source: str, payload: dict, ts: int) -> EventRecord:
-    return EventRecord(
+def _event(workspace: Workspace, channel: Channel, source: str, payload: dict, ts: int) -> Message:
+    return Message(
         id=str(uuid.uuid4()), network_id=workspace.id, type="workspace.message.posted",
         source=source, target=f"channel/{channel.name}", payload=payload,
         # History, not a request: no agent is addressed, none responds.
-        metadata_={"target_agents": ["__no_response__"], "imported": True},
+        metadata={"target_agents": ["__no_response__"], "imported": True},
         timestamp=ts, visibility="channel",
     )
 
@@ -137,6 +138,8 @@ def _event(workspace: Workspace, channel: Channel, source: str, payload: dict, t
 def _store(db: Session, workspace: Workspace, channel: Channel, owner: str, agent: Optional[str],
            tool: str, messages: List[dict], start_ts: int) -> int:
     """Insert the messages as history events; returns the next timestamp."""
+    from app.services.message_staging import append_history
+
     ts = start_ts
     for m in messages:
         human = m["role"] == "user"
@@ -151,7 +154,7 @@ def _store(db: Session, workspace: Workspace, channel: Channel, owner: str, agen
         if human:
             payload["sender_email"] = owner
         record = _event(workspace, channel, source, payload, ts)
-        db.add(record)
+        append_history(db, record)
         db.flush()
         _publish(str(workspace.id), record)
         ts += 1
@@ -293,12 +296,14 @@ def import_session(
         "content": intro, "message_type": "chat", "sender_type": "system", "sender_name": "System",
         "imported": {"tool": tool, "type": tool_type, "session_id": session_id, "complete": False},
     }, ts)
-    db.add(notice)
+    from app.services.message_staging import append_history
+
+    append_history(db, notice)
     db.flush()
     _publish(str(workspace.id), notice)
     db.execute(update(Channel).where(Channel.id == channel.id).values(last_event_at=ts))
     _store(db, workspace, channel, owner, agent, tool, _fold_tool_notes(body.messages), ts + 1)
     if body.final:
-        _mark_complete(db, notice)
+        _mark_complete(db, _notice(db, workspace, channel.name))
     db.commit()
     return success_response({"channel": channel.name, "title": channel.title})
