@@ -58,16 +58,16 @@ ROOM_ROUTING_EDGES = (
     ("app.services.yumi", "app.main"),
 )
 ADAPTER_ENTRY_OWNERS = {
-    ("deferred_routing", "app.mods.workspace_mod"): "Room routing, after pipeline extraction.",
+    ("deferred_routing", "app.mods.workspace_mod"): "#148 push 5: Move _route_with_llm and _routing_choice from workspace_mod into Room.",
     ("deferred_routing", "app.services.service_requests"): "Approval/Sharing slice.",
-    ("room_completion", "app.services.completion_routing"): "Room completion routing.",
+    ("room_completion", "app.services.completion_routing"): "#148 push 5: Move completion_targets and its Room routing helpers from completion_routing into Room.",
     ("room_messages", "app.infrastructure.postgres.task_progress"): "Tasks slice.",
-    ("room_messages", "app.mods.workspace_mod"): "Room routing, after pipeline extraction.",
+    ("room_messages", "app.mods.workspace_mod"): "#148 push 5: Move room posting's failure-report, mention, routing, notice, membership and task-position helpers from workspace_mod to the modules that own those rules.",
     ("room_messages", "app.services.review_handoff"): "Workflow slice.",
     ("room_messages", "app.services.service_requests"): "Approval/Sharing slice.",
     ("room_messages", "app.services.thread_agent_requests"): "Issues slice.",
     ("room_messages", "app.services.workflow"): "Workflow slice.",
-    ("task_progress", "app.mods.workspace_mod"): "Tasks slice, after pipeline extraction.",
+    ("task_progress", "app.mods.workspace_mod"): "#148 push 5: Move task progress's approval check, prompt, classifier, position and transition notification helpers from workspace_mod into the Kanban task code.",
 }
 ADAPTER_EDGE_EXCEPTIONS = {
     (f"app.infrastructure.postgres.{root}", first_import, edge): owner
