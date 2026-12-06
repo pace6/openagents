@@ -362,9 +362,7 @@ def send_event(
         defer_routing=body.type == "workspace.message.posted" and str(source).startswith("human:"),
     )
 
-    if event.type == "workspace.message.posted" and not event.target.startswith("channel/") and (
-        event.target.startswith(("human:", "openagents:")) or event.visibility == "direct"
-    ):
+    if event.type == "workspace.message.posted" and event.target.startswith(("human:", "openagents:")):
         return _post_http_direct_message(event, context, background_tasks, body.idempotency_key)
     if event.type == "workspace.message.posted":
         return _post_http_room_message(event, context, background_tasks, body.idempotency_key, preview_url)

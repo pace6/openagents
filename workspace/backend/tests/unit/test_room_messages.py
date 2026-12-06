@@ -6,10 +6,15 @@ import pytest
 from app.business.conversations import ApprovedTarget
 from app.business.room_approval import ApprovalCandidate, RoomApprovalFacts, RequestReviewer, plan_approval
 from app.business.room_messages import (
-    PreparedRoomPost, RecordedNotice, RoomChanges, RoomMessageReceipt, RoomMessages, RoutingAssignment,
+    PreparedRoomPost, RecordedNotice, RoomAddress, RoomChanges, RoomMessageReceipt, RoomMessages, RoomPostMessage,
+    RoutingAssignment,
 )
 from app.business.task_progress import TaskProgressState
-from tests.unit.test_direct_messages import MemoryMessages, MemoryWork, message
+from tests.unit.test_direct_messages import MemoryMessages, MemoryWork, message as direct_message
+
+
+def message(*, target="channel/room", **changes):
+    return RoomPostMessage(**vars(direct_message(target=RoomAddress(target), **changes)))
 
 
 class RoomPorts:

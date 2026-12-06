@@ -3,7 +3,7 @@ from dataclasses import replace
 
 import pytest
 
-from app.business.room_messages import RoomNotice
+from app.business.room_messages import RoomAddress, RoomNotice, RoomPostMessage, WorkspaceAddress
 from app.business.room_post_rules import ActiveRoomWorkflow, PostingRoom, RoomAgent, RoomPostingIdentity, RoomPostRules
 from tests.unit.test_direct_messages import message
 
@@ -57,7 +57,7 @@ class MemoryRoomFacts:
         self.trace.append(("authorize", email))
 
     def attach_reply(self, message, room):
-        self.trace.append(("citation", room.id))
+        self.trace.append(("citation", room.id if room else None))
 
     def service_target(self, message, room, email):
         return "writer"
@@ -114,9 +114,24 @@ def facts():
 
 
 def prepare(facts, source="human:alice@example.test", content="Review OAuth", **metadata):
-    event = message(source=source, target="channel/room", visibility="channel")
+    event = RoomPostMessage(**vars(message(source=source, target=RoomAddress("channel/room"), visibility="channel")))
     event = replace(event, payload={"content": content}, metadata=metadata)
     return asyncio.run(RoomPostRules(facts).prepare(event))
+
+
+def test_workspace_address_stamps_identity_without_room_routing(facts):
+    event = RoomPostMessage(**vars(message(target=WorkspaceAddress("core"), visibility="network",
+                                           payload={"content": "@writer review this"})))
+
+    plan = asyncio.run(RoomPostRules(facts).prepare(event))
+
+    assert plan.message.target == "core"
+    assert plan.message.visibility == "network"
+    assert plan.message.payload["sender_display_name"] == "Alice"
+    assert "target_agents" not in plan.message.metadata
+    assert not plan.changes.agents_to_join and not plan.changes.notices
+    assert not plan.check_archive and not plan.check_title and not plan.route_completion
+    assert facts.trace == ["read_agents", ("citation", None)]
 
 
 def test_first_human_post_routes_with_the_projected_title_and_active_state(facts):

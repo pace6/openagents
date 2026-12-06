@@ -5,7 +5,7 @@ from typing import Protocol
 
 from app.business.conversations import Message
 from app.business.direct_messages import NO_RESPONSE, PRIVATE_METADATA
-from app.business.room_messages import PreparedRoomPost, RoomChanges, RoomNotice
+from app.business.room_messages import PreparedRoomPost, RoomAddress, RoomChanges, RoomNotice, RoomPostMessage
 from app.business.room_routing import (
     TASK_CHANNEL_PREFIX,
     director_rule,
@@ -114,13 +114,13 @@ class RoomPostRules:
     def __init__(self, facts: RoomRoutingFacts):
         self.facts = facts
 
-    async def prepare(self, request: Message) -> PreparedRoomPost:
+    async def prepare(self, request: RoomPostMessage) -> PreparedRoomPost:
         message = replace(request, payload=dict(request.payload or {}),
                           metadata={key: value for key, value in (request.metadata or {}).items()
                                     if key not in PRIVATE_METADATA})
         payload, metadata = message.payload, message.metadata
         source = message.source
-        room_target = message.target.startswith("channel/")
+        room_target = isinstance(message.target, RoomAddress)
         person = source.startswith("human:")
         agent = source.startswith("openagents:")
         content = payload.get("content", "")

@@ -147,12 +147,23 @@ def test_http_post_and_receipt_retry_append_once(client, workspace, observed_app
     assert observed_appends == [first.json()["data"]["id"]]
 
 
-def test_workspace_broadcast_preserves_receipt_and_agent_inboxes(client, workspace, db):
+@pytest.mark.parametrize("visibility", ["network", "direct"])
+def test_workspace_broadcast_preserves_receipt_and_agent_inboxes(client, workspace, db, visibility, monkeypatch):
+    from app.business.room_messages import RoomMessages, WorkspaceAddress
+
+    addresses = []
+    post_message = RoomMessages.post_message
+
+    async def record_address(self, message, key=None):
+        addresses.append(message.target)
+        return await post_message(self, message, key)
+
+    monkeypatch.setattr(RoomMessages, "post_message", record_address)
     headers = {"X-Workspace-Token": workspace["token"]}
     assert client.post("/v1/join", headers=headers, json={
         "agent_name": "agent-beta", "token": workspace["token"], "network": workspace["id"],
     }).status_code == 200
-    body = message(workspace, source="human:sender", target="core", visibility="network", metadata={})
+    body = message(workspace, source="human:sender", target="core", visibility=visibility, metadata={})
     first = client.post("/v1/events", headers=headers, json=body)
     retry = client.post("/v1/events", headers=headers, json=body)
     conflict = client.post("/v1/events", headers=headers, json={**body, "payload": {"content": "Different"}})
@@ -163,7 +174,10 @@ def test_workspace_broadcast_preserves_receipt_and_agent_inboxes(client, workspa
     assert conflict.status_code == 409
     assert receipt["target"] == "core"
     assert "target_agents" not in receipt["metadata"]
-    assert db.get(EventRecord, receipt["id"]).visibility == "network"
+    stored = db.get(EventRecord, receipt["id"])
+    assert (stored.target, stored.visibility) == ("core", visibility)
+    assert addresses == ["core"] * 3
+    assert all(isinstance(address, WorkspaceAddress) for address in addresses)
     for name in ("agent-alpha", "agent-beta"):
         poll = client.get("/v1/events", params={
             "network": workspace["id"], "type": body["type"], "target_agents": name,
@@ -213,6 +227,33 @@ def test_cloud_response_appends_once(workspace, db, monkeypatch, observed_append
     snapshot, = snapshots
     assert observed_appends == [snapshot["id"]]
     assert db.get(EventRecord, snapshot["id"]).payload["content"] == "Answer from the cloud"
+
+
+def test_cloud_reply_to_workspace_address_preserves_direct_visibility(workspace, db, monkeypatch, observed_appends):
+    from app.business.room_messages import RoomMessages, WorkspaceAddress
+    from app.services import cloud_agent, push
+
+    post_message = RoomMessages.post_message
+
+    async def post_to_workspace(self, message, key=None):
+        assert isinstance(message.target, WorkspaceAddress)
+        return await post_message(self, message, key)
+
+    snapshots = []
+    monkeypatch.setattr(RoomMessages, "post_message", post_to_workspace)
+    monkeypatch.setattr(push, "fanout_for_event", lambda _, snapshot: snapshots.append(snapshot))
+    monkeypatch.setattr(cloud_agent._followup_executor, "submit", lambda *args: None)
+    asyncio.run(cloud_agent._post_response(
+        db, workspace["id"], "core", "agent-alpha", "Answer to a legacy trigger", depth=0,
+        trigger_source="system:legacy", in_reply_to="trigger",
+    ))
+
+    snapshot, = snapshots
+    assert observed_appends == [snapshot["id"]]
+    stored = db.get(EventRecord, snapshot["id"])
+    assert (stored.target, stored.visibility) == ("system:legacy", "direct")
+    assert stored.metadata_["in_reply_to"] == "trigger"
+    assert "target_agents" not in stored.metadata_
 
 
 @pytest.mark.parametrize("source", ["human:sender@example.test", "openagents:agent-alpha"])

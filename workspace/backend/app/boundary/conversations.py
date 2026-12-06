@@ -10,7 +10,9 @@ from app.business.conversations import ApprovedTarget, ConversationReadPort, Mes
 from app.business.deferred_routing import DeferredRoutingPort
 from app.business.direct_messages import DirectMessagePort, DirectMessageStaging
 from app.business.room_completion import RoomCompletionPort
-from app.business.room_messages import RecordedNotice, RoomMessagePort, RoomMessageStaging
+from app.business.room_messages import (
+    RecordedNotice, RoomAddress, RoomMessagePort, RoomMessageStaging, RoomPostMessage, WorkspaceAddress,
+)
 from app.business.task_progress import TaskProgressPort
 
 
@@ -44,6 +46,12 @@ def bind_message_staging(rooms: RoomMessageStaging, direct: DirectMessageStaging
     _staging = rooms, direct, direct_scope, schedule
 
 
+def _room_post(event) -> RoomPostMessage:
+    address = RoomAddress(event.target) if event.target.startswith("channel/") else WorkspaceAddress(event.target)
+    return RoomPostMessage(event.id, event.network, event.type, event.source, address,
+                           event.timestamp, event.payload, event.metadata, event.visibility)
+
+
 async def stage_produced_message(event, workspace, db, *, token=None, bearer=None, pinned=None, item=None,
                                  notices=None, stage_parent=None):
     from openagents.core.onm_mods import EventRejected, PipelineContext
@@ -56,11 +64,10 @@ async def stage_produced_message(event, workspace, db, *, token=None, bearer=Non
         event.network = str(workspace.id)
     elif await AuthMod().process(event, context) is None:
         raise EventRejected("auth", "rejected by guard")
-    message = Message(event.id, event.network, event.type, event.source, event.target,
-                      event.timestamp, event.payload, event.metadata, event.visibility)
     rooms, direct, direct_scope, schedule = _staging
-    if not event.target.startswith("channel/") and (event.target.startswith(("human:", "openagents:"))
-                                                    or event.visibility == "direct"):
+    if event.target.startswith(("human:", "openagents:")):
+        message = Message(event.id, event.network, event.type, event.source, event.target,
+                          event.timestamp, event.payload, event.metadata, event.visibility)
         with direct_scope(db, event.network, parent_owns_commit=True, schedule=schedule):
             posted = await direct.stage_message(message, item=item,
                                                 approved=pinned if isinstance(pinned, ApprovedTarget) else None)
@@ -68,7 +75,7 @@ async def stage_produced_message(event, workspace, db, *, token=None, bearer=Non
         _, room_scope = _room_posts
         with room_scope(db, event.network, parent_owns_commit=True, schedule=schedule, token=token, bearer=bearer,
                         collect_notices=notices is not None):
-            posted = await rooms.stage_message(message, pinned, stage_parent=stage_parent)
+            posted = await rooms.stage_message(_room_post(event), pinned, stage_parent=stage_parent)
     if notices is not None:
         notices.extend(posted.notices)
     saved = posted.message
@@ -105,6 +112,10 @@ async def post_direct_event(event, context, *, key=None, item=None, schedule=Non
 
 async def post_hosted_direct_reply(event, context, *, item=None):
     """Accept a reply authored by the server runtime on its existing session."""
+    if not event.target.startswith(("human:", "openagents:")):
+        if item:
+            event.metadata = {**event.metadata, "in_reply_to": item}
+        return await post_hosted_room_reply(event, context)
     operations, _, hosted_scope = _direct_posts
     effects = []
     result = await _invoke_direct_post(operations, hosted_scope, event, context, item=item,
@@ -139,8 +150,7 @@ async def post_room_event(event, context, *, key=None, item=None, schedule, runt
     if await AuthMod().process(event, context) is None:
         raise EventRejected("auth", "rejected by guard")
     operations, open_scope = _room_posts
-    message = Message(event.id, event.network, event.type, event.source, event.target,
-                      event.timestamp, event.payload, event.metadata, event.visibility)
+    message = _room_post(event)
     extra = context.extra
     key = str(key) if key else None
     with open_scope(extra["db"], event.network, schedule=schedule,

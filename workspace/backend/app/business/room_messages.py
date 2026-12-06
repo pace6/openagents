@@ -19,6 +19,19 @@ class RoomMessageRejected(ValueError):
     pass
 
 
+class RoomAddress(str):
+    """The event address of a room."""
+
+
+class WorkspaceAddress(str):
+    """The original event address of a workspace broadcast."""
+
+
+@dataclass(frozen=True)
+class RoomPostMessage(Message):
+    target: RoomAddress | WorkspaceAddress
+
+
 @dataclass(frozen=True)
 class RoomMessageReceipt:
     message: Message
@@ -80,7 +93,7 @@ PreparedDestination = RoutingAssignment | ApprovedTarget | RecordedNotice
 
 
 class RoomMessageStore(Protocol):
-    def receipt(self, message: Message, key: str, *, claim: bool) -> tuple[Message, Message | None]: ...
+    def receipt(self, message: RoomPostMessage, key: str, *, claim: bool) -> tuple[RoomPostMessage, Message | None]: ...
 
     def append(self, message: Message) -> AppendedMessage: ...
 
@@ -88,7 +101,7 @@ class RoomMessageStore(Protocol):
 
 
 class RoomPostPreparation(Protocol):
-    async def prepare(self, message: Message) -> PreparedRoomPost: ...
+    async def prepare(self, message: RoomPostMessage) -> PreparedRoomPost: ...
 
 
 class RoomPostContext(Protocol):
@@ -117,13 +130,13 @@ class RoomPostEffects(Protocol):
 
 
 class RoomMessagePort(Protocol):
-    async def post_message(self, message: Message, key: str | None = None) -> RoomPostResult: ...
+    async def post_message(self, message: RoomPostMessage, key: str | None = None) -> RoomPostResult: ...
 
-    async def answer(self, item: str, reply: Message, key: str | None = None) -> RoomPostResult: ...
+    async def answer(self, item: str, reply: RoomPostMessage, key: str | None = None) -> RoomPostResult: ...
 
 
 class RoomMessageStaging(Protocol):
-    async def stage_message(self, message: Message, prepared: PreparedDestination | None = None, *,
+    async def stage_message(self, message: RoomPostMessage, prepared: PreparedDestination | None = None, *,
                             stage_parent: Callable[[], None] | None = None) -> AppendedMessage: ...
 
 
@@ -136,14 +149,14 @@ class RoomMessages:
         self.context = context
         self.effects = effects
 
-    async def post_message(self, message: Message, key: str | None = None) -> RoomPostResult:
+    async def post_message(self, message: RoomPostMessage, key: str | None = None) -> RoomPostResult:
         return await self._post(message, key)
 
-    async def answer(self, item: str, reply: Message, key: str | None = None) -> RoomPostResult:
+    async def answer(self, item: str, reply: RoomPostMessage, key: str | None = None) -> RoomPostResult:
         reply = replace(reply, metadata={**(reply.metadata or {}), "in_reply_to": item})
         return await self._post(reply, key)
 
-    async def stage_message(self, message: Message, prepared: PreparedDestination | None = None, *,
+    async def stage_message(self, message: RoomPostMessage, prepared: PreparedDestination | None = None, *,
                             stage_parent: Callable[[], None] | None = None) -> AppendedMessage:
         """Post within the calling operation's unit of work."""
         if isinstance(prepared, RecordedNotice):
@@ -160,7 +173,7 @@ class RoomMessages:
             stage_parent()
         return await self._save(plan, approved=isinstance(prepared, ApprovedTarget))
 
-    async def _post(self, request: Message, key: str | None) -> RoomPostResult:
+    async def _post(self, request: RoomPostMessage, key: str | None) -> RoomPostResult:
         if key:
             if self.context.session_revoked(request):
                 raise RoomMessageRejected(SESSION_REVOKED)

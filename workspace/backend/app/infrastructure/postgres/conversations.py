@@ -179,7 +179,7 @@ def _message(row):
 
 def _event_row(message: Message, workspace_id, timestamp) -> EventRecord:
     return EventRecord(id=message.id, network_id=workspace_id, type=message.type,
-                       source=message.source, target=message.target, payload=message.payload,
+                       source=message.source, target=str(message.target), payload=message.payload,
                        metadata_=message.metadata, timestamp=timestamp, visibility=message.visibility)
 
 
