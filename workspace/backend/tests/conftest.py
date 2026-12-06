@@ -8,6 +8,7 @@ share committed state without sharing a connection or transaction.
 
 from concurrent.futures import Future, wait
 import os
+from shutil import copyfile
 from threading import Lock, Thread
 from time import monotonic
 from traceback import format_exception
@@ -62,6 +63,28 @@ def _rewrite_pg_to_sqlite(conn, cursor, statement, parameters, context, executem
         # SQLite has no UUID generator; Python-side default=_uuid handles INSERTs.
         statement = statement.replace("DEFAULT gen_random_uuid()", "")
     return statement, parameters
+
+
+def _test_sqlite_engine(path):
+    engine = create_engine(URL.create("sqlite", database=str(path)))
+    event.listen(engine, "connect", _set_sqlite_pragma)
+    event.listen(engine, "before_cursor_execute", _rewrite_pg_to_sqlite, retval=True)
+    return engine
+
+
+@pytest.fixture(scope="session")
+def sqlite_schema_template(tmp_path_factory, integration_app):
+    from app.database import Base
+
+    path = tmp_path_factory.mktemp("workspace-schema") / "workspace.sqlite"
+    engine = _test_sqlite_engine(path)
+    try:
+        # Keep the template in rollback-journal mode so its closed main file
+        # contains the whole schema. Only the per-test copies use WAL.
+        Base.metadata.create_all(bind=engine)
+    finally:
+        engine.dispose()
+    return path
 
 
 TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False)
@@ -121,18 +144,16 @@ def _wait_for_overdue_jobs():
 
 
 @pytest.fixture(autouse=True)
-def setup_database(tmp_path, monkeypatch, integration_app):
-    from app.database import Base, SessionLocal, get_db
+def setup_database(tmp_path, monkeypatch, integration_app, sqlite_schema_template):
+    from app.database import SessionLocal, get_db
 
     _wait_for_overdue_jobs()
 
     path = tmp_path / "workspace.sqlite"
-    engine = create_engine(URL.create("sqlite", database=str(path)))
-    event.listen(engine, "connect", _set_sqlite_pragma)
-    event.listen(engine, "before_cursor_execute", _rewrite_pg_to_sqlite, retval=True)
+    copyfile(sqlite_schema_template, path)
+    engine = _test_sqlite_engine(path)
     with engine.connect() as connection:
         assert connection.exec_driver_sql("PRAGMA journal_mode=WAL").scalar_one() == "wal"
-    Base.metadata.create_all(bind=engine)
 
     monkeypatch.setitem(integration_app.dependency_overrides, get_db, override_get_db)
     TestingSessionLocal.configure(bind=engine)
