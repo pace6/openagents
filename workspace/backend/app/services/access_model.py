@@ -576,6 +576,16 @@ def resource_for_agent(member: WorkspaceMember) -> Resource:
     return Resource("agent", member.agent_name, owner, None, obj=member)
 
 
+def service_resource(service):
+    return Resource("service", service.id, f"human:{service.owner_email}", None, obj=service)
+
+
+def can_use_service(db, wid, viewer, service):
+    member = db.get(WorkspaceMember, (str(wid), service.agent_name))
+    return bool(member and member.status != "removed" and member.owner_email == service.owner_email
+                and allowed(db, viewer, service_resource(service), "act", str(wid)))
+
+
 def _builtin_assistant_names(db: Session, workspace_id: str, principal: Principal) -> Set[str]:
     """Each signed-in member can use the server-managed assistant personally.
 

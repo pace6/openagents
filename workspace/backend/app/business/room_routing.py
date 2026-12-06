@@ -5,6 +5,15 @@ from typing import List, Optional
 
 
 TASK_CHANNEL_PREFIX = "task:"
+DEFAULT_TITLES = {"New Thread", "Session 1", None, ""}
+
+
+def title_from_message(room, content):
+    if room.title_manually_set or room.title not in DEFAULT_TITLES or not content or not content.strip():
+        return None
+    first_line = content.strip().split("\n")[0]
+    title = first_line[:60].rstrip()
+    return title + "..." if len(first_line) > 60 else title
 
 
 def extract_mentions(content: str, known_agents: List[str]) -> List[str]:

@@ -11,7 +11,7 @@ from app.models import AgentService, Channel, WorkspaceMember, WorkspaceMembersh
 from app.response import success_response
 from app.routers.sharing import _load, _person_only, _after_message_hooks
 from app.routers.network import _emit_event_blocking
-from app.services.access_model import Resource, allowed
+from app.services.access_model import can_use_service, service_resource
 from openagents.core.onm_events import Event
 
 router = APIRouter(prefix="/v1/services", tags=["Services"])
@@ -34,16 +34,6 @@ class ServiceInput(BaseModel):
 
 class RequestInput(BaseModel):
     content: str = Field(min_length=1, max_length=30000)
-
-
-def service_resource(service):
-    return Resource("service", service.id, f"human:{service.owner_email}", None, obj=service)
-
-
-def can_use_service(db, wid, viewer, service):
-    member = db.get(WorkspaceMember, (str(wid), service.agent_name))
-    return bool(member and member.status != "removed" and member.owner_email == service.owner_email
-                and allowed(db, viewer, service_resource(service), "act", str(wid)))
 
 
 def _get(db, wid, sid):

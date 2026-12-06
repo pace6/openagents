@@ -1,0 +1,278 @@
+"""Read room routing facts, then stage the chosen changes with the post."""
+
+import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from functools import partial
+
+from sqlalchemy import select
+
+from openagents.core.onm_mods import EventRejected, PipelineContext
+
+from app.business.conversations import Message
+from app.business.direct_messages import NO_RESPONSE
+from app.business.room_messages import RoomNotice
+from app.business.room_post_rules import ActiveRoomWorkflow, PostingRoom, RoomAgent, RoomPostingIdentity
+from app.config import config
+from app.infrastructure.postgres.conversations import _scope_state, open_read_scope
+from app.models import AgentService, Channel, ChannelMember, User, Workspace, WorkspaceMember
+from app.mods import workspace_mod as routing
+from app.services.access_model import can_use_service, resolve_principal
+from app.services.agent_sessions import validate_session
+from app.services.event_delivery import deliver_posted_snapshot, event_payload, notify_hosted_reply, publish_event_snapshot
+from app.services.guest_identity import is_guest_agent, is_guest_source
+from app.services.message_identity import human_sender_email
+from app.services.visibility import Viewer, can_view_channel, hidden_agent_names
+
+
+@dataclass(frozen=True)
+class RoomEntry:
+    token: str | None = None
+    bearer: str | None = None
+    runtime_sender: str | None = None
+    defer_routing: bool = False
+    route_explicit_mentions: bool = False
+
+
+_entry: ContextVar[RoomEntry] = ContextVar("room_post_entry")
+logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def open_room_post_scope(db, workspace_id, *, schedule, **entry_fields):
+    entry = RoomEntry(**entry_fields)
+    token = _entry.set(entry)
+    try:
+        with open_read_scope(db, workspace_id, schedule=schedule, runtime_sender=entry.runtime_sender):
+            yield
+    finally:
+        _entry.reset(token)
+
+
+def _database():
+    store = _scope_state.get().store
+    return store.db, store.db.get(Workspace, store.workspace_id)
+
+
+def _room_row(name):
+    store = _scope_state.get().store
+    return store.db.scalar(select(Channel).where(Channel.workspace_id == store.workspace_id, Channel.name == name))
+
+
+def _members():
+    store = _scope_state.get().store
+    return tuple(store.db.scalars(select(WorkspaceMember).where(WorkspaceMember.workspace_id == store.workspace_id)))
+
+
+def _prospective_person(message, identity):
+    if identity.email and not identity.guest and message.source.startswith("human:"):
+        return identity.email, message.payload.get("sender_display_name")
+
+
+class PostgresRoomPosting:
+    def session_revoked(self, message):
+        if not message.source.startswith("openagents:"):
+            return False
+        db, workspace = _database()
+        return validate_session(db, workspace.id, message.source.removeprefix("openagents:"),
+                                (message.metadata or {}).get("session_id")) == "session_revoked"
+
+    def allow_stale_session(self, message):
+        return _entry.get().runtime_sender == message.source
+
+    def reply_requester(self, message):
+        from app.services.thread_activity import reply_requester
+
+        db, workspace = _database()
+        return reply_requester(db, str(workspace.id), message.source, message.target, message.metadata)
+
+    def guest_agent(self, source):
+        db, workspace = _database()
+        return is_guest_agent(db.get(WorkspaceMember, (str(workspace.id), source.removeprefix("openagents:"))))
+
+    def guest_person(self, source):
+        return is_guest_source(source)
+
+    def failure_report(self, message):
+        return routing._is_failure_report(message)
+
+    def identity(self, message):
+        entry = _entry.get()
+        email = human_sender_email(message.payload, message.metadata) if message.source.startswith("human:") else None
+        name = ""
+        if email:
+            db, _ = _database()
+            name = (db.scalar(select(User.display_name).where(User.email == email)) or "").strip()
+        return RoomPostingIdentity(email, name, is_guest_source(message.source), bool(email or entry.bearer),
+                                   entry.defer_routing, entry.route_explicit_mentions)
+
+    def room(self, message):
+        from app.services.personal_assistant import is_personal_channel
+
+        name = message.target.removeprefix("channel/")
+        channel = _room_row(name)
+        if channel is None:
+            return None
+        db, _ = _database()
+        participants = tuple(RoomAgent(row.agent_name, None, None) for row in channel.participants or ())
+        return PostingRoom(str(channel.id), name, channel.status, channel.title, channel.title_manually_set,
+            channel.visibility, channel.owner_email, channel.director_email, channel.master_agent,
+            channel.response_mode, channel.orchestration_mode, channel.orchestration_instruction,
+            channel.service_id, participants, is_personal_channel(db, channel))
+
+    def agents(self):
+        return tuple(RoomAgent(row.agent_name, row.display_name, row.agent_type) for row in _members())
+
+    def check_private_room(self, message, room, email):
+        db, workspace = _database()
+        if not can_view_channel(db, str(workspace.id), Viewer(False, email), _room_row(room.name)):
+            raise EventRejected("workspace_mod", "private_thread")
+
+    def attach_reply(self, message, room):
+        from app.services.message_replies import attach_reply
+
+        db, workspace = _database()
+        attach_reply(message, db, workspace, room)
+
+    def service_target(self, message, room, email):
+        db, workspace = _database()
+        entry = _entry.get()
+        principal = resolve_principal(db, workspace, entry.token, f"Bearer {entry.bearer}" if entry.bearer else None)
+        viewer = Viewer(False, email) if principal.machine else principal
+        if viewer.email:
+            message.payload["sender_email"] = viewer.email
+        service = db.get(AgentService, room.service_id)
+        if not service or not can_use_service(db, str(workspace.id), viewer, service):
+            raise EventRejected("workspace_mod", "service_access_denied")
+        return service.agent_name
+
+    def allowed_agents(self, message, room, email, agents):
+        from app.services.thread_agent_requests import request_access
+
+        db, workspace = _database()
+        members = _members()
+        if not room:
+            hidden = hidden_agent_names(db, str(workspace.id), Viewer(False, email), members)
+            return [agent.agent_name for agent in agents if agent.agent_name not in hidden], []
+        channel = _room_row(room.name)
+        access = {member.agent_name: request_access(db, workspace.id, channel, member, email) for member in members}
+        mentions = routing._extract_mentions(message.payload.get("content", ""), list({p.agent_name for p in room.participants}))
+        denied = [name for name in mentions if access.get(name) == "no"]
+        return [agent.agent_name for agent in agents if access.get(agent.agent_name) in ("yes", "approval")], denied
+
+    def blocked_notice(self, room, agent):
+        from app.services.thread_agent_requests import blocked_notice_text
+
+        db, workspace = _database()
+        member = db.get(WorkspaceMember, (str(workspace.id), agent))
+        return RoomNotice(blocked_notice_text(db, workspace, _room_row(room.name), member), "agent_access_required")
+
+    def workflow(self, room):
+        from app.services.personal_assistant import is_yumi
+        from app.services.workflow import get_active_run
+
+        db, workspace = _database()
+        run = get_active_run(db, str(workspace.id), room.name)
+        if run is None:
+            return None
+        step = next((s for s in (run.snapshot or {}).get("steps", []) if s.get("id") == run.current_step), None)
+        assignee = (step or {}).get("assignee") or {}
+        agent = assignee.get("agent") if assignee.get("kind") == "agent" else None
+        return ActiveRoomWorkflow(None if is_yumi(db, workspace.id, agent) else agent)
+
+    def online(self, room):
+        db, workspace = _database()
+        return routing._online_participant_names(db, workspace, room)
+
+    def stopped(self, room):
+        db, workspace = _database()
+        return routing._agent_chat_stopped(db, workspace, room)
+
+    def review_handoff(self, message, room):
+        from app.services.review_handoff import reviewer_targets
+
+        db, workspace = _database()
+        if routing._human_request_has_assignee(db, workspace, room):
+            return reviewer_targets(db, workspace, _room_row(room.name), message)
+
+    def completion_enabled(self):
+        return config.COMPLETION_ROUTING_ENABLED
+
+    def legacy_router_enabled(self):
+        return bool(config.ROUTER_LLM_ENABLED and routing._get_router_api_key())
+
+    def addresses_people(self, message):
+        return routing._addresses_people_only(message)
+
+    async def director_targets(self, message, room, candidates, identity):
+        db, workspace = _database()
+        return await routing._non_director_targets(message, room, db, workspace, candidates,
+                                                   projected_person=_prospective_person(message, identity))
+
+    async def conversation_targets(self, message, room, candidates, identity, notices):
+        db, workspace = _database()
+        return await routing._conversation_targets(message, room, db, workspace, candidates, defer=identity.defer_routing,
+            projected_person=_prospective_person(message, identity),
+            on_blocked=lambda name: notices.append(self.blocked_notice(room, name)))
+
+    async def legacy_targets(self, message, room, identity, *, workflow):
+        db, workspace = _database()
+        return await routing._route_with_llm(room, message, db, workspace,
+                         workflow_instruction=room.orchestration_instruction if workflow else None,
+                         projected_person=_prospective_person(message, identity))
+
+    async def stage(self, post, append, after_commit):
+        from app.access import verify_workspace_access
+        from app.services.service_requests import gate_requests
+        from app.services.thread_collaboration import apply_instructions
+
+        db, workspace = _database()
+        message, changes = post.message, post.changes
+        room = _room_row(message.target.removeprefix("channel/"))
+        if room is not None:
+            if changes.unarchive:
+                room.status = "active"
+            for notice in changes.notices:
+                routing._post_system_notice(db, workspace, room.name, notice.text, notice.kind, message_id=message.id)
+            if changes.title is not None:
+                room.title = changes.title
+            if changes.posting_person:
+                routing._upsert_human_collaborator(workspace, message.payload, db, message.metadata)
+                routing._join_channel_as_human(room, message.payload, db, message.metadata)
+            members = {row.agent_name for row in room.participants or ()}
+            if changes.drop_no_response_member and NO_RESPONSE in members:
+                old = db.get(ChannelMember, (room.id, NO_RESPONSE))
+                if old:
+                    db.delete(old)
+            for agent in dict.fromkeys(changes.agents_to_join):
+                if agent != NO_RESPONSE and agent not in members:
+                    db.add(ChannelMember(channel_id=room.id, agent_name=agent))
+            db.flush()
+            if message.source.startswith("human:") and post.classify_task:
+                try:
+                    await routing._handle_task_thread_progress(message, room, message.payload.get("content", ""), db, workspace)
+                except Exception:
+                    logger.exception("Kanban task progress hook failed")
+
+        entry = _entry.get()
+        context = PipelineContext(network_id=str(workspace.id), agent_address=message.source, db=db,
+                                  workspace=workspace, token=entry.token, bearer_token=entry.bearer)
+
+        async def stage_card(card):
+            if not verify_workspace_access(workspace, workspace.password_hash, None, db=db, min_role="member"):
+                raise EventRejected("auth", "rejected by guard")
+            append(Message(card.id, str(workspace.id), card.type, card.source, card.target, card.timestamp,
+                           card.payload, card.metadata, card.visibility))
+
+        await gate_requests(message, context, stage_card=stage_card, after_commit=after_commit)
+        apply_instructions(message, context)
+        return message
+
+    def after_save(self, posted, plan):
+        message = posted.message
+        workspace_id, snapshot = message.network_id, event_payload(message)
+        if _entry.get().runtime_sender == message.source:
+            return (partial(notify_hosted_reply, workspace_id, snapshot),
+                    partial(publish_event_snapshot, workspace_id, snapshot, posted.notices, invalidate=False))
+        return (partial(deliver_posted_snapshot, workspace_id, snapshot, posted.notices),)

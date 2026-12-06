@@ -30,7 +30,9 @@ from app.business.room_routing import (
     fallback_targets as _fallback_targets,
     has_response_mode as _has_response_mode,
     named_agent_recipient as _named_agent_recipient,
+    title_from_message,
 )
+from app.config import config
 from app.services.agent_sessions import validate_session
 from app.services.event_store import (
     BeforeTime,
@@ -77,7 +79,7 @@ class WorkspaceMod(TransformMod):
             apply_instructions(event, context)
             return event
         # An authenticated routing-choice endpoint (one agent) or the deferred
-        # router (services/deferred_routing.py, its picks) supplies this in server
+        # router (its picks) supplies this in server
         # context, never in user-controlled event metadata. Keep approval gates.
         assigned = context.extra.get("routing_assignment_agents") or (
             [context.extra["routing_assignment_agent"]] if context.extra.get("routing_assignment_agent") else None)
@@ -1222,11 +1224,12 @@ def _routing_choice(event, candidates):
     return []
 
 
-async def _conversation_targets(event, channel, db, workspace, known_agents, defer=False):
+async def _conversation_targets(event, channel, db, workspace, known_agents, defer=False, *,
+                                projected_person=None, on_blocked=None):
     """None defers agent coordination; [] explicitly means no agent response.
 
     ``defer``: a person's send answers before the routing model is asked;
-    services/deferred_routing.py asks it after the commit and wakes the pick.
+    the deferred routing operation asks it after the commit and wakes the pick.
     """
     if not _has_response_mode(channel):
         return None
@@ -1289,7 +1292,10 @@ async def _conversation_targets(event, channel, db, workspace, known_agents, def
     if not candidates:
         from app.services.thread_agent_requests import blocked_notice
         for member in members:
-            blocked_notice(db, workspace, channel, member, message_id=event.id)
+            if on_blocked is None:
+                blocked_notice(db, workspace, channel, member, message_id=event.id)
+            else:
+                on_blocked(member.agent_name)
         return []
     if len(actual) == 1 and len(people) <= 1:
         return candidates  # Direct conversation, even if the agent is offline.
@@ -1298,7 +1304,12 @@ async def _conversation_targets(event, channel, db, workspace, known_agents, def
         WorkspaceCollaborator.workspace_id == workspace.id,
         WorkspaceCollaborator.email.in_(people),
     )).scalars().all()
-    human_names = [name for person in humans for name in (person.display_name, person.email)]
+    labels = {person.email: person.display_name for person in humans}
+    if projected_person is not None:
+        email, name = projected_person
+        if name or email not in labels:
+            labels[email] = name
+    human_names = [name for email, label in labels.items() for name in (label, email)]
     named = _named_agent_recipient(content, members, human_names)
     if named and named in candidates:
         event.metadata["routing_decision"] = "assign"
@@ -1316,6 +1327,7 @@ async def _conversation_targets(event, channel, db, workspace, known_agents, def
         channel, event, db, workspace,
         workflow_instruction=channel.orchestration_instruction if channel.orchestration_mode == "workflow" else None,
         allow_human_stop=True, allowed_agents=candidates,
+        **({"projected_person": projected_person} if projected_person else {}),
     )
     targets = [name for name in targets if name in candidates]
     if targets:
@@ -1396,6 +1408,7 @@ async def _off_loop(role, call):
 async def _route_with_llm(
     channel, new_event: Event, db, workspace, workflow_instruction: Optional[str] = None,
     allow_human_stop: bool = False, allowed_agents: Optional[List[str]] = None,
+    *, projected_person=None,
 ) -> List[str]:
     """Use a small LLM to decide which agent(s) should respond next.
 
@@ -1536,11 +1549,17 @@ async def _route_with_llm(
         from app.models import WorkspaceCollaborator
         from app.services.visibility import channel_participant_emails
         people_emails = channel_participant_emails(db, channel)
+        if projected_person is not None:
+            people_emails.add(projected_person[0])
         people = db.execute(select(WorkspaceCollaborator).where(
             WorkspaceCollaborator.workspace_id == workspace.id,
             WorkspaceCollaborator.email.in_(people_emails),
         )).scalars().all()
         labels = {p.email: p.display_name for p in people}
+        if projected_person is not None:
+            email, name = projected_person
+            if name or email not in labels:
+                labels[email] = name
         people_text = "; ".join(
             _prompt_inline(f"{labels.get(email) or email.split('@')[0]} ({email})")
             for email in sorted(people_emails)
@@ -1760,14 +1779,15 @@ def _classify_task_progress(task, latest_content: str, db, workspace) -> str:
     ``in_progress`` when no LLM is configured or on any error, so a failure
     never strands a card in the wrong column (the user can still drag it).
     """
-    from app.config import config
-
     if not (config.ROUTER_LLM_ENABLED and _get_router_api_key()):
         return "in_progress"
+    return _classify_task_prompt(_task_progress_prompt(task, latest_content, db, workspace), task.id)
 
+
+def _task_progress_prompt(task, latest_content, db, workspace, *, exclude_id=None):
     channel_target = f"channel/{task.channel_name}"
     recent = EventStore(db, workspace.id, Service()).read_messages(
-        ExactTarget(channel_target), Latest(6, Order.NEWEST_BY_TIME),
+        ExactTarget(channel_target), Latest(6, Order.NEWEST_BY_TIME), EventMatch(exclude_id=exclude_id),
     )
     recent.reverse()
 
@@ -1787,13 +1807,17 @@ def _classify_task_progress(task, latest_content: str, db, workspace) -> str:
         history_lines.append(f"[{label}] {text}")
     history = "\n".join(history_lines) if history_lines else "(no prior messages)"
 
-    prompt = _TASK_CLASSIFIER_PROMPT.format(
+    return _TASK_CLASSIFIER_PROMPT.format(
         title=task.title,
         description=(task.description or "(none)")[:1000],
         history=history,
         content=(latest_content or "")[:1000],
     )
 
+
+def _classify_task_prompt(prompt, task_id) -> str:
+    if not (config.ROUTER_LLM_ENABLED and _get_router_api_key()):
+        return "in_progress"
     try:
         client, provider = _get_llm_client()
         model = _get_router_model()
@@ -1810,7 +1834,7 @@ def _classify_task_progress(task, latest_content: str, db, workspace) -> str:
             )
             raw = _anthropic_text(resp).strip()
         result = raw.lower()
-        logger.info("Task classifier: %s (task=%s)", raw, task.id)
+        logger.info("Task classifier: %s (task=%s)", raw, task_id)
         if "need_input" in result:
             return "need_input"
         if "done" in result:
@@ -1821,7 +1845,7 @@ def _classify_task_progress(task, latest_content: str, db, workspace) -> str:
         return "in_progress"
 
 
-def _notify_task_transition(task, new_status: str, db, workspace) -> None:
+def _notify_task_transition(task, new_status: str, db, workspace, *, after_commit=None) -> None:
     """Notify when a card lands in Need Input or Done.
 
     Both states are things a person is waiting on away from the app — a card
@@ -1854,6 +1878,7 @@ def _notify_task_transition(task, new_status: str, db, workspace) -> None:
         priority=priority,
         channel_name=task.channel_name,
         reason=reason,
+        after_commit=after_commit,
     )
 
 
@@ -1919,9 +1944,6 @@ def _task_has_pending_approval(db, workspace, task) -> bool:
             ApprovalRequest.status == "pending",
         )
     ).first() is not None
-
-
-_DEFAULT_TITLES = {"New Thread", "Session 1", None, ""}
 
 
 def _stamp_sender_display_name(event, email: Optional[str], db) -> None:
@@ -2001,20 +2023,12 @@ def _join_channel_as_human(channel, payload: dict, db, metadata: dict | None = N
 def _auto_title_channel(channel, content: str, db) -> None:
     """Set channel title from message content if still using a default title
     that nobody chose: a title set by hand stays, whatever it reads."""
-    if channel.title_manually_set or channel.title not in _DEFAULT_TITLES:
-        return
-    if not content or not content.strip():
-        return
-    # Use first line, truncated to 60 chars
-    first_line = content.strip().split("\n")[0]
-    title = first_line[:60].rstrip()
-    if len(first_line) > 60:
-        title += "..."
-    channel.title = title
-    db.flush()
+    if (title := title_from_message(channel, content)) is not None:
+        channel.title = title
+        db.flush()
 
 
-async def _non_director_targets(event, channel, db, workspace, known_agents) -> List[str]:
+async def _non_director_targets(event, channel, db, workspace, known_agents, *, projected_person=None) -> List[str]:
     """Agents a non-director's unmentioned message asks for work, per the router.
 
     Only thread participants the sender may use are candidates. The router can
@@ -2037,6 +2051,7 @@ async def _non_director_targets(event, channel, db, workspace, known_agents) -> 
         channel, event, db, workspace,
         workflow_instruction=channel.orchestration_instruction if channel.orchestration_mode == "workflow" else None,
         allow_human_stop=True, allowed_agents=names,
+        **({"projected_person": projected_person} if projected_person else {}),
     )
     return [name for name in targets if name in names]
 
@@ -2203,7 +2218,7 @@ async def _handle_message_posted(event: Event, ctx: PipelineContext) -> Optional
 
     if channel is not None and channel.service_id and event.source.startswith("human:"):
         from app.models import AgentService
-        from app.routers.agent_services import can_use_service
+        from app.services.access_model import can_use_service
         from app.services.visibility import Viewer
         from app.services.access_model import resolve_principal
         bearer = ctx.extra.get("bearer_token")

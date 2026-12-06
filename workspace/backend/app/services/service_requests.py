@@ -11,7 +11,7 @@ from app.services.service_request_gate import (
 )
 
 
-async def gate_requests(event, context):
+async def gate_requests(event, context, *, stage_card=None, after_commit=None):
     targets = request_targets(event)
     if not targets:
         return event
@@ -54,7 +54,8 @@ async def gate_requests(event, context):
             append_message=context.extra.get("append_message"))
         await pipeline.process(card, card_context)
 
-    return await stage_requests(event, db, workspace, targets, gated, post_card)
+    return await stage_requests(event, db, workspace, targets, gated, stage_card or post_card,
+                                after_commit=after_commit)
 
 
 def release_request(db, workspace, approval, actor_label):
