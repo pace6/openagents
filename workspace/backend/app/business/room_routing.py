@@ -1,0 +1,167 @@
+"""Decisions shared by the Workspace room routes."""
+
+import re
+from typing import List, Optional
+
+
+TASK_CHANNEL_PREFIX = "task:"
+
+
+def extract_mentions(content: str, known_agents: List[str]) -> List[str]:
+    """Parse @agent-name mentions from message text, validated against known agents."""
+    if not content or not known_agents:
+        return []
+    # Match @word patterns (agent names are alphanumeric + hyphens)
+    raw_mentions = re.findall(r"@([\w-]+)", content)
+    # Only return mentions that match actual workspace members
+    known_set = set(known_agents)
+    return [m for m in raw_mentions if m in known_set]
+
+
+def extract_leading_mention(content: str, known_agents: List[str]) -> Optional[str]:
+    """Return the agent name if the message starts with @agent-name, else None."""
+    if not content or not known_agents:
+        return None
+    m = re.match(r"^\s*@([\w-]+)(?![\w@.+-])", content)
+    if m and m.group(1) in set(known_agents):
+        return m.group(1)
+    return None
+
+
+def fallback_targets(event, channel, mentions: List[str], online_names: set = None) -> List[str]:
+    """Determine target agents when LLM router is unavailable.
+
+    Priority: explicit @mentions → master (for human/member msgs) → online
+    participant → any participant. When ``online_names`` is provided, an online
+    participant is chosen over an offline one so messages aren't stranded on a
+    dead agent. An explicit @mention is always honored as-is (the user chose it).
+    """
+    if mentions:
+        return [mentions[0]]
+    if channel.master_agent:
+        if event.source.startswith("openagents:"):
+            sender = event.source[len("openagents:"):]
+            # Master's own messages: no self-trigger
+            if sender == channel.master_agent:
+                return []
+        return [channel.master_agent]
+    # No master — prefer an online participant, else the first participant.
+    participants = [p.agent_name for p in (channel.participants or [])]
+    if online_names:
+        online_first = [p for p in participants if p in online_names]
+        if online_first:
+            return [online_first[0]]
+    return [participants[0]] if participants else []
+
+
+def explicit_agent_targets(
+    event, content: str, known_agents: List[str], exclude: Optional[set] = None,
+) -> Optional[List[str]]:
+    """Deterministic targets for an AGENT message that addresses someone
+    explicitly; None when it doesn't (caller falls back to the router).
+
+    Two unambiguous forms are honored, so they never depend on the LLM
+    router's judgment (which has dropped an explicit "@yumi done" as "stop"
+    and woken agents that were merely referred to):
+      • metadata.explicit_targets — the sender declares exactly who it is
+        handing off to (the built-in assistant derives this from the
+        @mentions in its reply; an empty list means "nobody").
+      • a LEADING @mention ("@bob can you verify?") — the message opens by
+        addressing one agent.
+    Self-targets and unknown names are dropped. Names in ``exclude`` are
+    dropped too — but the message still counts as explicitly addressed, so
+    an agent addressing only an excluded name wakes nobody rather than
+    falling through to the router.
+    """
+    source = event.source or ""
+    if not source.startswith("openagents:"):
+        return None
+    sender = source[len("openagents:"):]
+    excluded = exclude or set()
+    declared = (event.metadata or {}).get("explicit_targets")
+    if isinstance(declared, list):
+        known = set(known_agents)
+        return [
+            t for t in declared
+            if isinstance(t, str) and t in known and t != sender and t not in excluded
+        ]
+    lead = extract_leading_mention(content, known_agents)
+    if lead and lead != sender:
+        return [] if lead in excluded else [lead]
+    return None
+
+
+def explicit_human_mentions(content, known_agents):
+    # Code examples and email addresses are not agent mention tags.
+    text = re.sub(r"```[\s\S]*?```|`[^`]*`", "", content)
+    if not known_agents:
+        return []
+    # CJK text need not put spaces around mentions. Match known handles while
+    # keeping ASCII email addresses and longer handles out of the match.
+    handles = "|".join(re.escape(name) for name in sorted(known_agents, key=len, reverse=True))
+    names = re.findall(rf"(?<![a-zA-Z0-9_@.+-])@({handles})(?![a-zA-Z0-9_@+-]|\.[a-zA-Z0-9_])", text)
+    return list(dict.fromkeys(names))
+
+
+def named_agent_recipient(content, members, human_names=()):
+    """Recognize direct salutations, not incidental references to an agent.
+
+    Full names tolerate spaces in place of hyphens/underscores. A shared alias
+    (including a human's name) is ambiguous and must not bypass the router.
+    """
+    def normalize(name):
+        return re.sub(r"[\s_-]+", " ", name.strip()).casefold()
+
+    aliases = {}
+    for member in members:
+        for name in (member.agent_name, member.display_name):
+            if name:
+                aliases.setdefault(normalize(name), set()).add(member.agent_name)
+    for name in human_names:
+        if name:
+            aliases.setdefault(normalize(name), set()).add(None)
+    matches = set()
+    for alias, owners in aliases.items():
+        pattern = r"[\s_-]+".join(re.escape(part) for part in alias.split())
+        greeting = rf"^\s*(?:hey|hi|hello)\s+{pattern}(?=\s|[,!:?，：！]|$)"
+        addressed = rf"^\s*{pattern}(?=\s*[,!:?，：！]|$)"
+        if re.search(greeting, content, re.IGNORECASE) or re.search(addressed, content, re.IGNORECASE):
+            matches.update(owners)
+    return next(iter(matches)) if len(matches) == 1 and None not in matches else None
+
+
+def has_response_mode(channel) -> bool:
+    # Direct chats and dedicated job streams keep their existing execution semantics.
+    return not channel.name.startswith(("dm:", "routine:", "routines:", "task:"))
+
+
+def director_rule(event, channel, mentions: List[str], sender_email: Optional[str]) -> Optional[str]:
+    """v1.1 M5 — information vs execution in a directed shared thread.
+
+    One person directs a shared thread (``Channel.director_email``). When a
+    DIFFERENT person speaks there:
+      • without an @mention → ``"informational"``: the caller asks the router
+        whether the message still requests work from a participant (an answer
+        to the agent's question, a follow-up). Only a concrete recipient is
+        woken, flagged as non-director; otherwise it stays information for
+        the record and wakes nobody;
+      • with an explicit @mention → still a request to that agent, but flagged
+        so the agent can weigh it against the director's instructions
+        (returns ``"non_director"``).
+    Returns None whenever the rule does not apply: agent/system senders,
+    threads without a director, the director themself, a sender we cannot
+    identify (legacy token-only clients), Kanban task threads, routine queues
+    and DMs. Agent-to-agent routing is untouched.
+    """
+    if not (event.source or "").startswith("human:") or channel is None:
+        return None
+    director = (getattr(channel, "director_email", None) or "").strip().lower()
+    if not director:
+        return None
+    name = channel.name or ""
+    if name.startswith(TASK_CHANNEL_PREFIX) or name.startswith("routines:") or name.startswith("dm:"):
+        return None
+    sender = (sender_email or "").strip().lower()
+    if not sender or sender == director:
+        return None
+    return "non_director" if mentions else "informational"

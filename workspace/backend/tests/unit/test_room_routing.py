@@ -1,0 +1,63 @@
+from types import SimpleNamespace as Record
+
+from app.business.room_routing import (
+    director_rule,
+    explicit_agent_targets,
+    explicit_human_mentions,
+    extract_leading_mention,
+    extract_mentions,
+    fallback_targets,
+    has_response_mode,
+    named_agent_recipient,
+)
+
+
+def test_room_mentions_keep_order_and_reject_email_addresses():
+    known = ["worker", "reviewer"]
+    assert extract_mentions("@worker @stranger @reviewer", known) == known
+    assert extract_leading_mention("  @worker please check", known) == "worker"
+    assert extract_leading_mention("@worker@example.test", known) is None
+    assert explicit_human_mentions("`@reviewer` @worker@example.test 你好@reviewer @worker", known) == [
+        "reviewer", "worker",
+    ]
+
+
+def test_agent_targets_distinguish_unspecified_and_explicitly_silent():
+    message = Record(source="openagents:worker", metadata={})
+    known = ["worker", "reviewer", "personal"]
+    assert explicit_agent_targets(message, "I finished.", known) is None
+    assert explicit_agent_targets(message, "@personal please verify", known, {"personal"}) == []
+    assert explicit_agent_targets(message, "@reviewer please verify", known) == ["reviewer"]
+    message.metadata["explicit_targets"] = ["reviewer", "worker", "unknown"]
+    assert explicit_agent_targets(message, "", known) == ["reviewer"]
+
+
+def test_room_fallback_keeps_the_primary_agent_and_online_order_rules():
+    room = Record(master_agent="worker", participants=[Record(agent_name="worker"), Record(agent_name="reviewer")])
+    person = Record(source="human:alice@example.test")
+    worker = Record(source="openagents:worker")
+    assert fallback_targets(person, room, ["reviewer"], {"worker"}) == ["reviewer"]
+    assert fallback_targets(person, room, [], {"reviewer"}) == ["worker"]
+    assert fallback_targets(worker, room, [], {"reviewer"}) == []
+    room.master_agent = None
+    assert fallback_targets(person, room, [], {"reviewer"}) == ["reviewer"]
+    assert fallback_targets(person, room, [], set()) == ["worker"]
+
+
+def test_named_recipient_requires_an_unambiguous_salutation():
+    members = [Record(agent_name="code-reviewer", display_name="Casey")]
+    assert named_agent_recipient("Code reviewer, please check this.", members) == "code-reviewer"
+    assert named_agent_recipient("I asked Casey about it yesterday.", members) is None
+    assert named_agent_recipient("Hi Casey, please check.", members, ["Casey"]) is None
+
+
+def test_directors_and_job_rooms_keep_their_existing_routing_rules():
+    person = Record(source="human:alice@example.test")
+    room = Record(name="shared", director_email="owner@example.test")
+    assert has_response_mode(room)
+    assert director_rule(person, room, [], "alice@example.test") == "informational"
+    assert director_rule(person, room, ["reviewer"], "alice@example.test") == "non_director"
+    assert director_rule(person, room, [], "owner@example.test") is None
+    room.name = "task:42"
+    assert not has_response_mode(room)
+    assert director_rule(person, room, ["reviewer"], "alice@example.test") is None

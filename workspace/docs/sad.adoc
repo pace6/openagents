@@ -321,7 +321,7 @@ A main use case is an actor's goal and why it matters. Its sub use cases are the
 |Agent: answer the item that addressed it |`answer(agent, item, reply, key)` (Inbox) |`Messages.append`, `Delivery.deliver` (agents it mentions), `Notifications.notify`
 |===
 
-`answer` records which item the reply answers. It does not limit the number of answers: an agent may answer an item in several messages, and every agent the item addressed may answer it. Its key makes a retry of the same answer safe (`Messages.append`, 1.4).
+`answer` records which item the reply answers. It does not limit the number of answers: an agent may answer an item in several messages, and every agent the item addressed may answer it. Its key makes a retry of the same answer safe (`Messages.append`, 1.4). Choosing the next agent after an answer (completion routing) and moving a Kanban task on an assigned agent's post each run after the commit of the post that caused them, as their own operation in their own unit of work. The answer's response is a receipt of what the answer committed; the next agent or the person's choice arrives later as an update of the reply.
 
 An operation that appears in several tables with different driven ports (`post++_++message`, `send++_++message`, `answer`) is one operation. It calls the ports that its message needs: a room message, a DM to a person, a DM to an agent, an answer on an issue, an answer to an assistant note. Boundary does not choose a variant. A DM that one agent sends to another starts no bot that Workspace runs. A connector agent finds it when it reads its inbox, until the loop guard quiets two agents that keep messaging each other with no person in between.
 
