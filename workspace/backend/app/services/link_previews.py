@@ -257,7 +257,7 @@ def _cached_preview(url: str) -> dict | None:
 
 
 def _finish(workspace_id: str, event_id: str, preview: dict | None) -> None:
-    from app.routers.events import _invalidate_poll_cache
+    from app.services.event_delivery import invalidate_poll_cache
 
     with SessionLocal() as db:
         record = EventStore(db, workspace_id, Service()).get_events(
@@ -273,7 +273,7 @@ def _finish(workspace_id: str, event_id: str, preview: dict | None) -> None:
                  "target": record.target, "payload": record.payload, "metadata": metadata,
                  "timestamp": record.timestamp, "visibility": record.visibility or "channel"}
         db.commit()
-    _invalidate_poll_cache(workspace_id, event["type"])
+    invalidate_poll_cache(workspace_id, event["type"])
     cache.publish_event(f"ws:{workspace_id}:events", json.dumps(event, default=str).encode())
 
 

@@ -6,13 +6,21 @@ from dataclasses import replace
 import pytest
 
 from app.business.conversations import AppendedMessage, Message
-from app.business.direct_messages import DirectMessageRejected, DirectMessages
+from app.business.direct_messages import (
+    PRIVATE_METADATA,
+    DeliveryConflict,
+    DirectMessageReceipt,
+    DirectMessageRejected,
+    DirectMessages,
+)
 
 
 class MemoryWork:
     def __init__(self):
         self.saved = {}
         self.writes = {}
+        self.claims = {}
+        self.receipts = {}
         self.pending_effects = []
         self.committed_effects = []
         self.fail_commit = False
@@ -25,12 +33,14 @@ class MemoryWork:
         if self.fail_commit:
             raise RuntimeError("commit failed")
         self.saved.update(self.writes)
+        self.receipts.update(self.claims)
         self.committed_effects.extend(self.pending_effects)
         self.commits += 1
         self.rollback()
 
     def rollback(self):
         self.writes.clear()
+        self.claims.clear()
         self.pending_effects.clear()
 
     def after_commit(self, effect):
@@ -45,6 +55,7 @@ class MemoryWork:
 class MemoryMessages:
     def __init__(self, work):
         self.work = work
+        self.receipt_reads = []
 
     def append(self, message):
         assert message.id not in self.work.saved
@@ -55,30 +66,49 @@ class MemoryMessages:
         return self.work.saved.get(message_id)
 
     def receipt(self, message, key, *, claim):
+        self.receipt_reads.append(claim)
         identity = f"{message.network_id}/{message.source}/{key}"
-        return replace(message, id=identity), self.get(identity)
+        fingerprint = (message.type, message.target, dict(message.payload or {}),
+                       dict(message.metadata or {}), message.visibility)
+        existing = self.get(identity)
+        if existing is not None and self.work.receipts[identity] != fingerprint:
+            raise DeliveryConflict("delivery key already used for another message")
+        if claim and existing is None:
+            self.work.claims[identity] = fingerprint
+        return replace(message, id=identity), existing
 
 
 class MemoryContext:
     def __init__(self):
         self.quiet = False
+        self.runtime_sender = None
+        self.revoked = False
+        self.is_guest_agent = False
+        self.is_guest_person = False
+        self.name = ""
+        self.approval_card = None
+
+    def hosted_sender(self, message):
+        return self.runtime_sender == message.source
 
     def session_revoked(self, message):
-        return False
+        return self.revoked
 
     def guest_agent(self, source):
-        return False
+        return self.is_guest_agent
 
     def guest_person(self, source):
-        return False
+        return self.is_guest_person
 
     def display_name(self, message):
-        return ""
+        return self.name
 
     def quiet_agent_pair(self, source, target):
         return self.quiet
 
-    async def gate(self, message, stage_card):
+    async def gate(self, message, stage_card, after_commit):
+        if self.approval_card:
+            stage_card(self.approval_card)
         return message
 
 
@@ -95,6 +125,12 @@ class MemoryEffects:
         assert self.work.saved[posted.message.id] == posted.message
         self.calls.append(("deliver", posted.message))
 
+    def notification_effect(self, message):
+        return lambda: self.notify(message)
+
+    def delivery_effect(self, posted):
+        return lambda: self.deliver(posted)
+
 
 @pytest.fixture
 def ports():
@@ -102,9 +138,9 @@ def ports():
     return work, MemoryMessages(work), MemoryContext(), MemoryEffects(work)
 
 
-def operations(ports, *, hosted=False):
+def operations(ports):
     work, messages, context, effects = ports
-    return DirectMessages(work, messages, context, effects, effects, hosted=hosted)
+    return DirectMessages(work, messages, context, effects, effects)
 
 
 def message(**changes):
@@ -117,7 +153,7 @@ def message(**changes):
 @pytest.mark.parametrize("visibility", ["direct", "channel"])
 def test_send_preserves_visibility_and_delivers_only_after_commit(ports, visibility):
     work, _, _, effects = ports
-    saved = asyncio.run(operations(ports).send_message(message(visibility=visibility)))
+    saved = asyncio.run(operations(ports).send_message(message(visibility=visibility))).message
 
     assert work.saved[saved.id].visibility == visibility
     assert saved.metadata["target_agents"] == ["__no_response__"]
@@ -135,7 +171,7 @@ def test_send_cites_the_stored_reverse_dm(ports):
     reply = asyncio.run(operations(ports).send_message(message(
         payload={"content": "Reply", "reply_to": "original"},
         metadata={"reply_to": {"content": "Forged text"}},
-    )))
+    ))).message
     assert reply.metadata["in_reply_to"] == "original"
     assert reply.metadata["reply_to"] == {
         "message_id": "original", "sender_name": "Bob", "sender_address": original.source,
@@ -163,9 +199,10 @@ def test_send_refuses_a_citation_from_another_dm(ports):
 def test_answer_records_the_item_and_preserves_the_dm_wake_rule(ports, hosted, quiet, expected_targets):
     work, _, context, effects = ports
     context.quiet = quiet
-    answer = asyncio.run(operations(ports, hosted=hosted).answer(
-        "request", message(source="openagents:sender", target="openagents:peer"),
-    ))
+    request = message(source="openagents:sender", target="openagents:peer")
+    if hosted:
+        context.runtime_sender = request.source
+    answer = asyncio.run(operations(ports).answer("request", request)).message
 
     assert answer.visibility == "direct"
     assert answer.metadata["in_reply_to"] == "request"
@@ -187,9 +224,9 @@ def test_retry_returns_the_saved_receipt_and_does_not_schedule_again(ports, answ
         return (posts.answer("request", request, key="retry") if answer
                 else posts.send_message(request, key="retry"))
 
-    first = asyncio.run(post("first-attempt"))
+    first = asyncio.run(post("first-attempt")).message
     retry = asyncio.run(post("second-attempt"))
-    assert retry == first
+    assert retry == DirectMessageReceipt(first)
     assert work.commits == 1
     assert list(work.saved.values()) == [first]
     work.run_effects()
@@ -205,3 +242,113 @@ def test_failed_commit_leaves_no_answer_or_effect(ports):
     work.run_effects()
     assert work.saved == work.writes == {}
     assert work.pending_effects == effects.calls == []
+
+
+def test_revoked_keyed_session_is_rejected_before_receipt_lookup(ports):
+    work, messages, context, _ = ports
+    posts = operations(ports)
+    request = message(source="openagents:sender")
+    asyncio.run(posts.send_message(request, key="retry"))
+    messages.receipt_reads.clear()
+    context.revoked = True
+
+    with pytest.raises(DirectMessageRejected, match="session_revoked"):
+        asyncio.run(posts.send_message(request, key="retry"))
+
+    assert messages.receipt_reads == []
+    assert work.commits == 1
+
+
+def test_revoked_unkeyed_connector_is_rejected(ports):
+    work, _, context, _ = ports
+    context.revoked = True
+
+    with pytest.raises(DirectMessageRejected, match="session_revoked"):
+        asyncio.run(operations(ports).send_message(message(source="openagents:sender")))
+
+    assert work.commits == 0
+    assert work.saved == work.writes == {}
+    assert not work.committed_effects
+
+
+def test_unkeyed_hosted_reply_is_saved_despite_stale_session_marker(ports):
+    work, _, context, _ = ports
+    context.revoked = True
+    context.runtime_sender = "openagents:sender"
+    request = message(source=context.runtime_sender)
+
+    posted = asyncio.run(operations(ports).answer("request", request)).message
+
+    assert work.saved[request.id] == posted
+    assert posted.metadata["session_error"] == "session_revoked"
+
+
+def test_reusing_a_key_for_a_different_dm_conflicts(ports):
+    work, _, _, effects = ports
+    posts = operations(ports)
+    first = asyncio.run(posts.send_message(message(), key="retry")).message
+
+    with pytest.raises(DeliveryConflict):
+        asyncio.run(posts.send_message(message(payload={"content": "Changed"}), key="retry"))
+
+    assert work.commits == 1
+    assert list(work.saved.values()) == [first]
+    work.run_effects()
+    assert effects.calls == [("notify", first), ("deliver", first)]
+
+
+@pytest.mark.parametrize("fail_commit", [False, True])
+def test_approval_card_and_dm_share_one_commit(ports, fail_commit):
+    work, _, context, _ = ports
+    work.fail_commit = fail_commit
+    context.approval_card = message(id="approval", payload={"message_type": "approval"})
+    request = operations(ports).send_message(message())
+
+    if fail_commit:
+        with pytest.raises(RuntimeError, match="commit failed"):
+            asyncio.run(request)
+        assert work.saved == work.writes == {}
+        assert not work.committed_effects
+    else:
+        posted = asyncio.run(request).message
+        assert work.commits == 1
+        assert work.saved == {"approval": context.approval_card, posted.id: posted}
+
+
+def test_client_controlled_private_metadata_is_stripped(ports):
+    metadata = dict.fromkeys(PRIVATE_METADATA, "forged") | {"parent_event_id": "kept"}
+    posted = asyncio.run(operations(ports).send_message(message(metadata=metadata))).message
+
+    assert not set(PRIVATE_METADATA) & posted.metadata.keys()
+    assert posted.metadata["parent_event_id"] == "kept"
+
+
+@pytest.mark.parametrize("source, kind, extra, guest_agent, guest_person, targets", [
+    ("openagents:sender", "chat", {}, True, False, ["__no_response__"]),
+    ("human:alice@example.test", "chat", {"share_hold": True}, False, True, ["__no_response__"]),
+    ("openagents:sender", "error", {}, False, False, ["__no_response__"]),
+    ("openagents:sender", "chat", {"status_kind": "failed"}, False, False, ["__no_response__"]),
+    *[("openagents:sender", kind, {}, False, False, None)
+      for kind in ("thinking", "status", "todos", "approval", "artifact")],
+])
+def test_dm_that_should_not_wake_peer(ports, source, kind, extra, guest_agent, guest_person, targets):
+    _, _, context, _ = ports
+    context.is_guest_agent = guest_agent
+    context.is_guest_person = guest_person
+    request = message(source=source, target="openagents:peer", metadata=extra,
+                      payload={"message_type": kind})
+
+    posted = asyncio.run(operations(ports).send_message(request)).message
+
+    assert posted.metadata.get("target_agents") == targets
+
+
+def test_persons_dm_targets_the_agent_and_stamps_the_persons_display_name(ports):
+    _, _, context, _ = ports
+    context.name = "Alice Example"
+    request = message(target="openagents:peer", payload={"content": "Hello", "sender_display_name": "Spoofed"})
+
+    posted = asyncio.run(operations(ports).send_message(request)).message
+
+    assert posted.metadata["target_agents"] == ["peer"]
+    assert posted.payload["sender_display_name"] == "Alice Example"

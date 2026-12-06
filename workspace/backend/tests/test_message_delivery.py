@@ -232,19 +232,21 @@ def test_connector_dm_uses_driving_port_and_only_answers_a_completion(
     client, workspace, monkeypatch, status, operation,
 ):
     from app.boundary import conversations
+    from app.business.conversations import AppendedMessage
 
     calls = []
 
     class DirectPostPort:
         async def send_message(self, message, key):
             calls.append(("send_message", None, message, key))
-            return replace(message, id="from-port", timestamp=999)
+            return AppendedMessage(replace(message, id="from-port", timestamp=999), ())
 
         async def answer(self, item, reply, key):
             calls.append(("answer", item, reply, key))
-            return replace(reply, id="from-port", timestamp=999)
+            return AppendedMessage(replace(reply, id="from-port", timestamp=999), ())
 
-    monkeypatch.setattr(conversations, "_direct_posts", (DirectPostPort(), DirectPostPort()))
+    _, http_scope, hosted_scope = conversations._direct_posts
+    monkeypatch.setattr(conversations, "_direct_posts", (DirectPostPort(), http_scope, hosted_scope))
     parent = str(uuid.uuid4())
     metadata = {"in_reply_to": parent}
     if status:

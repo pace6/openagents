@@ -1,3 +1,4 @@
+from concurrent.futures import Future
 from threading import Event
 
 import pytest
@@ -8,7 +9,7 @@ from app.services import cloud_agent, hosted_agents
 
 
 @pytest.fixture(scope="module", autouse=True)
-def unavailable_database_between_tests():
+def unavailable_database_between_tests(integration_app):
     def check():
         with SessionLocal() as db, pytest.raises(RuntimeError, match="No test database is bound"):
             db.connection()
@@ -93,3 +94,20 @@ def test_reports_timeout_while_worker_holds_connection(inline_conversation_effec
         assert error.__notes__ == [f"Workspace background job: cloud follow-up ({fail.__qualname__})"]
     finally:
         release.set()
+
+
+def test_reports_failure_after_a_background_job_timed_out(monkeypatch):
+    from tests import conftest
+
+    future = Future()
+    future.set_exception(ValueError("termination failed after timeout"))
+    overdue = {future: ("hosted agent termination", "late_worker")}
+    monkeypatch.setattr(conftest, "_overdue_jobs", overdue)
+
+    with pytest.warns(pytest.PytestWarning, match="previous test") as warnings:
+        conftest._wait_for_overdue_jobs()
+
+    report = str(warnings[0].message)
+    assert "ValueError: termination failed after timeout" in report
+    assert "hosted agent termination (late_worker)" in report
+    assert overdue == {}

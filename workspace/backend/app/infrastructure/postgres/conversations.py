@@ -8,13 +8,14 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 
 from sqlalchemy import event, update
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, SessionTransaction
 
 from app.business.conversations import (
     AppendedMessage, AssistantHistory, GuestHistory, HistorySelection, Message, Page,
     Poll, RoomHistory, SnapshotHistory, UnknownHistoryCursor,
 )
 from app.business.direct_messages import DeliveryConflict
+from app.infrastructure.direct_message_effects import DirectPostEffects
 from app.models import Channel as ChannelRecord, EventRecord
 from app.services import read_state
 from app.services.event_store import (
@@ -34,16 +35,21 @@ class ReadScope:
     needs_commit: bool = False
     release_on_read: bool = False
     schedule: Callable | None = None
+    direct_effects: DirectPostEffects | None = None
+    runtime_sender: str | None = None
+    reply_savepoint: SessionTransaction | None = None
 
 
 _scope_state: ContextVar[ReadScope] = ContextVar("conversation_read_scope")
 
 
 @contextmanager
-def open_read_scope(session: Session, workspace_id, *, viewer=None, as_agent=False, head=None, schedule=None):
+def open_read_scope(session: Session, workspace_id, *, viewer=None, as_agent=False, head=None, schedule=None,
+                    direct_effects=None, runtime_sender=None):
     authority = (Service() if viewer is None else
                  Agent(viewer) if as_agent or viewer.kind == "agent" else Viewer(viewer))
-    token = _scope_state.set(ReadScope(EventStore(session, str(workspace_id), authority), head, schedule=schedule))
+    token = _scope_state.set(ReadScope(EventStore(session, str(workspace_id), authority), head, schedule=schedule,
+                                       direct_effects=direct_effects, runtime_sender=runtime_sender))
     try:
         yield
     finally:
@@ -91,6 +97,9 @@ class PostgresUnitOfWork:
         state.effects.clear()
         state.needs_commit = False
         state.release_on_read = False
+        if state.runtime_sender is not None:
+            # Generated media can already be staged in the runtime's session.
+            state.reply_savepoint = state.store.db.begin_nested()
 
     def write(self):
         _scope_state.get().needs_commit = True
@@ -122,6 +131,7 @@ class PostgresUnitOfWork:
             # to save. Release that lock even if the caller keeps its session.
             state.store.db.rollback()
         state.release_on_read = False
+        state.reply_savepoint = None
         effects, state.effects = state.effects, []
         _schedule_effects(state.schedule or self.schedule, effects)
 
@@ -130,7 +140,12 @@ class PostgresUnitOfWork:
         state.effects.clear()
         state.needs_commit = False
         state.release_on_read = False
-        state.store.db.rollback()
+        db = state.store.db
+        if state.reply_savepoint is not None and db.get_nested_transaction() is state.reply_savepoint:
+            state.reply_savepoint.rollback()
+        else:
+            db.rollback()
+        state.reply_savepoint = None
 
 
 def _message(row):

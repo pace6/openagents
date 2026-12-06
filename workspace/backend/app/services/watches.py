@@ -186,7 +186,7 @@ async def _emit_wake(
     so a multi-second LLM call never blocks timer firing.
     """
     from app.pipeline_factory import pipeline
-    from app.routers.events import _invalidate_poll_cache
+    from app.services.event_delivery import invalidate_poll_cache
     from app.services import cloud_agent
     from openagents.core.onm_events import Event
     from openagents.core.onm_mods import EventRejected, PipelineContext
@@ -243,7 +243,7 @@ async def _emit_wake(
         "timestamp": event.timestamp,
     }
     try:
-        _invalidate_poll_cache(str(workspace.id), event.type)
+        invalidate_poll_cache(str(workspace.id), event.type)
     except Exception:
         pass
     try:

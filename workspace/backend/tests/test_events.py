@@ -418,7 +418,7 @@ class TestPollCacheKeyConsistency:
         """Filters without exclude_message_types must hash exactly like the
         enumerated invalidation patterns, or agents keep getting stale
         cached-empty responses after new events are posted."""
-        from app.routers.events import _poll_cache_keys_for, _poll_filter_hash
+        from app.services.event_delivery import poll_cache_keys_for as _poll_cache_keys_for, poll_filter_hash as _poll_filter_hash
 
         ws = "ws-cache-test"
         invalidated = {k for pair in _poll_cache_keys_for(ws, "workspace.message.posted") for k in pair}
@@ -439,7 +439,7 @@ class TestPollCacheKeyConsistency:
     def test_exclude_param_changes_hash(self):
         """Polls that do use exclude_message_types must get their own key —
         sharing the plain filter's key would poison its cached results."""
-        from app.routers.events import _poll_filter_hash
+        from app.services.event_delivery import poll_filter_hash as _poll_filter_hash
 
         ws = "ws-cache-test"
         plain = _poll_filter_hash(ws, "", "general", "workspace.message", "", "desc", 50)

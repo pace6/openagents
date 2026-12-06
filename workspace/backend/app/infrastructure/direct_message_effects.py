@@ -1,38 +1,21 @@
-"""Run the existing HTTP and hosted delivery sequences after a direct post."""
+"""Bind the commit-scoped effects that belong to a message entry path."""
 
-import asyncio
+from collections.abc import Callable
+from dataclasses import dataclass
+from functools import partial
 
-from starlette.background import BackgroundTasks
+from app.business.conversations import AppendedMessage, Message
+from app.services.event_delivery import event_payload
 
-from app.boundary.conversations import event_payload
 
+@dataclass(frozen=True)
+class DirectPostEffects:
+    notify_snapshot: Callable[..., None]
+    publish_snapshot: Callable[..., None]
 
-class HttpDirectMessageEffects:
-    def notify(self, message):
-        from app.routers.events import _notify_posted_people
+    def notification_effect(self, message: Message) -> Callable[[], None]:
+        return partial(self.notify_snapshot, message.network_id, event_payload(message))
 
-        _notify_posted_people(message.network_id, event_payload(message))
-
-    def deliver(self, posted):
-        from app.routers.events import _publish_event_snapshot, _schedule_event_fanout, _schedule_message_followups
-
+    def delivery_effect(self, posted: AppendedMessage) -> Callable[[], None]:
         message = posted.message
-        snapshot = event_payload(message)
-        _publish_event_snapshot(message.network_id, snapshot, posted.notices)
-        tasks = BackgroundTasks()
-        _schedule_event_fanout(tasks, message.network_id, snapshot)
-        _schedule_message_followups(tasks, message.network_id, snapshot)
-        asyncio.run(tasks())
-
-
-class HostedDirectMessageEffects:
-    def notify(self, message):
-        from app.services.cloud_agent import _notify_cloud_reply
-
-        _notify_cloud_reply(message.network_id, event_payload(message))
-
-    def deliver(self, posted):
-        from app.services.cloud_agent import _deliver_cloud_reply
-
-        message = posted.message
-        asyncio.run(_deliver_cloud_reply(message.network_id, event_payload(message)))
+        return partial(self.publish_snapshot, message.network_id, event_payload(message), posted.notices)

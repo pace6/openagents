@@ -179,9 +179,8 @@ def ingest_external_message(
     mirrors what ``POST /v1/events`` does after the pipeline: commit, poll-
     cache invalidation, Redis publish, cloud-agent + workflow hooks.
     """
-    from app.boundary.conversations import publish_message_feed
     from app.pipeline_factory import pipeline
-    from app.routers.events import _invalidate_poll_cache
+    from app.services.event_delivery import invalidate_poll_cache, publish_message_feed
     from openagents.core.onm_events import Event
     from openagents.core.onm_mods import EventRejected, PipelineContext
 
@@ -246,7 +245,7 @@ def ingest_external_message(
             "timestamp": event.timestamp,
         }
         try:
-            _invalidate_poll_cache(str(workspace.id), event.type)
+            invalidate_poll_cache(str(workspace.id), event.type)
         except Exception:
             pass
         try:

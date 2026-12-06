@@ -10,34 +10,38 @@ from concurrent.futures import Future, wait
 import os
 from threading import Lock, Thread
 from time import monotonic
+from traceback import format_exception
 from types import SimpleNamespace
 import uuid
+import warnings
 
 import pytest
-from fastapi.testclient import TestClient
 from sqlalchemy import URL, create_engine, event, text
 from sqlalchemy.orm import sessionmaker
-
-# Same SQLite shims the dev server installs (JSONB/UUID compilation, UTC-aware
-# datetimes). The suite used to register its own partial copy, so tests ran
-# against a SQLite that behaved differently from the one developers run.
-from app import database  # noqa: E402
-from app.database import Base, SessionLocal, get_db, install_sqlite_compat  # noqa: E402
-
-install_sqlite_compat()
 
 
 def _refuse_database_connection():
     raise RuntimeError("No test database is bound to SessionLocal")
 
 
-_inactive_database = create_engine("sqlite://", creator=_refuse_database_connection)
-database.engine = _inactive_database
-SessionLocal.configure(bind=_inactive_database)
-_overdue_jobs = set()
+_inactive_database = None
+_overdue_jobs = {}
 
-# Now import the app (which loads models)
-from app.main import app  # noqa: E402
+
+@pytest.fixture(scope="session")
+def integration_app():
+    from app import database
+
+    # Use the SQLite shims installed by the dev server for the test engine.
+    global _inactive_database
+    _inactive_database = create_engine("sqlite://", creator=_refuse_database_connection)
+    database.install_sqlite_compat()
+    database.engine = _inactive_database
+    database.SessionLocal.configure(bind=_inactive_database)
+
+    from app.main import app
+
+    return app
 
 
 def _set_sqlite_pragma(dbapi_conn, connection_record):
@@ -64,7 +68,9 @@ TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False)
 
 
 @pytest.fixture(scope="module")
-def postgres_scratch():
+def postgres_scratch(integration_app):
+    from app.database import Base
+
     uri = os.getenv("OPENAGENTS_TEST_POSTGRES_SCRATCH_URL")
     if not uri:
         pytest.skip("set OPENAGENTS_TEST_POSTGRES_SCRATCH_URL to run PostgreSQL checks")
@@ -93,12 +99,32 @@ def override_get_db():
         db.close()
 
 
-@pytest.fixture(autouse=True)
-def setup_database(tmp_path, monkeypatch):
-    _, still_running = wait(_overdue_jobs, timeout=15)
+def _background_errors(jobs):
+    failures = []
+    for future, (label, name) in jobs:
+        if not future.cancelled() and (error := future.exception()) is not None:
+            error.add_note(f"Workspace background job: {label} ({name})")
+            failures.append(error)
+    return BaseExceptionGroup("Workspace background work failed", failures) if failures else None
+
+
+def _wait_for_overdue_jobs():
+    completed, still_running = wait(_overdue_jobs, timeout=15)
+    errors = _background_errors((future, _overdue_jobs.pop(future)) for future in completed)
+    if errors is not None:
+        warnings.warn(pytest.PytestWarning(
+            "The previous test's timed-out background work failed during the grace period:\n"
+            + "".join(format_exception(errors)),
+        ), stacklevel=2)
     if still_running:
         pytest.exit("The previous test still has background work running", returncode=1)
-    _overdue_jobs.clear()
+
+
+@pytest.fixture(autouse=True)
+def setup_database(tmp_path, monkeypatch, integration_app):
+    from app.database import Base, SessionLocal, get_db
+
+    _wait_for_overdue_jobs()
 
     path = tmp_path / "workspace.sqlite"
     engine = create_engine(URL.create("sqlite", database=str(path)))
@@ -108,7 +134,7 @@ def setup_database(tmp_path, monkeypatch):
         assert connection.exec_driver_sql("PRAGMA journal_mode=WAL").scalar_one() == "wal"
     Base.metadata.create_all(bind=engine)
 
-    monkeypatch.setitem(app.dependency_overrides, get_db, override_get_db)
+    monkeypatch.setitem(integration_app.dependency_overrides, get_db, override_get_db)
     TestingSessionLocal.configure(bind=engine)
     SessionLocal.configure(bind=engine)
     try:
@@ -195,16 +221,12 @@ def drain_workspace_executors(setup_database, monkeypatch):
         with lock:
             overdue_labels = sorted({submitted[future][0] for future in overdue})
             completed = {future: name for future, name in submitted.items() if future.done()}
-            _overdue_jobs.update(future for future in submitted if not future.done())
+            _overdue_jobs.update((future, name) for future, name in submitted.items() if not future.done())
             for future in completed:
                 del submitted[future]
+                _overdue_jobs.pop(future, None)
 
-        failures = []
-        for future, (label, name) in completed.items():
-            if not future.cancelled() and (error := future.exception()) is not None:
-                error.add_note(f"Workspace background job: {label} ({name})")
-                failures.append(error)
-        errors = BaseExceptionGroup("Workspace background work failed", failures) if failures else None
+        errors = _background_errors(completed.items())
         if overdue:
             raise pytest.fail.Exception(
                 f"Workspace background work exceeded {timeout} seconds: {', '.join(overdue_labels)}",
@@ -242,9 +264,11 @@ def observed_appends(monkeypatch):
 
 
 @pytest.fixture
-def client():
+def client(integration_app):
     """FastAPI test client."""
-    return TestClient(app)
+    from fastapi.testclient import TestClient
+
+    return TestClient(integration_app)
 
 
 @pytest.fixture

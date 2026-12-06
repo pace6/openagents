@@ -92,7 +92,7 @@ async def deliver(db, workspace, event, *, only_if_unanswered=False):
 
 def post_from_connector(db, workspace, body, token, authorization, background_tasks):
     from app.mods.auth import AuthMod
-    from app.mods.workspace_mod import _validate_session
+    from app.services.agent_sessions import validate_session
     from app.response import success_response
     from app.services.access_model import agent_name_from_source
     from app.services.message_attachments import payload_without_credentials
@@ -113,7 +113,7 @@ def post_from_connector(db, workspace, body, token, authorization, background_ta
                               token=token, bearer_token=bearer)
     if asyncio.run(AuthMod().process(event, context)) is None:
         raise HTTPException(401, "Invalid workspace credentials")
-    if _validate_session(db, workspace.id, name, event.metadata.get("session_id")):
+    if validate_session(db, workspace.id, name, event.metadata.get("session_id")):
         raise HTTPException(401, "session_revoked: another client is now running as this agent")
     if body.idempotency_key:
         try:

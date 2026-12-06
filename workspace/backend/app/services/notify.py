@@ -68,6 +68,7 @@ def notify(
     recipient_email: str | None = None,
     kind: str | None = None,
     action_ref: str | None = None,
+    after_commit=None,
 ) -> NotificationRecord:
     """File an inbox notification and (unless `push=False`) send it.
 
@@ -117,12 +118,10 @@ def notify(
         "recipient_email": record.recipient_email or "",
         "sender_email": _sender_email_from_source(source) or "",
     }
-    sa_event.listen(
-        db,
-        "after_commit",
-        lambda _session: _dispatch(snapshot),
-        once=True,
-    )
+    if after_commit is None:
+        sa_event.listen(db, "after_commit", lambda _session: _dispatch(snapshot), once=True)
+    else:
+        after_commit(lambda: _dispatch(snapshot))
     return record
 
 

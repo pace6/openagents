@@ -895,9 +895,8 @@ def _after_message_hooks(background_tasks: BackgroundTasks, workspace_id: str, r
         "timestamp": result.timestamp,
     }
     try:
-        from app.boundary.conversations import publish_message_feed
-        from app.routers.events import _invalidate_poll_cache
-        _invalidate_poll_cache(workspace_id, result.type)
+        from app.services.event_delivery import invalidate_poll_cache, publish_message_feed
+        invalidate_poll_cache(workspace_id, result.type)
         if notices:
             background_tasks.add_task(publish_message_feed, workspace_id, snapshot, notices)
         else:

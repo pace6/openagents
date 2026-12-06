@@ -14,7 +14,7 @@ THREAD_KIND = "thread_agent_request"
 ISSUE_KIND = "issue_agent_request"
 
 
-async def gate_requests(event, context, *, stage_card=None):
+async def gate_requests(event, context, *, stage_card=None, after_commit=None):
     if event.type != "workspace.message.posted" or (event.payload or {}).get("message_type", "chat") != "chat":
         return event
     db, workspace = context.extra["db"], context.extra["workspace"]
@@ -97,7 +97,7 @@ async def gate_requests(event, context, *, stage_card=None):
         notify(db, str(workspace.id), source="system:approval", title=request.action,
             message=f"Approval from {reviewer} is required before {member.display_name or member.agent_name} starts this request.",
             priority="high", channel_name=channel, reason=REASON_APPROVAL,
-            recipient_email=reviewer, kind="approval", action_ref=request.id)
+            recipient_email=reviewer, kind="approval", action_ref=request.id, after_commit=after_commit)
         targets = [target for target in targets if target != member.agent_name]
     event.metadata["target_agents"] = targets or ["__no_response__"]
     return event

@@ -1,8 +1,7 @@
 """Send a private message or answer an item in a direct conversation."""
 
 from collections.abc import Callable
-from dataclasses import replace
-from functools import partial
+from dataclasses import dataclass, replace
 from typing import Protocol
 
 from app.business.conversations import AppendedMessage, Message, UnitOfWork
@@ -53,6 +52,14 @@ class DeliveryConflict(ValueError):
     pass
 
 
+@dataclass(frozen=True)
+class DirectMessageReceipt:
+    message: Message
+
+
+DirectPostResult = AppendedMessage | DirectMessageReceipt
+
+
 class DirectMessageStore(Protocol):
     def append(self, message: Message) -> AppendedMessage: ...
 
@@ -62,6 +69,8 @@ class DirectMessageStore(Protocol):
 
 
 class DirectMessageContext(Protocol):
+    def hosted_sender(self, message: Message) -> bool: ...
+
     def session_revoked(self, message: Message) -> bool: ...
 
     def guest_agent(self, source: str) -> bool: ...
@@ -72,37 +81,37 @@ class DirectMessageContext(Protocol):
 
     def quiet_agent_pair(self, source: str, target: str) -> bool: ...
 
-    async def gate(self, message: Message, stage_card: Callable[[Message], AppendedMessage]) -> Message: ...
+    async def gate(self, message: Message, stage_card: Callable[[Message], AppendedMessage],
+                   after_commit: Callable[[Callable[[], None]], None]) -> Message: ...
 
 
 class DirectDelivery(Protocol):
-    def deliver(self, posted: AppendedMessage) -> None: ...
+    def delivery_effect(self, posted: AppendedMessage) -> Callable[[], None]: ...
 
 
 class DirectNotifications(Protocol):
-    def notify(self, message: Message) -> None: ...
+    def notification_effect(self, message: Message) -> Callable[[], None]: ...
 
 
 class DirectMessagePort(Protocol):
-    async def send_message(self, message: Message, key: str | None = None) -> Message: ...
+    async def send_message(self, message: Message, key: str | None = None) -> DirectPostResult: ...
 
-    async def answer(self, item: str, reply: Message, key: str | None = None) -> Message: ...
+    async def answer(self, item: str, reply: Message, key: str | None = None) -> DirectPostResult: ...
 
 
 class DirectMessages:
     def __init__(self, work: UnitOfWork, messages: DirectMessageStore, context: DirectMessageContext,
-                 delivery: DirectDelivery, notifications: DirectNotifications, *, hosted: bool = False):
+                 delivery: DirectDelivery, notifications: DirectNotifications):
         self.work = work
         self.messages = messages
         self.context = context
         self.delivery = delivery
         self.notifications = notifications
-        self.hosted = hosted
 
-    async def send_message(self, message: Message, key: str | None = None) -> Message:
+    async def send_message(self, message: Message, key: str | None = None) -> DirectPostResult:
         return await self._post(message, key)
 
-    async def answer(self, item: str, reply: Message, key: str | None = None) -> Message:
+    async def answer(self, item: str, reply: Message, key: str | None = None) -> DirectPostResult:
         return await self._post(replace(reply, metadata={**(reply.metadata or {}), "in_reply_to": item}), key)
 
     async def _post(self, message, key):
@@ -117,23 +126,24 @@ class DirectMessages:
                     message, existing = self.messages.receipt(message, key, claim=True)
                 if existing is not None:
                     self.work.rollback()
-                    return existing
+                    return DirectMessageReceipt(existing)
 
-            message = self._prepare(message)
-            message = await self.context.gate(message, self.messages.append)
+            hosted_sender = self.context.hosted_sender(message)
+            message = self._prepare(message, hosted_sender=hosted_sender)
+            message = await self.context.gate(message, self.messages.append, self.work.after_commit)
             posted = self.messages.append(message)
-            if not self.hosted and (message.metadata or {}).get("session_error") == "session_revoked":
+            if not hosted_sender and (message.metadata or {}).get("session_error") == "session_revoked":
                 raise DirectMessageRejected(SESSION_REVOKED)
-            if self.hosted or not posted.message.source.startswith("openagents:"):
-                self.work.after_commit(partial(self.notifications.notify, posted.message))
-            self.work.after_commit(partial(self.delivery.deliver, posted))
+            if hosted_sender or not posted.message.source.startswith("openagents:"):
+                self.work.after_commit(self.notifications.notification_effect(posted.message))
+            self.work.after_commit(self.delivery.delivery_effect(posted))
             self.work.commit()
-            return posted.message
+            return posted
         except Exception:
             self.work.rollback()
             raise
 
-    def _prepare(self, message):
+    def _prepare(self, message, *, hosted_sender):
         metadata = {k: v for k, v in (message.metadata or {}).items() if k not in PRIVATE_METADATA}
         message = replace(message, metadata=metadata)
         payload = message.payload or {}
@@ -141,7 +151,7 @@ class DirectMessages:
         source, target = message.source, message.target
         agent = source.startswith("openagents:")
 
-        if self.hosted and target.startswith("openagents:"):
+        if hosted_sender and target.startswith("openagents:"):
             metadata["target_agents"] = [NO_RESPONSE]
         if agent and self.context.session_revoked(message):
             metadata["session_error"] = "session_revoked"

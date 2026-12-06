@@ -24,7 +24,7 @@ from copy import deepcopy
 
 from sqlalchemy import select
 
-from app.boundary.conversations import publish_message_feed
+from app.services.event_delivery import publish_message_feed
 from app.database import SessionLocal
 from app.models import Channel, Workspace
 from app.services.event_store import EventStore, MessageIds, RowConsistency, Service
@@ -51,7 +51,7 @@ def route_deferred(workspace_id: str, event_id: str) -> None:
 def _route(workspace_id: str, event_id: str) -> None:
     from app.mods.workspace_mod import _route_with_llm, _routing_choice
     from app.pipeline_factory import pipeline
-    from app.routers.events import _invalidate_poll_cache
+    from app.services.event_delivery import invalidate_poll_cache
     from app.services.cloud_agent import _run_cloud_invocation
     from openagents.core.onm_mods import EventRejected, PipelineContext
 
@@ -132,7 +132,7 @@ def _route(workspace_id: str, event_id: str) -> None:
         db.commit()
         logger.info("deferred_routing: %s -> %s", event_id, targets or metadata.get("routing_decision"))
 
-        _invalidate_poll_cache(str(workspace_id), record.type)
+        invalidate_poll_cache(str(workspace_id), record.type)
         original = _snapshot(record.id, record.type, record.source, record.target, record.payload,
                              record.metadata_, record.timestamp, record.visibility or "channel")
         try:

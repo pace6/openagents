@@ -10,13 +10,24 @@ from app.models import User, Workspace, WorkspaceMember
 
 
 class PostgresDirectMessageContext:
+    def hosted_sender(self, message):
+        # Only the server runtime entry can vouch for this sender. An HTTP
+        # event may claim the same address or metadata without being its run.
+        return _scope_state.get().runtime_sender == message.source
+
+    def notification_effect(self, message):
+        return _scope_state.get().direct_effects.notification_effect(message)
+
+    def delivery_effect(self, posted):
+        return _scope_state.get().direct_effects.delivery_effect(posted)
+
     def session_revoked(self, message):
-        from app.mods.workspace_mod import _validate_session
+        from app.services.agent_sessions import validate_session
 
         if not message.source.startswith("openagents:"):
             return False
         store = _scope_state.get().store
-        return _validate_session(
+        return validate_session(
             store.db, store.workspace_id, message.source.removeprefix("openagents:"),
             (message.metadata or {}).get("session_id"),
         ) == "session_revoked"
@@ -48,7 +59,7 @@ class PostgresDirectMessageContext:
         store = _scope_state.get().store
         return should_quiet(store.db, store.workspace_id, source, target)
 
-    async def gate(self, message, stage_card):
+    async def gate(self, message, stage_card, after_commit):
         from openagents.core.onm_events import Event
         from openagents.core.onm_mods import PipelineContext
 
@@ -66,5 +77,5 @@ class PostgresDirectMessageContext:
             stage_card(Message(card.id, store.workspace_id, card.type, card.source, card.target,
                                card.timestamp, card.payload, card.metadata, card.visibility))
 
-        gated = await gate_requests(event, context, stage_card=append)
+        gated = await gate_requests(event, context, stage_card=append, after_commit=after_commit)
         return replace(message, metadata=gated.metadata)

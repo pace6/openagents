@@ -26,18 +26,22 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from app import cache
-from app.boundary.conversations import conversation_reads, conversation_writes, event_payload, post_direct_event, publish_message_feed
+from app.boundary.conversations import conversation_reads, conversation_writes, post_direct_event
 from app.business.direct_messages import (
     COMPLETED_STATUS_KINDS, FAILED_STATUS_KINDS, SESSION_REVOKED,
     DeliveryConflict, DirectMessageRejected, structured_status_kind,
 )
-from app.business.conversations import AssistantHistory, AssistantTimeline, Poll
+from app.business.conversations import AppendedMessage, AssistantHistory, AssistantTimeline, Poll
 from app.database import SessionLocal, get_db
 from app.models import Channel, ChannelMember, EventRecord, Node, Workspace
 from app.pipeline_factory import pipeline
 from app.response import ResponseCode, json_response, success_response
 from app.routers.network import _verify_workspace_access, _workspace_filter
 from app.services import link_previews
+from app.services.event_delivery import (
+    deliver_posted_snapshot, event_payload, invalidate_poll_cache, poll_filter_hash,
+    publish_event_snapshot, publish_message_feed, schedule_event_fanout, schedule_message_followups,
+)
 from app.services.event_store import (
     _dm_addresses,
     Agent,
@@ -98,113 +102,6 @@ class SendEventRequest(BaseModel):
     visibility: Optional[str] = "channel"
     network: Optional[str] = None   # workspace ID or slug
     idempotency_key: Optional[UUID] = None
-
-
-# ---------------------------------------------------------------------------
-# Poll-cache invalidation
-# ---------------------------------------------------------------------------
-
-def _poll_filter_hash(
-    workspace_id: str,
-    target: str = "",
-    channel: str = "",
-    event_type: str = "",
-    conversation: str = "",
-    sort: str = "asc",
-    limit=50,
-    exclude_message_types: str = "",
-    viewer_scope: str = "",
-) -> str:
-    """Canonical per-filter hash, shared by poll_events (head/at-head key
-    construction) and _poll_cache_keys_for (invalidation) so the two can
-    never drift apart.
-
-    exclude_message_types joins the hash only when set — filters without it
-    keep the legacy 7-field hash, which the enumerated invalidation patterns
-    (adapter polls, which never pass the param) rely on.
-    """
-    parts = [
-        workspace_id, target or "", channel or "",
-        event_type or "", conversation or "",
-        sort or "asc", str(limit),
-    ]
-    if exclude_message_types:
-        parts.append(exclude_message_types)
-    if viewer_scope:
-        # Person-scoped results (DM privacy) — one person's cached page must
-        # never be served to another. Appended only when set so the machine
-        # hashes enumerated by _poll_cache_keys_for stay unchanged.
-        parts.append("viewer=" + viewer_scope)
-    return hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()
-
-
-def _poll_cache_keys_for(workspace_id: str, event_type: str = ""):
-    """Return the (head_tracker_key, at_head_key) pairs that should be
-    invalidated when a new event is persisted in *workspace_id*.
-
-    Agents poll with a small set of well-known filter combinations.
-    Rather than a wildcard scan we enumerate the patterns the adapters
-    actually use:
-
-    1. ``type=workspace.message.posted, sort=asc, limit=500`` — the
-       main message poll in ``workspace-client.js:pollPending``.
-    2. ``type=workspace.agent.control, target=openagents:*, sort=asc,
-       limit=50`` — the control-event poll.
-    3. The same as (1) with ``sort=desc, limit=1`` — ``getHeadEventId``.
-
-    We also include variants with common limits (50, 100, 500) and both
-    sort orders so we don't miss any.
-    """
-    keys = []
-
-    # Build the same filter_parts the poll endpoint uses:
-    #   [workspace_id, target, channel, type, conversation, sort, limit]
-    common_filters = []
-
-    if event_type.startswith("workspace.message"):
-        for sort in ("asc",):
-            for limit in (500,):
-                common_filters.append(
-                    (workspace_id, "", "", "workspace.message.posted", "", sort, str(limit))
-                )
-        # getHeadEventId uses sort=desc, limit=1
-        common_filters.append(
-            (workspace_id, "", "", "workspace.message.posted", "", "desc", "1")
-        )
-
-    elif event_type.startswith("workspace.agent.control"):
-        for limit in (50, 500):
-            common_filters.append(
-                (workspace_id, "", "", "workspace.agent.control", "", "asc", str(limit))
-            )
-
-    # Always invalidate the untyped "all events" poll pattern too
-    for sort in ("asc", "desc"):
-        for limit in (50, 500):
-            common_filters.append(
-                (workspace_id, "", "", "", "", sort, str(limit))
-            )
-
-    for ws, tgt, ch, typ, conv, sort, limit in common_filters:
-        fh = _poll_filter_hash(ws, tgt, ch, typ, conv, sort, limit)
-        keys.append(("v1events:head:" + fh, "v1events:athead:" + fh))
-
-    return keys
-
-
-def _invalidate_poll_cache(workspace_id: str, event_type: str = ""):
-    """Delete head-tracker and at-head cache entries so polling agents
-    see newly posted events immediately instead of receiving a stale
-    cached-empty response."""
-    for head_key, athead_key in _poll_cache_keys_for(workspace_id, event_type):
-        try:
-            cache.delete_key(head_key)
-        except Exception:
-            pass
-        try:
-            cache.delete_key(athead_key)
-        except Exception:
-            pass
 
 
 # The limited connection (Node) a poll was served for, if any; see poll_events.
@@ -475,8 +372,8 @@ def send_event(
         if asyncio.run(AuthMod().process(event, context)) is None:
             return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
         if source.startswith("openagents:"):
-            from app.mods.workspace_mod import _validate_session
-            if _validate_session(db, workspace.id, source[len("openagents:"):], event.metadata.get("session_id")):
+            from app.services.agent_sessions import validate_session
+            if validate_session(db, workspace.id, source[len("openagents:"):], event.metadata.get("session_id")):
                 return json_response(ResponseCode.UNAUTHORIZED, "session_revoked: another client is now running as this agent")
         from app.services.message_delivery import prepare_delivery
         try:
@@ -530,10 +427,16 @@ def _post_http_direct_message(event, context, background_tasks, key):
         code = ResponseCode.FORBIDDEN if "forbidden" in reason or "locked" in reason else ResponseCode.UNAUTHORIZED
         return json_response(code, reason)
 
-    response = event_payload(result)
-    del response["visibility"]
+    snapshot = event_payload(result.message)
+    if isinstance(result, AppendedMessage):
+        # Register on the request's async background queue after the commit
+        # has queued its sync notification and feed effects.
+        workspace_id = result.message.network_id
+        schedule_event_fanout(background_tasks, workspace_id, snapshot)
+        schedule_message_followups(background_tasks, workspace_id, snapshot)
+    response = {k: v for k, v in snapshot.items() if k != "visibility"}
     return _scrub_if_guest_agent(
-        context.extra["db"], context.extra["workspace"], result.source, success_response(response),
+        context.extra["db"], context.extra["workspace"], result.message.source, success_response(response),
     )
 
 
@@ -580,15 +483,17 @@ def _process_event(event, context, background_tasks, preview_url=None, *, work=N
         or str(getattr(result, "visibility", None) or event.visibility or "channel"),
     }
     if work is not None:
-        work.after_commit(partial(_deliver_posted_snapshot, workspace_id, event_snapshot, tuple(notices)))
+        work.after_commit(partial(deliver_posted_snapshot, workspace_id, event_snapshot, tuple(notices)))
         work.commit()
-    _schedule_event_fanout(background_tasks, workspace_id, event_snapshot)
+    schedule_event_fanout(background_tasks, workspace_id, event_snapshot)
 
     if work is None:
-        _publish_event_snapshot(workspace_id, event_snapshot)
+        publish_event_snapshot(workspace_id, event_snapshot)
 
     if result.type == "workspace.message.posted":
-        _schedule_message_followups(background_tasks, workspace_id, event_snapshot)
+        from app.routers.erawan_builder import forward_progress
+
+        schedule_message_followups(background_tasks, workspace_id, event_snapshot, builder_progress=forward_progress)
 
     if preview_url and result.type == "workspace.message.posted":
         other_tasks = BackgroundTasks(tuple(background_tasks.tasks))
@@ -604,56 +509,6 @@ def _process_event(event, context, background_tasks, preview_url=None, *, work=N
         "timestamp": result.timestamp,
         "metadata": result.metadata,
     }))
-
-
-def _deliver_posted_snapshot(workspace_id, snapshot, notices):
-    _notify_posted_people(workspace_id, snapshot)
-    _publish_event_snapshot(workspace_id, snapshot, notices)
-
-
-def _schedule_event_fanout(background_tasks, workspace_id, snapshot):
-    from app.services.push import fanout_for_event
-
-    background_tasks.add_task(fanout_for_event, workspace_id, snapshot)
-    if (snapshot["metadata"] or {}).get("routing_deferred"):
-        from app.services.deferred_routing import route_deferred
-        background_tasks.add_task(route_deferred, workspace_id, snapshot["id"])
-
-
-def _schedule_message_followups(background_tasks, workspace_id, snapshot):
-    from app.routers.erawan_builder import forward_progress
-    from app.services.cloud_agent import invoke_cloud_agents
-    from app.services.integrations import relay_for_event
-    from app.services.watches import notify_watchers
-    from app.services.workflow import advance_workflow
-
-    for followup in (invoke_cloud_agents, forward_progress, advance_workflow, relay_for_event, notify_watchers):
-        background_tasks.add_task(followup, workspace_id, snapshot)
-
-
-def _notify_posted_people(workspace_id, snapshot):
-    # Bot-addressed notifications still run through the existing fanout path.
-    if not snapshot["source"].startswith("openagents:"):
-        try:
-            from app.services.people_notify import notify_people_for_event
-
-            with SessionLocal() as db:
-                workspace = db.get(Workspace, workspace_id)
-                if workspace is not None:
-                    notify_people_for_event(db, workspace, snapshot)
-        except Exception:
-            logger.exception("Could not write notifications for posted event")
-
-
-def _publish_event_snapshot(workspace_id, snapshot, notices=()):
-    try:
-        _invalidate_poll_cache(workspace_id, snapshot["type"])
-    except Exception:
-        pass
-    try:
-        publish_message_feed(workspace_id, snapshot, notices)
-    except Exception:
-        pass
 
 
 def _scrub_if_guest_agent(db, workspace, source, response):
@@ -735,7 +590,7 @@ def recall_message(
         source=notice.source, target=notice.target, visibility=original.visibility,
         payload=notice.payload, metadata_=notice.metadata, timestamp=notice.timestamp))
     db.commit()
-    _invalidate_poll_cache(str(workspace.id), "workspace.message.posted")
+    invalidate_poll_cache(str(workspace.id), "workspace.message.posted")
     snapshot = {"id": notice.id, "type": notice.type, "source": notice.source,
         "target": notice.target, "payload": notice.payload, "metadata": notice.metadata,
         "timestamp": notice.timestamp}
@@ -853,7 +708,7 @@ def resolve_routing_choice(
         updated["status"] = "dismissed"
         original.metadata_ = {**(original.metadata_ or {}), "routing_choice": updated}
         db.commit()
-        _invalidate_poll_cache(str(workspace.id), original.type)
+        invalidate_poll_cache(str(workspace.id), original.type)
         return success_response(updated)
     member = db.get(WorkspaceMember, (str(workspace.id), body.agent))
     if (body.agent not in choice.get("candidates", []) or not member or member.status == "removed"
@@ -896,7 +751,7 @@ def resolve_routing_choice(
     except Exception:
         db.rollback()
         raise
-    _invalidate_poll_cache(str(workspace.id), result.type)
+    invalidate_poll_cache(str(workspace.id), result.type)
     snapshot = {"id": result.id, "type": result.type, "source": result.source,
                 "target": result.target, "payload": result.payload, "metadata": result.metadata,
                 "timestamp": result.timestamp}
@@ -1059,7 +914,7 @@ def _poll_events_impl(
     #
     # Both cached answers carry the workspace's event-write generation, which
     # changes on every committed event write. The enumerated invalidation in
-    # _invalidate_poll_cache only covers workspace-wide filters, so without
+    # invalidate_poll_cache only covers workspace-wide filters, so without
     # the generation a `channel=`/`target=`/`conversation=` poll could be
     # served a page cached just before a new event landed in its thread.
     cache_key = None
@@ -1101,7 +956,7 @@ def _poll_events_impl(
 
         # Per-filter head cursor marker (what the newest event id was for
         # this filter the last time we saw any events). Cursor-free.
-        filter_hash = _poll_filter_hash(
+        filter_hash = poll_filter_hash(
             workspace_id, target or "", channel or "",
             type or "", conversation or "",
             sort or "asc", limit, exclude_message_types or "",

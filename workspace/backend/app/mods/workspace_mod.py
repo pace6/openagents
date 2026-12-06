@@ -20,6 +20,7 @@ from typing import List, Optional
 
 from sqlalchemy import select
 
+from app.services.agent_sessions import validate_session
 from app.services.event_store import (
     BeforeTime,
     Channel as EventChannel,
@@ -260,35 +261,6 @@ async def _handle_agent_join(event: Event, ctx: PipelineContext) -> Optional[Eve
     return event
 
 
-def _validate_session(db, workspace_id, agent_name: str, claimed_session: Optional[str]) -> Optional[str]:
-    """Check that claimed_session matches the current session for this agent.
-
-    Returns None if valid or legacy (nothing to enforce), else an error code
-    string ("session_revoked" | "session_missing") that callers can surface.
-
-    Semantics:
-      - stored=None      → legacy member, accept anything (transition)
-      - stored=X, claim=None → legacy client, accept (transition)
-      - stored=X, claim=X → valid
-      - stored=X, claim=Y → revoked: another client joined as this agent
-    """
-    from app.models import WorkspaceMember
-
-    member = db.execute(
-        select(WorkspaceMember).where(
-            WorkspaceMember.workspace_id == workspace_id,
-            WorkspaceMember.agent_name == agent_name,
-        )
-    ).scalar_one_or_none()
-    if not member or not member.session_id:
-        return None  # legacy or not-yet-joined
-    if not claimed_session:
-        return None  # legacy client that hasn't learned session_id yet
-    if claimed_session != member.session_id:
-        return "session_revoked"
-    return None
-
-
 async def _handle_agent_leave(event: Event, ctx: PipelineContext) -> Optional[Event]:
     """network.agent.leave → set member offline."""
     from app.models import WorkspaceMember
@@ -406,7 +378,7 @@ async def _handle_ping(event: Event, ctx: PipelineContext) -> Optional[Event]:
         return None
 
     claimed_session = (event.payload or {}).get("session_id")
-    err = _validate_session(db, workspace.id, agent_name, claimed_session)
+    err = validate_session(db, workspace.id, agent_name, claimed_session)
     if err == "session_revoked":
         event.metadata["session_error"] = err
         logger.info(
@@ -2282,7 +2254,7 @@ async def _handle_message_posted(event: Event, ctx: PipelineContext) -> Optional
     if event.source and event.source.startswith("openagents:"):
         sender = event.source[len("openagents:"):]
         claimed_session = event.metadata.get("session_id") if event.metadata else None
-        err = _validate_session(db, workspace.id, sender, claimed_session)
+        err = validate_session(db, workspace.id, sender, claimed_session)
         if err == "session_revoked":
             event.metadata["session_error"] = err
             logger.info(

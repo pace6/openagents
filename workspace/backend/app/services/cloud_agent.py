@@ -43,6 +43,11 @@ _cloud_executor = ThreadPoolExecutor(
 _followup_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="cloud-followup")
 _in_cloud_worker = ContextVar("in_cloud_worker", default=False)
 
+
+def bind_direct_reply(post):
+    global _post_direct_reply
+    _post_direct_reply = post
+
 # The image prompt composer only needs enough history to resolve references
 # like "the brief above" and runs on a small router model, so it gets a much
 # tighter context budget than the chat path.
@@ -1007,6 +1012,7 @@ async def _post_response(
     an agent error.
     """
     from app.models import Workspace
+    from app.business.conversations import AppendedMessage
     from app.pipeline_factory import pipeline
     from openagents.core.onm_events import Event
     from openagents.core.onm_mods import EventRejected, PipelineContext
@@ -1082,15 +1088,11 @@ async def _post_response(
 
     try:
         if reply_visibility == "direct":
-            from app.boundary.conversations import post_direct_event
+            from app.services.event_delivery import event_payload
 
-            effects = []
-            await post_direct_event(event, context, item=in_reply_to, hosted=True,
-                                    schedule=effects.append)
-            # Keep successive cloud answers ordered for the DM notification's
-            # unread-burst collapse. The operation has already committed.
-            for effect in effects:
-                await asyncio.to_thread(effect)
+            result = await _post_direct_reply(event, context, item=in_reply_to)
+            if isinstance(result, AppendedMessage):
+                await _follow_up_cloud_reply(workspace_id, event_payload(result.message))
             return
         event = await pipeline.process(event, context)
     except EventRejected as exc:
@@ -1110,31 +1112,14 @@ async def _post_response(
         "visibility": getattr(event.visibility, "value", event.visibility),
     }
 
-    await asyncio.to_thread(_notify_cloud_reply, workspace_id, snapshot)
-    await _deliver_cloud_reply(workspace_id, snapshot, dispatch_room_mentions, explicit_targets)
+    from app.services.event_delivery import notify_hosted_reply, publish_event_snapshot
+
+    await asyncio.to_thread(notify_hosted_reply, workspace_id, snapshot)
+    publish_event_snapshot(workspace_id, snapshot, invalidate=False)
+    await _follow_up_cloud_reply(workspace_id, snapshot, dispatch_room_mentions, explicit_targets)
 
 
-def _notify_cloud_reply(workspace_id, snapshot):
-    try:
-        from app.services.push import fanout_for_event
-
-        fanout_for_event(workspace_id, snapshot)
-    except Exception:
-        logger.exception("cloud_agent: push fan-out failed for %s", snapshot["source"])
-
-
-async def _deliver_cloud_reply(workspace_id, snapshot, dispatch_room_mentions=False, explicit_targets=None):
-    # Publish to Redis so SSE clients receive the event in real-time
-    try:
-        from app import cache
-
-        cache.publish_event(
-            f"ws:{workspace_id}:events",
-            _json.dumps(snapshot, default=str, separators=(",", ":")).encode(),
-        )
-    except Exception:
-        pass
-
+async def _follow_up_cloud_reply(workspace_id, snapshot, dispatch_room_mentions=False, explicit_targets=None):
     # If this reply lands in a workflow thread, advance the run. Cloud replies
     # go through the pipeline directly (not the POST /v1/events route), so the
     # route's advance hook never sees them. advance_workflow is a no-op when the
