@@ -25,6 +25,15 @@ from app.database import Base, SessionLocal, get_db, install_sqlite_compat  # no
 
 install_sqlite_compat()
 
+
+def _refuse_database_connection():
+    raise RuntimeError("No test database is bound to SessionLocal")
+
+
+_inactive_database = create_engine("sqlite://", creator=_refuse_database_connection)
+SessionLocal.configure(bind=_inactive_database)
+_overdue_jobs = set()
+
 # Now import the app (which loads models)
 from app.main import app  # noqa: E402
 
@@ -84,6 +93,10 @@ def override_get_db():
 
 @pytest.fixture(autouse=True)
 def setup_database(tmp_path, monkeypatch):
+    if any(not future.done() for future in _overdue_jobs):
+        pytest.exit("The previous test still has background work running", returncode=1)
+    _overdue_jobs.clear()
+
     path = tmp_path / "workspace.sqlite"
     engine = create_engine(URL.create("sqlite", database=str(path)))
     event.listen(engine, "connect", _set_sqlite_pragma)
@@ -93,23 +106,24 @@ def setup_database(tmp_path, monkeypatch):
     Base.metadata.create_all(bind=engine)
 
     monkeypatch.setitem(app.dependency_overrides, get_db, override_get_db)
-    original_bind = SessionLocal.kw.get("bind")
     TestingSessionLocal.configure(bind=engine)
     SessionLocal.configure(bind=engine)
     try:
         yield
     finally:
         TestingSessionLocal.configure(bind=None)
-        SessionLocal.configure(bind=original_bind)
+        SessionLocal.configure(bind=_inactive_database)
         engine.dispose()
-        path.unlink(missing_ok=True)
+        # A timed-out worker can still hold the file open on Windows.
+        if not _overdue_jobs:
+            path.unlink(missing_ok=True)
 
 
 @pytest.fixture(autouse=True)
 def drain_workspace_executors(setup_database, monkeypatch):
-    """Wait for submitted work, including work submitted by a follow-up."""
+    """Wait for tracked work and raise any failures, including from follow-ups."""
     from app.read_composition import _effects
-    from app.services import notify, workflow
+    from app.services import hosted_agents, notify, workflow
     from app.services.cloud_agent import _cloud_executor, _followup_executor
 
     submitted = {}
@@ -135,17 +149,22 @@ def drain_workspace_executors(setup_database, monkeypatch):
 
         def wrapped(*args, **kwargs):
             try:
-                return fn(*args, **kwargs)
-            finally:
-                finished.set_result(None)
+                result = fn(*args, **kwargs)
+            except BaseException as error:
+                finished.set_exception(error)
+            else:
+                finished.set_result(result)
 
         return wrapped
 
-    # Notification pushes use the test database from a detached thread.
-    def notification_thread(*, target, **kwargs):
-        return Thread(target=track_callback(target, "notification push"), **kwargs)
+    def thread_factory(label):
+        def make_thread(*, target, **kwargs):
+            return Thread(target=track_callback(target, label), **kwargs)
 
-    monkeypatch.setattr(notify, "threading", SimpleNamespace(Thread=notification_thread))
+        return make_thread
+
+    for service, label in ((notify, "notification push"), (hosted_agents, "hosted agent termination")):
+        monkeypatch.setattr(service, "threading", SimpleNamespace(Thread=thread_factory(label)))
 
     # Workflow dispatch can submit a cloud invocation from a detached thread.
     spawn = workflow._spawn
@@ -155,17 +174,26 @@ def drain_workspace_executors(setup_database, monkeypatch):
 
     monkeypatch.setattr(workflow, "_spawn", spawn_workflow)
 
-    def drain():
-        deadline = monotonic() + 15
+    def drain(*, timeout=15):
+        deadline = monotonic() + timeout
         while True:
             with lock:
                 pending = [future for future in submitted if not future.done()]
-            if not pending:
-                return
+                if not pending:
+                    completed = tuple(submitted.items())
+                    submitted.clear()
+                    break
             _, overdue = wait(pending, timeout=max(0, deadline - monotonic()))
             if overdue:
+                _overdue_jobs.update(overdue)
                 labels = ", ".join(sorted({submitted[future] for future in overdue}))
-                pytest.fail(f"Workspace background work exceeded 15 seconds: {labels}")
+                pytest.fail(f"Workspace background work exceeded {timeout} seconds: {labels}")
+
+        failures = [(label, future.exception()) for future, label in completed if not future.cancelled()]
+        failed = [(label, error) for label, error in failures if error is not None]
+        if failed:
+            labels, errors = zip(*failed)
+            raise BaseExceptionGroup(f"Workspace background work failed: {', '.join(labels)}", errors)
 
     yield drain
     drain()
@@ -173,7 +201,7 @@ def drain_workspace_executors(setup_database, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def inline_conversation_effects(drain_workspace_executors, monkeypatch):
-    """Keep background conversation effects within the current test's fixtures."""
+    """Run effects inline by default. Return the tracked submit for worker tests."""
     from app.read_composition import _effects
 
     real_submit = _effects.submit
