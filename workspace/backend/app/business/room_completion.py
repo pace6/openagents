@@ -2,9 +2,10 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import Protocol
 
-from app.business.conversations import Message, UnitOfWork
+from app.business.conversations import AsyncEffect, Delivery, Message, UnitOfWork
 
 
 @dataclass(frozen=True)
@@ -50,10 +51,11 @@ class RoomCompletionPort(Protocol):
 
 
 class RoomCompletion:
-    def __init__(self, work: UnitOfWork, store: CompletionStore, model: CompletionModel):
+    def __init__(self, work: UnitOfWork, store: CompletionStore, model: CompletionModel, delivery: Delivery):
         self.work = work
         self.store = store
         self.model = model
+        self.delivery = delivery
 
     async def route_completion(self, answer: Message) -> CompletionUpdate | None:
         while True:
@@ -69,6 +71,8 @@ class RoomCompletion:
                     self.work.rollback()
                     return None
                 self.work.after_commit(self.store.publish_effect(updated))
+                if updated.assignment is not None:
+                    self.work.after_commit(AsyncEffect(partial(self.delivery.deliver, updated.assignment)))
                 self.work.commit()
                 return updated
             except Exception:

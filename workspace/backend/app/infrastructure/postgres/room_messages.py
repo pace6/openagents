@@ -1,6 +1,5 @@
 """Read room routing facts, then stage the chosen changes with the post."""
 
-import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -12,11 +11,12 @@ from openagents.core.onm_mods import EventRejected, PipelineContext
 
 from app.business.conversations import Message
 from app.business.direct_messages import NO_RESPONSE
-from app.business.room_messages import RoomNotice
+from app.business.room_messages import RoomNotice, RoomWriteState
 from app.business.room_post_rules import ActiveRoomWorkflow, PostingRoom, RoomAgent, RoomPostingIdentity
 from app.config import config
 from app.infrastructure.postgres.conversations import _scope_state, open_read_scope
-from app.models import AgentService, Channel, ChannelMember, User, Workspace, WorkspaceMember
+from app.infrastructure.postgres.task_progress import read_task_progress
+from app.models import AgentService, Channel, ChannelMember, KanbanTask, User, Workspace, WorkspaceMember
 from app.mods import workspace_mod as routing
 from app.services.access_model import can_use_service, resolve_principal
 from app.services.agent_sessions import validate_session
@@ -36,7 +36,6 @@ class RoomEntry:
 
 
 _entry: ContextVar[RoomEntry] = ContextVar("room_post_entry")
-logger = logging.getLogger(__name__)
 
 
 @contextmanager
@@ -55,9 +54,12 @@ def _database():
     return store.db, store.db.get(Workspace, store.workspace_id)
 
 
-def _room_row(name):
+def _room_row(name, *, lock=False):
     store = _scope_state.get().store
-    return store.db.scalar(select(Channel).where(Channel.workspace_id == store.workspace_id, Channel.name == name))
+    query = select(Channel).where(Channel.workspace_id == store.workspace_id, Channel.name == name)
+    if lock:
+        query = query.with_for_update().execution_options(populate_existing=True)
+    return store.db.scalar(query)
 
 
 def _members():
@@ -222,13 +224,12 @@ class PostgresRoomPosting:
                          workflow_instruction=room.orchestration_instruction if workflow else None,
                          projected_person=_prospective_person(message, identity))
 
-    async def stage(self, post, append, after_commit):
-        from app.access import verify_workspace_access
-        from app.services.service_requests import gate_requests
-        from app.services.thread_collaboration import apply_instructions
+    def lock_room(self, message):
+        room = _room_row(message.target.removeprefix("channel/"), lock=True)
+        return RoomWriteState(room.status, room.title, room.title_manually_set) if room else None
 
+    def stage(self, message, changes):
         db, workspace = _database()
-        message, changes = post.message, post.changes
         room = _room_row(message.target.removeprefix("channel/"))
         if room is not None:
             if changes.unarchive:
@@ -249,15 +250,29 @@ class PostgresRoomPosting:
                 if agent != NO_RESPONSE and agent not in members:
                     db.add(ChannelMember(channel_id=room.id, agent_name=agent))
             db.flush()
-            if message.source.startswith("human:") and post.classify_task:
-                try:
-                    await routing._handle_task_thread_progress(message, room, message.payload.get("content", ""), db, workspace)
-                except Exception:
-                    logger.exception("Kanban task progress hook failed")
 
-        entry = _entry.get()
-        context = PipelineContext(network_id=str(workspace.id), agent_address=message.source, db=db,
-                                  workspace=workspace, token=entry.token, bearer_token=entry.bearer)
+    def task_state(self, message):
+        db, workspace = _database()
+        return read_task_progress(db, workspace, message.target.removeprefix("channel/"))
+
+    def resume_task(self, task):
+        db, workspace = _database()
+        row = db.get(KanbanTask, task.id)
+        row.status = "in_progress"
+        row.position = routing._next_task_position(db, workspace, "in_progress")
+
+    def approval_facts(self, message, targets):
+        from app.services.service_requests import room_approval_facts
+
+        db, workspace = _database()
+        return room_approval_facts(message, db, workspace, targets, _entry.get().bearer)
+
+    async def stage_approval(self, message, approval, append, after_commit):
+        from app.access import verify_workspace_access
+        from app.services.service_request_gate import stage_requests
+        from app.services.service_requests import post_denial_notices
+
+        db, workspace = _database()
 
         async def stage_card(card):
             if not verify_workspace_access(workspace, workspace.password_hash, None, db=db, min_role="member"):
@@ -265,9 +280,17 @@ class PostgresRoomPosting:
             append(Message(card.id, str(workspace.id), card.type, card.source, card.target, card.timestamp,
                            card.payload, card.metadata, card.visibility))
 
-        await gate_requests(message, context, stage_card=stage_card, after_commit=after_commit)
+        if approval.denied:
+            post_denial_notices(message, db, workspace, approval.denied)
+        await stage_requests(message, db, workspace, list(approval.targets), approval.reviewers, stage_card,
+                             after_commit=after_commit)
+
+    def stamp_instructions(self, message):
+        from app.services.thread_collaboration import apply_instructions
+
+        db, workspace = _database()
+        context = PipelineContext(network_id=str(workspace.id), agent_address=message.source, db=db, workspace=workspace)
         apply_instructions(message, context)
-        return message
 
     def after_save(self, posted, plan):
         message = posted.message

@@ -5,6 +5,7 @@ import logging
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from functools import partial
+from inspect import iscoroutinefunction
 
 from app.business.conversations import ConversationReadPort, Message
 from app.business.deferred_routing import DeferredRoutingPort
@@ -124,44 +125,38 @@ async def post_hosted_room_reply(event, context, *, item=None):
 
 async def route_room_completion(message):
     operation, open_scope = _room_completion
-    result = await asyncio.to_thread(_run_room_operation, operation.route_completion, open_scope, message)
-    if result and result.assignment:
-        from app.services.cloud_agent import invoke_cloud_agents
-        from app.services.event_delivery import event_payload
-
-        await invoke_cloud_agents(message.network_id, event_payload(result.assignment))
+    try:
+        await _run_room_operation(operation.route_completion, open_scope, message.network_id, message)
+    except Exception:
+        logger.exception("Completion routing failed for %s", message.id)
 
 
 async def classify_task_post(message):
     operation, open_scope = _task_progress
     try:
-        await asyncio.to_thread(_run_room_operation, operation.classify_post, open_scope, message)
+        await _run_room_operation(operation.classify_post, open_scope, message.network_id, message)
     except Exception:
         logger.exception("Kanban task progress hook failed for %s", message.id)
 
 
-def _run_room_operation(operation, open_scope, message):
-    effects = []
-    with open_scope(message.network_id, schedule=effects.append):
-        result = asyncio.run(operation(message))
-    for effect in effects:
-        effect()
-    return result
-
-
-def route_deferred(workspace_id, message_id):
-    from app.services.cloud_agent import _run_cloud_invocation
-    from app.services.event_delivery import event_payload
-
-    operation, open_scope = _deferred_routing
-    effects = []
-    try:
+async def _run_room_operation(operation, open_scope, workspace_id, request):
+    def commit():
+        effects = []
         with open_scope(workspace_id, schedule=effects.append):
-            result = asyncio.run(operation.route_deferred(message_id))
-        for effect in effects:
-            effect()
-        if result and result.assignment:
-            _run_cloud_invocation(workspace_id, event_payload(result.assignment.message))
+            asyncio.run(operation(request))
+        return effects
+
+    for effect in await asyncio.to_thread(commit):
+        if iscoroutinefunction(effect):
+            await effect()
+        else:
+            await asyncio.to_thread(effect)
+
+
+async def route_deferred(workspace_id, message_id):
+    operation, open_scope = _deferred_routing
+    try:
+        await _run_room_operation(operation.route_deferred, open_scope, workspace_id, message_id)
     except Exception:
         logger.exception("Deferred routing failed for %s", message_id)
 

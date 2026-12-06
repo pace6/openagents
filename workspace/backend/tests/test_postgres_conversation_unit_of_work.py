@@ -1,7 +1,9 @@
+import asyncio
 from unittest.mock import Mock
 
 import pytest
 
+from app.business.conversations import AsyncEffect
 from app.infrastructure.postgres.conversations import PostgresUnitOfWork, open_read_scope
 
 
@@ -61,6 +63,31 @@ def test_effect_failure_does_not_fail_operation_or_block_later_effects(caplog):
     session.commit.assert_called_once_with()
     later.assert_called_once_with()
     assert "Conversation effect failed after commit" in caplog.text
+
+
+def test_async_delivery_follows_commit_and_a_failure_does_not_block_other_effects(caplog):
+    session = Mock()
+    pending = []
+    work = PostgresUnitOfWork(pending.append)
+    ran = []
+
+    async def fail_delivery():
+        ran.append("delivery")
+        raise OSError("hosted runtime unavailable")
+
+    with open_read_scope(session, "space"):
+        work.open()
+        work.after_commit(lambda: ran.append("publish"))
+        work.after_commit(AsyncEffect(fail_delivery))
+        work.after_commit(lambda: ran.append("later effect"))
+        assert pending == ran == []
+        work.commit()
+        session.commit.assert_called_once_with()
+        assert ran == []
+
+    asyncio.run(pending.pop()())
+    assert ran == ["publish", "delivery", "later effect"]
+    assert "hosted runtime unavailable" in caplog.text
 
 
 def test_read_only_work_does_not_commit():

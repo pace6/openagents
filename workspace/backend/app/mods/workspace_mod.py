@@ -1261,7 +1261,7 @@ async def _conversation_targets(event, channel, db, workspace, known_agents, def
     # or @บอท the bots only (#53). A bot's own @all never gets here (this is a
     # person's message): bots would wake each other. A bot's @bots is
     # bot_post.called_room_bots, where the chain's depth ends it.
-    from app.services.guest_links import is_guest_source
+    from app.services.guest_identity import is_guest_source
     from app.services.people_notify import has_bots_all_mention, has_bots_only_mention
     if (event.source.startswith("human:") and not is_guest_source(event.source)
             and (has_bots_all_mention(content) or has_bots_only_mention(content))):
@@ -2134,7 +2134,7 @@ async def _handle_message_posted(event: Event, ctx: PipelineContext) -> Optional
     # what it posts never starts another agent, so a guest can't drive the
     # owner's agents through it.
     if event.source.startswith("openagents:"):
-        from app.services.room_agents import is_guest_agent as _guest_agent
+        from app.services.guest_identity import is_guest_agent as _guest_agent
         if _guest_agent(db.get(WorkspaceMember, (str(workspace.id), event.source[len("openagents:"):]))):
             event.metadata["target_agents"] = ["__no_response__"]
             return event
@@ -2149,7 +2149,7 @@ async def _handle_message_posted(event: Event, ctx: PipelineContext) -> Optional
     # A guest's request waiting for the owner's approval (OpenAgents Share):
     # stored and shown now, run only when approved (it is re-posted then).
     if (event.metadata or {}).get("share_hold"):
-        from app.services.guest_links import is_guest_source as _held_guest
+        from app.services.guest_identity import is_guest_source as _held_guest
         if _held_guest(event.source):
             event.metadata["target_agents"] = ["__no_response__"]
             return event
@@ -2195,7 +2195,7 @@ async def _handle_message_posted(event: Event, ctx: PipelineContext) -> Optional
     # v1.1: a person may not post into a private thread they are not in.
     # (The REST layer already refuses identified callers; this catches the
     # pipeline path and token-only clients that still identify the sender.)
-    from app.services.guest_links import is_guest_source as _guest_src
+    from app.services.guest_identity import is_guest_source as _guest_src
     # A guest's post arrives only through its guest link, which already
     # checked that the link opens exactly this thread.
     if channel is not None and (personal_channel or (channel.visibility or "workspace") == "private") and event.source.startswith("human:") \
@@ -2253,7 +2253,7 @@ async def _handle_message_posted(event: Event, ctx: PipelineContext) -> Optional
     mentions = _extract_mentions(content, known_agents)
 
     # Auto-name channel from first human message if title is default/empty
-    from app.services.guest_links import is_guest_source as _is_guest
+    from app.services.guest_identity import is_guest_source as _is_guest
     if event.source.startswith("human:") and channel and _is_guest(event.source):
         # A guest is never added to the workspace roster or the thread's
         # people: they hold a link to this thread, not a membership.

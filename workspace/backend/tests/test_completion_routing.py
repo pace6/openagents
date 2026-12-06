@@ -1,10 +1,12 @@
 """Regression cases for completion -> context router -> next assignment."""
 import asyncio
+import logging
+from threading import Event
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 import pytest
 from app.config import config
-from app.models import EventRecord
+from app.models import CloudAgentConfig, EventRecord
 from app.services import completion_routing as routing
 
 decide_original = routing.decide
@@ -260,6 +262,8 @@ def test_cloud_reply_dispatches_the_next_agent_after_commit(db, setup, monkeypat
     from app.services import cloud_agent
     from tests.test_cloud_agent_dm import _quiet_cloud_side_effects
     ws, ch, root, model = setup
+    db.add(CloudAgentConfig(workspace_id=ws.id, agent_name="agent-worker", provider="openai",
+                            model="test-model", api_key="test-key"))
     _quiet_cloud_side_effects(monkeypatch)
     invoked = AsyncMock()
     monkeypatch.setattr(cloud_agent, 'invoke_cloud_agents', invoked)
@@ -280,6 +284,65 @@ def test_cloud_reply_dispatches_the_next_agent_after_commit(db, setup, monkeypat
     assert cloud_agent._context_event_id(snapshot) == visible.id
 
 
+def test_completion_failure_leaves_a_hosted_reply_and_runs_its_other_effects(db, setup, monkeypatch, caplog):
+    from sqlalchemy import select
+    from app.infrastructure.postgres.room_completion import PostgresRoomCompletion
+    from app.services import cloud_agent, integrations, watches, workflow
+    from tests.test_cloud_agent_dm import _quiet_cloud_side_effects
+
+    ws, _, root, _ = setup
+    _quiet_cloud_side_effects(monkeypatch)
+    db.add(CloudAgentConfig(workspace_id=ws.id, agent_name="agent-master", provider="openai",
+                            model="test-model", api_key="test-key"))
+    db.commit()
+    ran = [Event(), Event(), Event()]
+    monkeypatch.setattr(workflow, "advance_workflow", lambda *_: ran[0].set())
+    monkeypatch.setattr(integrations, "relay_for_event", lambda *_: ran[1].set())
+    monkeypatch.setattr(watches, "notify_watchers", lambda *_: ran[2].set())
+
+    async def fail_apply(*_):
+        raise RuntimeError("channel lock timed out")
+
+    async def answer(session, workspace_id, event, *_):
+        await cloud_agent._post_response(session, workspace_id, event["target"], "agent-master",
+                                         "The hosted reply", 0, in_reply_to=root.id)
+
+    monkeypatch.setattr(PostgresRoomCompletion, "apply", fail_apply)
+    monkeypatch.setattr(cloud_agent, "_invoke_single", answer)
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(cloud_agent._invoke_target(ws.id, {"target": root.target}, "agent-master", 0))
+
+    assert all(effect.wait(5) for effect in ran)
+    replies = db.scalars(select(EventRecord).where(
+        EventRecord.network_id == ws.id, EventRecord.source == "openagents:agent-master", EventRecord.target == root.target,
+    )).all()
+    assert [reply.payload["content"] for reply in replies] == ["The hosted reply"]
+    assert "Completion routing failed" in caplog.text
+    assert "channel lock timed out" in caplog.text
+
+
+def test_completion_failure_does_not_end_the_http_background_queue(monkeypatch, caplog):
+    from contextlib import nullcontext
+    from starlette.background import BackgroundTasks
+    from app.boundary import conversations
+    from app.business.conversations import Message
+
+    class FailingCompletion:
+        async def route_completion(self, message):
+            raise RuntimeError("could not save the routing decision")
+
+    monkeypatch.setattr(conversations, "_room_completion", (FailingCompletion(), lambda *_args, **_kw: nullcontext()))
+    message = Message("saved-answer", "workspace", "workspace.message.posted", "openagents:agent",
+                      "channel/test", 100, {}, {}, "channel")
+    ran = []
+    tasks = BackgroundTasks()
+    tasks.add_task(conversations.route_room_completion, message)
+    tasks.add_task(ran.append, "later effect")
+    asyncio.run(tasks())
+    assert ran == ["later effect"]
+    assert "Completion routing failed for saved-answer" in caplog.text
+
+
 def test_connector_completion_receipt_and_hidden_assignment_survive_both_inbox_positions(client, db, setup, monkeypatch):
     from app.boundary.conversations import route_room_completion
     from app.routers import events
@@ -288,7 +351,8 @@ def test_connector_completion_receipt_and_hidden_assignment_survive_both_inbox_p
 
     ws, ch, root, model = setup
     _quiet_cloud_side_effects(monkeypatch)
-    monkeypatch.setattr(cloud_agent, 'invoke_cloud_agents', AsyncMock())
+    invoked = AsyncMock()
+    monkeypatch.setattr(cloud_agent, 'invoke_cloud_agents', invoked)
     queued = []
     published = []
 
@@ -350,6 +414,7 @@ def test_connector_completion_receipt_and_hidden_assignment_survive_both_inbox_p
 
     [assignment] = poll(advanced['next_cursor'])['events']
     assert assignment['metadata']['routing_assignment']['message_id'] == provisional['id']
+    assert all(call.args[1]['id'] != assignment['id'] for call in invoked.await_args_list)
     assert assignment['metadata']['orchestration']['root_id'] == root.id
     # SQLite's poll prefilter can include a reply mentioning the agent in
     # orchestration metadata. The connector only does work for target_agents.

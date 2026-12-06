@@ -10,6 +10,16 @@ from app.models import KanbanTask, Workspace
 from app.mods import workspace_mod
 
 
+def read_task_progress(db, workspace, room_name):
+    task = db.scalar(select(KanbanTask).where(
+        KanbanTask.workspace_id == workspace.id, KanbanTask.channel_name == room_name,
+    ))
+    if task is None:
+        return None
+    return TaskProgressState(task.id, task.status, task.assignee,
+                             workspace_mod._task_has_pending_approval(db, workspace, task))
+
+
 class PostgresTaskProgress:
     def __init__(self, work):
         self.work = work
@@ -17,16 +27,8 @@ class PostgresTaskProgress:
     def read(self, message):
         store = _scope_state.get().store
         db = store.db
-        query = select(KanbanTask).where(
-            KanbanTask.workspace_id == store.workspace_id,
-            KanbanTask.channel_name == message.target.removeprefix("channel/"),
-        )
-        task = db.scalar(query)
-        if task is None:
-            return None
         workspace = db.get(Workspace, store.workspace_id)
-        return TaskProgressState(task.id, task.status, task.assignee,
-                                 workspace_mod._task_has_pending_approval(db, workspace, task))
+        return read_task_progress(db, workspace, message.target.removeprefix("channel/"))
 
     def prompt(self, message, task):
         store = _scope_state.get().store

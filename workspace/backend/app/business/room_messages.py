@@ -1,11 +1,18 @@
 """Post room messages in one transaction after deciding how to route them."""
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Protocol
 
 from app.business.conversations import AppendedMessage, Message, UnitOfWork
 from app.business.direct_messages import SESSION_REVOKED
+from app.business.room_approval import RoomApproval, RoomApprovalFacts, plan_approval, request_targets
+from app.business.room_routing import title_from_message
+from app.business.task_progress import TaskProgressState
+
+
+logger = logging.getLogger(__name__)
 
 
 class RoomMessageRejected(ValueError):
@@ -43,11 +50,20 @@ class RoomChanges:
 
 
 @dataclass(frozen=True)
+class RoomWriteState:
+    status: str
+    title: str | None
+    title_manually_set: bool
+
+
+@dataclass(frozen=True)
 class PreparedRoomPost:
     message: Message
     changes: RoomChanges = RoomChanges()
     route_completion: bool = False
     classify_task: bool = False
+    check_archive: bool = False
+    check_title: bool = False
 
 
 class RoomMessageStore(Protocol):
@@ -65,8 +81,20 @@ class RoomPostContext(Protocol):
 
     def allow_stale_session(self, message: Message) -> bool: ...
 
-    async def stage(self, post: PreparedRoomPost, append: Callable[[Message], AppendedMessage],
-                    after_commit: Callable[[Callable[[], None]], None]) -> Message: ...
+    def lock_room(self, message: Message) -> RoomWriteState | None: ...
+
+    def stage(self, message: Message, changes: RoomChanges) -> None: ...
+
+    def task_state(self, message: Message) -> TaskProgressState | None: ...
+
+    def resume_task(self, task: TaskProgressState) -> None: ...
+
+    def approval_facts(self, message: Message, targets: list[str]) -> RoomApprovalFacts: ...
+
+    async def stage_approval(self, message: Message, approval: RoomApproval, append: Callable[[Message], AppendedMessage],
+                             after_commit: Callable[[Callable[[], None]], None]) -> None: ...
+
+    def stamp_instructions(self, message: Message) -> None: ...
 
 
 class RoomPostEffects(Protocol):
@@ -114,7 +142,12 @@ class RoomMessages:
                 if saved is not None:
                     self.work.rollback()
                     return RoomMessageReceipt(saved)
-            message = await self.context.stage(plan, self.messages.append, self.work.after_commit)
+            message = plan.message
+            self._stage_room(plan)
+            if targets := request_targets(message):
+                approval = plan_approval(message, targets, self.context.approval_facts(message, targets))
+                await self.context.stage_approval(message, approval, self.messages.append, self.work.after_commit)
+            self.context.stamp_instructions(message)
             posted = self.messages.append(message)
             if ((message.metadata or {}).get("session_error") == "session_revoked"
                     and not self.context.allow_stale_session(message)):
@@ -126,3 +159,23 @@ class RoomMessages:
         except Exception:
             self.work.rollback()
             raise
+
+    def _stage_room(self, plan: PreparedRoomPost) -> None:
+        message, changes = plan.message, plan.changes
+        if plan.check_archive or plan.check_title:
+            current = self.context.lock_room(message)
+            changes = replace(changes, unarchive=bool(current and plan.check_archive and current.status == "archived"),
+                              title=title_from_message(current, message.payload.get("content", ""))
+                              if current and plan.check_title else None)
+            if changes.unarchive:
+                message.metadata["thread_unarchived"] = True
+            elif plan.changes.unarchive:
+                message.metadata.pop("thread_unarchived", None)
+        self.context.stage(message, changes)
+        if plan.classify_task and message.source.startswith("human:"):
+            try:
+                task = self.context.task_state(message)
+                if task and task.status == "need_input" and not task.approval_pending:
+                    self.context.resume_task(task)
+            except Exception:
+                logger.exception("Kanban task progress hook failed for %s", message.id)

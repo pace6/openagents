@@ -30,6 +30,9 @@ class PendingRoute:
     def publish_effect(self, update):
         return lambda: self.trace.append(("publish", update.message.id))
 
+    async def deliver(self, assignment):
+        pytest.fail("No assignment was saved")
+
 
 @pytest.mark.parametrize("candidates", [("reviewer",), ()])
 def test_deferred_routing_decides_before_its_write_and_only_publishes_a_decision(candidates):
@@ -38,7 +41,7 @@ def test_deferred_routing_decides_before_its_write_and_only_publishes_a_decision
                       {"content": "Check this"}, {}, "channel")
     work = RecordingWork(trace)
     pending = PendingRoute(trace, message, candidates)
-    result = asyncio.run(RouteDeferred(work, pending, pending).route_deferred(message.id))
+    result = asyncio.run(RouteDeferred(work, pending, pending, pending).route_deferred(message.id))
     work.run_effects()
 
     assert trace == (["read", "model", "end_read", "open", ("save", candidates), "commit", ("publish", "post")]

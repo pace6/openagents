@@ -1,6 +1,6 @@
 """Reading conversations and keeping a participant's place in them."""
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from typing import Protocol, TypeVar
 
@@ -122,11 +122,20 @@ class UnknownHistoryCursor(ValueError):
     pass
 
 
+@dataclass(frozen=True)
+class AsyncEffect:
+    run: Callable[[], Awaitable[None]]
+
+
 class UnitOfWork(Protocol):
     def open(self) -> None: ...
     def commit(self) -> None: ...
     def rollback(self) -> None: ...
-    def after_commit(self, effect: Callable[[], None]) -> None: ...
+    def after_commit(self, effect: Callable[[], None] | AsyncEffect) -> None: ...
+
+
+class Delivery(Protocol):
+    async def deliver(self, item: Message) -> None: ...
 
 
 class Messages(Protocol):

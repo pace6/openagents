@@ -1,5 +1,6 @@
 """Adapt the legacy event and read-marker queries without changing their SQL."""
 
+import asyncio
 import logging
 import time
 from collections.abc import Callable
@@ -11,7 +12,7 @@ from sqlalchemy import event, update
 from sqlalchemy.orm import Session, SessionTransaction
 
 from app.business.conversations import (
-    AppendedMessage, AssistantHistory, GuestHistory, HistorySelection, Message, Page,
+    AppendedMessage, AssistantHistory, AsyncEffect, GuestHistory, HistorySelection, Message, Page,
     Poll, RoomHistory, SnapshotHistory, UnknownHistoryCursor,
 )
 from app.business.direct_messages import DeliveryConflict
@@ -31,7 +32,7 @@ logger = logging.getLogger(__name__)
 class ReadScope:
     store: EventStore
     head: Callable | None
-    effects: list[Callable[[], None]] = field(default_factory=list)
+    effects: list[Callable[[], None] | AsyncEffect] = field(default_factory=list)
     needs_commit: bool = False
     release_on_read: bool = False
     schedule: Callable | None = None
@@ -64,10 +65,27 @@ def _apply_effects(effects):
             logger.exception("Conversation effect failed after commit")
 
 
+async def _apply_async_effects(effects):
+    for effect in effects:
+        try:
+            if isinstance(effect, AsyncEffect):
+                await effect.run()
+            else:
+                await asyncio.to_thread(effect)
+        except Exception:
+            logger.exception("Conversation effect failed after commit")
+
+
 def _schedule_effects(schedule, effects):
     if effects:
         try:
-            schedule(lambda: _apply_effects(effects))
+            if any(isinstance(effect, AsyncEffect) for effect in effects):
+                async def run_effects():
+                    await _apply_async_effects(effects)
+
+                schedule(run_effects)
+            else:
+                schedule(lambda: _apply_effects(effects))
         except Exception:
             logger.exception("Could not schedule conversation effects after commit")
 

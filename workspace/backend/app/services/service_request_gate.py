@@ -1,36 +1,16 @@
 """Stage service-request approvals with the message that triggered them."""
 
 from copy import deepcopy
-from dataclasses import dataclass
 
 from sqlalchemy import select
 
 from openagents.core.onm_events import Event
 
 from app.business.direct_messages import NO_RESPONSE, dm_session_id
+from app.business.room_approval import ISSUE_KIND, KIND, THREAD_KIND, RequestReviewer, request_targets
 from app.models import ApprovalRequest, WorkspaceMember
 from app.services.approval_cards import linked_task, request_text, serialize
 from app.services.notify import REASON_APPROVAL, notify
-
-
-KIND = "service_request"
-THREAD_KIND = "thread_agent_request"
-ISSUE_KIND = "issue_agent_request"
-
-
-@dataclass(frozen=True)
-class RequestReviewer:
-    agent_name: str
-    display_name: str | None
-    email: str
-    kind: str = KIND
-
-
-def request_targets(event):
-    if event.type != "workspace.message.posted" or (event.payload or {}).get("message_type", "chat") != "chat":
-        return []
-    targets = list((event.metadata or {}).get("target_agents") or [])
-    return [] if targets == [NO_RESPONSE] else targets
 
 
 def request_members(db, workspace, targets):

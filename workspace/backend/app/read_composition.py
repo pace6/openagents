@@ -1,8 +1,10 @@
-"""The composition root for the conversation read slice."""
+"""Bind conversation operations and their adapters."""
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import partial
+from inspect import iscoroutinefunction
 
 from app.boundary.conversations import (
     bind_conversation_reads, bind_deferred_routing, bind_direct_messages, bind_legacy_message_writes,
@@ -26,6 +28,7 @@ from app.infrastructure.postgres.deferred_routing import PostgresDeferredRouting
 from app.infrastructure.postgres.room_completion import PostgresRoomCompletion
 from app.infrastructure.postgres.room_messages import PostgresRoomPosting, open_room_post_scope
 from app.infrastructure.postgres.task_progress import PostgresTaskProgress
+from app.infrastructure.room_delivery import RoomDelivery
 from app.services import completion_routing
 from app.services.event_delivery import notify_hosted_reply, notify_posted_people, publish_event_snapshot
 
@@ -34,7 +37,10 @@ _effects = ThreadPoolExecutor(max_workers=1, thread_name_prefix="conversation-ef
 
 
 def schedule_effects(effect):
-    _effects.submit(effect)
+    if iscoroutinefunction(effect):
+        _effects.submit(lambda: asyncio.run(effect()))
+    else:
+        _effects.submit(effect)
 
 
 @contextmanager
@@ -44,7 +50,10 @@ def _background_scope(workspace_id, *, schedule):
 
 
 def bind_read_ports():
-    from app.services.cloud_agent import bind_direct_reply, bind_room_reply
+    from app.services import cloud_agent
+
+    async def invoke_hosted(workspace_id, event):
+        await cloud_agent.invoke_cloud_agents(workspace_id, event)
 
     work = PostgresUnitOfWork(schedule_effects)
     messages = PostgresMessages(work)
@@ -61,12 +70,13 @@ def bind_read_ports():
         partial(open_read_scope, direct_effects=http),
         partial(open_read_scope, direct_effects=hosted),
     )
-    bind_direct_reply(post_hosted_direct_reply)
+    cloud_agent.bind_direct_reply(post_hosted_direct_reply)
     room = PostgresRoomPosting()
     bind_room_messages(RoomMessages(work, messages, RoomPostRules(room), room, room), open_room_post_scope)
-    bind_room_completion(RoomCompletion(work, PostgresRoomCompletion(messages), completion_routing), _background_scope)
+    delivery = RoomDelivery(invoke_hosted)
+    bind_room_completion(RoomCompletion(work, PostgresRoomCompletion(messages), completion_routing, delivery), _background_scope)
     deferred = PostgresDeferredRouting(work, messages)
-    bind_deferred_routing(RouteDeferred(work, deferred, deferred), _background_scope)
+    bind_deferred_routing(RouteDeferred(work, deferred, deferred, delivery), _background_scope)
     tasks = PostgresTaskProgress(work)
     bind_task_progress(TaskProgress(work, tasks, tasks), _background_scope)
-    bind_room_reply(post_hosted_room_reply, route_room_completion, classify_task_post)
+    cloud_agent.bind_room_reply(post_hosted_room_reply, route_room_completion, classify_task_post)

@@ -2,9 +2,10 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import Protocol
 
-from app.business.conversations import AppendedMessage, Message, UnitOfWork
+from app.business.conversations import AppendedMessage, AsyncEffect, Delivery, Message, UnitOfWork
 
 
 @dataclass(frozen=True)
@@ -46,10 +47,11 @@ class DeferredRoutingPort(Protocol):
 
 
 class RouteDeferred:
-    def __init__(self, work: UnitOfWork, store: DeferredStore, model: DeferredModel):
+    def __init__(self, work: UnitOfWork, store: DeferredStore, model: DeferredModel, delivery: Delivery):
         self.work = work
         self.store = store
         self.model = model
+        self.delivery = delivery
 
     async def route_deferred(self, message_id: str) -> DeferredUpdate | None:
         try:
@@ -65,6 +67,8 @@ class RouteDeferred:
             update = await self.store.save(request, decision, self.work.after_commit)
             if update is not None:
                 self.work.after_commit(self.store.publish_effect(update))
+                if update.assignment is not None:
+                    self.work.after_commit(AsyncEffect(partial(self.delivery.deliver, update.assignment.message)))
             self.work.commit()
             return update
         except Exception:

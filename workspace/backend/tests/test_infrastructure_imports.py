@@ -5,12 +5,35 @@ from pathlib import Path
 
 
 BACKEND = Path(__file__).resolve().parents[1]
-ADAPTER_MODULES = (
+DIRECT_ADAPTERS = (
     "app.infrastructure.direct_message_effects",
     "app.infrastructure.postgres.conversations",
     "app.infrastructure.postgres.direct_messages",
 )
+ROOM_ADAPTERS = (
+    "app.infrastructure.postgres.room_messages",
+    "app.infrastructure.postgres.room_completion",
+    "app.infrastructure.postgres.deferred_routing",
+    "app.infrastructure.postgres.task_progress",
+    "app.infrastructure.room_delivery",
+)
 FORBIDDEN = ("app.boundary", "app.routers", "app.pipeline_factory")
+LEGACY_EDGES = {
+    ("app.services.thread_agent_requests", "app.routers.issues"): "Issue participation reads, removed by the Issues slice.",
+    ("app.services.guest_links", "app.boundary.conversations"): "Guest chat reads, removed by the Sharing/Access slice.",
+    ("app.services.guest_links", "app.routers.network"): "Guest workspace lookup and presence, removed by the Sharing/Access slice.",
+    ("app.services.guest_links", "app.routers.workspaces"): "Guest agent control, removed by the Sharing/Access slice.",
+    ("app.services.guest_links", "app.services.onboarding"): "Guest copy provisions Yumi through the legacy runtime, removed by the Sharing/Access slice.",
+    ("app.services.room_agents", "app.routers.network"): "Scoped agent workspace lookup, removed by the Sharing/Access slice.",
+    ("app.services.service_requests", "app.pipeline_factory"): "Legacy approval card and release posts, removed by push 4.",
+    ("app.services.service_requests", "app.routers.issues"): "Issue participation on an approval release, removed by the Issues slice.",
+    ("app.services.approvals", "app.pipeline_factory"): "Legacy approval posts, removed by push 4.",
+    ("app.services.approvals", "app.routers.network"): "Legacy approval dispatch, removed by push 4.",
+    ("app.services.agent_sharing_requests", "app.routers.sharing"): "Agent sharing request membership, removed by the Sharing/Access slice.",
+    ("app.services.public_shares", "app.routers.web_projects"): "Shared project archive reads, removed by the Sharing/Access slice.",
+    ("app.services.workflow", "app.routers.network"): "Legacy workflow posts, removed by push 4.",
+    ("app.services.workflow", "app.services.cloud_agent"): "Legacy workflow invocation reaches the runtime and bot entry paths, removed by the Workflow slice.",
+}
 
 
 def is_forbidden(module):
@@ -38,13 +61,15 @@ def imported_modules(module, path):
             for alias in node.names:
                 candidate = f"{base}.{alias.name}"
                 if (candidate.startswith("app.") and alias.name != "*"
-                        and (is_forbidden(candidate) or module_file(candidate) is not None)):
+                        and (candidate in FORBIDDEN or module_file(candidate) is not None)):
                     yield node.lineno, candidate
 
 
-def forbidden_path(root):
+def forbidden_paths(root, exceptions):
     pending = deque([(root, ())])
     visited = set()
+    violations = []
+    used_exceptions = set()
     while pending:
         module, via = pending.popleft()
         if module in visited:
@@ -58,13 +83,25 @@ def forbidden_path(root):
                 continue
             edge = f"{path.relative_to(BACKEND).as_posix()}:{line} -> {imported}"
             route = (*via, edge)
+            pair = (module, imported)
+            if pair in exceptions:
+                used_exceptions.add(pair)
+                continue
             if is_forbidden(imported):
-                return route
+                violations.append(route)
+                continue
             parts = imported.split(".")
             for length in range(1, len(parts) + 1):
                 pending.append((".".join(parts[:length]), route))
+    return violations, used_exceptions
 
 
-def test_direct_message_adapters_do_not_import_boundary_or_routers():
-    violations = [path for root in ADAPTER_MODULES if (path := forbidden_path(root))]
+def test_conversation_adapters_do_not_import_boundary_or_routers():
+    violations = []
+    used_exceptions = set()
+    for root in (*DIRECT_ADAPTERS, *ROOM_ADAPTERS):
+        paths, used = forbidden_paths(root, LEGACY_EDGES if root in ROOM_ADAPTERS else ())
+        violations.extend(paths)
+        used_exceptions.update(used)
     assert not violations, "\n\n".join("\n".join(path) for path in violations)
+    assert used_exceptions == LEGACY_EDGES.keys(), f"Remove stale import exceptions: {LEGACY_EDGES.keys() - used_exceptions}"

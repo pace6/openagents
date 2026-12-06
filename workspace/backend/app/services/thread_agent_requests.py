@@ -27,8 +27,7 @@ class _RoomAccess:
 
 def request_access_for_room(db, workspace_id, channel, members, email, people):
     """Load permission inputs in bulk for the ordinary agents in a room."""
-    from app.services.guest_links import is_guest_email
-    from app.services.room_agents import is_guest_agent
+    from app.services.guest_identity import is_guest_agent, is_guest_email
     if not members or not email:
         return {}
     ordinary = [member for member in members
@@ -55,8 +54,9 @@ def request_access_for_room(db, workspace_id, channel, members, email, people):
 def request_access(db, workspace_id, channel, member, email, *, room_access=None):
     if not member or member.status == "removed" or not email:
         return "no"
-    from app.services.guest_links import guest_may_run, is_guest_email
-    from app.services.room_agents import guest_agent_may_run, is_guest_agent
+    from app.services.guest_links import guest_may_run
+    from app.services.guest_identity import is_guest_agent, is_guest_email
+    from app.services.room_agents import guest_agent_may_run
     if is_guest_agent(member):
         # An agent a guest brought into a jam: anyone there may ask it (its
         # launcher holds everyone but its own guest to read-only turns).
@@ -103,7 +103,7 @@ def request_access(db, workspace_id, channel, member, email, *, room_access=None
 
 def blocked_notice_text(db, workspace, channel, member):
     from app.models import User
-    from app.services.guest_links import guest_blocked_text
+    from app.services.guest_notices import guest_blocked_text
     guest_text = guest_blocked_text(db, workspace, channel, member)
     if guest_text:
         return guest_text

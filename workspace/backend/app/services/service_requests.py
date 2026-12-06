@@ -4,6 +4,7 @@ from copy import deepcopy
 from sqlalchemy import select
 from openagents.core.onm_events import Event
 from openagents.core.onm_mods import PipelineContext
+from app.business.room_approval import ApprovalCandidate, RoomApprovalFacts, plan_approval
 from app.models import WorkspaceMember, Channel, AgentService
 from app.services import approvals
 from app.services.service_request_gate import (
@@ -11,40 +12,49 @@ from app.services.service_request_gate import (
 )
 
 
+def room_approval_facts(event, db, workspace, targets, bearer):
+    channel_row = None
+    if event.target.startswith("channel/"):
+        channel_row = db.execute(select(Channel).where(Channel.workspace_id == workspace.id, Channel.name == event.target[8:])).scalar_one_or_none()
+    if channel_row and channel_row.service_id:
+        service = db.get(AgentService, channel_row.service_id)
+        reviewer = None
+        if service and service.request_approver_email:
+            reviewer = RequestReviewer(service.agent_name, service.name, service.request_approver_email)
+        return RoomApprovalFacts(service_room=True, service_reviewer=reviewer)
+
+    from app.services.thread_agent_requests import issue_for_work, request_access
+    from app.services.message_identity import human_sender_email
+
+    email = human_sender_email(event.payload or {}, event.metadata)
+    check_access = channel_row is not None and event.source.startswith("human:") and (email or bearer)
+    candidates = tuple(ApprovalCandidate(
+        member.agent_name, member.display_name, member.request_approver_email, member.owner_email,
+        request_access(db, workspace.id, channel_row, member, email) if check_access else None,
+    ) for member in request_members(db, workspace, targets))
+    issue_work = any(candidate.access == "approval" for candidate in candidates) and issue_for_work(db, channel_row) is not None
+    return RoomApprovalFacts(issue_work=issue_work, candidates=candidates)
+
+
+def post_denial_notices(event, db, workspace, denied):
+    from app.services.thread_agent_requests import blocked_notice
+
+    channel = db.execute(select(Channel).where(
+        Channel.workspace_id == workspace.id, Channel.name == event.target.removeprefix("channel/"),
+    )).scalar_one()
+    for name in denied:
+        member = db.get(WorkspaceMember, (str(workspace.id), name))
+        blocked_notice(db, workspace, channel, member, message_id=event.id)
+
+
 async def gate_requests(event, context, *, stage_card=None, after_commit=None):
     targets = request_targets(event)
     if not targets:
         return event
     db, workspace = context.extra["db"], context.extra["workspace"]
-    members = request_members(db, workspace, targets)
-    channel_row = None
-    if event.target.startswith("channel/"):
-        channel_row = db.execute(select(Channel).where(Channel.workspace_id == workspace.id, Channel.name == event.target[8:])).scalar_one_or_none()
-    gated = []
-    if channel_row and channel_row.service_id:
-        service = db.get(AgentService, channel_row.service_id)
-        if service and service.request_approver_email:
-            gated.append(RequestReviewer(service.agent_name, service.name, service.request_approver_email))
-    else:
-        from app.services.thread_agent_requests import request_access, blocked_notice
-        from app.services.message_identity import human_sender_email
-        email = human_sender_email(event.payload or {}, event.metadata)
-        for member in members:
-            reviewer = member.request_approver_email
-            kind = KIND
-            if channel_row and event.source.startswith("human:") and (email or context.extra.get("bearer_token")):
-                access = request_access(db, workspace.id, channel_row, member, email)
-                if access == "no":
-                    if member.agent_name not in (event.metadata.get("blocked_agents") or []):
-                        blocked_notice(db, workspace, channel_row, member, message_id=event.id)
-                    targets = [name for name in targets if name != member.agent_name]
-                    continue
-                if access == "approval":
-                    from app.services.thread_agent_requests import issue_for_work
-                    reviewer = member.owner_email
-                    kind = ISSUE_KIND if issue_for_work(db, channel_row) else THREAD_KIND
-            if reviewer:
-                gated.append(RequestReviewer(member.agent_name, member.display_name, reviewer, kind))
+    approval = plan_approval(event, targets, room_approval_facts(event, db, workspace, targets, context.extra.get("bearer_token")))
+    if approval.denied:
+        post_denial_notices(event, db, workspace, approval.denied)
 
     async def post_card(card):
         from app.pipeline_factory import pipeline
@@ -54,7 +64,7 @@ async def gate_requests(event, context, *, stage_card=None, after_commit=None):
             append_message=context.extra.get("append_message"))
         await pipeline.process(card, card_context)
 
-    return await stage_requests(event, db, workspace, targets, gated, stage_card or post_card,
+    return await stage_requests(event, db, workspace, list(approval.targets), approval.reviewers, stage_card or post_card,
                                 after_commit=after_commit)
 
 
@@ -86,7 +96,7 @@ def release_request(db, workspace, approval, actor_label):
                 or request_access(db, workspace.id, channel_row, member, email) == "no"):
             raise HTTPException(403, "Agent sharing changed; this request can no longer start.")
     if accepted and channel_row and channel_row.service_id:
-        from app.routers.agent_services import can_use_service
+        from app.services.access_model import can_use_service
         from app.services.visibility import Viewer
         service = db.get(AgentService, channel_row.service_id)
         email = (original.get("payload") or {}).get("sender_email")

@@ -52,7 +52,7 @@ from app.models import (
 )
 from app.naming import has_unsafe_chars, sanitize_inline
 from app.boundary.conversations import conversation_reads
-from app.services.guest_identity import GUEST_DOMAIN, is_guest_email, is_guest_source
+from app.services.guest_identity import GUEST_CAPABILITY, GUEST_DOMAIN, is_guest_email, is_guest_source
 from app.services.event_store import (
     Channel as EventChannel,
     EventMatch,
@@ -67,7 +67,6 @@ from app.services.event_store import (
 
 logger = logging.getLogger(__name__)
 
-GUEST_CAPABILITY = "guest_turns"
 AGENT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
 MAX_EXCERPTS = 40
 MAX_EXCERPT_CHARS = 8000
@@ -483,30 +482,6 @@ def guest_may_run(db: Session, workspace_id, channel: Optional[Channel], member,
         # launcher): it would run with the owner's full rights. Never route.
         return False
     return any(p.agent_name == member.agent_name for p in (channel.participants or []))
-
-
-def guest_blocked_text(db: Session, workspace: Workspace, channel: Channel, member) -> Optional[str]:
-    """The notice for a shared thread whose agent can't take a guest's request, or None."""
-    link = db.execute(select(ThreadGuestLink).where(
-        ThreadGuestLink.workspace_id == str(workspace.id),
-        ThreadGuestLink.channel_name == channel.name,
-    ).order_by(ThreadGuestLink.created_at.desc()).limit(1)).scalar_one_or_none()
-    if link is None:
-        return None
-    name = member.display_name or member.agent_name
-    owner = link.owner_name or "The person who shared it"
-    if (link.approval_mode or "none") == "off":
-        return f"{owner} doesn't let guests ask {name}. Your message was posted as a comment."
-    if (getattr(member, "capabilities", None) is None and getattr(member, "last_heartbeat", None) is None
-            and (getattr(member, "status", None) or "offline") != "online"):
-        # Never connected (shared, but not started yet): an old launcher isn't the problem.
-        # Cloud agents and Yumi are written online with no heartbeat; they aren't on anyone's computer.
-        return (f"Your message was posted, but {name} hasn't connected yet. "
-                f"{owner} needs to start it on their computer.")
-    if GUEST_CAPABILITY not in (getattr(member, "capabilities", None) or []):
-        return (f"Your message was posted, but {name} can't take requests from guests yet. "
-                f"{owner} needs to update the OpenAgents launcher on their computer.")
-    return f"Your message was posted, but {name} wasn't asked to work."
 
 
 def guest_for_user(db: Session, link: ThreadGuestLink, email: str, name: Optional[str] = None,

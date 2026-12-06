@@ -4,6 +4,7 @@ from typing import Optional
 
 
 GUEST_DOMAIN = "guest.invalid"
+GUEST_CAPABILITY = "guest_turns"
 
 
 def is_guest_source(source: Optional[str]) -> bool:

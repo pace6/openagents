@@ -160,7 +160,7 @@ class RoomPostRules:
             room = replace(room, status="active")
         if room and room.service_id and person:
             metadata["target_agents"] = [self.facts.service_target(message, room, identity.email)]
-            return PreparedRoomPost(message, changes)
+            return PreparedRoomPost(message, changes, check_archive=True)
 
         notices = []
         if person and identity.scope_checks_mentions:
@@ -181,7 +181,8 @@ class RoomPostRules:
                 metadata["target_agents"] = targets or [NO_RESPONSE]
             return PreparedRoomPost(message, replace(changes, notices=tuple(notices),
                                         agents_to_join=tuple(joins), drop_no_response_member=drop_sentinel),
-                                    route_completion=complete, classify_task=task)
+                                    route_completion=complete, classify_task=task,
+                                    check_archive=bool(person and room), check_title=bool(person and room and not identity.guest))
 
         if not room:
             return planned()

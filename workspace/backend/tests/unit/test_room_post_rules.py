@@ -19,18 +19,26 @@ class MemoryRoomFacts:
         self.is_stopped = False
         self.has_completion = False
         self.workflow_agent = None
+        self.revoked = False
+        self.guest_is_agent = False
+        self.guest_is_person = False
+        self.people_only = False
+        self.reviewers = None
+        self.conversation_result = None
+        self.conversation_candidates = None
+        self.conversation_deferred = None
 
     def session_revoked(self, message):
-        return False
+        return self.revoked
 
     def reply_requester(self, message):
         return "alice@example.test" if message.metadata.get("in_reply_to") else None
 
     def guest_agent(self, source):
-        return False
+        return self.guest_is_agent
 
     def guest_person(self, source):
-        return False
+        return self.guest_is_person
 
     def failure_report(self, message):
         return message.metadata.get("status_kind") == "failed"
@@ -42,6 +50,7 @@ class MemoryRoomFacts:
         return self.channel
 
     def agents(self):
+        self.trace.append("read_agents")
         return self.members
 
     def check_private_room(self, message, room, email):
@@ -69,7 +78,7 @@ class MemoryRoomFacts:
         return self.is_stopped
 
     def review_handoff(self, message, room):
-        return None
+        return self.reviewers
 
     def completion_enabled(self):
         return self.has_completion
@@ -78,7 +87,7 @@ class MemoryRoomFacts:
         return True
 
     def addresses_people(self, message):
-        return False
+        return self.people_only
 
     async def director_targets(self, message, room, candidates, identity):
         self.trace.append(("director", room.title))
@@ -86,7 +95,13 @@ class MemoryRoomFacts:
 
     async def conversation_targets(self, message, room, candidates, identity, notices):
         self.trace.append(("conversation", room.status, room.title))
-        return [] if self.blocked else None
+        self.conversation_candidates = candidates
+        self.conversation_deferred = identity.defer_routing
+        if self.blocked:
+            return []
+        if identity.defer_routing and self.conversation_result == []:
+            message.metadata["routing_deferred"] = {"candidates": candidates}
+        return self.conversation_result
 
     async def legacy_targets(self, message, room, identity, *, workflow):
         self.trace.append(("legacy", workflow))
@@ -108,7 +123,7 @@ def test_first_human_post_routes_with_the_projected_title_and_active_state(facts
     facts.channel = replace(facts.channel, status="archived", visibility="private")
     plan = prepare(facts)
 
-    assert facts.trace == [("authorize", "alice@example.test"), ("citation", "room-id"),
+    assert facts.trace == ["read_agents", ("authorize", "alice@example.test"), ("citation", "room-id"),
                            ("conversation", "active", "Review OAuth"), ("legacy", False)]
     assert plan.changes.unarchive
     assert plan.changes.title == "Review OAuth"
@@ -168,3 +183,111 @@ def test_an_uncorrelated_agent_post_in_a_task_room_still_asks_the_classifier(fac
 
     assert plan.classify_task
     assert not plan.route_completion
+
+
+@pytest.mark.parametrize(("source", "targets"), [
+    ("human:alice@example.test", ["yumi"]),
+    ("system:watch", ["yumi"]),
+    ("openagents:writer", ["__no_response__"]),
+    ("system:timer", ["__no_response__"]),
+])
+def test_personal_room_only_routes_people_and_watch_wakes_to_yumi(facts, source, targets):
+    facts.channel = replace(facts.channel, personal=True)
+    plan = prepare(facts, source=source)
+
+    assert plan.message.metadata["target_agents"] == targets
+    assert not plan.changes.agents_to_join
+    assert not any(isinstance(step, tuple) and step[0] in ("conversation", "legacy") for step in facts.trace)
+
+
+def test_service_room_does_not_auto_title_or_join(facts):
+    facts.channel = replace(facts.channel, service_id="service", status="archived")
+    plan = prepare(facts)
+
+    assert plan.message.metadata["target_agents"] == ["writer"]
+    assert plan.check_archive and not plan.check_title
+    assert plan.changes.title is None and plan.changes.posting_person is None
+    assert not plan.changes.agents_to_join
+
+
+def test_room_removes_builtin_mention_from_targets_and_explains_it(facts):
+    facts.members += (RoomAgent("yumi", "Yumi", "cloud:openagents"),)
+    facts.channel = replace(facts.channel, participants=facts.members)
+    facts.conversation_result = []
+    plan = prepare(facts, content="@yumi, could you check?")
+
+    assert plan.message.metadata["target_agents"] == ["__no_response__"]
+    assert facts.conversation_candidates == ["writer", "reviewer"]
+    [notice] = plan.changes.notices
+    assert notice.kind == "builtin_not_in_thread"
+    assert "yumi is a personal assistant" in notice.text
+
+
+@pytest.mark.parametrize(("source", "flag", "metadata"), [
+    ("openagents:writer", "guest_is_agent", {}),
+    ("human:guest@guest.invalid", "guest_is_person", {"share_hold": True}),
+    ("openagents:writer", None, {"status_kind": "failed"}),
+    ("openagents:writer", "revoked", {}),
+])
+def test_room_early_returns_do_not_read_candidates_or_route(facts, source, flag, metadata):
+    if flag:
+        setattr(facts, flag, True)
+    plan = prepare(facts, source=source, **metadata)
+
+    assert facts.trace == []
+    assert not plan.route_completion and not plan.classify_task
+    if flag == "revoked":
+        assert plan.message.metadata["session_error"] == "session_revoked"
+        assert "target_agents" not in plan.message.metadata
+    else:
+        assert plan.message.metadata["target_agents"] == ["__no_response__"]
+
+
+def test_routine_post_keeps_the_routine_roster(facts):
+    facts.channel = replace(facts.channel, name="routines:writer")
+    plan = prepare(facts, content="@reviewer check this")
+
+    assert plan.message.metadata["target_agents"] == ["reviewer"]
+    assert not plan.changes.agents_to_join and not plan.changes.drop_no_response_member
+
+
+def test_explicit_agent_handoff_joins_the_target_and_drops_the_sentinel(facts):
+    facts.channel = replace(facts.channel, participants=(facts.members[0], RoomAgent("__no_response__", None, None)))
+    plan = prepare(facts, source="openagents:writer", explicit_targets=["reviewer"])
+
+    assert plan.message.metadata["target_agents"] == ["reviewer"]
+    assert plan.changes.agents_to_join == ("reviewer",)
+    assert plan.changes.drop_no_response_member
+
+
+def test_people_only_post_wakes_no_agent(facts):
+    facts.people_only = True
+    plan = prepare(facts)
+    assert plan.message.metadata["target_agents"] == ["__no_response__"]
+    assert ("legacy", False) not in facts.trace
+
+
+def test_review_handoff_targets_reviewers_without_the_legacy_router(facts):
+    facts.reviewers = ["reviewer"]
+    plan = prepare(facts, source="openagents:writer")
+    assert plan.message.metadata["target_agents"] == ["reviewer"]
+    assert ("legacy", False) not in facts.trace
+
+
+def test_legacy_workflow_mode_uses_its_router_even_for_an_explicit_handoff(facts):
+    facts.channel = replace(facts.channel, orchestration_mode="workflow")
+    plan = prepare(facts, source="openagents:reviewer", explicit_targets=["writer"])
+    assert plan.message.metadata["target_agents"] == ["reviewer"]
+    assert ("legacy", True) in facts.trace
+
+
+@pytest.mark.parametrize("defer", [False, True])
+def test_conversation_result_takes_precedence_over_the_legacy_router(facts, defer):
+    facts.person = replace(facts.person, defer_routing=defer)
+    facts.conversation_result = [] if defer else ["writer"]
+    plan = prepare(facts)
+
+    assert facts.conversation_deferred == defer
+    assert ("legacy", False) not in facts.trace
+    assert plan.message.metadata["target_agents"] == (["__no_response__"] if defer else ["writer"])
+    assert ("routing_deferred" in plan.message.metadata) == defer
