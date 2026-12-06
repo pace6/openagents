@@ -971,15 +971,53 @@ class TestBuiltinPresence:
             db.commit()
             assert len(futures) == 1
             futures[0].result(timeout=5)
-            assert [row["source"] for row in feed] == [post.source, "system:workspace"]
-            assert feed[0]["id"] == post.id
-            assert feed[1]["metadata"]["system_notice"] == "builtin_not_in_thread"
-            assert feed[1]["timestamp"] == post.timestamp + 1
+            assert [row["source"] for row in feed] == ["system:workspace"]
+            assert feed[0]["metadata"]["system_notice"] == "builtin_not_in_thread"
+            assert feed[0]["timestamp"] == post.timestamp + 1
+            assert any(row["id"] == post.id for row in _events(client, data, ch))
         else:
             db.rollback()
             db.commit()
             assert not futures and not feed
             assert not _events(client, data, ch, limit=6)
+
+    def test_file_upload_publishes_only_the_notice_and_keeps_the_attachment_post_in_history(
+        self, client, yumi_enabled, monkeypatch, tmp_path,
+    ):
+        import base64
+        from app import cache
+        from app.routers import files
+        from app.storage import LocalFileStore
+
+        data = _create_workspace(client)
+        ch = _make_thread(client, data, "No Yumi here", ["agent-alpha"], master="agent-alpha")
+        store = LocalFileStore(str(tmp_path))
+        feed = []
+
+        def publish(channel, payload):
+            if channel == f"ws:{data['workspaceId']}:events":
+                feed.append(json.loads(payload))
+
+        monkeypatch.setattr(cache, "publish_event", publish)
+        monkeypatch.setattr(files, "get_file_store", lambda: store)
+        response = client.post("/v1/files/base64", headers=_hdr(data), json={
+            "network": data["workspaceId"],
+            "channel_name": ch,
+            "filename": "report.txt",
+            "content_type": "text/plain",
+            "content_base64": base64.b64encode(b"report").decode(),
+            "source": "human:raphael",
+            "post_to_channel": True,
+            "caption": "@yumi Can you help?",
+        })
+        assert response.status_code == 200, response.text
+        uploaded = response.json()["data"]
+        assert uploaded["posted_to_channel"]
+
+        post, notice = sorted(_events(client, data, ch), key=lambda row: (row["timestamp"], row["id"]))
+        assert post["payload"]["attachments"][0]["file_id"] == uploaded["id"]
+        assert notice["metadata"]["system_notice"] == "builtin_not_in_thread"
+        assert [row["id"] for row in feed] == [notice["id"]]
 
     def test_yumi_stays_silent_where_not_a_participant(self, client, yumi_enabled, db, monkeypatch):
         from app.services import cloud_agent

@@ -53,10 +53,8 @@ def append_for_caller(session, message, notice_output=None):
         if notice_output is not None:
             notice_output.extend(appended.notices)
         elif appended.notices:
-            # Callers with a feed of their own publish this batch with their snapshot.
-            work.after_caller_commit(partial(
-                publish_message_feed, message.network_id, event_payload(appended.message), appended.notices,
-            ))
+            # This caller uses polling for posts and publishes only notices to the feed.
+            work.after_caller_commit(partial(publish_notices, message.network_id, appended.notices))
         return appended.message
 
 
