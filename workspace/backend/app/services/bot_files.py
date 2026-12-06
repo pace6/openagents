@@ -25,6 +25,7 @@ the trash), and changes only records it may act on, as deleting one file on
 the web takes. It never deletes for good: the trash only, no purge.
 """
 
+from app.services.bot_paging import Document, InvalidCursor, Page, schemas
 from app.services.event_store import EventStore, ReceiptId, Service
 import base64
 import binascii
@@ -129,6 +130,7 @@ TOOLS = [
         },
     },
 ]
+TOOLS = [schemas([tool])[0] if tool["name"] in {"workspace_list_files", "workspace_read_file"} else tool for tool in TOOLS]
 NAMES = {t["name"] for t in TOOLS}
 
 # The post tools' `files` (bot_post, grokbot_agent, dots_agent).
@@ -139,9 +141,6 @@ ATTACH = {"type": "array", "items": {"type": "string"}, "description": (
 
 _IMAGE_SIDE = 1600             # longest side a photo is sent at
 _IMAGE_BYTES = 4 * 1024 * 1024  # a photo that cannot be made smaller than this is not sent
-_TEXT_CHARS = 40_000
-_SCANNED = 2000                 # records a listing looks through at most
-_LISTED = 100                   # files a listing names at most
 
 
 def _text(t: str, error: bool = False) -> dict:
@@ -204,11 +203,15 @@ def _image(data: bytes, mime: str) -> Optional[tuple]:
         return (data, mime) if len(data) <= _IMAGE_BYTES and mime in ("image/jpeg", "image/png", "image/webp", "image/gif") else None
 
 
-def _opened(record, filename: str, where: str, images: bool) -> dict:
+def _opened(record, filename: str, where: str, images: bool, args: dict, cfg) -> dict:
     """The file as an MCP tool result: a photo as an image, a text file as text."""
     from app.services.message_attachments import _is_text
     from app.storage import get_file_store
 
+    try:
+        page = Page.open(args, "file", cfg.workspace_id, cfg.agent_name, record.id, record.storage_key)
+    except InvalidCursor as exc:
+        return _text(str(exc), error=True)
     data = get_file_store().read(record.storage_key)
     mime = (record.content_type or "").split(";")[0].strip().lower()
     if mime.startswith("image/"):
@@ -218,13 +221,14 @@ def _opened(record, filename: str, where: str, images: bool) -> dict:
         if image is None:
             return _text(f"{filename} is an image this tool cannot send (too large or not readable).", error=True)
         return {"content": [
-            {"type": "text", "text": f"{filename}, {where}:"},
+            {"type": "text", "text": f"{filename}, {where} (file_id {record.id}). Image complete."},
             {"type": "image", "data": base64.b64encode(image[0]).decode("ascii"), "mimeType": image[1]},
         ], "isError": False}
     if _is_text(record.content_type, record.filename) and b"\x00" not in data[:4096]:
         text = data.decode("utf-8", errors="replace")
-        more = f"\n[… {len(text) - _TEXT_CHARS} more characters not shown]" if len(text) > _TEXT_CHARS else ""
-        return _text(f"--- {filename} ({record.content_type}) ---\n{text[:_TEXT_CHARS]}{more}")
+        return _text(page.render([Document(text)] if not page.offset else [],
+                                 header=f"--- {filename} ({record.content_type}, file_id {record.id}) ---",
+                                 remaining="file text"))
     return _text(f"{filename} ({record.content_type}) is neither an image nor text: it cannot be opened here.", error=True)
 
 
@@ -281,18 +285,19 @@ def _size(n: Optional[int]) -> str:
 
 def list_files(db, cfg, owner_email: Optional[str], args: dict) -> dict:
     from app.services import files_write as fw
+    from app.models import FileRecord
     bot, may = _access(db, cfg, owner_email)
     if args.get("trash") is True:
-        rows = db.execute(_readable_query(db, cfg, bot, "deleted").limit(_SCANNED)).scalars().all()
+        page = Page.open(args, "file-trash", cfg.workspace_id, cfg.agent_name, owner_email)
+        rows = db.scalars(_readable_query(db, cfg, bot, "deleted").order_by(FileRecord.id))
         entries = fw.trash_entries([r for r in rows if may(r, "read")])
-        if not entries:
-            return _text("The trash has nothing you may see.")
-        lines = [f"In the trash ({len(entries)}), newest first:"]
-        for e in entries[:_LISTED]:
+        lines = []
+        for e in entries[page.offset:]:
             when = f", deleted {e['deleted_at'][:16].replace('T', ' ')}" if e["deleted_at"] else ""
             count = f", {e['file_count']} files" if e["kind"] == "folder" else ""
             lines.append(f"- {e['kind']} {e['path']}{count}{when} · trash_id {e['trash_id']}")
-        return _text("\n".join(lines))
+        return _text(page.render(lines, header=f"In the trash ({len(entries)}), newest first:",
+                                 empty="The trash has nothing you may see."))
 
     raw = _given(args, "folder") or ""
     folder = fw.normalize_folder_path(raw) if raw.strip("/ ") else ""
@@ -300,18 +305,18 @@ def list_files(db, cfg, owner_email: Optional[str], args: dict) -> dict:
         return _text("That is not a folder path.", error=True)
     if folder:
         folder = fw.folder_named(db, str(cfg.workspace_id), folder) or folder
-    from app.models import FileRecord
+    recursive = args.get("recursive") is True
+    page = Page.open(args, "files", cfg.workspace_id, cfg.agent_name, owner_email, folder, recursive)
     query = _readable_query(db, cfg, bot)
     if folder:
         query = query.where(FileRecord.filename.startswith(f"{folder}/", autoescape=True))
-    rows = db.execute(query.order_by(FileRecord.filename).limit(_SCANNED)).scalars().all()
+    rows = db.scalars(query.order_by(FileRecord.filename, FileRecord.id))
     rows = [r for r in rows if may(r, "read")]
     if not rows:
         return _text(f'Files has no folder "{folder}" with anything you may see.' if folder
                      else "Files has nothing you may see.")
 
     prefix = f"{folder}/" if folder else ""
-    recursive = args.get("recursive") is True
     folders: dict = {}   # folder (below this one) -> files under it at any depth
     files = []
     for r in rows:
@@ -327,18 +332,13 @@ def list_files(db, cfg, owner_email: Optional[str], args: dict) -> dict:
         if recursive or len(parts) == 1:
             files.append(r)
 
-    lines = [f"Files in {folder}:" if folder else "Files at the top level:"]
+    heading = f"Files in {folder}:" if folder else "Files at the top level:"
+    lines = []
     if folders:
-        lines.append("Folders:")
-        lines += [f"- {prefix}{sub}/ ({n} files)" for sub, n in sorted(folders.items())]
+        lines += [f"- Folder {prefix}{sub}/ ({n} files)" for sub, n in sorted(folders.items())]
     if files:
-        lines.append("Files:")
-        lines += [f"- {r.filename} · {r.content_type} · {_size(r.size)} · file_id {r.id}" for r in files[:_LISTED]]
-        if len(files) > _LISTED:
-            lines.append(f"[… {len(files) - _LISTED} more files: list a folder further down]")
-    if not folders and not files:
-        lines.append("(empty)")
-    return _text("\n".join(lines))
+        lines += [f"- {r.filename} · {r.content_type} · {_size(r.size)} · file_id {r.id}" for r in files]
+    return _text(page.render(lines[page.offset:], header=heading, empty="(empty)"))
 
 
 def _writer(db, cfg, owner_email: Optional[str]) -> Optional[str]:
@@ -629,15 +629,18 @@ async def call(db, name: str, cfg, fields: dict, args: dict, owner_email: Option
         if wanted:
             match = next(((r, n) for r, n in _files(db, cfg, fields) if r.id == wanted), None)
             if match is not None:
-                return _opened(match[0], match[1], "attached to the message addressed to you", images)
+                return _opened(match[0], match[1], "attached to the message addressed to you", images, args, cfg)
         _, may = _access(db, cfg, owner_email)
         record = _record(db, cfg, may, wanted or None, None if wanted else _given(args, "path"))
         if record is None:
             return _text("No file with that file_id or path, attached to the message addressed to you "
                          "or in Files, that you may read.", error=True)
-        return _opened(record, record.filename, "in Files", images)
+        return _opened(record, record.filename, "in Files", images, args, cfg)
     if name == "workspace_list_files":
-        return list_files(db, cfg, owner_email, args)
+        try:
+            return list_files(db, cfg, owner_email, args)
+        except InvalidCursor as exc:
+            return _text(str(exc), error=True)
 
     problem = _writer(db, cfg, owner_email)
     if problem:

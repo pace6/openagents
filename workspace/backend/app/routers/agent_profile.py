@@ -18,7 +18,6 @@ GET /v1/agents/{agent}/shared-context Machine-only. What a run may use when the
 Registered in app/main.py up front so milestone branches never touch main.py.
 """
 
-import logging
 from datetime import datetime, timezone
 from typing import List, Optional
 
@@ -31,7 +30,6 @@ from app.models import Channel, KnowledgeEntry, Node, User, WorkspaceMember
 from app.response import ResponseCode, json_response, success_response
 from app.routers.network import AGENT_TIMEOUT, _resolve_workspace, _verify_workspace_access, live_presence
 
-logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/v1", tags=["agent_profile"])
 
@@ -131,17 +129,6 @@ def _knowledge_by_slugs(db: Session, workspace_id: str, slugs: List[str]) -> Lis
     ).scalars().all()
     by_slug = {r.slug: r for r in rows}
     return [by_slug[s] for s in slugs if s in by_slug]
-
-
-def _knowledge_content(entry: KnowledgeEntry) -> str:
-    if not entry.storage_key:
-        return ""
-    from app.storage import get_file_store
-    try:
-        return get_file_store().read(entry.storage_key).decode("utf-8")
-    except Exception as e:  # missing blob, storage hiccup — never fail the run
-        logger.warning("agent_profile: could not read knowledge %s: %s", entry.slug, e)
-        return ""
 
 
 def _owner_display_name(db: Session, email: Optional[str]) -> Optional[str]:
@@ -323,9 +310,11 @@ def agent_shared_context(
         "request_approver_email": member.request_approver_email,
     }
     if apply:
+        from app.services.knowledge_body import read
+
         budget = SHARED_KNOWLEDGE_CAP
         for entry in _knowledge_by_slugs(db, workspace.id, member.allowed_knowledge or []):
-            content = _knowledge_content(entry)
+            content = read(db, entry.id)
             truncated = False
             if len(content) > budget:
                 content = content[:max(0, budget)]

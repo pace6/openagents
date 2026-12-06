@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.models import Node, WorkspaceMember
-from app.response import success_response
+from app.response import ResponseCode, json_response, success_response
 from app.routers.network import _resolve_workspace, _verify_workspace_access
 from app.services import bot_issues
 
@@ -44,8 +44,11 @@ class AgentCall(BaseModel):
     args: dict = Field(default_factory=dict)
 
 
-def _answer(result: dict) -> dict:
-    return success_response({"ok": not result.get("isError"), "text": result["content"][0]["text"]})
+def _answer(result: dict):
+    data = {"ok": not result.get("isError"), "text": result["content"][0]["text"]}
+    if (result.get("_meta") or {}).get("status") == 400:
+        return json_response(ResponseCode.BAD_REQUEST, data["text"], data=data)
+    return success_response(data)
 
 
 @router.post("/bot-tools")

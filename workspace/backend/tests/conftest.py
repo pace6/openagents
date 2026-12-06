@@ -7,9 +7,12 @@ Registers custom compilers so PostgreSQL-specific types work with SQLite.
 Uses StaticPool to share a single in-memory database across all connections.
 """
 
+import os
+import uuid
+
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -57,6 +60,28 @@ def _rewrite_pg_to_sqlite(conn, cursor, statement, parameters, context, executem
 
 
 TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+
+@pytest.fixture(scope="module")
+def postgres_scratch():
+    uri = os.getenv("OPENAGENTS_TEST_POSTGRES_SCRATCH_URL")
+    if not uri:
+        pytest.skip("set OPENAGENTS_TEST_POSTGRES_SCRATCH_URL to run PostgreSQL checks")
+    schema = "workspace_test_" + uuid.uuid4().hex
+    admin = create_engine(uri)
+    assert admin.dialect.name == "postgresql"
+    scratch = create_engine(uri, connect_args={"options": f"-csearch_path={schema},public -cstatement_timeout=10000"})
+    with admin.begin() as conn:
+        conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public"))
+        conn.execute(text(f"CREATE SCHEMA {schema}"))
+    try:
+        Base.metadata.create_all(scratch, checkfirst=False)
+        yield scratch, schema
+    finally:
+        scratch.dispose()
+        with admin.begin() as conn:
+            conn.execute(text(f"DROP SCHEMA {schema} CASCADE"))
+        admin.dispose()
 
 
 def override_get_db():

@@ -27,6 +27,7 @@ from sqlalchemy import select
 
 from app.models import Channel, ChannelMember
 from app.services import bot_files
+from app.services.bot_paging import InvalidCursor, Page, schemas
 from app.services.event_store import EventMatch, EventStore, ExactTarget, Order, POSTED, Projection, Service, Since
 
 TOOLS = [
@@ -45,6 +46,7 @@ TOOLS = [
         "name": "workspace_post_message",
         "description": (
             "Post a message under your name in a room you are in. Use workspace_post_reply to answer in the original thread. "
+            "Limit: 16,000 characters. Split longer posts or attach a file. "
             "When a wake is answered in another room, pass its reference here. "
             "Send the same key again if you retry, so the message is posted once."
         ),
@@ -67,6 +69,7 @@ TOOLS = [
     },
 ]
 
+TOOLS[0] = schemas(TOOLS[:1])[0]
 NAMES = {t["name"] for t in TOOLS}
 
 _KEY_WINDOW_MS = 24 * 3600 * 1000
@@ -103,7 +106,7 @@ def _rooms(db, cfg) -> list:
             ChannelMember.agent_name == cfg.agent_name,
             Channel.status == "active",
         )
-        .order_by(Channel.created_at)
+        .order_by(Channel.created_at, Channel.id)
     ).scalars().all())
 
 
@@ -203,9 +206,12 @@ async def call(db, name: str, link, provider: str, args: dict, by_reference) -> 
             return _text(problem, error=True)
     rooms = _rooms(db, cfg)
     if name == "workspace_list_rooms":
-        if not rooms:
-            return _text("You are in no room yet. Someone in the team adds you to one.")
-        return _text("Your rooms:\n" + "\n".join("- " + _label(c) for c in rooms))
+        try:
+            page = Page.open(args, "room-list", cfg.workspace_id, cfg.agent_name)
+        except InvalidCursor as exc:
+            return _text(str(exc), error=True)
+        return _text(page.render(("- " + _label(c) for c in rooms[page.offset:]), header="Your rooms:",
+                                 remaining="rooms", empty="You are in no room yet. Someone in the team adds you to one."))
 
     channel, problem = _room(rooms, args.get("room"))
     if channel is None:

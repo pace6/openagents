@@ -5,6 +5,7 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import uuid
 
 import httpx
@@ -536,13 +537,66 @@ def test_without_a_reference_a_dot_reads_its_room_and_answers_a_message(client, 
     thread = _call(client, key, "workspace_read_thread", {"bot": "dot", "message": event["id"]})
     text = thread["content"][0]["text"]
     assert thread["isError"] is False and "The message addressed to you" in text and f'message "{event["id"]}"' in text
-    posted = _call(client, key, "workspace_post_reply", {"bot": "dot", "message": event["id"], "text": "I do."})
+    message_id = re.search(r"\(id ([^)]+)\)", room["content"][0]["text"]).group(1)
+    posted = _call(client, key, "workspace_post_reply", {"bot": "dot", "message": message_id, "text": "I do."})
     assert posted["isError"] is False
     (reply,) = _posts(db)
     assert (reply.metadata_ or {}).get("in_reply_to") == event["id"]
 
     unplaced = _call(client, key, "workspace_post_reply", {"bot": "dot", "text": "where?"})
     assert unplaced["isError"] is True and "Name the room" in unplaced["content"][0]["text"]
+
+
+def test_dot_pages_thread_and_room_list_with_ids(client, workspace, db, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from app.models import Channel, ChannelMember
+
+    _add_dot(client, workspace)
+    key = _key(_setup(client, workspace))
+    _room(db, workspace, bots=("dot",))
+    trigger = _trigger(db, workspace, content="Current question")
+    start = datetime.now(timezone.utc)
+    for i in range(12):
+        room_name = f"extra-room-{i:02}"
+        channel = Channel(id=str(uuid.uuid4()), workspace_id=workspace["id"], name=room_name,
+                          title=room_name + " " + "r" * 150, created_at=start + timedelta(seconds=i))
+        db.add(channel)
+        db.flush()
+        db.add(ChannelMember(channel_id=channel.id, agent_name="dot"))
+        db.add(EventRecord(id=f"thread-row-{i}", network_id=workspace["id"], type="workspace.message.posted",
+                           target=CHANNEL, source=HUMAN, timestamp=i + 10,
+                           payload={"content": f"Prior message {i}: " + "x" * 200}))
+    db.commit()
+    monkeypatch.setattr(config, "BOT_READ_CHARS", 1600)
+
+    def pages(tool, args):
+        for _ in range(20):
+            response = _call(client, key, tool, args)
+            assert not response["isError"], response
+            text = response["content"][0]["text"]
+            yield text
+            cursor = re.search(r"^Cursor: (\S+)$", text, re.M)
+            if not cursor:
+                return
+            args["cursor"] = cursor.group(1)
+        pytest.fail("paging did not terminate")
+
+    history = list(pages("workspace_read_thread", {"bot": "dot", "message": trigger["id"]}))
+    ids = re.findall(r"\(id ([^)]+)\)", "\n".join(history))
+    assert len(history) > 1 and len(ids) == 13
+    assert set(ids) == {trigger["id"], *(f"thread-row-{i}" for i in range(12))}
+    rooms = list(pages("workspace_list_rooms", {"bot": "dot"}))
+    listed = re.findall(r"\((extra-room-\d+)\)", "\n".join(rooms))
+    assert len(rooms) > 1 and listed == [f"extra-room-{i:02}" for i in range(12)]
+
+
+def test_dot_gets_a_bad_request_tool_error_for_nul_in_knowledge(client, workspace):
+    _add_dot(client, workspace)
+    key = _key(_setup(client, workspace))
+    result = _call(client, key, "workspace_create_knowledge", {"bot": "dot", "title": "NUL", "content": "a\x00b"})
+    assert result["isError"] is True and result["_meta"]["status"] == 400
+    assert "U+0000" in result["content"][0]["text"]
 
 
 def test_without_a_reference_a_dot_stays_in_its_own_rooms(client, workspace, db):

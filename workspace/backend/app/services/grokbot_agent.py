@@ -72,7 +72,6 @@ _POLL_SECONDS = 3.0
 # How long a wake's reference can still be read and answered.
 _REFERENCE_AGE = 2 * 3600
 _CHALLENGE_AGE = 15 * 60
-_CONTEXT_CHARS = int(os.environ.get("GROKBOT_CONTEXT_CHARS", "12000"))
 _REPLY_CHARS = 16000
 # Where a routine's webhook may point. xAI's docs show the "POST to" address
 # only in the routine itself, never its host, so any public https address is
@@ -419,6 +418,7 @@ _TOOLS = [
         "name": "workspace_post_reply",
         "description": (
             "Post your answer in the thread a wake refers to, under your name: at most once per wake, "
+            "up to 16,000 characters (split longer answers or attach a file), "
             "with the same reference: to a person as in any conversation, to a bot only when its message "
             "calls for an answer."
         ),
@@ -462,6 +462,9 @@ from app.services.event_store import (
     WorkspaceEvents,
 )
 
+from app.services.bot_paging import schemas as _read_schemas
+
+_TOOLS[0] = _read_schemas(_TOOLS[:1])[0]
 _TOOLS = bot_context.unbound(
     _TOOLS + bot_files.TOOLS + bot_rooms.TOOLS + bot_approvals.TOOLS + bot_knowledge.TOOLS + bot_issues.TOOLS + bot_post.TOOLS)
 
@@ -543,11 +546,15 @@ async def call_tool(db, name: str, cfg, fields: dict, owner: str, args: dict) ->
     """One of CONTEXT_TOOLS for the bot ``cfg`` in the room and message ``fields`` name (Grok Bot, ChatGPT dots)."""
     if name == "workspace_read_thread":
         from fastapi import HTTPException
+        from app.services.bot_paging import InvalidCursor
         try:
-            text = thread_text(db, cfg, fields)
+            text = thread_text(db, cfg, fields, args)
+        except InvalidCursor as exc:
+            return _tool_text(str(exc), error=True)
         except HTTPException as exc:
             return _tool_text(str(exc.detail), error=True)
-        note_read(fields)
+        if not args.get("cursor"):
+            note_read(fields)
         return _tool_text(text)
     if name == "workspace_post_reply":
         return await post_text(db, cfg, fields, args.get("text"), args.get("files"), owner)
@@ -574,71 +581,72 @@ def _reference(db, link: Link, reference):
     return cfg, fields
 
 
-def thread_text(db, cfg, fields: dict) -> str:
+def thread_text(db, cfg, fields: dict, args: dict) -> str:
     """The thread a wake points at, as the bot reads it (Grok Bot, ChatGPT dots)."""
-    from app.services.cloud_agent import _build_conversation_context, speaker_label
+    from app.services.bot_paging import Document, Page, batches
+    from app.services.bot_rooms import message_line, read_assistant_room
+    from app.services.event_store import BeforeTime, Channel, ChatKind, DirectPair, EventMatch, Like
     from app.services.virtual_rooms import is_virtual_target
     if is_virtual_target(fields["c"]):
-        from app.services.bot_rooms import read_assistant_room
-
-        text = read_assistant_room(db, cfg, fields["c"].removeprefix("channel/"), {})
-        return (text + "\n\nA reply here goes to your DM with the owner. "
+        tail = ("A reply here goes to your DM with the owner. "
                 f"Call workspace_post_reply with {pass_back(cfg, fields)} and useful text, or exactly NO_REPLY if none is needed.")
+        return read_assistant_room(db, cfg, fields["c"].removeprefix("channel/"), {"cursor": args.get("cursor")}, tail=tail)
 
-    history = _build_conversation_context(
-        db, cfg.workspace_id, fields["c"], cfg.agent_name,
-        conversation_source=fields.get("s") or None,
-        # Everything said so far, the trigger and anything after it included.
-        before_timestamp=int(time.time() * 1000) + 1,
-        max_chars=_CONTEXT_CHARS,
-        attribute_speakers=True,
-    )
-    lines = [
-        f"[you] {m['content']}" if m.get("role") == "assistant" else m.get("content", "")
-        for m in history if m.get("content")
-    ]
-    trigger = EventStore(db, cfg.workspace_id, Service()).get_events(ReceiptId(fields.get("e"))).get(fields.get("e")) if fields.get("e") else None
+    target, source = fields["c"], fields.get("s")
+    page = Page.open(args, "thread", cfg.workspace_id, cfg.agent_name, target, source, fields.get("e"),
+                     snapshot=int(time.time() * 1000) + 1)
+    store = EventStore(db, cfg.workspace_id, Service())
+    trigger = store.get_events(ReceiptId(fields["e"])).get(fields["e"]) if fields.get("e") else None
     reaction = fields.get("r") if isinstance(fields.get("r"), str) else ""
-    addressed = ""
+    introduction = []
     if reaction:
-        addressed = reaction
+        introduction.append(f"A reaction to your message:\n{reaction}")
     elif trigger is not None:
-        tp = trigger.payload or {}
-        addressed = f"[{speaker_label(trigger.source or '', tp)}] {tp.get('content', '')}"
-    text = (
-        f"You are @{cfg.agent_name} in this Erawan Workspace thread. Messages, oldest first "
-        "([you] is you):\n" + ("\n".join(lines) or "(none)")
-    )
+        files = bot_files.files_note(db, cfg, fields)
+        introduction.append("The message addressed to you:\n" + message_line(trigger) + ("\n\n" + files if files else ""))
+    extras = []
     if trigger is not None:
         from app.services.room_roster import safe_room_note
         sender, stamp = (fields.get("s"), {"acting_for": (fields.get("s") or "").removeprefix("human:")}) \
             if reaction else (trigger.source, trigger.metadata_)
         room = safe_room_note(db, cfg.workspace_id, fields["c"], cfg.agent_name, sender, stamp)
         if room:
-            text += "\n\n" + room
+            extras.append(room)
     from app.services.thread_collaboration import instructions_for
     room_rules = instructions_for(db, cfg.workspace_id, fields["c"], cfg.agent_name)
     if room_rules:
-        text += "\n\n" + room_rules
-    if addressed:
+        extras.append(room_rules)
+    if introduction:
         # What of the team's knowledge base bears on it, so the answer does not
         # hang on the bot choosing to search (app/services/bot_knowledge.py).
         knowledge = bot_knowledge.context_for(db, cfg.workspace_id, cfg.agent_name,
                                               (trigger.payload or {}).get("content", "") if trigger is not None else "")
         if knowledge:
-            text += "\n\n" + knowledge
-        text += ("\n\nA reaction to your message:\n" if reaction else "\n\nThe message addressed to you:\n") + addressed
-        files = "" if reaction else bot_files.files_note(db, cfg, fields)
-        if files:
-            text += "\n\n" + files
+            extras.append(knowledge)
+    if extras:
+        introduction.append(Document("\n\n".join(extras)))
     # The tools a plugin lists are fixed when it is added: one added before the
     # issue tools came has none, and the bot should say why, not that it cannot.
     same = pass_back(cfg, fields)
-    text += (f"\n\nAsked to file work as an issue: workspace_create_issue with {same} "
+    tail = (f"Asked to file work as an issue: workspace_create_issue with {same} "
              "(workspace_list_boards names the boards). If your tools have no workspace_create_issue, "
              "say that your owner has to refresh the plugin's tools (or add it again), so you get it.")
-    text += "\n\n" + reply_rule.thread_end(same, bool(reaction))
-    return text
+    tail += "\n\n" + reply_rule.thread_end(same, bool(reaction))
+
+    def items():
+        yield from introduction[page.offset:]
+        if not target.startswith("channel/") and (not source or target == source):
+            return
+        room = Channel(target.removeprefix("channel/")) if target.startswith("channel/") else DirectPair(source, target)
+        match = EventMatch(chat=ChatKind.INCLUDING_MISSING, source=(Like("human:%"), Like("openagents:%")),
+                           exclude_id=trigger.id if trigger and not reaction else None, unrecalled=True,
+                           exclude_routing=True)
+        for row in batches(lambda offset, limit: store.read_messages(room, BeforeTime(page.snapshot, limit, offset), match),
+                           max(0, page.offset - len(introduction))):
+            yield message_line(row)
+
+    return page.render(items(), header=f"You are @{cfg.agent_name} in this Workspace thread. History is oldest first on this page.",
+                       remaining="older messages", reverse=True, tail=tail)
 
 
 def pass_back(cfg, fields: dict) -> str:

@@ -34,11 +34,13 @@ pytestmark = [
 
 @pytest.fixture
 def pg_engine():
-    from sqlalchemy import create_engine
+    from sqlalchemy import create_engine, text
     from app.database import Base
     import app.models  # noqa: F401 — register models
 
     engine = create_engine(TEST_DATABASE_URL)
+    with engine.begin() as conn:
+        conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
     Base.metadata.create_all(bind=engine)
     yield engine
     Base.metadata.drop_all(bind=engine)

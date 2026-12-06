@@ -10,6 +10,48 @@ def _headers(workspace):
     return {"X-Workspace-Token": workspace["token"]}
 
 
+def test_rest_reads_updates_and_lists_with_no_knowledge_file_store(client, workspace, db, monkeypatch):
+    from app.models import KnowledgeEntry
+
+    def not_a_file():
+        pytest.fail("knowledge REST touched file storage")
+
+    monkeypatch.setattr("app.storage.get_file_store", not_a_file)
+    headers = _headers(workspace)
+    network = workspace["id"]
+    body = "# Markdown\n\nภาษาไทย\n"
+    create = client.post("/v1/knowledge", headers=headers, json={"network": network, "title": "Reference", "content": body})
+    assert create.status_code == 200 and create.json()["data"]["content"] == body
+    entry = create.json()["data"]
+    db.get(KnowledgeEntry, entry["id"]).storage_key = "old/file.md"
+    db.commit()
+    assert entry["content_size"] == len(body.encode())
+    listing = client.get("/v1/knowledge", headers=headers, params={"network": network}).json()["data"]["entries"]
+    assert len(listing) == 1 and "content" not in listing[0]
+    assert listing[0]["storage_key"] is None
+    text = body + "edited\n"
+    path = f"/v1/knowledge/{entry['id']}"
+    updated = client.put(path, headers=headers, json={"network": network, "content": text})
+    assert updated.status_code == 200 and updated.json()["data"]["content"] == text
+    assert updated.json()["data"]["storage_key"] is None
+    assert client.get(path, headers=headers).json()["data"]["content"] == text
+    by_slug = client.get("/v1/knowledge/by-slug/reference", headers=headers, params={"network": network})
+    assert by_slug.json()["data"]["content"] == text
+    assert by_slug.json()["data"]["storage_key"] is None
+
+
+def test_rest_rejects_nul_on_create_and_update(client, workspace):
+    headers = _headers(workspace)
+    entry = {"network": workspace["id"], "title": "Reference", "content": "original"}
+    bad = client.post("/v1/knowledge", headers=headers, json={**entry, "content": "a\x00b"})
+    assert bad.status_code == 400 and "U+0000" in bad.json()["message"]
+    entry_id = client.post("/v1/knowledge", headers=headers, json=entry).json()["data"]["id"]
+    path = f"/v1/knowledge/{entry_id}"
+    bad = client.put(path, headers=headers, json={"network": workspace["id"], "content": "a\x00b"})
+    assert bad.status_code == 400 and "U+0000" in bad.json()["message"]
+    assert client.get(path, headers=headers).json()["data"]["content"] == "original"
+
+
 class TestCreateKnowledge:
     def test_create_entry(self, client, workspace):
         resp = client.post(

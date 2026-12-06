@@ -820,6 +820,44 @@ line in the room instead of silence. Grok Bots and dots post their own
 answers over MCP, so a deploy loses nothing of theirs. Live streams still
 drop and reconnect.
 
+## Bot reads and knowledge storage
+
+The existing server-side bot read tools accept an optional `cursor`. Keep the
+same arguments when following it. Each page says what remains. `BOT_READ_CHARS`
+sets the character budget (20,000 by default). A message or issue comment that
+will not fit on a page by itself is returned whole. Long Markdown, issue
+descriptions and text files continue within the same item. Images keep their
+existing image response. Ordinary room message IDs can be used with
+`workspace_post_reply(message=...)`. DM and assistant-note replies use the
+wake reference. The tool descriptions give the 16,000-character posting limit.
+
+Revision `e108` moves Knowledge Markdown into `knowledge_bodies`, separate from
+the metadata used by listing and authorization. `pg_trgm` indexes message text
+and knowledge bodies. `/v1/knowledge` continues to serve `content` and accepts
+the same write fields. Existing public share snapshots keep their separate
+published copies. The legacy `storage_key` response field returns `null`.
+
+For this cutover, quiesce the old Workspace writers before `e108`: the old
+release still writes Markdown files until its requests are drained. Run
+`workspace/backend/scripts/check_knowledge_nul.py` with the old Workspace's
+database and file-store configuration beforehand. The script can be piped to
+`python -B -` from the old image's backend directory. It lists entry IDs for
+bodies containing U+0000, invalid UTF-8, or unreadable legacy objects. These
+conditions fail preflight and block the migration. An absent local store or a
+store that finds none of the keyed entries also blocks both checks. When the
+store is present, e108 logs the ID of each missing file and migrates that body
+as empty. New and edited bodies reject U+0000.
+
+The upgrade leaves the old files in place. After `e108`, Workspace reads and
+writes bodies only in PostgreSQL. Switching back to v61 alone would read
+stale files for entries edited since the move and empty bodies for entries
+created since then. Before serving traffic on a file-backed release, running
+the `e108` downgrade writes the current database bodies to files, including
+new entries, and updates their storage keys. It skips untouched empty bodies
+created for missing legacy files, preserving their existing keys. A subsequent
+edit makes the body eligible for writing back to a file. Keep a verified
+database and file-store backup for the cutover.
+
 ## Merging upstream
 
 `git fetch upstream && git merge upstream/develop` (the remote is

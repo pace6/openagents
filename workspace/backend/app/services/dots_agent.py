@@ -324,7 +324,7 @@ _TOOLS = [
         "description": (
             "Post your answer in the thread an event refers to, under your name in the team: at most once "
             "per event, with the same reference: to a person as in any conversation, to a bot only when its "
-            "message calls for an answer."
+            "message calls for an answer. Limit: 16,000 characters. Split longer answers or attach a file."
         ),
         "inputSchema": {"type": "object", "properties": {
             "reference": _REF,
@@ -373,6 +373,9 @@ _EVENTS = [{
 from app.services import bot_approvals, bot_context, bot_issues, bot_knowledge, bot_post, bot_rooms  # noqa: E402
 from app.services import reply_rule  # noqa: E402
 
+from app.services.bot_paging import schemas as _read_schemas
+
+_TOOLS[0] = _read_schemas(_TOOLS[:1])[0]
 _TOOLS = bot_context.unbound(
     _TOOLS + bot_files.TOOLS + bot_rooms.TOOLS + bot_approvals.TOOLS + bot_knowledge.TOOLS + bot_issues.TOOLS + bot_post.TOOLS)
 

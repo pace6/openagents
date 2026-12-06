@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
     Column,
     Date,
     DateTime,
@@ -46,6 +47,10 @@ def _now() -> datetime:
 # Core event store
 # ---------------------------------------------------------------------------
 
+MESSAGE_TEXT_SQL = "(payload ->> 'content')"
+MESSAGE_CHAT_SQL = "type = 'workspace.message.posted' AND coalesce(payload ->> 'message_type', 'chat') = 'chat'"
+
+
 class EventRecord(Base):
     """
     Persisted ONM event. Every interaction is stored as an event row.
@@ -65,6 +70,8 @@ class EventRecord(Base):
     created_at = Column(DateTime(timezone=True), default=_now, server_default=text("NOW()"))
 
     __table_args__ = (
+        Index("idx_events_chat_text_trgm", text(f"{MESSAGE_TEXT_SQL} gin_trgm_ops"),
+              postgresql_using="gin", postgresql_where=text(MESSAGE_CHAT_SQL)).ddl_if(dialect="postgresql"),
         Index("idx_events_network_type", "network_id", "type"),
         # JSON ->> expression is PostgreSQL-only; SQLite (tests) skips this index.
         Index("idx_events_routine_history", "network_id", payload["routine_id"].astext, timestamp.desc(),
@@ -681,6 +688,19 @@ class KnowledgeEntry(Base):
     __table_args__ = (
         UniqueConstraint("workspace_id", "slug", name="uq_knowledge_workspace_slug"),
         Index("idx_knowledge_workspace_status", "workspace_id", "status"),
+    )
+
+
+class KnowledgeBody(Base):
+    __tablename__ = "knowledge_bodies"
+
+    entry_id = Column(Text, ForeignKey("knowledge_entries.id", ondelete="CASCADE"), primary_key=True)
+    content = Column(Text, nullable=False)
+    legacy_file_missing = Column(Boolean, nullable=False, server_default=text("FALSE"))
+    __table_args__ = (
+        CheckConstraint("NOT legacy_file_missing OR content = ''", name="ck_knowledge_body_missing_empty"),
+        Index("idx_knowledge_body_trgm", "content", postgresql_using="gin",
+              postgresql_ops={"content": "gin_trgm_ops"}).ddl_if(dialect="postgresql"),
     )
 
 

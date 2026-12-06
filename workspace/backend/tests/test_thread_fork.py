@@ -60,14 +60,16 @@ def test_fork_copies_settings_agents_and_history(client, db, workspace, people):
 
     copied = _messages(db, workspace, data["name"])
     assert [m.payload["content"] for m in copied] == ["plan the launch", "Here is the plan"]
-    original_ids = {m.id for m in _messages(db, workspace, "src")}
+    source_messages = _messages(db, workspace, "src")
+    original_ids = {m.id for m in source_messages}
     assert not original_ids & {m.id for m in copied}
     assert copied[1].metadata_["reply_to"]["message_id"] == copied[0].id
     assert copied[1].metadata_["in_reply_to"] == copied[0].id
     assert copied[0].metadata_["forked_from_event_id"] == question
 
     fork = db.execute(select(Channel).where(Channel.name == data["name"])).scalar_one()
-    assert fork.forked_at_event_id == _messages(db, workspace, "src")[2].id
+    answer = next(m for m in source_messages if m.payload["content"] == "Here is the plan")
+    assert fork.forked_at_event_id == answer.id
     humans = db.execute(select(ChannelHumanMember.user_email).where(ChannelHumanMember.channel_id == fork.id)).scalars().all()
     assert humans == ["mia@acme.test"]
 

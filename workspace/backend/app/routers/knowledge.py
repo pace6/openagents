@@ -42,7 +42,7 @@ from app.services.access_model import (
 )
 from app.services.knowledge_write import Refused
 from app.services.visibility import resolve_viewer
-from app.storage import get_file_store
+from app.services import knowledge_body
 
 logger = logging.getLogger(__name__)
 
@@ -199,7 +199,7 @@ def _serialize(entry: KnowledgeEntry, meta: Optional[dict] = None) -> dict:
         "title": entry.title,
         "description": entry.description,
         "content_size": entry.content_size,
-        "storage_key": entry.storage_key,
+        "storage_key": None,
         "created_by": entry.created_by,
         "updated_by": entry.updated_by,
         "status": entry.status,
@@ -317,16 +317,8 @@ def get_knowledge(
     if not can_read_knowledge(db, str(workspace.id), _viewer, entry):
         return json_response(ResponseCode.FORBIDDEN, "No access to this knowledge entry")
 
-    content = ""
-    if entry.storage_key:
-        store = get_file_store()
-        try:
-            content = store.read(entry.storage_key).decode("utf-8")
-        except FileNotFoundError:
-            content = ""
-
     result = _serialize(entry, _meta(db, workspace.id, _viewer, entry))
-    result["content"] = content
+    result["content"] = knowledge_body.read(db, entry.id)
     return success_response(result)
 
 
@@ -363,16 +355,8 @@ def get_knowledge_by_slug(
     if not can_read_knowledge(db, ws_id, _viewer, entry):
         return json_response(ResponseCode.FORBIDDEN, "No access to this knowledge entry")
 
-    content = ""
-    if entry.storage_key:
-        store = get_file_store()
-        try:
-            content = store.read(entry.storage_key).decode("utf-8")
-        except FileNotFoundError:
-            content = ""
-
     result = _serialize(entry, _meta(db, ws_id, _viewer, entry))
-    result["content"] = content
+    result["content"] = knowledge_body.read(db, entry.id)
     return success_response(result)
 
 

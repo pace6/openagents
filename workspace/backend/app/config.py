@@ -197,6 +197,7 @@ class Config:
     # with 200K+ windows and leaves output-token headroom; lower it when
     # targeting small custom models.
     CLOUD_AGENT_MAX_CONTEXT_CHARS: int = int(os.environ.get("CLOUD_AGENT_MAX_CONTEXT_CHARS", "60000"))
+    BOT_READ_CHARS: int = int(os.environ.get("BOT_READ_CHARS", "20000"))
     CLOUD_AGENT_MAX_DEPTH: int = int(os.environ.get("CLOUD_AGENT_MAX_DEPTH", "3"))
 
     # Yumi — first-party built-in onboarding assistant (a cloud agent auto-added

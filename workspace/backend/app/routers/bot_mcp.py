@@ -47,7 +47,7 @@ _REPLY = {
     "description": (
         "Post your answer in this message's thread, under your name, once: its text and any files "
         "(file_ids or paths in Files; save a new file with workspace_upload_file first). Your run's final "
-        "answer is then not posted, so put everything in this post."
+        "answer is then not posted. Limit: 16,000 characters. Split longer answers or attach a file."
     ),
     "inputSchema": {
         "type": "object",

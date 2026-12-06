@@ -297,7 +297,7 @@ def test_reads_hold_no_db_transaction_during_provider_io(client, db, workspace, 
         return {'result': {'url': 'https://example.com/editor', 'title': 'Editor'}}
 
     manager._bf_call.side_effect = provider
-    async def shot(*_):
+    async def shot(tab_id, *, passive=False):
         await provider()
         return b'png'
 

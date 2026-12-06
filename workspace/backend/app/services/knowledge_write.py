@@ -23,8 +23,8 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.models import KnowledgeEntry, KnowledgeFolder, Workspace
+from app.services import knowledge_body
 from app.services.access_model import allowed, can_manage, normalize_visibility, resource_for_knowledge
-from app.storage import get_file_store
 from openagents.core.onm_events import Event
 
 logger = logging.getLogger(__name__)
@@ -44,6 +44,11 @@ class Refused(Exception):
         self.status = status
         self.message = message
         self.plain = plain
+
+
+class NulInMarkdown(Refused):
+    def __init__(self):
+        super().__init__(400, "Knowledge Markdown cannot contain a NUL character (U+0000).")
 
 
 # ---------------------------------------------------------------------------
@@ -178,6 +183,8 @@ def visibility_for(viewer, requested: Optional[str]) -> str:
 
 
 def _encoded(content: str) -> bytes:
+    if "\x00" in content:
+        raise NulInMarkdown()
     data = content.encode("utf-8")
     if len(data) > MAX_CONTENT_SIZE:
         raise Refused(400, f"Content too large (max {MAX_CONTENT_SIZE // 1024}KB)")
@@ -201,7 +208,6 @@ def create(db: Session, ws_id: str, viewer, *, title: str, content: str, folder:
     path = require_folder(db, ws_id, folder)
     slug = unique_slug(db, ws_id, slugify(title))
     entry_id = str(uuid4())
-    storage_key = get_file_store().save(ws_id, entry_id, f"{slug}.md", data)
     entry = KnowledgeEntry(
         id=entry_id,
         workspace_id=ws_id,
@@ -209,13 +215,14 @@ def create(db: Session, ws_id: str, viewer, *, title: str, content: str, folder:
         folder_path=path,
         title=title,
         description=description,
-        storage_key=storage_key,
         content_size=len(data),
         created_by=source,
         owner=owner_for(viewer, source),
         visibility=visibility_for(viewer, visibility),
     )
     db.add(entry)
+    db.flush()
+    knowledge_body.write(db, entry_id, content)
     db.commit()
     event = Event(type="workspace.knowledge.created", source=source, target="core",
                   payload={"entry_id": entry_id, "slug": slug, "title": title})
@@ -253,13 +260,7 @@ def update(db: Session, ws_id: str, entry: KnowledgeEntry, viewer, *, source: st
     if description is not None:
         entry.description = description
     if data is not None:
-        store = get_file_store()
-        if entry.storage_key:
-            try:
-                store.delete(entry.storage_key)
-            except Exception:
-                pass
-        entry.storage_key = store.save(ws_id, entry.id, f"{entry.slug}.md", data)
+        knowledge_body.write(db, entry.id, content)
         entry.content_size = len(data)
     entry.updated_by = source
     entry.updated_at = datetime.now(timezone.utc)

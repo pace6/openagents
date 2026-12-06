@@ -130,7 +130,11 @@ def test_a_run_lists_the_issues_open_ones_first_by_board_and_by_asker(client, wo
     assert "ยอดตก" in mine and "หน้าเว็บช้า" not in mine
     assert _post(client, {"reference": ref, "tool": "workspace_list_issues", "args": {"board": "ไม่มี"}})["ok"] is False
     one = _post(client, {"reference": ref, "tool": "workspace_list_issues", "args": {"limit": 1}})["text"]
-    assert "newest 1 of 2" in one
+    cursor = re.search(r"^Cursor: (\S+)$", one, re.M).group(1)
+    two = _post(client, {"reference": ref, "tool": "workspace_list_issues", "args": {"limit": 1, "cursor": cursor}})["text"]
+    assert "2 matching" in one and "2 matching" in two
+    assert set(re.findall(r"^#\d+", one + "\n" + two, re.M)) == {"#1", "#2"}
+    assert "Cursor:" not in two
 
 
 def test_a_run_closes_moves_and_reassigns_an_issue_by_number(client, workspace, db):
@@ -347,6 +351,209 @@ def test_a_bot_reads_one_of_its_rooms_and_searches_them(client, workspace, db):
     found = _ask(client, cfg, ASKER, "workspace_search_rooms", {"query": "ยอดขาย"})
     assert "#ฝ่ายขาย" in found["text"] and "1.2 ล้าน" in found["text"]
     assert "ปลดพนักงาน" not in _ask(client, cfg, ASKER, "workspace_search_rooms", {"query": "พนักงาน"})["text"]
+
+
+def test_room_pages_keep_whole_messages_and_real_ids(client, workspace, db, monkeypatch):
+    from app.config import config
+    from app.models import EventRecord
+
+    cfg = _rooms_world(db, workspace)
+    big = "first line\n" + "x" * 400 + "\nlast line"
+    earlier = db.get(EventRecord, "m0")
+    latest = earlier.timestamp
+    earlier.payload = {**earlier.payload, "sender_email": ASKER}
+    db.add(EventRecord(id="big-record", network_id=workspace["id"], type="workspace.message.posted",
+                       source=f"human:{ASKER}", target="channel/sales", timestamp=latest + 1,
+                       payload={"content": big, "sender_display_name": "Display [Name] @ Team"}))
+    db.commit()
+    monkeypatch.setattr(config, "BOT_READ_CHARS", 240, raising=False)
+    first = _ask(client, cfg, ASKER, "workspace_read_room", {"room": "sales"})["text"]
+    assert "big-record" in first and big in first and "ยอดขายเดือนนี้" not in first
+    assert "[Display Name @ Team]" in first and ASKER not in first
+    cursor = re.search(r"^Cursor: (\S+)$", first, re.M).group(1)
+    second = _ask(client, cfg, ASKER, "workspace_read_room", {"room": "sales", "cursor": cursor})["text"]
+    assert "(id m0)" in second and "ยอดขายเดือนนี้" in second and "big-record" not in second
+    assert "[somchai]" in second and ASKER not in second
+    assert "Cursor:" not in second
+
+
+def test_run_rejects_nul_on_knowledge_create_and_update(client, workspace, db):
+    cfg = _team(db, workspace)
+    ref = bot_issues.run_reference(cfg, "channel/general", f"human:{ASKER}")
+    body = {"reference": ref, "tool": "workspace_create_knowledge"}
+    bad = client.post("/v1/bot-tools", json={**body, "args": {"title": "NUL", "content": "a\x00b"}})
+    assert bad.status_code == 400 and "U+0000" in bad.json()["message"]
+    good = _post(client, {**body, "args": {"title": "Original", "content": "original"}})
+    entry_id = re.search(r"id ([\w-]+)", good["text"]).group(1)
+    bad = client.post("/v1/bot-tools", json={"reference": ref, "tool": "workspace_update_knowledge",
+                                            "args": {"id": entry_id, "content": "a\x00b"}})
+    assert bad.status_code == 400 and "U+0000" in bad.json()["message"]
+    read = _post(client, {"reference": ref, "tool": "workspace_read_knowledge", "args": {"id": entry_id}})
+    assert read["ok"] and "original" in read["text"]
+
+
+def test_issue_pages_split_description_and_keep_long_comment_whole(client, workspace, db, monkeypatch):
+    from app.config import config
+    from app.models import IssueComment
+
+    cfg = _team(db, workspace)
+    description = "[description begins]" + "a" * 400 + "[description ends]"
+    long_comment = "a long comment " + "b" * 450 + " ends here"
+    issue = Issue(workspace_id=workspace["id"], number=17, title="Paged issue", description=description,
+                  created_by=f"human:{ASKER}")
+    db.add(issue)
+    db.flush()
+    db.add(IssueComment(id="long-comment", issue_id=issue.id, author=f"human:{ASKER}",
+                        author_name="Display [Name] @ Team", kind="comment", content=long_comment))
+    db.commit()
+    monkeypatch.setattr(config, "BOT_READ_CHARS", 240, raising=False)
+    pages = []
+    args = {"number": 17}
+    for _ in range(15):
+        text = _ask(client, cfg, ASKER, "workspace_read_issue", args)["text"]
+        pages.append(text)
+        match = re.search(r"^Cursor: (\S+)$", text, re.M)
+        if not match:
+            break
+        args["cursor"] = match.group(1)
+    chunks = [page.split("\n", 1)[1].rsplit("\nMore: ", 1)[0] for page in pages if "\nMore: " in page]
+    assert "".join(chunks) == description
+    assert sum(long_comment in page and "long-comment" in page for page in pages) == 1
+    assert any("Display Name @ Team" in page and "id long-comment" in page for page in pages)
+    assert all(ASKER not in page for page in pages)
+    assert "Cursor:" not in pages[-1]
+
+    db.add(IssueComment(id="bot-comment", issue_id=issue.id, author="openagents:golf",
+                        author_name="Golf", kind="comment", content="A bot comment"))
+    db.commit()
+    monkeypatch.setattr(config, "BOT_READ_CHARS", 2000)
+    read = _ask(client, cfg, ASKER, "workspace_read_issue", {"number": 17})["text"]
+    assert "@golf" in read and "id bot-comment" in read
+
+
+def _pages(client, cfg, tool, args):
+    args = dict(args)
+    seen = set()
+    while True:
+        result = _ask(client, cfg, ASKER, tool, args)
+        assert result["ok"], result
+        text = result["text"]
+        yield text
+        match = re.search(r"^Cursor: (\S+)$", text, re.M)
+        if not match:
+            break
+        cursor = match.group(1)
+        assert cursor not in seen
+        seen.add(cursor)
+        args["cursor"] = cursor
+
+
+def test_room_search_goes_past_2000_matches_text_only_and_pages(client, workspace, db, monkeypatch):
+    from app.config import config
+    from app.models import EventRecord
+
+    cfg = _rooms_world(db, workspace)
+    latest = db.get(EventRecord, "m0").timestamp
+    def row(i, content, **payload):
+        return EventRecord(id=f"history-{i}", network_id=workspace["id"], type="workspace.message.posted",
+                           source=f"human:{ASKER}", target="channel/sales", timestamp=latest + i,
+                           payload={"content": content, **payload})
+
+    db.add_all(row(i, "other", unrelated="unique_needle") for i in range(1, 2003))
+    db.add_all((row(-1, "Unique_Needle " + "a" * 140), row(-2, "unique_needle " + "b" * 140),
+                row(-3, "uniqueXneedle"), row(-4, "unique_needle", message_type="status")))
+    db.commit()
+    monkeypatch.setattr(config, "BOT_READ_CHARS", 290)
+    pages = list(_pages(client, cfg, "workspace_search_rooms", {"query": "unique_needle"}))
+    assert len(pages) == 2
+    assert re.findall(r"\(id (history-[^)]+)\)", "\n".join(pages)) == ["history--1", "history--2"]
+
+
+def test_room_activity_pages_by_room_with_message_ids(client, workspace, db, monkeypatch):
+    from app.config import config
+    from app.models import EventRecord
+
+    cfg = _rooms_world(db, workspace)
+    now = int(time.time() * 1000)
+    db.add(EventRecord(id="lunch-today", network_id=workspace["id"], type="workspace.message.posted",
+                       source=f"human:{ASKER}", target="channel/lunch", timestamp=now, payload={"content": "lunch " + "a" * 120}))
+    db.commit()
+    monkeypatch.setattr(config, "BOT_READ_CHARS", 310)
+    pages = list(_pages(client, cfg, "workspace_room_activity", {}))
+    assert len(pages) == 2
+    assert "lunch-today" in pages[0] and "(id m0)" in pages[1]
+    assert sum(page.count("(id m0)") for page in pages) == 1
+
+
+def test_boards_page_and_reuse_board_id(client, workspace, db, monkeypatch):
+    from app.config import config
+
+    cfg = _team(db, workspace)
+    boards = [IssueBoard(id=str(uuid.uuid4()), workspace_id=workspace["id"], name=f"Board {i} " + "n" * 80,
+                         created_by=f"human:{ASKER}")
+              for i in range(6)]
+    db.add_all(boards)
+    db.flush()
+    db.add(Issue(workspace_id=workspace["id"], board_id=boards[0].id, number=17,
+                 title="On this board", created_by=f"human:{ASKER}"))
+    db.commit()
+    monkeypatch.setattr(config, "BOT_READ_CHARS", 290)
+    pages = list(_pages(client, cfg, "workspace_list_boards", {}))
+    assert len(pages) > 1
+    ids = re.findall(r"\(id ([^)]+)\)", "\n".join(pages))
+    assert len(ids) == 7 and set(ids) == {"team", *(board.id for board in boards)}
+    assert "On this board" in _ask(client, cfg, ASKER, "workspace_list_issues", {"board": boards[0].id})["text"]
+
+
+def test_list_files_and_read_text_reassemble_every_character(client, workspace, db, monkeypatch, tmp_path):
+    from app.config import config
+    from app.models import FileRecord
+    from app.storage import LocalFileStore
+
+    cfg = _team(db, workspace)
+    store = LocalFileStore(str(tmp_path))
+    monkeypatch.setattr("app.storage._store", store)
+    text = "\n" + "ก\n" * 245 + "\nend\n"
+    for i in range(7):
+        name = f"file-{i}-" + "k" * 70 + ".txt"
+        fid = f"fixture-file-{i}"
+        key = store.save(workspace["id"], fid, name, text.encode())
+        db.add(FileRecord(id=fid, workspace_id=workspace["id"], filename=name, content_type="text/plain",
+                          storage_key=key, size=len(text.encode()), owner=f"human:{ASKER}",
+                          uploaded_by=f"human:{ASKER}", visibility="public"))
+    db.commit()
+    monkeypatch.setattr(config, "BOT_READ_CHARS", 320)
+    listing = list(_pages(client, cfg, "workspace_list_files", {}))
+    assert len(listing) > 1
+    assert re.findall(r"file_id (fixture-file-\d)", "\n".join(listing)) == [f"fixture-file-{i}" for i in range(7)]
+    parts = list(_pages(client, cfg, "workspace_read_file", {"file_id": "fixture-file-0"}))
+    decoded = [part.split("\n", 1)[1].rsplit("\nMore: " if "\nMore: " in part else "\nNo more ", 1)[0] for part in parts]
+    assert len(parts) > 1 and "".join(decoded) == text
+
+
+def test_knowledge_search_covers_older_bodies_and_knowledge_read_pages(client, workspace, db, monkeypatch):
+    from app.config import config
+    from app.models import KnowledgeBody, KnowledgeEntry
+    from datetime import datetime, timedelta, timezone
+
+    cfg = _team(db, workspace)
+    now = datetime.now(timezone.utc)
+    content = "\n" + "ก\n" * 210 + "old%needle\n"
+    for i in range(205):
+        key = f"kb-{i:03}"
+        db.add(KnowledgeEntry(id=key, workspace_id=workspace["id"], slug=key, title=f"Reference {i}",
+                              created_by=f"human:{ASKER}", visibility="public", updated_at=now + timedelta(seconds=i)))
+    db.flush()
+    db.add_all(KnowledgeBody(entry_id=f"kb-{i:03}", content=content if i < 2 else "other") for i in range(205))
+    db.commit()
+    monkeypatch.setattr(config, "BOT_READ_CHARS", 280)
+    hits = list(_pages(client, cfg, "workspace_search_knowledge", {"query": "old%needle"}))
+    assert re.findall(r"- id (kb-\d+)", "\n".join(hits)) == ["kb-001", "kb-000"]
+    listed = list(_pages(client, cfg, "workspace_search_knowledge", {"query": ""}))
+    assert re.findall(r"- id (kb-\d+)", "\n".join(listed)) == [f"kb-{i:03}" for i in reversed(range(205))]
+    parts = list(_pages(client, cfg, "workspace_read_knowledge", {"id": "kb-000"}))
+    decoded = [part.split("\n", 1)[1].rsplit("\nMore: " if "\nMore: " in part else "\nNo more ", 1)[0] for part in parts]
+    assert len(parts) > 1 and "".join(decoded) == content
 
 
 def test_a_guest_asking_learns_nothing_of_the_rooms(client, workspace, db):

@@ -9,7 +9,7 @@ from typing import Optional
 from sqlalchemy import Text, and_, case, cast, func, literal_column, or_, select, text, true
 from sqlalchemy.orm import Session
 
-from app.models import EventRecord
+from app.models import MESSAGE_CHAT_SQL, MESSAGE_TEXT_SQL, EventRecord
 from app.services.access_model import Principal
 from app.services import virtual_rooms
 
@@ -237,6 +237,7 @@ class EventMatch:
     exclude_routing: bool = False
     nonblank: bool = False
     artifact: ArtifactCandidate | None = None
+    text_words: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -370,12 +371,22 @@ def _conditions(match: EventMatch):
         yield e.metadata_["routing_assignment"].as_string().is_(None)
     if match.nonblank:
         yield func.trim(e.payload["content"].as_string()) != ""
+    if match.text_words:
+        # Match the partial expression index, with literal substring patterns.
+        yield literal_column(MESSAGE_CHAT_SQL)
+        content = literal_column(MESSAGE_TEXT_SQL, Text())
+        for word in match.text_words:
+            yield content.ilike(substring_pattern(word), escape="/")
     if match.artifact is not None:
         payload = cast(e.payload, Text)
         if match.artifact is ArtifactCandidate.MEDIA:
             yield or_(payload.like("%attachments%"), payload.like("%/files/%"))
         else:
             yield payload.like("%image/%" if match.artifact is ArtifactCandidate.PICTURE else "%http%")
+
+
+def substring_pattern(value: str) -> str:
+    return "%" + value.replace("/", "//").replace("%", "/%").replace("_", "/_") + "%"
 
 
 def _window(statement, window: MessageWindow):
@@ -964,6 +975,14 @@ class EventStore:
             query = query.where(e.type == types)
         query = query.where(*_room_conditions(rooms), *self._visibility_conditions()).group_by(e.target)
         return dict(self.db.execute(query).all())
+
+    def summarize_messages_by_room(self, rooms: Channels, cutoff: int, where: EventMatch):
+        e = EventRecord
+        query = select(e.target, func.count(), func.max(e.timestamp)).where(
+            e.network_id == self.workspace_id, e.type == POSTED, e.timestamp >= cutoff,
+            *_room_conditions(rooms), *_conditions(where), *self._visibility_conditions(),
+        ).group_by(e.target).order_by(func.max(e.timestamp).desc(), e.target)
+        return self.db.execute(query).all()
 
     def read_latest_by_room(self, rooms: DiscoveredChannels | Channels, pick: LatestEvent | LatestMessage):
 

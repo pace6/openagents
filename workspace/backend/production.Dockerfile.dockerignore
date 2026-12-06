@@ -8,6 +8,8 @@
 !app/**
 !alembic/
 !alembic/**
+!scripts/
+!scripts/check_knowledge_nul.py
 !openagents/
 !openagents/**
 !cloud_providers/

@@ -5,9 +5,8 @@ import time
 import uuid
 from types import SimpleNamespace
 
-from app.models import KnowledgeEntry, ResourceGrant, WorkspaceMember
+from app.models import KnowledgeBody, KnowledgeEntry, ResourceGrant, WorkspaceMember
 from app.services import bot_knowledge
-from app.storage import get_file_store
 
 OWNER = "somchai@team.test"
 
@@ -19,9 +18,10 @@ def _bot(db, ws, name="nok", owner=OWNER):
 
 def _entry(db, ws, title, text, visibility="public", owner=None):
     entry_id = str(uuid.uuid4())
-    key = get_file_store().save(ws["id"], entry_id, f"{entry_id}.md", text.encode())
-    db.add(KnowledgeEntry(id=entry_id, workspace_id=ws["id"], slug=entry_id, title=title, storage_key=key,
+    db.add(KnowledgeEntry(id=entry_id, workspace_id=ws["id"], slug=entry_id, title=title,
                           created_by=owner or "human:someone@team.test", owner=owner, visibility=visibility))
+    db.flush()
+    db.add(KnowledgeBody(entry_id=entry_id, content=text))
     db.commit()
     return entry_id
 

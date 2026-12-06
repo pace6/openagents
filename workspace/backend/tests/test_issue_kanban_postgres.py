@@ -1,12 +1,10 @@
 """Run with OPENAGENTS_TEST_POSTGRES_SCRATCH_URL. Only a fresh private schema is used."""
 import json
-import os
 import threading
-import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
-from sqlalchemy import create_engine, event, select, text
+from sqlalchemy import event, select, text
 from sqlalchemy.orm import sessionmaker
 
 from app.database import Base
@@ -19,30 +17,9 @@ from tests.test_issue_kanban import move
 from tests.test_visibility import _bearer, no_push, people  # noqa: F401
 
 
-@pytest.fixture(scope="module")
-def scratch():
-    uri = os.getenv("OPENAGENTS_TEST_POSTGRES_SCRATCH_URL")
-    if not uri:
-        pytest.skip("set OPENAGENTS_TEST_POSTGRES_SCRATCH_URL to run PostgreSQL checks")
-    schema = "kanban_test_" + uuid.uuid4().hex
-    admin = create_engine(uri)
-    assert admin.dialect.name == "postgresql"
-    engine = create_engine(uri, connect_args={"options": f"-csearch_path={schema} -cstatement_timeout=10000"})
-    with admin.begin() as conn:
-        conn.execute(text(f"CREATE SCHEMA {schema}"))
-    try:
-        Base.metadata.create_all(engine, checkfirst=False)
-        yield engine, schema
-    finally:
-        engine.dispose()
-        with admin.begin() as conn:
-            conn.execute(text(f"DROP SCHEMA {schema} CASCADE"))
-        admin.dispose()
-
-
 @pytest.fixture(autouse=True)
-def pg(scratch, monkeypatch):
-    engine, schema = scratch
+def pg(postgres_scratch, monkeypatch):
+    engine, schema = postgres_scratch
     monkeypatch.setattr(conftest, "TestingSessionLocal", sessionmaker(bind=engine, autoflush=False))
     yield engine
     # Every table is qualified with this suite's random schema. TRUNCATE

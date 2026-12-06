@@ -7,6 +7,7 @@ RUN pip install --no-cache-dir -r requirements.txt -c requirements.production.lo
 # Explicit runtime allowlist: no credentials, tests, Git history or operations files.
 COPY app/ ./app/
 COPY alembic/ ./alembic/
+COPY scripts/check_knowledge_nul.py ./scripts/
 COPY openagents/ ./openagents/
 COPY cloud_providers/ ./cloud_providers/
 COPY registry/ ./registry/

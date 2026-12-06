@@ -198,22 +198,21 @@ def _embed_images(db: Session, workspace: Workspace, creator: Principal, text: s
     return text, assets
 
 
-def artifact_bytes(kind: str, obj) -> bytes:
+def artifact_bytes(db: Session, kind: str, obj) -> bytes:
     """The artifact's content as stored now."""
+    if kind == "knowledge":
+        from app.services.knowledge_body import read
+        return read(db, obj.id).encode("utf-8")
     store = get_file_store()
-    if kind == "knowledge" and not obj.storage_key:
-        return b""
     try:
         return store.read(obj.storage_key)
     except Exception:  # noqa: BLE001 — S3 reports a missing object as its own error type
-        if kind == "knowledge":
-            return b""
         logger.warning("Public share: could not read %s", obj.storage_key, exc_info=True)
         raise ShareError(404, "The file's data could not be read")
 
 
-def content_digest(kind: str, obj) -> str:
-    return hashlib.sha256(artifact_bytes(kind, obj)).hexdigest()
+def content_digest(db: Session, kind: str, obj) -> str:
+    return hashlib.sha256(artifact_bytes(db, kind, obj)).hexdigest()
 
 
 def _snapshot(db: Session, workspace: Workspace, creator: Principal, kind: str, obj,
@@ -223,7 +222,7 @@ def _snapshot(db: Session, workspace: Workspace, creator: Principal, kind: str, 
         # A snapshot would only copy the address of a server on someone's
         # machine, which stops working when that server stops.
         raise ShareError(400, "A live preview can't get a public link. Publish the site as a web project instead.")
-    data = artifact_bytes(kind, obj)
+    data = artifact_bytes(db, kind, obj)
     entrypoint = None
     if kind == "file":
         title, content_type = _basename(obj.filename), obj.content_type or "application/octet-stream"
@@ -506,7 +505,7 @@ def create_request(db: Session, workspace: Workspace, *, channel_name: str, agen
             "share_expires_at": expires_at.isoformat() if expires_at else None,
             # What the person is shown is what gets published: approving
             # checks the artifact still has this content.
-            "share_digest": content_digest(kind, obj),
+            "share_digest": content_digest(db, kind, obj),
         },
     )
     db.add(request)
@@ -546,7 +545,7 @@ def resolve_request(db: Session, workspace: Workspace, request: ApprovalRequest,
         kind = policy["share_artifact_kind"]
         if not can_manage_artifact(db, str(workspace.id), approver, kind, obj):
             raise HTTPException(403, "Only the artifact's owner or an admin can approve a public link")
-        if policy.get("share_digest") and policy["share_digest"] != content_digest(kind, obj):
+        if policy.get("share_digest") and policy["share_digest"] != content_digest(db, kind, obj):
             raise HTTPException(409, "The artifact changed after the agent asked. Reject this request and ask the agent again.")
         expires = policy.get("share_expires_at")
         expires_at = datetime.fromisoformat(expires) if expires else None

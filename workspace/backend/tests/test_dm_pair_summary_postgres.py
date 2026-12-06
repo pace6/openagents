@@ -42,9 +42,9 @@ def _migration():
 def pg(monkeypatch):
     engine = create_engine(URL)
     with engine.begin() as conn:
-        conn.execute(text("DROP TRIGGER IF EXISTS events_dm_pair_summary ON events"))
         for table in reversed(TABLES):
             table.drop(conn, checkfirst=True)
+        conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
         for table in TABLES:
             table.create(conn)
     monkeypatch.setattr(dm_pair_summary, "_backfilled", {})

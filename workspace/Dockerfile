@@ -48,6 +48,7 @@ RUN set -eu; \
 FROM workspace-packages
 COPY backend/app/ ./app/
 COPY backend/alembic/ ./alembic/
+COPY backend/scripts/check_knowledge_nul.py ./scripts/
 COPY backend/openagents/ ./openagents/
 COPY backend/cloud_providers/ ./cloud_providers/
 COPY backend/registry/ ./registry/

@@ -558,16 +558,18 @@ def test_pixel_run_receives_only_original_files_the_bot_can_read(scene, client, 
 
 
 def test_long_virtual_room_read_keeps_the_note_before_confirming(scene, client, db, monkeypatch):
+    from app.config import config
     assert _note(client, scene, "golf", "Remember the whole note.").status_code == 200
     note = _assignment(scene)
     cfg = SimpleNamespace(workspace_id=scene.wid, agent_name="golf")
     fields = {"c": note["target"], "e": note["id"], "s": note["source"]}
     assert not _chip(client, scene)["delivered"]
-    monkeypatch.setattr(bot_rooms, "_TOTAL", 80)
+    monkeypatch.setattr(config, "BOT_READ_CHARS", 270)
     read = bot_rooms.call(db, "workspace_read_room", cfg, fields, {})
     text = read["content"][0]["text"]
-    assert not read["isError"] and len(text) <= 80
-    assert text.endswith("Remember the whole note.")
+    assert not read["isError"] and len(text) <= 270
+    assert "Remember the whole note." in text and note["id"] in text
+    assert "Cursor:" in text
     assert _chip(client, scene)["delivered"]
 
 
@@ -582,11 +584,19 @@ def test_virtual_room_tool_defaults_to_19_and_10_and_allows_100_each_way(scene, 
     fields = {"c": note["target"], "e": note["id"], "s": note["source"]}
     for args, expected in [({}, range(91, 121)), ({"before": 100, "after": 100}, range(10, 211)),
                            ({"before": 110, "after": 109}, range(10, 211))]:
-        result = bot_rooms.call(db, "workspace_read_room", cfg, fields, args)
-        assert not result["isError"], result
-        seen = re.findall(r"Context (\d+)", result["content"][0]["text"])
-        assert list(map(int, seen)) == list(expected)
-        assert result["content"][0]["text"].endswith("Edited note")
+        seen = []
+        for _ in range(10):
+            result = bot_rooms.call(db, "workspace_read_room", cfg, fields, args)
+            assert not result["isError"], result
+            text = result["content"][0]["text"]
+            if not args.get("cursor"):
+                assert "Edited note" in text and note["id"] in text
+            seen.extend(map(int, re.findall(r"Context (\d+)", text)))
+            cursor = re.search(r"^Cursor: (\S+)$", text, re.M)
+            if not cursor:
+                break
+            args["cursor"] = cursor.group(1)
+        assert sorted(seen) == list(expected)
 
 
 def test_redis_outage_does_not_advance_inbox_past_virtual_note(scene, client, db, monkeypatch):

@@ -25,14 +25,16 @@ bot a wake was meant for, while the reference is fresh.
 
 import logging
 import re
+from itertools import islice
 from typing import Optional
 
-from sqlalchemy import or_, select
+from sqlalchemy import case, or_, select
 
-from app.models import KnowledgeEntry, Workspace
-from app.services import knowledge_write
+from app.models import KnowledgeBody, KnowledgeEntry, Workspace
+from app.services import knowledge_body, knowledge_write
 from app.services.access_model import Principal, agent_usable_by, explain, resource_for_knowledge
-from app.storage import get_file_store
+from app.services.bot_paging import Document, InvalidCursor, Page, batches, schemas
+from app.services.event_store import substring_pattern
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +48,7 @@ TOOLS = [
         "name": "workspace_search_knowledge",
         "description": (
             "Search the team's knowledge base (shared documents) for what the message asks about. "
-            "Returns the entries you may read: id, title, folder and the start of each."
+            "Returns the entries you may read: id, title, folder and why they matched."
         ),
         "inputSchema": {
             "type": "object",
@@ -130,21 +132,11 @@ TOOLS = [
         },
     },
 ]
+TOOLS = schemas(TOOLS[:2]) + TOOLS[2:]
 NAMES = {t["name"] for t in TOOLS}
 
-_SHOWN = 10
 _SCANNED = 200
 _PREVIEW = 160
-_MAX_READ = 60_000
-
-
-def _content(entry: KnowledgeEntry) -> str:
-    if not entry.storage_key:
-        return ""
-    try:
-        return get_file_store().read(entry.storage_key).decode("utf-8", errors="replace")
-    except (FileNotFoundError, OSError):
-        return ""
 
 
 def _bot(db, workspace_id: str, agent_name: str, owner_email: Optional[str], resource_for=resource_for_knowledge):
@@ -180,57 +172,50 @@ def _find(db, workspace_id: str, entry_id) -> Optional[KnowledgeEntry]:
     ).limit(1)).scalars().first()
 
 
-def search(db, workspace_id: str, agent_name: str, owner_email: Optional[str], query) -> str:
+def search(db, workspace_id: str, agent_name: str, owner_email: Optional[str], query, *, args=None) -> str:
     may_read = _reader(db, workspace_id, agent_name, owner_email)
     words = (query if isinstance(query, str) else "").strip()
+    page = Page.open(args or {}, "knowledge-search", workspace_id, agent_name, owner_email, words)
     base = select(KnowledgeEntry).where(KnowledgeEntry.workspace_id == str(workspace_id), KnowledgeEntry.status == "active")
-    rows = db.execute(base.order_by(KnowledgeEntry.updated_at.desc()).limit(_SCANNED)).scalars().all()
-    found = []
     if words:
         like = f"%{words}%"
-        named = db.execute(base.where(or_(
+        metadata_match = or_(
             KnowledgeEntry.title.ilike(like), KnowledgeEntry.description.ilike(like),
             KnowledgeEntry.folder_path.ilike(like), KnowledgeEntry.slug.ilike(like),
-        )).limit(_SCANNED)).scalars().all()
-        seen = set()
-        for e in named:
-            if may_read(e):
-                found.append((e, None)); seen.add(e.id)
-        # Then what the documents say, among the most recent ones.
-        low = words.lower()
-        for e in rows:
-            if len(found) >= _SHOWN:
-                break
-            if e.id in seen or not may_read(e):
-                continue
-            text = _content(e)
-            at = text.lower().find(low)
-            if at >= 0:
-                found.append((e, text[max(0, at - 60): at + _PREVIEW]))
-    else:
-        found = [(e, None) for e in rows if may_read(e)]
-    found = found[:_SHOWN]
-    if not found:
-        return "Nothing in the knowledge base you may read matches that." if words else "The knowledge base has nothing you may read."
-    lines = []
-    for e, hit in found:
-        preview = hit if hit is not None else (e.description or _content(e)[:_PREVIEW])
-        preview = " ".join((preview or "").split())[:_PREVIEW]
-        folder = f" · {e.folder_path}" if e.folder_path else ""
-        lines.append(f"- id {e.id} · {e.title}{folder}\n  {preview}")
-    return "\n".join(lines)
+        )
+        body_match = select(KnowledgeBody.entry_id).where(KnowledgeBody.content.ilike(substring_pattern(words), escape="/"))
+        base = base.add_columns(metadata_match.label("named")).where(
+            or_(metadata_match, KnowledgeEntry.id.in_(body_match)),
+        ).order_by(case((metadata_match, 0), else_=1))
+    base = base.order_by(KnowledgeEntry.updated_at.desc(), KnowledgeEntry.id.desc())
+
+    def items():
+        rows = batches(lambda offset, size: db.execute(base.offset(offset).limit(size)).all())
+        visible = islice((row for row in rows if may_read(row[0])), page.offset, None)
+        for row in visible:
+            entry = row[0]
+            description = entry.description or ""
+            if words and not row.named:
+                text = knowledge_body.read(db, entry.id)
+                at = text.lower().find(words.lower())
+                description = (f"Body match excerpt (read the entry by id for the full text): "
+                               f"{text[max(0, at - 60):at + _PREVIEW]}" if at >= 0 else "Body match")
+            folder = f" · {entry.folder_path}" if entry.folder_path else ""
+            yield f"- id {entry.id} · {entry.title}{folder}" + (f"\n  {description}" if description else "")
+
+    empty = "Nothing in the knowledge base you may read matches that." if words else "The knowledge base has nothing you may read."
+    return page.render(items(), remaining="knowledge entries", empty=empty)
 
 
-def read(db, workspace_id: str, agent_name: str, owner_email: Optional[str], entry_id) -> Optional[str]:
+def read(db, workspace_id: str, agent_name: str, owner_email: Optional[str], entry_id, *, args=None) -> Optional[str]:
     """The entry as text, or None when it is not there or not the bot's to read."""
     e = _find(db, workspace_id, entry_id)
     if e is None or not _reader(db, workspace_id, agent_name, owner_email)(e):
         return None
-    text = _content(e)
-    if len(text) > _MAX_READ:
-        text = text[:_MAX_READ] + "\n\n[cut: the entry goes on]"
-    head = f"# {e.title}\n" + (f"Folder: {e.folder_path}\n" if e.folder_path else "")
-    return head + "\n" + text
+    page = Page.open(args or {}, "knowledge", workspace_id, agent_name, owner_email, e.id, e.updated_at)
+    head = f"# {e.title} (id {e.id})" + (f"\nFolder: {e.folder_path}" if e.folder_path else "")
+    return page.render([Document(knowledge_body.read(db, e.id))] if not page.offset else [], header=head,
+                       remaining="knowledge text")
 
 
 def _given(args: dict, key: str) -> Optional[str]:
@@ -305,6 +290,9 @@ def write(db, name: str, workspace_id: str, agent_name: str, owner_email: Option
         fields["folder"] = _folder(db, wid, owner_email, fields["folder"], create_folder)
         event = knowledge_write.update(db, wid, entry, bot, source=source, may_act=act, **fields)
         return f"Updated \"{entry.title}\": id {entry.id}, @knowledge:{entry.slug}.", event
+    except knowledge_write.NulInMarkdown:
+        db.rollback()
+        raise
     except knowledge_write.Refused as r:
         db.rollback()
         return f"Refused: {r.message}", None
@@ -315,11 +303,20 @@ async def call(db, name: str, cfg, owner_email: Optional[str], args: dict) -> di
     def text(t: str, error: bool = False) -> dict:
         return {"content": [{"type": "text", "text": t}], "isError": error}
     if name == "workspace_search_knowledge":
-        return text(search(db, cfg.workspace_id, cfg.agent_name, owner_email, args.get("query")))
+        try:
+            return text(search(db, cfg.workspace_id, cfg.agent_name, owner_email, args.get("query"), args=args))
+        except InvalidCursor as exc:
+            return text(str(exc), error=True)
     if name == "workspace_read_knowledge":
-        got = read(db, cfg.workspace_id, cfg.agent_name, owner_email, args.get("id"))
+        try:
+            got = read(db, cfg.workspace_id, cfg.agent_name, owner_email, args.get("id"), args=args)
+        except InvalidCursor as exc:
+            return text(str(exc), error=True)
         return text(got) if got is not None else text("No entry with that id that you may read.", error=True)
-    answer, event = write(db, name, cfg.workspace_id, cfg.agent_name, owner_email, args)
+    try:
+        answer, event = write(db, name, cfg.workspace_id, cfg.agent_name, owner_email, args)
+    except knowledge_write.NulInMarkdown as exc:
+        return {**text(exc.message, error=True), "_meta": {"status": exc.status}}
     if event is None:
         return text(answer, error=True)
     # The web's knowledge pages refresh on this event, as for a person's edit.
@@ -382,14 +379,14 @@ def context_for(db, workspace_id: str, agent_name: str, message: str) -> str:
     named = [e for s in slugs for e in readable if s in (e.slug, e.id)][:5]
     named_parts = []
     for e in named:
-        t = _content(e).strip()
+        t = knowledge_body.read(db, e.id).strip()
         if len(t) > _NAMED_CHARS:
             t = t[:_NAMED_CHARS] + "\n[cut]"
         named_parts.append(f"## {e.title} (@knowledge:{e.slug}, named in the message)\n{t}")
     readable = [e for e in readable if e not in named]
     if not readable:
         return head + "\n\n" + "\n\n".join(named_parts) if named_parts else ""
-    texts = {e.id: _content(e) for e in readable[:60]}
+    texts = {e.id: knowledge_body.read(db, e.id) for e in readable[:60]}
     if sum(len(t) for t in texts.values()) <= _ALL_UNDER and len(readable) <= 60:
         parts = named_parts + [f"## {e.title}\n{texts[e.id].strip()}" for e in readable]
         return head + "\n\n" + "\n\n".join(parts)
