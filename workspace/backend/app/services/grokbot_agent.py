@@ -583,9 +583,10 @@ def _reference(db, link: Link, reference):
 
 def thread_text(db, cfg, fields: dict, args: dict) -> str:
     """The thread a wake points at, as the bot reads it (Grok Bot, ChatGPT dots)."""
+    from app.business.conversations import DirectHistory, RoomHistory, SnapshotHistory
+    from app.read_composition import conversation_reads
     from app.services.bot_paging import Document, Page, batches
     from app.services.bot_rooms import message_line, read_assistant_room
-    from app.services.event_store import BeforeTime, Channel, ChatKind, DirectPair, EventMatch, Like
     from app.services.virtual_rooms import is_virtual_target
     if is_virtual_target(fields["c"]):
         tail = ("A reply here goes to your DM with the owner. "
@@ -596,6 +597,7 @@ def thread_text(db, cfg, fields: dict, args: dict) -> str:
     page = Page.open(args, "thread", cfg.workspace_id, cfg.agent_name, target, source, fields.get("e"),
                      snapshot=int(time.time() * 1000) + 1)
     store = EventStore(db, cfg.workspace_id, Service())
+    reads = conversation_reads(db, cfg.workspace_id)
     trigger = store.get_events(ReceiptId(fields["e"])).get(fields["e"]) if fields.get("e") else None
     reaction = fields.get("r") if isinstance(fields.get("r"), str) else ""
     introduction = []
@@ -633,16 +635,17 @@ def thread_text(db, cfg, fields: dict, args: dict) -> str:
              "say that your owner has to refresh the plugin's tools (or add it again), so you get it.")
     tail += "\n\n" + reply_rule.thread_end(same, bool(reaction))
 
+    def read_batch(offset, limit):
+        window = SnapshotHistory(page.snapshot, limit, offset, trigger.id if trigger and not reaction else None)
+        if target.startswith("channel/"):
+            return reads.read_room(RoomHistory(target.removeprefix("channel/"), window), may_read=True).rows
+        return reads.read_dm(DirectHistory(source, target, window)).rows
+
     def items():
         yield from introduction[page.offset:]
         if not target.startswith("channel/") and (not source or target == source):
             return
-        room = Channel(target.removeprefix("channel/")) if target.startswith("channel/") else DirectPair(source, target)
-        match = EventMatch(chat=ChatKind.INCLUDING_MISSING, source=(Like("human:%"), Like("openagents:%")),
-                           exclude_id=trigger.id if trigger and not reaction else None, unrecalled=True,
-                           exclude_routing=True)
-        for row in batches(lambda offset, limit: store.read_messages(room, BeforeTime(page.snapshot, limit, offset), match),
-                           max(0, page.offset - len(introduction))):
+        for row in batches(read_batch, max(0, page.offset - len(introduction))):
             yield message_line(row)
 
     return page.render(items(), header=f"You are @{cfg.agent_name} in this Workspace thread. History is oldest first on this page.",

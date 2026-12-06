@@ -38,6 +38,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.business.conversations import GuestHistory, Message, RoomHistory, UnknownHistoryCursor
 from app.models import (
     Channel,
     ChannelMember,
@@ -50,21 +51,16 @@ from app.models import (
     WorkspaceMembership,
 )
 from app.naming import has_unsafe_chars, sanitize_inline
+from app.read_composition import conversation_reads
 from app.services.event_store import (
-    After,
-    Before,
     Channel as EventChannel,
-    Cursor,
     EventMatch,
     EventStore,
-    GuestAnchor,
-    Latest,
     Order,
     POSTED,
     Projection,
     ReceiptId,
     Service,
-    Visibility,
     Whole,
 )
 
@@ -602,30 +598,18 @@ def channel_messages(db: Session, workspace: Workspace, channel: Channel, after:
                      before: Optional[str] = None) -> dict:
     """One page of a thread's messages, in the shape guests (and the owner jam) read."""
     limit = max(1, min(int(limit or 100), 200))
-    store = EventStore(db, str(workspace.id), Service())
-    room = EventChannel(channel.name)
-    where = EventMatch(visibility=Visibility.CHANNEL_HISTORY)
     if after and before:
         raise LinkError(400, "Use either 'after' or 'before', not both")
-    if before:
-        anchor = store.get_events(GuestAnchor(before)).get(before)
-        if anchor is None or anchor.target != f"channel/{channel.name}":
-            raise LinkError(400, "Unknown 'before' message")
-        rows = store.read_messages(room, Before(Cursor(anchor.timestamp, anchor.id), limit + 1), where)
-        has_more = len(rows) > limit
-        rows = list(reversed(rows[:limit]))
-    elif after:
-        anchor = store.get_events(GuestAnchor(after)).get(after)
-        if anchor is None or anchor.target != f"channel/{channel.name}":
-            raise LinkError(400, "Unknown 'after' message")
-        rows = store.read_messages(room, After(Cursor(anchor.timestamp, anchor.id), limit + 1), where)
-        has_more = len(rows) > limit
-        rows = rows[:limit]
-    else:
-        rows = store.read_messages(room, Latest(limit + 1), where)
-        has_more = len(rows) > limit
-        rows = list(reversed(rows[:limit]))
-    return {"messages": [serialize_event(r) for r in rows], "hasMore": has_more}
+    try:
+        rows = conversation_reads(db, workspace.id).read_room(
+            RoomHistory(channel.name, GuestHistory(limit + 1, after, before)), may_read=True,
+        ).rows
+    except UnknownHistoryCursor as exc:
+        raise LinkError(400, str(exc)) from exc
+    page = rows[:limit]
+    if not after:
+        page.reverse()
+    return {"messages": [serialize_event(r) for r in page], "hasMore": len(rows) > limit}
 
 
 # Metadata a guest may see. Everything else (routing traces, delivery
@@ -649,9 +633,9 @@ def _redact_home(text):
     return _HOME_PATH.sub("~", text) if isinstance(text, str) else text
 
 
-def serialize_event(r: EventRecord) -> dict:
+def serialize_event(r: EventRecord | Message) -> dict:
     payload = r.payload or {}
-    metadata = r.metadata_ or {}
+    metadata = (r.metadata if isinstance(r, Message) else r.metadata_) or {}
     source = r.source or ""
     if source.startswith("human:") and not is_guest_source(source):
         # A member's email never reaches a guest; their display name does.

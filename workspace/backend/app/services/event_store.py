@@ -829,22 +829,27 @@ class EventStore:
         meta["virtual_receipts"] = {**(meta.get("virtual_receipts") or {}), event_id: fingerprint}
         note.metadata_ = meta
 
-    def confirm_virtual_read(self, name: str, bot: str, note_id: str, *, completed: bool = False) -> bool:
+    def confirm_virtual_read(self, name: str, bot: str, note_id: str, *, completed: bool = False,
+                             after_commit=None) -> bool:
         from fastapi import HTTPException
 
         try:
             room, anchor = self.virtual_source(name, bot, lock=True)
             if room is None or room.note != note_id:
-                self.db.rollback()
+                if after_commit is None:
+                    self.db.rollback()
                 return False
             if room.confirm_on_completion and not completed:
-                self.db.rollback()
+                if after_commit is None:
+                    self.db.rollback()
                 return True
             if virtual_rooms.touch(self.workspace_id, room, read=True) is None:
-                self.db.rollback()
+                if after_commit is None:
+                    self.db.rollback()
                 return False
         except HTTPException:
-            self.db.rollback()
+            if after_commit is None:
+                self.db.rollback()
             raise
 
         reads = dict((anchor.metadata_ or {}).get(virtual_rooms.ASSISTANTS) or {})
@@ -852,9 +857,13 @@ class EventStore:
         if first_read:
             reads[room.bot] = {"display_name": reads[room.bot]["display_name"], "delivered": True}
             anchor.metadata_ = {**(anchor.metadata_ or {}), virtual_rooms.ASSISTANTS: reads}
-        self.db.commit()
-        if first_read:
-            virtual_rooms.publish_source(anchor)
+        if after_commit is None:
+            self.db.commit()
+            if first_read:
+                virtual_rooms.publish_source(anchor)
+        elif first_read:
+            event = virtual_rooms.snapshot(anchor)
+            after_commit(lambda: virtual_rooms.publish_snapshot(self.workspace_id, event))
         return True
 
     def read_virtual_history(self, scope: VirtualRoom, before: int = virtual_rooms.CONTEXT_BEFORE,
@@ -1091,7 +1100,7 @@ class EventStore:
         self, agent: str, after: str | None, limit: int, types: str | None, *,
         scope: PollScope, before: str | None, sort: str, search: str | None,
         exclude_message_types: str | None, hidden_targets: set[str],
-        dm_addresses: list[str] | None, head,
+        dm_addresses: list[str] | None, head, after_commit,
     ) -> PollResult:
         window = PollWindow(after, before, sort, limit)
         match = PollMatch(types, search, exclude_message_types, agent, hidden_targets, dm_addresses)
@@ -1103,13 +1112,25 @@ class EventStore:
             return page
         rows = []
         scanned = page.rows[:limit]
+        note_names = [row.target.removeprefix("channel/") for row in scanned
+                      if virtual_rooms.is_virtual_target(row.target)]
+        if len(note_names) > 1:
+            # Ascending and descending polls can overlap. Acquire their source
+            # locks in the same order, then confirm and return in page order.
+            anchors = {room.anchor for name in note_names
+                       if (room := virtual_rooms.find(self.workspace_id, name)) and room.bot == agent}
+            if len(anchors) > 1:
+                self.db.scalars(select(EventRecord.id).where(
+                    EventRecord.network_id == self.workspace_id, EventRecord.id.in_(anchors),
+                ).order_by(EventRecord.id).with_for_update()).all()
         for row in scanned:
             if not virtual_rooms.is_virtual_target(row.target):
                 rows.append(row)
                 continue
             # A Redis outage must fail this page so the connector retries from
             # the same cursor instead of skipping a note that is still live.
-            if self.confirm_virtual_read(row.target.removeprefix("channel/"), agent, row.id):
+            if self.confirm_virtual_read(row.target.removeprefix("channel/"), agent, row.id,
+                                         after_commit=after_commit):
                 rows.append(row)
         return replace(page, rows=rows, scanned_cursor=scanned[-1].id, scanned_more=len(page.rows) > limit)
 

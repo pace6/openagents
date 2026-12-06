@@ -25,9 +25,12 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from app import cache
+from app.boundary.conversations import event_payload
+from app.business.conversations import AssistantHistory, Poll
 from app.database import SessionLocal, get_db
 from app.models import Channel, ChannelMember, EventRecord, Node, Workspace
 from app.pipeline_factory import pipeline
+from app.read_composition import conversation_reads
 from app.response import ResponseCode, json_response, success_response
 from app.routers.network import _verify_workspace_access, _workspace_filter
 from app.services import link_previews
@@ -941,30 +944,28 @@ def _poll_events_impl(
                         agent_name=get_request_agent_name() if _SCOPED_POLL.get() is None else None) if legacy_machine else
               resolve_viewer(db, resolved_workspace if resolved_workspace is not None else str(workspace_id),
                              x_workspace_token, authorization))
-    from app.services.virtual_rooms import is_virtual_target
+    from app.services.virtual_rooms import CONTEXT_AFTER, CONTEXT_BEFORE, is_virtual_target
     room_target = f"channel/{channel}" if channel else target
     if is_virtual_target(room_target):
-        from app.services.event_store import VirtualRoom
         if not viewer.agent_name or viewer.kind == "human" or _SCOPED_POLL.get() is not None:
             return json_response(ResponseCode.NOT_FOUND, "Room not found")
-        store = EventStore(db, workspace_id, Agent(viewer))
         room_name = room_target.removeprefix("channel/")
-        history = store.read_virtual_history(VirtualRoom(room_name))
-        if history is None:
+        reads = conversation_reads(db, workspace_id, viewer=viewer, as_agent=True)
+        history = reads.read_room(AssistantHistory(room_name, CONTEXT_BEFORE, CONTEXT_AFTER), may_read=True)
+        if history.private_note is None:
             return json_response(ResponseCode.NOT_FOUND, "Room not found")
-        rows, note = history
+        rows, note = history.rows, history.private_note
         start = next((i + 1 for i, row in enumerate(rows) if row.id == after), 0)
         end = next((i for i, row in enumerate(rows) if row.id == before), len(rows))
         rows = rows[start:end]
         if sort == "desc":
             rows.reverse()
         page = rows[:limit]
-        if any(row.id == note.id for row in page) and not store.confirm_virtual_read(
+        if any(row.id == note.id for row in page) and not EventStore(db, workspace_id, Agent(viewer)).confirm_virtual_read(
             room_name, viewer.agent_name, note.id,
         ):
             return json_response(ResponseCode.NOT_FOUND, "Room not found")
-        from app.services.virtual_rooms import snapshot
-        return success_response({"events": [snapshot(row) for row in page], "has_more": len(rows) > limit})
+        return success_response({"events": [event_payload(row) for row in page], "has_more": len(rows) > limit})
     hidden_targets = hidden_channel_targets(db, workspace_id, viewer) if viewer.is_human else set()
     if hidden_targets:
         if channel and f"channel/{channel}" in hidden_targets:
@@ -1082,18 +1083,21 @@ def _poll_events_impl(
                             pass
 
     def load_response():
-        # The cache and wire shape belong to this endpoint. EventStore owns the reads.
-        store = EventStore(db, workspace_id, Agent(viewer) if viewer.kind == "agent" else Viewer(viewer))
-        scope = PollScope(target, channel, conversation, member)
         dm_addresses = _dm_addresses(viewer) if dm_scope else None
-        if target_agents:
-            page = store.fetch_inbox(
-                target_agents, after, limit, type, scope=scope, before=before, sort=sort,
-                search=search, exclude_message_types=exclude_message_types,
-                hidden_targets=hidden_targets, dm_addresses=dm_addresses,
-                head=lambda: stream_head(db, workspace_id, type, channel, target),
-            )
+        if target_agents or conversation or channel or (target and target.startswith("channel/")):
+            query = Poll(channel, target, conversation, member, after, before, sort, limit, type,
+                         search, exclude_message_types, hidden_targets, dm_addresses)
+            head = lambda: stream_head(db, workspace_id, type, channel, target)
+            reads = conversation_reads(db, workspace_id, viewer=viewer, head=head)
+            if target_agents:
+                page = reads.take_inbox(target_agents, query)
+            elif conversation:
+                page = reads.read_dm(query)
+            else:
+                page = reads.read_room(query, may_read=True)
         else:
+            store = EventStore(db, workspace_id, Agent(viewer) if viewer.kind == "agent" else Viewer(viewer))
+            scope = PollScope(target, channel, conversation, member)
             window = PollWindow(after, before, sort, limit)
             match = PollMatch(type, search, exclude_message_types, None, hidden_targets, dm_addresses)
             page = store.read_events(scope, window, match)
@@ -1111,21 +1115,8 @@ def _poll_events_impl(
             from app.composing import has_any_composing
             composing = has_any_composing(workspace_id)
 
-        from app.services.virtual_rooms import wire_metadata
         response_data = {
-            "events": [
-                {
-                    "id": e.id,
-                    "type": e.type,
-                    "source": e.source,
-                    "target": e.target,
-                    "payload": e.payload,
-                    "metadata": wire_metadata(e),
-                    "timestamp": e.timestamp,
-                    "visibility": e.visibility,
-                }
-                for e in events
-            ],
+            "events": [event_payload(e) for e in events],
             "has_more": has_more,
             "oldest_id": (events[-1].id if sort == "desc" else events[0].id) if events else None,
             "newest_id": (events[0].id if sort == "desc" else events[-1].id) if events else None,

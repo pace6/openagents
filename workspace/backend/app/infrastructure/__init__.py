@@ -1,0 +1,1 @@
+"""Workspace driven adapters."""

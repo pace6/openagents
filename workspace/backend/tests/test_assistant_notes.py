@@ -630,6 +630,53 @@ def test_redis_outage_does_not_advance_inbox_past_virtual_note(scene, client, db
     assert _chip(client, scene, "connector")["delivered"] is True
 
 
+def test_inbox_commits_and_publishes_delivery_marks_for_the_whole_page(scene, client, db, monkeypatch):
+    first_anchor = scene.anchor
+    assert _note(client, scene).status_code == 200
+    first = _assignment(scene)
+    scene.anchor = scene.tail
+    scene.clock[0] += 1
+    assert _note(client, scene).status_code == 200
+    second = _assignment(scene)
+    first_room = first["target"].removeprefix("channel/")
+    second_room = second["target"].removeprefix("channel/")
+    second_slot = second_room.rsplit("-", 1)[0]
+    original_set = scene.redis.set
+
+    def fail_second(key, *args, **kwargs):
+        if key.endswith(second_slot):
+            raise RedisConnectionError("second confirmation unavailable")
+        return original_set(key, *args, **kwargs)
+
+    def delivered(anchor):
+        return db.get(EventRecord, anchor).metadata_["assistant_agents"]["connector"]["delivered"]
+
+    def published_anchors():
+        return [event["id"] for topic, event in scene.emitted if topic.endswith(":events")
+                and event["id"] in (first_anchor, scene.anchor)]
+
+    scene.emitted.clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(scene.redis, "set", fail_second)
+        failed = _poll(client, scene, _agent(scene), target_agents="connector", after=scene.tail)
+    assert failed.status_code == 503
+    assert "next_cursor" not in failed.json()
+    db.expire_all()
+    assert not delivered(first_anchor) and not delivered(scene.anchor)
+    assert published_anchors() == []
+    assert virtual_rooms.find(scene.wid, first_room).touched == scene.clock[0]
+    assert virtual_rooms.find(scene.wid, second_room).touched is None
+
+    read = _poll(client, scene, _agent(scene), target_agents="connector", after=scene.tail)
+    assert read.status_code == 200
+    data = read.json()["data"]
+    assert [row["id"] for row in data["events"]] == [first["id"], second["id"]]
+    assert data["next_cursor"] == second["id"]
+    db.expire_all()
+    assert delivered(first_anchor) and delivered(scene.anchor)
+    assert published_anchors() == [first_anchor, scene.anchor]
+
+
 def test_virtual_room_read_returns_503_on_failed_confirmation_and_404_on_expiry(scene, client, monkeypatch):
     assert _note(client, scene).status_code == 200
     note = _assignment(scene)

@@ -1,0 +1,718 @@
+= Workspace SAD: Logical View and Implementation View (draft for ++#++139)
+
+== Scope
+
+* *Readers:* the people and agents who refactor or review the Workspace backend.
+* *State:* proposed architecture. The current code is described only in the Implementation View, where it maps to the proposal. Where the proposal changes today's behaviour, the text says "Proposed change".
+* *Requirements:* the Workspace Vision and Domain model (knowledge base, Pixel Team folder).
+* *Governing rules:* Constitution Articles 3, 9, 10 and 13, and the "Three Tiers" section of Software Design.
+* *Views:* Logical and Implementation. The Process, Deployment, Data and Security Views are not covered.
+* *Terms:* this document uses the Domain model's words, with one exception: the Domain model's Bot is called *Agent* here, as the Vision calls it.
+
+[[1-logical-view]]
+== 1. Logical View
+
+[[11-tiers-and-modules]]
+=== 1.1 Tiers and modules
+
+Business Logic is split into modules by the concepts in the Domain model and by the use cases in 1.3. Each module owns its use-case operations (driving ports) and its own driven ports. Four driven ports serve several modules and belong to no single one: UnitOfWork, Messages, Delivery and Notifications.
+
+The Room module covers every room the app has today, whether the app labels it a channel or a thread; the Domain model treats both as rooms. A Thread concept of its own is planned; it will get its own module when the Domain model defines it.
+
+[plantuml]
+----
+@startuml
+skinparam componentStyle rectangle
+skinparam packageStyle rectangle
+hide stereotype
+left to right direction
+skinparam nodesep 20
+skinparam ranksep 60
+
+package "Boundary" as B {
+  [Web and mobile API\n(HTTP)] as Api
+  [Bot tools\n(MCP and HTTP)] as Mcp
+  [Agent network\n(OpenAgents events and poll)] as Net
+  [Scheduled jobs] as Jobs
+  [Service endpoints\n(hub, integrations, Erawan jobs)] as Svc
+}
+
+package "Business Logic" as BL #D6EAF8 {
+  package "Workspace" as KWs #D6EAF8 {
+    component OWs [
+    add_agent, connect_agent, invite
+    view_invite, join_workspace, set_role
+    ]
+    interface "Workspaces" as PWs
+    interface "InviteEmail" as PIe
+  }
+  package "Room" as KRoom #D6EAF8 {
+    component ORoom [
+    create_room, add_member, remove_member
+    join_room, leave_room
+    post_message, react
+    read_room, mark_read
+    ]
+    interface "Rooms" as PRoom
+  }
+  package "DM" as KDm #D6EAF8 {
+    component ODm [
+    send_message, read_dm
+    hand_to_assistant
+    ]
+    interface "AssistantNotes" as PNote
+  }
+  package "Inbox" as KIn #D6EAF8 {
+    component OIn [
+    take_inbox, answer
+    ]
+    interface "Inbox" as PIn
+  }
+  package "Watch" as KWa #D6EAF8 {
+    component OWa [
+    monitor, wake_watchers
+    expired_watches, expire_watch
+    ]
+    interface "Watches" as PWa
+  }
+  package "Issues" as KIss #D6EAF8 {
+    component OIss [
+    open_issue, comment, read_issue
+    assign, update_issue
+    search_issues
+    ]
+    interface "Issues" as PIss
+  }
+  package "Files" as KFi #D6EAF8 {
+    component OFi [
+    upload_file, replace_file
+    organise_files, list_files, read_file
+    ]
+    interface "Files" as PFi
+    interface "FileContent" as PFc
+  }
+  package "Knowledge" as KKn #D6EAF8 {
+    component OKn [
+    write_entry, edit_entry, delete_entry
+    restore_entry, search_knowledge, read_entry
+    ]
+    interface "Entries" as PKn
+  }
+  package "Sharing" as KSh #D6EAF8 {
+    component OSh [
+    share, revoke, create_group
+    add_group_member, remove_group_member
+    ]
+    interface "Grants" as PSh
+    interface "Groups" as PGr
+  }
+  package "Routine" as KRt #D6EAF8 {
+    component ORt [
+    agree_routine, control_routine
+    claim_due_routines, fire_routine
+    ]
+    interface "Routines" as PRt
+  }
+  package "Approval" as KAp #D6EAF8 {
+    component OAp [
+    request_approval, decide_approval
+    check_approval
+    ]
+    interface "Approvals" as PAp
+  }
+  package "Shared driven ports" as KOut #D6EAF8 {
+    interface "UnitOfWork" as PUow
+    interface "Messages" as PMsg
+    interface "Delivery" as PDel
+    interface "Notifications" as PNo
+  }
+}
+
+package "Infrastructure" as I {
+  [PostgreSQL adapters] as Pg
+  [Redis adapters] as Rd
+  [File storage adapter] as Fs
+  [Push and email adapters\n(APNs, FCM, email)] as Push
+  [Agent runtime adapters\n(agent network, cloud, hosted\nand Workspace-run bots)] as Rt
+}
+
+B --> BL : calls use-case operations
+Api -[hidden]-> OWs
+Mcp -[hidden]-> ORoom
+Net -[hidden]-> ODm
+Jobs -[hidden]-> OIss
+Svc -[hidden]-> OFi
+
+OWs --> PWs
+OWs --> PIe
+ORoom --> PRoom
+ORoom --> PMsg
+ORoom --> PDel
+ORoom --> PNo
+ODm --> PNote
+ODm --> PMsg
+ODm --> PDel
+ODm --> PNo
+OIn --> PIn
+OIn --> PMsg
+OIn --> PDel
+OIn --> PNo
+OIn --> PNote
+OWa --> PWa
+OWa --> PMsg
+OWa --> PDel
+OIss --> PIss
+OIss --> PMsg
+OIss --> PDel
+OIss --> PNo
+OFi --> PFi
+OFi --> PFc
+OKn --> PKn
+OSh --> PSh
+OSh --> PGr
+ORt --> PRt
+ORt --> PMsg
+ORt --> PDel
+OAp --> PAp
+OAp --> PMsg
+OAp --> PDel
+OAp --> PNo
+
+PUow <|.. Pg
+PWs <|.. Pg
+PRoom <|.. Pg
+PNote <|.. Rd
+PIn <|.. Pg
+PWa <|.. Pg
+PIss <|.. Pg
+PFi <|.. Pg
+PKn <|.. Pg
+PSh <|.. Pg
+PGr <|.. Pg
+PRt <|.. Pg
+PAp <|.. Pg
+PMsg <|.. Pg
+PFc <|.. Fs
+PIe <|.. Push
+PNo <|.. Push
+PDel <|.. Rt
+
+legend right
+  Light blue: Business Logic, one box per module
+  In a module: the rectangle lists its use-case operations
+  (driving ports); a circle is a driven port it owns
+  Solid arrow: calls
+  Dashed arrow: implements
+  Not drawn: every operation uses UnitOfWork
+endlegend
+@enduml
+----
+
+[cols=",,,",options="header",]
+|===
+|Module |Owns |In the Domain model? |Driven ports it owns
+|Workspace |Workspace, membership and role, agent in the Workspace, invite |Yes, except invite |Workspaces, InviteEmail
+|Room |Room and its members |Yes |Rooms
+|DM |Direct chat, assistant note |Yes |AssistantNotes
+|Inbox |The items waiting for an agent: messages and issue comments addressed to it |No |Inbox
+|Watch |A watch on another participant's progress |No |Watches
+|Issues |Board, issue, comment |Yes |Issues
+|Files |File and folder |Yes |Files, FileContent
+|Knowledge |Knowledge entry and folder |Yes |Entries
+|Sharing |Owner, grant, group |Yes |Grants, Groups
+|Routine |Routine; a run is the fire message the routine posts |No |Routines
+|Approval |Approval request and policy |No (Domain model, open question 5) |Approvals
+|(shared) |One operation's writes; message in a room or a DM with its reactions and read markers; delivery to an agent; telling a person |Message: yes; the rest: no |UnitOfWork, Messages, Delivery, Notifications
+|===
+
+Every operation asks Sharing whether its participant may do it, through a Business Logic function, `may(participant, action, thing)`. `may` is not a driving port, because no actor calls it on its own. `may` reads the participant's Workspace role and membership (`Workspaces.membership`), the room's members (`Rooms.members`), the active grants on the thing (`Grants.active`) and the groups the participant is in (`Groups.of`). Authorization is decided there and in the operations, never in Boundary; Boundary only establishes who the caller is.
+
+[[12-actors]]
+=== 1.2 Actors
+
+An actor is a role. A role inherits the use cases of the role it specialises, so a use case that is the same for several roles belongs to the role they share.
+
+[plantuml]
+----
+@startuml
+left to right direction
+actor Participant
+actor Person
+actor Agent
+actor Admin
+actor Sharer
+actor Approver
+actor Scheduler
+actor System
+actor Service
+Participant <|-- Person
+Participant <|-- Agent
+Participant <|-- Sharer
+Person <|-- Admin
+Person <|-- Approver
+@enduml
+----
+
+[cols=",,",options="header",]
+|===
+|Role |Who |Entry paths
+|Participant |Anyone who takes part in the Workspace: a Person or an Agent (the Domain model's Participant) |Those of the Person or the Agent
+|Person |A person in the team |The web and mobile apps, which share one API
+|Agent |A person's assistant (the Domain model's Bot) |The agent network (OpenAgents events and poll) or the bot tools (MCP and HTTP)
+|Admin |A Person whose Workspace role is owner or admin |API
+|Sharer |A Participant who owns a room, file, knowledge entry or agent, or who holds the Share right on it |Those of the Person or the Agent
+|Approver |A Person whose role an approval request requires |API
+|Scheduler |Starts what has become due |Scheduled jobs
+|System |Workspace itself, acting on something that happened in it |Internal: an operation that runs as an after-commit effect of the operation that caused it, in its own unit of work (1.4)
+|Service |An outside service through which a Person or an Agent reaches the Workspace, such as Erawan's control plane opening a website job's room |Its own endpoint
+|===
+
+[[13-use-cases-and-their-ports]]
+=== 1.3 Use cases and their ports
+
+A main use case is an actor's goal and why it matters. Its sub use cases are the steps actors take to reach it; each sub use case is one use-case operation, a driving port that Boundary calls. Where one sub use case has several entry paths, they all call the same operation (item 4 of "Ports and Their Contracts" in Three Tiers). The driven ports it needs are written `Port.method`; every operation also uses UnitOfWork (1.4).
+
+*Room*
+
+*R1. Person: open a room for a topic.* Why: the people and agents on a topic talk in one place.
+
+[cols=",,",options="header",]
+|===
+|Sub use case |Driving port |Driven ports
+|Person: create a room with its members |`create++_++room(person, title, visibility, members)` |`Rooms.create`
+|===
+
+*R2. Person: decide who takes part in a room.* Why: only the right people and agents follow the topic.
+
+[cols=",,",options="header",]
+|===
+|Sub use case |Driving port |Driven ports
+|Person: add a person or an agent |`add++_++member(person, room, participant)` |`Rooms.add++_++member`
+|Person: remove a member |`remove++_++member(person, room, participant)` |`Rooms.remove++_++member`
+|Person: join or leave an open room |`join++_++room(person, room)`, `leave++_++room(person, room)` |`Rooms.add++_++member`, `Rooms.remove++_++member`
+|===
+
+*R3. Person: talk in a room.* Why: discuss with the team and agents.
+
+[cols=",,",options="header",]
+|===
+|Sub use case |Driving port |Driven ports
+|Participant: post a message (mention, reply, attach) |`post++_++message(participant, room, message, key)` |`Messages.append`, `Delivery.deliver` (agents it addresses), `Notifications.notify` (people it mentions)
+|Person: react to a message |`react(person, message, reaction)` |`Messages.save++_++reaction`, `Delivery.deliver` (the agent that wrote the message, when a reaction is added)
+|===
+
+*R4. Person: catch up on a room.* Why: know what was said since I last looked.
+
+[cols=",,",options="header",]
+|===
+|Sub use case |Driving port |Driven ports
+|Participant: read a room |`read++_++room(participant, room, page)` |`Messages.page`
+|Person: mark a room or a DM read |`mark++_++read(person, conversation, message)` |`Messages.save++_++read++_++marker` (with the person's DM and mention signals up to the marker)
+|===
+
+*R5. Person: get an agent's help in a room.* Why: the person gets help where the matter is discussed.
+
+[cols=",,",options="header",]
+|===
+|Sub use case |Driving port |Driven ports
+|Person: ask the agent (a message that mentions it) |`post++_++message(participant, room, message, key)` (R3) |`Messages.append`, `Delivery.deliver`
+|Agent: take the items addressed to it |`take++_++inbox(agent, cursor)` (Inbox) |`Inbox.after`
+|Agent, as a Participant: read the room for context |`read++_++room(participant, room, page)` (R4) |`Messages.page`
+|Agent: answer the item that addressed it |`answer(agent, item, reply, key)` (Inbox) |`Messages.append`, `Delivery.deliver` (agents it mentions), `Notifications.notify`
+|===
+
+`answer` records which item the reply answers. It does not limit the number of answers: an agent may answer an item in several messages, and every agent the item addressed may answer it. Its key makes a retry of the same answer safe (`Messages.append`, 1.4).
+
+An operation that appears in several tables with different driven ports (`post++_++message`, `send++_++message`, `answer`) is one operation. It calls the ports that its message needs: a room message, a DM to a person, a DM to an agent, an answer on an issue, an answer to an assistant note. Boundary does not choose a variant. A DM that one agent sends to another wakes no one: it is saved, and the receiving agent finds it when it reads its inbox.
+
+*R6. Person: see in a room the work an agent does for its owner.* Why: the room follows progress and results without asking.
+
+[cols=",,",options="header",]
+|===
+|Sub use case |Driving port |Driven ports
+|Agent, as a Participant: report in a room on its own |`post++_++message(participant, room, message, key)` (R3) |`Messages.append`, `Delivery.deliver`, `Notifications.notify`
+|===
+
+*DM*
+
+*D1. Person: direct my assistant.* Why: tell my assistant what to do, privately.
+
+[cols=",,",options="header",]
+|===
+|Sub use case |Driving port |Driven ports
+|Person: tell my assistant |`send++_++message(participant, to, message, key)` |`Messages.append`, `Delivery.deliver`
+|Agent: take the items addressed to it |`take++_++inbox(agent, cursor)` (Inbox) |`Inbox.after`
+|Agent: answer its owner |`answer(agent, item, reply, key)` (Inbox) |`Messages.append`, `Notifications.notify`
+|Participant: read a DM |`read++_++dm(participant, dm, page)` |`Messages.page`
+|Person: mark it read |`mark++_++read(person, conversation, message)` (R4) |`Messages.save++_++read++_++marker`
+|===
+
+*D2. Person: talk privately with another person.* Why: a matter that is not for a room.
+
+[cols=",,",options="header",]
+|===
+|Sub use case |Driving port |Driven ports
+|Person: send a message to a person |`send++_++message(participant, to, message, key)` (D1) |`Messages.append`, `Notifications.notify`
+|Participant: read a DM; Person: mark it read |`read++_++dm` (D1), `mark++_++read` (R4) |`Messages.page`, `Messages.save++_++read++_++marker`
+|===
+
+*D3. Person: hand a room message to my assistant, with a note.* Why: my assistant helps with something I saw, and the room does not see what I asked.
+
+[cols=",,",options="header",]
+|===
+|Sub use case |Driving port |Driven ports
+|Person: hand the message over to my own agent, already in the room |`hand++_++to++_++assistant(person, message, agent, note)` |`Messages.get`, `AssistantNotes.save`, `Delivery.deliver`
+|Agent: answer its owner |`answer(agent, item, reply, key)` (Inbox) |`Messages.append` (in the owner's DM), `AssistantNotes.finish`, `Notifications.notify`
+|===
+
+*D4. Person: have my assistant get something done by another participant, and hear the outcome.* Why: I hand off the follow-up and still learn the result.
+
+[cols=",,",options="header",]
+|===
+|Sub use case |Driving port |Driven ports
+|Person: tell my assistant to get it done |`send++_++message(participant, to, message, key)` (D1) |`Messages.append`, `Delivery.deliver`
+|Agent: send the instruction to the participant |`send++_++message(participant, to, message, key)` (D1) |`Messages.append`, `Delivery.deliver`
+|Agent: watch the participant's progress to report to its owner |`monitor(agent, subject, until)` (Watch) |`Watches.save`
+|System: wake the watcher when the subject answers, completes or fails |`wake++_++watchers(item)` (Watch) |`Watches.matching`, `Watches.record++_++fire`, `Messages.append` (the wake, addressed to the watcher, in the room the watch came from), `Delivery.deliver`
+|Scheduler: find the watches that have expired |`expired++_++watches(now, limit)` (Watch) |`Watches.expired`
+|Scheduler: close one expired watch, and wake its watcher if the watch never fired |`expire++_++watch(watch)` (Watch) |`Watches.claim++_++expired`, `Messages.append` (the wake), `Delivery.deliver`
+|===
+
+`wake++_++watchers` runs as an after-commit effect of the operation that saved the item (the System actor, 1.2). It wakes a watcher only when everyone who can read the room the watch came from may also see the room the item is in; otherwise it skips that watcher. If `expire++_++watch` fails, the watch stays open and the Scheduler's next tick tries it again. ++|++ Agent: report the outcome to its owner ++|++ `send++_++message(participant, to, message, key)` (D1) ++|++ `Messages.append`, `Notifications.notify` ++|++
+
+*Workspace*
+
+*W1. Person: bring my agent into the Workspace.* Why: my assistant works with me and the team where the team works.
+
+[cols=",,",options="header",]
+|===
+|Sub use case |Driving port |Driven ports
+|Person: add my agent |`add++_++agent(person, agent)` |`Workspaces.save++_++agent`
+|Agent: connect its runtime to the Workspace |`connect++_++agent(agent, credential)` |`Workspaces.save++_++agent`
+|Person: put it in a room |`add++_++member(person, room, participant)` (R2) |`Rooms.add++_++member`
+|===
+
+*W2. Admin: build the team.* Why: the team works together, each with the access the role allows.
+
+[cols=",,",options="header",]
+|===
+|Sub use case |Driving port |Driven ports
+|Admin: invite a person with a role |`invite(admin, email, role)` |`Workspaces.save++_++invite`, `InviteEmail.send`
+|Person: see the invite before signing in |`view++_++invite(invite)` |`Workspaces.get++_++invite`
+|Person: accept the invite |`join++_++workspace(person, invite)` |`Workspaces.accept++_++invite`
+|Admin: change a person's role |`set++_++role(admin, person, role)` |`Workspaces.save++_++membership`
+|===
+
+*Issues*
+
+*I1. Person: track a matter until it is done.* Why: a matter that needs follow-up is not lost in a room.
+
+[cols=",,",options="header",]
+|===
+|Sub use case |Driving port |Driven ports
+|Participant: open an issue, from a room message or on its own |`open++_++issue(participant, board, title, description, origin)` |`Issues.create`, `Messages.get` (when it starts from a message)
+|===
+
+*I2. Person: work a matter out on its issue.* Why: the issue is the matter's workplace.
+
+[cols=",,",options="header",]
+|===
+|Sub use case |Driving port |Driven ports
+|Participant: comment, tagging participants |`comment(participant, issue, comment)` |`Issues.append++_++comment`, `Delivery.deliver` (tagged agents), `Notifications.notify` (tagged people and the issue's participants)
+|Agent: take the comments it was tagged in |`take++_++inbox(agent, cursor)` (Inbox) |`Inbox.after`
+|Agent: answer on the issue |`answer(agent, item, reply, key)` (Inbox) |`Issues.append++_++comment`, `Notifications.notify`
+|Participant: read an issue |`read++_++issue(participant, issue)` |`Issues.get`
+|===
+
+Proposed change: today a comment that tags an agent on the issue's roster, on an issue that is not closed, by a participant allowed to request the agent's work, sends the agent to a room linked to the issue. A new Workspace-visible room gets a starting message with the request, the issue and its recent discussion, leaving out text from private linked rooms; a room already linked gets the comment's text and attachments. Only when that dispatch succeeds does an open issue move to in progress; otherwise the comment is saved alone. The agent works and answers in that room. Here the comment itself is the agent's inbox item, the agent answers on the issue, and tagging starts no work, as 1.5 requires (Vision, "How to use it", rules 2 to 4, and "How it differs from OpenAgents").
+
+*I3. Person: decide who does the work and track progress.* Why: a person says who works; the team sees progress.
+
+[cols=",,",options="header",]
+|===
+|Sub use case |Driving port |Driven ports
+|Person: assign to a person |`assign(person, issue, assignee)` |`Issues.save`, `Notifications.notify`
+|Person: put my assistant to work on the issue |`send++_++message(participant, to, message, key)` (D1), naming the issue |`Messages.append`, `Delivery.deliver`
+|Participant: change status, due date, board, title or description |`update++_++issue(participant, issue, change)` |`Issues.save`
+|===
+
+*I4. Person: know the state of matters.* Why: know what is open, who has it, what was decided.
+
+[cols=",,",options="header",]
+|===
+|Sub use case |Driving port |Driven ports
+|Participant: list and search issues |`search++_++issues(participant, filter, query)` |`Issues.find`
+|===
+
+*Files*
+
+*F1. Person: keep the team's files in one place.* Why: people and agents find the team's files where they expect them.
+
+[cols=",,",options="header",]
+|===
+|Sub use case |Driving port |Driven ports
+|Participant: upload a file, or several |`upload++_++file(participant, folder, files)` |`FileContent.store`, `Files.save`
+|Participant: replace a file's content |`replace++_++file(participant, file, content)` |`FileContent.store`, `Files.replace++_++content`, `FileContent.drop`
+|Participant: organise files (make a folder, rename, move, delete, restore) |`organise++_++files(participant, change)` |`Files.save`
+|Participant: list a folder |`list++_++files(participant, folder)` |`Files.find`
+|Participant: read a file |`read++_++file(participant, file)` |`Files.get`, then `FileContent.load`
+|===
+
+Attaching a file to a message or a comment is part of posting it (`post++_++message`, `send++_++message`, `comment`).
+
+*Knowledge*
+
+*K1. Person: keep what the team should know.* Why: people and agents find it later, and work follows what the team decided.
+
+[cols=",,",options="header",]
+|===
+|Sub use case |Driving port |Driven ports
+|Participant: write or edit an entry |`write++_++entry(participant, entry)`, `edit++_++entry(participant, entry, change)` |`Entries.save`
+|Participant: delete an entry, or restore a deleted one |`delete++_++entry(participant, entry)`, `restore++_++entry(participant, entry)` |`Entries.delete`, `Entries.restore`
+|Participant: search and read entries |`search++_++knowledge(participant, query)`, `read++_++entry(participant, entry)` |`Entries.find`, `Entries.get`
+|===
+
+*Sharing*
+
+*S1. Sharer: decide who can use what I own or may share.* Why: rooms, files, entries and agents reach only whom their owner chooses.
+
+[cols=",,",options="header",]
+|===
+|Sub use case |Driving port |Driven ports
+|Sharer: share with a person, an agent or a group, with the right to read, act or share |`share(sharer, thing, grantee, right)` |`Grants.save`
+|Sharer: revoke a share |`revoke(sharer, grant)` |`Grants.revoke`
+|Admin: create a group |`create++_++group(admin, name)` |`Groups.save`
+|Admin: add a person or an agent to a group, or remove one |`add++_++group++_++member(admin, group, participant)`, `remove++_++group++_++member(admin, group, participant)` |`Groups.add++_++member`, `Groups.remove++_++member`
+|===
+
+*Routine*
+
+*E1. Person: have my agent do a task on a schedule.* Why: recurring work happens without asking each time.
+
+[cols=",,",options="header",]
+|===
+|Sub use case |Driving port |Driven ports
+|Person: ask my agent for the routine |`send++_++message(participant, to, message, key)` (D1) |`Messages.append`, `Delivery.deliver`
+|Agent: agree the task and schedule, or change them |`agree++_++routine(agent, source, instructions, schedule)` |`Routines.save`
+|Person: pause, resume, or ask for a run now |`control++_++routine(person, routine, control)` |`Routines.save` (a run now goes through the same checks as a scheduled one, at the Scheduler's next tick)
+|Scheduler: claim the routines that are due |`claim++_++due++_++routines(now)` |`Routines.claim++_++due`
+|Scheduler: fire one claimed routine |`fire++_++routine(routine)` |`Routines.runs`, `Messages.append` (the fire message), `Routines.save` (the time it fired), `Delivery.deliver`
+|Agent, as a Participant: report results where the routine came from |`post++_++message(participant, room, message, key)` (R3), `send++_++message(participant, to, message, key)` (D1) |`Messages.append`, `Delivery.deliver`, `Notifications.notify`
+|===
+
+`claim++_++due++_++routines` moves each claimed routine's next due time on and commits before any routine fires. `fire++_++routine` then skips a routine whose last run has not answered yet (unless that run is stuck) or whose agent is backing off after failed runs. If `fire++_++routine` is skipped or fails, that due time does not run; the routine runs at its next due time.
+
+*Approval*
+
+*E2. Person: keep control of risky actions an agent takes.* Why: an action the agent's owner set to need approval waits for a person's OK. Kept as it is today; the Vision has not decided whether approvals fit (Vision, features not yet clearly fitting, item 3).
+
+[cols=",,",options="header",]
+|===
+|Sub use case |Driving port |Driven ports
+|Agent: request approval for an action |`request++_++approval(agent, action, details, risk)` |`Approvals.save`, `Notifications.notify` (approvers)
+|Approver: approve or reject |`decide++_++approval(approver, approval, decision, note)` |`Approvals.decide`, `Messages.append` (a partial approval: a note in the room that wakes no one; a decision that resolves the request: a message to the agent), `Delivery.deliver` (only when the decision resolves the request)
+|Agent: check the decision |`check++_++approval(agent, approval)` |`Approvals.get`
+|===
+
+The approval record also carries access requests and service requests (S2, G9); a decision on one of those resolves it through its own module, when that part is refactored.
+
+[[14-driven-ports-and-their-contracts]]
+=== 1.4 Driven ports and their contracts
+
+Each driven port is an interface Business Logic declares and owns. A contract states what Business Logic may rely on and what it may not. Where the system is unstable (Article 3), every read is best effort.
+
+*One operation, one unit of work* (decided). Each use-case operation runs in one unit of work, which it opens and ends through the UnitOfWork port.
+
+* *Database writes.* Every database write a driven port makes joins the open unit of work. Its result (an id, a time) is available to the operation at once. Other operations see the operation's database writes only after the commit, all together or none. So a room is never visible without its initial members, nor an invite half accepted.
+* *Preparation outside the database.* Storing new file content before the file record refers to it (`FileContent.store`) and reserving an assistant note's slot (`AssistantNotes.save`) happen during the operation. A rollback does not undo them; each port's contract says what can be left behind.
+* *Effects.* Work that reaches outside the system (`Delivery.deliver`, the push of `Notifications.notify`, `InviteEmail.send`, `FileContent.drop` of replaced content, and the System's operations such as `wake++_++watchers`) is registered with `after++_++commit` during the operation. It runs only after a successful commit, never after a rollback. It runs in the background, except `InviteEmail.send`: `invite` sends the email after the commit and reports whether it was sent.
+* *Ending.* An operation that raises before the commit rolls its database writes back and runs no effect. An operation whose commit succeeds has succeeded: an effect that fails afterwards is handled as its port's contract says and never turns the operation into a failure.
+* *Outside services.* An operation never waits on an outside service between two of its database writes. Where a goal must save an outside service's answer, it is two operations, each its own unit of work. Linking a hosted agent at Acenta is such a goal: one operation saves the agent's credentials, and a second saves Acenta's answer.
+
+[cols=",,,",options="header",]
+|===
+|Port |Domain concept |Contract |Not guaranteed
+|UnitOfWork: `open`, `commit`, `rollback`, `after++_++commit(effect)` |One operation's database writes and the effects they cause |As above. |That an effect succeeds; an effect lost because the process stops after the commit and before the effect runs
+|Messages: `append`, `page`, `get`, `save++_++reaction`, `save++_++read++_++marker` |A message in a room or a DM, its reactions, and what a participant has read |`append` with a key is idempotent within the Workspace and the sender: a retry with the same key and the same message (recipient, content, attachments, metadata and visibility) returns the saved message; the same key with any difference is refused. `page` returns, in (time, id) order and paged by a cursor on that order, one room's or DM's messages that the reader may see, together with the changes to them (a recall, an edit) that a reader needs to show them correctly; it leaves out a kind of message only when the caller asks. Hiding recalled messages and routing copies from a person's view is the operation's choice, not `page`'s. `save++_++reaction` is idempotent per person and reaction. `save++_++read++_++marker` only moves forward, never past the server's time, and clears the person's DM and mention signals up to the marker in the same unit of work. |Which of two messages written at the same moment through different entry paths comes first; (time, id) still gives one fixed order to read them in
+|Delivery: `deliver(agent, item)` |Telling an agent that an item is for it |Runs after the commit. For an agent that connects through the agent network and polls, a wake only: it tells the agent to read its inbox and carries no content; an agent that missed the wake finds the item on its next inbox read, if the item is committed and still visible to it. For a bot that Workspace or a provider runs (cloud, hosted, Workspace-run), it hands over the saved item and starts the bot's run. The Hermes, Pixel Bot and Erawan OPS runtimes record the runs they start and pick them up after a restart. |Arrival and retry. A bot that Workspace or a provider runs does not poll: a run that fails or times out is posted as an error where the item was, but a delivery lost before it runs is reported nowhere. A run picked up after a restart may still end in an error.
+|Inbox: `after(agent, cursor)` |The items waiting for an agent |Returns, in (time, id) order after the cursor, among the items the agent may see: the items addressed to it, and messages people posted without addressing any agent. With a room scope, only items in rooms the agent is a member of. A live assistant note is returned only to the agent it is addressed to, on a read without a scope; if the notes cannot be read, the call fails, so the agent reads again from the same cursor. `take++_++inbox` marks each assistant note on the page as delivered to its agent in its unit of work, so the marks are saved only when the page is returned: all or none (Proposed change: today each mark is saved as its note is checked, so a page that fails on a later note leaves earlier notes marked delivered although the agent received nothing). An agent's control commands are not inbox items (2.3). |An item committed late with a time before the cursor; the stream head settles before it is read, which makes this rarer but does not exclude it
+|Notifications: `notify(person, item)` |Telling a person |Records an in-app notification for the person, with what it points to, in the unit of work. Its push runs after the commit. |The push's arrival or order
+|InviteEmail: `send(invite)` |Sending an invite by email |Runs after the commit. |Arrival
+|Rooms: `create`, `add++_++member`, `remove++_++member`, `members` |A room and its members |`create` makes the room with its initial members, identified within its Workspace. |—
+|AssistantNotes: `save`, `finish` |A note handing a room message to an assistant |`save` reserves the note's slot and keeps the note beside the source message. The note's text and context are visible only to the person and the assistant. The room sees only that the message was handed to an assistant: a mark on the message that every reader of the room sees. A message already handed to the same agent, and not yet finished, is refused. After the note expires the assistant can no longer read it; the mark and the record that it was sent stay. `finish` records the assistant's answer and marks the note answered. |Keeping a note after it expires; a reserved slot left by an operation that failed after `save` (it expires on its own)
+|Watches: `save`, `matching(item)`, `record++_++fire(watches, now)`, `expired(now, limit)`, `claim++_++expired(watch, now)` |A watch on a participant's progress |`matching` returns the open, unexpired watches on the item's room or sender, never the watcher's own items, never a watch whose origin room is the item's room, and none for an item from a guest's agent; several matches for one watcher and origin room come back as one. `record++_++fire` counts a fire and ends a watch that has reached its limit. `claim++_++expired` closes one expired watch only if it is still open, so two Schedulers never both close it (Proposed change: today expiry closes the watches it reads without a claim). |—
+|Workspaces: `save++_++agent`, `save++_++invite`, `get++_++invite`, `accept++_++invite`, `save++_++membership`, `membership` |An agent in the Workspace, an invite, a membership and its role |`get++_++invite` returns the invite with its status (pending, expired, revoked, accepted); before sign-in only a masked preview is shown. `accept++_++invite` refuses an invite that is expired, revoked, already used where it allows one use, or bound to another email; it applies the invite's access and membership in the same unit of work, and never lowers a role the person already has. |—
+|Issues: `create`, `save`, `get`, `find`, `append++_++comment` |An issue and its comments |`create` gives each issue its own number within its Workspace, also under concurrent creation; moving the issue to another board keeps its number. `find` matches text in titles and descriptions, case-insensitive. `append++_++comment` records the comment and its activity together, and once per source when the comment carries an agent's result. |—
+|Files: `save`, `find`, `get`, `replace++_++content(file, old, new)` |A file's place, name and state |`replace++_++content` switches the file's content and its size only while the file is active, still holds `old` and still has the same name; the file keeps its id and links. |—
+|FileContent: `store`, `load`, `drop` |A file's content |`store` runs during the operation, before the file record refers to the content (preparation, above). `load` of content that is missing answers "not found". When `Files.replace++_++content` refuses because the file changed, the operation drops the content it stored. |One change across both stores: an operation that fails after `store` for another reason leaves stored content with no file record, a troubleshooting leftover under Article 3
+|Entries: `save`, `delete`, `restore`, `find`, `get` |A knowledge entry |`save` writes an entry's details and body together. `delete` moves the entry to the trash and keeps its slug and body; `restore` brings it back. `find` matches text in title, description, folder, slug and body, case-insensitive, only in entries the reader may see, and ranks matches in the details before body-only matches. `get` takes an id or a slug. |—
+|Grants: `save`, `revoke`, `active(thing)` |A grant to a person, an agent or a group |`active` returns the grants on a thing that are in force. A `may` check that starts after the commit sees a saved or revoked grant once the permission cache has been told of the change, which happens after the commit. |Checks already running when the change commits. If telling the cache fails, checks may use the old answer for as long as a cached answer lives (30 seconds today).
+|Groups: `save`, `add++_++member`, `remove++_++member`, `of(participant)` |A group and the people and agents in it |A custom group holds people and agents of the Workspace. The members of a built-in group follow from the Workspace's roles and cannot be added or removed. `of` returns the groups a participant is in. |—
+|Routines: `save`, `claim++_++due(now)`, `runs(routine)` |A routine |`claim++_++due` hands each due routine to one caller only, once per due time, and moves its next due time on in the same step. `runs` returns the routine's recent runs, read from its fire messages and the agent's answers after them. |—
+|Approvals: `save`, `get`, `decide` |An approval request and its decision |`decide` records a decision only while the request is pending, under a lock, so two decisions made at the same time cannot both resolve it. A rejection by a permitted approver resolves the request at once. An approval resolves it only when every named member and any required role has approved; until then the approval is recorded as partial. A decision on a resolved request is refused. |—
+|===
+
+[[15-rules-the-operations-carry-from-the-vision]]
+=== 1.5 Rules the operations carry, from the Vision
+
+* *Tagging is not assigning.* `comment` tells the tagged agents; any participant may comment, tagged or not. Tagging never makes anyone the assignee; only `assign` does, and its assignee is a person (Domain model: an issue's assignee is a Person).
+* *Issue talk stays on the issue.* A comment that tags an agent reaches that agent as an issue comment, and its answer goes on the issue, not into a room (the OpenAgents behaviour the Vision replaces).
+* *A person says which agent works.* An agent works on an issue when a person puts it to work (I3), not because it was tagged.
+* *No workflow.* No operation requires another first, except what the Domain model makes necessary (a comment needs its issue).
+
+Undecided by the Vision, kept as they work today: choosing which bot answers an untagged message (routing), Workspace running some bots itself, and approvals (E2). Workflows are left out for now; Kanban tasks belong with them, since a Kanban task is created only when someone runs a workflow.
+
+[[16-all-main-use-cases-and-the-existing-features-that-serve-them]]
+=== 1.6 All main use cases, and the existing features that serve them
+
+Every main use case the backend serves today, read from its API (59 HTTP route modules, about 400 endpoints). Rows marked "(1.3)" are designed in 1.3 and 1.4; the other rows follow the same way when their part of the code is refactored. "Why" for rows marked ++*++ is read from the code's own descriptions.
+
+[cols=",,,,",options="header",]
+|===
+|ID |Actor |Goal |Why it matters |Existing features that serve it
+|A1 |Person |Sign in to my Workspaces |Reach my team, on web or phone |Sessions, Apple sign-in, Erawan door sign-in, app sign-in codes
+|A2 |Person |Keep my account and profile |Others see who I am; I control my data |Account and profile, picture upload, personal settings, delete account
+|A3 |Person |Not miss what concerns me |I learn of mentions, answers and requests even when away |Device registration and push, notification list, unread badge
+|A4 |Person |See what matters now across my rooms ++*++ |One look tells me what needs me |Glance card, optionally picked by one of my agents; dismiss and undo, kept across devices so a settled item does not come back
+|A5 |Person |Bring a past conversation from my machine into the Workspace ++*++ |Continue it where my team and agents are |Imported sessions: on my command, the daemon on my device sends a local CLI conversation into a private room; history only, it wakes no agent
+|W1–W2 | |(1.3) | |Launcher pairing and agent network join; cloud agents with saved model access keys and model-gateway access checks (TokenPay); hosted agents at Acenta, either bought through Acenta's sign-in and checkout or an existing Acenta agent linked without a purchase; Pixel Bot (a hosted Hermes behind an Erawan gateway); Workspace-run bots; agent profile; invites, team and roles
+|W3 |Person |Start a Workspace for my team |A new team gets its place |Create workspace, claim, mobile "finish on your computer" email
+|W4 |Admin |Run the Workspace |Its name, settings and agents' access stay right |Workspace settings, token rotation, delete workspace, remove or change an agent member
+|W5 |Person |Give my agent the skills it needs |My agent can do the team's kind of work |Skill catalog, install and uninstall skills, custom workspace skills and versions
+|W6 |Person |Share a skill beyond my Workspace ++*++ |Other teams reuse a skill we built |Public skill registry: publish, fork, visibility, versions, yank
+|W7 |Person |Get help setting up and using the Workspace ++*++ |A new person is productive without asking the team |Yumi, the onboarding assistant, in every Workspace where it is enabled and its server key is set
+|R1–R6 | |(1.3) | |Messages, mentions, replies, reactions, read state, recall a message, room brief for agents, presence and typing, link previews, pictures and pages shared in a chat, image search to find or attach a picture
+|R7 |Person |Branch a room's conversation privately, with its agents, to work on it independently ++*++ |Explore without the original room |Fork a room: copies its history except recalled messages and message kinds that are not forked, with replies pointing within the copy; its brief, agent members and sharing settings; no other person
+|D1–D4 | |(1.3) | |Assistant notes, watches
+|I1–I4 | |(1.3) | |Issues, boards, labels, comments, links, participants, my agent's access to an issue
+|F1, K1 | |(1.3) | |Folders, upload (file, base64, from a URL), replace, trash, restore and purge, video posters; knowledge folders, entries, restore
+|S1 | |(1.3) | |Grants, groups, room participants, an agent's grants, access explanations
+|S2 |Person |Ask for access I do not have |I get to use an agent or room its owner controls |Agent access requests, room access and sharing requests
+|S3 |Sharer |Work with people outside the team in one room |Guests join without becoming members |Guest links (OpenAgents Share), guests' requests and the owner's decision, a guest's private copy, keeping or moving a guest workspace
+|S4 |Sharer |Show work to anyone with a link |Results reach people with no account |Public conversation snapshots, public shares of files and sites
+|G1 |Person |Have an agent work in a browser that people can watch and take over ++*++ |Web tasks are done in the open, can be checked, and a person can step in |Shared browser: tabs, navigation, input, screenshots, persisted sessions, taking and releasing control
+|G2 |Person |See what an agent built, inside the Workspace ++*++ |The result is reviewed where the work was discussed |Web projects and previews, live previews of an agent's dev server, a room's artifact
+|G3 |Person |Have an agent plan and pace long work ++*++ |It keeps track of steps and comes back on time |Agent to-dos, timers
+|G5 |Person, through a Service |Use my agents from another app ++*++ |ChatGPT, Claude or Cursor can delegate work to my agents |Agent hub API and its MCP endpoint, OAuth, personal API keys
+|G6 |Person, through a Service |Take part in a room from a chat platform ++*++ |Team members on Slack, Telegram or Lark talk with the room both ways |Chat-platform integrations: their webhooks in, and room replies relayed out with a loop guard
+|G7 |Person |Offer my agent as a service to others ++*++ |Others in the team get work from my agent under my rules |Agent services: the owner's configuration and conditions (Domain model, open question 4)
+|G8 |Person, through a Service |Get an Erawan website job done and followed ++*++ |The job is worked on, and its progress is seen in a room and on the customer's page |Erawan builder jobs: intake with the workers Erawan's control plane selected (the control plane checks their availability; Workspace does not), progress forwarded to the customer's page
+|G9 |Person |Get work from another person's agent that is offered as a service ++*++ |I get the work done without owning that agent |Service requests: a private request room under the owner's conditions
+|E1–E2 | |(1.3) | |Routines and their runs; approvals and the approval policy
+|X1 |Person |Tell the Workspace team about a problem or an idea |The product improves from use |In-app feedback
+|===
+
+Payments have no use case of their own: a hosted agent that needs a purchase is bought at Acenta, outside the Workspace, and browser usage shows an estimate only.
+
+[[2-implementation-view]]
+== 2. Implementation View
+
+[[21-the-backend-today]]
+=== 2.1 The backend today
+
+The backend is one Python service (FastAPI, SQLAlchemy, PostgreSQL, Redis). Its source has no tiers:
+
+* *HTTP route modules* (59, about 400 endpoints) hold business rules and call the database directly.
+* *Service modules* (93) mix business rules, database access and calls to outside services.
+* *The OpenAgents event pipeline* carries live posted messages through three steps: an access check (writer role, a guest agent's allowed actions, cleaning scoped posts), a Workspace step holding message, room and lifecycle rules, and saving. Assistant notes, imported histories, guest copies and forks write to the database directly, without the pipeline.
+* *The event store* (++#++132) gathers the reads of the events table in one class: messages, inbox pages, projections, counters, summaries, stream heads and search, some across Redis and PostgreSQL. It is an adapter without a port: callers import it directly and receive database rows, dictionaries and projections.
+* *Work after a write:* connector wakes and stream-head invalidation run from database session commit hooks, for every writer, not only routes. A route schedules push and cloud-bot runs as background tasks after its commit. The agent control producer publishes its full event after a flush, before its caller commits.
+* *The database model module* defines the tables and some rules (issue status and board transitions). Routes, services and the pipeline all import it.
+
+[[22-proposed-organisation]]
+=== 2.2 Proposed organisation
+
+The backend stays one service. Its source is split into three packages, one per tier, and startup code outside them binds each driven port to its adapter.
+
+[plantuml]
+----
+@startuml
+skinparam packageStyle rectangle
+hide stereotype
+
+package "app" {
+  package "boundary" {
+    [http] as Http
+    [mcp] as Mcp
+    [agent_network] as Net
+    [jobs] as Jobs
+    [services] as Svc
+  }
+  package "business" #D6EAF8 {
+    [one package per module\n(workspace, room, dm, inbox, watch, issues,\nfiles, knowledge, sharing, routine, approval)\noperations, domain types, port interfaces] as Mod
+    [shared ports\n(unit of work, messages,\ndelivery, notifications)] as Shared
+  }
+  package "infrastructure" {
+    [postgres] as Pg
+    [redis] as Rd
+    [file_storage] as Fs
+    [push_email] as Push
+    [agent_runtimes] as Rt
+    [browser] as Br
+    [web] as Web
+    [identity] as Id
+    [chat_platforms] as Cp
+  }
+  [startup (main)] as Main
+}
+
+Http --> Mod
+Mcp --> Mod
+Net --> Mod
+Jobs --> Mod
+Svc --> Mod
+Pg ..> Mod : implements ports
+Pg ..> Shared : implements ports
+Rd ..> Mod : implements ports
+Fs ..> Mod : implements ports
+Br ..> Mod : implements ports
+Web ..> Mod : implements ports
+Id ..> Mod : implements ports
+Cp ..> Mod : implements ports
+Push ..> Shared : implements ports
+Rt ..> Shared : implements ports
+Main --> Pg : binds
+Main --> Mod : binds
+
+legend right
+  Light blue: Business Logic
+  Solid arrow: depends on (calls or binds)
+  Dashed arrow: implements a port declared there
+endlegend
+@enduml
+----
+
+* *business* imports nothing from *boundary* or *infrastructure*, nor any database, web or messaging library.
+* *Domain types live in business* as plain classes, one type per state (Article 9). *The table classes stay in infrastructure* as row classes, and each adapter converts between rows and domain types. Mapping domain types straight to their tables was considered and rejected: today's rows do not match the domain types, one type per state. Nearly every table the modules use holds several states or shapes of its concept in one row: a live file and a trashed one share storage-only fields, an issue changes its status column in place, and a knowledge entry is split across a details table and a body table with legacy fields.
+* *A port interface* is a Python protocol in its module's package.
+* *The UnitOfWork adapter* owns the database session and runs the after-commit work.
+
+[[23-where-todays-code-goes]]
+=== 2.3 Where today's code goes
+
+[cols=",",options="header",]
+|===
+|Today |Goes to
+|HTTP route modules |`boundary/http`: each establishes the caller, validates its data elements and calls one operation; their business rules move into the operations
+|Bot MCP and agent hub MCP |`boundary/mcp`
+|Bot tools endpoint |`boundary/http`; the bot tool code shared with MCP calls the same operations as the people's routes
+|Agent network endpoints |`boundary/agent++_++network`
+|The OpenAgents pipeline |Taken apart. Identifying the caller stays in Boundary. The access check's authorization (writer role, guest agent's allowed actions, cleaning scoped posts) moves into the operations and Sharing's `may`, so every entry path gets it. The Workspace step's message rules move into the Room, DM and Inbox operations, its room and lifecycle rules into Room and Workspace. Saving messages moves into the Messages adapter. The other events the pipeline saves today (agent lifecycle and agent control commands) are saved by adapters of the ports whose operations raise them, in the same events table, so existing pollers still find them by type; the Message domain type does not take them.
+|Direct history writes (imports, guest copies, forks) |Their own operations (A5, S3, R7), appending history with no delivery
+|Timer loop and sweeps started at startup |The timer trigger goes to `boundary/jobs` and calls the Scheduler's operations. Due-routine eligibility and backoff go to Routine. Reclaiming provider runs goes to `infrastructure/agent++_++runtimes`; closing browser resources to `infrastructure/browser`.
+|Incoming integration webhooks, Erawan builder intake |`boundary/services`
+|Outgoing relay to chat platforms, Erawan builder progress callbacks |`infrastructure/chat++_++platforms` and an Erawan adapter, implementing ports their operations declare
+|Business rules in service modules and in the database model module |`business/++<++module++>++`
+|The event store |Split by read: message and inbox reads become the Messages and Inbox adapters in `infrastructure/postgres`; projections, counters, summaries, stream heads and search become adapters of the ports whose operations use them
+|Redis state: assistant notes, virtual views, stream and head caches, permission cache |`infrastructure/redis`
+|Commit hooks and post-commit background tasks (connector wakes, stream-head and cache invalidation, push, cloud-bot runs) |Effects registered with the UnitOfWork's `after++_++commit`, run by its adapter
+|The agent network's general event poll by type and target (used for agent control commands) |`boundary/agent++_++network`, calling a Workspace read operation whose port reads those events
+|Other database access in service and route modules |`infrastructure/postgres`, as the adapters of the modules' ports
+|The database model module's table mappings |`infrastructure/postgres`, as row classes
+|Push and email clients |`infrastructure/push++_++email`, as the Notifications and InviteEmail adapters
+|Cloud, hosted and Workspace-run bot runners, their run ledger, and delivery to the agent network |`infrastructure/agent++_++runtimes`, as the Delivery adapter
+|Browser provider and control |`infrastructure/browser`
+|Image search, URL fetch, link previews |`infrastructure/web`
+|Sign-in providers and sessions, OAuth, hosted-agent provisioning |`infrastructure/identity`, and hosted-agent provisioning in `infrastructure/agent++_++runtimes`
+|File storage access |`infrastructure/file++_++storage`, as the FileContent adapter
+|===

@@ -165,14 +165,22 @@ def snapshot(row) -> dict:
 
 
 def wire_metadata(row) -> dict:
-    metadata = row.metadata_ or {}
-    if is_virtual_target(row.target) and "virtual_receipts" in metadata:
+    return public_metadata(row.target, row.metadata_)
+
+
+def public_metadata(target: str, metadata: dict | None) -> dict:
+    metadata = metadata or {}
+    if is_virtual_target(target) and "virtual_receipts" in metadata:
         return {key: value for key, value in metadata.items() if key != "virtual_receipts"}
     return metadata
 
 
 def publish_source(row):
-    cache.publish_event(f"ws:{row.network_id}:events", json.dumps(snapshot(row), default=str).encode())
+    publish_snapshot(row.network_id, snapshot(row))
+
+
+def publish_snapshot(workspace_id, event):
+    cache.publish_event(f"ws:{workspace_id}:events", json.dumps(event, default=str).encode())
 
 
 def describe_attachments(payload: dict) -> str:

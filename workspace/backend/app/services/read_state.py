@@ -112,7 +112,7 @@ def _upsert(db, values):
     db.execute(stmt)
 
 
-def advance_markers(db, workspace_id, email, updates):
+def stage_markers(db, workspace_id, email, updates):
     """Move this person's markers forward. Returns (effective, changed).
 
     `effective` is the stored marker for every requested session after the
@@ -130,7 +130,6 @@ def advance_markers(db, workspace_id, email, updates):
                      'read_at': at, 'updated_at': now})
     if changed:
         _clear_signals(db, workspace_id, email, changed)
-    db.commit()
     effective = {**before, **changed}
     return {key: effective[key] for key in wanted}, changed
 

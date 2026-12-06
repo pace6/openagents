@@ -14,6 +14,7 @@ from fastapi import APIRouter, Body, Depends, Header, Query
 from sqlalchemy.orm import Session
 
 from app.database import get_db
+from app.read_composition import conversation_reads
 from app.response import ResponseCode, json_response, success_response
 from app.routers.network import _resolve_workspace, _verify_workspace_access
 from app.services import read_state
@@ -77,6 +78,5 @@ def update_read_state(
     updates = {k: v for k, v in updates.items() if k not in hidden}
     if not updates:
         return success_response({"markers": {}, "updated": [], "persisted": True})
-    effective, changed = read_state.advance_markers(db, workspace.id, email, updates)
-    read_state.publish_changes(workspace.id, email, changed)
+    effective, changed = conversation_reads(db, workspace.id).mark_read(email, updates)
     return success_response({"markers": effective, "updated": sorted(changed), "persisted": True})

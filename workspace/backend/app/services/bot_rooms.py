@@ -19,6 +19,8 @@ tells a room what was said in a private room the asker is not in, and a
 guest asking learns nothing of other rooms.
 """
 
+from app.business.conversations import AssistantHistory, LatestHistory, RoomHistory
+from app.read_composition import conversation_reads
 from app.services.bot_paging import Group, InvalidCursor, Page, batches, schemas
 from app.services.event_store import ChatKind, Channels, EventMatch, EventStore, Latest, Order, Service, Since
 import time
@@ -176,7 +178,10 @@ def read_room(db, cfg, asker: str, args: dict) -> dict:
         return _text(f"Not a room you are in that the person asking may see. Your rooms: {names}.", error=True)
     ch, name = match
     page = Page.open(args, "room", cfg.workspace_id, cfg.agent_name, asker, ch.name, limit)
-    msgs = _page_messages(db, str(cfg.workspace_id), [ch.name], page.offset)
+    reads = conversation_reads(db, cfg.workspace_id)
+    msgs = batches(lambda offset, size: reads.read_room(
+        RoomHistory(ch.name, LatestHistory(size, offset)), may_read=True,
+    ).rows, page.offset)
     return _text(page.render((message_line(row) for row in msgs),
                              header=f"#{name} (room {ch.name}), oldest first on this page (ICT).",
                              remaining="older messages", limit=limit, reverse=True,
@@ -204,20 +209,24 @@ def read_assistant_room(db, cfg, name: str, args: dict, *, tail="") -> str:
     from fastapi import HTTPException
     from app.services import virtual_rooms
     from app.services.access_model import Principal
-    from app.services.event_store import Agent, VirtualRoom
+    from app.services.event_store import Agent
 
-    store = EventStore(db, cfg.workspace_id, Agent(Principal("agent", agent_name=cfg.agent_name)))
+    viewer = Principal("agent", agent_name=cfg.agent_name)
     before = max(0, min(100, int(args.get("before", virtual_rooms.CONTEXT_BEFORE))))
     after = max(0, min(100, int(args.get("after", virtual_rooms.CONTEXT_AFTER))))
     page = Page.open(args, "virtual-thread" if tail else "virtual-room", cfg.workspace_id, cfg.agent_name, name, before, after)
-    history = store.read_virtual_history(VirtualRoom(name), before, after)
-    if history is None:
+    history = conversation_reads(db, cfg.workspace_id, viewer=viewer).read_room(
+        AssistantHistory(name, before, after), may_read=True,
+    )
+    if history.private_note is None:
         raise HTTPException(404, "Room no longer exists.")
-    rows, note = history
+    rows, note = history.rows, history.private_note
     note_text = "The private note from your owner:\n" + message_line(note)
     lines = [note_text] + [message_line(row) for row in reversed(rows) if row.id != note.id]
     text = page.render(lines[page.offset:], remaining="messages around the note", reverse=True, tail=tail)
-    if not page.offset and not store.confirm_virtual_read(name, cfg.agent_name, note.id):
+    if not page.offset and not EventStore(db, cfg.workspace_id, Agent(viewer)).confirm_virtual_read(
+        name, cfg.agent_name, note.id,
+    ):
         raise HTTPException(404, "Room no longer exists.")
     return text
 
