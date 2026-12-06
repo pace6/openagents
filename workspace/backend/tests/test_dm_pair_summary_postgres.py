@@ -12,9 +12,12 @@ import pathlib
 import random
 import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from queue import Queue
+from time import monotonic
 
 import pytest
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 
 from app.models import DmPairSummary, DmSummaryBackfill, EventRecord
 from app.services import dm_pair_summary
@@ -28,6 +31,9 @@ OTHER = "22222222-2222-4222-8222-222222222222"
 ADDRESSES = ["human:adam@acme.test", "human:mia@acme.test", "openagents:alpha", "openagents:beta",
              "openagents:gamma", "human:system", "Human:System"]
 TABLES = [EventRecord.__table__, DmPairSummary.__table__, DmSummaryBackfill.__table__]
+LIVE_PAIR = ("openagents:alpha", "openagents:beta")
+HISTORY_PAIR = ("openagents:alpha", "openagents:gamma")
+WAIT_SECONDS = 10
 
 
 def _migration():
@@ -125,32 +131,82 @@ def test_trigger_then_backfill_matches_the_aggregate_exactly(pg):
         assert table(conn, OTHER) == expected(conn, OTHER)
 
 
-def test_messages_arriving_during_the_backfill_are_counted_once(pg):
-    rng = random.Random(11)
+def insert_dm(conn, pair, timestamp):
+    insert(conn, random.Random(0), ts=timestamp, source=pair[0], target=pair[1],
+           type="workspace.message.posted", visibility="direct")
+
+
+@pytest.fixture
+def dm_history(pg):
     with pg.begin() as conn:
-        for _ in range(3000):
-            insert(conn, rng)
+        insert_dm(conn, LIVE_PAIR, 100)
+        insert_dm(conn, LIVE_PAIR, 200)
+        insert_dm(conn, HISTORY_PAIR, 300)
     install_trigger(pg)
-    stop = threading.Event()
+    with pg.begin() as conn:
+        insert_dm(conn, LIVE_PAIR, 250)
 
-    def writer():
-        local = random.Random(3)
-        while not stop.is_set():
-            random_ops(pg, local, 5)
 
-    thread = threading.Thread(target=writer)
-    thread.start()
-    try:
-        for _ in range(3):
-            random_ops(pg, rng, 20)
-        dm_pair_summary.backfill_workspace(pg, WS)
-        for _ in range(3):
-            random_ops(pg, rng, 20)
-    finally:
-        stop.set()
-        thread.join()
+def assert_exact_backfill(pg):
+    totals = {LIVE_PAIR: [400, 4], HISTORY_PAIR: [300, 1]}
     with pg.connect() as conn:
-        assert table(conn) == expected(conn)
+        assert table(conn) == expected(conn) == totals
+    assert dm_pair_summary.backfill_workspace(pg, WS)["skipped"] == "already backfilled"
+    with pg.connect() as conn:
+        assert table(conn) == expected(conn) == totals
+
+
+def test_messages_arriving_during_the_backfill_are_counted_once(pg, dm_history):
+    snapshot_read, resume = threading.Event(), threading.Event()
+
+    def pause_before_claim(conn, cursor, statement, parameters, context, executemany):
+        if statement.startswith("INSERT INTO dm_summary_backfills"):
+            snapshot_read.set()
+            assert resume.wait(WAIT_SECONDS), "live DM did not commit after the backfill snapshot"
+
+    event.listen(pg, "before_cursor_execute", pause_before_claim)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            backfill = executor.submit(dm_pair_summary.backfill_workspace, pg, WS)
+            try:
+                assert snapshot_read.wait(WAIT_SECONDS), "backfill did not finish reading its snapshot"
+                with pg.begin() as live:
+                    insert_dm(live, LIVE_PAIR, 400)
+            finally:
+                resume.set()
+            assert backfill.result(timeout=WAIT_SECONDS)["pairs"] == 2
+    finally:
+        event.remove(pg, "before_cursor_execute", pause_before_claim)
+    assert_exact_backfill(pg)
+
+
+def test_backfill_preserves_the_insert_whose_summary_key_it_waits_for(pg, dm_history):
+    backfill_pid = Queue(maxsize=1)
+
+    def identify_backfill(conn, cursor, statement, parameters, context, executemany):
+        if statement.startswith("INSERT INTO dm_summary_backfills"):
+            conn.exec_driver_sql("SET LOCAL statement_timeout = '20s'")
+            backfill_pid.put_nowait(conn.exec_driver_sql("SELECT pg_backend_pid()").scalar_one())
+
+    event.listen(pg, "before_cursor_execute", identify_backfill)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with pg.begin() as live, pg.connect() as observer:
+                writer_pid = live.exec_driver_sql("SELECT pg_backend_pid()").scalar_one()
+                insert_dm(live, LIVE_PAIR, 400)
+                backfill = executor.submit(dm_pair_summary.backfill_workspace, pg, WS)
+                pid = backfill_pid.get(timeout=WAIT_SECONDS)
+                deadline = monotonic() + WAIT_SECONDS
+                while monotonic() < deadline:
+                    if observer.execute(text("SELECT :writer = ANY(pg_blocking_pids(:pid))"),
+                                        {"writer": writer_pid, "pid": pid}).scalar_one():
+                        break
+                else:
+                    pytest.fail("PostgreSQL did not report the live insert blocking the backfill")
+            assert backfill.result(timeout=WAIT_SECONDS)["pairs"] == 2
+    finally:
+        event.remove(pg, "before_cursor_execute", identify_backfill)
+    assert_exact_backfill(pg)
 
 
 def test_deleting_the_newest_message_moves_last_ts_back(pg):

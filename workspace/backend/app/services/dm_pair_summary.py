@@ -118,6 +118,8 @@ def backfill_workspace(engine, workspace_id, statement_timeout_ms: int = BACKFIL
 
     # 2. Apply A - C on top of the live rows; claim the workspace first so a
     #    concurrent or repeated backfill can never add the history twice.
+    # Maintenance that rewrites events across DM pairs must stop concurrent
+    # writers or commit each pair separately to avoid reversed key locks.
     if postgres:
         from sqlalchemy.dialects.postgresql import insert
     else:
