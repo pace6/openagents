@@ -37,9 +37,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import Channel, ChannelMember, Node, ThreadGuest, ThreadGuestLink, Workspace, WorkspaceMember
+from app.services.guest_identity import is_guest_agent, is_guest_email
 from app.services.guest_links import (
     AGENT_NAME_RE, GUEST_CAPABILITY, LinkError, _aware, _now, guest_address, guest_for_session,
-    guest_for_user, is_guest_email, live_link, viewer_email,
+    guest_for_user, live_link, viewer_email,
 )
 
 logger = logging.getLogger(__name__)
@@ -180,10 +181,6 @@ def join_extras(db: Session, workspace, token: Optional[str], agent_name: str) -
 # ---------------------------------------------------------------------------
 # Who may ask a guest's agent
 # ---------------------------------------------------------------------------
-
-def is_guest_agent(member) -> bool:
-    return member is not None and is_guest_email(getattr(member, "owner_email", None))
-
 
 def guest_agent_may_run(db: Session, workspace_id, channel: Optional[Channel], member, email: str) -> bool:
     if channel is None or not guest_agent_live(db, workspace_id, channel.name, member):

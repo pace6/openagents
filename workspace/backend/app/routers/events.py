@@ -27,6 +27,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app import cache
 from app.boundary.conversations import conversation_reads, conversation_writes, post_direct_event
+from app.boundary.event_tasks import schedule_event_fanout, schedule_message_followups
 from app.business.direct_messages import (
     COMPLETED_STATUS_KINDS, FAILED_STATUS_KINDS, SESSION_REVOKED,
     DeliveryConflict, DirectMessageRejected, structured_status_kind,
@@ -40,7 +41,7 @@ from app.routers.network import _verify_workspace_access, _workspace_filter
 from app.services import link_previews
 from app.services.event_delivery import (
     deliver_posted_snapshot, event_payload, invalidate_poll_cache, poll_filter_hash,
-    publish_event_snapshot, publish_message_feed, schedule_event_fanout, schedule_message_followups,
+    publish_event_snapshot, publish_message_feed,
 )
 from app.services.event_store import (
     _dm_addresses,

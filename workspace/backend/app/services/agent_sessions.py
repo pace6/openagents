@@ -4,6 +4,8 @@ from typing import Optional
 
 from sqlalchemy import select
 
+from app.models import WorkspaceMember
+
 
 def validate_session(db, workspace_id, agent_name: str, claimed_session: Optional[str]) -> Optional[str]:
     """Check that claimed_session matches the current session for this agent.
@@ -16,8 +18,6 @@ def validate_session(db, workspace_id, agent_name: str, claimed_session: Optiona
       - stored=X, claim=X → valid
       - stored=X, claim=Y → revoked: another client joined as this agent
     """
-    from app.models import WorkspaceMember
-
     member = db.execute(
         select(WorkspaceMember).where(
             WorkspaceMember.workspace_id == workspace_id,

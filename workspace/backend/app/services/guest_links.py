@@ -52,6 +52,7 @@ from app.models import (
 )
 from app.naming import has_unsafe_chars, sanitize_inline
 from app.boundary.conversations import conversation_reads
+from app.services.guest_identity import GUEST_DOMAIN, is_guest_email, is_guest_source
 from app.services.event_store import (
     Channel as EventChannel,
     EventMatch,
@@ -66,7 +67,6 @@ from app.services.event_store import (
 
 logger = logging.getLogger(__name__)
 
-GUEST_DOMAIN = "guest.invalid"
 GUEST_CAPABILITY = "guest_turns"
 AGENT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
 MAX_EXCERPTS = 40
@@ -142,10 +142,6 @@ def owner_url(workspace: Workspace, channel_name: str) -> str:
 
 def guest_address(guest_id: str) -> str:
     return f"guest-{guest_id}@{GUEST_DOMAIN}"
-
-
-def is_guest_source(source: Optional[str]) -> bool:
-    return bool(source) and source.startswith("human:") and source.lower().endswith("@" + GUEST_DOMAIN)
 
 
 def clean_name(raw: Optional[str], limit: int) -> str:
@@ -465,10 +461,6 @@ def channel_agents(db: Session, workspace: Workspace, channel: Channel) -> List[
             "broughtBy": brought.get(m.agent_name),
         })
     return out
-
-
-def is_guest_email(email: Optional[str]) -> bool:
-    return bool(email) and email.strip().lower().endswith("@" + GUEST_DOMAIN)
 
 
 def guest_may_run(db: Session, workspace_id, channel: Optional[Channel], member, email: str) -> bool:

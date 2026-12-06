@@ -4,37 +4,27 @@ from copy import deepcopy
 from sqlalchemy import select
 from openagents.core.onm_events import Event
 from openagents.core.onm_mods import PipelineContext
-from app.models import ApprovalRequest, WorkspaceMember, Channel, AgentService
+from app.models import WorkspaceMember, Channel, AgentService
 from app.services import approvals
-from app.services.notify import notify, REASON_APPROVAL
-from app.services.people_notify import dm_session_id
-
-KIND = "service_request"
-THREAD_KIND = "thread_agent_request"
-ISSUE_KIND = "issue_agent_request"
+from app.services.service_request_gate import (
+    ISSUE_KIND, KIND, THREAD_KIND, RequestReviewer, request_members, request_targets, stage_requests,
+)
 
 
-async def gate_requests(event, context, *, stage_card=None, after_commit=None):
-    if event.type != "workspace.message.posted" or (event.payload or {}).get("message_type", "chat") != "chat":
+async def gate_requests(event, context):
+    targets = request_targets(event)
+    if not targets:
         return event
     db, workspace = context.extra["db"], context.extra["workspace"]
-    targets = list((event.metadata or {}).get("target_agents") or [])
-    if not targets or targets == ["__no_response__"]:
-        return event
-    from types import SimpleNamespace
-    members = db.execute(select(WorkspaceMember).where(
-        WorkspaceMember.workspace_id == workspace.id,
-        WorkspaceMember.agent_name.in_(targets),
-        WorkspaceMember.status != "removed",
-    )).scalars().all()
+    members = request_members(db, workspace, targets)
     channel_row = None
     if event.target.startswith("channel/"):
         channel_row = db.execute(select(Channel).where(Channel.workspace_id == workspace.id, Channel.name == event.target[8:])).scalar_one_or_none()
     gated = []
     if channel_row and channel_row.service_id:
         service = db.get(AgentService, channel_row.service_id)
-        gated = [SimpleNamespace(agent_name=service.agent_name, display_name=service.name,
-                 request_approver_email=service.request_approver_email, kind=KIND)] if service and service.request_approver_email else []
+        if service and service.request_approver_email:
+            gated.append(RequestReviewer(service.agent_name, service.name, service.request_approver_email))
     else:
         from app.services.thread_agent_requests import request_access, blocked_notice
         from app.services.message_identity import human_sender_email
@@ -54,53 +44,17 @@ async def gate_requests(event, context, *, stage_card=None, after_commit=None):
                     reviewer = member.owner_email
                     kind = ISSUE_KIND if issue_for_work(db, channel_row) else THREAD_KIND
             if reviewer:
-                gated.append(SimpleNamespace(agent_name=member.agent_name, display_name=member.display_name,
-                             request_approver_email=reviewer, kind=kind))
-    event.metadata["target_agents"] = targets or ["__no_response__"]
-    members = gated
-    if not members:
-        return event
-    channel = event.target[8:] if event.target.startswith("channel/") else dm_session_id(event.source, event.target)
-    snapshot = {"source": event.source, "target": event.target, "payload": deepcopy(event.payload),
-                "metadata": deepcopy(event.metadata), "visibility": getattr(event.visibility, "value", event.visibility)}
-    for member in members:
-        reviewer = member.request_approver_email
-        request = ApprovalRequest(workspace_id=str(workspace.id), channel_name=channel,
-            requested_by=member.agent_name, kind=member.kind, action=f"Start a task with {member.display_name or member.agent_name}",
-            details=(event.payload or {}).get("content", ""), required_role="any", assignee_email=reviewer,
-            status="pending", policy_requirements={"members": [reviewer], "approved_by": [],
-                "role_required": None, "role_approved": False, "service_trigger": snapshot,
-                "trigger_event_id": event.id, "agent_owner": reviewer if member.kind in (THREAD_KIND, ISSUE_KIND) else None})
-        db.add(request)
-        db.flush()
-        card = Event(type="workspace.message.posted", source=event.source, target=event.target, visibility=event.visibility,
-            payload={"content": approvals._request_text(request), "message_type": "approval",
-                     "approval": approvals.serialize(request)},
-            metadata={"approval_id": request.id, "target_agents": ["__no_response__"]})
-        request.request_event_id = card.id
+                gated.append(RequestReviewer(member.agent_name, member.display_name, reviewer, kind))
+
+    async def post_card(card):
+        from app.pipeline_factory import pipeline
+
         card_context = PipelineContext(network_id=str(workspace.id), agent_address=card.source,
             db=db, workspace=workspace, token=workspace.password_hash,
             append_message=context.extra.get("append_message"))
-        if stage_card is None:
-            from app.pipeline_factory import pipeline
-            await pipeline.process(card, card_context)
-        else:
-            from openagents.core.onm_mods import EventRejected
-            from app.mods.auth import AuthMod
+        await pipeline.process(card, card_context)
 
-            if await AuthMod().process(card, card_context) is None:
-                raise EventRejected("auth", "rejected by guard")
-            stage_card(card)
-        task = approvals._linked_task(db, str(workspace.id), channel)
-        if task is not None:
-            task.status = "need_input"
-        notify(db, str(workspace.id), source="system:approval", title=request.action,
-            message=f"Approval from {reviewer} is required before {member.display_name or member.agent_name} starts this request.",
-            priority="high", channel_name=channel, reason=REASON_APPROVAL,
-            recipient_email=reviewer, kind="approval", action_ref=request.id, after_commit=after_commit)
-        targets = [target for target in targets if target != member.agent_name]
-    event.metadata["target_agents"] = targets or ["__no_response__"]
-    return event
+    return await stage_requests(event, db, workspace, targets, gated, post_card)
 
 
 def release_request(db, workspace, approval, actor_label):
