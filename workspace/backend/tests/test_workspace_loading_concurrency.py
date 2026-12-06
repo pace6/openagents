@@ -36,11 +36,12 @@ from app.routers import browser, cloud_agents, events, knowledge, model_access, 
 def test_pool_contention_allows_health_and_connection_release(method, path, body, monkeypatch):
     # A real blocking QueuePool reproduces the production wait without needing
     # PostgreSQL or a slow query. Exhaust its sole slot before sending requests.
-    # Allow scheduler jitter on a busy CI host; blocking the event loop still
-    # forces the pool timeout and fails the expected successful 404 responses.
+    # Release the connection with an independent watchdog if the event loop is
+    # blocked. A worker must not time out before that watchdog can release it.
+    watchdog_timeout = 10
     pool = QueuePool(
         lambda: sqlite3.connect(":memory:", check_same_thread=False),
-        pool_size=1, max_overflow=0, timeout=1.0,
+        pool_size=1, max_overflow=0, timeout=2 * watchdog_timeout,
     )
     waiting = threading.Event()
 
@@ -79,25 +80,42 @@ def test_pool_contention_allows_health_and_connection_release(method, path, body
 
     async def exercise():
         held = pool.connect()
+        lease_lock = threading.Lock()
+        watchdog_fired = threading.Event()
+
+        def release_lease_on_deadline():
+            with lease_lock:
+                if held.is_valid:
+                    watchdog_fired.set()
+                    held.close()
+
+        watchdog = threading.Timer(watchdog_timeout, release_lease_on_deadline)
         transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             requests = [asyncio.create_task(client.request(method, path, json=body))
                         for _ in range(8)]
+            watchdog.start()
             try:
                 async def wait_for_checkout():
                     while not waiting.is_set():
                         await asyncio.sleep(0.001)
 
-                await asyncio.wait_for(wait_for_checkout(), timeout=5)
-                # Health and connection cleanup must run while a handler is
-                # waiting. If the loop is blocked, the requests time out first.
+                await asyncio.wait_for(wait_for_checkout(), timeout=watchdog_timeout)
                 assert (await client.get("/health")).status_code == 200
-                held.close()
+                with lease_lock:
+                    assert not watchdog_fired.is_set(), "health waited for the held database connection"
+                    assert held.is_valid
+                    held.close()
                 responses = await asyncio.gather(*requests)
                 assert [r.status_code for r in responses] == [404] * 8
+                assert pool.checkedout() == 0
             finally:
-                held.close()
+                watchdog.cancel()
+                with lease_lock:
+                    if held.is_valid:
+                        held.close()
                 await asyncio.gather(*requests, return_exceptions=True)
+                watchdog.join()
 
     try:
         asyncio.run(exercise())

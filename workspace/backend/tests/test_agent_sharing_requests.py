@@ -78,7 +78,7 @@ def test_thread_access_never_grants_direct_or_other_thread_access(client, worksp
     other = Channel(workspace_id=workspace['id'], name='other-review-thread')
     db.add(other); db.flush()
     db.add_all([ChannelHumanMember(channel_id=other.id, user_email=email) for email in ['vic@acme.test', 'mia@acme.test']])
-    db.add(ChannelMember(channel_id=other.id, agent_name=private_agent.agent_name)); db.flush()
+    db.add(ChannelMember(channel_id=other.id, agent_name=private_agent.agent_name)); db.commit()
     assert request_access(db, workspace['id'], other, private_agent, 'vic@acme.test') == 'no'
     endpoint = f'/v1/channels/{ch.name}/agents/agent-alpha/access/vic@acme.test?network={workspace["id"]}'
     assert client.delete(endpoint, headers=_bearer('vic', workspace)).status_code == 403

@@ -2,19 +2,21 @@
 """
 Test fixtures for the workspace backend.
 
-Uses SQLite in-memory database for fast isolated tests.
-Registers custom compilers so PostgreSQL-specific types work with SQLite.
-Uses StaticPool to share a single in-memory database across all connections.
+Uses a private SQLite database per test so request and worker sessions can
+share committed state without sharing a connection or transaction.
 """
 
+from concurrent.futures import Future, wait
 import os
+from threading import Lock, Thread
+from time import monotonic
+from types import SimpleNamespace
 import uuid
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event, text
+from sqlalchemy import URL, create_engine, event, text
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
 
 # Same SQLite shims the dev server installs (JSONB/UUID compilation, UTC-aware
 # datetimes). The suite used to register its own partial copy, so tests ran
@@ -27,21 +29,10 @@ install_sqlite_compat()
 from app.main import app  # noqa: E402
 
 
-# ---------------------------------------------------------------------------
-# Test database setup — StaticPool ensures all connections share one DB
-# ---------------------------------------------------------------------------
-
-engine = create_engine(
-    "sqlite://",
-    connect_args={"check_same_thread": False},
-    poolclass=StaticPool,
-)
-
-
-@event.listens_for(engine, "connect")
 def _set_sqlite_pragma(dbapi_conn, connection_record):
     cursor = dbapi_conn.cursor()
     cursor.execute("PRAGMA foreign_keys=ON")
+    cursor.execute("PRAGMA busy_timeout=5000")
     cursor.close()
 
 
@@ -49,7 +40,6 @@ def _set_sqlite_pragma(dbapi_conn, connection_record):
 # SQLite-friendly equivalents at SQL-emit time. Production uses Postgres and
 # is unaffected — this only fires for the test engine. Without this, CREATE
 # TABLE fails because SQLite doesn't recognize NOW().
-@event.listens_for(engine, "before_cursor_execute", retval=True)
 def _rewrite_pg_to_sqlite(conn, cursor, statement, parameters, context, executemany):
     if "DEFAULT NOW()" in statement:
         statement = statement.replace("DEFAULT NOW()", "DEFAULT CURRENT_TIMESTAMP")
@@ -59,7 +49,7 @@ def _rewrite_pg_to_sqlite(conn, cursor, statement, parameters, context, executem
     return statement, parameters
 
 
-TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False)
 
 
 @pytest.fixture(scope="module")
@@ -92,17 +82,97 @@ def override_get_db():
         db.close()
 
 
-app.dependency_overrides[get_db] = override_get_db
+@pytest.fixture(autouse=True)
+def setup_database(tmp_path, monkeypatch):
+    path = tmp_path / "workspace.sqlite"
+    engine = create_engine(URL.create("sqlite", database=str(path)))
+    event.listen(engine, "connect", _set_sqlite_pragma)
+    event.listen(engine, "before_cursor_execute", _rewrite_pg_to_sqlite, retval=True)
+    with engine.connect() as connection:
+        assert connection.exec_driver_sql("PRAGMA journal_mode=WAL").scalar_one() == "wal"
+    Base.metadata.create_all(bind=engine)
 
-# Background work (push fan-out, workflows, integrations, ...) opens sessions
-# from the module-level SessionLocal, bypassing get_db. Every module shares
-# that one sessionmaker, so rebinding it keeps them all on the test database
-# instead of trying to reach a real Postgres at localhost.
-SessionLocal.configure(bind=engine)
+    monkeypatch.setitem(app.dependency_overrides, get_db, override_get_db)
+    original_bind = SessionLocal.kw.get("bind")
+    TestingSessionLocal.configure(bind=engine)
+    SessionLocal.configure(bind=engine)
+    try:
+        yield
+    finally:
+        TestingSessionLocal.configure(bind=None)
+        SessionLocal.configure(bind=original_bind)
+        engine.dispose()
+        path.unlink(missing_ok=True)
 
 
 @pytest.fixture(autouse=True)
-def inline_conversation_effects(monkeypatch):
+def drain_workspace_executors(setup_database, monkeypatch):
+    """Wait for submitted work, including work submitted by a follow-up."""
+    from app.read_composition import _effects
+    from app.services import notify, workflow
+    from app.services.cloud_agent import _cloud_executor, _followup_executor
+
+    submitted = {}
+    lock = Lock()
+
+    def track(submit, label):
+        def wrapped(fn, *args, **kwargs):
+            future = submit(fn, *args, **kwargs)
+            with lock:
+                submitted[future] = label
+            return future
+        return wrapped
+
+    for executor, label in ((_cloud_executor, "cloud invocation"),
+                            (_followup_executor, "cloud follow-up"),
+                            (_effects, "conversation effect")):
+        monkeypatch.setattr(executor, "submit", track(executor.submit, label))
+
+    def track_callback(fn, label):
+        finished = Future()
+        with lock:
+            submitted[finished] = label
+
+        def wrapped(*args, **kwargs):
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                finished.set_result(None)
+
+        return wrapped
+
+    # Notification pushes use the test database from a detached thread.
+    def notification_thread(*, target, **kwargs):
+        return Thread(target=track_callback(target, "notification push"), **kwargs)
+
+    monkeypatch.setattr(notify, "threading", SimpleNamespace(Thread=notification_thread))
+
+    # Workflow dispatch can submit a cloud invocation from a detached thread.
+    spawn = workflow._spawn
+
+    def spawn_workflow(fn, *args):
+        spawn(track_callback(fn, "workflow dispatch"), *args)
+
+    monkeypatch.setattr(workflow, "_spawn", spawn_workflow)
+
+    def drain():
+        deadline = monotonic() + 15
+        while True:
+            with lock:
+                pending = [future for future in submitted if not future.done()]
+            if not pending:
+                return
+            _, overdue = wait(pending, timeout=max(0, deadline - monotonic()))
+            if overdue:
+                labels = ", ".join(sorted({submitted[future] for future in overdue}))
+                pytest.fail(f"Workspace background work exceeded 15 seconds: {labels}")
+
+    yield drain
+    drain()
+
+
+@pytest.fixture(autouse=True)
+def inline_conversation_effects(drain_workspace_executors, monkeypatch):
     """Keep background conversation effects within the current test's fixtures."""
     from app.read_composition import _effects
 
@@ -124,14 +194,6 @@ def observed_appends(monkeypatch):
 
     monkeypatch.setattr(PostgresMessages, "append", record)
     return appended
-
-
-@pytest.fixture(autouse=True)
-def setup_database():
-    """Create all tables before each test, drop after."""
-    Base.metadata.create_all(bind=engine)
-    yield
-    Base.metadata.drop_all(bind=engine)
 
 
 @pytest.fixture

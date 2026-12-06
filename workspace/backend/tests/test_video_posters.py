@@ -116,14 +116,42 @@ def test_per_content_cache_without_redis(tmp_path, monkeypatch, image, ttl):
 
 
 def test_blocked_storage_is_killed_at_shared_deadline(tmp_path, monkeypatch):
-    import time
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Event, Thread
     arrived, release = Event(), Event()
+    timed_out, killed = Event(), Event()
+    processes = []
+
     class Stall(BaseHTTPRequestHandler):
         def do_GET(self):
             arrived.set()
-            release.wait(10)
+            release.wait(20)
+
+    class ReadySampler(subprocess.Popen):
+        def __init__(self, args, **kwargs):
+            assert args[1:3] == ["-m", "app.services.poster_sample"]
+            super().__init__(args, **kwargs)
+            processes.append(self)
+
+        def communicate(self, input=None, timeout=None):
+            if input is None:
+                return super().communicate(timeout=timeout)
+            # Feed the real child first so its storage request, rather than its
+            # startup time, determines when this test starts the timeout.
+            self.stdin.write(input)
+            self.stdin.close()
+            self.stdin = None
+            assert arrived.wait(15), "sampler never reached the stalled S3 server"
+            try:
+                return super().communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out.set()
+                raise
+
+        def kill(self):
+            super().kill()
+            killed.set()
+
     with ThreadingHTTPServer(("127.0.0.1", 0), Stall) as server:
         t = Thread(target=server.serve_forever, daemon=True)
         t.start()
@@ -133,12 +161,18 @@ def test_blocked_storage_is_killed_at_shared_deadline(tmp_path, monkeypatch):
             monkeypatch.setenv(k, v)
         spy = Mock()
         monkeypatch.setattr(vp, "_decode", spy)
-        before = time.monotonic()
+        monkeypatch.setattr(vp.subprocess, "Popen", ReadySampler)
+        monkeypatch.setattr(vp.cache, "get_bytes", lambda _: None)
+        miss = Mock()
+        monkeypatch.setattr(vp.cache, "set_bytes", miss)
         try:
             assert vp.poster(None, str(tmp_path), "clip", 80, "mia") is None
-            assert arrived.is_set() and time.monotonic() - before < vp.BUDGET + 1
+            assert arrived.is_set() and timed_out.is_set() and killed.is_set()
+            (process,) = processes
+            assert process.returncode is not None and process.returncode != 0
             spy.assert_not_called()
             assert "mia" not in vp._active.values()
+            assert miss.call_args.args[1:] == (b"", 60)
         finally:
             release.set()
             server.shutdown()
@@ -155,22 +189,31 @@ def test_superseded_decode_finishing_last_cannot_replace_current_poster(tmp_path
     redis = {}
     monkeypatch.setattr(vp.cache, "get_bytes", redis.get)
     monkeypatch.setattr(vp.cache, "set_bytes", lambda k, v, ttl: redis.update({k: v}))
+
+    def sample_revision(source_store, key, size, output, _deadline):
+        data = (source_store.base_dir / key).read_bytes()
+        assert len(data) == size
+        output.write(data)
+        return True
+
     def decode(src, _deadline):
         data = src.read()
         if data == b"old":
             started.set()
-            assert release.wait(3)
+            assert release.wait(15)
         return b"\xff\xd8" + data
+
+    monkeypatch.setattr(vp, "_sample", sample_revision)
     monkeypatch.setattr(vp, "_decode", decode)
     with ThreadPoolExecutor(1) as pool:
         previous = pool.submit(vp.poster, store, "f", old, 3, "a")
         try:
-            assert started.wait(3)
+            assert started.wait(15)
             store.delete(old)
             current = vp.poster(store, "f", new, 3, "b")
         finally:
             release.set()
-        assert current and previous.result(timeout=3) != current
+        assert current and previous.result(timeout=15) != current
     assert vp.poster(store, "f", new, 3, "b") == current
     monkeypatch.setattr(vp, "_local", lambda _: None)
     assert vp.poster(store, "f", new, 3, "b") == current
