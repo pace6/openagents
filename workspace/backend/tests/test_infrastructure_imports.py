@@ -4,6 +4,7 @@ from collections import defaultdict, deque
 from dis import get_instructions
 from functools import partial
 from importlib.util import resolve_name
+from inspect import getargvalues
 from pathlib import Path
 from types import FunctionType, MemberDescriptorType, MethodType, ModuleType
 
@@ -63,15 +64,15 @@ MESSAGE_STAGING_OWNERS = {
 }
 LEGACY_STARTUP_BRIDGES = {
     ("app.services.message_staging", "stage_message",
-     "app.boundary.conversations.stage_produced_message"): MESSAGE_STAGING_OWNERS,
+     "app.boundary.conversations.stage_produced_message"): ("bind_message_writes", "entry", MESSAGE_STAGING_OWNERS),
     ("app.services.cloud_agent", "_post_direct_reply",
-     "app.boundary.conversations.post_hosted_direct_reply"): "Agent runtimes",
+     "app.boundary.conversations.post_hosted_direct_reply"): ("bind_direct_reply", "post", "Agent runtimes"),
     ("app.services.cloud_agent", "_post_room_reply",
-     "app.boundary.conversations.post_hosted_room_reply"): "Agent runtimes",
+     "app.boundary.conversations.post_hosted_room_reply"): ("bind_room_reply", "post", "Agent runtimes"),
     ("app.services.cloud_agent", "_route_room_completion",
-     "app.boundary.conversations.route_room_completion"): "Agent runtimes",
+     "app.boundary.conversations.route_room_completion"): ("bind_room_reply", "route_completion", "Agent runtimes"),
     ("app.services.cloud_agent", "_classify_task_post",
-     "app.boundary.conversations.classify_task_post"): "Agent runtimes",
+     "app.boundary.conversations.classify_task_post"): ("bind_room_reply", "classify_task", "Agent runtimes"),
 }
 # Ordinary imports also appear in the post-startup object graph.
 LEGACY_IMPORTED_GLOBALS = {
@@ -241,7 +242,8 @@ def _object_references(value):
         yield value.__func__
     elif isinstance(value, type):
         if value.__module__.startswith(("app.", "tests.")):
-            yield from (item for name, item in vars(value).items() if not name.startswith("__") or name == "__call__")
+            yield from (item for name, item in vars(value).items()
+                        if not name.startswith("__") or isinstance(item, (FunctionType, staticmethod, classmethod)))
             yield from value.__bases__
     elif not isinstance(value, (str, bytes, int, float, complex, type(None))):
         try:
@@ -270,22 +272,33 @@ def _boundary_target(value):
         return f"{module}.{value.__qualname__}"
 
 
-def startup_bridges(modules):
-    """Find Boundary callables stored by startup in the loaded receiver modules.
+def _receiver_node(value):
+    if isinstance(value, FunctionType):
+        return _is_receiver(value.__globals__.get("__name__", ""))
+    return _is_receiver(type(value).__module__)
 
-    Follow stored Python references, including wrappers and slots, and named
-    module lookups in app functions. This does not execute properties or
-    callbacks, resolve computed lookups, inspect opaque native state, or see
-    objects installed later by a request.
+
+def startup_bridges(modules):
+    """Find Boundary callables reachable through a receiver after startup.
+
+    Roots include receiver globals and the Boundary and composition globals
+    that retain composed objects. Follow stored Python references and named
+    module lookups without executing callbacks, properties or computed lookups.
+    Opaque native state and objects installed later by a request are out of scope.
     """
     roots = defaultdict(list)
     pending = []
     for module in modules:
-        if module is None or not _is_receiver(module.__name__):
+        if module is None:
+            continue
+        module_name = module.__name__
+        receiver_root = _is_receiver(module_name)
+        if not (receiver_root or module_name in ("app.boundary", "app.read_composition")
+                or module_name.startswith("app.boundary.")):
             continue
         for name, value in tuple(vars(module).items()):
             if not name.startswith("__"):
-                roots[id(value)].append((module.__name__, name))
+                roots[id(value)].append((module_name, name, receiver_root))
                 pending.append(value)
 
     # Build the graph once. Walk backwards from each Boundary callable so
@@ -308,23 +321,91 @@ def startup_bridges(modules):
 
     bridges = set()
     for key, target in targets:
-        todo = [key]
+        todo = [(key, False)]
         reached = set()
         while todo:
-            current = todo.pop()
-            if current in reached:
+            current, through_receiver = todo.pop()
+            through_receiver = through_receiver or _receiver_node(objects[current])
+            step = (current, through_receiver)
+            if step in reached:
                 continue
-            reached.add(current)
-            bridges.update((module, name, target) for module, name in roots.get(current, ()))
-            todo.extend(parents.get(current, ()))
+            reached.add(step)
+            bridges.update((module, name, target) for module, name, receiver_root in roots.get(current, ())
+                           if receiver_root or through_receiver)
+            todo.extend((parent, through_receiver) for parent in parents.get(current, ()))
     return bridges
+
+
+def _boundary_arguments(argument):
+    """Find Boundary callbacks passed directly or packaged for a startup call."""
+    pending = [argument]
+    seen = set()
+    while pending:
+        value = pending.pop()
+        if id(value) in seen:
+            continue
+        seen.add(id(value))
+        if target := _boundary_target(value):
+            yield target
+        elif isinstance(value, MethodType):
+            pending.append(value.__func__)
+        elif isinstance(value, (partial, list, tuple, dict)):
+            pending.extend(_object_references(value))
+
+
+def profile_startup_bindings(bind):
+    calls = set()
+
+    def observe(frame, event, _arg):
+        module = frame.f_globals.get("__name__", "")
+        if event != "call" or not _is_receiver(module):
+            return
+        receiver = f"{module}.{frame.f_code.co_qualname}"
+        names, varargs, keywords, values = getargvalues(frame)
+        for name in (*names, varargs, keywords):
+            if name and name != "self":
+                calls.update((receiver, name, target) for target in _boundary_arguments(values[name]))
+
+    previous = sys.getprofile()
+    sys.setprofile(observe)
+    try:
+        bind()
+    finally:
+        sys.setprofile(previous)
+    return calls
 
 
 def test_startup_boundary_bridges_are_listed(integration_app):
     from app.read_composition import bind_read_ports
 
-    bind_read_ports()
+    expected_calls = {
+        (f"{module}.{binder}", parameter, target): owners
+        for (module, _, target), (binder, parameter, owners) in LEGACY_STARTUP_BRIDGES.items()
+    }
+    assert_listed(profile_startup_bindings(bind_read_ports), expected_calls)
     assert_listed(startup_bridges(tuple(sys.modules.values())), {**LEGACY_STARTUP_BRIDGES, **LEGACY_IMPORTED_GLOBALS})
+
+
+def test_startup_audits_detect_a_boundary_callback_given_to_the_composed_adapter(integration_app, monkeypatch):
+    from app import read_composition
+    from app.boundary.conversations import route_room_completion
+
+    construct = read_composition.PostgresRoomPosting
+
+    def construct_with_boundary_callback(_follow_ups):
+        return construct(partial(route_room_completion))
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(read_composition, "PostgresRoomPosting", construct_with_boundary_callback)
+            calls = profile_startup_bindings(read_composition.bind_read_ports)
+            retained = startup_bridges(tuple(sys.modules.values()))
+    finally:
+        read_composition.bind_read_ports()
+
+    target = "app.boundary.conversations.route_room_completion"
+    assert ("app.infrastructure.postgres.room_messages.PostgresRoomPosting.__init__", "follow_ups", target) in calls
+    assert ("app.boundary.conversations", "_room_posts", target) in retained
 
 
 @pytest.mark.parametrize("package", BRIDGE_RECEIVERS)
@@ -356,6 +437,24 @@ def test_startup_audit_detects_a_boundary_callback_hidden_by_a_wrapper(monkeypat
     assert startup_bridges([probe]) == {
         (probe.__name__, name, "app.boundary.conversations.route_room_completion")
         for name in ("closure", "global_wrapper", "wrapped")
+    }
+
+
+@pytest.mark.parametrize("root", ["app.boundary.startup_probe", "app.read_composition"])
+def test_startup_audit_follows_a_context_manager_method_on_an_adapter(monkeypatch, root):
+    from app.boundary import conversations
+
+    class FollowUpScope:
+        async def __aenter__(self):
+            return await _probe_boundary_module.route_room_completion(None)
+
+    monkeypatch.setitem(globals(), "_probe_boundary_module", conversations)
+    FollowUpScope.__module__ = "app.infrastructure.startup_probe"
+    probe = ModuleType(root)
+    probe.adapter = FollowUpScope()
+    probe.own_callback = conversations.route_room_completion
+    assert startup_bridges([probe]) == {
+        (probe.__name__, "adapter", "app.boundary.conversations.route_room_completion"),
     }
 
 
