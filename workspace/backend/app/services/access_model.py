@@ -584,7 +584,7 @@ def _builtin_assistant_names(db: Session, workspace_id: str, principal: Principa
     This grants use only, never management or access to other resources.
     """
     from app.models import CloudAgentConfig
-    from app.services.yumi import YUMI_AGENT_NAME, YUMI_AGENT_TYPE, YUMI_PROVIDER
+    from app.services.yumi_identity import YUMI_AGENT_NAME, YUMI_AGENT_TYPE, YUMI_PROVIDER
     wid = str(workspace_id)
     if principal.workspace_id != wid:
         return set()

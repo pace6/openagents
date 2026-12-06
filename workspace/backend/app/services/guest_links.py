@@ -1222,7 +1222,8 @@ def fork_for_guest(db: Session, token: str, user, target_id: Optional[str], auth
     already replaced by names), no agent and no link back into the original:
     the guest continues with their own agents. The original is untouched.
     """
-    from app.access import _role_for_email, provision_workspace
+    from app.access import _role_for_email
+    from app.services.onboarding import provision_workspace
     from app.models import ChannelHumanMember
     from app.routers.network import _resolve_workspace
 

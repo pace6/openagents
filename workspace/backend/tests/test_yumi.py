@@ -1059,7 +1059,7 @@ def test_legacy_yumi_chat_row_uses_server_managed_assistant_runtime():
 
 
 def test_identity_welcome_includes_the_new_user(db, yumi_enabled):
-    from app.access import provision_workspace
+    from app.services.onboarding import provision_workspace
     from app.models import User, Channel, ChannelHumanMember
     user = User(email='new-onboarding@example.com', display_name='New User')
     db.add(user)
@@ -1078,7 +1078,7 @@ def test_yumi_does_not_advertise_identity_only_device_pairing():
 
 
 def test_seeded_welcome_offers_all_four_connection_paths(db, yumi_enabled):
-    from app.access import provision_workspace
+    from app.services.onboarding import provision_workspace
     from app.models import User
     user = User(email="location-onboarding@example.com", display_name="New User")
     db.add(user)

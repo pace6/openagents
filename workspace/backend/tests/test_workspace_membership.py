@@ -12,12 +12,13 @@ from types import SimpleNamespace
 import app.access as access
 from app.access import (
     get_or_create_user,
-    provision_workspace,
     reconcile_memberships,
     verify_workspace_access,
 )
 from app.mods.auth import AuthMod
 from app.models import User, Workspace, WorkspaceCollaborator, WorkspaceMembership
+
+from app.services.onboarding import provision_workspace
 
 
 def _claims(email, uid="uid", name="Test User"):

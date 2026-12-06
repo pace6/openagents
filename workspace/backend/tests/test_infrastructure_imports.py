@@ -11,12 +11,6 @@ ADAPTER_MODULES = (
     "app.infrastructure.postgres.direct_messages",
 )
 FORBIDDEN = ("app.boundary", "app.routers", "app.pipeline_factory")
-LEGACY_EDGES = {
-    ("app.services.access_model", "app.services.yumi"):
-        "legacy Access → Yumi; removed by the Sharing/Access slice of #139",
-    ("app.access", "app.services.yumi"):
-        "legacy Access → Yumi; removed by the Sharing/Access slice of #139",
-}
 
 
 def is_forbidden(module):
@@ -62,8 +56,6 @@ def forbidden_path(root):
         for line, imported in imported_modules(module, path):
             if imported != "app" and not imported.startswith("app."):
                 continue
-            if (module, imported) in LEGACY_EDGES:
-                continue
             edge = f"{path.relative_to(BACKEND).as_posix()}:{line} -> {imported}"
             route = (*via, edge)
             if is_forbidden(imported):
@@ -74,12 +66,5 @@ def forbidden_path(root):
 
 
 def test_direct_message_adapters_do_not_import_boundary_or_routers():
-    stale = []
-    for (source, target), reason in LEGACY_EDGES.items():
-        path = module_file(source)
-        if path is None or not any(imported == target for _, imported in imported_modules(source, path)):
-            stale.append(f"{source} -> {target}: {reason}")
-    assert not stale, "Remove stale import exceptions:\n" + "\n".join(stale)
-
     violations = [path for root in ADAPTER_MODULES if (path := forbidden_path(root))]
     assert not violations, "\n\n".join("\n".join(path) for path in violations)

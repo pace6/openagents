@@ -29,7 +29,6 @@ from sqlalchemy.orm import Session
 from app.access import (
     default_workspace_name,
     memberships_need_backfill,
-    provision_workspace,
     reconcile_memberships,
     resolve_current_user,
 )
@@ -48,6 +47,8 @@ from app.services.event_store import (
     Whole,
     WorkspaceEvents,
 )
+
+from app.services.onboarding import provision_workspace
 
 logger = logging.getLogger(__name__)
 

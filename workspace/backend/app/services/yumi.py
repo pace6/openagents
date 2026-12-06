@@ -34,15 +34,14 @@ from sqlalchemy import select
 from app.config import config
 from app.models import CloudAgentConfig, WorkspaceMember
 
+from app.services.yumi_identity import YUMI_AGENT_NAME, YUMI_AGENT_TYPE, YUMI_PROVIDER
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Identity constants — the single source of truth for "what is the built-in".
 # ---------------------------------------------------------------------------
 
-YUMI_AGENT_NAME = "yumi"
-YUMI_PROVIDER = "openagents"
-YUMI_AGENT_TYPE = f"cloud:{YUMI_PROVIDER}"     # stored on the WorkspaceMember row
 YUMI_CATEGORY = "assistant"                    # triggers the tool loop
 # Placeholder stored in CloudAgentConfig.api_key (NOT NULL). The real key is
 # resolved from config at call time so it can be rotated in one place.
