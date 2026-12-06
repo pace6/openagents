@@ -6,8 +6,8 @@ import pytest
 from app.business.conversations import ApprovedTarget
 from app.business.room_approval import ApprovalCandidate, RoomApprovalFacts, RequestReviewer, plan_approval
 from app.business.room_messages import (
-    PreparedRoomPost, RecordedNotice, RoomAddress, RoomChanges, RoomMessageReceipt, RoomMessages, RoomPostMessage,
-    RoutingAssignment,
+    PreparedRoomPost, RecordedNotice, RoomAddress, RoomChanges, RoomMessageReceipt, RoomMessageRejected,
+    RoomMessages, RoomPostMessage, RoutingAssignment,
 )
 from app.business.task_progress import TaskProgressState
 from tests.unit.test_direct_messages import MemoryMessages, MemoryWork, message as direct_message
@@ -129,13 +129,63 @@ def test_recorded_notice_is_stored_without_routing_or_effects(room_posts):
     posts, work, _, ports = room_posts
     notice = replace(message(source="system:share", target="channel/jam"), timestamp=123,
                      metadata={"target_agents": ["__no_response__"]})
-    result = asyncio.run(posts.stage_message(notice, RecordedNotice()))
+    result = asyncio.run(posts.stage_message(
+        notice, RecordedNotice(), stage_parent=lambda: pytest.fail("a recorded notice has no parent charge"),
+    ))
 
     assert result.message == notice
     assert ports.preparations == 0
     assert ports.staged == []
     assert work.writes == {notice.id: notice}
     assert not work.commits and not work.pending_effects
+
+
+def test_stage_parent_runs_after_preparation_and_before_room_writes(room_posts):
+    posts, work, _, ports = room_posts
+    request = message()
+    calls = []
+
+    def stage_parent():
+        assert ports.preparations == 1
+        assert not ports.staged and not work.writes and not work.pending_effects
+        calls.append(request.id)
+
+    posted = asyncio.run(posts.stage_message(request, stage_parent=stage_parent)).message
+
+    assert calls == [request.id]
+    assert work.writes == {posted.id: posted}
+    assert len(ports.staged) == 1 and work.commits == 0
+
+
+def test_rejected_preparation_does_not_run_stage_parent():
+    class RefusedRoom(RoomPorts):
+        async def prepare(self, request):
+            raise RoomMessageRejected("private_thread")
+
+    work = MemoryWork()
+    ports = RefusedRoom(work)
+    posts = RoomMessages(work, MemoryMessages(work), ports, ports, ports)
+
+    with pytest.raises(RoomMessageRejected, match="private_thread"):
+        asyncio.run(posts.stage_message(message(), stage_parent=lambda: pytest.fail("parent charged a rejected post")))
+
+    assert not ports.staged and not work.writes and not work.pending_effects
+
+
+def test_stage_parent_failure_leaves_post_card_and_effects_unstaged(room_posts):
+    posts, work, _, ports = room_posts
+    request = message(metadata={"target_agents": ["reviewer"]})
+    ports.card = replace(request, id="approval", payload={"message_type": "approval"})
+
+    def stage_parent():
+        raise ValueError("delivery key conflicts with an existing post")
+
+    with pytest.raises(ValueError, match="delivery key conflicts"):
+        asyncio.run(posts.stage_message(request, stage_parent=stage_parent))
+
+    assert ports.preparations == 1
+    assert not ports.staged and not work.writes and not work.saved
+    assert not work.pending_effects and not work.committed_effects and work.commits == 0
 
 
 def test_room_commit_failure_discards_the_message_card_and_effects(room_posts):

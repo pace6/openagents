@@ -336,7 +336,9 @@ class TestKanban:
         db.refresh(row)
         assert row.status == "in_progress"
 
-    def test_pending_gate_outranks_classifier_and_chatter(self, client, workspace, db, people, monkeypatch):
+    def test_pending_gate_outranks_classifier_and_chatter(
+        self, client, workspace, db, people, monkeypatch, drain_workspace_executors,
+    ):
         import app.mods.workspace_mod as wm
         monkeypatch.setattr(wm, "_classify_task_prompt", lambda *a, **k: "in_progress")
         task = client.post("/v1/tasks", json={"network": workspace["id"], "title": "Email customers"},
@@ -359,6 +361,7 @@ class TestKanban:
 
         # The agent narrates what it did → classifier says in_progress → card must stay parked.
         post("openagents:agent-alpha", "Approval requested, waiting for a decision.")
+        drain_workspace_executors()
         row = db.execute(select(KanbanTask).where(KanbanTask.id == task["id"])).scalar_one()
         db.refresh(row)
         assert row.status == "need_input"
