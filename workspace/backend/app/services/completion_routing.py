@@ -1,13 +1,14 @@
 """Completion-driven collaboration, persisted in existing event metadata.
 
-Only correlated final answers advance a request. Channel row locking serializes
-completion decisions with their persistence; no schema or background job needed.
+Only correlated final answers advance a request. The channel lock serializes
+applying competing completion decisions.
 """
 import asyncio
 import json
 import logging
 
 from sqlalchemy import select
+from app.business.room_completion import CompletionDecision, CompletionQuestion, ReprepareCompletion
 from app.config import config
 from app.models import Channel, ChannelMember, WorkspaceMember
 from app.services.event_store import (
@@ -103,7 +104,7 @@ async def decide(context):
         client = client.with_options(max_retries=0, timeout=15)
         args = dict(model=model, max_tokens=max_tokens, temperature=0,
                     messages=[{'role': 'user', 'content': prompt}])
-        # Each attempt is bounded while the channel lock is held.
+        # Bound each attempt, including calls made by the legacy pipeline.
         if provider == 'openai':
             if model.lower().startswith('deepseek'):
                 args['extra_body'] = {'thinking': {'type': 'disabled'}}
@@ -154,7 +155,9 @@ def latest_human(db, workspace_id, target):
     )), None)
 
 
-async def completion_targets(db, workspace, channel, event):
+async def completion_targets(db, workspace, channel, event, *,
+                             prepare=False, committed=False, assignment_id=None,
+                             decision_before_lock: CompletionDecision | None = None):
     """Called only for dynamic conversation channels when the flag is enabled."""
     meta = event.metadata
     # No text heuristics: legacy/uncorrelated outputs remain visible but do not
@@ -165,8 +168,10 @@ async def completion_targets(db, workspace, channel, event):
     if channel.response_mode == 'passive':
         return []
     from app.mods.workspace_mod import _agent_chat_stopped
-    db.execute(select(Channel).where(Channel.id == channel.id).with_for_update()).scalar_one()
-    if _agent_chat_stopped(db, workspace, channel):
+    if not prepare:
+        db.execute(select(Channel).where(Channel.id == channel.id).with_for_update()).scalar_one()
+    stopped = _agent_chat_stopped(db, workspace, channel)
+    if stopped and decision_before_lock is None:
         return []
     store = EventStore(db, workspace.id, Service())
     trigger_id = meta['in_reply_to']
@@ -175,7 +180,13 @@ async def completion_targets(db, workspace, channel, event):
     if not trigger or sender not in ((trigger.metadata_ or {}).get('target_agents') or []):
         return []
     root = latest_human(db, workspace.id, event.target)
-    if not root or (root.metadata_ or {}).get('recalled'):
+    abandoned = False
+    if decision_before_lock is not None:
+        original_id = decision_before_lock.question.root_id
+        if stopped or not root or root.id != original_id or (root.metadata_ or {}).get('recalled'):
+            abandoned = True
+            root = store.get_events(MessageIds((original_id,), ExactTarget(event.target)), RowConsistency.REFRESH).get(original_id)
+    if not root or ((root.metadata_ or {}).get('recalled') and not abandoned):
         return []
     trigger_root = trigger.id if trigger.source.startswith('human:') else ((trigger.metadata_ or {}).get('orchestration') or {}).get('root_id')
     if root.id != trigger_root:
@@ -198,8 +209,13 @@ async def completion_targets(db, workspace, channel, event):
 
     def finish(action, reason, **extra):
         trace.update(action=action, reason=reason, **extra)
-        root.metadata_ = {**(root.metadata_ or {}), 'orchestration_state': state}
+        if not prepare:
+            root.metadata_ = {**(root.metadata_ or {}), 'orchestration_state': state}
         return []
+
+    if abandoned:
+        state['finished'] = True
+        return finish('wait', 'The request was stopped or superseded.')
 
     pending = [name for name in (trigger.metadata_ or {}).get('target_agents', [])
                if name != '__no_response__' and f'{trigger.id}:{name}' not in consumed]
@@ -214,25 +230,43 @@ async def completion_targets(db, workspace, channel, event):
     # cannot grant or broaden rights; thread-only permission stays independent.
     candidates = [m for m in members if m.agent_name != sender and not m.request_approver_email
                   and request_access(db, workspace.id, channel, m, requester) == 'yes']
+    if decision_before_lock is not None:
+        earlier = decision_before_lock.question.candidates
+        current = {member.agent_name: member for member in candidates}
+        candidates = [current[name] for name in earlier if name in current]
     if not candidates:
         state['finished'] = True
-        return finish('wait', 'No other agent is authorized to continue this request.')
+        reason = ('Access changed while choosing the next agent.' if decision_before_lock else
+                  'No other agent is authorized to continue this request.')
+        return finish('wait', reason)
     names = [m.agent_name for m in candidates]
     roles = instruction_blocks(db, workspace.id, channel.name, names) if config.THREAD_COLLABORATION_ENABLED else {}
     recent = store.read_messages(
-        ExactTarget(event.target), Since(root.timestamp, 12), EventMatch(chat=ChatKind.INCLUDING_MISSING),
+        ExactTarget(event.target), Since(root.timestamp, 12),
+        EventMatch(chat=ChatKind.INCLUDING_MISSING, exclude_id=event.id if committed else None,
+                   exclude_completion_assignments=True),
     )
     if state.get('steps', 0) >= config.COMPLETION_ROUTING_MAX_HANDOFFS:
         decision = {'action': 'ask', 'reason': 'Reached the automatic handoff limit. Choose an agent to continue.'}
     else:
-        decision = await decide({
+        prompt = {
             'request': message_data(root), 'completed_by': sender, 'latest_result': message_data(event),
             'history': [message_data(item, 2000) for item in reversed(recent)],
             'thread_plan': bounded(channel.orchestration_instruction, 4000),
             'candidates': [{'name': m.agent_name, 'description': bounded(m.description, 1000),
                             'thread_instructions': bounded(roles.get(m.agent_name), 4000),
                             'status': m.status} for m in candidates],
-        })
+        }
+        if prepare:
+            return CompletionQuestion(root.id, state.get('steps', 0), tuple(consumed), tuple(names), prompt)
+        if committed:
+            question = decision_before_lock.question if decision_before_lock else None
+            if (question is None or question.root_id != root.id or question.step != state.get('steps', 0)
+                    or question.consumed != tuple(consumed)):
+                return ReprepareCompletion()
+            decision = decision_before_lock.result
+        else:
+            decision = await decide(prompt)
     # A Stop, human correction, or permission change can arrive during the
     # model call. Recheck before publishing a new assignment.
     current_root = latest_human(db, workspace.id, event.target)
@@ -255,7 +289,7 @@ async def completion_targets(db, workspace, channel, event):
         action = 'ask'
     reason = bounded(decision.get('reason'), 500)
     if action == 'next':
-        state.update(steps=state.get('steps', 0) + 1, expected_event_id=event.id)
+        state.update(steps=state.get('steps', 0) + 1, expected_event_id=assignment_id or event.id)
         finish('next', reason, agent=selected, task=task, step=state['steps'])
         return [selected]
     state['finished'] = True

@@ -238,6 +238,7 @@ class EventMatch:
     nonblank: bool = False
     artifact: ArtifactCandidate | None = None
     text_words: tuple[str, ...] = ()
+    exclude_completion_assignments: bool = False
 
 
 @dataclass(frozen=True)
@@ -369,6 +370,9 @@ def _conditions(match: EventMatch):
         yield func.coalesce(e.metadata_["recalled"].as_boolean(), False).is_(False)
     if match.exclude_routing:
         yield e.metadata_["routing_assignment"].as_string().is_(None)
+    elif match.exclude_completion_assignments:
+        yield or_(e.metadata_["routing_assignment"].as_string().is_(None),
+                  e.metadata_["orchestration"]["action"].as_string().is_distinct_from("next"))
     if match.nonblank:
         yield func.trim(e.payload["content"].as_string()) != ""
     if match.text_words:
