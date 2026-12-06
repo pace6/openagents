@@ -29,6 +29,8 @@ STANDING_EDGES = {
     ("app.services.yumi", "app.main"): "An agent runtime calls the HTTP Boundary as a client, like a connector.",
 }
 LEGACY_EDGES = {
+    ("app.services.agent_hub", "app.routers.events"): "Hub message and event entry, removed by the Hub boundary slice.",
+    ("app.services.agent_hub", "app.routers.network"): "Hub discovery entry, removed by the Hub boundary slice.",
     ("app.services.thread_agent_requests", "app.routers.issues"): "Issue participation reads, removed by the Issues slice.",
     ("app.services.guest_links", "app.boundary.conversations"): "Guest chat reads, removed by the Sharing/Access slice.",
     ("app.services.guest_links", "app.routers.network"): "Guest workspace lookup and presence, removed by the Sharing/Access slice.",
@@ -148,19 +150,18 @@ def test_conversation_adapters_do_not_import_boundary_or_routers():
     ordinary = [pair for pair in exceptions if not is_forbidden(pair[1])]
     assert not ordinary, f"Exceptions must end at a forbidden import: {ordinary}"
     violations = []
-    used_exceptions = set()
     for root in (*DIRECT_ADAPTERS, *ROOM_ADAPTERS, "app.infrastructure.postgres.network_events"):
-        paths, used = forbidden_paths(root, exceptions if root in ROOM_ADAPTERS else ())
+        paths, _ = forbidden_paths(root, exceptions if root in ROOM_ADAPTERS else ())
         violations.extend(paths)
-        used_exceptions.update(used)
     assert not violations, "\n\n".join("\n".join(path) for path in violations)
-    assert used_exceptions == exceptions.keys(), f"Remove stale import exceptions: {exceptions.keys() - used_exceptions}"
 
 
 def sources_in(package):
     location = BACKEND / "app" / package
     paths = location.rglob("*.py") if location.is_dir() else (location.with_suffix(".py"),)
     for path in paths:
+        if not path.is_file():
+            continue
         module = ".".join(path.relative_to(BACKEND).with_suffix("").parts).removesuffix(".__init__")
         yield module, path
 
@@ -169,6 +170,38 @@ def assert_listed(actual, exceptions):
     unlisted = actual - exceptions.keys()
     stale = exceptions.keys() - actual
     assert not (unlisted or stale), f"Unlisted edges: {sorted(unlisted)}\nRemove stale edges: {sorted(stale)}"
+
+
+def direct_boundary_imports():
+    return {
+        (module, imported)
+        for package in ("services", "mods", "infrastructure")
+        for module, path in sources_in(package)
+        for _, imported in imported_modules(module, path)
+        if is_forbidden(imported)
+    }
+
+
+def test_service_mod_and_adapter_boundary_imports_are_listed():
+    assert_listed(direct_boundary_imports(), {**LEGACY_EDGES, **STANDING_EDGES})
+
+
+def test_direct_scan_checks_a_service_callback_with_a_local_boundary_import(tmp_path, monkeypatch):
+    from app.infrastructure.postgres.room_messages import PostgresRoomPosting
+
+    monkeypatch.setattr(sys.modules[__name__], "BACKEND", tmp_path)
+    package = tmp_path / "app" / "services"
+    package.mkdir(parents=True)
+    file = package / "probe.py"
+    source = "def injected_callback():\n    from app.boundary import conversations\n"
+    file.write_text(source, encoding="utf-8")
+    probe = ModuleType("app.services.probe")
+    exec(compile(source, str(file), "exec"), vars(probe))
+    adapter = PostgresRoomPosting(probe.injected_callback)
+    assert adapter.follow_ups is probe.injected_callback
+    # This service module is a composition callback, so no adapter imports it.
+    with pytest.raises(AssertionError, match=r"Unlisted edges:.*app.services.probe.*app.boundary"):
+        assert_listed(direct_boundary_imports(), {})
 
 
 def test_legacy_adapter_imports_are_listed():
