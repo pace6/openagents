@@ -140,28 +140,15 @@ INLINE_SAFE_CONTENT_TYPES = {
 }
 
 
-def _organize_filename(filename: str, content_type: str, folder: Optional[str] = None) -> str:
-    """Use the personal default for bare names, preserving explicit destinations."""
-    # Already in a folder — don't reorganize
+def _organize_filename(db: Session, workspace_id, filename: str, folder: Optional[str] = None) -> str:
+    """A bare name goes into `folder` (services/chat_files: the room's or the
+    chat's folder for the day) under its own name, "(2)" when taken; a name
+    with a folder in it stays where it says."""
     if "/" in filename:
         return filename
-
-    now = datetime.now(timezone.utc)
-    timestamp = now.strftime("%Y%m%d_%H%M%S")
-
-    # Extract extension from original filename
-    dot_idx = filename.rfind(".")
-    if dot_idx > 0:
-        name_part = filename[:dot_idx]
-        ext = filename[dot_idx:]
-    else:
-        name_part = filename
-        ext = ""
-
-    # Clean up the name part (keep it short, remove special chars)
-    clean_name = re.sub(r"[^\w\-.]", "_", name_part)[:60]
-
-    return f"{folder or 'uploaded_files'}/{timestamp}_{clean_name}{ext}"
+    from app.services.chat_files import free_path
+    name = files_write.sanitize_upload_name(filename) or "file"
+    return free_path(db, workspace_id, folder or "uploaded_files", name)
 
 
 # ---------------------------------------------------------------------------
@@ -174,6 +161,7 @@ class Base64UploadRequest(BaseModel):
     content_base64: str
     content_type: Optional[str] = "application/octet-stream"
     channel_name: Optional[str] = None
+    dm_with: Optional[str] = None       # a one-to-one chat's other side: its folder
     network: str
     source: Optional[str] = "human:user"
     post_to_channel: bool = False       # also post a chat message with the file attached
@@ -193,6 +181,7 @@ class FromUrlUploadRequest(BaseModel):
     filename: Optional[str] = None
     visibility: Optional[str] = None    # private | public | None = default
     channel_name: Optional[str] = None
+    dm_with: Optional[str] = None       # a one-to-one chat's other side: its folder
     source: Optional[str] = "human:user"
     post_to_channel: bool = False
     caption: Optional[str] = None
@@ -363,6 +352,8 @@ async def upload_file(
     channel_name: Optional[str] = Form(None),
     source: Optional[str] = Form(None),
     visibility: Optional[str] = Form(None),
+    # A one-to-one chat's file: the other side, so it goes into that chat's folder.
+    dm_with: Optional[str] = Form(None),
     # Auth headers
     x_workspace_token: Optional[str] = Header(None),
     authorization: Optional[str] = Header(None),
@@ -405,7 +396,8 @@ async def upload_file(
     if virtual:
         channel_name = None
         uploaded_by = f"openagents:{virtual.bot}"
-    filename = _organize_filename(filename, content_type, default_file_folder(db, workspace.id, _viewer, channel_name))
+        dm_with = f"human:{virtual.owner}"
+    filename = _organize_filename(db, workspace.id, filename, default_file_folder(db, workspace.id, _viewer, channel_name, dm_with))
     # Save to storage backend (use basename for physical storage, full path for DB)
     file_id = str(uuid.uuid4())
     store = get_file_store()
@@ -541,7 +533,8 @@ async def upload_file_base64(
     virtual = virtual_rooms.upload_room(workspace.id, body.channel_name, _viewer.agent_name)
     channel_name = None if virtual else body.channel_name
     source = f"openagents:{virtual.bot}" if virtual else body.source or "human:user"
-    organized_filename = _organize_filename(body.filename, body.content_type, default_file_folder(db, workspace.id, _viewer, channel_name))
+    dm_with = f"human:{virtual.owner}" if virtual else body.dm_with
+    organized_filename = _organize_filename(db, workspace.id, body.filename, default_file_folder(db, workspace.id, _viewer, channel_name, dm_with))
 
     file_id = str(uuid.uuid4())
     store = get_file_store()
@@ -638,7 +631,8 @@ async def upload_file_from_url(
         return _refused(r)
 
     filename = body.filename or url_name
-    organized_filename = _organize_filename(filename, content_type, default_file_folder(db, workspace.id, _viewer, channel_name))
+    dm_with = f"human:{virtual.owner}" if virtual else body.dm_with
+    organized_filename = _organize_filename(db, workspace.id, filename, default_file_folder(db, workspace.id, _viewer, channel_name, dm_with))
 
     file_id = str(uuid.uuid4())
     store = get_file_store()

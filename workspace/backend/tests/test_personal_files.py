@@ -2,6 +2,7 @@ from app.models import EventRecord
 from app.services.access_model import Principal
 from app.services.personal_files import default_file_folder, personal_folder
 from app.routers.files import _organize_filename
+from app.services.chat_files import day
 
 
 def test_personal_paths_are_stable_and_escape_separators():
@@ -12,8 +13,9 @@ def test_personal_paths_are_stable_and_escape_separators():
 def test_human_default_and_explicit_destination(db, workspace):
     viewer = Principal('human', email='maya@example.com', workspace_id=workspace['id'])
     folder = default_file_folder(db, workspace['id'], viewer, 'general')
-    assert _organize_filename('photo.png', 'image/png', folder).startswith('people/maya@example.com/')
-    assert _organize_filename('Reports/photo.png', 'image/png', folder) == 'Reports/photo.png'
+    # No room by that name: the sender's own folder, for the day (pixel-team #151).
+    assert _organize_filename(db, workspace['id'], 'photo.png', folder) == f'people/maya@example.com/{day()}/photo.png'
+    assert _organize_filename(db, workspace['id'], 'Reports/photo.png', folder) == 'Reports/photo.png'
 
 
 def test_agent_output_uses_requester_not_agent_owner(db, workspace):
@@ -22,13 +24,13 @@ def test_agent_output_uses_requester_not_agent_owner(db, workspace):
         payload={'content':'Make a report'}, metadata_={'target_agents':['writer']}))
     db.flush()
     viewer = Principal('agent', agent_name='writer', owner_email='maya@example.com', workspace_id=workspace['id'])
-    assert default_file_folder(db, workspace['id'], viewer, 'general') == 'people/sifan@example.com'
-    assert default_file_folder(db, workspace['id'], viewer) == 'people/maya@example.com'
+    assert default_file_folder(db, workspace['id'], viewer, 'general') == f'people/sifan@example.com/{day()}'
+    assert default_file_folder(db, workspace['id'], viewer) == f'people/maya@example.com/{day()}'
     db.add(EventRecord(id='other-request', network_id=workspace['id'], type='workspace.message.posted',
         source='human:other@example.com', target='channel/general', timestamp=200,
         payload={'content':'Another report'}, metadata_={'target_agents':['writer']}))
     db.flush()
-    assert default_file_folder(db, workspace['id'], viewer, 'general') == 'people/maya@example.com'
+    assert default_file_folder(db, workspace['id'], viewer, 'general') == f'people/maya@example.com/{day()}'
 
 
 def test_multipart_upload_uses_authenticated_person_and_preserves_access(client, db, workspace, monkeypatch, tmp_path):

@@ -431,10 +431,8 @@ files to its posts: A bot's message with files, below):
   A taken name gets "(2)", never overwritten. The file is the bot's
   (`openagents:<bot>`); `visibility` public or private, else it follows the
   room the bot was asked in, as a file a person puts into a thread does.
-  With no `folder` it goes into the asker's own folder (`people/<email>`,
-  the person whose message woke the bot in that room, else the bot's
-  owner), as a file a person saves with a bare name does
-  (`services/personal_files.py`), never the top level (Pixel Team #149).
+  With no `folder` it goes where a file sent in that chat goes (Where a
+  chat's files go, below), never the top level (Pixel Team #149, #151).
 - `workspace_manage_files` with `action`: `create_folder`, `move` (a file or
   a folder, by `path` or `file_id`, `to` its new path: rename or move),
   `trash` and `restore` (`trash_id`). No purge: nothing a bot does deletes
@@ -463,6 +461,32 @@ refused (403), and a folder or a trash entry with one such file in it,
 whoever can see it, is refused whole with nothing changed. A replace over a
 file the caller cannot see gives the upload the next "(2)" name instead. A
 `.keep` never blocks: it is the folder, not a file.
+
+## Where a chat's files go
+
+Pixel Team #151, `services/chat_files.py`. A file sent with a bare name (a
+photo in a room, a bot's upload with no `folder`) goes to the chat it was
+sent in, on the day it was sent, under its own name:
+
+- a room: `chat/<the room's title>/<YYYY-MM-DD>/<name>`;
+- a one-to-one chat: `chat/<a> กับ <b>/<YYYY-MM-DD>/<name>`, the two names in
+  the order of their addresses, so both sides share one folder. The app
+  names the other side with `dm_with` on `POST /v1/files` (`human:<email>`,
+  `openagents:<bot>` or an email; someone not in the team is ignored); a bot
+  asked in a one-to-one chat uses the person who wrote, and a private note
+  to a bot is its owner's chat with it;
+- anything else: `people/<email>/<YYYY-MM-DD>/<name>`, the sender's, or for
+  a bot the person who asked it, else its owner.
+
+The day is Bangkok's. A taken name gets "(2)", as everywhere in Files; a
+name with a folder in it goes where it says. A room keeps one folder: its
+files are found by `channel_name`, a second room with the same title gets
+"(2)", and renaming a room (by hand, or its first message's title) moves
+its folder to the new title (`follow_room_title`). The path is only where a
+file shows in Files: who may read it is unchanged, and Files lists a folder
+only to someone who may read a file in it, so a private room's title is not
+shown to the rest of the team. Files saved before 2026-12-07 stay where
+they were (`people/<email>/<stamp>_<name>`, `uploaded_files/…`).
 
 ## A bot's message with files
 

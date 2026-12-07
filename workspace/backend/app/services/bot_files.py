@@ -339,13 +339,22 @@ async def upload(db, cfg, fields: dict, owner_email: Optional[str], args: dict) 
     folder = _destination(db, wid, folder, args.get("create_folder") is True)
     room = (fields.get("c") or "").removeprefix("channel/") if (fields.get("c") or "").startswith("channel/") else None
     if not folder:
-        # No folder named: the asker's own folder, as a file saved with a bare
-        # name over HTTP (services/personal_files), so bots stop filling the
-        # top level (pixel-team #149).
-        from app.services.personal_files import personal_folder
-        from app.services.thread_activity import reply_requester
-        asker = reply_requester(db, wid, f"openagents:{cfg.agent_name}", f"channel/{room}", {}) if room else None
-        folder = personal_folder(asker or owner_email) or ""
+        # No folder named: where a file sent in this chat goes (services/
+        # chat_files, pixel-team #149, #151), so bots stop filling the top level.
+        from app.services.personal_files import default_file_folder
+        from app.services.access_model import Principal
+        from app.services import virtual_rooms as vr
+        me = Principal("agent", agent_name=cfg.agent_name, owner_email=owner_email, workspace_id=wid)
+        sender = str(fields.get("s") or "")
+        if room and vr.is_assistant_room(room):
+            note = vr.find(wid, room, best_effort=True)
+            dm_with, in_room = (f"human:{note.owner}" if note else None), None
+        elif room:
+            dm_with, in_room = None, room
+        else:
+            # A one-to-one chat with this bot: the person who wrote to it.
+            dm_with, in_room = (sender if sender.startswith("human:") else None), None
+        folder = default_file_folder(db, wid, me, in_room, dm_with) or ""
 
     name = string_arg(args, "name")
     content_type = (string_arg(args, "content_type") or "").strip() or None

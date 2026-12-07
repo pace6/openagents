@@ -2014,6 +2014,10 @@ def update_channel(
         channel.title = body.title
         if not body.auto_title:
             channel.title_manually_set = True
+        # The room's folder in Files is its title (pixel-team #151).
+        from app.services.chat_folders import follow_room_title
+        db.flush()
+        follow_room_title(db, str(workspace.id), channel.name)
     if body.status is not None:
         channel.status = body.status
     if body.is_channel is not None:

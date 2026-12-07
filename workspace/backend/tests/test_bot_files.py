@@ -258,10 +258,12 @@ def test_pixel_bot_reaches_files_through_bot_tools(client, workspace, db, monkey
     assert _by_name(db, workspace, "Notes/n.md") is None
 
 
-def test_a_bot_that_names_no_folder_saves_into_its_askers_own_folder(client, workspace, db, monkeypatch):
-    # pixel-team #149: never the top level of Files.
+def test_a_bot_that_names_no_folder_saves_where_it_was_asked_that_day(client, workspace, db, monkeypatch):
+    # pixel-team #149, #151: never the top level of Files.
     ids, ref, key = _setup_files(client, workspace, db, monkeypatch)
     saved = _call(client, key, "workspace_upload_file", {"reference": ref, "name": "build.log", "text": "ok"})
     assert saved["isError"] is False, saved
-    record = _by_name(db, workspace, f"people/{OWNER}/build.log")
+    from app.services.chat_files import day
+    # Asked in no room: the asker's own folder, else its owner's, for the day.
+    record = _by_name(db, workspace, f"people/{OWNER}/{day()}/build.log")
     assert record is not None and get_file_store().read(record.storage_key) == b"ok"
