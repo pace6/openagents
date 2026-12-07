@@ -4,7 +4,6 @@ from datetime import datetime, timezone
 
 from sqlalchemy import select
 
-from app.business.issues import IssueRejected
 from app.models import Channel, IssueComment, IssueThread
 from app.services.event_store import (
     Channels, ChatKind, EventMatch, EventStore, EventTargetIds, Latest, Order,
@@ -95,22 +94,3 @@ def discussion_entries(db, issue, channels, limit=None):
         for item in discussion:
             item["reply_channel_name"] = replyable.get(origins.get(item.get("source_event_id")))
     return discussion[-limit:] if limit else discussion
-
-
-def select_issue_context(db, workspace, viewer, knowledge_ids, file_ids):
-    from app.models import KnowledgeEntry, FileRecord
-    from app.services.access_model import can_read_knowledge, can_read_file, can_manage, resource_for_file
-    knowledge_ids, file_ids = list(dict.fromkeys(knowledge_ids)), list(dict.fromkeys(file_ids))
-    for kind, ids, model, readable in (("knowledge", knowledge_ids, KnowledgeEntry, can_read_knowledge), ("file", file_ids, FileRecord, can_read_file)):
-        rows = db.execute(select(model).where(model.workspace_id == workspace.id, model.id.in_(ids), model.status == "active")).scalars().all() if ids else []
-        if len(rows) != len(ids) or any(not readable(db, str(workspace.id), viewer, row) for row in rows):
-            raise IssueRejected("missing", f"Selected {kind} is unavailable")
-        if kind == "file":
-            for record in rows:
-                # Issues are workspace-wide. Attaching a file deliberately shares
-                # it with that audience, but requires the right to share it.
-                if record.visibility not in ("public", "workspace", "team"):
-                    if not can_manage(db, viewer, resource_for_file(record), str(workspace.id)):
-                        raise IssueRejected("forbidden", "You cannot share this attachment with the issue")
-                    record.visibility = "public"
-    return knowledge_ids, file_ids

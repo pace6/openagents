@@ -25,7 +25,6 @@ from typing import Optional
 from sqlalchemy import select
 
 from app.database import SessionLocal
-from app.services.workflow_state import cancel_run as cancel_run
 from app.models import (
     Channel,
     ChannelMember,
@@ -45,6 +44,15 @@ logger = logging.getLogger(__name__)
 # Step-instruction messages are posted under this source so the router targets
 # the step's agent (rather than re-running the generic router).
 WORKFLOW_SOURCE = "system:workflow"
+
+
+def bind_workflow_cancellation(cancel):
+    global _cancel_run
+    _cancel_run = cancel
+
+
+def cancel_run(db, workspace_id: str, channel_name: str) -> bool:
+    return _cancel_run(db, workspace_id, channel_name)
 
 
 def _spawn(fn, *args) -> None:

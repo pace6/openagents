@@ -8,24 +8,23 @@ from datetime import datetime, timezone
 from sqlalchemy import BigInteger, bindparam, cast, func, or_, select, update
 
 from app.business.issues import (
-    ACTIVE_STATUSES, CARD_GAP, IssueAuthor, IssueLaneQuery, IssuePage,
+    ACTIVE_STATUSES, CARD_GAP, IssueAuthor, IssueFileFact, IssueKnowledgeFact, IssueLaneQuery, IssuePage,
 )
-from app.infrastructure.postgres.conversations import _scope_state
-from app.models import (
-    ApprovalRequest, Channel, Issue, IssueBoard, IssueComment, IssueThread, NotificationRecord,
-    User, Workspace, WorkspaceMember, WorkspaceMembership,
-)
-from app.services.event_store import (
-    Channels, ChatKind, EventMatch, EventStore, LatestMessage, Service, StartsWith,
-)
-from app.services.issue_discussion import (
-    discussion_entries, issue_participants, link_issue_room, linked_issue_rooms, select_issue_context,
-)
-from app.services.issue_signals import (
+from app.infrastructure.issue_discussion import discussion_entries, issue_participants, link_issue_room, linked_issue_rooms
+from app.infrastructure.issue_signals import (
     append_issue_comment, issue_followers, issue_signal_channel, issue_snippet,
     notify_issue_activity, signal_issue_people,
 )
-from app.services.workflow_state import cancel_run
+from app.infrastructure.postgres.conversations import _scope_state
+from app.infrastructure.workflow_state import cancel_run
+from app.models import (
+    ApprovalRequest, Channel, FileRecord, Issue, IssueBoard, IssueComment, IssueThread, KnowledgeEntry, NotificationRecord,
+    User, Workspace, WorkspaceMember, WorkspaceMembership,
+)
+from app.services.access_model import Principal, can_manage, can_read_file, can_read_knowledge, resource_for_file
+from app.services.event_store import (
+    Channels, ChatKind, EventMatch, EventStore, LatestMessage, Service, StartsWith,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -189,12 +188,11 @@ class PostgresIssues:
                 latest[event.target.removeprefix("channel/")] = {
                     "id": event.id, "author": event.source, "content": (event.payload or {}).get("content", ""),
                 }
-        comments = discussion_entries(db, issue, rooms)
-        approvals = list(db.scalars(select(ApprovalRequest).where(
-            ApprovalRequest.workspace_id == workspace, ApprovalRequest.channel_name.in_(names),
-            ApprovalRequest.kind == "issue_agent_request",
-        )))
-        return latest, comments, approvals, issue_participants(db, issue, rooms)
+        return latest, discussion_entries(db, issue, rooms)
+
+    def participants(self, issue, rooms):
+        db, _ = _db()
+        return issue_participants(db, issue, rooms)
 
     def stored_comments(self, issue, offset, limit):
         db, _ = _db()
@@ -255,10 +253,6 @@ class PostgresIssues:
         member = self.agent(agent)
         return IssueAuthor(f"openagents:{agent}", member.display_name if member and member.display_name else agent)
 
-    def context(self, knowledge_ids, file_ids, viewer):
-        db, workspace = _db()
-        return select_issue_context(db, db.get(Workspace, workspace), viewer, knowledge_ids, file_ids)
-
     def link_room(self, issue, room, *, bot=False):
         db, workspace = _db()
         if bot:
@@ -285,20 +279,70 @@ class PostgresIssues:
             IssueThread.channel_id == room.id, IssueThread.issue_id != issue.id,
         ).limit(1)) is not None
 
-    def retire_room(self, room):
+    def delete(self, issue):
+        db, _ = _db()
+        db.delete(issue)
+
+
+def _reader_principal(reader, workspace):
+    return Principal(reader.kind, reader.email, reader.role, reader.agent_name, reader.owner_email, workspace)
+
+
+class PostgresIssueAttachments:
+    def _facts(self, model, ids, reader, can_read):
         db, workspace = _db()
-        room.status = "deleted"
+        rows = db.scalars(select(model).where(model.workspace_id == workspace, model.id.in_(ids))).all()
+        # The previous check skipped access reads when any selection was unavailable
+        # and stopped reading after the first refusal.
+        check_readability = len(rows) == len(ids) and all(row.status == "active" for row in rows)
+        principal = _reader_principal(reader, workspace)
+        for row in rows:
+            readable = can_read(db, workspace, principal, row) if check_readability else None
+            yield row, row.status == "active", readable
+            if readable is False:
+                check_readability = False
+
+    def knowledge(self, ids, reader):
+        return [IssueKnowledgeFact(row.id, active, readable)
+                for row, active, readable in self._facts(KnowledgeEntry, ids, reader, can_read_knowledge)]
+
+    def files(self, ids, reader):
+        return [IssueFileFact(row, active, readable)
+                for row, active, readable in self._facts(FileRecord, ids, reader, can_read_file)]
+
+    def may_share_file(self, file, reader):
+        db, workspace = _db()
+        return can_manage(db, _reader_principal(reader, workspace), resource_for_file(file), workspace)
+
+    def make_public(self, file):
+        file.visibility = "public"
+
+
+class PostgresIssueBridges:
+    def discussion_approvals(self, rooms):
+        db, workspace = _db()
+        names = {room.name for room in rooms}
+        return list(db.scalars(select(ApprovalRequest).where(
+            ApprovalRequest.workspace_id == workspace, ApprovalRequest.channel_name.in_(names),
+            ApprovalRequest.kind == "issue_agent_request",
+        )))
+
+    def cancel_workflow(self, room):
+        db, workspace = _db()
         cancel_run(db, workspace, room.name)
 
-    def expire_issue_effects(self, issue, rooms, email, now):
+    def expire_approvals(self, rooms, when):
+        db, workspace = _db()
+        names = [room.name for room in rooms]
+        for approval in db.scalars(select(ApprovalRequest).where(
+            ApprovalRequest.workspace_id == workspace, ApprovalRequest.channel_name.in_(names),
+            ApprovalRequest.status == "pending",
+        )):
+            approval.status, approval.resolved_by, approval.resolved_at = "expired", "system", when
+
+    def dismiss_notifications(self, issue, rooms, email):
         db, workspace = _db()
         retired = [room.name for room in rooms]
-        if retired:
-            for approval in db.scalars(select(ApprovalRequest).where(
-                ApprovalRequest.workspace_id == workspace, ApprovalRequest.channel_name.in_(retired),
-                ApprovalRequest.status == "pending",
-            )):
-                approval.status, approval.resolved_by, approval.resolved_at = "expired", "system", now
         for notification in db.scalars(select(NotificationRecord).where(
             NotificationRecord.workspace_id == workspace, NotificationRecord.status == "active",
             or_(NotificationRecord.channel_name.in_([issue_signal_channel(issue.id), *retired]),
@@ -308,11 +352,6 @@ class PostgresIssues:
             notification.status = "dismissed"
         logger.info("issue deleted ws=%s id=%s title=%r by=%s retired=%s",
                     workspace, issue.id, issue.title, email, retired)
-
-    def delete(self, issue):
-        db, _ = _db()
-        db.delete(issue)
-
 
 class PostgresIssueSignals:
     def status_changed(self, issue, author, status):
@@ -327,5 +366,8 @@ class PostgresIssueSignals:
                             f"{author.name} assigned you {issue.title}", issue_snippet(issue.description))
 
     def mentioned(self, issue, author):
+        self.activity(issue, author, issue.description)
+
+    def activity(self, issue, author, content, activity=None):
         db, workspace = _db()
-        notify_issue_activity(db, db.get(Workspace, workspace), issue, author.source, author.name, issue.description)
+        notify_issue_activity(db, db.get(Workspace, workspace), issue, author.source, author.name, content, activity)

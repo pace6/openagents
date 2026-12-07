@@ -1,4 +1,4 @@
-"""Stage existing issue comments and in-app signals in the caller's transaction."""
+"""Storage for issue comments and the caller's in-app notification transaction."""
 
 import re
 from datetime import datetime, timezone

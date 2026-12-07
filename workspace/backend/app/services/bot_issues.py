@@ -31,7 +31,6 @@ from sqlalchemy import select
 
 from app.models import CloudAgentConfig, Issue, Workspace, WorkspaceMember
 
-TEAM_NAME = "Team issues"
 
 TOOLS = [
     {

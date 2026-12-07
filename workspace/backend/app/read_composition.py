@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from functools import partial
 from inspect import iscoroutinefunction
 
-from app.boundary.issues import bind_issues
+from app.boundary.issues import bind_issues, bind_legacy_issue_storage
 from app.boundary.agent_lifecycle import bind_agent_lifecycle
 from app.boundary.room_lifecycle import bind_room_lifecycle
 from app.boundary.conversations import (
@@ -29,6 +29,7 @@ from app.business.room_messages import RoomMessages
 from app.business.room_post_rules import RoomPostRules
 from app.business.task_progress import TaskProgress, TaskProgressPort
 from app.database import SessionLocal
+from app.infrastructure import issue_discussion, issue_signals, workflow_state
 from app.infrastructure.direct_message_effects import DirectPostEffects
 from app.infrastructure.postgres.agent_lifecycle import PostgresAgentLifecycle
 from app.infrastructure.postgres.conversations import _effects as _effects
@@ -38,7 +39,9 @@ from app.infrastructure.postgres.conversations import (
 )
 from app.infrastructure.postgres.direct_messages import PostgresDirectMessageContext
 from app.infrastructure.postgres.deferred_routing import PostgresDeferredRouting
-from app.infrastructure.postgres.issues import PostgresIssueBoards, PostgresIssueSignals, PostgresIssues
+from app.infrastructure.postgres.issues import (
+    PostgresIssueAttachments, PostgresIssueBoards, PostgresIssueBridges, PostgresIssueSignals, PostgresIssues,
+)
 from app.infrastructure.postgres.network_events import PostgresAgentCommands, PostgresNetworkEvents, PostgresPresence
 from app.infrastructure.postgres.owned_changes import PostgresBrowserTabs, PostgresEntries, PostgresFiles
 from app.infrastructure.postgres.room_completion import PostgresRoomCompletion
@@ -47,7 +50,7 @@ from app.infrastructure.postgres.rooms import PostgresRoomAccess, PostgresRooms
 from app.infrastructure.postgres.stop_history import PostgresStopHistory
 from app.infrastructure.postgres.task_progress import PostgresTaskProgress
 from app.infrastructure.room_delivery import RoomDelivery
-from app.services import room_completion, thread_agent_requests
+from app.services import room_completion, thread_agent_requests, workflow
 from app.services.event_delivery import notify_hosted_reply, notify_posted_people, publish_event_snapshot
 from app.services.message_staging import bind_message_writes
 from app.boundary.owned_change_recording import bind_owned_change_recording
@@ -111,7 +114,11 @@ def bind_read_ports():
             schedule_effects(effect)
 
     work = PostgresUnitOfWork(schedule_effects)
-    bind_issues(IssueOperations(work, PostgresIssues(), PostgresIssueBoards(), PostgresIssueSignals()), open_read_scope)
+    rooms, room_access = PostgresRooms(), PostgresRoomAccess()
+    bind_issues(IssueOperations(work, PostgresIssues(), PostgresIssueBoards(), PostgresIssueSignals(),
+                                PostgresIssueAttachments(), rooms, PostgresIssueBridges()), open_read_scope)
+    bind_legacy_issue_storage(issue_discussion, issue_signals)
+    workflow.bind_workflow_cancellation(workflow_state.cancel_run)
     bind_owned_change_recording(
         FileChanges(work, PostgresFiles()),
         EntryChanges(work, PostgresEntries()),
@@ -119,7 +126,6 @@ def bind_read_ports():
         open_read_scope,
     )
     lifecycle = PostgresAgentLifecycle()
-    rooms, room_access = PostgresRooms(), PostgresRoomAccess()
     bind_agent_lifecycle(AgentLifecycle(work, lifecycle, rooms), open_read_scope)
     bind_room_lifecycle(RoomLifecycle(work, rooms, room_access, room_access, room_access), open_read_scope)
     commands = PostgresAgentCommands(work)

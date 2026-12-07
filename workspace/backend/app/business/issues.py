@@ -5,9 +5,10 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
-from typing import ContextManager, Literal, Protocol
+from typing import Literal, Protocol
 
 from app.business.conversations import UnitOfWork
+from app.business.rooms import Room, Rooms
 
 TEAM_BOARD = "team"
 TEAM_NAME = "Team issues"
@@ -34,6 +35,34 @@ class IssueViewer:
 class IssueAuthor:
     source: str
     name: str
+
+
+@dataclass(frozen=True)
+class IssueAttachmentReader:
+    kind: Literal["human", "agent", "machine"]
+    email: str | None = None
+    role: str | None = None
+    agent_name: str | None = None
+    owner_email: str | None = None
+
+
+@dataclass(frozen=True)
+class IssueKnowledgeFact:
+    id: str
+    active: bool
+    readable: bool | None
+
+
+class IssueFile(Protocol):
+    id: str
+    visibility: str
+
+
+@dataclass(frozen=True)
+class IssueFileFact:
+    file: IssueFile
+    active: bool
+    readable: bool | None
 
 
 @dataclass(frozen=True)
@@ -167,6 +196,7 @@ class Issues(Protocol):
     def list_details(self, issue_ids): ...
     def linked_rooms(self, issue): ...
     def discussion(self, issue, rooms): ...
+    def participants(self, issue, rooms): ...
     def stored_comments(self, issue, offset, limit): ...
     def board_cards(self, board_id: str): ...
     def lane_ranks(self, issue, status: str): ...
@@ -174,21 +204,33 @@ class Issues(Protocol):
     def participant(self, email: str) -> PersonRecord | None: ...
     def agent(self, name: str) -> AgentRecord | None: ...
     def agent_author(self, agent: str) -> IssueAuthor: ...
-    def context(self, knowledge_ids, file_ids, viewer) -> tuple[list[str], list[str]]: ...
     def link_room(self, issue, room: str, *, bot: bool = False) -> None: ...
     def append_comment(self, issue, author: IssueAuthor, text: str, kind: str) -> None: ...
     def save(self, issue) -> None: ...
     def room_is_shared(self, issue, room) -> bool: ...
-    def retire_room(self, room) -> None: ...
-    def expire_issue_effects(self, issue, rooms, email: str, now: datetime) -> None: ...
     def touch(self, issue) -> None: ...
     def delete(self, issue) -> None: ...
+
+
+class IssueAttachments(Protocol):
+    def knowledge(self, ids: list[str], reader: IssueAttachmentReader) -> list[IssueKnowledgeFact]: ...
+    def files(self, ids: list[str], reader: IssueAttachmentReader) -> list[IssueFileFact]: ...
+    def may_share_file(self, file: IssueFile, reader: IssueAttachmentReader) -> bool: ...
+    def make_public(self, file: IssueFile) -> None: ...
+
+
+class IssueBridges(Protocol):
+    def discussion_approvals(self, rooms: list[Room]): ...
+    def cancel_workflow(self, room: Room) -> None: ...
+    def expire_approvals(self, rooms: list[Room], when: datetime) -> None: ...
+    def dismiss_notifications(self, issue: IssueRecord, rooms: list[Room], email: str) -> None: ...
 
 
 class IssueSignals(Protocol):
     def status_changed(self, issue, author: IssueAuthor, status: str) -> None: ...
     def assigned(self, issue, author: IssueAuthor) -> None: ...
     def mentioned(self, issue, author: IssueAuthor) -> None: ...
+    def activity(self, issue, author: IssueAuthor, content: str, activity: str | None = None) -> None: ...
 
 
 class IssuesPort(Protocol):
@@ -205,15 +247,16 @@ class IssuesPort(Protocol):
     def list_labels(self) -> list[str]: ...
     def create_board(self, viewer: IssueViewer, name: str): ...
     def rename_board(self, viewer: IssueViewer, board_id: str, name: str): ...
-    def lock_board_for_delete(self, board_id: str) -> ContextManager[None]: ...
     def delete_board(self, viewer: IssueViewer, board_id: str) -> int: ...
-    def open_issue(self, author: IssueAuthor, draft: IssueDraft, viewer): ...
-    def edit_issue(self, key: str, *, destination: str | None = None) -> ContextManager[IssueRecord]: ...
-    def update_issue(self, issue, author: IssueAuthor, actor: IssueViewer, change: IssueChange, viewer): ...
-    def reorder_issue(self, key: str, move: CardMove) -> ContextManager[IssueRecord]: ...
-    def move_card(self, issue, author: IssueAuthor, move: CardMove): ...
-    def prepare_delete_issue(self, key: str) -> ContextManager[IssueRecord]: ...
-    def delete_issue(self, issue, viewer: IssueViewer) -> None: ...
+    def open_issue(self, author: IssueAuthor, draft: IssueDraft, reader: IssueAttachmentReader): ...
+    def update_issue(self, key: str, author: IssueAuthor | None, actor: IssueViewer, change: IssueChange,
+                     reader: IssueAttachmentReader | None): ...
+    def move_card(self, key: str, author: IssueAuthor | None, move: CardMove): ...
+    def delete_issue(self, key: str, viewer: IssueViewer) -> None: ...
+    def stage_attachments(self, knowledge_ids: list[str], file_ids: list[str],
+                          reader: IssueAttachmentReader) -> tuple[list[str], list[str]]: ...
+    def stage_activity(self, issue: IssueRecord, author: IssueAuthor, content: str,
+                       activity: str | None = None) -> None: ...
     def bot_open_issue(self, agent: str, asker: str, draft: BotIssueDraft) -> BotIssueOpened: ...
     def bot_update_issue(self, agent: str, asker: str, number: int | str | None, change: BotIssueChange) -> BotIssueUpdated: ...
 
@@ -294,11 +337,15 @@ def issue_rank(left: int | None, right: int | None) -> int:
 
 
 class IssueOperations:
-    def __init__(self, work: UnitOfWork, issues: Issues, boards: Boards, signals: IssueSignals):
+    def __init__(self, work: UnitOfWork, issues: Issues, boards: Boards, signals: IssueSignals,
+                 attachments: IssueAttachments, rooms: Rooms, bridges: IssueBridges):
         self.work = work
         self.issues = issues
         self.boards = boards
         self.signals = signals
+        self.attachments = attachments
+        self.rooms = rooms
+        self.bridges = bridges
 
     @contextmanager
     def _transaction(self):
@@ -350,7 +397,9 @@ class IssueOperations:
         return issue, self.issues.linked_rooms(issue)
 
     def discussion(self, issue, rooms):
-        return self.issues.discussion(issue, rooms)
+        latest, comments = self.issues.discussion(issue, rooms)
+        approvals = self.bridges.discussion_approvals(rooms)
+        return latest, comments, approvals, self.issues.participants(issue, rooms)
 
     def stored_comments(self, issue, offset, limit):
         return self.issues.stored_comments(issue, offset, limit)
@@ -400,22 +449,18 @@ class IssueOperations:
             self._commit()
             return board
 
-    @contextmanager
-    def lock_board_for_delete(self, board_id):
+    def delete_board(self, viewer, board_id):
         with self._transaction():
             self.boards.lock_order(board_id)
-            yield
-
-    def delete_board(self, viewer, board_id):
-        board = self._board(board_id, lock=True)
-        self._require_board_manager(viewer, board)
-        cards = list(self.issues.board_cards(board.id))
-        for issue in cards:
-            place_issue_on_board(issue, None)
-            self.issues.save(issue)
-        self.boards.delete(board)
-        self._commit()
-        return len(cards)
+            board = self._board(board_id, lock=True)
+            self._require_board_manager(viewer, board)
+            cards = list(self.issues.board_cards(board.id))
+            for issue in cards:
+                place_issue_on_board(issue, None)
+                self.issues.save(issue)
+            self.boards.delete(board)
+            self._commit()
+            return len(cards)
 
     def _assignee(self, assignee):
         if not assignee:
@@ -428,10 +473,30 @@ class IssueOperations:
             raise IssueRejected("invalid", "Choose a workspace member")
         return f"human:{member.email.lower()}", member.display_name or identifier
 
-    def open_issue(self, author, draft, viewer):
+    def stage_attachments(self, knowledge_ids, file_ids, reader):
+        knowledge_ids, file_ids = list(dict.fromkeys(knowledge_ids)), list(dict.fromkeys(file_ids))
+        if knowledge_ids:
+            knowledge = self.attachments.knowledge(knowledge_ids, reader)
+            if len(knowledge) != len(knowledge_ids) or any(not fact.active or not fact.readable for fact in knowledge):
+                raise IssueRejected("missing", "Selected knowledge is unavailable")
+        if file_ids:
+            files = self.attachments.files(file_ids, reader)
+            if len(files) != len(file_ids) or any(not fact.active or not fact.readable for fact in files):
+                raise IssueRejected("missing", "Selected file is unavailable")
+            for fact in files:
+                if fact.file.visibility not in ("public", "workspace", "team"):
+                    if not self.attachments.may_share_file(fact.file, reader):
+                        raise IssueRejected("forbidden", "You cannot share this attachment with the issue")
+                    self.attachments.make_public(fact.file)
+        return knowledge_ids, file_ids
+
+    def stage_activity(self, issue, author, content, activity=None):
+        self.signals.activity(issue, author, content, activity)
+
+    def open_issue(self, author, draft, reader):
         with self._transaction():
             assignee, name = self._assignee(draft.assignee)
-            knowledge, files = self.issues.context(draft.knowledge_ids, draft.file_ids, viewer)
+            knowledge, files = self.stage_attachments(draft.knowledge_ids, draft.file_ids, reader)
             number = (self.issues.highest_number() or 0) + 1
             issue = self.issues.create(
                 number, author, IssueDraft(draft.title, draft.description.strip(), self._board_id(draft.board), assignee,
@@ -447,14 +512,15 @@ class IssueOperations:
             self._commit()
             return issue
 
-    @contextmanager
-    def edit_issue(self, key, *, destination=None):
-        """Hold the same transaction while Boundary resolves the write identity."""
-        with self._transaction():
-            self.issues.share_workspace_key()
-            if destination is not None:
-                self.boards.lock_order(destination)
-            yield self._issue(key, lock=True)
+    def _lock_issue_for_ordered_write(self, key, destination):
+        self.issues.share_workspace_key()
+        if destination is not None:
+            self.boards.lock_order(destination)
+        return self._issue(key, lock=True)
+
+    def _require_author(self, author):
+        if author is None:
+            raise IssueRejected("invalid", "Source must identify a human or agent")
 
     def _assign(self, issue, author, assignee, name):
         if assignee:
@@ -476,7 +542,17 @@ class IssueOperations:
             self.signals.status_changed(issue, author, status)
             set_issue_status(issue, status)
 
-    def update_issue(self, issue, author, actor, change, viewer):
+    def update_issue(self, key, author, actor, change, reader):
+        with self._transaction():
+            destination = (change.board_id or TEAM_BOARD) if "board_id" in change.fields else None
+            issue = self._lock_issue_for_ordered_write(key, destination)
+            self._require_author(author)
+            self._apply_issue_change(issue, author, actor, change, reader)
+            self.issues.save(issue)
+            self._commit()
+            return issue
+
+    def _apply_issue_change(self, issue, author, actor, change, reader):
         if "due_date" in change.fields:
             if not actor.email or (not actor.admin and f"human:{actor.email}".lower() != issue.created_by.lower()):
                 raise IssueRejected("forbidden", "Only the person who opened this issue or a workspace admin can change its due date")
@@ -494,7 +570,7 @@ class IssueOperations:
                 raise IssueRejected("forbidden", "You do not have permission to reassign this issue")
             self._assign(issue, author, *self._assignee(change.assignee))
         if change.knowledge_ids is not None or change.file_ids is not None:
-            knowledge, files = self.issues.context(change.knowledge_ids or [], change.file_ids or [], viewer)
+            knowledge, files = self.stage_attachments(change.knowledge_ids or [], change.file_ids or [], reader)
             if change.knowledge_ids is not None:
                 issue.knowledge_ids = knowledge
             if change.file_ids is not None:
@@ -513,18 +589,19 @@ class IssueOperations:
             issue.description = change.description.strip()
         if change.status is not None:
             self._change_status(issue, author, change.status)
-        self.issues.save(issue)
-        self._commit()
-        return issue
 
-    @contextmanager
-    def reorder_issue(self, key, move):
-        with self.edit_issue(key, destination=move.board) as issue:
+    def move_card(self, key, author, move):
+        with self._transaction():
+            issue = self._lock_issue_for_ordered_write(key, move.board)
             if (issue.board_id or TEAM_BOARD) != move.board:
                 raise IssueRejected("conflict", "The issue has moved to another board")
-            yield issue
+            self._require_author(author)
+            self._place_card(issue, author, move)
+            self.issues.save(issue)
+            self._commit()
+            return issue
 
-    def move_card(self, issue, author, move):
+    def _place_card(self, issue, author, move):
         column = self.issues.lane_ranks(issue, move.status)
         index = len(column) if move.before is None else next((i for i, (key, _) in enumerate(column) if key == move.before), -1)
         if index < 0:
@@ -536,30 +613,27 @@ class IssueOperations:
             left, right = index * CARD_GAP, (index + 1) * CARD_GAP
         self._change_status(issue, author, move.status)
         issue.kanban_position = issue_rank(left, right)
-        self.issues.save(issue)
-        self._commit()
-        return issue
 
-    @contextmanager
-    def prepare_delete_issue(self, key):
+    def delete_issue(self, key, viewer):
         with self._transaction():
-            yield self._issue(key, lock=True)
+            issue = self._issue(key, lock=True)
+            if not may_delete_issue(viewer, issue):
+                raise IssueRejected("forbidden", "Only the person who opened this issue or a workspace admin can delete it")
+            now = datetime.now(timezone.utc)
+            retired = []
+            for room in self.issues.linked_rooms(issue):
+                if room.name.startswith("issue-work-") and not self.issues.room_is_shared(issue, room):
+                    self.rooms.retire(room)
+                    self.bridges.cancel_workflow(room)
+                    retired.append(room)
+            if retired:
+                self.bridges.expire_approvals(retired, now)
+            self.bridges.dismiss_notifications(issue, retired, viewer.email)
+            self.issues.delete(issue)
+            self._commit()
 
-    def delete_issue(self, issue, viewer):
-        if not may_delete_issue(viewer, issue):
-            raise IssueRejected("forbidden", "Only the person who opened this issue or a workspace admin can delete it")
-        now = datetime.now(timezone.utc)
-        retired = []
-        for room in self.issues.linked_rooms(issue):
-            if room.name.startswith("issue-work-") and not self.issues.room_is_shared(issue, room):
-                self.issues.retire_room(room)
-                retired.append(room)
-        self.issues.expire_issue_effects(issue, retired, viewer.email, now)
-        self.issues.delete(issue)
-        self._commit()
 
-
-    def _bot_assignee(self, wanted, asker):
+    def _bot_assignee(self, wanted, asker, alternative):
         email = asker.removeprefix("human:") if wanted.casefold() == "asker" and asker.startswith("human:") else wanted.removeprefix("human:")
         try:
             if "@" in email:
@@ -568,7 +642,7 @@ class IssueOperations:
             pass
         raise IssueRejected(
             "invalid",
-            f'"{wanted}" is not a person of this team. Use "asker", a team member\'s email, or leave assignee out.',
+            f'"{wanted}" is not a person of this team. Use "asker", a team member\'s email, or {alternative}.',
         )
 
     def _bot_board(self, name):
@@ -584,7 +658,7 @@ class IssueOperations:
             raise IssueRejected("invalid", "An issue needs a title.")
         with self._transaction():
             author = self.issues.agent_author(agent)
-            assignee, name = self._bot_assignee(draft.assignee, asker) if draft.assignee else (None, None)
+            assignee, name = self._bot_assignee(draft.assignee, asker, "leave assignee out") if draft.assignee else (None, None)
             board_id, board_name, made = None, TEAM_NAME, False
             if draft.board and draft.board.casefold() not in (TEAM_NAME.casefold(), TEAM_BOARD):
                 board = self._bot_board(draft.board)
@@ -644,7 +718,7 @@ class IssueOperations:
                 if not allowed & {(issue.created_by or "").lower(), (issue.assignee or "").lower()}:
                     raise IssueRejected("forbidden", f"Only whoever opened #{number} or has it now may give it to someone else.")
                 if change.assignee.casefold() != "none":
-                    assignee, name = self._bot_assignee(change.assignee, asker)
+                    assignee, name = self._bot_assignee(change.assignee, asker, '"none"')
             if change.board:
                 if create:
                     self.boards.create(board_label, self._bot_board_creator(agent, author), board_id=board_id)

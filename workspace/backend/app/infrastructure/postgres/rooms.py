@@ -30,6 +30,9 @@ class PostgresRooms:
         store.db.flush()
         return room
 
+    def retire(self, room):
+        room.status = "deleted"
+
     def agent_names(self, room):
         db = _scope_state.get().store.db
         return list(db.scalars(select(ChannelMember.agent_name).where(

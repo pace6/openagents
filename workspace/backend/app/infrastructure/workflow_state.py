@@ -1,4 +1,4 @@
-"""State changes for workflow callers that do not run the workflow."""
+"""Storage for workflow state changes made by its callers."""
 
 from sqlalchemy import select
 

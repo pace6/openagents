@@ -17,22 +17,16 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.access import resolve_current_user, role_at_least, verify_workspace_access
+from app.access import resolve_current_user, verify_workspace_access
 from app.database import get_db
-from app.boundary.issues import http_issues, issue_viewer
+from app.boundary.issues import (
+    http_issues, issue_attachment_reader, issue_viewer, legacy_issue_discussion, legacy_issue_signals,
+)
 from app.business.issues import (
     TEAM_BOARD, TEAM_NAME, CardMove, IssueAuthor, IssueChange, IssueDraft, IssueFilter,
-    IssueLaneQuery, IssueListQuery, IssueRejected, IssueViewer, may_delete_issue, may_manage_board, normalized_board_name,
+    IssueLaneQuery, IssueListQuery, IssueViewer, may_delete_issue, may_manage_board, normalized_board_name,
 )
-from app.services.issue_discussion import (
-    comment_data as _comment, discussion_entries as _discussion_entries, issue_participants as _participants,
-    issue_time as _iso, link_issue_room as _link_thread, linked_issue_rooms as _linked_channels, select_issue_context,
-)
-from app.services.issue_signals import (
-    append_issue_comment as _add_comment, issue_followers as _issue_people, issue_snippet as _snippet_of,
-    notify_issue_activity as _notify_issue_activity, signal_issue_people as _signal_people,
-)
-from app.models import Channel, Issue, IssueComment, IssueThread, IssueAgentSharing, WorkspaceMember, WorkspaceMembership, User
+from app.models import Channel, Issue, IssueComment, IssueAgentSharing, WorkspaceMember, WorkspaceMembership, User
 from app.response import success_response
 from app.services.message_staging import try_stage_message_blocking
 from app.boundary.room_lifecycle import stage_trusted_room
@@ -169,25 +163,55 @@ def _issue(db, workspace, issue_id, lock=False):
     return issue
 
 
-def _actor(db, authorization, source, source_name=None):
+def _issue_author(db, authorization, source, source_name=None):
     # A verified human identity wins over client-provided attribution. Machine
     # tokens remain trusted, as elsewhere in the workspace API.
     user = resolve_current_user(db, authorization)
     if user:
-        return f"human:{user.email}", getattr(user, "display_name", None) or user.email
+        return IssueAuthor(f"human:{user.email}", getattr(user, "display_name", None) or user.email)
     if (
         not source.startswith(("human:", "openagents:"))
         or not source.split(":", 1)[1].strip()
     ):
+        return None
+    return IssueAuthor(source, (source_name or "").strip() or source.split(":", 1)[1])
+
+
+def _actor(db, authorization, source, source_name=None):
+    author = _issue_author(db, authorization, source, source_name)
+    if author is None:
         raise HTTPException(422, "Source must identify a human or agent")
-    return source, (source_name or "").strip() or source.split(":", 1)[1]
+    return author.source, author.name
 
 
 def _validate_context(db, workspace, viewer, knowledge_ids, file_ids):
-    try:
-        return select_issue_context(db, workspace, viewer, knowledge_ids, file_ids)
-    except IssueRejected as exc:
-        raise HTTPException(404 if exc.reason == "missing" else 403, str(exc)) from exc
+    with http_issues(db, workspace.id) as operations:
+        return operations.stage_attachments(knowledge_ids, file_ids, issue_attachment_reader(viewer))
+
+
+def _comment(comment):
+    return legacy_issue_discussion().comment_data(comment)
+
+
+def _iso(value):
+    return legacy_issue_discussion().issue_time(value)
+
+
+def _linked_channels(db, issue):
+    return legacy_issue_discussion().linked_issue_rooms(db, issue)
+
+
+def _participants(db, issue, channels):
+    return legacy_issue_discussion().issue_participants(db, issue, channels)
+
+
+def _add_comment(db, issue, author, content, kind="comment", source_event_id=None, author_name=None):
+    return legacy_issue_signals().append_issue_comment(db, issue, author, content, kind, source_event_id, author_name)
+
+
+def _notify_issue_activity(db, workspace, issue, actor, actor_name, content, activity=None):
+    with http_issues(db, workspace.id) as operations:
+        operations.stage_activity(issue, IssueAuthor(actor, actor_name), content, activity)
 
 
 def _context_metadata(db, workspace, viewer, issue):
@@ -366,7 +390,7 @@ def create_issue(
     draft = IssueDraft(body.title, body.description, body.board_id, body.assignee,
                        tuple(body.knowledge_ids), tuple(body.file_ids), str(channel.id) if channel else None)
     with http_issues(db, workspace.id) as operations:
-        issue = operations.open_issue(IssueAuthor(actor, actor_name), draft, viewer)
+        issue = operations.open_issue(IssueAuthor(actor, actor_name), draft, issue_attachment_reader(viewer))
     return success_response(_serialize(issue))
 
 
@@ -446,9 +470,9 @@ def delete_issue_board(
 ):
     """Delete a board. Its issues are kept and move to Team issues."""
     workspace = _access(network, db, x_workspace_token, authorization, write=True)
-    with http_issues(db, workspace.id) as operations, operations.lock_board_for_delete(board_id):
-        viewer = _viewer(db, workspace, x_workspace_token, authorization)
-        moved = operations.delete_board(issue_viewer(viewer), board_id)
+    viewer = issue_viewer(_viewer(db, workspace, x_workspace_token, authorization))
+    with http_issues(db, workspace.id) as operations:
+        moved = operations.delete_board(viewer, board_id)
     return success_response({"id": board_id, "deleted": True, "moved_issues": moved})
 
 
@@ -506,19 +530,19 @@ def update_issue(
 ):
     workspace = _access(network, db, x_workspace_token, authorization, write=True)
     fields = frozenset(body.model_fields_set)
-    destination = (body.board_id or TEAM_BOARD) if "board_id" in fields else None
     change = IssueChange(fields, **body.model_dump(exclude={"source", "source_name"}))
-    with http_issues(db, workspace.id) as operations, operations.edit_issue(issue_id, destination=destination) as issue:
-        source, name = _actor(db, authorization, body.source, body.source_name)
+    author = _issue_author(db, authorization, body.source, body.source_name)
+    actor, reader = IssueViewer(), None
+    if author is not None:
         admin = False
         if fields & {"due_date", "assignee"}:
             admin = issue_viewer(_viewer(db, workspace, x_workspace_token, authorization)).admin
         user = resolve_current_user(db, authorization) if "due_date" in fields else None
-        viewer = _viewer(db, workspace, x_workspace_token, authorization) if (
-            body.knowledge_ids is not None or body.file_ids is not None
-        ) else None
-        result = operations.update_issue(issue, IssueAuthor(source, name), IssueViewer(user.email if user else None, admin),
-                                         change, viewer)
+        actor = IssueViewer(user.email if user else None, admin)
+        if body.knowledge_ids is not None or body.file_ids is not None:
+            reader = issue_attachment_reader(_viewer(db, workspace, x_workspace_token, authorization))
+    with http_issues(db, workspace.id) as operations:
+        result = operations.update_issue(issue_id, author, actor, change, reader)
     return success_response(_serialize(result))
 
 
@@ -527,9 +551,9 @@ def move_card(issue_id: str, body: MoveCardRequest, network: str, db: Session = 
               x_workspace_token: Optional[str] = Header(None), authorization: Optional[str] = Header(None)):
     workspace = _access(network, db, x_workspace_token, authorization, write=True)
     move = CardMove(body.board, body.status, body.before)
-    with http_issues(db, workspace.id) as operations, operations.reorder_issue(issue_id, move) as issue:
-        source, name = _actor(db, authorization, body.source, body.source_name)
-        result = operations.move_card(issue, IssueAuthor(source, name), move)
+    author = _issue_author(db, authorization, body.source, body.source_name)
+    with http_issues(db, workspace.id) as operations:
+        result = operations.move_card(issue_id, author, move)
     return success_response(_serialize(result))
 
 
@@ -547,9 +571,9 @@ def delete_issue(
     keep their cards and just lose the link.
     """
     workspace = _access(network, db, x_workspace_token, authorization, write=True)
-    with http_issues(db, workspace.id) as operations, operations.prepare_delete_issue(issue_id) as issue:
-        viewer = _viewer(db, workspace, x_workspace_token, authorization)
-        operations.delete_issue(issue, issue_viewer(viewer))
+    viewer = issue_viewer(_viewer(db, workspace, x_workspace_token, authorization))
+    with http_issues(db, workspace.id) as operations:
+        operations.delete_issue(issue_id, viewer)
     return success_response({"id": issue_id, "deleted": True})
 
 
@@ -658,8 +682,9 @@ def add_comment(
     if kind == "comment" and actor.startswith("human:"):
         _notify_issue_activity(db, workspace, issue, actor, actor_name, body.content, "commented on")
     elif kind == "result":
-        _signal_people(db, workspace, issue, sharer, _issue_people(issue), "issue",
-                       f"{actor_name} shared a result in {issue.title}", _snippet_of(content))
+        signals = legacy_issue_signals()
+        signals.signal_issue_people(db, workspace, issue, sharer, signals.issue_followers(issue), "issue",
+                                   f"{actor_name} shared a result in {issue.title}", signals.issue_snippet(content))
     try:
         db.commit()
     except IntegrityError:
@@ -715,7 +740,7 @@ def link_thread(
     workspace = _access(network, db, x_workspace_token, authorization, write=True)
     issue = _issue(db, workspace, issue_id, lock=True)
     viewer = _viewer(db, workspace, x_workspace_token, authorization)
-    _link_thread(db, issue, _visible_channel(db, workspace, viewer, body.channel_name))
+    legacy_issue_discussion().link_issue_room(db, issue, _visible_channel(db, workspace, viewer, body.channel_name))
     db.commit()
     return success_response({"linked": True})
 
@@ -757,7 +782,7 @@ def _start_issue_work(db, workspace, issue, actor, actor_name, agents, instructi
     from app.services.access_model import resource_for_channel
     channels = [channel for channel in _linked_channels(db, issue)
                 if not channel.service_id and resource_for_channel(channel).visibility == "public"]
-    comments = _discussion_entries(db, issue, channels, limit=20)
+    comments = legacy_issue_discussion().discussion_entries(db, issue, channels, limit=20)
     discussion = "\n\n".join(
         f"{comment['author_name'] or comment['author']} ({comment['author']}): "
         f"{comment['content'][:4000]}{' [truncated]' if len(comment['content']) > 4000 else ''}"
@@ -773,7 +798,7 @@ def _start_issue_work(db, workspace, issue, actor, actor_name, agents, instructi
         raise HTTPException(502, "Could not create the agent thread")
     db.commit()
     channel = _channel(db, workspace, name)
-    _link_thread(db, issue, channel)
+    legacy_issue_discussion().link_issue_room(db, issue, channel)
     db.commit()
     from types import SimpleNamespace
     from app.routers.tasks import _context_block, _task_attachments
@@ -829,7 +854,8 @@ def add_participants(
     workspace = _access(network, db, x_workspace_token, authorization, write=True)
     issue = _issue(db, workspace, issue_id, lock=True)
     participants = {p["source"]: p for p in (issue.participants or [])}
-    already = _issue_people(issue)
+    signals = legacy_issue_signals()
+    already = signals.issue_followers(issue)
     # Validate the entire selection before changing the saved roster. Adding
     # an agent here is passive: only the explicit start-work endpoint routes it.
     for person in body.participants:
@@ -858,8 +884,8 @@ def add_participants(
     user = resolve_current_user(db, authorization)
     actor = f"human:{user.email}" if user else "human:user"
     actor_name = (user.display_name or user.email) if user else "Someone"
-    _signal_people(db, workspace, issue, actor, _issue_people(issue) - already, "issue",
-                   f"{actor_name} added you to {issue.title}", _snippet_of(issue.description))
+    signals.signal_issue_people(db, workspace, issue, actor, signals.issue_followers(issue) - already, "issue",
+                               f"{actor_name} added you to {issue.title}", signals.issue_snippet(issue.description))
     db.commit()
     return success_response({"participants": issue.participants})
 
