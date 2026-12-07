@@ -21,12 +21,12 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.boundary.room_lifecycle import stage_trusted_room
 from app.database import get_db
 from app.models import Channel, KanbanTask, Workflow, Workspace, WorkspaceMember
 from app.response import ResponseCode, json_response, success_response
 from app.services.message_staging import try_stage_message_blocking
 from app.routers.network import (
-    _emit_event_blocking,
     _resolve_workspace,
     _verify_workspace_access,
 )
@@ -559,18 +559,11 @@ def _run_workflow_task(db, workspace, task, human_source: str, token: Optional[s
             a = (step.get("assignee") or {})
             if a.get("kind") == "agent" and a.get("agent") and a["agent"] not in agents:
                 agents.append(a["agent"])
-        create_evt = Event(
-            type="network.channel.create",
-            source=human_source,
-            target="core",
-            payload={
-                "name": channel_name,
-                "title": task.title,
-                "participants": agents or ["__no_response__"],
-            },
-            metadata={},
-        )
-        _emit_event_blocking(create_evt, workspace, db, token=token)
+        created = stage_trusted_room(db, workspace, token=token, source=human_source, creation={
+            "name": channel_name, "title": task.title, "participants": agents or ["__no_response__"],
+        })
+        if created is not None:
+            db.commit()
 
     task.channel_name = channel_name
     _link_issue_work(db, workspace, task)
@@ -675,19 +668,11 @@ def assign_task(
         )
     ).scalar_one_or_none()
     if existing_channel is None:
-        create_evt = Event(
-            type="network.channel.create",
-            source=human_source,
-            target="core",
-            payload={
-                "name": channel_name,
-                "title": task.title,
-                "master": agent,
-                "participants": [agent],
-            },
-            metadata={},
-        )
-        _emit_event_blocking(create_evt, workspace, db, token=x_workspace_token)
+        created = stage_trusted_room(db, workspace, token=x_workspace_token, source=human_source, creation={
+            "name": channel_name, "title": task.title, "master": agent, "participants": [agent],
+        })
+        if created is not None:
+            db.commit()
     else:
         # Reassignment — point the existing channel at the new agent.
         existing_channel.master_agent = agent

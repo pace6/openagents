@@ -11,7 +11,7 @@ from app.models import AgentService, Channel, WorkspaceMember, WorkspaceMembersh
 from app.response import success_response
 from app.routers.sharing import _load, _person_only, _after_message_hooks
 from app.services.message_staging import try_stage_message_blocking
-from app.routers.network import _emit_event_blocking
+from app.boundary.room_lifecycle import stage_trusted_room
 from app.services.access_model import can_use_service, service_resource
 from openagents.core.onm_events import Event
 
@@ -106,12 +106,13 @@ def start_service_request(sid: str, body: RequestInput, network: str, background
         raise HTTPException(422, "Request is required")
     name, email = f"service-{uuid.uuid4().hex[:12]}", ctx.viewer.email
     source = f"human:{email}"
-    created = _emit_event_blocking(Event(type="network.channel.create", source=source, target="core",
-        payload={"name": name, "title": service.name, "visibility": "private", "owner_email": email,
-                 "creator_email": email, "human_participants": [email], "participants": [service.agent_name], "director_email": email},
-        metadata={"sender_email": email}), ctx.workspace, db, token=ctx.workspace.password_hash)
+    created = stage_trusted_room(db, ctx.workspace, token=ctx.workspace.password_hash, source=source, creation={
+        "name": name, "title": service.name, "visibility": "private", "owner_email": email,
+        "creator_email": email, "human_participants": [email], "participants": [service.agent_name], "director_email": email,
+    }, metadata={"sender_email": email})
     if created is None:
         raise HTTPException(502, "Could not create the request")
+    db.commit()
     channel = db.execute(select(Channel).where(Channel.workspace_id == ctx.wid, Channel.name == name)).scalar_one()
     channel.service_id = service.id
     db.commit()

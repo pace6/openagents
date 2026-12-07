@@ -8,6 +8,7 @@ from functools import partial
 from inspect import iscoroutinefunction
 
 from app.boundary.agent_lifecycle import bind_agent_lifecycle
+from app.boundary.room_lifecycle import bind_room_lifecycle
 from app.boundary.conversations import (
     bind_conversation_reads, bind_deferred_routing, bind_direct_messages,
     bind_message_staging, bind_room_follow_ups, bind_room_messages, classify_task_post,
@@ -20,6 +21,7 @@ from app.business.deferred_routing import RouteDeferred
 from app.business.direct_messages import DirectMessages
 from app.business.network_events import RoomAgentWork, WorkspaceEvents
 from app.business.room_completion import RoomCompletion, RoomCompletionPort
+from app.business.room_lifecycle import RoomLifecycle
 from app.business.room_messages import RoomMessages
 from app.business.room_post_rules import RoomPostRules
 from app.business.task_progress import TaskProgress, TaskProgressPort
@@ -36,7 +38,7 @@ from app.infrastructure.postgres.deferred_routing import PostgresDeferredRouting
 from app.infrastructure.postgres.network_events import PostgresAgentCommands, PostgresNetworkEvents
 from app.infrastructure.postgres.room_completion import PostgresRoomCompletion
 from app.infrastructure.postgres.room_messages import PostgresRoomPosting, open_room_post_scope
-from app.infrastructure.postgres.rooms import PostgresRooms
+from app.infrastructure.postgres.rooms import PostgresRoomAccess, PostgresRooms
 from app.infrastructure.postgres.task_progress import PostgresTaskProgress
 from app.infrastructure.room_delivery import RoomDelivery
 from app.services import completion_routing
@@ -103,10 +105,9 @@ def bind_read_ports():
 
     work = PostgresUnitOfWork(schedule_effects)
     lifecycle = PostgresAgentLifecycle()
-    bind_agent_lifecycle(
-        AgentLifecycle(work, lifecycle, PostgresRooms()),
-        open_read_scope,
-    )
+    rooms, room_access = PostgresRooms(), PostgresRoomAccess()
+    bind_agent_lifecycle(AgentLifecycle(work, lifecycle, rooms), open_read_scope)
+    bind_room_lifecycle(RoomLifecycle(work, rooms, room_access, room_access, room_access), open_read_scope)
     commands = PostgresAgentCommands(work)
     network_events.bind_network_events(
         WorkspaceEvents(work, PostgresNetworkEvents(), commands),

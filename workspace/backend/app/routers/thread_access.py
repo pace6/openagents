@@ -24,14 +24,14 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models import Channel, ChannelHumanMember
 from app.response import ResponseCode, json_response, success_response
-from app.routers.network import _emit_event_blocking
+from app.boundary.room_lifecycle import transfer_room
+from app.business.room_lifecycle import RoomLifecycleRejected
 from app.routers.sharing import (
     _Ctx,
     _actor_name,
     _actor_source,
     _display_names,
     _get_channel,
-    _is_workspace_member,
     _load,
     _norm,
     _valid_email,
@@ -40,6 +40,7 @@ from app.services.access_model import (
     add_channel_participant,
     can_view_channel,
     channel_participant_emails,
+    is_workspace_member,
     normalize_visibility,
 )
 from app.services.event_store import Channels, EventStore, POSTED, Service
@@ -163,32 +164,27 @@ def update_thread_access(
             return json_response(ResponseCode.BAD_REQUEST, "owner_email must be a valid email")
         if not (owner or is_admin):
             return json_response(ResponseCode.FORBIDDEN, "Only the thread's owner can hand it over; an admin can force a transfer")
-        if not _is_workspace_member(db, ctx.workspace, new_owner):
-            return json_response(ResponseCode.BAD_REQUEST, "The new owner must be a member of this workspace")
         previous = _norm(ch.owner_email)
-        if new_owner != previous:
-            ch.owner_email = new_owner
-            add_channel_participant(db, ch, new_owner)
+        forced = not owner
+        evt = Event(
+            type="network.channel.transfer",
+            source=_actor_source(ctx),
+            target=f"channel/{ch.name}",
+            payload={
+                "channel": ch.name,
+                "from": previous,
+                "to": new_owner,
+                "by": ctx.viewer.email or ctx.viewer.label,
+                "forced": forced,
+            },
+            metadata={"sender_email": ctx.viewer.email} if ctx.viewer.email else {},
+        )
+        try:
+            transferred = transfer_room(db, ctx.workspace, ch, previous, new_owner, evt)
+        except RoomLifecycleRejected as exc:
+            return json_response(ResponseCode.BAD_REQUEST, str(exc))
+        if transferred:
             changed["owner_email"] = new_owner
-            forced = not owner
-            db.flush()
-            evt = Event(
-                type="network.channel.transfer",
-                source=_actor_source(ctx),
-                target=f"channel/{ch.name}",
-                payload={
-                    "channel": ch.name,
-                    "from": previous,
-                    "to": new_owner,
-                    "by": ctx.viewer.email or ctx.viewer.label,
-                    "forced": forced,
-                },
-                metadata={"sender_email": ctx.viewer.email} if ctx.viewer.email else {},
-            )
-            try:
-                _emit_event_blocking(evt, ctx.workspace, db, token=ctx.workspace.password_hash)
-            except Exception:
-                logger.warning("thread_access: transfer event failed for %s", ch.name, exc_info=True)
             if new_owner != ctx.viewer.email:
                 notify(
                     db, ctx.wid,
@@ -401,7 +397,7 @@ def _request_agent_sharing(channel, agent, body, db, x_workspace_token, authoriz
     owner = _norm(member.owner_email) if member else None
     if (not member or member.status == "removed" or not owner or ch.service_id
             or ctx.viewer.email not in people or owner not in people
-            or not _is_workspace_member(db, ctx.workspace, ctx.viewer.email)
+            or not is_workspace_member(db, ctx.workspace, ctx.viewer.email)
             or not db.get(ChannelMember, (ch.id, agent))):
         return json_response(ResponseCode.FORBIDDEN, "Join a thread with this agent and its owner to request sharing")
     if request_access(db, ctx.wid, ch, member, ctx.viewer.email) != "no":

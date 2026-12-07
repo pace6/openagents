@@ -58,7 +58,7 @@ def detail(client, ws, issue):
 
 def test_discussion_never_routes_agents(client, workspace, db):
     before = db.scalar(select(func.count()).select_from(Channel))
-    with patch("app.routers.issues._emit_event_blocking") as emit, patch("app.routers.issues.try_stage_message_blocking", emit):
+    with patch("app.routers.issues.stage_trusted_room") as emit, patch("app.routers.issues.try_stage_message_blocking", emit):
         issue = create(client, workspace)
         response = client.post(
             path(workspace, f"/{issue['id']}/comments"),
@@ -229,7 +229,7 @@ def test_verified_author_wins_over_client_source(client, workspace):
 
 
 def test_promote_and_link_existing_thread_is_idempotent(client, workspace):
-    with patch("app.routers.issues._emit_event_blocking") as emit, patch("app.routers.issues.try_stage_message_blocking", emit):
+    with patch("app.routers.issues.stage_trusted_room") as emit, patch("app.routers.issues.try_stage_message_blocking", emit):
         issue = create(client, workspace, channel_name=workspace["channel"]["name"])
         for _ in range(2):
             assert (
@@ -280,7 +280,7 @@ def test_start_agent_work_with_discussion_context(client, workspace, db):
 
 def test_unadded_agent_mentions_stay_passive_and_closed_issues_reject_work(client, workspace, db):
     issue = create(client, workspace)
-    with patch("app.routers.issues._emit_event_blocking") as emit, patch("app.routers.issues.try_stage_message_blocking", emit):
+    with patch("app.routers.issues.stage_trusted_room") as emit, patch("app.routers.issues.try_stage_message_blocking", emit):
         response = client.post(path(workspace, f"/{issue['id']}/comments"), headers=headers(workspace),
                                json={"content": "@agent-alpha investigate"})
         assert response.status_code == 200
@@ -385,7 +385,7 @@ def test_issue_task_feature_is_removed_without_removing_workspace_tasks(client, 
 
 def test_failed_thread_creation_leaves_issue_open(client, workspace):
     issue = create(client, workspace)
-    with patch("app.routers.issues._emit_event_blocking", return_value=None):
+    with patch("app.routers.issues.stage_trusted_room", return_value=None):
         response = request_work(client, workspace, issue)
     assert response.status_code == 200
     assert response.json()["data"]["dispatch_error"]
@@ -496,14 +496,14 @@ def test_private_linked_thread_is_hidden_from_non_participants(client, workspace
     assert r.status_code == 404
 
 
-def test_issue_started_thread_is_public(client, workspace, db):
+def test_issue_started_thread_is_public(client, workspace, db, cloud_dispatch):
     issue = create(client, workspace)
-    with patch("app.routers.issues._emit_event_blocking") as emit, patch("app.routers.issues.try_stage_message_blocking", emit):
-        emit.return_value = None
-        request_work(client, workspace, issue)
-    create_calls = [c for c in emit.call_args_list if c.args and c.args[0].type == "network.channel.create"]
-    assert create_calls, "expected a channel create"
-    assert create_calls[0].args[0].payload["visibility"] == "public"
+    response = request_work(client, workspace, issue)
+    assert response.status_code == 200, response.text
+    name = response.json()["data"]["channel_name"]
+    assert db.scalar(select(Channel.visibility).where(
+        Channel.workspace_id == workspace["id"], Channel.name == name,
+    )) == "public"
 
 
 def test_add_issue_participants_persists_people_and_agents_without_starting_work(client, workspace, db, two_members):
@@ -511,7 +511,7 @@ def test_add_issue_participants_persists_people_and_agents_without_starting_work
     url = path(workspace, f"/{issue['id']}/participants")
     selection = [{"kind": "human", "id": "ANN@acme.test"}, {"kind": "agent", "id": "agent-alpha"}]
     before = db.scalar(select(func.count()).select_from(Channel))
-    with patch("app.routers.issues._emit_event_blocking") as emit, patch("app.routers.issues.try_stage_message_blocking", emit):
+    with patch("app.routers.issues.stage_trusted_room") as emit, patch("app.routers.issues.try_stage_message_blocking", emit):
         for _ in range(2):
             response = client.post(url, headers=_bearer("ben"), json={"participants": selection})
             assert response.status_code == 200, response.text
@@ -557,7 +557,7 @@ def test_participants_cannot_be_added_to_another_workspace_issue(client, workspa
 def test_non_direct_human_mentions_do_not_dispatch(client, workspace, content, source):
     issue = create(client, workspace)
     add_agents(client, workspace, issue)
-    with patch("app.routers.issues._emit_event_blocking") as emit, patch("app.routers.issues.try_stage_message_blocking", emit):
+    with patch("app.routers.issues.stage_trusted_room") as emit, patch("app.routers.issues.try_stage_message_blocking", emit):
         response = client.post(path(workspace, f"/{issue['id']}/comments"), headers=headers(workspace),
                                json={"content": content, "source": source})
         assert response.status_code == 200
@@ -573,7 +573,7 @@ def test_remove_inferred_agent_prevents_future_mentions_and_readd_restores(clien
     after = detail(client, workspace, issue)
     assert all(p["source"] != "openagents:agent-alpha" for p in after["participants"])
     assert after["threads"] == before["threads"]
-    with patch("app.routers.issues._emit_event_blocking") as emit, patch("app.routers.issues.try_stage_message_blocking", emit):
+    with patch("app.routers.issues.stage_trusted_room") as emit, patch("app.routers.issues.try_stage_message_blocking", emit):
         client.post(path(workspace, f"/{issue['id']}/comments"), headers=headers(workspace), json={"content": "@agent-alpha wait"})
         emit.assert_not_called()
     response = request_work(client, workspace, issue)
@@ -648,7 +648,7 @@ def test_create_human_assigned_issue_preserves_context(client, workspace, db, tw
     agent.owner_email = 'ann@acme.test'
     entry, file = seed_issue_context(db, workspace)
     before = db.scalar(select(func.count()).select_from(Channel))
-    with patch('app.routers.issues._emit_event_blocking') as emit, patch('app.routers.issues.try_stage_message_blocking', emit):
+    with patch('app.routers.issues.stage_trusted_room') as emit, patch('app.routers.issues.try_stage_message_blocking', emit):
         response = client.post(path(workspace), headers=_bearer('ann'), json={
             'title': 'Check evidence', 'source': 'human:spoof', 'assignee': 'human:ben@acme.test',
             'knowledge_ids': [entry.id, entry.id], 'file_ids': [file.id],
@@ -993,7 +993,7 @@ def test_request_context_checks_access_before_saving_or_dispatching(client, work
         other = client.post('/v1/workspaces', json={'name': 'Other workspace'}).json()['data']
         entry.workspace_id = other['workspaceId']
     db.commit()
-    with patch('app.routers.issues._emit_event_blocking') as emit, patch('app.routers.issues.try_stage_message_blocking', emit):
+    with patch('app.routers.issues.stage_trusted_room') as emit, patch('app.routers.issues.try_stage_message_blocking', emit):
         response = client.post(path(workspace, f"/{issue['id']}/comments"), headers=_bearer('ben'),
             json={'content': '@agent-alpha investigate', 'knowledge_ids': [selected]})
         assert response.status_code == 404, response.text

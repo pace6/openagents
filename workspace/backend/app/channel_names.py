@@ -1,7 +1,4 @@
 """Names reserved for server-generated rooms."""
 
-ASSISTANT_ROOM_PREFIX = "assistant-note-v1-7c3a8f91-"
-
-
-def is_assistant_room(name: str | None) -> bool:
-    return isinstance(name, str) and name.startswith(ASSISTANT_ROOM_PREFIX)
+from app.business.room_names import ASSISTANT_ROOM_PREFIX as ASSISTANT_ROOM_PREFIX
+from app.business.room_names import is_assistant_room as is_assistant_room

@@ -35,6 +35,8 @@ from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 from sqlalchemy import and_, event, func, or_, select, true
 from sqlalchemy.orm import Session
 
+from app.business.room_names import VISIBILITY_ALIASES as _VISIBILITY_ALIASES
+from app.business.room_names import normalize_visibility as normalize_visibility
 from app.models import (
     AgentService,
     Channel,
@@ -48,6 +50,7 @@ from app.models import (
     SecurityGroupMember,
     User,
     Workspace,
+    WorkspaceCollaborator,
     WorkspaceMember,
     WorkspaceMembership,
 )
@@ -62,7 +65,6 @@ PRINCIPAL_KINDS = ("human", "agent")
 BUILTIN_GROUPS = (("everyone", "Everyone"), ("guest", "Guests"))
 
 # Input alias accepted forever; stored/emitted value is "public".
-_VISIBILITY_ALIASES = {"workspace": "public", "team": "public", "public": "public", "private": "private"}
 
 _AGENT_SOURCE_RE = re.compile(r"^openagents:([A-Za-z0-9][A-Za-z0-9_.\-]*)$")
 
@@ -74,16 +76,6 @@ def _now() -> datetime:
 def _norm(email: Optional[str]) -> Optional[str]:
     e = (email or "").strip().lower()
     return e or None
-
-
-def normalize_visibility(value: Optional[str], default: Optional[str] = None) -> Optional[str]:
-    """'workspace' → 'public' alias; unknown → None (caller validates)."""
-    if value is None:
-        return default
-    v = str(value).strip().lower()
-    if not v:
-        return default
-    return _VISIBILITY_ALIASES.get(v)
 
 
 def normalize_rights(rights: Optional[Iterable[str]]) -> List[str]:
@@ -238,6 +230,30 @@ def _load_workspace(db: Session, workspace: Union[Workspace, str, None]) -> Opti
     if workspace is None or isinstance(workspace, Workspace):
         return workspace
     return db.execute(select(Workspace).where(Workspace.id == str(workspace))).scalar_one_or_none()
+
+
+def is_workspace_member(db: Session, workspace: Workspace, email: str) -> bool:
+    """Same notion of membership as app.access.resolve_user_role: an explicit
+    membership row, or the legacy creator/collaborator email match."""
+    user = db.execute(select(User).where(User.email == email)).scalar_one_or_none()
+    if user is not None:
+        row = db.execute(
+            select(WorkspaceMembership.role).where(
+                WorkspaceMembership.workspace_id == workspace.id,
+                WorkspaceMembership.user_id == user.id,
+            )
+        ).first()
+        if row is not None:
+            return True
+    if _norm(workspace.creator_email) == email:
+        return True
+    collab = db.execute(
+        select(WorkspaceCollaborator.email).where(
+            WorkspaceCollaborator.workspace_id == workspace.id,
+            WorkspaceCollaborator.email == email,
+        )
+    ).first()
+    return collab is not None
 
 
 def role_for_email(db: Session, workspace: Workspace, email: Optional[str]) -> Optional[str]:

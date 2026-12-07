@@ -46,12 +46,13 @@ from sqlalchemy.orm import Session
 
 from app.access import resolve_user_role, role_at_least, verify_workspace_access
 from app.config import config
+from app.boundary.room_lifecycle import stage_trusted_room
 from app.database import get_db
-from app.models import AgentPin, Channel, ChannelHumanMember, ChannelMember, FileRecord, User, Workspace, WorkspaceCollaborator, WorkspaceInvite, WorkspaceMember, WorkspaceMembership
+from app.models import AgentPin, Channel, ChannelHumanMember, ChannelMember, FileRecord, User, Workspace, WorkspaceInvite, WorkspaceMember
 from app.response import ResponseCode, json_response, success_response
+from app.services.access_model import is_workspace_member as _is_workspace_member
 from app.services.message_staging import try_stage_message_blocking
 from app.routers.network import (
-    _emit_event_blocking,
     _resolve_workspace,
     agent_runtime_fields,
     effective_agent_status,
@@ -200,30 +201,6 @@ def _actor_name(db: Session, ctx: _Ctx) -> str:
 
 def _actor_source(ctx: _Ctx) -> str:
     return f"human:{ctx.viewer.email}" if ctx.viewer.email else "system:sharing"
-
-
-def _is_workspace_member(db: Session, workspace: Workspace, email: str) -> bool:
-    """Same notion of membership as app.access.resolve_user_role: an explicit
-    membership row, or the legacy creator/collaborator email match."""
-    user = db.execute(select(User).where(User.email == email)).scalar_one_or_none()
-    if user is not None:
-        row = db.execute(
-            select(WorkspaceMembership.role).where(
-                WorkspaceMembership.workspace_id == workspace.id,
-                WorkspaceMembership.user_id == user.id,
-            )
-        ).first()
-        if row is not None:
-            return True
-    if _norm(workspace.creator_email) == email:
-        return True
-    collab = db.execute(
-        select(WorkspaceCollaborator.email).where(
-            WorkspaceCollaborator.workspace_id == workspace.id,
-            WorkspaceCollaborator.email == email,
-        )
-    ).first()
-    return collab is not None
 
 
 def _invite_url(token: str) -> str:
@@ -922,8 +899,7 @@ def start_request(
     authorization: Optional[str] = Header(None),
 ):
     """Open a fresh private thread with one specialist and route the first
-    message to it. Goes through the same pipeline the UI uses (channel.create
-    → message.posted) so routing, ACL and titles behave identically."""
+    message to it. Room creation and the first message have separate commits."""
     ctx, err = _load(db, body.network, x_workspace_token, authorization)
     if err:
         return err
@@ -949,11 +925,9 @@ def start_request(
     title = _request_title(body.title, content)
     machine_token = ctx.workspace.password_hash
 
-    create_evt = Event(
-        type="network.channel.create",
-        source=source,
-        target="core",
-        payload={
+    created = stage_trusted_room(
+        db, ctx.workspace, token=machine_token, source=source,
+        creation={
             "name": channel_name,
             "title": title,
             "visibility": "private",
@@ -965,8 +939,9 @@ def start_request(
         },
         metadata={"sender_email": email},
     )
-    if _emit_event_blocking(create_evt, ctx.workspace, db, token=machine_token) is None:
+    if created is None:
         return json_response(ResponseCode.INTERNAL_ERROR, "Could not create the thread")
+    db.commit()
 
     mention = f"@{member.agent_name}"
     if not content.lower().startswith(mention.lower()):

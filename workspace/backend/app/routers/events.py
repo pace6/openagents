@@ -26,12 +26,15 @@ from starlette.concurrency import run_in_threadpool
 
 from app import cache
 from app.boundary.agent_lifecycle import post_agent_lifecycle
+from app.boundary.room_lifecycle import post_room_lifecycle
 from app.boundary.conversations import (
     classify_task_post, conversation_reads, post_direct_event, post_room_event, route_room_completion,
     stage_produced_message,
 )
 from app.boundary.event_tasks import schedule_event_fanout, schedule_message_followups
 from app.business.agent_lifecycle import AGENT_LIFECYCLE_EVENTS, AgentLifecycleKind, AgentLifecycleRejected
+from app.business.room_lifecycle import RoomLifecycleRejected
+from app.business.rooms import RAW_ROOM_LIFECYCLE_EVENTS
 from app.business.direct_messages import (
     COMPLETED_STATUS_KINDS, FAILED_STATUS_KINDS, SESSION_REVOKED,
     DeliveryConflict, DirectMessageRejected, structured_status_kind,
@@ -450,14 +453,17 @@ def _process_event(event, context, background_tasks):
     db, workspace = context.extra["db"], context.extra["workspace"]
     control = event.type == CONTROL_EVENT
     lifecycle = event.type in AGENT_LIFECYCLE_EVENTS
+    room_lifecycle = event.type in RAW_ROOM_LIFECYCLE_EVENTS
     try:
         if control:
             result = asyncio.run(post_control_event(event, context))
         elif lifecycle:
             result = asyncio.run(post_agent_lifecycle(event, context, rollback_revoked=True))
+        elif room_lifecycle:
+            result = asyncio.run(post_room_lifecycle(event, context))
         else:
             result = asyncio.run(pipeline.process(event, context))
-    except (CommandSessionRevoked, AgentLifecycleRejected):
+    except (CommandSessionRevoked, AgentLifecycleRejected, RoomLifecycleRejected):
         return json_response(ResponseCode.UNAUTHORIZED, SESSION_REVOKED)
     except EventRejected as exc:
         # Surface the reason so clients can roll back optimistic UI on
@@ -473,7 +479,7 @@ def _process_event(event, context, background_tasks):
         # Save the caller's user record if viewer resolution created or
         # refreshed it and the successful ping had no presence to save.
         db.commit()
-    elif not (control or lifecycle):
+    elif not (control or lifecycle or room_lifecycle):
         # The remaining pipeline handlers still leave the commit to the router.
         if result.metadata.get("session_error") == "session_revoked":
             db.rollback()

@@ -22,7 +22,8 @@ from app.database import get_db
 from app.models import Channel, Issue, IssueBoard, IssueComment, IssueThread, IssueAgentSharing, ApprovalRequest, NotificationRecord, WorkspaceMember, WorkspaceMembership, User, Workspace
 from app.response import success_response
 from app.services.message_staging import try_stage_message_blocking
-from app.routers.network import _emit_event_blocking, _resolve_workspace
+from app.boundary.room_lifecycle import stage_trusted_room
+from app.routers.network import _resolve_workspace
 from app.services.event_store import (
     Channels,
     ChatKind,
@@ -1291,27 +1292,14 @@ def _start_issue_work(db, workspace, issue, actor, actor_name, agents, instructi
         for comment in comments
     )
     name = f"issue-work-{uuid.uuid4().hex[:12]}"
-    created = _emit_event_blocking(
-        Event(
-            type="network.channel.create",
-            source=actor,
-            target="core",
-            # Issues are workspace-wide, so the execution thread an issue starts
-            # is public (everyone who can read the issue can follow its work),
-            # owned by the person who brought the agents in.
-            payload={
-                "name": name, "title": issue.title, "participants": agents,
-                "visibility": "public",
-                **({"owner_email": actor.split(":", 1)[1]} if actor.startswith("human:") and "@" in actor else {}),
-            },
-            metadata={},
-        ),
-        workspace,
-        db,
-        token=workspace.password_hash,
-    )
+    # Anyone who can read the issue can follow its work in the public room.
+    created = stage_trusted_room(db, workspace, token=workspace.password_hash, source=actor, creation={
+        "name": name, "title": issue.title, "participants": agents, "visibility": "public",
+        **({"owner_email": actor.split(":", 1)[1]} if actor.startswith("human:") and "@" in actor else {}),
+    })
     if created is None:
         raise HTTPException(502, "Could not create the agent thread")
+    db.commit()
     channel = _channel(db, workspace, name)
     _link_thread(db, issue, channel)
     db.commit()

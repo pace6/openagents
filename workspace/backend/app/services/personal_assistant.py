@@ -2,9 +2,8 @@
 from fastapi import HTTPException
 from sqlalchemy import select
 
+from app.business.room_names import PERSONAL_ONLY as PERSONAL_ONLY
 from app.models import Channel, ChannelMember, CloudAgentConfig, WorkspaceMember
-
-PERSONAL_ONLY = "Yumi is your personal assistant. Open a direct conversation with Yumi instead."
 
 
 def is_yumi(db, workspace_id, name):
