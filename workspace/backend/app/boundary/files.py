@@ -2,7 +2,7 @@
 
 from contextlib import contextmanager
 
-from app.business.files import FileReader, FileRejected, FilesPort
+from app.business.files import FileReader, FileRejected, FilesPort, reader_of
 
 _operations: FilesPort
 _STATUS = {"missing": 404, "forbidden": 403, "invalid": 400}
@@ -21,7 +21,8 @@ def file_reads(db, workspace_id):
 
 def file_reader(viewer) -> FileReader:
     """The Files reader for a resolved caller (services/visibility.resolve_viewer)."""
-    return FileReader(viewer.kind, viewer.email, viewer.role, viewer.agent_name, viewer.owner_email)
+    return reader_of(viewer.kind, email=viewer.email, role=viewer.role, agent_name=viewer.agent_name,
+                     owner_email=viewer.owner_email)
 
 
 def rejection_status(exc: FileRejected) -> int:
@@ -66,28 +67,37 @@ def bot_read(db, workspace_id, agent_name, owner_email, file_id, path):
 
 
 class BotListing:
-    """What workspace_list_files lists, read when the tool asks for it."""
+    """What workspace_list_files lists, read when the tool asks for it.
+
+    The bot's reader, its sharing included, is settled when the listing is
+    made, before the tool resolves the folder it lists.
+    """
 
     def __init__(self, db, workspace_id, agent_name, owner_email):
         self._args = db, workspace_id
-        self._bot = agent_name, owner_email
+        with file_reads(db, workspace_id) as files:
+            self._bot = files.bot_reader(agent_name, owner_email)
 
     def files(self, folder: str) -> list:
         with file_reads(*self._args) as files:
-            return files.bot_files(files.bot_reader(*self._bot), folder)
+            return files.bot_files(self._bot, folder)
 
     def trash(self) -> list:
         with file_reads(*self._args) as files:
-            return files.bot_trash(files.bot_reader(*self._bot))
+            return files.bot_trash(self._bot)
 
 
 def bot_post_attachments(db, workspace_id, agent_name, owner_email, room, reader, wanted) -> list:
-    """The `files` of a bot's post, or files_write.Refused."""
+    """The `files` of a bot's post as a person's message carries them (the web's
+    use-chat-send.ts: fileId, filename, contentType, url), or files_write.Refused."""
     try:
         with file_reads(db, workspace_id) as files:
-            return files.post_attachments(files.bot_reader(agent_name, owner_email), wanted, room, reader)
+            found = files.post_attachments(files.bot_reader(agent_name, owner_email), wanted, room, reader)
     except FileRejected as exc:
         raise _refused(exc) from exc
+    return [{"fileId": file.id, "filename": file.filename,
+             "contentType": file.content_type or "application/octet-stream", "url": f"/v1/files/{file.id}"}
+            for file in found]
 
 
 # ---------------------------------------------------------------------------

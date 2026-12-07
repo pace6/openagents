@@ -2,7 +2,9 @@
 
 from sqlalchemy import case, func, or_, select
 
-from app.business.files import FileReader, RightFact, RoomAudience, StorageUsage
+from app.business.files import (
+    AgentReader, FileReader, MachineReader, PersonReader, RightFact, RoomAudience, StorageUsage, reader_of,
+)
 from app.infrastructure.postgres.conversations import _scope_state
 from app.models import FileRecord, Workspace, WorkspaceMember
 from app.services.access_model import (
@@ -19,13 +21,21 @@ def _db():
 
 def _principal(reader, workspace_id) -> Principal:
     """A held reader is the access model's Principal itself, which keeps the group ids it read."""
-    if isinstance(reader, Principal):
-        return reader
-    return Principal(reader.kind, reader.email, reader.role, reader.agent_name, reader.owner_email, workspace_id)
+    match reader:
+        case Principal():
+            return reader
+        case PersonReader(email=email, role=role):
+            return Principal("human", email=email, role=role, workspace_id=workspace_id)
+        case AgentReader(agent_name=name, owner_email=owner):
+            return Principal("agent", agent_name=name, owner_email=owner, workspace_id=workspace_id)
+        case MachineReader(agent_name=name):
+            return Principal("machine", agent_name=name, workspace_id=workspace_id)
+    raise TypeError(f"Not a file reader: {reader!r}")
 
 
 def _reader(principal: Principal) -> FileReader:
-    return FileReader(principal.kind, principal.email, principal.role, principal.agent_name, principal.owner_email)
+    return reader_of(principal.kind, email=principal.email, role=principal.role, agent_name=principal.agent_name,
+                     owner_email=principal.owner_email)
 
 
 class PostgresFileRecords:

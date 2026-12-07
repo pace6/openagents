@@ -12,7 +12,7 @@ from app.access import verify_workspace_access
 from app.business.issue_discussion import (
     FileView, IssueCopyCollision, KnowledgeView, ParticipantFact, RequestRight,
 )
-from app.business.files import FileReader
+from app.business.files import reader_of
 from app.business.issues import IssueAuthor
 from app.business.room_messages import RoomAddress, RoomMessageStaging, RoomPostMessage
 from app.business.rooms import RoomLifecycleEvent, RoomLifecycleKind, RoomLifecyclePort
@@ -218,9 +218,10 @@ class PostgresIssueDiscussionAccess:
         return None
 
     def file_facts(self, ids, reader):
-        # Files answers who reads a file.
-        file_reader = FileReader(reader.kind, reader.email, reader.role, reader.agent_name, reader.owner_email)
-        return [(_file(row), self.file_access.readable(file_reader, row))
+        # Files answers who reads a file, with one held reader for the whole selection.
+        held = self.file_access.hold(reader_of(reader.kind, email=reader.email, role=reader.role,
+                                               agent_name=reader.agent_name, owner_email=reader.owner_email))
+        return [(_file(row), self.file_access.readable(held, row))
                 for row in _active_resources(_store(), FileRecord, ids)]
 
     def knowledge_facts(self, ids, reader):

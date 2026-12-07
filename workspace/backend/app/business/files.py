@@ -36,29 +36,58 @@ class FileRejected(ValueError):
 
 
 @dataclass(frozen=True)
-class FileReader:
-    """The caller a read decision is made for: a person, an agent, or a machine credential."""
+class PersonReader:
+    """A person: signed in with an email, or a visitor the Workspace lets in without one.
+    `role` is the person's role in the Workspace, None when they have none."""
 
-    kind: Literal["human", "agent", "machine"]
     email: str | None = None
     role: str | None = None
-    agent_name: str | None = None
+
+
+@dataclass(frozen=True)
+class AgentReader:
+    """A member agent, and the person who owns it when it has an owner."""
+
+    agent_name: str
     owner_email: str | None = None
 
-    @property
-    def machine(self) -> bool:
-        return self.kind == "machine"
+    def __post_init__(self):
+        if not self.agent_name:
+            raise ValueError("An agent reader is named")
+
+
+@dataclass(frozen=True)
+class MachineReader:
+    """A machine credential. A legacy one acts under the name of a member agent without an owner."""
+
+    agent_name: str | None = None
+
+
+#: The caller a read decision is made for.
+FileReader = PersonReader | AgentReader | MachineReader
+
+
+def reader_of(kind: str, *, email: str | None = None, role: str | None = None, agent_name: str | None = None,
+                owner_email: str | None = None) -> FileReader:
+    """The reader for a caller described field by field, as the access model describes one.
+
+    Refuses a combination no caller has: an agent without a name, or facts of
+    one kind of caller on another (a machine with a role, a person with an owner).
+    """
+    if kind == "human" and agent_name is None and owner_email is None:
+        return PersonReader(email, role)
+    if kind == "agent" and agent_name and email is None and role is None:
+        return AgentReader(agent_name, owner_email)
+    if kind == "machine" and email is None and role is None and owner_email is None:
+        return MachineReader(agent_name)
+    raise ValueError(f"No {kind} reader has these facts")
 
 
 class HeldReader(Protocol):
     """A reader that FileAccess.hold keeps for one operation. Every access fact asked
     with the same HeldReader uses the group memberships first read for it."""
 
-    kind: str
-    email: str | None
-    role: str | None
     agent_name: str | None
-    owner_email: str | None
 
 
 Reader = FileReader | HeldReader
@@ -149,7 +178,10 @@ class BrowsedFile:
     file: StoredFile
     relative: str
     kind: str
-    group: str
+
+    @property
+    def group(self) -> str:
+        return KIND_GROUPS[self.kind]
 
 
 @dataclass(frozen=True)
@@ -379,7 +411,7 @@ class FilesPort(Protocol):
 
     def bot_trash(self, bot: BotReader) -> list[dict]: ...
 
-    def post_attachments(self, bot: BotReader, wanted, room, reader_address: str | None) -> list[dict]: ...
+    def post_attachments(self, bot: BotReader, wanted, room, reader_address: str | None) -> list[StoredFile]: ...
 
     def attached_items(self, items: list[dict], earlier: Callable[[int], Iterable[list[dict]]] | None) -> list[dict]: ...
 
@@ -421,7 +453,7 @@ class FileReads:
 
     def list_trash(self, reader):
         records = self.files.trashed()
-        return trash_entries(records if reader.machine else self.access.visible(reader, records))
+        return trash_entries(records if isinstance(reader, MachineReader) else self.access.visible(reader, records))
 
     def locate(self, file_id, *, trashed=False):
         """The caller's credentials are checked against the Workspace of the record
@@ -441,7 +473,7 @@ class FileReads:
 
     def bot_reader(self, agent_name, owner_email):
         owner = (owner_email or "").strip().lower() or None
-        return BotReader(self.access.hold(FileReader("agent", agent_name=agent_name, owner_email=owner)),
+        return BotReader(self.access.hold(AgentReader(agent_name, owner)),
                          self.access.bot_shared(agent_name))
 
     def bot_may(self, bot, file, right):
@@ -477,7 +509,7 @@ class FileReads:
         return trash_entries([r for r in rows if self.bot_may(bot, r, "read")])
 
     def post_attachments(self, bot, wanted, room, reader_address):
-        """The `files` of a bot's post, as a person's message carries them.
+        """The files a bot's post carries, each once, in the order asked for.
 
         Each is found by file_id or path with the bot's rights, as the bot reads
         a file: one it may not read is answered as one that is not there. The
@@ -492,7 +524,7 @@ class FileReads:
             record = self._bot_find(bot, given, None) or self._bot_find(bot, None, given)
             if record is None:
                 raise FileRejected("missing", f'No file "{given}" in Files that you may read.')
-            if any(a["fileId"] == record.id for a in out):
+            if any(file.id == record.id for file in out):
                 continue
             limit = self.max_size()
             if (record.size or 0) > limit:
@@ -500,9 +532,7 @@ class FileReads:
             problem = self._unseen(bot, room, reader_address, record)
             if problem:
                 raise FileRejected("forbidden", problem)
-            out.append({"fileId": record.id, "filename": record.filename,
-                        "contentType": record.content_type or "application/octet-stream",
-                        "url": f"/v1/files/{record.id}"})
+            out.append(record)
         return out
 
     def _unseen(self, bot, room, reader_address, record):
@@ -516,7 +546,7 @@ class FileReads:
         """
         name = basename(record.filename)
         # The bot's own view of the file, without its owner's reach.
-        alone = FileReader("agent", agent_name=bot.reader.agent_name)
+        alone = AgentReader(bot.reader.agent_name)
         if self.access.metadata(alone, [record])[record.id]["effective_visibility"] == "public":
             return None
         if room is None:
@@ -633,7 +663,7 @@ def _browse(records, folder, query, metadata_for) -> Browse:
 
         if query.type_group and group != query.type_group:
             continue
-        matched.append(BrowsedFile(record, relative, kind, group))
+        matched.append(BrowsedFile(record, relative, kind))
 
     descending = (query.order == "desc") if query.order else query.sort in ("recent", "size")
     if query.sort == "size":

@@ -670,7 +670,9 @@ To reorder a card, the operation takes the Workspace key and the board’s order
 |Participant: organise files (make a folder, rename, move, delete, restore) |`organise++_++files(participant, change)` |`Files.save`, `Files.record++_++change`
 |Participant: stage a file event with an ordinary single upload or direct file deletion |`stage++_++file++_++change(participant, change)` |`Files.record++_++change`
 |Participant: record a committed file, folder or trash change |`record++_++file++_++change(participant, change)` |`Files.record++_++change`
-|Participant: list files: a page, a folder's subtree, or the trash |`list++_++files(participant, scope)` |`FileAccess.hold`, `Files.page` or `Files.under`, `FileAccess.metadata`, `Files.usage`; for the trash, `Files.trashed` and `FileAccess.visible`
+|Participant: list a page of files |`list++_++files(participant, query)` |`FileAccess.hold`, `Files.page`, `FileAccess.metadata`, `Files.usage` (first page only)
+|Participant: browse a folder's subtree |`browse(participant, query)` |`FileAccess.hold`, `Files.under`, `FileAccess.metadata`
+|Participant: list the trash |`list++_++trash(participant)` |`Files.trashed`, `FileAccess.visible` (a machine credential sees every entry)
 |Participant: read a file, its details or a byte range of it |`locate(file)`, then `read++_++file(participant, file)` |`Files.by++_++id`, `FileAccess.hold`, `FileAccess.readable`, `FileAccess.file++_++metadata`, then `FileContent.load` or `FileContent.open` through the opened file
 |Bot: attach files from Files to its post |`post++_++attachments(bot, files, room)` |`FileAccess.hold`, `Files.active` or `Files.at++_++path`, `FileAccess.right`, `FileAccess.metadata`, `FileAccess.participant`, `FileAccess.readable`, `FileAccess.room++_++audience`
 |Hosted runtime or bot: the files a message carries |`attached++_++files(sender, reader, items)` |`FileAccess.participant`, `FileAccess.hold`, `Files.active`, `FileAccess.readable`, then `FileContent.load` through the opened file

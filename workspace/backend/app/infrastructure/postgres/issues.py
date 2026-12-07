@@ -10,7 +10,7 @@ from sqlalchemy import BigInteger, bindparam, cast, func, or_, select, update
 from app.business.issues import (
     ACTIVE_STATUSES, CARD_GAP, IssueAuthor, IssueFileFact, IssueKnowledgeFact, IssueLaneQuery, IssuePage,
 )
-from app.business.files import FileReader
+from app.business.files import reader_of
 from app.infrastructure.issue_discussion import link_issue_room, linked_issue_rooms
 from app.infrastructure.issue_signals import (
     append_issue_comment, issue_followers, issue_signal_channel, issue_snippet,
@@ -292,11 +292,12 @@ class PostgresIssueAttachments:
                     KnowledgeEntry, ids, lambda row: can_read_knowledge(db, workspace, principal, row))]
 
     def files(self, ids, reader):
-        # Files answers who reads a file.
-        file_reader = FileReader(reader.kind, reader.email, reader.role, reader.agent_name, reader.owner_email)
+        # Files answers who reads a file, with one held reader for the whole selection.
+        held = self.file_access.hold(reader_of(reader.kind, email=reader.email, role=reader.role,
+                                               agent_name=reader.agent_name, owner_email=reader.owner_email))
         return [IssueFileFact(row, active, readable)
                 for row, active, readable in self._facts(
-                    FileRecord, ids, lambda row: self.file_access.readable(file_reader, row))]
+                    FileRecord, ids, lambda row: self.file_access.readable(held, row))]
 
     def may_share_file(self, file, reader):
         db, workspace = _db()

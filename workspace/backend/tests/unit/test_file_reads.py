@@ -6,8 +6,8 @@ from datetime import datetime
 import pytest
 
 from app.business.files import (
-    MAX_ATTACHED_FILES, FileQuery, FileReader, FileReads, FileRejected, OpenedFile, RightFact, RoomAudience,
-    StorageUsage,
+    MAX_ATTACHED_FILES, AgentReader, BrowsedFile, FileQuery, FileReads, FileRejected, MachineReader, OpenedFile,
+    PersonReader, RightFact, RoomAudience, StorageUsage, reader_of,
 )
 
 
@@ -37,15 +37,16 @@ class File:
 class Held:
     """What MemoryAccess.hold gives: a reader with its own identity, as the access model's Principal has."""
 
-    kind: str
-    email: str | None
-    role: str | None
-    agent_name: str | None
-    owner_email: str | None
+    reader: object
+
+    @property
+    def agent_name(self):
+        return getattr(self.reader, "agent_name", None)
 
 
 def name_of(reader) -> str:
-    return reader.email or reader.agent_name
+    reader = reader.reader if isinstance(reader, Held) else reader
+    return getattr(reader, "email", None) or reader.agent_name
 
 
 class MemoryFiles:
@@ -106,7 +107,7 @@ class MemoryAccess:
     audience: RoomAudience = RoomAudience(True)
 
     def hold(self, reader):
-        held = Held(reader.kind, reader.email, reader.role, reader.agent_name, reader.owner_email)
+        held = Held(reader)
         self.calls.append(("hold", held))
         return held
 
@@ -136,15 +137,15 @@ class MemoryAccess:
         return self.members.get(address)
 
     def person(self, email):
-        return FileReader("human", email=email, role="member")
+        return PersonReader(email, "member")
 
     def room_audience(self, room):
         return self.audience
 
 
-ALICE = FileReader("human", email="alice@test", role="member")
-BOB = FileReader("human", email="bob@test", role="member")
-MACHINE = FileReader("machine")
+ALICE = PersonReader("alice@test", "member")
+BOB = PersonReader("bob@test", "member")
+MACHINE = MachineReader()
 
 
 @pytest.fixture
@@ -261,7 +262,7 @@ def test_a_bot_holds_one_reader_for_its_whole_call(calls):
     listed = files.bot_files(bot, "")
     trash = files.bot_trash(bot)
 
-    assert bot.reader.owner_email == "owner@test"
+    assert bot.reader.reader == AgentReader("bot", "owner@test")
     assert [f.id for f in listed] == ["a"]
     assert [e["trash_id"] for e in trash] == ["c"]
     assert held_in(calls, "hold") == [bot.reader]
@@ -305,7 +306,7 @@ def test_a_bot_post_finds_its_files_with_the_bots_rights_and_refuses_one_it_may_
 
     posted = files.post_attachments(bot, ["a", "a.txt"], room=object(), reader_address=None)
 
-    assert posted == [{"fileId": "a", "filename": "a.txt", "contentType": "text/plain", "url": "/v1/files/a"}]
+    assert [file.id for file in posted] == ["a"]
     with pytest.raises(FileRejected) as refused:
         files.post_attachments(bot, ["x"], room=object(), reader_address=None)
     assert refused.value.reason == "missing"
@@ -317,7 +318,7 @@ SENDER, READER = "human:alice@test", "openagents:helper"
 
 
 def carried(calls, files, readable_by_sender, readable_by_reader=None):
-    members = {SENDER: ALICE, READER: FileReader("agent", agent_name="helper", owner_email="alice@test")}
+    members = {SENDER: ALICE, READER: AgentReader("helper", "alice@test")}
     grants = {"alice@test": set(readable_by_sender), "helper": set(readable_by_reader or ())}
     return reads(calls, *files, reads=grants, members=members)
 
@@ -396,3 +397,33 @@ def test_a_recipient_reads_a_message_only_when_they_may_open_every_attachment(ca
     assert not files.recipient_reads("bob@test", [{"fileId": "a"}, {"fileId": "b"}])
     assert not files.recipient_reads("bob@test", [{"fileId": "t"}])
     assert not files.recipient_reads("bob@test", ["a"])
+
+
+# -- the types ---------------------------------------------------------------
+
+def test_each_reader_case_holds_only_its_own_facts():
+    assert reader_of("human", email="a@test", role="member") == PersonReader("a@test", "member")
+    assert reader_of("human") == PersonReader()
+    assert reader_of("agent", agent_name="bot", owner_email="o@test") == AgentReader("bot", "o@test")
+    assert reader_of("machine") == MachineReader()
+    assert reader_of("machine", agent_name="legacy") == MachineReader("legacy")
+    for kind, facts in (("agent", {}), ("agent", {"agent_name": ""}), ("agent", {"agent_name": "bot", "role": "member"}),
+                        ("machine", {"role": "owner"}), ("machine", {"email": "a@test"}),
+                        ("human", {"agent_name": "bot"}), ("human", {"owner_email": "o@test"}), ("robot", {})):
+        with pytest.raises(ValueError):
+            reader_of(kind, **facts)
+    with pytest.raises(ValueError):
+        AgentReader("")
+
+
+def test_a_browsed_files_group_follows_its_kind(calls):
+    files, _ = reads(calls, File("p", filename="p.png", content_type="image/png"),
+                     File("d", filename="d.md", content_type="text/markdown"))
+
+    from app.business.file_types import KIND_GROUPS
+    from app.business.files import BrowseQuery
+    browsed = files.browse(ALICE, BrowseQuery())
+
+    assert {f.file.id: (f.kind, f.group) for f in browsed.files} == {
+        f.file.id: (f.kind, KIND_GROUPS[f.kind]) for f in browsed.files}
+    assert "group" not in BrowsedFile.__dataclass_fields__
