@@ -18,10 +18,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
-from app.boundary.files import EventRecorder, file_publications, file_reader, rejection_status
-from app.business.file_publications import (
-    LIVE_PREVIEW_TYPE, LOOPBACK, MAX_PREVIEW_URL as MAX_URL, PreviewRequest, live_preview_of,
-)
+from app.boundary.files import EventRecorder, file_publications, file_reader, rejection_status, stored_live_preview
+from app.business.file_publications import LIVE_PREVIEW_TYPE, LOOPBACK, MAX_PREVIEW_URL as MAX_URL, PreviewRequest
 from app.business.file_writes import FileWriter
 from app.business.files import FileRejected, RequestCredential
 from app.database import get_db
@@ -77,7 +75,7 @@ def read_preview(row) -> dict:
     except (ValueError, KeyError, TypeError, RuntimeError, OSError):
         raise HTTPException(404, 'Live preview not available.')
     try:
-        preview = live_preview_of(data)
+        preview = stored_live_preview(data)
     except FileRejected as exc:
         raise refused(exc)
     return {'url': preview.url, 'title': preview.title}

@@ -2,12 +2,13 @@
 
 import hashlib
 import json
+from urllib.parse import urlsplit
 
 import pytest
 
 from app.business.file_publications import (
-    LIVE_PREVIEW_TYPE, PROJECT_TYPE, FilePublications, LivePreview, PreviewRequest, ProjectRequest, live_preview_of,
-    live_preview_url, project_revision,
+    LIVE_PREVIEW_TYPE, PROJECT_TYPE, FilePublications, LivePreview, PreviewRequest, ProjectRequest, UrlParts,
+    live_preview_of, live_preview_url, project_revision,
 )
 from app.business.file_writes import FileWriter, NewFile
 from app.business.files import AgentReader, FileRejected, MachineReader, PersonReader, RequestCredential
@@ -84,6 +85,13 @@ class MemoryRooms:
         return self.rooms.get(name)
 
 
+def split(url):
+    """The UrlSplitter double: the standard library's reading of a URL."""
+    parts = urlsplit(url)
+    parts.port
+    return UrlParts(parts.scheme, (parts.hostname or "").lower(), bool(parts.username or parts.password))
+
+
 class FailingWork(MemoryWork):
     def commit(self):
         self.log.append("commit")
@@ -99,7 +107,7 @@ def publications(log, *files, stored=None, rooms=None, work=None, **access):
     records = MemoryRecords(log, *files)
     content = MemoryContent(log, stored)
     ops = FilePublications(work or MemoryWork(log), records, content, MemoryAccess(log, **access),
-                           MemoryRooms(log, rooms))
+                           MemoryRooms(log, rooms), split)
     return ops, records, content
 
 
@@ -161,24 +169,24 @@ def test_a_projects_revision_names_its_stored_bundle():
     ("ftp://example.com/", "Only https addresses can be previewed."),
 ])
 def test_a_live_preview_url_is_refused_with_its_reason(url, message):
-    refused = rejected(lambda: live_preview_url(url))
+    refused = rejected(lambda: live_preview_url(url, split))
     assert (refused.reason, refused.message) == ("invalid", message)
 
 
 @pytest.mark.parametrize("url", ["https://site.test/", "http://localhost:3000/", "http://127.0.0.1/", "http://[::1]:8/"])
 def test_a_live_preview_shows_https_anywhere_and_http_on_this_machine(url):
-    assert live_preview_url(f"  {url} ") == url
+    assert live_preview_url(f"  {url} ", split) == url
 
 
 @pytest.mark.parametrize("data", [b"not json", b"[1]", b'{"title": "x"}', b'{"url": "http://example.com/"}'])
 def test_stored_content_that_is_not_a_live_previews_is_missing(data):
-    refused = rejected(lambda: live_preview_of(data))
+    refused = rejected(lambda: live_preview_of(data, split))
     assert (refused.reason, refused.message) == ("missing", "Live preview not available.")
 
 
 def test_a_stored_live_previews_title_is_cut_to_120():
-    assert live_preview_of(json.dumps({"url": URL, "title": "t" * 200}).encode()) == LivePreview(URL, "t" * 120)
-    assert live_preview_of(json.dumps({"url": URL}).encode()) == LivePreview(URL, "")
+    assert live_preview_of(json.dumps({"url": URL, "title": "t" * 200}).encode(), split) == LivePreview(URL, "t" * 120)
+    assert live_preview_of(json.dumps({"url": URL}).encode(), split) == LivePreview(URL, "")
 
 
 # -- reads ------------------------------------------------------------------------------
@@ -215,6 +223,13 @@ def test_a_live_previews_stored_url_and_title_are_read_from_its_content(log):
     stored = {"key-v": json.dumps({"url": URL, "title": "Signup"}).encode()}
     ops, _, _ = publications(log, a_preview(), stored=stored, reads={"alice@test": {"v"}})
     assert ops.live_preview(ops.publication(ALICE, "v", LIVE_PREVIEW_TYPE)) == LivePreview(URL, "Signup")
+
+
+def test_stored_live_preview_content_is_read_without_the_store(log):
+    ops, _, _ = publications(log)
+    assert ops.stored_live_preview(json.dumps({"url": URL, "title": "Signup"}).encode()) == LivePreview(URL, "Signup")
+    assert rejected(lambda: ops.stored_live_preview(b"[1]")).reason == "missing"
+    assert log == []
 
 
 def test_a_live_preview_whose_content_cannot_be_read_is_missing(log):

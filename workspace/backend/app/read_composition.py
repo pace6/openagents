@@ -82,6 +82,7 @@ from app.infrastructure.postgres.files import (
     PostgresPublicationRooms,
 )
 from app.infrastructure.postgres.deferred_routing import PostgresDeferredRouting
+from app.infrastructure.url_parts import split_url
 from app.infrastructure.postgres.issues import (
     PostgresIssueAttachments, PostgresIssueBoards, PostgresIssueBridges, PostgresIssueSignals, PostgresIssues,
 )
@@ -241,7 +242,8 @@ def bind_read_ports():
                              PostgresFilePlacement(), AssistantNoteUploads(), UrlFileDownloads(),
                              PostgresFileEvents(file_changes), max_file_size, file_reads.bot_reader)
     bind_files(file_reads, file_writes, open_read_scope, follow_room_folder)
-    bind_file_publications(FilePublications(work, file_records, file_content, file_access, PostgresPublicationRooms()))
+    bind_file_publications(FilePublications(work, file_records, file_content, file_access, PostgresPublicationRooms(),
+                                            split_url))
     issues, issue_signals = PostgresIssues(), PostgresIssueSignals()
     issue_attachments = PostgresIssueAttachments(file_records, file_access)
     issue_bridges = PostgresIssueBridges()

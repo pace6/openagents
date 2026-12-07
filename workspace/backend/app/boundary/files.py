@@ -45,6 +45,11 @@ def file_publications(db, workspace_id):
         yield _publications
 
 
+def stored_live_preview(data: bytes):
+    """The URL and title a live preview's stored content holds (Files' rule, no store read)."""
+    return _publications.stored_live_preview(data)
+
+
 def file_reader(viewer) -> FileReader:
     """The Files reader for a resolved caller (services/visibility.resolve_viewer)."""
     return reader_of(viewer.kind, email=viewer.email, role=viewer.role, agent_name=viewer.agent_name,

@@ -4,8 +4,9 @@ A web project's content is its bundle; a live preview's content is the URL it sh
 title. The publication decisions are made here: which record an update acts on and who may update
 it, the refusal order, the room a new publication goes into, its owner and who sees it, the name
 it is stored under, and each commit point. FileRecords finds, locks and stages the record,
-FileContent stores, reads and drops the content, FileAccess answers the read and act rights, and
-PublicationRooms says whether the caller may publish into a room.
+FileContent stores, reads and drops the content, FileAccess answers the read and act rights,
+PublicationRooms says whether the caller may publish into a room, and UrlSplitter splits a live
+preview's URL into its parts.
 
 A publication runs on a worker thread, off the event loop: its storage save and its drops are
 waits on that thread (FileContent.store_now, FileContent.drop_now). Boundary records the upload
@@ -20,7 +21,6 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
-from urllib.parse import urlsplit
 
 from app.business.conversations import UnitOfWork
 from app.business.file_writes import FileRecords, FileWriter, NewFile, label_of, owner_for
@@ -45,23 +45,37 @@ def project_revision(record: StoredFile) -> str:
     return hashlib.sha256(record.storage_key.encode()).hexdigest()[:24]
 
 
-def live_preview_url(url: str) -> str:
+@dataclass(frozen=True)
+class UrlParts:
+    """A URL's scheme, its host in lower case ("" when it names none), and whether it carries a user
+    name or a password."""
+
+    scheme: str
+    host: str
+    has_credentials: bool
+
+
+class UrlSplitter(Protocol):
+    def __call__(self, url: str) -> UrlParts:
+        """The parts of `url`. Raises ValueError when `url` is not a valid URL (a bad port or a bad
+        bracketed host)."""
+
+
+def live_preview_url(url: str, split: UrlSplitter) -> str:
     """The URL a live preview may show: https anywhere, or http on this machine (browsers allow both
     in a frame). Refused as "invalid" otherwise."""
     url = (url or "").strip()
     if not url or len(url) > MAX_PREVIEW_URL or any(ord(c) < 33 for c in url):
         raise FileRejected("invalid", "Enter the full preview address, for example https://name.trycloudflare.com.")
     try:
-        parts = urlsplit(url)
-        parts.port
+        parts = split(url)
     except ValueError:
         raise FileRejected("invalid", "The preview address is not a valid URL.")
-    host = (parts.hostname or "").lower()
-    if not host:
+    if not parts.host:
         raise FileRejected("invalid", "The preview address has no host.")
-    if parts.username or parts.password:
+    if parts.has_credentials:
         raise FileRejected("invalid", "Remove the user name or password from the preview address.")
-    if parts.scheme == "https" or (parts.scheme == "http" and host in LOOPBACK):
+    if parts.scheme == "https" or (parts.scheme == "http" and parts.host in LOOPBACK):
         return url
     if parts.scheme == "http":
         raise FileRejected("invalid", "Use an https address. Browsers block plain http pages inside the workspace; "
@@ -69,8 +83,8 @@ def live_preview_url(url: str) -> str:
     raise FileRejected("invalid", "Only https addresses can be previewed.")
 
 
-def default_preview_title(url: str) -> str:
-    return urlsplit(url).hostname or "Live preview"
+def default_preview_title(url: str, split: UrlSplitter) -> str:
+    return split(url).host or "Live preview"
 
 
 @dataclass(frozen=True)
@@ -79,12 +93,12 @@ class LivePreview:
     title: str
 
 
-def live_preview_of(data: bytes) -> LivePreview:
+def live_preview_of(data: bytes, split: UrlSplitter) -> LivePreview:
     """The URL and title a live preview's stored content holds. Refused as "missing" when the
     content is not a live preview's."""
     try:
         stored = json.loads(data)
-        return LivePreview(live_preview_url(stored["url"]), str(stored.get("title") or "")[:120])
+        return LivePreview(live_preview_url(stored["url"], split), str(stored.get("title") or "")[:120])
     except (FileRejected, ValueError, KeyError, TypeError):
         raise FileRejected("missing", _MISSING[LIVE_PREVIEW_TYPE])
 
@@ -174,6 +188,8 @@ class FilePublicationsPort(Protocol):
 
     def live_preview(self, publication: Publication) -> LivePreview: ...
 
+    def stored_live_preview(self, data: bytes) -> LivePreview: ...
+
     def publish_web_project(self, writer: FileWriter, project_id: str | None, request: ProjectRequest) -> Published: ...
 
     def publish_live_preview(self, writer: FileWriter, preview_id: str | None,
@@ -182,12 +198,13 @@ class FilePublicationsPort(Protocol):
 
 class FilePublications:
     def __init__(self, work: UnitOfWork, files: PublicationRecords, content: PublicationContent,
-                 access: FileAccess, rooms: PublicationRooms):
+                 access: FileAccess, rooms: PublicationRooms, split: UrlSplitter):
         self.work = work
         self.files = files
         self.content = content
         self.access = access
         self.rooms = rooms
+        self.split = split
 
     # -- reads --------------------------------------------------------------------
 
@@ -214,7 +231,12 @@ class FilePublications:
             data = self.content.load(record)
         except (ValueError, KeyError, TypeError, RuntimeError, OSError):
             raise FileRejected("missing", _MISSING[LIVE_PREVIEW_TYPE])
-        return live_preview_of(data)
+        return self.stored_live_preview(data)
+
+    def stored_live_preview(self, data):
+        """The URL and title in a live preview's stored content; refused as "missing" when the
+        content is not a live preview's. Reads no store."""
+        return live_preview_of(data, self.split)
 
     # -- writes -------------------------------------------------------------------
 
@@ -259,20 +281,20 @@ class FilePublications:
         caller may not publish into ("missing"), or that inherits with no room ("invalid"). An update
         with no title keeps the stored preview's title, read from its content; an update keeps its
         room and visibility."""
-        url = live_preview_url(request.url)
+        url = live_preview_url(request.url, self.split)
         held = self.access.hold(writer.reader)
         given = (request.title or "").strip()
         room = request.room
         if preview_id:
             record = self._for_update(held, preview_id, LIVE_PREVIEW_TYPE, "You cannot update this live preview.")
-            title = given or self._stored_preview(record).title or default_preview_title(url)
+            title = given or self._stored_preview(record).title or default_preview_title(url, self.split)
         else:
             record = None
             if room:
                 room = self._room(held, room)
             if request.visibility == "inherit" and not room:
                 raise FileRejected("invalid", "Select a thread to inherit its sharing.")
-            title = given or default_preview_title(url)
+            title = given or default_preview_title(url, self.split)
         data = json.dumps({"url": url, "title": title}).encode()
         published = self._publish(writer, record, room, request.visibility, title + LIVE_PREVIEW_SUFFIX,
                                   LIVE_PREVIEW_TYPE, "live-preview.json", data)
