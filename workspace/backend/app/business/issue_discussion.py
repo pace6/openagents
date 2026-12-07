@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, NotRequired, Protocol, Sequence, TypedDict
 
-from app.business.approvals import IssueApprovalStaging
+from app.business.approvals import IssueApprovalEntry, IssueApprovalStaging
 from app.business.conversations import Message, UnitOfWork
 from app.business.issues import (
     IssueAttachmentReader, IssueAttachments, IssueAuthor, IssueRecord, IssueRejected,
@@ -115,7 +115,7 @@ class IssueReadback:
     knowledge: list[KnowledgeView]
     rooms: list[LinkedIssueRoom]
     latest: dict[str, dict]
-    approvals: list
+    approvals: list[IssueApprovalEntry]
     sharing: str
 
 
@@ -385,6 +385,15 @@ class IssueDiscussions:
     def _read_attachments(self, ids, reader):
         return [file for file, allowed in self.access.file_facts(ids, reader) if allowed]
 
+    def _add_agent_details(self, issue, people, email):
+        for person in people:
+            source = person["source"]
+            if source.startswith("openagents:"):
+                member = self.issues.agent(source.removeprefix("openagents:"))
+                owner = member.owner_email if member else None
+                person.update(owner_email=owner, owner_name=self.access.owner_name(owner),
+                              request_access=self.request_access(issue, member, email))
+
     def read_discussion(self, key, reader):
         issue = self._issue(key)
         rooms = self._visible_rooms(issue, reader)
@@ -397,17 +406,13 @@ class IssueDiscussions:
             files = {file.file_id: file for file in self._read_attachments(list(ids), reader)}
             for comment in comments:
                 comment["attachments"] = [files[id_] for id_ in comment.get("file_ids") or [] if id_ in files]
-        for person in people:
-            source = person["source"]
-            if source.startswith("openagents:"):
-                member = self.issues.agent(source.removeprefix("openagents:"))
-                owner = member.owner_email if member else None
-                person.update(owner_email=owner, owner_name=self.access.owner_name(owner),
-                              request_access=self.request_access(issue, member, reader.email))
+        self._add_agent_details(issue, people, reader.email)
         mode = self.discussion.sharing(issue, reader.email) if reader.email else "no"
         attachments = self._read_attachments(issue.file_ids or [], reader)
         knowledge = [entry for entry, allowed in self.access.knowledge_facts(issue.knowledge_ids or [], reader) if allowed]
-        return IssueReadback(issue, people, comments, attachments, knowledge, rooms, latest, approvals, mode)
+        # Roster members are no longer held here. Approval reads each owner at this later point.
+        receipts = [self.approvals.discussion_receipt(approval) for approval in approvals]
+        return IssueReadback(issue, people, comments, attachments, knowledge, rooms, latest, receipts, mode)
 
     def _is_agent_result(self, event, rooms):
         return bool(event and event.network_id == self.rooms.workspace_id()

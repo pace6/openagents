@@ -10,28 +10,12 @@ Sent with every iPhone push (apns_client, `aps.badge`) and read by the app
 reads something, since a push never comes to take the number down.
 """
 
-from sqlalchemy import func, select
+from functools import partial
 
-UNREAD_KINDS = ("mention", "dm")
-MOST = 999
+from app.business.notifications import badge_count
+from app.services.approvals import badge_pending
+from app.services.notify import badge_unread
 
 
 def badge_for(db, email: str) -> int:
-    from app.models import ApprovalRequest, NotificationRecord
-    email = (email or "").strip().lower()
-    if not email:
-        return 0
-    unread = db.execute(select(func.count()).select_from(NotificationRecord).where(
-        NotificationRecord.recipient_email == email,
-        NotificationRecord.status == "active",
-        NotificationRecord.is_read.is_(False),
-        NotificationRecord.kind.in_(UNREAD_KINDS),
-    )).scalar() or 0
-    pending = db.execute(select(func.count(func.distinct(ApprovalRequest.id))).select_from(NotificationRecord).join(
-        ApprovalRequest, ApprovalRequest.id == NotificationRecord.action_ref,
-    ).where(
-        NotificationRecord.recipient_email == email,
-        NotificationRecord.kind == "approval",
-        ApprovalRequest.status == "pending",
-    )).scalar() or 0
-    return min(MOST, int(unread) + int(pending))
+    return badge_count(email, partial(badge_unread, db), partial(badge_pending, db))

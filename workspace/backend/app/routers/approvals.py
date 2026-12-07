@@ -6,8 +6,8 @@ from fastapi import APIRouter, BackgroundTasks, Depends, Header, Path, Query
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app.access import verify_workspace_access
 from app.boundary.approvals import approval_caller, approval_operations
+from app.business.access import WorkspaceCredentials
 from app.business.approvals import ActionApproval, ApprovalDecision, ApprovalQuery, DecisionKind
 from app.business.approval_policy import KINDS, WORKSPACE_SCOPE, ActionKind, ApprovalRefused, PolicyRule as ApprovalPolicyRule
 from app.database import get_db
@@ -192,15 +192,11 @@ def put_policy(
     authorization: str | None = Header(None),
 ):
     workspace = _resolve_workspace(db, body.network)
-    if workspace is None:
-        return json_response(ResponseCode.NOT_FOUND, "Network not found")
-    if not verify_workspace_access(workspace, x_workspace_token, authorization, db=db, min_role="admin"):
-        return json_response(ResponseCode.FORBIDDEN, "Admin role required")
-    caller = approval_caller(x_workspace_token, authorization)
+    caller = WorkspaceCredentials(x_workspace_token, authorization)
     scope = (body.channel or "").strip() or WORKSPACE_SCOPE
     rules = [ApprovalPolicyRule(rule.kind, rule.policy, rule.description, rule.approver_email) for rule in body.rules]
-    with approval_operations(db, workspace.id) as operations:
+    with approval_operations(db, workspace.id if workspace is not None else "") as operations:
         try:
-            return success_response(operations.replace_policy(str(workspace.id), scope, rules, caller))
+            return success_response(operations.replace_policy(workspace, scope, rules, caller))
         except ApprovalRefused as exc:
             return json_response(exc.status, str(exc))

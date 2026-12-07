@@ -9,16 +9,16 @@ from openagents.core.onm_events import Event
 from openagents.core.onm_mods import EventRejected
 from sqlalchemy import select
 
-from app.access import approval_decision_actor, resolve_current_user, verify_workspace_access
+from app.access import resolve_current_user, verify_workspace_access
 from app.business.approval_cards import STATUS_PENDING
 from app.business.approval_policy import RISKS, normalize_email
-from app.business.approvals import DecisionActor, SpecialApprovalKind
+from app.business.approvals import HeldApprovalKind
 from app.business.conversations import ApprovedTarget, Message
 from app.business.room_messages import RoomAddress, RoomMessageStaging, RoomPostMessage
 from app.infrastructure.postgres.conversations import _scope_state
 from app.models import ApprovalPolicy, ApprovalRequest, CloudAgentConfig, User, Workspace, WorkspaceMember, WorkspaceMembership
 from app.services.approval_cards import linked_task
-from app.services.approvals import agent_owner_email
+from app.services.approvals import agent_owner_email, badge_pending
 from app.services.event_store import EventStore, ReceiptId, Service
 from app.services.room_agent_event_access import sanitize_scoped_post, scoped_event_allowed, scoped_node
 
@@ -91,7 +91,7 @@ class PostgresApprovals:
     def discussion(self, workspace, rooms):
         row = ApprovalRequest
         return _db().scalars(select(row).where(
-            row.workspace_id == workspace, row.channel_name.in_(set(rooms)), row.kind == SpecialApprovalKind.ISSUE_REQUEST,
+            row.workspace_id == workspace, row.channel_name.in_(set(rooms)), row.kind == HeldApprovalKind.ISSUE_REQUEST,
         )).all()
 
     def in_rooms(self, workspace, rooms):
@@ -103,6 +103,9 @@ class PostgresApprovals:
     def statuses(self, workspace, ids):
         row = ApprovalRequest
         return dict(_db().execute(select(row.id, row.status).where(row.workspace_id == workspace, row.id.in_(ids))).all())
+
+    def badge_pending(self, email):
+        return badge_pending(_db(), email)
 
     def create(self, workspace, request, values):
         row = ApprovalRequest(workspace_id=workspace, channel_name=request.room, requested_by=request.agent,
@@ -159,10 +162,6 @@ class PostgresApprovalAccess:
         return _db().scalars(select(WorkspaceMembership.role).join(User, User.id == WorkspaceMembership.user_id).where(
             WorkspaceMembership.workspace_id == workspace, User.email == email,
         )).one_or_none()
-
-    def decision_actor(self, workspace, caller):
-        actor, label, role = approval_decision_actor(_db(), workspace, caller.workspace_credential, caller.authorization)
-        return DecisionActor(actor, label, role) if actor is not None else None
 
     def policy_editor(self, caller):
         user = resolve_current_user(_db(), caller.authorization)

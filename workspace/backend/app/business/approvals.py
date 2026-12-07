@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from typing import Protocol, TypedDict
 
+from app.business.access import ApprovalCaller, DecisionActor, LockedDecisionAccess, WorkspaceCredentials
 from app.business.approval_cards import (
     STATUS_APPROVED, STATUS_EXPIRED, STATUS_PENDING, STATUS_REJECTED, kind_class, notification_copy,
     request_text, resolution_text, serialize,
@@ -21,15 +22,18 @@ from app.business.notifications import NotificationDraft, NotificationStaging
 
 
 class SpecialApprovalKind(StrEnum):
-    SERVICE_REQUEST = "service_request"
-    ROOM_REQUEST = "thread_agent_request"
-    ISSUE_REQUEST = "issue_agent_request"
     AGENT_CONSENT = "agent_sharing_request"
     THREAD_CONSENT = "thread_agent_access_request"
     PUBLIC_SHARE = "public_share_request"
 
 
-HELD_WORK = (SpecialApprovalKind.SERVICE_REQUEST, SpecialApprovalKind.ROOM_REQUEST, SpecialApprovalKind.ISSUE_REQUEST)
+class HeldApprovalKind(StrEnum):
+    SERVICE_REQUEST = "service_request"
+    ROOM_REQUEST = "thread_agent_request"
+    ISSUE_REQUEST = "issue_agent_request"
+
+
+HELD_WORK = tuple(HeldApprovalKind)
 CONSENT = (SpecialApprovalKind.AGENT_CONSENT, SpecialApprovalKind.THREAD_CONSENT)
 
 
@@ -49,21 +53,6 @@ class ApprovalAppendRefused(RuntimeError):
 
 
 @dataclass(frozen=True)
-class ApprovalCaller:
-    """An identity checked at entry. Access retains the proof for the in-transaction read."""
-    person: str | None
-    authorization: str | None
-    workspace_credential: str | None
-
-
-@dataclass(frozen=True)
-class DecisionActor:
-    id: str
-    label: str
-    role: str | None
-
-
-@dataclass(frozen=True)
 class ActionApproval:
     room: str
     agent: str
@@ -80,11 +69,15 @@ class ActionApproval:
 class HeldApprovalDraft:
     room: str
     agent: str
-    kind: SpecialApprovalKind
+    kind: HeldApprovalKind
     action: str
     details: str
     assignee: str
     requirements: dict
+
+    def __post_init__(self):
+        if not isinstance(self.kind, HeldApprovalKind):
+            raise ValueError("Only held work can be staged as a held approval")
 
 
 @dataclass(frozen=True)
@@ -178,8 +171,7 @@ class ApprovalAccess(Protocol):
     def owners(self, workspace: str) -> dict[str, str | None]: ...
     def reviewers(self, workspace: str) -> Sequence[tuple[str, str]]: ...
     def reviewer_role(self, workspace: str, email: str | None) -> str | None: ...
-    def decision_actor(self, workspace: ApprovalWorkspace, caller: ApprovalCaller) -> DecisionActor | None: ...
-    def policy_editor(self, caller: ApprovalCaller) -> str: ...
+    def policy_editor(self, caller: WorkspaceCredentials) -> str: ...
     def event_write_allowed(self, workspace: ApprovalWorkspace, message: Message) -> Message | None: ...
 
 
@@ -208,19 +200,29 @@ class ApprovalStaging(HeldApprovalStaging, Protocol):
 
 
 def held_approval_draft(room, reviewer, details, trigger_id, snapshot) -> HeldApprovalDraft:
-    kind = SpecialApprovalKind(reviewer.kind)
+    kind = HeldApprovalKind(reviewer.kind)
     return HeldApprovalDraft(room, reviewer.agent_name, kind,
                              f"Start a task with {reviewer.display_name or reviewer.agent_name}",
                              details, reviewer.email, {
                                  "members": [reviewer.email], "approved_by": [], "role_required": None,
                                  "role_approved": False, "service_trigger": snapshot, "trigger_event_id": trigger_id,
                                  "agent_owner": reviewer.email if kind in (
-                                     SpecialApprovalKind.ROOM_REQUEST, SpecialApprovalKind.ISSUE_REQUEST) else None,
+                                     HeldApprovalKind.ROOM_REQUEST, HeldApprovalKind.ISSUE_REQUEST) else None,
                              })
+
+
+@dataclass(frozen=True)
+class IssueApprovalEntry:
+    id: str
+    action: str
+    created_at: datetime | None
+    approval: dict
 
 
 class IssueApprovalStaging(Protocol):
     def discussion_approvals(self, workspace: str, rooms: Sequence[str]) -> Sequence[ApprovalRecord]: ...
+
+    def discussion_receipt(self, approval: ApprovalRecord) -> IssueApprovalEntry: ...
     def expire_room_approvals(self, workspace: str, rooms: Sequence[str], when: datetime) -> None: ...
 
 
@@ -245,7 +247,8 @@ class ApprovalPort(ApprovalExpiryPort, Protocol):
     def read_approval(self, workspace: str, approval_id: str, requesting_agent: str | None = None) -> dict: ...
     def list_approvals(self, workspace: str, query: ApprovalQuery) -> dict: ...
     def read_policy(self, workspace: str, scope: str) -> dict: ...
-    def replace_policy(self, workspace: str, scope: str, rules: list[PolicyRule], caller: ApprovalCaller) -> dict: ...
+    def replace_policy(self, workspace: ApprovalWorkspace | None, scope: str, rules: list[PolicyRule],
+                       caller: WorkspaceCredentials) -> dict: ...
     def decide_approval(self, workspace: ApprovalWorkspace, approval_id: str, caller: ApprovalCaller,
                         decision: ApprovalDecision) -> DecisionReceipt: ...
 
@@ -259,12 +262,17 @@ def _expiry(when: datetime) -> ApprovalWrite:
 
 
 class IssueApprovalRecords:
-    def __init__(self, approvals: Approvals, staging: ApprovalStaging):
+    def __init__(self, approvals: Approvals, staging: ApprovalStaging, access: ApprovalAccess):
         self.approvals = approvals
         self.staging = staging
+        self.access = access
 
     def discussion_approvals(self, workspace, rooms):
         return self.approvals.discussion(workspace, rooms)
+
+    def discussion_receipt(self, approval):
+        owner = self.access.agent_owner(approval.workspace_id, approval.requested_by)
+        return IssueApprovalEntry(approval.id, approval.action, approval.created_at, serialize(approval, owner_email=owner))
 
     def expire_room_approvals(self, workspace, rooms, when):
         for approval in self.approvals.in_rooms(workspace, rooms):
@@ -275,11 +283,12 @@ class ApprovalOperations:
     def __init__(self, work: UnitOfWork, approvals: Approvals, policies: ApprovalPolicies, access: ApprovalAccess,
                  applicability: ApprovalApplicability, subjects: ApprovalSubjects, staging: ApprovalStaging,
                  messages: ApprovalMessages, notifications: NotificationStaging, bridges: ApprovalDecisionBridges,
-                 ttl_hours: int):
+                 ttl_hours: int, *, workspace_access: LockedDecisionAccess):
         self.work = work
         self.approvals = approvals
         self.policies = policies
         self.access = access
+        self.workspace_access = workspace_access
         self.applicability = applicability
         self.subjects = subjects
         self.staging = staging
@@ -322,15 +331,20 @@ class ApprovalOperations:
                 "policies": list(POLICIES), "defaults": []}
 
     def replace_policy(self, workspace, scope, rules, caller):
+        if workspace is None:
+            raise ApprovalRefused(404, "Network not found")
+        if not self.workspace_access.allowed(workspace, caller, minimum_role="admin"):
+            raise ApprovalRefused(403, "Admin role required")
+        workspace_id = str(workspace.id)
         self.work.open()
         try:
-            clean = validate_rules(rules, lambda email: self.access.reviewer_role(workspace, email))
-            saved = self.policies.replace(workspace, scope, clean, self.access.policy_editor(caller))
+            clean = validate_rules(rules, lambda email: self.access.reviewer_role(workspace_id, email))
+            saved = self.policies.replace(workspace_id, scope, clean, self.access.policy_editor(caller))
             self._commit()
         except Exception:
             self.work.rollback()
             raise
-        return {"scope": scope, "rules": self._effective_rules(workspace, scope), "saved": saved.rules}
+        return {"scope": scope, "rules": self._effective_rules(workspace_id, scope), "saved": saved.rules}
 
     def request_approval(self, workspace, request):
         if request.kind not in KINDS:
@@ -423,7 +437,7 @@ class ApprovalOperations:
                 raise ApprovalRefused(404, "Approval not found")
             if row.status != STATUS_PENDING:
                 raise ApprovalRefused(400, f"Approval is already {row.status}")
-            actor = self.access.decision_actor(workspace, caller)
+            actor = self.workspace_access.decision_actor(workspace, caller)
             self._check_reviewer(row, actor)
             self._decide(workspace, row, actor, decision)
             self._commit()

@@ -73,6 +73,32 @@ LEGACY_ADAPTER_IMPORTS = {
 TEMPORARY_IMPORTS = {
     ("app.infrastructure.postgres.scheduled_messages", "app.access", "verify_workspace_access"):
         "Sharing/Workspace push 2: the Access fact for scheduled event writes.",
+    ("app.infrastructure.postgres.access", "app.access", "approval_decision_actor"):
+        "Sharing/Workspace push 2: the role and profile fact after the approval lock.",
+    ("app.infrastructure.postgres.access", "app.access", "verify_workspace_access"):
+        "Sharing/Workspace push 2: Workspace access for policy replacement and notification id operations.",
+    ("app.infrastructure.postgres.approvals", "app.access", "resolve_current_user"):
+        "Sharing/Workspace push 2: the profile read for the policy editor.",
+    ("app.infrastructure.postgres.approvals", "app.access", "verify_workspace_access"):
+        "Approval/Sharing push 3: the current shared event credential for approval writes.",
+    ("app.infrastructure.postgres.approvals", "app.services.approval_cards", "linked_task"):
+        "Tasks slice: the linked task read before approval parking or restoration.",
+    ("app.infrastructure.postgres.approvals", "app.services.approvals", "agent_owner_email"):
+        "Approval/Sharing push 3: the current agent owner fact for requests and approval readback.",
+    ("app.infrastructure.postgres.approvals", "app.services.room_agent_event_access", "scoped_node"):
+        "Approval/Sharing push 3: the scoped connection lookup for an event write.",
+    ("app.infrastructure.postgres.approvals", "app.services.room_agent_event_access", "scoped_event_allowed"):
+        "Approval/Sharing push 3: the scoped connection's right to post the event.",
+    ("app.infrastructure.postgres.approvals", "app.services.room_agent_event_access", "sanitize_scoped_post"):
+        "Approval/Sharing push 3: the payload and target limits on a scoped post.",
+    ("app.infrastructure.postgres.notifications", "app.services.visibility", "hidden_channel_names"):
+        "Sharing/Workspace push 2: the room visibility fact for the notification inbox.",
+    ("app.read_composition", "app.services.public_shares", "resolve_request"):
+        "Approval/Sharing push 4: the artifact-publication decision bridge.",
+    ("app.read_composition", "app.services.agent_sharing_requests", "resolve_request"):
+        "Approval/Sharing push 3: the agent-consent decision bridge.",
+    ("app.read_composition", "app.services.service_requests", "release_request"):
+        "Approval/Sharing push 3: the held Room, Issue and service work decision bridge.",
 }
 BRIDGE_RECEIVERS = ("app.services", "app.infrastructure", "app.business", "app.mods")
 MESSAGE_STAGING_OWNERS = {

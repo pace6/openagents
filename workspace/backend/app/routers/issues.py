@@ -338,11 +338,10 @@ def get_issue(
     for item in result.comments:
         if "attachments" in item:
             item["attachments"] = [asdict(file) for file in item["attachments"]]
-    from app.services.approvals import serialize_with_owner
     for approval in result.approvals:
         result.comments.append({"id": approval.id, "author": "system:approval", "author_name": "Approval",
                                 "kind": "approval", "content": approval.action, "source_event_id": None,
-                                "created_at": _iso(approval.created_at), "approval": serialize_with_owner(db, approval)})
+                                "created_at": _iso(approval.created_at), "approval": approval.approval})
     result.comments.sort(key=lambda item: (item["created_at"], item["id"]))
     return success_response(_serialize(result.issue) | {
         "attachments": [asdict(file) for file in result.attachments],

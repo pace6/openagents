@@ -195,8 +195,11 @@ def get_badge(
     user = resolve_current_user(db, authorization)
     if not user:
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid identity token")
-    from app.services.badge import badge_for
-    return success_response({"count": badge_for(db, user.email)})
+    from app.boundary.notifications import notification_operations
+
+    with notification_operations(db) as operations:
+        count = operations.badge(user.email)
+    return success_response({"count": count})
 
 
 @router.get("/account/profile")

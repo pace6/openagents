@@ -5,11 +5,11 @@ from datetime import datetime, timezone
 
 from sqlalchemy import func, or_, select, update
 
-from app.business.notifications import SIGNAL_KINDS, NotificationAudience, NotificationDraft, NotificationQuery
+from app.business.notifications import SIGNAL_KINDS, NotificationAudience, NotificationInsert, NotificationQuery
 from app.infrastructure.issue_signals import issue_signal_channel
 from app.infrastructure.postgres.conversations import _scope_state
 from app.models import NotificationRecord, Workspace
-from app.services.notify import notify
+from app.services.notify import badge_unread, schedule_push
 from app.services.unread_window import unread_cutoff_ms
 from app.services.visibility import hidden_channel_names
 
@@ -19,8 +19,12 @@ def notification_cutoff() -> datetime:
 
 
 class PostgresNotifications:
-    def notify(self, workspace: str, draft: NotificationDraft, *, after_commit=None):
-        return notify(_scope_state.get().store.db, workspace, after_commit=after_commit, **asdict(draft))
+    def insert(self, draft: NotificationInsert):
+        db = _scope_state.get().store.db
+        row = NotificationRecord(**asdict(draft))
+        db.add(row)
+        db.flush()
+        return row
 
     def locate(self, notification_id: str):
         db = _scope_state.get().store.db
@@ -43,6 +47,9 @@ class PostgresNotifications:
             *self._audience(workspace, audience),
             NotificationRecord.status == "active", NotificationRecord.is_read.is_(False),
         )) or 0
+
+    def badge_unread(self, email):
+        return badge_unread(_scope_state.get().store.db, email)
 
     def _audience(self, workspace: str, audience: NotificationAudience):
         row = NotificationRecord
@@ -97,3 +104,8 @@ class PostgresNotificationAccess:
     def hidden_rooms(self, workspace, viewer):
         store = _scope_state.get().store
         return frozenset(hidden_channel_names(store.db, workspace, store.authority.principal))
+
+
+class PostgresNotificationDelivery:
+    def schedule(self, push, after_commit):
+        schedule_push(_scope_state.get().store.db, push, after_commit)

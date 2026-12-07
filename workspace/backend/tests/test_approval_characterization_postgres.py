@@ -9,13 +9,14 @@ from threading import Event
 import pytest
 import httpx
 from fastapi.testclient import TestClient
-from sqlalchemy import delete, event, select, text
+from sqlalchemy import delete, event, select, text, update
 from sqlalchemy.orm import Session
 
 from app.database import SessionLocal
 from app.models import (
-    ApprovalRequest, Channel, ChannelHumanMember, ChannelMember, DeviceToken, EventRecord, FileRecord, IssueThread,
-    KanbanTask, NotificationRecord, PublicShare, ResourceGrant, Workspace, WorkspaceMember,
+    ApprovalRequest, Channel, ChannelHumanMember, ChannelMember, DeviceToken, EventRecord, FileRecord, Issue, IssueThread,
+    KanbanTask, KnowledgeEntry, NotificationRecord, PublicShare, ResourceGrant, User, Workspace, WorkspaceMember,
+    WorkspaceMembership,
 )
 from app.storage import get_file_store
 from tests.approval_helpers import ask, ask_public, decide, publish_file, upload_public_file
@@ -263,6 +264,81 @@ def test_decision_uses_the_current_reviewer_profile_after_waiting_for_the_lock(c
     }))
     decision = next(event for event in polled["events"] if event["id"] == message_id)
     assert decision["payload"]["sender_name"] == "Renamed Reviewer"
+
+
+def test_decision_uses_the_entry_role_when_reviewer_is_demoted_during_the_lock_wait(client, pg, workspace, sign_in):
+    reviewer = sign_in(workspace, "role-reviewer", "admin")
+    requested = saved(ask(client, workspace, source="openagents:declared-agent"))
+    approval_id = requested["id"]
+    assert requested["required_role"] == "admin"
+
+    with ThreadPoolExecutor(max_workers=1) as worker, Session(pg) as blocker:
+        blocker.execute(select(ApprovalRequest.id).where(ApprovalRequest.id == approval_id).with_for_update())
+        pid = blocker.scalar(text("SELECT pg_backend_pid()"))
+        pending = worker.submit(decide, client, workspace, approval_id, reviewer)
+        try:
+            wait_for_lock(pg, pid, "%FROM approvals%FOR UPDATE%", pending)
+            with Session(pg) as writer:
+                membership = writer.scalars(select(WorkspaceMembership).join(
+                    User, WorkspaceMembership.user_id == User.id,
+                ).where(WorkspaceMembership.workspace_id == workspace["id"],
+                        User.email == "role-reviewer@issue.test")).one()
+                membership.role = "viewer"
+                writer.commit()
+        finally:
+            blocker.commit()
+        receipt = saved(pending.result(timeout=4))
+    assert (receipt["status"], receipt["resolved_by_role"]) == ("approved", "admin")
+
+    with Session(pg) as reader:
+        approval = reader.get(ApprovalRequest, approval_id)
+        assert (approval.status, approval.resolved_by_role) == ("approved", "admin")
+    followup = saved(ask(client, workspace, source="openagents:declared-agent"))["id"]
+    response = decide(client, workspace, followup, reviewer)
+    assert response.status_code == 403
+    assert response.json()["message"] == "This action requires admin approval; your role is viewer"
+
+
+def test_issue_approval_receipt_reads_owner_after_the_roster(client, pg, db, workspace, sign_in):
+    author = sign_in(workspace, "issue-author")
+    workspace_id = workspace["id"]
+    issue_id = saved(client.post(route(workspace, "issues"), headers=author, json={"title": "Review report"}))["id"]
+    work_room = room(db, workspace, "issue-work-owner-read")
+    channel_id = db.scalar(select(Channel.id).where(Channel.workspace_id == workspace_id, Channel.name == work_room))
+    db.get(WorkspaceMember, (workspace_id, "agent-alpha")).owner_email = "old-owner@issue.test"
+    knowledge = KnowledgeEntry(workspace_id=workspace_id, title="Context", slug="context", visibility="public",
+                               created_by="human:issue-author@issue.test")
+    approval = ApprovalRequest(workspace_id=workspace_id, channel_name=work_room, requested_by="agent-alpha",
+                               kind="issue_agent_request", action="Review report", required_role="any", status="pending")
+    db.add_all([IssueThread(issue_id=issue_id, channel_id=channel_id),
+                ChannelMember(channel_id=channel_id, agent_name="agent-alpha"), knowledge, approval])
+    db.flush()
+    db.get(Issue, issue_id).knowledge_ids = [knowledge.id]
+    approval_id = approval.id
+    db.commit()
+
+    owner_changes = []
+
+    def change_owner_after_roster(conn, cursor, statement, parameters, context, executemany):
+        if owner_changes or "FROM knowledge_entries" not in statement:
+            return
+        with pg.begin() as writer:
+            changed = writer.execute(update(WorkspaceMember).where(
+                WorkspaceMember.workspace_id == workspace_id, WorkspaceMember.agent_name == "agent-alpha",
+            ).values(owner_email="new-owner@issue.test"))
+            owner_changes.append(changed.rowcount)
+
+    event.listen(pg, "before_cursor_execute", change_owner_after_roster)
+    try:
+        detail = saved(client.get(route(workspace, f"issues/{issue_id}"), headers=author))
+    finally:
+        event.remove(pg, "before_cursor_execute", change_owner_after_roster)
+
+    assert owner_changes == [1]
+    agent = next(item for item in detail["participants"] if item["source"] == "openagents:agent-alpha")
+    receipt = next(item["approval"] for item in detail["comments"] if item["id"] == approval_id)
+    assert agent["owner_email"] == "old-owner@issue.test"
+    assert receipt["owner_email"] == "new-owner@issue.test"
 
 
 @pytest.fixture

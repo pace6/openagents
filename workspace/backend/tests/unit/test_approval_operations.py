@@ -4,8 +4,9 @@ from types import SimpleNamespace
 import pytest
 
 from app.business.approval_policy import ApprovalRefused, PolicyRule, validate_rules
+from app.business.access import ApprovalCaller, DecisionActor, WorkspaceCredentials
 from app.business.approvals import (
-    ActionApproval, ApprovalCaller, ApprovalDecision, ApprovalOperations, DecisionActor, DecisionKind,
+    ActionApproval, ApprovalDecision, ApprovalOperations, DecisionKind, HeldApprovalDraft, SpecialApprovalKind,
 )
 
 
@@ -21,6 +22,9 @@ class MemoryApproval:
         self.task_row = SimpleNamespace(status="in_progress")
         self.accepted = True
         self.staged = False
+        self.committed = {}
+        self.may_edit = False
+        self.wake = None
 
     def open(self):
         self.calls.append("open")
@@ -31,6 +35,7 @@ class MemoryApproval:
     def commit(self):
         assert self.staged
         self.staged = False
+        self.committed = {row.id: (row.status, row.resolution_event_id) for row in self.records}
         self.calls.append(("commit", tuple(row.status for row in self.records)))
 
     def rollback(self):
@@ -39,6 +44,21 @@ class MemoryApproval:
 
     def read(self, workspace, scope):
         return SimpleNamespace(rules=self.rules if scope == "*" else [])
+
+    def allowed(self, workspace, caller, *, minimum_role=None):
+        self.calls.append(("workspace access", workspace.id, minimum_role))
+        return self.may_edit and minimum_role == "admin"
+
+    def reviewer_role(self, workspace, email):
+        return dict(self.reviewers(workspace)).get(email)
+
+    def policy_editor(self, caller):
+        return "editor@test"
+
+    def replace(self, workspace, scope, rules, editor):
+        self.rules = rules
+        self.calls.append(("policy", workspace, scope, editor))
+        return self.read(workspace, scope)
 
     def match(self, conditions, action, details):
         return self.matches
@@ -105,6 +125,8 @@ class MemoryApproval:
 
     def decision_delivery(self, approval, hosted_only):
         self.calls.append(("delivery", hosted_only))
+        assert self.committed.get(approval.id) == (approval.status, approval.resolution_event_id)
+        return self.wake
 
     def due(self, cutoff):
         return [row for row in self.records if row.expires_at is not None
@@ -118,7 +140,7 @@ class MemoryApproval:
 def approvals():
     memory = MemoryApproval()
     return memory, ApprovalOperations(memory, memory, memory, memory, memory, memory, memory,
-                                      memory, memory, memory, 24)
+                                      memory, memory, memory, 24, workspace_access=memory)
 
 
 @pytest.mark.parametrize("kind,owner,rules,requester,expected,role,assignee", [
@@ -164,6 +186,66 @@ def test_uncertain_named_condition_applies_and_partial_vote_keeps_task_parked(ap
     assert memory.calls.count(("commit", ("pending",))) == 2
     assert memory.task_row.status == "need_input" and pending.wake is None
 
+
+def test_named_reviewer_and_required_role_both_approve(approvals):
+    memory, operation = approvals
+    memory.rules = [
+        {"kind": "deploy", "policy": "admin"},
+        {"kind": "custom:review", "policy": "member", "description": "Review", "approver_email": "member@test"},
+    ]
+    memory.matches = {"0": "match"}
+    initial = operation.request_approval(memory.workspace_row, ActionApproval("task:review", "agent", "deploy", "Deploy"))
+    memory.actor = DecisionActor("member@test", "Named Member", "member")
+    approve = ApprovalDecision(DecisionKind.APPROVE, None)
+    pending = operation.decide_approval(memory.workspace_row, initial["id"], ApprovalCaller("member@test", None, None), approve)
+    assert pending.approval["status"] == "pending"
+    assert pending.approval["policy_requirements"]["approved_by"] == ["member@test"]
+    assert not pending.approval["policy_requirements"]["role_approved"]
+    assert pending.wake is None
+
+    memory.actor = DecisionActor("reviewer@test", "Admin", "admin")
+    result = operation.decide_approval(memory.workspace_row, initial["id"], ApprovalCaller("reviewer@test", None, None), approve)
+    assert result.approval["status"] == "approved"
+    assert result.approval["policy_requirements"]["approved_by"] == ["member@test", "reviewer@test"]
+    assert result.approval["policy_requirements"]["role_approved"]
+
+
+def test_terminal_approval_reads_hosted_delivery_after_commit(approvals):
+    memory, operation = approvals
+    initial = operation.request_approval(memory.workspace_row, ActionApproval("task:review", "agent", "deploy", "Deploy"))
+    memory.wake = SimpleNamespace(id="message")
+    memory.calls.clear()
+    result = operation.decide_approval(memory.workspace_row, initial["id"], ApprovalCaller("reviewer@test", None, None),
+                                       ApprovalDecision(DecisionKind.APPROVE, None))
+    assert result.approval["status"] == "approved"
+    assert result.wake is memory.wake
+    assert memory.calls[-2:] == [("commit", ("approved",)), ("delivery", True)]
+
+
+def test_held_work_draft_refuses_a_consent_kind():
+    with pytest.raises(ValueError, match="Only held work"):
+        HeldApprovalDraft("room", "agent", SpecialApprovalKind.AGENT_CONSENT, "action", "details", "reviewer@test", {})
+
+
+def test_policy_replacement_refuses_missing_workspace_then_admin_before_validation(approvals):
+    memory, operation = approvals
+    caller = WorkspaceCredentials(None, None)
+    invalid = [PolicyRule("unknown", "allow")]
+    with pytest.raises(ApprovalRefused, match="Network not found") as missing:
+        operation.replace_policy(None, "*", invalid, caller)
+    assert missing.value.status == 404
+    assert memory.calls == []
+    with pytest.raises(ApprovalRefused, match="Admin role required") as denied:
+        operation.replace_policy(memory.workspace_row, "*", invalid, caller)
+    assert denied.value.status == 403
+    assert memory.calls == [("workspace access", "workspace", "admin")]
+    memory.may_edit = True
+    with pytest.raises(ApprovalRefused, match="Unknown action kind") as invalid_rule:
+        operation.replace_policy(memory.workspace_row, "*", invalid, caller)
+    assert invalid_rule.value.status == 400
+    assert memory.rules == []
+    saved = operation.replace_policy(memory.workspace_row, "*", [PolicyRule("deploy", "allow")], caller)
+    assert saved["saved"] == [{"kind": "deploy", "policy": "allow"}]
 
 def test_terminal_decision_uses_current_actor_and_checks_row_before_access(approvals):
     memory, operation = approvals

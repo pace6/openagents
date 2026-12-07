@@ -244,6 +244,9 @@ class MemoryBridges:
         assert workspace == "workspace"
         return rooms
 
+    def discussion_receipt(self, approval):
+        return approval
+
 
 class MemoryRooms:
     def __init__(self, work, failure, event_writes):

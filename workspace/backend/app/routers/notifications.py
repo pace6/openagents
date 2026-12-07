@@ -5,6 +5,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.boundary.notifications import notification_operations
+from app.business.access import WorkspaceCredentials
 from app.business.notifications import NotificationDraft, NotificationQuery, NotificationRefused, NotificationRow, NotificationViewer
 from app.database import get_db
 from app.response import ResponseCode, json_response, success_response
@@ -55,17 +56,6 @@ def _workspace(db, network, token, authorization):
     if not _verify_workspace_access(workspace, token, authorization):
         return None, json_response(ResponseCode.UNAUTHORIZED, "Invalid credentials")
     return workspace, None
-
-
-def _located(db, notification_id, token, authorization):
-    with notification_operations(db) as operations:
-        try:
-            notification = operations.locate(notification_id)
-        except NotificationRefused as exc:
-            return None, json_response(exc.status, str(exc))
-    if not _verify_workspace_access(notification.workspace, token, authorization):
-        return None, json_response(ResponseCode.UNAUTHORIZED, "Invalid credentials")
-    return notification, None
 
 
 @router.post("/notifications")
@@ -122,11 +112,12 @@ def get_notification(
     x_workspace_token: str | None = Header(None),
     authorization: str | None = Header(None),
 ):
-    notification, error = _located(db, notification_id, x_workspace_token, authorization)
-    if error:
-        return error
-    with notification_operations(db, notification.workspace.id) as operations:
-        return success_response(_serialize_notification(operations.read_notification(notification)))
+    with notification_operations(db) as operations:
+        try:
+            notification = operations.read_notification(notification_id, WorkspaceCredentials(x_workspace_token, authorization))
+        except NotificationRefused as exc:
+            return json_response(exc.status, str(exc))
+    return success_response(_serialize_notification(notification))
 
 
 @router.patch("/notifications/{notification_id}/read")
@@ -136,12 +127,12 @@ def mark_notification_read(
     x_workspace_token: str | None = Header(None),
     authorization: str | None = Header(None),
 ):
-    notification, error = _located(db, notification_id, x_workspace_token, authorization)
-    if error:
-        return error
-    with notification_operations(db, notification.workspace.id) as operations:
-        operations.mark_read(notification)
-    return success_response({"id": notification.row.id, "is_read": True})
+    with notification_operations(db) as operations:
+        try:
+            marked = operations.mark_read(notification_id, WorkspaceCredentials(x_workspace_token, authorization))
+        except NotificationRefused as exc:
+            return json_response(exc.status, str(exc))
+    return success_response({"id": marked, "is_read": True})
 
 
 @router.patch("/notifications/read-all")
@@ -183,9 +174,9 @@ def dismiss_notification(
     x_workspace_token: str | None = Header(None),
     authorization: str | None = Header(None),
 ):
-    notification, error = _located(db, notification_id, x_workspace_token, authorization)
-    if error:
-        return error
-    with notification_operations(db, notification.workspace.id) as operations:
-        operations.dismiss(notification)
-    return success_response({"id": notification.row.id, "status": "dismissed"})
+    with notification_operations(db) as operations:
+        try:
+            dismissed = operations.dismiss(notification_id, WorkspaceCredentials(x_workspace_token, authorization))
+        except NotificationRefused as exc:
+            return json_response(exc.status, str(exc))
+    return success_response({"id": dismissed, "status": "dismissed"})

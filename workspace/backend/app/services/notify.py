@@ -1,56 +1,25 @@
 # -*- coding: utf-8 -*-
-"""
-Inbox notifications — one call that both files the record and wakes the phone.
+"""Notification push transport and the staging entry for legacy producers.
 
-Every producer here had already decided that a person needs to know something:
-a Kanban card blocked on human input, a workflow step waiting on a decision, an
-agent saying so explicitly through `POST /v1/notifications`. Until this module
-existed each of them wrote a `NotificationRecord` and stopped, so the message
-only ever arrived if the user happened to open the app and look — the one
-condition under which they did not need telling.
-
-`notify()` is deliberately the only way in. Four call sites wrote those records
-before, and adding "…and also push" to each of them guarantees the fifth one
-forgets; making the insert and the push the same call means a producer cannot
-file a notification that silently never leaves the database.
-
-## Ordering
-
-The push is fired from an `after_commit` hook rather than inline, because the
-record's own transaction may still roll back — a notification that reaches the
-phone for a card whose move was rolled back is worse than a late one. If the
-caller never commits, nothing is sent.
-
-## Failure
-
-Best-effort throughout: a send that fails is logged and dropped. Nothing here
-may break the work that produced the notification — the card still moves, the
-workflow still advances.
+Legacy producers own their transaction and share the Business Logic staging
+rule with the composed Notification operation. Delivery starts after commit
+and rechecks the saved row on a fresh session before sending.
 """
 
 import logging
 import threading
+from dataclasses import asdict
 
-from sqlalchemy import event as sa_event
+from sqlalchemy import event as sa_event, func, select
 
+from app.business.notifications import (
+    BADGE_SIGNAL_KINDS, REASON_APPROVAL, REASON_ERROR, REASON_TASK_COMPLETED, NotificationDraft, NotificationPush,
+    stage_notification,
+)
 from app.database import SessionLocal
 from app.models import NotificationRecord
 
 logger = logging.getLogger(__name__)
-
-# Which push reason an inbox notification travels under, and so which switch on
-# the mobile Notifications screen can mute it (see `push._REASON_PREF_KEY`).
-#
-# "approval" is the one that was defined on both sides and never produced: the
-# client has shipped the switch since the first push release, and these two
-# states — a card that cannot proceed, a workflow step waiting on a person —
-# are exactly what it was reserved for.
-REASON_APPROVAL = "approval"
-REASON_TASK_COMPLETED = "task_completed"
-REASON_ERROR = "error"
-
-_DEFAULT_REASON = REASON_TASK_COMPLETED
-
 
 def notify(
     db,
@@ -79,71 +48,34 @@ def notify(
     justify a phone buzzing — worth finding later, not worth interrupting
     anyone for.
     """
-    record = NotificationRecord(
-        workspace_id=str(workspace_id),
-        created_by=source,
-        title=title,
-        message=message,
-        priority=priority or "normal",
-        channel_name=channel_name,
-        thread_id=thread_id,
-        link_url=link_url,
-        recipient_email=(recipient_email or "").strip().lower() or None,
-        kind=kind,
-        action_ref=action_ref,
-    )
-    db.add(record)
-    # Needed before the hook is armed: the id is what the phone uses to open
-    # this exact notification, and it does not exist until the INSERT lands.
-    db.flush()
+    draft = NotificationDraft(source, title, message, priority, channel_name, thread_id, link_url,
+                              reason, push, recipient_email, kind, action_ref)
 
-    if not push:
+    def insert(values):
+        record = NotificationRecord(**asdict(values))
+        db.add(record)
+        db.flush()
         return record
 
-    # Plain values, captured now. The hook runs after the session has
-    # committed, at which point touching the ORM object could re-query on a
-    # session the caller may already have closed.
-    snapshot = {
-        "id": record.id,
-        "workspace_id": str(workspace_id),
-        "title": title,
-        "message": message,
-        "priority": record.priority,
-        "channel_name": channel_name or "",
-        "source": source,
-        "reason": reason or _reason_for(priority),
-        "action_ref": getattr(record, "action_ref", None) or "",
-        # Addressed notifications push only to their recipient's devices, and
-        # never to the sender's own (see push.fanout_for_notification).
-        "recipient_email": record.recipient_email or "",
-        "sender_email": _sender_email_from_source(source) or "",
-    }
+    return stage_notification(workspace_id, draft, insert,
+                              lambda snapshot, register: schedule_push(db, snapshot, register), after_commit)
+
+
+def schedule_push(db, push: NotificationPush, after_commit=None) -> None:
+    snapshot = asdict(push)
     if after_commit is None:
         sa_event.listen(db, "after_commit", lambda _session: _dispatch(snapshot), once=True)
     else:
         after_commit(lambda: _dispatch(snapshot))
-    return record
 
 
-def _sender_email_from_source(source) -> str | None:
-    """`human:<email>` → email; agents, systems and `human:user` → None."""
-    if not isinstance(source, str) or not source.startswith("human:"):
-        return None
-    email = source[len("human:"):].strip().lower()
-    return email if "@" in email else None
-
-
-def _reason_for(priority: str) -> str:
-    """The push reason for a notification whose producer did not name one.
-
-    High priority does *not* map to `approval`: that switch is labelled
-    "Approval Requests" on the phone, and routing every urgent-ish agent
-    message through it would mean a user who muted approvals stops hearing
-    about errors too. Producers that really are asking for a decision pass
-    `reason=REASON_APPROVAL` explicitly.
-    """
-    return _DEFAULT_REASON
-
+def badge_unread(db, email: str) -> int:
+    return db.execute(select(func.count()).select_from(NotificationRecord).where(
+        NotificationRecord.recipient_email == email,
+        NotificationRecord.status == "active",
+        NotificationRecord.is_read.is_(False),
+        NotificationRecord.kind.in_(BADGE_SIGNAL_KINDS),
+    )).scalar() or 0
 
 def _dispatch(snapshot: dict) -> None:
     """Hand the send to a daemon thread.
@@ -192,8 +124,6 @@ def _record_exists(notification_id) -> bool:
     """Whether the committed row is really there, read on a fresh session."""
     if not notification_id:
         return False
-    from sqlalchemy import select
-
     db = SessionLocal()
     try:
         return db.execute(

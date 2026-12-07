@@ -4,8 +4,9 @@ from contextlib import contextmanager
 from typing import cast
 
 from app import access
+from app.business.access import ApprovalCaller
 from app.business.approval_policy import KINDS, RISKS, ActionKind, ApprovalRefused, normalize_email
-from app.business.approvals import ActionApproval, ApprovalCaller, ApprovalPort
+from app.business.approvals import ActionApproval, ApprovalPort
 from app.services.bot_approvals import describe
 
 _operations: ApprovalPort
