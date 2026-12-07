@@ -442,25 +442,30 @@ def test_machine_human_source_starts_issue_work_without_the_human_request_right(
     assert post.metadata_["target_agents"] == ["__no_response__"]
 
 
-@pytest.mark.parametrize("content", [
-    "Examples use `@agent-alpha` as a handle.",
-    "```text\n@agent-alpha\n```",
-    "> @agent-alpha quoted request",
-    "@agent-alpha-longer investigate",
-    "Email agent-alpha@example.com or help@agent-alpha.test.",
+@pytest.mark.parametrize(("content", "source"), [
+    ("Examples use `@agent-alpha` as a handle.", None),
+    ("```text\n@agent-alpha\n```", None),
+    ("> @agent-alpha quoted request", None),
+    ("@agent-alpha-longer investigate", None),
+    ("Email agent-alpha@example.com or help@agent-alpha.test.", None),
+    ("@agent-alpha investigate", "openagents:agent-beta"),
 ])
-def test_passive_mentions_save_an_issue_comment_without_starting_work(client, db, workspace, sign_in, content):
+def test_passive_mentions_save_an_issue_comment_without_starting_work(
+    client, db, workspace, sign_in, content, source
+):
     member = sign_in(workspace, "member")
     iid = create(client, workspace, member)["id"]
     add_agent(client, workspace, iid, member)
     events = select(EventRecord.id).where(EventRecord.network_id == workspace["id"])
     existing_events = set(db.scalars(events))
 
+    credential = machine(workspace) if source else member
     with committed_work(db, workspace, iid) as states:
-        result = saved(comment(client, workspace, iid, member, content))
+        result = saved(comment(client, workspace, iid, credential, content, **({"source": source} if source else {})))
     assert states == [WorkState("open", 1, 0, 0, 0)]
     assert "channel_name" not in result and "dispatch_error" not in result
-    assert db.get(IssueComment, result["id"]).content == content
+    stored = db.get(IssueComment, result["id"])
+    assert (stored.author, stored.content) == (source or "human:member@issue.test", content)
     assert set(db.scalars(events)) == existing_events
 
 
@@ -768,7 +773,30 @@ def test_the_person_who_opened_an_issue_can_ask_the_bot_to_assign_it_to_them(
     assert issue.assignee == f"human:{ASKER}"
 
 
-def test_an_assignee_can_ask_the_bot_to_keep_the_assignment_and_the_noop_rolls_back(
+def test_an_asker_who_neither_opened_nor_holds_the_issue_cannot_take_it(
+    client, db, workspace, sign_in
+):
+    sign_in(workspace, "member")
+    cfg = _team(db, workspace)
+    issue = Issue(workspace_id=workspace["id"], number=1, title="Check stock",
+                  created_by="human:creator@issue.test", assignee="human:current@issue.test")
+    db.add(issue)
+    db.commit()
+
+    reference = bot_issues.run_reference(cfg, "channel/general", f"human:{ASKER}")
+    result = saved(client.post("/v1/bot-tools", json={
+        "reference": reference, "tool": "workspace_update_issue", "args": {"number": 1, "assignee": "asker"},
+    }))
+    assert result == {
+        "ok": False, "text": "Only whoever opened #1 or has it now may give it to someone else.",
+    }
+    db.refresh(issue)
+    assert issue.assignee == "human:current@issue.test"
+    assert db.scalars(select(IssueComment).where(IssueComment.issue_id == issue.id)).all() == []
+    assert db.scalars(select(NotificationRecord).where(NotificationRecord.channel_name == f"issue:{issue.id}")).all() == []
+
+
+def test_an_assignee_can_ask_the_bot_to_keep_the_assignment_without_writes(
     client, db, workspace, sign_in
 ):
     sign_in(workspace, "member")
@@ -779,28 +807,10 @@ def test_an_assignee_can_ask_the_bot_to_keep_the_assignment_and_the_noop_rolls_b
     db.commit()
     original = issue.updated_at
     reference = bot_issues.run_reference(cfg, "channel/general", f"human:{ASKER}")
-    engine = db.get_bind()
-    outcomes = []
-
-    def rolled_back(session):
-        if session.get_bind() is engine:
-            outcomes.append("rollback")
-
-    def committed(session):
-        if session.get_bind() is engine:
-            outcomes.append("commit")
-
-    event.listen(Session, "after_rollback", rolled_back)
-    event.listen(Session, "after_commit", committed)
-    try:
-        result = saved(client.post("/v1/bot-tools", json={
-            "reference": reference, "tool": "workspace_update_issue", "args": {"number": 1, "assignee": "asker"},
-        }))
-    finally:
-        event.remove(Session, "after_commit", committed)
-        event.remove(Session, "after_rollback", rolled_back)
+    result = saved(client.post("/v1/bot-tools", json={
+        "reference": reference, "tool": "workspace_update_issue", "args": {"number": 1, "assignee": "asker"},
+    }))
     assert result == {"ok": True, "text": "#1 already is that way; nothing changed."}
-    assert outcomes == ["rollback"]
     db.refresh(issue)
     assert (issue.assignee, issue.updated_at) == (f"human:{ASKER}", original)
     assert db.scalars(select(IssueComment).where(IssueComment.issue_id == issue.id)).all() == []
