@@ -16,19 +16,6 @@ def bind_issues(operations: IssuesPort, open_scope):
     _operations, _open_scope = operations, open_scope
 
 
-def bind_legacy_issue_storage(discussion, signals):
-    global _legacy_discussion, _legacy_signals
-    _legacy_discussion, _legacy_signals = discussion, signals
-
-
-def legacy_issue_discussion():
-    return _legacy_discussion
-
-
-def legacy_issue_signals():
-    return _legacy_signals
-
-
 @contextmanager
 def issue_operations(db, workspace_id):
     with _open_scope(db, workspace_id):

@@ -19,12 +19,24 @@ from sqlalchemy.orm import Session
 
 from app.access import resolve_current_user, verify_workspace_access
 from app.database import get_db
-from app.boundary.issues import (
-    http_issues, issue_attachment_reader, issue_viewer, legacy_issue_discussion, legacy_issue_signals,
-)
+from app.boundary.issues import http_issues, issue_attachment_reader, issue_viewer
 from app.business.issues import (
     TEAM_BOARD, TEAM_NAME, CardMove, IssueAuthor, IssueChange, IssueDraft, IssueFilter,
     IssueLaneQuery, IssueListQuery, IssueViewer, may_delete_issue, may_manage_board, normalized_board_name,
+)
+from app.infrastructure.issue_discussion import (
+    comment_data as _comment,
+    discussion_entries as _discussion_entries,
+    issue_participants as _participants,
+    issue_time as _iso,
+    link_issue_room as _link_thread,
+    linked_issue_rooms as _linked_channels,
+)
+from app.infrastructure.issue_signals import (
+    append_issue_comment as _add_comment,
+    issue_followers as _issue_people,
+    issue_snippet as _snippet_of,
+    signal_issue_people as _signal_people,
 )
 from app.models import Channel, Issue, IssueComment, IssueAgentSharing, WorkspaceMember, WorkspaceMembership, User
 from app.response import success_response
@@ -187,26 +199,6 @@ def _actor(db, authorization, source, source_name=None):
 def _validate_context(db, workspace, viewer, knowledge_ids, file_ids):
     with http_issues(db, workspace.id) as operations:
         return operations.stage_attachments(knowledge_ids, file_ids, issue_attachment_reader(viewer))
-
-
-def _comment(comment):
-    return legacy_issue_discussion().comment_data(comment)
-
-
-def _iso(value):
-    return legacy_issue_discussion().issue_time(value)
-
-
-def _linked_channels(db, issue):
-    return legacy_issue_discussion().linked_issue_rooms(db, issue)
-
-
-def _participants(db, issue, channels):
-    return legacy_issue_discussion().issue_participants(db, issue, channels)
-
-
-def _add_comment(db, issue, author, content, kind="comment", source_event_id=None, author_name=None):
-    return legacy_issue_signals().append_issue_comment(db, issue, author, content, kind, source_event_id, author_name)
 
 
 def _notify_issue_activity(db, workspace, issue, actor, actor_name, content, activity=None):
@@ -682,9 +674,8 @@ def add_comment(
     if kind == "comment" and actor.startswith("human:"):
         _notify_issue_activity(db, workspace, issue, actor, actor_name, body.content, "commented on")
     elif kind == "result":
-        signals = legacy_issue_signals()
-        signals.signal_issue_people(db, workspace, issue, sharer, signals.issue_followers(issue), "issue",
-                                   f"{actor_name} shared a result in {issue.title}", signals.issue_snippet(content))
+        _signal_people(db, workspace, issue, sharer, _issue_people(issue), "issue",
+                       f"{actor_name} shared a result in {issue.title}", _snippet_of(content))
     try:
         db.commit()
     except IntegrityError:
@@ -740,7 +731,7 @@ def link_thread(
     workspace = _access(network, db, x_workspace_token, authorization, write=True)
     issue = _issue(db, workspace, issue_id, lock=True)
     viewer = _viewer(db, workspace, x_workspace_token, authorization)
-    legacy_issue_discussion().link_issue_room(db, issue, _visible_channel(db, workspace, viewer, body.channel_name))
+    _link_thread(db, issue, _visible_channel(db, workspace, viewer, body.channel_name))
     db.commit()
     return success_response({"linked": True})
 
@@ -782,7 +773,7 @@ def _start_issue_work(db, workspace, issue, actor, actor_name, agents, instructi
     from app.services.access_model import resource_for_channel
     channels = [channel for channel in _linked_channels(db, issue)
                 if not channel.service_id and resource_for_channel(channel).visibility == "public"]
-    comments = legacy_issue_discussion().discussion_entries(db, issue, channels, limit=20)
+    comments = _discussion_entries(db, issue, channels, limit=20)
     discussion = "\n\n".join(
         f"{comment['author_name'] or comment['author']} ({comment['author']}): "
         f"{comment['content'][:4000]}{' [truncated]' if len(comment['content']) > 4000 else ''}"
@@ -798,7 +789,7 @@ def _start_issue_work(db, workspace, issue, actor, actor_name, agents, instructi
         raise HTTPException(502, "Could not create the agent thread")
     db.commit()
     channel = _channel(db, workspace, name)
-    legacy_issue_discussion().link_issue_room(db, issue, channel)
+    _link_thread(db, issue, channel)
     db.commit()
     from types import SimpleNamespace
     from app.routers.tasks import _context_block, _task_attachments
@@ -854,8 +845,7 @@ def add_participants(
     workspace = _access(network, db, x_workspace_token, authorization, write=True)
     issue = _issue(db, workspace, issue_id, lock=True)
     participants = {p["source"]: p for p in (issue.participants or [])}
-    signals = legacy_issue_signals()
-    already = signals.issue_followers(issue)
+    already = _issue_people(issue)
     # Validate the entire selection before changing the saved roster. Adding
     # an agent here is passive: only the explicit start-work endpoint routes it.
     for person in body.participants:
@@ -884,8 +874,8 @@ def add_participants(
     user = resolve_current_user(db, authorization)
     actor = f"human:{user.email}" if user else "human:user"
     actor_name = (user.display_name or user.email) if user else "Someone"
-    signals.signal_issue_people(db, workspace, issue, actor, signals.issue_followers(issue) - already, "issue",
-                               f"{actor_name} added you to {issue.title}", signals.issue_snippet(issue.description))
+    _signal_people(db, workspace, issue, actor, _issue_people(issue) - already, "issue",
+                   f"{actor_name} added you to {issue.title}", _snippet_of(issue.description))
     db.commit()
     return success_response({"participants": issue.participants})
 

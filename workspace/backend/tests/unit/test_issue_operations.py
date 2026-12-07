@@ -134,8 +134,8 @@ class MemoryIssues:
     def room_is_shared(self, issue, room):
         return False
 
-    def delete(self, issue):
-        self.calls.append(("delete", issue.id))
+    def delete(self, issue, retired_rooms, email):
+        self.calls.append(("delete", issue.id, [room.name for room in retired_rooms], email))
         del self.issues[issue.id]
 
 
@@ -200,8 +200,8 @@ class MemoryBridges:
     def expire_approvals(self, rooms, when):
         self.calls.append(("expire", [room.name for room in rooms]))
 
-    def dismiss_notifications(self, issue, rooms, email):
-        self.calls.append(("dismiss", issue.id, [room.name for room in rooms], email))
+    def dismiss_notifications(self, issue, rooms):
+        self.calls.append(("dismiss", issue.id, [room.name for room in rooms]))
 
 
 @pytest.fixture
@@ -253,6 +253,21 @@ def test_board_delete_moves_only_its_cards_and_clears_ranks_in_one_commit(ports)
     assert boards.boards == {} and boards.locked == [board.id]
     assert work.opened == work.committed == 2
     assert issues.calls == [("order", board.id), ("board", board.id), ("cards", board.id)]
+
+
+def test_board_delete_refusal_locks_order_without_moving_any_card(ports):
+    work, issues, boards, *_ = ports
+    board = boards.boards["board"] = Board("board", "Shipping", "human:author@test")
+    card = issues.issues["card"] = Card("card", 1, board.id, kanban_position=35)
+
+    with pytest.raises(IssueRejected, match="^Only the person who created this board or a workspace admin can change it$") as error:
+        IssueOperations(*ports).delete_board(IssueViewer("other@test"), board.id)
+
+    assert error.value.reason == "forbidden"
+    assert issues.calls == [("order", board.id), ("board", board.id)]
+    assert boards.boards == {board.id: board} and issues.saved == []
+    assert (card.board_id, card.kanban_position) == (board.id, 35)
+    assert (work.opened, work.rolled_back, work.committed) == (1, 1, 0)
 
 
 def test_move_changes_lane_and_creates_a_gap_when_neighbors_are_adjacent(ports):
@@ -310,22 +325,27 @@ def test_issue_attachment_refusals_check_knowledge_then_file_readability_then_sh
     assert attachments.promoted == [] and issues.issues == {} and work.committed == 0
 
 
-def test_issue_update_stages_private_file_sharing_and_leaves_public_file_alone(ports):
+@pytest.mark.parametrize("visible", ["public", "workspace", "team"])
+def test_issue_update_stages_private_file_sharing_and_leaves_visible_file_alone(ports, visible):
     work, issues, _, _, attachments, *_ = ports
     reader = IssueAttachmentReader("human", "author@test")
     author = IssueAuthor("human:author@test", "Author")
     issue = issues.issues["issue"] = Card("issue", 1, None)
-    attachments.records = {name: IssueFileFact(File(name, name), True, True) for name in ("public", "private")}
+    attachments.records = {
+        "visible": IssueFileFact(File("visible", visible), True, True),
+        "private": IssueFileFact(File("private", "private"), True, True),
+    }
     attachments.shareable.add("private")
     change = IssueChange(frozenset({"board_id", "file_ids", "title"}), board_id=TEAM_BOARD,
-                         file_ids=["public", "private", "public"], title="Updated")
+                         file_ids=["visible", "private", "visible"], title="Updated")
 
     result = IssueOperations(*ports).update_issue(issue.id, author, IssueViewer("author@test"), change, reader)
 
     assert result is issue and issue.title == "Updated"
-    assert issue.file_ids == ["public", "private"]
+    assert issue.file_ids == ["visible", "private"]
     assert attachments.checked == [("files", reader), ("share", reader)]
     assert attachments.promoted == ["private"] and attachments.records["private"].file.visibility == "public"
+    assert attachments.records["visible"].file.visibility == visible
     assert issues.calls == ["workspace", ("order", TEAM_BOARD), ("issue", issue.id)]
     assert work.opened == work.committed == 1
 
@@ -355,7 +375,36 @@ def test_issue_delete_locks_and_stages_room_and_bridge_writes_in_one_call(ports)
     IssueOperations(*ports).delete_issue(issue.id, IssueViewer("author@test"))
     assert issues.calls == [
         ("issue", issue.id), ("retire", work_room.name), ("cancel", work_room.name),
-        ("expire", [work_room.name]), ("dismiss", issue.id, [work_room.name], "author@test"), ("delete", issue.id),
+        ("expire", [work_room.name]), ("dismiss", issue.id, [work_room.name]),
+        ("delete", issue.id, [work_room.name], "author@test"),
     ]
     assert work_room.status == "deleted" and other_room.status == "active"
     assert issues.issues == {} and work.opened == work.committed == 1
+
+
+def test_issue_delete_without_retired_rooms_dismisses_notifications_but_does_not_expire_approvals(ports):
+    work, issues, _, _, *_ = ports
+    issue = issues.issues["issue"] = Card("issue", 1, None)
+    room = Room("ordinary-room")
+    issues.rooms = [room]
+
+    IssueOperations(*ports).delete_issue(issue.id, IssueViewer("author@test"))
+
+    assert issues.calls == [("issue", issue.id), ("dismiss", issue.id, []), ("delete", issue.id, [], "author@test")]
+    assert room.status == "active" and issues.issues == {}
+    assert work.opened == work.committed == 1
+
+
+def test_issue_delete_refusal_rolls_back_without_staging_any_changes(ports):
+    work, issues, _, _, *_ = ports
+    issue = issues.issues["issue"] = Card("issue", 1, None)
+    room = Room("issue-work-1")
+    issues.rooms = [room]
+
+    with pytest.raises(IssueRejected, match="^Only the person who opened this issue or a workspace admin can delete it$") as error:
+        IssueOperations(*ports).delete_issue(issue.id, IssueViewer("other@test"))
+
+    assert error.value.reason == "forbidden"
+    assert issues.calls == [("issue", issue.id)]
+    assert room.status == "active" and issues.issues == {issue.id: issue}
+    assert (work.opened, work.rolled_back, work.committed) == (1, 1, 0)

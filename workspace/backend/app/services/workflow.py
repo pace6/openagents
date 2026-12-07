@@ -46,15 +46,6 @@ logger = logging.getLogger(__name__)
 WORKFLOW_SOURCE = "system:workflow"
 
 
-def bind_workflow_cancellation(cancel):
-    global _cancel_run
-    _cancel_run = cancel
-
-
-def cancel_run(db, workspace_id: str, channel_name: str) -> bool:
-    return _cancel_run(db, workspace_id, channel_name)
-
-
 def _spawn(fn, *args) -> None:
     """Fire-and-forget a callable on a daemon thread.
 
@@ -153,6 +144,19 @@ def pause_run(db, workspace_id: str, channel_name: str) -> bool:
     run.status = "paused"
     db.flush()
     return True
+
+
+def cancel_run(db, workspace_id: str, channel_name: str) -> bool:
+    """Terminally cancel any live (running/paused) run — e.g. task deleted."""
+    runs = db.execute(select(WorkflowRun).where(
+        WorkflowRun.workspace_id == str(workspace_id),
+        WorkflowRun.channel_name == channel_name,
+        WorkflowRun.status.in_(["running", "paused"]),
+    )).scalars().all()
+    for run in runs:
+        run.status = "cancelled"
+    db.flush()
+    return bool(runs)
 
 
 def resume_or_restart(db, workspace, channel_name: str, workflow, prev_output: str,

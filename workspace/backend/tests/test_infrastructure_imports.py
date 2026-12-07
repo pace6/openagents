@@ -63,6 +63,8 @@ ADAPTER_EDGE_EXCEPTIONS = {
     for edge in ROOM_ROUTING_EDGES
 }
 LEGACY_ADAPTER_IMPORTS = {
+    ("app.routers.issues", "app.infrastructure.issue_discussion"): "Legacy issue comment, link, work-start and participant paths, removed by slice 4 push 3.",
+    ("app.routers.issues", "app.infrastructure.issue_signals"): "Legacy issue comment, link, work-start and participant paths, removed by slice 4 push 3.",
     ("app.routers.workspaces", "app.infrastructure.postgres.network_events"): "W4/W5 model and skill commands.",
     ("app.services.guest_links", "app.infrastructure.postgres.network_events"): "Sharing relocation commands.",
 }

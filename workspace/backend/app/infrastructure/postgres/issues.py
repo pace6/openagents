@@ -16,17 +16,16 @@ from app.infrastructure.issue_signals import (
     notify_issue_activity, signal_issue_people,
 )
 from app.infrastructure.postgres.conversations import _scope_state
-from app.infrastructure.workflow_state import cancel_run
 from app.models import (
     ApprovalRequest, Channel, FileRecord, Issue, IssueBoard, IssueComment, IssueThread, KnowledgeEntry, NotificationRecord,
-    User, Workspace, WorkspaceMember, WorkspaceMembership,
+    User, WorkflowRun, Workspace, WorkspaceMember, WorkspaceMembership,
 )
 from app.services.access_model import Principal, can_manage, can_read_file, can_read_knowledge, resource_for_file
 from app.services.event_store import (
     Channels, ChatKind, EventMatch, EventStore, LatestMessage, Service, StartsWith,
 )
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("app.routers.issues")
 
 
 def _db():
@@ -279,8 +278,10 @@ class PostgresIssues:
             IssueThread.channel_id == room.id, IssueThread.issue_id != issue.id,
         ).limit(1)) is not None
 
-    def delete(self, issue):
-        db, _ = _db()
+    def delete(self, issue, retired_rooms, email):
+        db, workspace = _db()
+        logger.info("issue deleted ws=%s id=%s title=%r by=%s retired=%s",
+                    workspace, issue.id, issue.title, email, [room.name for room in retired_rooms])
         db.delete(issue)
 
 
@@ -329,7 +330,15 @@ class PostgresIssueBridges:
 
     def cancel_workflow(self, room):
         db, workspace = _db()
-        cancel_run(db, workspace, room.name)
+        # Shares the cancellation rule with Workflow until its port replaces this bridge.
+        runs = db.execute(select(WorkflowRun).where(
+            WorkflowRun.workspace_id == workspace,
+            WorkflowRun.channel_name == room.name,
+            WorkflowRun.status.in_(["running", "paused"]),
+        )).scalars().all()
+        for run in runs:
+            run.status = "cancelled"
+        db.flush()
 
     def expire_approvals(self, rooms, when):
         db, workspace = _db()
@@ -340,7 +349,7 @@ class PostgresIssueBridges:
         )):
             approval.status, approval.resolved_by, approval.resolved_at = "expired", "system", when
 
-    def dismiss_notifications(self, issue, rooms, email):
+    def dismiss_notifications(self, issue, rooms):
         db, workspace = _db()
         retired = [room.name for room in rooms]
         for notification in db.scalars(select(NotificationRecord).where(
@@ -350,8 +359,7 @@ class PostgresIssueBridges:
                 NotificationRecord.action_ref.endswith(f":{issue.id}")),
         )):
             notification.status = "dismissed"
-        logger.info("issue deleted ws=%s id=%s title=%r by=%s retired=%s",
-                    workspace, issue.id, issue.title, email, retired)
+
 
 class PostgresIssueSignals:
     def status_changed(self, issue, author, status):
