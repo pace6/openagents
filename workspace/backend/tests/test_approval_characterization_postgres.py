@@ -400,29 +400,41 @@ def test_pinned_decision_append_failure_rolls_back_the_decision_and_the_link(
     assert store.read(stranded_key) == b"report"
 
 
+@pytest.mark.parametrize("failing_write", ["decision-event", "task-resume"])
 def test_ordinary_pinned_decision_failure_keeps_the_request_pending(
-    integration_app, client, db, pg, workspace, sign_in,
+    integration_app, client, db, pg, workspace, sign_in, failing_write,
 ):
     owner = sign_in(workspace, "review-owner", "owner")
     channel = room(db, workspace, "task:failed-decision")
     task = KanbanTask(workspace_id=workspace["id"], title="Review", channel_name=channel,
                       status="in_progress", created_by="human:review-owner@issue.test")
     db.add(task)
+    db.flush()
+    task_id = task.id
     db.commit()
     approval_id = saved(ask(client, workspace, channel=channel, source="openagents:declared-agent",
                             assignee_email="review-owner@issue.test"))["id"]
+    room_events = select(EventRecord.id).where(
+        EventRecord.network_id == workspace["id"], EventRecord.target == f"channel/{channel}",
+    )
+    with Session(pg) as reader:
+        assert reader.get(KanbanTask, task_id).status == "need_input"
+        before_decision = set(reader.scalars(room_events))
+    if failing_write == "decision-event":
+        failure = reject_write(pg, "events", "NEW.source = 'human:review-owner@issue.test'")
+    else:
+        # The decision event has already been flushed when resuming the task fails.
+        failure = reject_write(pg, "kanban_tasks", "OLD.status = 'need_input' AND NEW.status = 'in_progress'",
+                               operation="UPDATE")
     with TestClient(integration_app, raise_server_exceptions=False) as http:
-        with reject_write(pg, "events", "NEW.source = 'human:review-owner@issue.test'"):
+        with failure:
             response = decide(http, workspace, approval_id, owner)
     assert response.status_code == 500
     with Session(pg) as reader:
         approval = reader.get(ApprovalRequest, approval_id)
         assert (approval.status, approval.resolved_by, approval.resolution_event_id) == ("pending", None, None)
-        assert reader.get(KanbanTask, task.id).status == "need_input"
-        assert reader.scalar(select(EventRecord.id).where(
-            EventRecord.source == "human:review-owner@issue.test",
-            EventRecord.metadata_["approval_id"].as_string() == approval_id,
-        )) is None
+        assert reader.get(KanbanTask, task_id).status == "need_input"
+        assert set(reader.scalars(room_events)) == before_decision
 
 
 def test_raised_unpinned_card_write_rolls_back_the_request(integration_app, pg, workspace, sign_in):

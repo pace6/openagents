@@ -11,7 +11,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.models import (
-    ApprovalRequest, Channel, ChannelAgentSharing, ChannelHumanMember, ChannelMember, CloudAgentConfig, EventRecord,
+    AgentPin, ApprovalRequest, Channel, ChannelAgentSharing, ChannelHumanMember, ChannelMember, CloudAgentConfig, EventRecord,
     FileRecord, Node, NotificationRecord, PublicShare, ResourceGrant, User, Workspace, WorkspaceInvite,
     WorkspaceMember, WorkspaceMembership,
 )
@@ -333,12 +333,18 @@ def test_private_artifact_request_uses_signed_person_access_and_declared_agent_s
 def test_public_token_rechecks_the_creators_current_rights(client, db, workspace, sign_in, lost):
     owner = sign_in(workspace, "file-owner")
     manager = sign_in(workspace, "share-admin", "admin")
-    file_id = upload_public_file(client, workspace, owner)
+    image = b"embedded chart"
+    image_id = upload_public_file(client, workspace, owner, image, "chart.png", "image/png")
+    report = f"Report\n\n![chart](/v1/files/{image_id})"
+    file_id = upload_public_file(client, workspace, owner, report.encode(), "report.md", "text/markdown")
     creator = owner if lost == "membership" else manager
     token = saved(publish_file(client, workspace, file_id, creator))["link"]["token"]
     path = f"/v1/public/shares/{token}"
     assert client.get(path).status_code == 200
-    assert client.get(f"{path}/content").content == b"report"
+    assert client.get(f"{path}/content").text == "Report\n\n![chart](oa-share-asset:0)"
+    asset = client.get(f"{path}/assets/0")
+    assert asset.status_code == 200
+    assert asset.content == image
     creator_email = "file-owner@issue.test" if lost == "membership" else "share-admin@issue.test"
     with Session(db.get_bind()) as writer:
         membership = writer.scalar(select(WorkspaceMembership).join(
@@ -349,7 +355,7 @@ def test_public_token_rechecks_the_creators_current_rights(client, db, workspace
         else:
             membership.role = "member"
         writer.commit()
-    for url in (path, f"{path}/content"):
+    for url in (path, f"{path}/content", f"{path}/assets/0"):
         assert_error(client.get(url), 404, "This link is no longer available")
     if lost == "management":
         share = route(workspace, "public-shares") + f"&kind=file&id={file_id}"
@@ -603,6 +609,8 @@ def test_issue_only_sharing_marks_discovery_but_does_not_grant_direct_use(client
     assert discover()["is_shared"] is True
     directory = saved(client.get(route(workspace, "agents/directory"), headers=requester))["agents"]
     assert "agent-alpha" not in {row["agent_name"] for row in directory}
+    assert_error(client.post(route(workspace, "agents/agent-alpha/pin"), headers=requester),
+                 403, "You do not have access to this agent")
     assert_error(client.post("/v1/agents/agent-alpha/requests", headers=requester,
                              json={"network": workspace["id"], "content": "Review the report"}),
                  403, "You do not have access to this agent")
@@ -616,7 +624,7 @@ def test_issue_only_sharing_marks_discovery_but_does_not_grant_direct_use(client
 
 
 @pytest.mark.parametrize("enabled, request_access", [(True, "yes"), (False, "no")])
-def test_legacy_room_sharing_boolean_changes_the_room_and_directory_only(
+def test_legacy_room_sharing_boolean_grants_room_access_and_generic_act(
     client, db, workspace, sign_in, enabled, request_access,
 ):
     owner = sign_in(workspace, "agent-owner")
@@ -638,6 +646,14 @@ def test_legacy_room_sharing_boolean_changes_the_room_and_directory_only(
     assert next(row for row in roster if row["agent_name"] == "agent-alpha")["request_access"] == request_access
     directory = saved(client.get(route(workspace, "agents/directory"), headers=requester))["agents"]
     assert ("agent-alpha" in {row["agent_name"] for row in directory}) is enabled
+    pin = client.post(route(workspace, "agents/agent-alpha/pin"), headers=requester)
+    if enabled:
+        assert saved(pin) == {"pinned": True, "agent_name": "agent-alpha"}
+    else:
+        assert_error(pin, 403, "You do not have access to this agent")
+    with Session(db.get_bind()) as reader:
+        pinned = reader.get(AgentPin, (workspace["id"], "requester@issue.test", "agent-alpha"))
+        assert (pinned is not None) is enabled
     assert_error(client.post("/v1/agents/agent-alpha/requests", headers=requester,
                              json={"network": workspace["id"], "content": "Check the report"}),
                  403, "You do not have access to this agent")
@@ -647,6 +663,8 @@ def test_legacy_room_sharing_boolean_changes_the_room_and_directory_only(
             writer.commit()
         directory = saved(client.get(route(workspace, "agents/directory"), headers=requester))["agents"]
         assert "agent-alpha" not in {row["agent_name"] for row in directory}
+        assert_error(client.post(route(workspace, "agents/agent-alpha/pin"), headers=requester),
+                     403, "You do not have access to this agent")
 
 
 @pytest.mark.parametrize("kind", ["agent", "channel"])
@@ -756,6 +774,7 @@ def test_one_room_post_can_allow_hold_and_deny_different_recipients(client, db, 
     }))
     assert original["metadata"]["target_agents"] == ["allowed-agent"]
     with Session(db.get_bind()) as reader:
+        assert reader.get(EventRecord, original["id"]).metadata_["target_agents"] == ["allowed-agent"]
         held, = reader.scalars(select(ApprovalRequest)).all()
         assert (held.kind, held.status, held.requested_by, held.assignee_email) == (
             "thread_agent_request", "pending", "agent-alpha", "agent-owner@issue.test",
@@ -855,9 +874,11 @@ def test_routing_choice_rechecks_sender_and_current_agent_rights(client, db, wor
         assert event.metadata_["target_agents"] == ["agent-alpha"]
 
 
-@pytest.mark.parametrize("thread_only", [False, True])
+@pytest.mark.parametrize("thread_only, changed", [
+    (False, None), (True, None), (False, "owner"), (True, "membership"),
+])
 def test_agent_access_requests_keep_distinct_grant_scopes_and_no_deadline(
-    client, db, workspace, sign_in, monkeypatch, thread_only,
+    client, db, workspace, sign_in, monkeypatch, thread_only, changed,
 ):
     from app.config import config
 
@@ -886,6 +907,29 @@ def test_agent_access_requests_keep_distinct_grant_scopes_and_no_deadline(
         assert row.assignee_email == "agent-owner@issue.test"
         assert row.expires_at is None
         assert row.policy_requirements["share_scope"] == ("thread" if thread_only else "direct")
+    if changed:
+        with Session(db.get_bind()) as writer:
+            if changed == "owner":
+                writer.get(WorkspaceMember, (ws_id, "agent-alpha")).owner_email = "other-admin@issue.test"
+            else:
+                membership = writer.scalar(select(WorkspaceMembership).join(User).where(
+                    WorkspaceMembership.workspace_id == ws_id, User.email == "requester@issue.test",
+                ))
+                writer.delete(membership)
+            writer.commit()
+        refused = decide(client, workspace, requested["id"], owner)
+        assert refused.status_code == 403
+        assert refused.json()["detail"] == "Ownership or thread membership changed; request sharing again"
+        with Session(db.get_bind()) as reader:
+            row = reader.get(ApprovalRequest, requested["id"])
+            assert (row.status, row.resolved_by, row.resolution_event_id) == ("pending", None, None)
+            assert reader.scalar(select(EventRecord.id).where(
+                EventRecord.metadata_["approval_id"].as_string() == row.id, EventRecord.id != row.request_event_id,
+            )) is None
+            assert reader.scalar(select(ResourceGrant.id).where(
+                ResourceGrant.workspace_id == ws_id, ResourceGrant.grantee_id == "requester@issue.test",
+            )) is None
+        return
     assert saved(decide(client, workspace, requested["id"], owner))["status"] == "approved"
 
     with Session(db.get_bind()) as reader:
