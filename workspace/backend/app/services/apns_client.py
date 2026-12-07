@@ -88,6 +88,9 @@ def build_payload(alert: PushAlert, data: dict, badge: Optional[int] = None) -> 
     aps: dict = {"alert": {"title": alert.title, "body": body}, "sound": "default"}
     if alert.thread_id:
         aps["thread-id"] = alert.thread_id
+    if (data or {}).get("sender_kind"):
+        # Lets Pixel Team's notification extension put the sender's face on it (push.sender_fields).
+        aps["mutable-content"] = 1
     if badge is not None:
         # The number on the app's icon: what waits for this person (services/badge.py).
         aps["badge"] = int(badge)

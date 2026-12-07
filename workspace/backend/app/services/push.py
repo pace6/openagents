@@ -43,7 +43,7 @@ import re
 from sqlalchemy import or_, select
 
 from app.database import SessionLocal
-from app.models import ChannelHumanMember, DeviceToken, Workspace, WorkspaceCollaborator, WorkspaceMember
+from app.models import Channel, ChannelHumanMember, DeviceToken, User, Workspace, WorkspaceCollaborator, WorkspaceMember
 from app.services import apns_client
 from app.services.fcm_client import PushAlert, send_push
 
@@ -285,17 +285,17 @@ def _should_push(
     return False, "", None
 
 
-def _build_alert(event: dict, reason: str) -> PushAlert:
-    """Build the user-visible title + body of the notification."""
+def _build_alert(event: dict, reason: str, name: str | None = None) -> PushAlert:
+    """Build the user-visible title + body of the notification, in Thai (the team's language)."""
     source = str(event.get("source") or "")
-    sender_name = source.split(":", 1)[1] if ":" in source else source
+    sender_name = name or (source.split(":", 1)[1] if ":" in source else source)
 
     if reason == "mention":
-        title = f"{sender_name} mentioned you"
+        title = f"{sender_name} พูดถึงคุณ"
     elif reason == "task_completed":
-        title = f"{sender_name} finished"
+        title = f"{sender_name} ทำเสร็จแล้ว"
     elif reason == "error":
-        title = f"{sender_name} hit an error"
+        title = f"{sender_name} ติดปัญหา"
     else:  # chat / status
         title = sender_name
 
@@ -327,6 +327,72 @@ def _build_data_payload(event: dict, reason: str) -> dict[str, str]:
         "event_type": str(event.get("type") or ""),
         "source": str(event.get("source") or ""),
     }
+
+
+def _sendable_picture(value) -> str:
+    """A picture a phone can draw from a push: "beam:<seed>" or an https URL.
+
+    A data: URL is too big for a push (APNs takes 4 KB in all), so it is
+    "none": the phone shows the sender's initials, not a face that is not theirs.
+    """
+    v = str(value or "").strip()
+    if not v:
+        return ""
+    if (v.startswith("beam:") or v.startswith("https://")) and len(v) <= 512:
+        return v
+    return "none"
+
+
+def sender_fields(db, workspace_id: str, source: str, sender_email: str | None = None, channel_name: str = "") -> dict[str, str]:
+    """Who sent a message, for the picture on the phone's notification.
+
+    Pixel Team's iOS app (targets/notification-service, pixel-team #147)
+    draws the sender's face from these: `sender_kind` person or bot,
+    `sender_id` the email or the bot's name, `sender_name`, `sender_picture`
+    (`_sendable_picture`) and, in a room, `room_title`. Empty when the sender
+    is neither (a routine, the system): the notification keeps the app's icon.
+    """
+    out: dict[str, str] = {}
+    kind, _, ident = str(source or "").partition(":")
+    try:
+        if kind == "openagents" and ident:
+            member = db.execute(
+                select(WorkspaceMember).where(
+                    WorkspaceMember.workspace_id == workspace_id, WorkspaceMember.agent_name == ident
+                )
+            ).scalars().first()
+            out = {
+                "sender_kind": "bot",
+                "sender_id": ident,
+                "sender_name": (member.display_name if member is not None and member.display_name else ident),
+                "sender_picture": _sendable_picture(member.avatar if member is not None else None),
+            }
+        else:
+            email = str(sender_email or (ident if kind == "human" else "")).strip().lower()
+            if "@" in email:
+                user = db.execute(select(User).where(User.email == email)).scalars().first()
+                collaborator = db.execute(
+                    select(WorkspaceCollaborator.display_name).where(
+                        WorkspaceCollaborator.workspace_id == workspace_id, WorkspaceCollaborator.email == email
+                    )
+                ).scalar()
+                name = collaborator or (user.display_name if user is not None else None) or email.split("@", 1)[0]
+                out = {
+                    "sender_kind": "person",
+                    "sender_id": email,
+                    "sender_name": name,
+                    "sender_picture": _sendable_picture(user.avatar_url if user is not None else None),
+                }
+        if out and channel_name and not channel_name.startswith("dm:"):
+            title = db.execute(
+                select(Channel.title).where(Channel.workspace_id == workspace_id, Channel.name == channel_name)
+            ).scalar()
+            if title:
+                out["room_title"] = str(title)[:120]
+    except Exception as e:  # A picture is never worth a lost push.
+        logger.warning("push: sender of %s not found: %s", source, e)
+        return {}
+    return out
 
 
 def _workspace_agent_names(db, workspace_id: str) -> set[str]:
@@ -511,8 +577,9 @@ def _fanout_impl(workspace_id: str, event: dict) -> None:
             )
             return
 
-        alert = _build_alert(event, reason)
         data = _build_data_payload(event, reason)
+        data.update(sender_fields(db, workspace_id, str(event.get("source") or ""), sender_email, data.get("channel", "")))
+        alert = _build_alert(event, reason, data.get("sender_name"))
         # Which workspace (team) it belongs to: a phone signed in to several
         # opens the right one on tap.
         data["workspace_id"] = str(workspace_id)
@@ -612,6 +679,8 @@ def fanout_for_notification(notification: dict) -> None:
             "event_type": "workspace.notification",
             "source": str(notification.get("source") or ""),
         }
+        if reason in ("mention", "chat"):
+            data.update(sender_fields(db, workspace_id, data["source"], sender or None, channel))
 
         token_strings = [t.fcm_token for t in wanted]
         dead = send_to_devices(wanted, alert, data, db=db)

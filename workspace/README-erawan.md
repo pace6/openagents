@@ -806,6 +806,19 @@ as `aps.badge` for the device's person; `GET /v1/account/badge` gives it to
 the app, which sets the icon itself when it opens and after a person reads
 something (a push never comes to take the number down).
 
+## Who sent it, on the notification
+
+`push.sender_fields` (pixel-team #147): a push for a message, in a room or
+a DM, names its sender in its data: `sender_kind` (`person` or `bot`),
+`sender_id` (the email or the bot's name), `sender_name` (the roster's or
+the bot's display name), `sender_picture` (`beam:<seed>`, an https URL, or
+`none` for a data: photo too big for a push; empty draws the default face)
+and, in a room, `room_title`. With them an iPhone push is
+`mutable-content`, so the app's notification extension draws the sender's
+face on it; without them (a routine, the system) it shows the app's icon.
+Titles are Thai: `<name> ส่งข้อความถึงคุณ`, `<name> พูดถึงคุณใน <room>`,
+`<name> ทำเสร็จแล้ว`, `<name> ติดปัญหา`.
+
 ## Deploys and bot runs
 
 Erawan swaps the server only once the new one is ready, so requests keep

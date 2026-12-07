@@ -285,7 +285,7 @@ class TestDirectMessages:
         n = rows[0]
         assert n.recipient_email == ADAM
         assert n.channel_name == f"dm:human:{ADAM},human:{MIA}"
-        assert n.title == "Mia M sent you a message"
+        assert n.title == "Mia M ส่งข้อความถึงคุณ"
         assert n.message == "first"
         assert len(pushes) == 1 and pushes[0]["recipient_email"] == ADAM and pushes[0]["sender_email"] == MIA
 
@@ -319,7 +319,7 @@ class TestMentions:
         _say(client, workspace, channel="t1", by="mia", content="@adam can you look?")
         rows = _notifs(db, kind="mention")
         assert [(r.recipient_email, r.channel_name) for r in rows] == [(ADAM, "t1")]
-        assert rows[0].title == "Mia mentioned you in Title t1"
+        assert rows[0].title == "Mia พูดถึงคุณใน Title t1"
         assert [p["recipient_email"] for p in pushes] == [ADAM]
 
     def test_mention_two_people_one_notification_each(self, client, workspace, people, db, pushes):

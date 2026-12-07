@@ -218,7 +218,7 @@ def _notify_dm(db: Session, workspace: Workspace, event: dict) -> set[str]:
 
     payload = event.get("payload") or {}
     name = _sender_name(db, wid, event, sender_email)
-    title = f"{name} sent you a message"
+    title = f"{name} ส่งข้อความถึงคุณ"
     message = _snippet(_readable_mentions(db, wid, payload.get("content")))
     session = dm_session_id(source, target)
 
@@ -327,7 +327,7 @@ def _notify_mentions(db: Session, workspace: Workspace, event: dict) -> set[str]
             kind="mention",
             recipient_email=email,
             channel_name=channel_name,
-            title=f"{name} mentioned you in {thread_title}",
+            title=f"{name} พูดถึงคุณใน {thread_title}",
             message=message,
             reason="mention",
             push=True,
