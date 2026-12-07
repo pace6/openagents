@@ -16,6 +16,7 @@ from app.business.issues import (
     IssueRoomAccess, IssueSignals, Issues, parse_bot_issue_number, select_issue_attachments, set_issue_status,
 )
 from app.business.room_names import PERSONAL_ONLY
+from app.business.room_routing import explicit_human_mentions, mask_markdown_code
 
 logger = logging.getLogger("app.routers.issues")
 WORK_FAILED = "Your comment was saved, but the agent request could not be delivered. Check the linked work before trying again."
@@ -223,7 +224,7 @@ def effective_roster(creator: IssueAuthor, authors: Sequence[IssueAuthor], rooms
 
 
 def mentioned_issue_agents(text: str, candidates: Sequence[str]) -> list[str]:
-    prose = re.sub(r"```[\s\S]*?```|`[^`\n]*`|(?m:^>.*$)", "", text)
+    prose = mask_markdown_code(re.sub(r"(?m:^>.*$)", "", text))
     positions = []
     for name in candidates:
         match = re.search(r"(?<![\w@])@" + re.escape(name) + r"(?![\w@-]|\.[\w-])", prose)
@@ -561,9 +562,11 @@ class IssueDiscussions(IssueSharingReads):
             return CommentReceipt(receipt, dispatch_error=warning)
 
         try:
-            # A fresh room's generated kickoff names the selected agents in
-            # roster order. A reply starts with the person's own words.
-            recipients = [name for name in targets if name in permitted] if reply_room else permitted
+            recipients = permitted
+            if reply_room:
+                # Quotes cannot select a recipient, but they can order the
+                # recipients already chosen for the existing room.
+                recipients = list(dict.fromkeys(explicit_human_mentions(content, permitted) + permitted))
             request = WorkRequest("" if reply_room else issue.title, author, tuple(recipients), content)
             if reply_room:
                 channel = reply_room.name

@@ -1,9 +1,9 @@
 """Characterize code examples and server-owned denial facts over the room wire."""
 
 import pytest
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 
-from app.models import ChannelHumanMember, ChannelMember, EventRecord
+from app.models import ChannelHumanMember, ChannelMember, EventRecord, WorkspaceMember
 from tests.characterization_helpers import machine, saved, sign_in  # noqa: F401
 from tests.test_room_mention_characterization import ann, no_push, post_room_message, thread  # noqa: F401
 
@@ -21,20 +21,41 @@ def test_code_example_does_not_expand_a_named_recipient(client, workspace, threa
     assert message["metadata"]["target_agents"] == ["agent-alpha"]
 
 
+@pytest.mark.parametrize(("footnote", "targets"), [
+    pytest.param("`@bots`", ["agent-alpha"], id="group-in-code"),
+    pytest.param("`example` then ask @agent-beta", ["agent-alpha", "agent-beta"], id="named-outside-code"),
+])
+def test_passive_footnote_keeps_prose_and_masks_code(client, workspace, thread, ann, db, footnote, targets):
+    thread.response_mode = "passive"
+    db.commit()
+    message = post_room_message(client, workspace, thread, f"@agent-alpha explain [^1]\n\n[^1]: {footnote}",
+                                headers=ann)
+    assert message["metadata"]["target_agents"] == targets
+
+
+def keep_only_alpha(db, room):
+    db.execute(delete(ChannelMember).where(ChannelMember.channel_id == room.id, ChannelMember.agent_name == "agent-beta"))
+    db.execute(delete(ChannelHumanMember).where(
+        ChannelHumanMember.channel_id == room.id, ChannelHumanMember.user_email == "ben@issue.test",
+    ))
+
+
 @pytest.mark.parametrize("mode", ["passive", "proactive"])
 @pytest.mark.parametrize("one_bot", [True, False], ids=["one-bot", "several-bots"])
 @pytest.mark.parametrize("group", ["@all", "@bots"])
 def test_group_in_code_alone_follows_room_mode(client, workspace, thread, ann, db, mode, one_bot, group):
     thread.response_mode = mode
     if one_bot:
-        db.execute(delete(ChannelMember).where(ChannelMember.channel_id == thread.id,
-                                               ChannelMember.agent_name == "agent-beta"))
-        db.execute(delete(ChannelHumanMember).where(ChannelHumanMember.channel_id == thread.id,
-                                                    ChannelHumanMember.user_email == "ben@issue.test"))
+        keep_only_alpha(db, thread)
     db.commit()
     message = post_room_message(client, workspace, thread, f"Please explain `{group}`", headers=ann)
+    meta = message["metadata"]
+    if group == "@all":
+        assert meta["target_agents"] == ["__no_response__"]
+        assert "routing_choice" not in meta
+        return
     control = post_room_message(client, workspace, thread, "Please explain the example", headers=ann)
-    meta, control_meta = message["metadata"], control["metadata"]
+    control_meta = control["metadata"]
     expected = ["agent-alpha"] if mode == "proactive" and one_bot else ["__no_response__"]
     assert meta["target_agents"] == control_meta["target_agents"] == expected
     assert meta.get("routing_choice") == control_meta.get("routing_choice")
@@ -43,6 +64,48 @@ def test_group_in_code_alone_follows_room_mode(client, workspace, thread, ann, d
         assert set(meta["routing_choice"]["candidates"]) == {"agent-alpha", "agent-beta"}
     else:
         assert "routing_choice" not in meta
+
+
+@pytest.mark.parametrize(("room_name", "address"), [
+    pytest.param("routines:code-example", "@all", id="routine-queue"),
+    pytest.param("task:code-example", "@all", id="task-room"),
+    pytest.param("routing-test", "@everyone", id="everyone"),
+    pytest.param("routing-test", "@ann@issue.test", id="person"),
+])
+def test_people_only_check_keeps_raw_text(client, workspace, thread, ann, db, room_name, address):
+    thread.name = room_name
+    thread.response_mode = "proactive"
+    keep_only_alpha(db, thread)
+    db.commit()
+    message = post_room_message(client, workspace, thread, f"Please explain `{address}`", headers=ann)
+    assert message["metadata"]["target_agents"] == ["__no_response__"]
+    assert "routing_choice" not in message["metadata"]
+
+
+@pytest.mark.parametrize("group", ["@all", "@bots"])
+def test_code_only_denied_agent_keeps_notice(client, workspace, thread, ann, db, group):
+    thread.response_mode = "proactive"
+    keep_only_alpha(db, thread)
+    db.add(WorkspaceMember(workspace_id=workspace["id"], agent_name="agent-private",
+                           owner_email="ben@issue.test", status="online"))
+    db.add(ChannelMember(channel_id=thread.id, agent_name="agent-private"))
+    db.commit()
+    message = post_room_message(client, workspace, thread, f"Please explain `{group} @agent-private`", headers=ann)
+    meta = message["metadata"]
+    assert meta["blocked_agents"] == ["agent-private"]
+    assert meta["target_agents"] == ["__no_response__"]
+    if group == "@all":
+        assert "routing_choice" not in meta
+    else:
+        control = post_room_message(client, workspace, thread, "Please explain the example", headers=ann)
+        assert meta["routing_choice"] == control["metadata"]["routing_choice"]
+        assert meta["routing_choice"]["candidates"] == ["agent-alpha"]
+    notice = db.scalars(select(EventRecord).where(
+        EventRecord.target == message["target"], EventRecord.source == "system:workspace",
+        EventRecord.metadata_["system_notice"].as_string() == "agent_access_required",
+    )).one()
+    assert "agent-private" in notice.payload["content"]
+    assert notice.metadata_["target_agents"] == ["__no_response__"]
 
 
 @pytest.mark.parametrize(("source", "kind", "content", "denial", "targets"), [

@@ -7,6 +7,8 @@ from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
 from markdown_it import MarkdownIt
+from markdown_it.rules_block.reference import reference
+from markdown_it.rules_block.state_block import StateBlock
 from markdown_it.rules_inline.backticks import backtick
 from markdown_it.rules_inline.state_inline import StateInline
 
@@ -110,7 +112,7 @@ def explicit_agent_targets(
 
 
 def explicit_human_mentions(content, known_agents):
-    return _known_agent_mentions(_without_code(content), known_agents)
+    return _known_agent_mentions(mask_markdown_code(content), known_agents)
 
 
 def _locate_inline_code(state: StateInline, silent: bool) -> bool:
@@ -121,8 +123,21 @@ def _locate_inline_code(state: StateInline, silent: bool) -> bool:
     return matched
 
 
+_FOOTNOTE_DEFINITION = re.compile(r"\[\^[^\]\r\n]+\]:")
+
+
+def _reference_without_footnotes(state: StateBlock, start_line: int, end_line: int, silent: bool) -> bool:
+    # The chat renderer parses GFM footnote bodies as Markdown. Keep them
+    # available for inline code parsing when using the CommonMark backend parser.
+    start = state.bMarks[start_line] + state.tShift[start_line]
+    if _FOOTNOTE_DEFINITION.match(state.src, start):
+        return False
+    return reference(state, start_line, end_line, silent)
+
+
 _CODE_MARKDOWN = MarkdownIt("commonmark", {"html": False}).enable("table").enable("strikethrough")
 _CODE_MARKDOWN.inline.ruler.at("backticks", _locate_inline_code)
+_CODE_MARKDOWN.block.ruler.at("reference", _reference_without_footnotes)
 
 
 def _inline_without_code(content: str, spans: list[tuple[int, int]]) -> str:
@@ -134,7 +149,7 @@ def _inline_without_code(content: str, spans: list[tuple[int, int]]) -> str:
     return "".join(chunks)
 
 
-def _without_code(content: str) -> str:
+def mask_markdown_code(content: str) -> str:
     if not any(marker in content for marker in ("`", "~~~", "    ", "\t")):
         return content
 
@@ -188,11 +203,11 @@ def human_mention_targets(
 ) -> list[str] | None:
     """Return targets for a person's post, or None to continue recipient selection."""
     allowed_agents = [name for name in known_agents if name not in blocked_agents]
-    text = _without_code(content)
+    text = mask_markdown_code(content)
     mentions = _known_agent_mentions(text, allowed_agents)
     if not guest and (has_bots_all_mention(text) or has_bots_only_mention(text)):
         mentions = list(dict.fromkeys(mentions + [name for name in allowed_agents if name in room_bot_names]))
-    if blocked_agents and not mentions:
+    if not mentions and _known_agent_mentions(text, list(blocked_agents)):
         return []  # Never redirect a denied explicit request to someone else.
 
     if mentions or response_mode == "passive":
@@ -298,7 +313,7 @@ def addresses_people_only(event) -> bool:
     people = payload.get("mentioned_humans")
     if isinstance(people, list) and any(isinstance(x, str) and "@" in x for x in people):
         return True
-    content = _without_code(str(payload.get("content") or ""))
+    content = str(payload.get("content") or "")
     return has_all_mention(content) or bool(_PERSON_MENTION_RE.search(content))
 
 
