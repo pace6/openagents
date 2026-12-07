@@ -25,6 +25,7 @@ from typing import Optional
 from sqlalchemy import select
 
 from app.database import SessionLocal
+from app.services.workflow_state import cancel_run as cancel_run
 from app.models import (
     Channel,
     ChannelMember,
@@ -144,19 +145,6 @@ def pause_run(db, workspace_id: str, channel_name: str) -> bool:
     run.status = "paused"
     db.flush()
     return True
-
-
-def cancel_run(db, workspace_id: str, channel_name: str) -> bool:
-    """Terminally cancel any live (running/paused) run — e.g. task deleted."""
-    runs = db.execute(select(WorkflowRun).where(
-        WorkflowRun.workspace_id == str(workspace_id),
-        WorkflowRun.channel_name == channel_name,
-        WorkflowRun.status.in_(["running", "paused"]),
-    )).scalars().all()
-    for run in runs:
-        run.status = "cancelled"
-    db.flush()
-    return bool(runs)
 
 
 def resume_or_restart(db, workspace, channel_name: str, workflow, prev_output: str,

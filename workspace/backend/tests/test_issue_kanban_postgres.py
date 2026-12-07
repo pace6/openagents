@@ -9,8 +9,9 @@ from sqlalchemy.orm import sessionmaker
 
 from app.database import Base
 from app.models import Issue, NotificationRecord, Workspace
-from app.routers import issues
-from app.services import agent_stream, bot_issues
+from app.boundary.issue_tools import call_issue_tool
+from app.infrastructure.postgres.issues import PostgresIssueBoards, PostgresIssues, card_position
+from app.services import agent_stream
 from tests import conftest
 from tests.test_issue_boards import make_board, make_issue, url
 from tests.test_issue_kanban import move
@@ -70,7 +71,7 @@ def test_board_change_and_delete_clear_stored_positions(client, db, workspace, p
 def test_two_overlapping_moves_preserve_both_insertions(client, db, workspace, people, monkeypatch):
     a, b, anchor = [make_issue(client, workspace, n)["id"] for n in "ABC"]
     held, contender = threading.Event(), threading.Event()
-    original = issues._lock_card_order
+    original = PostgresIssueBoards.lock_order
     def lock(*args):
         if held.is_set():
             contender.set()
@@ -78,14 +79,14 @@ def test_two_overlapping_moves_preserve_both_insertions(client, db, workspace, p
         original(*args)
         held.set()
         assert contender.wait(5)
-    monkeypatch.setattr(issues, "_lock_card_order", lock)
+    monkeypatch.setattr(PostgresIssueBoards, "lock_order", lock)
     with ThreadPoolExecutor(2) as pool:
         first = pool.submit(move, client, workspace, a, "open", anchor)
         assert held.wait(5)
         second = pool.submit(move, client, workspace, b, "open", anchor)
         assert first.result().is_success and second.result().is_success
-    rows = db.execute(select(Issue.id, issues._card_position()).where(Issue.workspace_id == workspace["id"])
-                      .order_by(issues._card_position())).all()
+    rows = db.execute(select(Issue.id, card_position()).where(Issue.workspace_id == workspace["id"])
+                      .order_by(card_position())).all()
     assert [r.id for r in rows] == [a, b, anchor]
     assert len(set(r[1] for r in rows)) == 3
 
@@ -93,7 +94,7 @@ def test_two_overlapping_moves_preserve_both_insertions(client, db, workspace, p
 def test_patch_holding_card_can_insert_notification_while_move_waits(client, db, workspace, people, monkeypatch):
     card = make_issue(client, workspace, "X")["id"]
     held, mover = threading.Event(), threading.Event()
-    original = issues._issue
+    original = PostgresIssues.get
     def locked(*args, **kwargs):
         if kwargs.get("lock") and held.is_set():
             mover.set()
@@ -102,7 +103,7 @@ def test_patch_holding_card_can_insert_notification_while_move_waits(client, db,
             held.set()
             assert mover.wait(5)
         return row
-    monkeypatch.setattr(issues, "_issue", locked)
+    monkeypatch.setattr(PostgresIssues, "get", locked)
     with ThreadPoolExecutor(2) as pool:
         patch = pool.submit(client.patch, url(workspace, f"/{card}"), headers=_bearer("adam", workspace),
                             json={"status": "paused"})
@@ -152,7 +153,7 @@ def test_bot_board_and_status_changes_reset_rank(client, workspace, db, people):
         assert move(client, workspace, card["id"], db.get(Issue, card["id"]).status, board=board).is_success
         db.expire_all()
         assert db.get(Issue, card["id"]).kanban_position is not None
-        result = bot_issues.update_issue(db, workspace["id"], "agent-alpha", {"number": card["number"], **args})
+        result = call_issue_tool(db, workspace["id"], "agent-alpha", "workspace_update_issue", {"number": card["number"], **args})
         assert not result["isError"], result
         row = db.get(Issue, card["id"])
         assert (row.board_id, row.status, row.kanban_position) == (*expected, None)
@@ -183,7 +184,7 @@ def test_delete_racing_move_into_board(client, pg, db, workspace, people, monkey
     card = make_issue(client, workspace, "Lead")
     assert move(client, workspace, card["id"], "open").is_success
     held, contender = threading.Event(), threading.Event()
-    original = issues._lock_card_order
+    original = PostgresIssueBoards.lock_order
     def lock(*args):
         assert args[-1] == target
         if held.is_set():
@@ -192,11 +193,11 @@ def test_delete_racing_move_into_board(client, pg, db, workspace, people, monkey
         original(*args)
         held.set()
         assert contender.wait(5)
-    monkeypatch.setattr(issues, "_lock_card_order", lock)
+    monkeypatch.setattr(PostgresIssueBoards, "lock_order", lock)
     def change_board():
         if bot:
             with sessionmaker(bind=pg)() as session:
-                answer = bot_issues.update_issue(session, workspace["id"], "agent-alpha", {"number": card["number"], "board": "Sales"})
+                answer = call_issue_tool(session, workspace["id"], "agent-alpha", "workspace_update_issue", {"number": card["number"], "board": "Sales"})
                 if delete_first:
                     assert answer["isError"] and "deleted" in answer["content"][0]["text"]
                 else:
@@ -220,7 +221,7 @@ def test_delete_racing_move_into_board(client, pg, db, workspace, people, monkey
 def test_rolling_move_conflicts_with_v52_lock_but_allows_fk_reads(client, pg, workspace, people, monkeypatch):
     from sqlalchemy.exc import OperationalError
     card = make_issue(client, workspace, "Swap")
-    original = issues._lock_card_order
+    original = PostgresIssueBoards.lock_order
     def inspect_lock(*args):
         q = select(Workspace.id).where(Workspace.id == workspace["id"])
         with pg.connect() as conn:
@@ -230,5 +231,5 @@ def test_rolling_move_conflicts_with_v52_lock_but_allows_fk_reads(client, pg, wo
                 conn.execute(q.with_for_update(nowait=True))
             assert getattr(caught.value.orig, "pgcode", None) == "55P03" or getattr(caught.value.orig, "sqlstate", None) == "55P03"
         return original(*args)
-    monkeypatch.setattr(issues, "_lock_card_order", inspect_lock)
+    monkeypatch.setattr(PostgresIssueBoards, "lock_order", inspect_lock)
     assert move(client, workspace, card["id"], "open").is_success

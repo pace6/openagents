@@ -5,6 +5,7 @@ import re
 import time
 from typing import Optional
 
+from app.boundary.issue_tools import call_issue_tool
 from app.boundary.bot_change_tools import call_file_tool, call_knowledge_tool
 from app.boundary.bot_resource_access import attachments_for_post
 from app.boundary.conversations import file_context_for, knowledge_context_for
@@ -28,11 +29,11 @@ def call_run_tool(db, reference: str, name: str, args: dict) -> dict:
     fields = grok._unsign(bot_issues.RUN_PURPOSE, reference if isinstance(reference, str) else "", bot_issues.RUN_AGE)
     if not fields or not isinstance(fields.get("c"), str) or name not in (
             bot_issues.NAMES | bot_rooms.NAMES | bot_knowledge.NAMES | bot_approvals.NAMES | bot_files.NAMES):
-        return bot_issues._text("This reference has expired or the tool is unknown. Ask again in the thread.", error=True)
+        return bot_issues.tool_text("This reference has expired or the tool is unknown. Ask again in the thread.", error=True)
     cfg = db.get(CloudAgentConfig, fields.get("a"))
     member = db.get(WorkspaceMember, (str(cfg.workspace_id), cfg.agent_name)) if cfg else None
     if cfg is None or member is None or member.status == "removed":
-        return bot_issues._text("This bot is no longer in the team.", error=True)
+        return bot_issues.tool_text("This bot is no longer in the team.", error=True)
     args = args if isinstance(args, dict) else {}
     if name in bot_rooms.NAMES:
         return bot_rooms.call(db, name, cfg, fields, args)
@@ -44,7 +45,8 @@ def call_run_tool(db, reference: str, name: str, args: dict) -> dict:
     if name in bot_files.NAMES:
         # The answer reaches the bot as text only, so a photo is not sent as an image.
         return asyncio.run(call_file_tool(db, name, cfg, fields, args, member.owner_email, images=False))
-    return bot_issues.call(db, name, cfg, fields, args)
+    return call_issue_tool(db, cfg.workspace_id, cfg.agent_name, name, args,
+                           room=fields.get("c") or "", asker=fields.get("s") or "")
 
 
 def _read_thread(db, cfg, fields, args):
@@ -95,7 +97,8 @@ async def call_context_tool(db, name: str, cfg, fields: dict, owner: str, args: 
         return await grok.post_text(db, cfg, fields, args.get("text"), args.get("files"), owner,
                                     read_attachments=attachments_for_post)
     if name in bot_issues.NAMES:
-        return bot_issues.call(db, name, cfg, fields, args)
+        return call_issue_tool(db, cfg.workspace_id, cfg.agent_name, name, args,
+                           room=fields.get("c") or "", asker=fields.get("s") or "")
     if name in bot_files.NAMES:
         return await call_file_tool(db, name, cfg, fields, args, owner)
     if name in bot_rooms.NAMES:

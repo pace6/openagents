@@ -25,13 +25,11 @@ Founder, 2026-11-27: "ทำ 1", every kind of bot opens issues.
 """
 
 import time
-import uuid
-from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 
-from app.models import Channel, CloudAgentConfig, Issue, IssueBoard, Workspace, WorkspaceMember
+from app.models import CloudAgentConfig, Issue, Workspace, WorkspaceMember
 
 TEAM_NAME = "Team issues"
 
@@ -143,85 +141,15 @@ TOOLS = [
         },
     },
 ]
-from app.services.bot_paging import Document, InvalidCursor, Page, batches, schemas
+from app.services.bot_paging import schemas
 
 _READ_TOOLS = {"workspace_list_boards", "workspace_list_issues", "workspace_read_issue"}
 TOOLS = [schemas([tool])[0] if tool["name"] in _READ_TOOLS else tool for tool in TOOLS]
 NAMES = {t["name"] for t in TOOLS}
 
 
-def _text(t: str, error: bool = False) -> dict:
+def tool_text(t: str, error: bool = False) -> dict:
     return {"content": [{"type": "text", "text": t}], "isError": error}
-
-
-def _boards(db, workspace_id: str) -> list:
-    return list(db.execute(
-        select(IssueBoard).where(IssueBoard.workspace_id == str(workspace_id)).order_by(IssueBoard.created_at, IssueBoard.id)
-    ).scalars().all())
-
-
-def list_boards(db, workspace_id: str) -> str:
-    names = [TEAM_NAME] + [b.name for b in _boards(db, workspace_id)]
-    return "Boards: " + "; ".join(names)
-
-
-def read_boards(db, workspace_id, args):
-    page = Page.open(args, "boards", workspace_id)
-    boards = [f"{TEAM_NAME} (id team)"] + [f"{board.name} (id {board.id})" for board in _boards(db, workspace_id)]
-    return _text(page.render(boards[page.offset:], header="Boards:"))
-
-
-_STATUSES = {"open", "in_progress", "paused", "verifying", "closed"}
-
-
-def list_issues(db, workspace_id: str, args: dict, asker: str = "") -> dict:
-    """What the team's people see on the Issues page, as lines a bot can read back."""
-    wid = str(workspace_id)
-    query = select(Issue).where(Issue.workspace_id == wid)
-    boards = {b.id: b.name for b in _boards(db, wid)}
-    board_name = args.get("board").strip() if isinstance(args.get("board"), str) else ""
-    if board_name:
-        if board_name.casefold() in (TEAM_NAME.casefold(), "team"):
-            query = query.where(Issue.board_id.is_(None))
-        else:
-            board_id = next((i for i, n in boards.items() if board_name == i or n.casefold() == board_name.casefold()), None)
-            if board_id is None:
-                return _text(f'No board is named "{board_name}". {list_boards(db, wid)}', error=True)
-            query = query.where(Issue.board_id == board_id)
-    status = args.get("status") if isinstance(args.get("status"), str) else ""
-    status = status.strip().lower() or "active"
-    if status == "active":
-        from app.routers.issues import ACTIVE_STATUSES
-        query = query.where(Issue.status.in_(ACTIVE_STATUSES))
-    elif status in _STATUSES:
-        query = query.where(Issue.status == status)
-    elif status != "all":
-        return _text('status is one of active, open, in_progress, paused, verifying, closed, all.', error=True)
-    wanted = args.get("assignee").strip() if isinstance(args.get("assignee"), str) else ""
-    if wanted.casefold() == "none":
-        query = query.where((Issue.assignee.is_(None)) | (Issue.assignee == ""))
-    elif wanted:
-        email = asker.removeprefix("human:") if wanted.casefold() == "asker" else wanted.removeprefix("human:")
-        if "@" not in email:
-            return _text(f'"{wanted}" is not a person. Use "asker", a team member\'s email, or "none".', error=True)
-        query = query.where(func.lower(Issue.assignee) == f"human:{email.lower()}")
-    limit = args.get("limit")
-    limit = max(1, limit) if type(limit) is int else 20
-    try:
-        page = Page.open(args, "issues", wid, board_name, status, wanted, asker, limit)
-    except InvalidCursor as exc:
-        return _text(str(exc), error=True)
-    total = db.execute(select(func.count()).select_from(query.subquery())).scalar() or 0
-    query = query.order_by(Issue.updated_at.desc(), Issue.id.desc())
-    rows = batches(lambda offset, size: db.scalars(query.offset(offset).limit(size)).all(), page.offset)
-    lines = (
-        f"#{i.number} {i.title} | {i.status} | {boards.get(i.board_id, TEAM_NAME)} | "
-        f"{_person_label(i.assignee, i.assignee_name, 'no one')} | "
-        f"updated {i.updated_at.strftime('%Y-%m-%d') if i.updated_at else '-'}"
-        for i in rows
-    )
-    return _text(page.render(lines, header=f"Issues ({status}), {total} matching, most recently updated first.",
-                             limit=limit, empty="No issues match."))
 
 
 def _numbered(db, workspace_id: str, args: dict, lock: bool = False):
@@ -230,176 +158,17 @@ def _numbered(db, workspace_id: str, args: dict, lock: bool = False):
     if isinstance(number, str) and number.strip().lstrip("#").isdigit():
         number = int(number.strip().lstrip("#"))
     if not isinstance(number, int) or isinstance(number, bool):
-        return None, _text("Name the issue by its number (12 for #12).", error=True)
+        return None, tool_text("Name the issue by its number (12 for #12).", error=True)
     query = select(Issue).where(Issue.workspace_id == str(workspace_id), Issue.number == number)
     issue = db.execute(query.with_for_update() if lock else query).scalar_one_or_none()
     if issue is None:
-        return None, _text(f"There is no issue #{number}. List the issues to find its number.", error=True)
+        return None, tool_text(f"There is no issue #{number}. List the issues to find its number.", error=True)
     return issue, None
 
 
 def _shown(db, workspace_id: str, agent_name: str) -> str:
     member = db.get(WorkspaceMember, (str(workspace_id), agent_name))
     return member.display_name if member and member.display_name else agent_name
-
-
-def update_issue(db, workspace_id: str, agent_name: str, args: dict, asker: str = "") -> dict:
-    """What a person may change on the Issues page (routers/issues.update_issue), asked of the bot.
-
-    Status, board, title and description, as anyone in the team may; who has
-    it, only when the bot or the person who asked it opened the issue or has
-    it now, the rule the page keeps. Each change is written on the issue as
-    the page writes it, and its people are told of a new status or assignee.
-    """
-    from fastapi import HTTPException
-
-    from app.routers.issues import (
-        TEAM_BOARD, _add_comment, _change_status, _lock_card_order, _resolve_assignee,
-        _share_workspace_key, _signal_people, _snippet_of,
-    )
-
-    wid = str(workspace_id)
-    board_name = args.get("board").strip() if isinstance(args.get("board"), str) else ""
-    _share_workspace_key(db, wid)
-    board_id, board_label, create_board = None, TEAM_NAME, False
-    if board_name:
-        if board_name.casefold() not in (TEAM_NAME.casefold(), "team"):
-            board = next((b for b in _boards(db, wid) if b.name.casefold() == board_name.casefold()), None)
-            if board is None and args.get("create_board") is not True:
-                return _text(f'No board is named "{board_name}". List the boards, or call again with create_board true.', error=True)
-            create_board = board is None
-            board_id, board_label = (str(uuid.uuid4()), board_name[:120]) if create_board else (board.id, board.name)
-        _lock_card_order(db, wid, board_id or TEAM_BOARD)
-        if board_id and not create_board:
-            # The name was resolved before waiting. Re-read the destination and
-            # hold its FK key before locking the issue, including with v52 deletes.
-            board_label = db.scalar(select(IssueBoard.name).where(
-                IssueBoard.workspace_id == wid, IssueBoard.id == board_id
-            ).with_for_update(read=True, key_share=True))
-            if board_label is None:
-                return _text(f'The board "{board_name}" was deleted. List the boards again.', error=True)
-    issue, error = _numbered(db, wid, args, lock=True)
-    if issue is None:
-        return error
-    number = issue.number
-    workspace = db.get(Workspace, wid)
-    actor = f"openagents:{agent_name}"
-    shown = _shown(db, wid, agent_name)
-    changed = []
-
-    status = args.get("status").strip().lower() if isinstance(args.get("status"), str) else ""
-    if status and status not in _STATUSES:
-        return _text("status is one of open, in_progress, paused, verifying, closed.", error=True)
-
-    wanted = args.get("assignee").strip() if isinstance(args.get("assignee"), str) else ""
-    new_assignee = new_name = None
-    if wanted:
-        asked_by = asker.lower() if asker.startswith("human:") else ""
-        allowed = {actor, asked_by} - {""}
-        if not allowed & {(issue.created_by or "").lower(), (issue.assignee or "").lower()}:
-            return _text(f"Only whoever opened #{number} or has it now may give it to someone else.", error=True)
-        if wanted.casefold() != "none":
-            email = asker.removeprefix("human:") if wanted.casefold() == "asker" else wanted.removeprefix("human:")
-            try:
-                new_assignee, new_name = _resolve_assignee(db, workspace, actor, f"human:{email}") if "@" in email else (None, None)
-            except HTTPException:
-                new_assignee = None
-            if not new_assignee:
-                return _text(f'"{wanted}" is not a person of this team. Use "asker", a team member\'s email, or "none".', error=True)
-
-    if board_name:
-        if create_board:
-            owner = _owner_of(db, wid, agent_name)
-            db.add(IssueBoard(id=board_id, workspace_id=wid, name=board_label,
-                              created_by=f"human:{owner}" if owner else actor))
-            db.flush()
-        if board_id != issue.board_id:
-            issue.move_to_board(board_id)
-            _add_comment(db, issue, actor, f"moved this issue to {board_label}", "activity", author_name=shown)
-            changed.append(f'moved to "{board_label}"')
-
-    if wanted and new_assignee != issue.assignee:
-        if new_assignee:
-            roster = {p["source"]: p for p in issue.participants or []}
-            roster[new_assignee] = {"source": new_assignee, "name": new_name}
-            issue.participants = list(roster.values())
-        issue.assignee, issue.assignee_name = new_assignee, new_name
-        _add_comment(db, issue, actor, f"assigned this issue to {new_name}" if new_name else "removed the assignment",
-                     "activity", author_name=shown)
-        if new_assignee:
-            _signal_people(db, workspace, issue, actor, {new_assignee.removeprefix("human:")}, "issue",
-                           f"{shown} assigned you {issue.title}", _snippet_of(issue.description))
-        changed.append(f"given to {new_name}" if new_name else "given to no one")
-
-    title = args.get("title").strip() if isinstance(args.get("title"), str) else ""
-    if title and title != issue.title:
-        issue.title = title[:240]
-        changed.append(f'renamed "{issue.title}"')
-
-    # As the page saves it (routers/issues.update_issue): no entry of its own on the issue.
-    description = args.get("description").strip() if isinstance(args.get("description"), str) else ""
-    if description and description != (issue.description or ""):
-        issue.description = description[:50000]
-        changed.append("description rewritten")
-
-    if status and status != issue.status:
-        changed.append(f"{issue.status} → {status}")
-        _change_status(db, workspace, issue, actor, shown, status)
-
-    if not changed:
-        db.rollback()
-        return _text(f"#{number} already is that way; nothing changed.")
-    issue.updated_at = datetime.now(timezone.utc)
-    db.commit()
-    return _text(f"#{number} \"{issue.title}\": " + ", ".join(changed) + f". Say #{number} in your reply.")
-
-
-# What the bot reads back of one issue: the comments people wrote, not each
-# status change, and only the issue's own; replies in the threads linked to it
-# keep those threads' visibility (routers/issues.get_issue).
-_READ_KINDS = ("comment", "result")
-
-
-def _person_label(source: str | None, display_name: str | None, empty: str = "user") -> str:
-    if source and source.startswith("human:"):
-        from app.services.cloud_agent import speaker_label
-
-        return speaker_label(source, {"sender_display_name": display_name})
-    return display_name or (source or "").partition(":")[2] or empty
-
-
-def read_issue(db, workspace_id: str, args: dict) -> dict:
-    from app.models import IssueComment
-
-    wid = str(workspace_id)
-    issue, error = _numbered(db, wid, args)
-    if issue is None:
-        return error
-    try:
-        page = Page.open(args, "issue", wid, issue.id)
-    except InvalidCursor as exc:
-        return _text(str(exc), error=True)
-    boards = {b.id: b.name for b in _boards(db, wid)}
-    query = select(IssueComment).where(IssueComment.issue_id == issue.id, IssueComment.kind.in_(_READ_KINDS))
-    query = query.order_by(IssueComment.created_at.desc(), IssueComment.id.desc())
-    head = (
-        f"#{issue.number} {issue.title} | {issue.status} | {boards.get(issue.board_id, TEAM_NAME)} | "
-        f"{_person_label(issue.assignee, issue.assignee_name, 'no one')} | "
-        f"opened by {_person_label(issue.created_by, issue.created_by_name)}"
-    )
-    def items():
-        if not page.offset:
-            yield Document(issue.description or "(no description)")
-        comments = batches(lambda offset, size: db.scalars(query.offset(offset).limit(size)).all(), max(0, page.offset - 1))
-        for c in comments:
-            when = c.created_at.strftime("%Y-%m-%d %H:%M") if c.created_at else "-"
-            author = _person_label(c.author, c.author_name)
-            handle = f"@{c.author.removeprefix('openagents:')}, " if c.author.startswith("openagents:") else ""
-            yield f"- {author} ({handle}{when}, id {c.id}): {c.content or ''}"
-    try:
-        return _text(page.render(items(), header=head, remaining="older issue comments", reverse=True, keep_first=True))
-    except InvalidCursor as exc:
-        return _text(str(exc), error=True)
 
 
 def comment_issue(db, workspace_id: str, agent_name: str, args: dict) -> dict:
@@ -413,7 +182,7 @@ def comment_issue(db, workspace_id: str, agent_name: str, args: dict) -> dict:
     wid = str(workspace_id)
     text = args.get("text").strip() if isinstance(args.get("text"), str) else ""
     if not text:
-        return _text("A comment needs text.", error=True)
+        return tool_text("A comment needs text.", error=True)
     issue, error = _numbered(db, wid, args, lock=True)
     if issue is None:
         return error
@@ -421,97 +190,7 @@ def comment_issue(db, workspace_id: str, agent_name: str, args: dict) -> dict:
     _add_comment(db, issue, actor, text[:50000], "comment", author_name=shown)
     _notify_issue_activity(db, db.get(Workspace, wid), issue, actor, shown, text, "commented on")
     db.commit()
-    return _text(f"Commented on #{issue.number} \"{issue.title}\". Say #{issue.number} in your reply.")
-
-
-def _owner_of(db, workspace_id: str, agent_name: str) -> Optional[str]:
-    m = db.get(WorkspaceMember, (str(workspace_id), agent_name))
-    return (m.owner_email or "").strip().lower() or None if m else None
-
-
-def create_issue(db, workspace_id: str, agent_name: str, channel_target: str, args: dict, asker: str = "") -> dict:
-    from fastapi import HTTPException
-
-    from app.routers.issues import _link_thread, _resolve_assignee, _signal_people, _snippet_of
-
-    title = (args.get("title") or "").strip() if isinstance(args.get("title"), str) else ""
-    if not title:
-        return _text("An issue needs a title.", error=True)
-    description = (args.get("description") or "").strip() if isinstance(args.get("description"), str) else ""
-    board_name = (args.get("board") or "").strip() if isinstance(args.get("board"), str) else ""
-    wid = str(workspace_id)
-    workspace = db.get(Workspace, wid)
-    actor = f"openagents:{agent_name}"
-
-    wanted = (args.get("assignee") or "").strip() if isinstance(args.get("assignee"), str) else ""
-    assignee = assignee_name = None
-    if wanted:
-        email = asker.removeprefix("human:") if wanted.casefold() == "asker" and asker.startswith("human:") else wanted.removeprefix("human:")
-        try:
-            assignee, assignee_name = _resolve_assignee(db, workspace, actor, f"human:{email}") if "@" in email else (None, None)
-        except HTTPException:
-            assignee = None
-        if not assignee:
-            return _text(f'"{wanted}" is not a person of this team. Use "asker", a team member\'s email, or leave assignee out.', error=True)
-
-    board_id, board_label, made = None, TEAM_NAME, False
-    if board_name and board_name.casefold() not in (TEAM_NAME.casefold(), "team"):
-        board = next((b for b in _boards(db, wid) if b.name.casefold() == board_name.casefold()), None)
-        if board is None:
-            if args.get("create_board") is not True:
-                return _text(f'No board is named "{board_name}". List the boards, or call again with create_board true.', error=True)
-            owner = _owner_of(db, wid, agent_name)
-            board = IssueBoard(workspace_id=wid, name=board_name[:120],
-                               created_by=f"human:{owner}" if owner else f"openagents:{agent_name}")
-            db.add(board)
-            db.flush()
-            made = True
-        board_id, board_label = board.id, board.name
-
-    member = db.get(WorkspaceMember, (wid, agent_name))
-    # Consecutive numbers, as the issues API takes them (routers/issues.py).
-    db.execute(select(Workspace.id).where(Workspace.id == wid).with_for_update())
-    number = (db.execute(select(func.max(Issue.number)).where(Issue.workspace_id == wid)).scalar() or 0) + 1
-    shown = member.display_name if member and member.display_name else agent_name
-    issue = Issue(
-        number=number, board_id=board_id, workspace_id=wid,
-        title=title[:240], description=description[:50000],
-        created_by=actor, created_by_name=shown, assignee=assignee, assignee_name=assignee_name,
-        # On the issue, so "@<bot>" in a comment hands it more work (routers/issues.py).
-        participants=[{"source": actor, "name": shown}] + ([{"source": assignee, "name": assignee_name}] if assignee else []),
-    )
-    db.add(issue)
-    db.flush()
-    name = (channel_target or "").removeprefix("channel/")
-    channel = db.execute(select(Channel).where(Channel.workspace_id == wid, Channel.name == name)).scalar_one_or_none() if name else None
-    if channel is not None:
-        _link_thread(db, issue, channel)
-    if assignee:
-        _signal_people(db, workspace, issue, actor, {assignee.removeprefix("human:")}, "issue",
-                       f"{shown} assigned you {issue.title}", _snippet_of(issue.description))
-    issue.updated_at = datetime.now(timezone.utc)
-    db.commit()
-    where = f'on the new board "{board_label}"' if made else f'on "{board_label}"'
-    given = f", given to {assignee_name}" if assignee else ""
-    return _text(f"Opened issue #{issue.number} \"{issue.title}\" {where}{given}, linked to this thread. Say #{issue.number} in your reply.")
-
-
-def call(db, name: str, cfg, fields: dict, args: dict) -> dict:
-    """One of the tools for the bot `cfg` (a CloudAgentConfig) on the thread a wake named."""
-    if name == "workspace_list_boards":
-        try:
-            return read_boards(db, cfg.workspace_id, args)
-        except InvalidCursor as exc:
-            return _text(str(exc), error=True)
-    if name == "workspace_list_issues":
-        return list_issues(db, cfg.workspace_id, args, fields.get("s") or "")
-    if name == "workspace_update_issue":
-        return update_issue(db, cfg.workspace_id, cfg.agent_name, args, fields.get("s") or "")
-    if name == "workspace_read_issue":
-        return read_issue(db, cfg.workspace_id, args)
-    if name == "workspace_comment_issue":
-        return comment_issue(db, cfg.workspace_id, cfg.agent_name, args)
-    return create_issue(db, cfg.workspace_id, cfg.agent_name, fields.get("c") or "", args, fields.get("s") or "")
+    return tool_text(f"Commented on #{issue.number} \"{issue.title}\". Say #{issue.number} in your reply.")
 
 
 # ---------------------------------------------------------------------------

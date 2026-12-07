@@ -21,6 +21,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.boundary.bot_tool_dispatch import call_run_tool
+from app.boundary.issue_tools import call_issue_tool
 from app.database import get_db
 from app.models import Node, WorkspaceMember
 from app.response import ResponseCode, json_response, success_response
@@ -74,19 +75,9 @@ def agent_tool(
     node = db.execute(select(Node).where(Node.token == x_workspace_token, Node.workspace_id == workspace.id)).scalar_one_or_none()
     if node is not None and str(member.node_id or "") != str(node.id):
         raise HTTPException(403, "This computer does not run that agent")
-    if body.tool == "workspace_list_boards":
-        return _answer(bot_issues._text(bot_issues.list_boards(db, workspace.id)))
     requester = (body.requester or "").strip().lower()
     asker = f"human:{requester}" if "@" in requester else ""
-    if body.tool == "workspace_list_issues":
-        return _answer(bot_issues.list_issues(db, workspace.id, body.args, asker))
-    if body.tool == "workspace_update_issue":
-        return _answer(bot_issues.update_issue(db, workspace.id, body.agent_name, body.args, asker))
-    if body.tool == "workspace_read_issue":
-        return _answer(bot_issues.read_issue(db, workspace.id, body.args))
-    if body.tool == "workspace_comment_issue":
-        return _answer(bot_issues.comment_issue(db, workspace.id, body.agent_name, body.args))
-    if body.tool != "workspace_create_issue":
+    if body.tool not in bot_issues.NAMES:
         raise HTTPException(422, "Unknown tool")
-    channel = body.channel.removeprefix("channel/")
-    return _answer(bot_issues.create_issue(db, workspace.id, body.agent_name, f"channel/{channel}", body.args, asker))
+    return _answer(call_issue_tool(db, workspace.id, body.agent_name, body.tool, body.args,
+                                    room=body.channel, asker=asker, network_entry=True))

@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from functools import partial
 from inspect import iscoroutinefunction
 
+from app.boundary.issues import bind_issues
 from app.boundary.agent_lifecycle import bind_agent_lifecycle
 from app.boundary.room_lifecycle import bind_room_lifecycle
 from app.boundary.conversations import (
@@ -19,6 +20,7 @@ from app.business.agent_lifecycle import AgentLifecycle
 from app.business.conversations import ConversationReads, Message
 from app.business.deferred_routing import RouteDeferred
 from app.business.direct_messages import DirectMessages
+from app.business.issues import IssueOperations
 from app.business.network_events import RoomAgentWork, WorkspaceEvents
 from app.business.owned_changes import BrowserChanges, EntryChanges, FileChanges
 from app.business.room_completion import RoomCompletion, RoomCompletionPort
@@ -36,6 +38,7 @@ from app.infrastructure.postgres.conversations import (
 )
 from app.infrastructure.postgres.direct_messages import PostgresDirectMessageContext
 from app.infrastructure.postgres.deferred_routing import PostgresDeferredRouting
+from app.infrastructure.postgres.issues import PostgresIssueBoards, PostgresIssueSignals, PostgresIssues
 from app.infrastructure.postgres.network_events import PostgresAgentCommands, PostgresNetworkEvents, PostgresPresence
 from app.infrastructure.postgres.owned_changes import PostgresBrowserTabs, PostgresEntries, PostgresFiles
 from app.infrastructure.postgres.room_completion import PostgresRoomCompletion
@@ -108,6 +111,7 @@ def bind_read_ports():
             schedule_effects(effect)
 
     work = PostgresUnitOfWork(schedule_effects)
+    bind_issues(IssueOperations(work, PostgresIssues(), PostgresIssueBoards(), PostgresIssueSignals()), open_read_scope)
     bind_owned_change_recording(
         FileChanges(work, PostgresFiles()),
         EntryChanges(work, PostgresEntries()),

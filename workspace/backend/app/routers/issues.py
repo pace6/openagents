@@ -13,41 +13,36 @@ from typing import Literal, Optional
 from fastapi import BackgroundTasks, APIRouter, Depends, Header, HTTPException, Query
 from pydantic_core import PydanticCustomError
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.access import resolve_current_user, role_at_least, verify_workspace_access
 from app.database import get_db
-from app.models import Channel, Issue, IssueBoard, IssueComment, IssueThread, IssueAgentSharing, ApprovalRequest, NotificationRecord, WorkspaceMember, WorkspaceMembership, User, Workspace
+from app.boundary.issues import http_issues, issue_viewer
+from app.business.issues import (
+    TEAM_BOARD, TEAM_NAME, CardMove, IssueAuthor, IssueChange, IssueDraft, IssueFilter,
+    IssueLaneQuery, IssueListQuery, IssueRejected, IssueViewer, may_delete_issue, may_manage_board, normalized_board_name,
+)
+from app.services.issue_discussion import (
+    comment_data as _comment, discussion_entries as _discussion_entries, issue_participants as _participants,
+    issue_time as _iso, link_issue_room as _link_thread, linked_issue_rooms as _linked_channels, select_issue_context,
+)
+from app.services.issue_signals import (
+    append_issue_comment as _add_comment, issue_followers as _issue_people, issue_snippet as _snippet_of,
+    notify_issue_activity as _notify_issue_activity, signal_issue_people as _signal_people,
+)
+from app.models import Channel, Issue, IssueComment, IssueThread, IssueAgentSharing, WorkspaceMember, WorkspaceMembership, User
 from app.response import success_response
 from app.services.message_staging import try_stage_message_blocking
 from app.boundary.room_lifecycle import stage_trusted_room
 from app.routers.network import _resolve_workspace
-from app.services.event_store import (
-    Channels,
-    ChatKind,
-    EventMatch,
-    EventStore,
-    EventTargetIds,
-    Latest,
-    LatestMessage,
-    Order,
-    ReceiptId,
-    Service,
-    StartsWith,
-    UnsharedIssueReply,
-    Whole,
-)
+from app.services.event_store import EventStore, ReceiptId, Service
 from openagents.core.onm_events import Event
 
 router = APIRouter(prefix="/v1/issues", tags=["Issues"])
 IssueStatus = Literal["open", "in_progress", "paused", "verifying", "closed"]
-# Still somebody's to do: "verifying" is done by whoever worked on it and waits
-# for somebody to check it works before it closes.
-ACTIVE_STATUSES = ("open", "in_progress", "verifying")
-# The default board is implicit: issues with no board_id are on it.
-TEAM_BOARD = "team"
+
 
 
 class ActorRequest(BaseModel):
@@ -133,7 +128,7 @@ class BoardRequest(BaseModel):
     @field_validator("name", mode="before")
     @classmethod
     def name_not_blank(cls, value):
-        return " ".join(value.split()) if isinstance(value, str) else value
+        return normalized_board_name(value) if isinstance(value, str) else value
 
 
 class ParticipantRequest(BaseModel):
@@ -174,18 +169,6 @@ def _issue(db, workspace, issue_id, lock=False):
     return issue
 
 
-def _board_id(db, workspace, board):
-    """API board reference → stored board_id (None for the Team issues board)."""
-    if not board or board == TEAM_BOARD:
-        return None
-    found = db.execute(select(IssueBoard.id).where(
-        IssueBoard.workspace_id == workspace.id, IssueBoard.id == board,
-    )).scalar_one_or_none()
-    if not found:
-        raise HTTPException(404, "Issue board not found")
-    return found
-
-
 def _actor(db, authorization, source, source_name=None):
     # A verified human identity wins over client-provided attribution. Machine
     # tokens remain trusted, as elsewhere in the workspace API.
@@ -200,44 +183,11 @@ def _actor(db, authorization, source, source_name=None):
     return source, (source_name or "").strip() or source.split(":", 1)[1]
 
 
-def _iso(value):
-    return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).isoformat()
-
-
-def _resolve_assignee(db, workspace, actor, assignee):
-    if not assignee:
-        return None, None
-    kind, _, identifier = assignee.partition(":")
-    if kind == "human":
-        member = db.execute(select(User).join(WorkspaceMembership).where(
-            WorkspaceMembership.workspace_id == workspace.id,
-            func.lower(User.email) == identifier.lower(),
-        )).scalar_one_or_none()
-        if member is None:
-            raise HTTPException(422, "Choose a workspace member")
-        assignee = f"human:{member.email.lower()}"
-    else:
-        raise HTTPException(422, "Issue assignees must be human workspace members. Mention an agent in the discussion to request work.")
-    return assignee, member.display_name or identifier
-
-
 def _validate_context(db, workspace, viewer, knowledge_ids, file_ids):
-    from app.models import KnowledgeEntry, FileRecord
-    from app.services.access_model import can_read_knowledge, can_read_file, can_manage, resource_for_file
-    knowledge_ids, file_ids = list(dict.fromkeys(knowledge_ids)), list(dict.fromkeys(file_ids))
-    for kind, ids, model, readable in (("knowledge", knowledge_ids, KnowledgeEntry, can_read_knowledge), ("file", file_ids, FileRecord, can_read_file)):
-        rows = db.execute(select(model).where(model.workspace_id == workspace.id, model.id.in_(ids), model.status == "active")).scalars().all() if ids else []
-        if len(rows) != len(ids) or any(not readable(db, str(workspace.id), viewer, row) for row in rows):
-            raise HTTPException(404, f"Selected {kind} is unavailable")
-        if kind == "file":
-            for record in rows:
-                # Issues are workspace-wide. Attaching a file deliberately shares
-                # it with that audience, but requires the right to share it.
-                if record.visibility not in ("public", "workspace", "team"):
-                    if not can_manage(db, viewer, resource_for_file(record), str(workspace.id)):
-                        raise HTTPException(403, "You cannot share this attachment with the issue")
-                    record.visibility = "public"
-    return knowledge_ids, file_ids
+    try:
+        return select_issue_context(db, workspace, viewer, knowledge_ids, file_ids)
+    except IssueRejected as exc:
+        raise HTTPException(404 if exc.reason == "missing" else 403, str(exc)) from exc
 
 
 def _context_metadata(db, workspace, viewer, issue):
@@ -277,16 +227,6 @@ def _serialize(issue):
     }
 
 
-def _comment(comment):
-    return {
-        key: getattr(comment, key)
-        for key in ("id", "author", "author_name", "content", "kind", "source_event_id")
-    } | {
-        "file_ids": comment.file_ids or [],
-        "created_at": _iso(comment.created_at),
-    }
-
-
 def _attach_comment_files(db, workspace, viewer, discussion):
     from app.models import FileRecord
     from app.services.access_model import can_read_file
@@ -301,22 +241,6 @@ def _attach_comment_files(db, workspace, viewer, discussion):
             {"file_id": f.id, "filename": f.filename, "content_type": f.content_type, "size": f.size}
             for f in (files.get(i) for i in item.get("file_ids") or []) if f
         ]
-
-
-def _add_comment(
-    db, issue, author, content, kind="comment", source_event_id=None, author_name=None
-):
-    comment = IssueComment(
-        issue_id=issue.id,
-        author=author,
-        author_name=author_name,
-        content=content,
-        kind=kind,
-        source_event_id=source_event_id,
-    )
-    db.add(comment)
-    issue.updated_at = datetime.now(timezone.utc)
-    return comment
 
 
 def _channel(db, workspace, name):
@@ -352,115 +276,6 @@ def _visible_channel(db, workspace, viewer, name):
     return channel
 
 
-def _link_thread(db, issue, channel):
-    if db.get(IssueThread, (issue.id, channel.id)) is None:
-        db.add(IssueThread(issue_id=issue.id, channel_id=channel.id))
-    issue.updated_at = datetime.now(timezone.utc)
-
-
-def _linked_channels(db, issue):
-    return list(
-        db.execute(
-            select(Channel)
-            .join(IssueThread, IssueThread.channel_id == Channel.id)
-            .where(
-                IssueThread.issue_id == issue.id,
-                Channel.workspace_id == issue.workspace_id,
-                Channel.status != "deleted",
-            )
-            .order_by(IssueThread.created_at)
-        ).scalars()
-    )
-
-
-def _participants(db, issue, channels):
-    people = {issue.created_by: {"source": issue.created_by, "name": issue.created_by_name or issue.created_by.split(":", 1)[-1]}}
-    for comment in db.execute(select(IssueComment).where(IssueComment.issue_id == issue.id)).scalars():
-        people[comment.author] = {"source": comment.author, "name": comment.author_name or comment.author.split(":", 1)[-1]}
-    for channel in channels:
-        for agent in channel.participants:
-            people[f"openagents:{agent.agent_name}"] = {"source": f"openagents:{agent.agent_name}", "name": agent.agent_name}
-    for person in issue.participants or []:
-        if person.get("removed"):
-            people.pop(person["source"], None)
-        else:
-            people[person["source"]] = person
-    return list(people.values())
-
-
-def issue_signal_channel(issue_id) -> str:
-    """Signal channel for an issue; the web app reads it as `issue:<id>`."""
-    return f"issue:{issue_id}"
-
-
-def _signal_people(db, workspace, issue, actor, emails, kind, title, message):
-    """File personal unread signals about an issue; never to the actor."""
-    from app.services.people_notify import _is_member
-    from app.services.notify import notify
-
-    me = actor.removeprefix("human:").lower()
-    sent = set()
-    for email in sorted({e.lower() for e in emails if e and "@" in e} - {me}):
-        if not _is_member(db, workspace, email):
-            continue
-        sent.add(email)
-        # Activity collapses into the person's one unread row for the issue;
-        # mentions stay individual so each can be found.
-        latest = db.execute(select(NotificationRecord).where(
-            NotificationRecord.workspace_id == str(workspace.id),
-            NotificationRecord.recipient_email == email,
-            NotificationRecord.channel_name == issue_signal_channel(issue.id),
-            NotificationRecord.kind == "issue",
-            NotificationRecord.is_read.is_(False),
-            NotificationRecord.status == "active",
-        ).limit(1)).scalar_one_or_none() if kind == "issue" else None
-        if latest is not None:
-            latest.title, latest.message, latest.created_by = title, message, actor
-            latest.created_at = datetime.now(timezone.utc)
-            continue
-        notify(
-            db, str(workspace.id),
-            source=actor,
-            kind=kind,
-            recipient_email=email,
-            channel_name=issue_signal_channel(issue.id),
-            title=title,
-            message=message,
-            reason="mention",
-            # Phones open `channel` as a thread; an issue id would not resolve.
-            push=False,
-        )
-    return sent
-
-
-def _snippet_of(content):
-    from app.services.people_notify import _snippet
-    return _snippet(content)
-
-
-def _issue_people(issue):
-    """People following an issue: its creator, assignee and joined participants."""
-    sources = [issue.created_by, issue.assignee] + [
-        p["source"] for p in issue.participants or [] if not p.get("removed")]
-    return {s.removeprefix("human:").lower() for s in sources
-            if s and s.startswith("human:") and "@" in s}
-
-
-def _notify_issue_activity(db, workspace, issue, actor, actor_name, content, activity=None):
-    """Signal people @mentioned in `content`; with `activity`, also the issue's followers."""
-    from app.services.people_notify import _readable_mentions, _snippet, mentioned_people
-
-    name = actor_name or actor.split(":", 1)[-1]
-    prose = re.sub(r"```[\s\S]*?```|`[^`\n]*`|(?m:^>.*$)", "", content or "")
-    message = _snippet(_readable_mentions(db, str(workspace.id), prose))
-    mentioned = _signal_people(
-        db, workspace, issue, actor, mentioned_people(db, str(workspace.id), {"content": prose}),
-        "mention", f"{name} mentioned you in {issue.title}", message)
-    if activity:
-        _signal_people(db, workspace, issue, actor, _issue_people(issue) - mentioned,
-                       "issue", f"{name} {activity} {issue.title}", message)
-
-
 def _mentioned_agents(content, agents):
     # Exact handles only: email addresses and longer handles must not trigger
     # a similarly named agent. Code snippets and quoted text are passive.
@@ -487,88 +302,40 @@ def list_issues(
     authorization: Optional[str] = Header(None),
 ):
     workspace = _access(network, db, x_workspace_token, authorization)
-    query = select(Issue).where(Issue.workspace_id == workspace.id)
     if per_column and (not kanban or board is None):
         raise HTTPException(422, "Column pagination requires a Kanban board")
-    if board is not None:
-        board_id = _board_id(db, workspace, board)
-        query = query.where(Issue.board_id.is_(None) if board_id is None else Issue.board_id == board_id)
+    assignees = []
+    user = None
     if assigned_to_me:
         user = resolve_current_user(db, authorization)
-        if not user:
-            raise HTTPException(401, "Sign in to view issues assigned to you")
-        query = query.where(func.lower(Issue.assignee) == f"human:{user.email.lower()}")
-    if assignee:
-        if assignee == "none":
-            query = query.where(or_(Issue.assignee.is_(None), Issue.assignee == ""))
-        else:
-            query = query.where(func.lower(Issue.assignee) == assignee.strip().lower())
-    if status:
-        query = query.where(Issue.status == status)
-    elif active_only:
-        query = query.where(Issue.status.in_(ACTIVE_STATUSES))
-    if q.strip():
-        query = query.where(
-            Issue.title.icontains(q.strip(), autoescape=True)
-            | Issue.description.icontains(q.strip(), autoescape=True)
-        )
-    next_cards = {}
-    if kanban and per_column:
-        # One page from EACH lane, even if hundreds of closed cards precede
-        # an open card. The extra id anchors a drop below the last visible card.
-        ranked = query.with_only_columns(Issue.id, func.row_number().over(
-            partition_by=Issue.status, order_by=(_card_position(), Issue.id)
-        ).label("n")).subquery()
-        page = db.execute(select(Issue, ranked.c.n).join(ranked, ranked.c.id == Issue.id)
-                          .where(ranked.c.n.between(offset + 1, offset + limit + 1))
-                          .order_by(Issue.status, ranked.c.n))
-        rows = []
-        for card, n in page:
-            if n > offset + limit:
-                next_cards[card.status] = card.id
-            else:
-                rows.append(card)
-        more = bool(next_cards)
-    else:
-        order = (Issue.board_id, Issue.status, _card_position(), Issue.id) if kanban else (Issue.updated_at.desc(), Issue.id)
-        rows = list(db.scalars(query.order_by(*order).offset(offset).limit(limit + 1)))
-        more = len(rows) > limit
-        rows = rows[:limit]
-    counts = dict(
-        db.execute(
-            select(IssueComment.issue_id, func.count())
-            .where(
-                IssueComment.issue_id.in_([i.id for i in rows]),
-                IssueComment.kind != "status",
-            )
-            .group_by(IssueComment.issue_id)
-        ).all()
-    )
+        if user:
+            assignees.append(f"human:{user.email.lower()}")
+    if assignee and assignee != "none":
+        assignees.append(assignee.strip().lower())
+    filters = IssueFilter(board, status, active_only, tuple(assignees), q.strip(), unassigned=assignee == "none")
+    query = IssueLaneQuery(filters, offset, limit) if kanban and per_column else IssueListQuery(filters, offset, limit, kanban)
+    with http_issues(db, workspace.id) as operations:
+        page = operations.search_issues(query, sign_in_required=assigned_to_me and not user)
+        counts, links = operations.list_details([issue.id for issue in page.issues])
     from app.services.visibility import hidden_channel_names
     viewer = _viewer(db, workspace, x_workspace_token, authorization)
     hidden = hidden_channel_names(db, str(workspace.id), viewer)
     linked = {}
-    for issue_id, channel_name in db.execute(
-        select(IssueThread.issue_id, Channel.name)
-        .join(Channel, Channel.id == IssueThread.channel_id)
-        .where(IssueThread.issue_id.in_([i.id for i in rows]),
-               Channel.workspace_id == workspace.id, Channel.status != "deleted")
-    ):
+    for issue_id, channel_name in links:
         if channel_name not in hidden:
             linked.setdefault(issue_id, []).append(channel_name)
     may_drag = kanban and verify_workspace_access(workspace, x_workspace_token, authorization, db, min_role="member")
-    return success_response(
-        {
-            "issues": [
-                _serialize(i) | {"comment_count": counts.get(i.id, 0), "linked_channels": linked.get(i.id, []),
+    actor = issue_viewer(viewer)
+    return success_response({
+        "issues": [
+            _serialize(issue) | {"comment_count": counts.get(issue.id, 0), "linked_channels": linked.get(issue.id, []),
                                  **({"can_drag": bool(may_drag)} if kanban else {}),
-                                 "can_delete": _can_delete(viewer, i)}
-                for i in rows
-            ],
-            "next_offset": offset + limit if more else None,
-            **({"next_in_column": next_cards} if kanban and per_column else {}),
-        }
-    )
+                                 "can_delete": may_delete_issue(actor, issue)}
+            for issue in page.issues
+        ],
+        "next_offset": page.next_offset,
+        **({"next_in_column": page.next_in_column} if kanban and per_column else {}),
+    })
 
 
 @router.get("/board-version")
@@ -576,9 +343,8 @@ def board_version(network: str, board: str, db: Session = Depends(get_db),
                   x_workspace_token: Optional[str] = Header(None), authorization: Optional[str] = Header(None)):
     """Cheap polling hint when the live stream is unavailable."""
     workspace = _access(network, db, x_workspace_token, authorization)
-    board_id = _board_id(db, workspace, board)
-    count, latest = db.execute(select(func.count(), func.max(Issue.updated_at)).where(
-        Issue.workspace_id == workspace.id, Issue.board_id == board_id)).one()
+    with http_issues(db, workspace.id) as operations:
+        count, latest = operations.board_version(board)
     return success_response({"version": f"{count}/{latest.isoformat() if latest else ''}"})
 
 
@@ -596,37 +362,11 @@ def create_issue(
         _visible_channel(db, workspace, _viewer(db, workspace, x_workspace_token, authorization), body.channel_name)
         if body.channel_name else None
     )
-    assignee, assignee_name = _resolve_assignee(db, workspace, actor, body.assignee)
     viewer = _viewer(db, workspace, x_workspace_token, authorization)
-    knowledge_ids, file_ids = _validate_context(db, workspace, viewer, body.knowledge_ids, body.file_ids)
-    # Lock the workspace row so concurrent creates take consecutive numbers;
-    # the unique (workspace_id, number) index backs this up.
-    db.execute(select(Workspace.id).where(Workspace.id == workspace.id).with_for_update())
-    number = (db.execute(
-        select(func.max(Issue.number)).where(Issue.workspace_id == workspace.id)
-    ).scalar() or 0) + 1
-    issue = Issue(
-        number=number,
-        board_id=_board_id(db, workspace, body.board_id),
-        assignee=assignee, assignee_name=assignee_name,
-        knowledge_ids=knowledge_ids, file_ids=file_ids,
-        participants=[{"source": assignee, "name": assignee_name}] if assignee else [],
-        workspace_id=workspace.id,
-        title=body.title,
-        description=body.description.strip(),
-        created_by=actor,
-        created_by_name=actor_name,
-    )
-    db.add(issue)
-    db.flush()
-    if channel:
-        _link_thread(db, issue, channel)
-    if actor.startswith("human:"):
-        _notify_issue_activity(db, workspace, issue, actor, actor_name, issue.description)
-    if assignee:
-        _signal_people(db, workspace, issue, actor, {assignee.removeprefix("human:")}, "issue",
-                       f"{actor_name} assigned you {issue.title}", _snippet_of(issue.description))
-    db.commit()
+    draft = IssueDraft(body.title, body.description, body.board_id, body.assignee,
+                       tuple(body.knowledge_ids), tuple(body.file_ids), str(channel.id) if channel else None)
+    with http_issues(db, workspace.id) as operations:
+        issue = operations.open_issue(IssueAuthor(actor, actor_name), draft, viewer)
     return success_response(_serialize(issue))
 
 
@@ -638,28 +378,9 @@ def list_issue_labels(
     authorization: Optional[str] = Header(None),
 ):
     workspace = _access(network, db, x_workspace_token, authorization)
-    labels = {}
-    for values in db.scalars(select(Issue.labels).where(Issue.workspace_id == workspace.id)):
-        for value in values or []:
-            labels.setdefault(value.casefold(), value)
-    return success_response({"labels": sorted(labels.values(), key=str.casefold)})
-
-
-def _can_manage_board(viewer, board):
-    """The person who created a board, or a workspace admin, may rename or delete it."""
-    if viewer.kind != "human" or not viewer.email:
-        return False
-    return f"human:{viewer.email}".lower() == board.created_by.lower() or role_at_least(viewer.role, "admin")
-
-
-def _board_name_taken(db, workspace, name, exclude=None):
-    if name.casefold() == "team issues":
-        return True
-    query = select(IssueBoard.id).where(IssueBoard.workspace_id == workspace.id,
-                                        func.lower(IssueBoard.name) == name.lower())
-    if exclude:
-        query = query.where(IssueBoard.id != exclude)
-    return db.scalar(query.limit(1)) is not None
+    with http_issues(db, workspace.id) as operations:
+        labels = operations.list_labels()
+    return success_response({"labels": labels})
 
 
 @router.get("/boards")
@@ -672,18 +393,14 @@ def list_issue_boards(
     """The default Team issues board first, then extra boards oldest first."""
     workspace = _access(network, db, x_workspace_token, authorization)
     viewer = _viewer(db, workspace, x_workspace_token, authorization)
-    counts = dict(db.execute(
-        select(Issue.board_id, func.count()).where(
-            Issue.workspace_id == workspace.id, Issue.status.in_(ACTIVE_STATUSES),
-        ).group_by(Issue.board_id)
-    ).all())
-    boards = db.scalars(select(IssueBoard).where(IssueBoard.workspace_id == workspace.id)
-                        .order_by(IssueBoard.created_at, IssueBoard.id)).all()
+    with http_issues(db, workspace.id) as operations:
+        boards, counts = operations.list_boards()
+    actor = issue_viewer(viewer)
     return success_response({"boards": [
-        {"id": TEAM_BOARD, "name": "Team issues", "default": True, "active_count": counts.get(None, 0),
+        {"id": TEAM_BOARD, "name": TEAM_NAME, "default": True, "active_count": counts.get(None, 0),
          "can_manage": False},
-        *({"id": b.id, "name": b.name, "default": False, "active_count": counts.get(b.id, 0),
-           "created_by": b.created_by, "can_manage": _can_manage_board(viewer, b)} for b in boards),
+        *({"id": board.id, "name": board.name, "default": False, "active_count": counts.get(board.id, 0),
+           "created_by": board.created_by, "can_manage": may_manage_board(actor, board)} for board in boards),
     ]})
 
 
@@ -697,26 +414,10 @@ def create_issue_board(
 ):
     workspace = _access(network, db, x_workspace_token, authorization, write=True)
     viewer = _viewer(db, workspace, x_workspace_token, authorization)
-    if viewer.kind != "human" or not viewer.email:
-        raise HTTPException(403, "Sign in to create an issue board")
-    if _board_name_taken(db, workspace, body.name):
-        raise HTTPException(409, "A board with this name already exists")
-    board = IssueBoard(workspace_id=workspace.id, name=body.name, created_by=f"human:{viewer.email.lower()}")
-    db.add(board)
-    db.commit()
+    with http_issues(db, workspace.id) as operations:
+        board = operations.create_board(issue_viewer(viewer), body.name)
     return success_response({"id": board.id, "name": board.name, "default": False, "active_count": 0,
                              "created_by": board.created_by, "can_manage": True})
-
-
-def _managed_board(db, workspace, viewer, board_id):
-    board = db.execute(select(IssueBoard).where(
-        IssueBoard.workspace_id == workspace.id, IssueBoard.id == board_id,
-    ).with_for_update()).scalar_one_or_none()
-    if not board:
-        raise HTTPException(404, "Issue board not found")
-    if not _can_manage_board(viewer, board):
-        raise HTTPException(403, "Only the person who created this board or a workspace admin can change it")
-    return board
 
 
 @router.patch("/boards/{board_id}")
@@ -729,11 +430,9 @@ def rename_issue_board(
     authorization: Optional[str] = Header(None),
 ):
     workspace = _access(network, db, x_workspace_token, authorization, write=True)
-    board = _managed_board(db, workspace, _viewer(db, workspace, x_workspace_token, authorization), board_id)
-    if _board_name_taken(db, workspace, body.name, exclude=board.id):
-        raise HTTPException(409, "A board with this name already exists")
-    board.name = body.name
-    db.commit()
+    viewer = _viewer(db, workspace, x_workspace_token, authorization)
+    with http_issues(db, workspace.id) as operations:
+        board = operations.rename_board(issue_viewer(viewer), board_id, body.name)
     return success_response({"id": board.id, "name": board.name})
 
 
@@ -747,51 +446,10 @@ def delete_issue_board(
 ):
     """Delete a board. Its issues are kept and move to Team issues."""
     workspace = _access(network, db, x_workspace_token, authorization, write=True)
-    _lock_card_order(db, workspace.id, board_id)
-    board = _managed_board(db, workspace, _viewer(db, workspace, x_workspace_token, authorization), board_id)
-    moved = 0
-    for issue in db.scalars(select(Issue).where(Issue.workspace_id == workspace.id, Issue.board_id == board.id)
-                            .order_by(Issue.id).with_for_update()):
-        issue.move_to_board(None)
-        moved += 1
-    db.delete(board)
-    db.commit()
+    with http_issues(db, workspace.id) as operations, operations.lock_board_for_delete(board_id):
+        viewer = _viewer(db, workspace, x_workspace_token, authorization)
+        moved = operations.delete_board(issue_viewer(viewer), board_id)
     return success_response({"id": board_id, "deleted": True, "moved_issues": moved})
-
-
-def _discussion_entries(db, issue, channels, limit=None):
-    """Merge saved comments and projected replies for display and handoff."""
-    query = select(IssueComment).where(IssueComment.issue_id == issue.id)
-    if limit:
-        query = query.where(IssueComment.kind.in_(["comment", "result"]))
-    query = query.order_by(IssueComment.created_at.desc(), IssueComment.id.desc())
-    comments = db.scalars(query.limit(limit) if limit else query).all()
-    discussion = [_comment(comment) for comment in comments]
-    # A channel is a team's chat room, not a thread working on this issue: its
-    # agent replies are about anything, so they stay out of the issue (#56).
-    names = [f"channel/{channel.name}" for channel in channels if not channel.is_channel]
-    if names:
-        store = EventStore(db, issue.workspace_id, Service())
-        window = Latest(limit) if limit else Whole(Order.NEWEST)
-        replies = store.read_messages(
-            Channels(tuple(name.removeprefix("channel/") for name in names)), window,
-            EventMatch(source=StartsWith("openagents:"), chat=ChatKind.INCLUDING_MISSING,
-                       nonblank=True, relation=UnsharedIssueReply(issue.id)),
-        )
-        for reply in replies:
-            discussion.append({"id": reply.id, "source_event_id": reply.id,
-                "author": reply.source, "author_name": reply.source.split(":", 1)[-1],
-                "content": (reply.payload or {}).get("content", ""), "kind": "result",
-                "created_at": datetime.fromtimestamp(reply.timestamp / 1000, timezone.utc).isoformat()})
-    discussion.sort(key=lambda item: (item["created_at"], item["id"]))
-    replyable = {f"channel/{c.name}": c.name for c in channels if c.status == "active" and not c.service_id}
-    source_ids = [item["source_event_id"] for item in discussion if item.get("source_event_id")]
-    if replyable and source_ids:
-        rooms = Channels(tuple(replyable.values()))
-        origins = EventStore(db, issue.workspace_id, Service()).get_events(EventTargetIds(tuple(source_ids), rooms))
-        for item in discussion:
-            item["reply_channel_name"] = replyable.get(origins.get(item.get("source_event_id")))
-    return discussion[-limit:] if limit else discussion
 
 
 @router.get("/{issue_id}")
@@ -804,64 +462,37 @@ def get_issue(
 ):
     workspace = _access(network, db, x_workspace_token, authorization)
     viewer = _viewer(db, workspace, x_workspace_token, authorization)
-    issue = _issue(db, workspace, issue_id)
-    channels = [c for c in _linked_channels(db, issue) if _can_see(db, workspace, viewer, c.name)]
-    # Only expose replies from linked execution threads the caller may read.
-    names = {c.name for c in channels}
-    latest = {}
-    if names:
-        events = EventStore(db, workspace.id, Service()).read_latest_by_room(
-            Channels(tuple(names)),
-            LatestMessage(EventMatch(source=StartsWith("openagents:"), chat=ChatKind.INCLUDING_MISSING)),
-        )
-        for event in events:
-            latest[event.target[len("channel/") :]] = {
-                "id": event.id,
-                "author": event.source,
-                "content": (event.payload or {}).get("content", ""),
-            }
-    # Project completed chat replies into the discussion without copying
-    # private thread content into a workspace-visible IssueComment record.
-    discussion = _discussion_entries(db, issue, channels)
+    with http_issues(db, workspace.id) as operations:
+        issue, linked = operations.read_issue(issue_id)
+        channels = [room for room in linked if _can_see(db, workspace, viewer, room.name)]
+        latest, discussion, approvals, participants = operations.discussion(issue, channels)
     _attach_comment_files(db, workspace, viewer, discussion)
     from app.services.approvals import serialize_with_owner
-    for approval in db.execute(select(ApprovalRequest).where(ApprovalRequest.workspace_id == workspace.id,
-            ApprovalRequest.channel_name.in_(names), ApprovalRequest.kind == "issue_agent_request")).scalars():
+    for approval in approvals:
         discussion.append({"id": approval.id, "author": "system:approval", "author_name": "Approval",
-            "kind": "approval", "content": approval.action, "source_event_id": None,
-            "created_at": _iso(approval.created_at), "approval": serialize_with_owner(db, approval)})
+                           "kind": "approval", "content": approval.action, "source_event_id": None,
+                           "created_at": _iso(approval.created_at), "approval": serialize_with_owner(db, approval)})
     discussion.sort(key=lambda item: (item["created_at"], item["id"]))
     from app.services.thread_agent_requests import issue_request_access
-    participants = [dict(person) for person in _participants(db, issue, channels)]
-    for person in participants:
+    people = [dict(person) for person in participants]
+    for person in people:
         if not person["source"].startswith("openagents:"):
             continue
         member = db.get(WorkspaceMember, (str(workspace.id), person["source"].split(":", 1)[1]))
         owner = member.owner_email if member else None
         user = db.execute(select(User).where(User.email == owner)).scalar_one_or_none() if owner else None
         person.update(owner_email=owner, owner_name=(user.display_name if user else None),
-            request_access=issue_request_access(db, workspace.id, issue, member, viewer.email))
-
-    return success_response(
-        _serialize(issue)
-        | _context_metadata(db, workspace, viewer, issue)
-        | {
-            "participants": participants,
-            "comments": discussion,
-            "agent_sharing_mode": (db.get(IssueAgentSharing, (issue.id, viewer.email)).mode if viewer.email and db.get(IssueAgentSharing, (issue.id, viewer.email)) else "no"),
-            "can_delete": _can_delete(viewer, issue),
-            "threads": [
-                {
-                    "channel_name": c.name,
-                    "title": c.title or c.name,
-                    "status": c.status,
-                    "agents": [p.agent_name for p in c.participants],
-                    "latest_reply": latest.get(c.name),
-                }
-                for c in channels
-            ],
-        }
-    )
+                      request_access=issue_request_access(db, workspace.id, issue, member, viewer.email))
+    sharing = db.get(IssueAgentSharing, (issue.id, viewer.email)) if viewer.email else None
+    return success_response(_serialize(issue) | _context_metadata(db, workspace, viewer, issue) | {
+        "participants": people,
+        "comments": discussion,
+        "agent_sharing_mode": sharing.mode if sharing else "no",
+        "can_delete": may_delete_issue(issue_viewer(viewer), issue),
+        "threads": [{"channel_name": room.name, "title": room.title or room.name, "status": room.status,
+                     "agents": [p.agent_name for p in room.participants], "latest_reply": latest.get(room.name)}
+                    for room in channels],
+    })
 
 
 @router.patch("/{issue_id}")
@@ -874,154 +505,32 @@ def update_issue(
     authorization: Optional[str] = Header(None),
 ):
     workspace = _access(network, db, x_workspace_token, authorization, write=True)
-    _share_workspace_key(db, workspace.id)
-    if "board_id" in body.model_fields_set:
-        # A board deletion takes this lock before locking its remaining cards.
-        _lock_card_order(db, workspace.id, body.board_id or TEAM_BOARD)
-    issue = _issue(db, workspace, issue_id, lock=True)
-    actor, actor_name = _actor(db, authorization, body.source, body.source_name)
-    is_admin = False
-    if body.model_fields_set & {"due_date", "assignee"}:
-        requester = _viewer(db, workspace, x_workspace_token, authorization)
-        is_admin = requester.kind == "human" and bool(requester.email) and role_at_least(requester.role, "admin")
-    if "due_date" in body.model_fields_set:
-        # Attribution in the request is not proof of ownership. Require the
-        # authenticated human identity, even for workspace tokens.
-        user = resolve_current_user(db, authorization)
-        if not user or (not is_admin and f"human:{user.email}".lower() != issue.created_by.lower()):
-            raise HTTPException(403, "Only the person who opened this issue or a workspace admin can change its due date")
-        if body.due_date != issue.due_date:
-            issue.due_date = body.due_date
-            _add_comment(db, issue, actor, body.due_date.isoformat() if body.due_date else "",
-                         "due_date", author_name=actor_name)
-    if "assignee" in body.model_fields_set and body.assignee != issue.assignee:
-        current_agent = None
-        if (issue.assignee or "").startswith("openagents:"):
-            current_agent = db.get(WorkspaceMember, (str(workspace.id), issue.assignee.split(":", 1)[1]))
-        may_assign = is_admin or actor in (issue.created_by, issue.assignee) or (
-            current_agent is not None and actor == f"human:{current_agent.owner_email}"
-        )
-        if not may_assign:
-            raise HTTPException(403, "You do not have permission to reassign this issue")
-        assignee, name = _resolve_assignee(db, workspace, actor, body.assignee)
-        if assignee:
-            roster = {p["source"]: p for p in issue.participants or []}
-            roster[assignee] = {"source": assignee, "name": name}
-            issue.participants = list(roster.values())
-        issue.assignee, issue.assignee_name = assignee, name
-        _add_comment(db, issue, actor, f"assigned this issue to {name}" if name else "removed the assignment", "activity", author_name=actor_name)
-        if assignee:
-            _signal_people(db, workspace, issue, actor, {assignee.removeprefix("human:")}, "issue",
-                           f"{actor_name} assigned you {issue.title}", _snippet_of(issue.description))
-    if body.knowledge_ids is not None or body.file_ids is not None:
-        viewer = _viewer(db, workspace, x_workspace_token, authorization)
-        knowledge_ids, file_ids = _validate_context(db, workspace, viewer,
-            body.knowledge_ids or [], body.file_ids or [])
-        if body.knowledge_ids is not None:
-            issue.knowledge_ids = knowledge_ids
-        if body.file_ids is not None:
-            issue.file_ids = file_ids
-    if body.labels is not None and body.labels != issue.labels:
-        issue.labels = body.labels
-        _add_comment(db, issue, actor, "updated labels: " + (", ".join(body.labels) or "none"), "activity", author_name=actor_name)
-    if "board_id" in body.model_fields_set:
-        board_id = _board_id(db, workspace, body.board_id)
-        if board_id != issue.board_id:
-            board_name = db.scalar(select(IssueBoard.name).where(IssueBoard.id == board_id)) if board_id else "Team issues"
-            issue.move_to_board(board_id)
-            _add_comment(db, issue, actor, f"moved this issue to {board_name}", "activity", author_name=actor_name)
-    if body.title is not None:
-        issue.title = body.title
-    if body.description is not None:
-        issue.description = body.description.strip()
-    if body.status is not None:
-        _change_status(db, workspace, issue, actor, actor_name, body.status)
-    db.commit()
-    return success_response(_serialize(issue))
-
-
-def _change_status(db, workspace, issue, actor, actor_name, status):
-    if status != issue.status:
-        _add_comment(
-            db,
-            issue,
-            actor,
-            f"{issue.status} → {status}",
-            "status",
-            author_name=actor_name,
-        )
-        _signal_people(db, workspace, issue, actor, _issue_people(issue), "issue",
-                       f"{actor_name} updated {issue.title}", f"{issue.status} → {status}")
-        issue.set_status(status)
-
-
-_CARD_GAP = 1024
-
-
-def _share_workspace_key(db, workspace_id):
-    # v52 moves lock the workspace FOR UPDATE. During the swap, wait for
-    # those before locking any card. New writes and FK inserts share this key.
-    if db.get_bind().dialect.name == "postgresql":
-        db.execute(select(Workspace.id).where(Workspace.id == workspace_id)
-                   .with_for_update(read=True, key_share=True))
-
-
-def _lock_card_order(db, workspace_id, board):
-    # Serialize moves on one board without locking a parent row that every
-    # notification insert needs for its workspace foreign key.
-    if db.get_bind().dialect.name == "postgresql":
-        db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(
-            f"issue-kanban/{workspace_id}/{board}", 0))))
-
-
-def _card_position():
-    # Untouched cards start newest first, independent of later comments or edits.
-    from sqlalchemy import BigInteger, cast
-    return func.coalesce(Issue.kanban_position, -cast(func.coalesce(Issue.number, 0), BigInteger) * _CARD_GAP)
+    fields = frozenset(body.model_fields_set)
+    destination = (body.board_id or TEAM_BOARD) if "board_id" in fields else None
+    change = IssueChange(fields, **body.model_dump(exclude={"source", "source_name"}))
+    with http_issues(db, workspace.id) as operations, operations.edit_issue(issue_id, destination=destination) as issue:
+        source, name = _actor(db, authorization, body.source, body.source_name)
+        admin = False
+        if fields & {"due_date", "assignee"}:
+            admin = issue_viewer(_viewer(db, workspace, x_workspace_token, authorization)).admin
+        user = resolve_current_user(db, authorization) if "due_date" in fields else None
+        viewer = _viewer(db, workspace, x_workspace_token, authorization) if (
+            body.knowledge_ids is not None or body.file_ids is not None
+        ) else None
+        result = operations.update_issue(issue, IssueAuthor(source, name), IssueViewer(user.email if user else None, admin),
+                                         change, viewer)
+    return success_response(_serialize(result))
 
 
 @router.post("/{issue_id}/move")
 def move_card(issue_id: str, body: MoveCardRequest, network: str, db: Session = Depends(get_db),
               x_workspace_token: Optional[str] = Header(None), authorization: Optional[str] = Header(None)):
     workspace = _access(network, db, x_workspace_token, authorization, write=True)
-    _share_workspace_key(db, workspace.id)
-    _lock_card_order(db, workspace.id, body.board)
-    issue = _issue(db, workspace, issue_id, lock=True)
-    if (issue.board_id or TEAM_BOARD) != body.board:
-        raise HTTPException(409, "The issue has moved to another board")
-    actor, name = _actor(db, authorization, body.source, body.source_name)
-    rank = _card_position()
-    column = db.execute(select(Issue.id, rank).where(
-        Issue.workspace_id == workspace.id, Issue.board_id == issue.board_id,
-        Issue.status == body.status, Issue.id != issue.id,
-    ).order_by(rank, Issue.id)).all()
-    index = len(column) if body.before is None else next((i for i, row in enumerate(column) if row.id == body.before), -1)
-    if index < 0:
-        raise HTTPException(409, "The destination card is no longer in this column")
-    left = column[index - 1][1] if index else None
-    right = column[index][1] if index < len(column) else None
-    if left is not None and right is not None and right - left < 2:
-        # Repeated drops into the same gap used it up. Only then space out this column.
-        from sqlalchemy import bindparam, update
-        table = Issue.__table__
-        db.connection().execute(update(table).where(table.c.id == bindparam("card_id"),
-            table.c.workspace_id == workspace.id, table.c.board_id == issue.board_id,
-            table.c.status == body.status).values(
-            kanban_position=bindparam("rank"), updated_at=table.c.updated_at),
-            [{"card_id": row.id, "rank": (i + 1) * _CARD_GAP} for i, row in enumerate(column)])
-        left, right = index * _CARD_GAP, (index + 1) * _CARD_GAP
-    _change_status(db, workspace, issue, actor, name, body.status)
-    issue.kanban_position = ((left + right) // 2 if left is not None and right is not None
-                             else right - _CARD_GAP if right is not None else (left or 0) + _CARD_GAP)
-    db.commit()
-    return success_response(_serialize(issue))
-
-
-def _can_delete(viewer, issue):
-    """Only the signed-in person who opened an issue, or a workspace admin, may delete it."""
-    if viewer.kind != "human" or not viewer.email:
-        return False
-    return f"human:{viewer.email}" == issue.created_by.lower() or role_at_least(viewer.role, "admin")
+    move = CardMove(body.board, body.status, body.before)
+    with http_issues(db, workspace.id) as operations, operations.reorder_issue(issue_id, move) as issue:
+        source, name = _actor(db, authorization, body.source, body.source_name)
+        result = operations.move_card(issue, IssueAuthor(source, name), move)
+    return success_response(_serialize(result))
 
 
 @router.delete("/{issue_id}")
@@ -1037,47 +546,10 @@ def delete_issue(
     Ordinary threads that were only linked to the issue stay. Kanban tasks
     keep their cards and just lose the link.
     """
-    from app.services.approvals import STATUS_EXPIRED, STATUS_PENDING
-    from app.services.workflow import cancel_run
-
     workspace = _access(network, db, x_workspace_token, authorization, write=True)
-    issue = _issue(db, workspace, issue_id, lock=True)
-    viewer = _viewer(db, workspace, x_workspace_token, authorization)
-    if not _can_delete(viewer, issue):
-        raise HTTPException(403, "Only the person who opened this issue or a workspace admin can delete it")
-    now = datetime.now(timezone.utc)
-    # Work threads are hidden from the conversation list and only open from
-    # their issue, so they would be unreachable once it is gone. Keep one that
-    # another issue also links.
-    retired = []
-    for channel in _linked_channels(db, issue):
-        if not channel.name.startswith("issue-work-") or db.scalar(select(IssueThread.issue_id).where(
-                IssueThread.channel_id == channel.id, IssueThread.issue_id != issue.id).limit(1)):
-            continue
-        channel.status = "deleted"
-        cancel_run(db, str(workspace.id), channel.name)
-        retired.append(channel.name)
-    if retired:
-        for approval in db.scalars(select(ApprovalRequest).where(
-                ApprovalRequest.workspace_id == workspace.id,
-                ApprovalRequest.channel_name.in_(retired),
-                ApprovalRequest.status == STATUS_PENDING)):
-            approval.status, approval.resolved_by, approval.resolved_at = STATUS_EXPIRED, "system", now
-    # Unread signals would otherwise keep pointing at an issue that no longer exists.
-    for notification in db.scalars(select(NotificationRecord).where(
-            NotificationRecord.workspace_id == str(workspace.id),
-            NotificationRecord.status == "active",
-            or_(NotificationRecord.channel_name.in_([issue_signal_channel(issue.id), *retired]),
-                and_(NotificationRecord.kind == "issue_completed",
-                     NotificationRecord.action_ref.endswith(f":{issue.id}"))))):
-        notification.status = "dismissed"
-    # Comments, thread links and sharing settings cascade in the database;
-    # linked Kanban tasks are set to no issue.
-    logging.getLogger(__name__).info(
-        "issue deleted ws=%s id=%s title=%r by=%s retired=%s",
-        workspace.id, issue.id, issue.title, viewer.email, retired)
-    db.delete(issue)
-    db.commit()
+    with http_issues(db, workspace.id) as operations, operations.prepare_delete_issue(issue_id) as issue:
+        viewer = _viewer(db, workspace, x_workspace_token, authorization)
+        operations.delete_issue(issue, issue_viewer(viewer))
     return success_response({"id": issue_id, "deleted": True})
 
 

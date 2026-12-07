@@ -1070,14 +1070,12 @@ class Issue(Base):
     __tablename__ = "issues"
 
     def set_status(self, status):
-        if self.status != status:
-            self.status = status
-            self.kanban_position = None
+        from app.business.issues import set_issue_status
+        set_issue_status(self, status)
 
     def move_to_board(self, board_id):
-        if self.board_id != board_id:
-            self.board_id = board_id
-            self.kanban_position = None
+        from app.business.issues import place_issue_on_board
+        place_issue_on_board(self, board_id)
 
     kanban_position = Column(BigInteger, nullable=True)
     # NULL = the default "Team issues" board.
