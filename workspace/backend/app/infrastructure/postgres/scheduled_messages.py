@@ -17,8 +17,12 @@ class PostgresScheduledMessages:
         self.schedule = schedule
 
     def workspace(self, workspace):
-        db = _scope_state.get().store.db
+        scope = _scope_state.get()
+        db = scope.store.db
         row = db.scalars(select(Workspace).where(Workspace.id == workspace)).one_or_none()
+        # Keep the last Workspace lookup alive through Watch expiry. The session
+        # otherwise holds clean rows weakly and could reload a different state.
+        scope.scheduled_workspace = row
         return PostgresScheduledWorkspace(self, db, row) if row is not None else None
 
 

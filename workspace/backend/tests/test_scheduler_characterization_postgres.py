@@ -1,5 +1,7 @@
 """Production scheduler transaction boundaries on an isolated PostgreSQL schema."""
 
+import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -14,6 +16,7 @@ from sqlalchemy.exc import DBAPIError, PendingRollbackError
 from sqlalchemy.orm import Session
 
 from app.database import SessionLocal
+from app.business import watches as watch_rules
 from app.models import (
     AgentWatch, Channel, ChannelMember, EventRecord, RoutineRecord, TimerRecord, Workspace, WorkspaceMember,
 )
@@ -106,6 +109,31 @@ def read_state(engine, workspace, *, timer_id=None, watch_id=None, routine_id=No
             routine.last_fired_at if routine else None,
             frozenset(sources),
         )
+
+
+@contextmanager
+def observe_watch_batch_returns():
+    batch = getattr(watch_rules, "expire_watch_batch", None)
+    if batch is None:
+        # v80's due pass called the batching entry in Boundary directly.
+        from app.boundary.watches import expire_due_watches
+
+        batch = expire_due_watches
+    attempts = []
+    previous = sys.getprofile()
+    previous_thread = threading.getprofile()
+
+    def profile(frame, event, result):
+        if event == "return" and frame.f_code is batch.__code__ and type(result) is int:
+            attempts.append(result)
+
+    try:
+        threading.setprofile(profile)
+        sys.setprofile(profile)
+        yield attempts
+    finally:
+        sys.setprofile(previous)
+        threading.setprofile(previous_thread)
 
 
 def test_two_scheduler_passes_claim_the_same_due_time_only_once(client, db, pg, workspace, delivery):
@@ -272,6 +300,10 @@ def test_timer_commits_with_watch_expiry_or_at_the_end_even_if_the_wake_rolls_ba
             with reject_write(pg, "events", "INSERT", "NEW.source = 'system:watch'"):
                 with pytest.raises(PendingRollbackError):
                     run_due_pass()
+        elif expiry == "refused":
+            with observe_watch_batch_returns() as attempts:
+                run_due_pass()
+            assert attempts == [1]
         else:
             run_due_pass()
     finally:
@@ -324,6 +356,46 @@ def test_failed_watch_expiry_preserves_timer_poll_head_only(client, db, pg, work
     assert poll_queries.poll_generation(workspace["id"]) != timer_head
     assert poll_queries.poll_generation(watch_workspace["id"]) == watch_head
     assert not delivery.invocations
+
+
+def test_watch_expiry_uses_the_workspace_retained_from_timer_staging(client, db, pg, workspace, delivery):
+    room(db, workspace, "origin")
+    room(db, workspace, "work")
+    timer_id = due_timer(client, db, workspace)
+    watch_id = saved(new_watch(client, workspace))["watch"]["id"]
+    make_due(db, AgentWatch, watch_id, "expires_at")
+    selecting_watches, proceed = Event(), Event()
+
+    def pause_before_expiry(conn, _cursor, statement, _parameters, _context, _many):
+        if "FROM agent_watches" in statement and "agent_watches.expires_at <=" in statement:
+            assert conn.scalar(text("SELECT count(*) FROM events WHERE source = 'system:timer'")) == 1
+            selecting_watches.set()
+            assert proceed.wait(10)
+
+    event.listen(pg, "after_cursor_execute", pause_before_expiry)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            tick = worker.submit(run_due_pass)
+            try:
+                if not selecting_watches.wait(5):
+                    tick.result(timeout=5)
+                    pytest.fail("Due pass ended without selecting expired watches")
+                visible = read_state(pg, workspace, timer_id=timer_id, watch_id=watch_id)
+                assert visible[:2] == ("active", "active")
+                assert not visible[4]
+                with Session(pg) as writer:
+                    writer.get(Workspace, workspace["id"]).status = "deleted"
+                    writer.commit()
+            finally:
+                proceed.set()
+            tick.result(timeout=5)
+    finally:
+        event.remove(pg, "after_cursor_execute", pause_before_expiry)
+    after = read_state(pg, workspace, timer_id=timer_id, watch_id=watch_id)
+    assert after[:2] == ("fired", "expired")
+    assert after[4] == {"system:timer", "system:watch"}
+    wake, = committed_messages(db, workspace, "system:watch")
+    assert wake.metadata_["watch"]["ids"] == [watch_id]
 
 
 def test_v79_due_trigger_logs_and_raises_after_a_watch_insert_fails(client, db, pg, workspace, delivery, caplog):
@@ -420,8 +492,13 @@ def test_routine_fire_uses_the_workspace_loaded_before_the_queue_check(client, d
     assert fire.payload["routine_id"] == routine_id
 
 
-def test_routine_fire_commit_failure_rolls_back_the_post_and_stamp(client, db, pg, workspace, delivery):
+def test_routine_fire_commit_failure_rolls_back_the_post_and_stamp(client, db, pg, workspace, delivery, monkeypatch):
     routine_id = due_routine(client, db, workspace)
+    cached = {}
+    monkeypatch.setattr(poll_queries.cache, "get_bytes", cached.get)
+    monkeypatch.setattr(poll_queries.cache, "set_bytes", lambda key, value, _ttl: cached.update({key: value}))
+    before_generation = poll_queries.poll_generation(workspace["id"])
+    before_effects = {name: values.copy() for name, values in vars(delivery).items()}
     staged = []
 
     def observe_stamp(conn, _cursor, statement, _parameters, _context, _many):
@@ -439,8 +516,8 @@ def test_routine_fire_commit_failure_rolls_back_the_post_and_stamp(client, db, p
     final = read_state(pg, workspace, routine_id=routine_id)
     assert final[2] > datetime.now(timezone.utc)
     assert final[3:] == (None, frozenset())
-    assert not delivery.invocations
-    assert not any(data.get("m") == ["system:routine"] for _, data in delivery.events)
+    assert vars(delivery) == before_effects
+    assert poll_queries.poll_generation(workspace["id"]) == before_generation
 
 
 @pytest.fixture

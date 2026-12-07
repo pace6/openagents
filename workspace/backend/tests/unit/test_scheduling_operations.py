@@ -1,12 +1,16 @@
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
 
+from app.boundary import jobs
 from app.business.routine_schedule import IntervalSchedule, StoredSchedule
 from app.business.routines import QueueHistory, Routine, RoutineCaller, RoutineRejected, RoutineReply, TimedReply
-from app.business.scheduling import DueRoutine, RoutineScheduling, Timer, TimerCancellation, TimerOperations, TimerRequest
+from app.business.scheduling import (
+    DueJobs, DueRoutine, RoutineScheduling, Timer, TimerCancellation, TimerOperations, TimerRequest,
+)
 
 
 NOW = datetime(2026, 12, 7, 9, 0, tzinfo=timezone.utc)
@@ -108,6 +112,31 @@ async def test_timer_staging_marks_refused_and_missing_posts_fired_and_leaves_th
         "allowed", "origin", "system:timer", "agent-alpha", "⏰ Timer fired (set by @agent-alpha): Check it",
     )
     assert work.commits == 0
+
+
+@pytest.mark.asyncio
+async def test_due_job_includes_a_timer_that_becomes_due_while_opening_its_work_scope(monkeypatch):
+    clock = NOW - timedelta(seconds=1)
+    timer = Timer("timer", "ws", "origin", None, "openagents:agent-alpha", "Check it", 1, NOW)
+    timers, messages = MemoryTimers([timer]), MemoryMessages()
+
+    @contextmanager
+    def open_tick():
+        nonlocal clock
+        clock = NOW
+        yield SimpleNamespace(watch_expiry=lambda **_: nullcontext(), finish=lambda: None)
+
+    async def expire_approvals():
+        pass
+
+    scheduler = DueJobs(SimpleNamespace(open=open_tick), TimerOperations(MemoryWork(), timers, messages),
+                        SimpleNamespace(due_routines=lambda now: []),
+                        SimpleNamespace(expired_watches=lambda now, limit: []), expire_approvals)
+    monkeypatch.setattr(jobs, "_due_jobs", scheduler, raising=False)
+    monkeypatch.setattr(jobs, "datetime", SimpleNamespace(now=lambda _: clock))
+    await jobs.run_due_pass()
+    assert timers.get(timer.id).status == "fired"
+    assert len(messages.posts) == 1
 
 
 class MemoryQueue:

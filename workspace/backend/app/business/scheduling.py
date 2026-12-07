@@ -122,7 +122,7 @@ class DuePassWork(Protocol):
 
 
 class DueJobPort(Protocol):
-    async def run_due_tick(self, now: datetime) -> None: ...
+    async def run_due_tick(self, clock: Callable[[], datetime]) -> None: ...
 
 
 class DueJobs:
@@ -134,8 +134,9 @@ class DueJobs:
         self.watches = watches
         self.expire_approvals = expire_approvals
 
-    async def run_due_tick(self, now: datetime) -> None:
+    async def run_due_tick(self, clock: Callable[[], datetime]) -> None:
         with self.work.open() as tick:
+            now = clock()
             staged_timers = await self.timers.stage_due_timers(now)
             candidates = self.routines.due_routines(now)
             for candidate in candidates:

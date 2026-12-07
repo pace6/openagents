@@ -25,7 +25,7 @@ async def run_due_pass() -> None:
 
 
 def _run_due_pass_blocking() -> None:
-    asyncio.run(_due_jobs.run_due_tick(datetime.now(timezone.utc)))
+    asyncio.run(_due_jobs.run_due_tick(lambda: datetime.now(timezone.utc)))
 
 
 async def run_scheduler(maintenance, onboarding, *, sleep=asyncio.sleep) -> None:
