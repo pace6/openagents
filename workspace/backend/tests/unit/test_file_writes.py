@@ -178,6 +178,7 @@ class MemoryAccess:
     manages: dict = field(default_factory=dict)    # reader name -> file ids it manages
     inherited: set = field(default_factory=set)    # (reader name, file id, right): a right from the bot's owner
     roles: dict = field(default_factory=dict)      # email -> role in the Workspace
+    protected: bool = True                         # the Workspace has a shared credential or requires login
 
     def hold(self, reader):
         held = Held(reader)
@@ -205,8 +206,12 @@ class MemoryAccess:
         return PersonReader(email, self.roles.get(email))
 
     def credential_holds(self, credential, role):
-        # Only the test member token holds a role; no credential holds none.
+        # As the Access rule: in a protected Workspace only the test member token holds a role,
+        # and a request with no credential holds none. An open Workspace (no shared credential,
+        # no required login) lets every request through, with or without a credential.
         self.log.append(("holds", role))
+        if not self.protected:
+            return True
         return credential.token == "member-token" and role in ("member", "viewer")
 
 
@@ -551,10 +556,18 @@ def test_a_move_checks_keep_then_readable_then_member_then_the_path(log):
     assert refused.reason == "missing" and ("holds", "member") not in log
 
     ops, _, _ = writes(log, file, reads={"alice@test": {"f"}})
-    # A request with no credential holds no role, in the memory adapter as by the Access rule.
+    # In a protected Workspace a request with no credential holds no role.
     refused = rejected(lambda: ops.move_file(_mover(credential=NO_CREDENTIAL), file, "b.txt"))
     assert (refused.reason, refused.message) == ("forbidden", "Only workspace members can move files")
     assert ("holds", "member") in log
+
+
+def test_a_move_with_no_credential_passes_the_member_check_in_an_open_workspace(log):
+    file = File("f", "a.txt")
+    ops, _, _ = writes(log, file, reads={"alice@test": {"f"}}, acts={"alice@test": {"f"}}, protected=False)
+    moved = ops.move_file(_mover(credential=NO_CREDENTIAL), file, "b.txt")
+    assert ("holds", "member") in log
+    assert (file.filename, moved.previous) == ("b.txt", "a.txt") and commits(log) == 1
 
 
 @pytest.mark.parametrize("path, reason, message", [
