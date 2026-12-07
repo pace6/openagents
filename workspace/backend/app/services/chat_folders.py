@@ -84,26 +84,3 @@ def room_folder(db, workspace_id: str, room: str) -> Optional[str]:
     return _free(segment(channel.title, "ห้อง"), lambda f: _holds(db, workspace_id, f))
 
 
-def follow_room_title(db, workspace_id: str, room: str) -> None:
-    """After a room's title changed: its folder takes the new title (not committed)."""
-    try:
-        workspace_id = str(workspace_id)
-        channel = _room(db, workspace_id, room)
-        now = _room_folder_now(db, workspace_id, room) if channel is not None else None
-        if not now:
-            return
-        base = segment(channel.title, "ห้อง")
-        wanted = f"{CHAT}/{base}"
-        if now == wanted or (now.startswith(f"{wanted} (") and now.endswith(")")):
-            return
-        new = _free(base, lambda f: _holds(db, workspace_id, f))
-        for record in db.execute(select(FileRecord).where(
-                FileRecord.workspace_id == workspace_id, FileRecord.status == "active",
-                FileRecord.filename.startswith(f"{now}/", autoescape=True))).scalars():
-            record.filename = f"{new}/{record.filename[len(now) + 1:]}"
-        db.flush()
-    except Exception:
-        # A folder's name never stops a room from being renamed.
-        logger.exception("chat_files: could not move the folder of room %s", room)
-
-

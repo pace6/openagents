@@ -1,7 +1,6 @@
 from app.models import EventRecord
 from app.services.access_model import Principal
 from app.services.personal_files import default_file_folder, personal_folder
-from app.routers.files import _organize_filename
 from app.services.chat_files import day
 
 
@@ -10,12 +9,22 @@ def test_personal_paths_are_stable_and_escape_separators():
     assert personal_folder('a/b@example.com') == 'people/a%2Fb@example.com'
 
 
-def test_human_default_and_explicit_destination(db, workspace):
-    viewer = Principal('human', email='maya@example.com', workspace_id=workspace['id'])
-    folder = default_file_folder(db, workspace['id'], viewer, 'general')
+def test_human_default_and_explicit_destination(client, db, workspace, monkeypatch, tmp_path):
+    import base64
+    from app.storage import LocalFileStore
+    monkeypatch.setattr('app.storage.get_file_store', lambda: LocalFileStore(str(tmp_path)))
+    monkeypatch.setattr('app.routers.files._viewer_for', lambda *args: Principal('human', email='maya@example.com', workspace_id=workspace['id']))
+
+    def upload(filename):
+        response = client.post('/v1/files/base64', headers={'X-Workspace-Token': workspace['token']}, json={
+            'network': workspace['id'], 'filename': filename, 'channel_name': 'general',
+            'content_base64': base64.b64encode(b'photo').decode()})
+        assert response.status_code == 200, response.text
+        return response.json()['data']['filename']
+
     # No room by that name: the sender's own folder, for the day (pixel-team #151).
-    assert _organize_filename(db, workspace['id'], 'photo.png', folder) == f'people/maya@example.com/{day()}/photo.png'
-    assert _organize_filename(db, workspace['id'], 'Reports/photo.png', folder) == 'Reports/photo.png'
+    assert upload('photo.png') == f'people/maya@example.com/{day()}/photo.png'
+    assert upload('Reports/photo.png') == 'Reports/photo.png'
 
 
 def test_agent_output_uses_requester_not_agent_owner(db, workspace):
@@ -35,7 +44,7 @@ def test_agent_output_uses_requester_not_agent_owner(db, workspace):
 
 def test_multipart_upload_uses_authenticated_person_and_preserves_access(client, db, workspace, monkeypatch, tmp_path):
     from app.storage import LocalFileStore
-    monkeypatch.setattr('app.routers.files.get_file_store', lambda: LocalFileStore(str(tmp_path)))
+    monkeypatch.setattr('app.storage.get_file_store', lambda: LocalFileStore(str(tmp_path)))
     monkeypatch.setattr('app.routers.files._viewer_for', lambda *args: Principal('human', email='maya@example.com', workspace_id=workspace['id']))
     response = client.post('/v1/files', headers={'X-Workspace-Token': workspace['token']},
         data={'network':workspace['id'], 'source':'human:someone-else@example.com'}, files={'file':('photo.png',b'photo','image/png')})

@@ -25,13 +25,20 @@ MAX_ATTACHED_FILES = 5
 #: How far back the sender's own earlier message with files still counts.
 EARLIER_ATTACHMENTS_MS = 15 * 60 * 1000
 
-FileError = Literal["missing", "forbidden", "invalid"]
+#: Why Files turns a request down: "missing" (not there, or not visible to the caller),
+#: "forbidden", "invalid", "conflict" (a name or version taken), "gone" (an assistant
+#: note's room that no longer exists) and "unavailable" (the store of assistant notes'
+#: rooms cannot be reached).
+FileError = Literal["missing", "forbidden", "invalid", "conflict", "gone", "unavailable"]
 
 
 class FileRejected(ValueError):
-    def __init__(self, reason: FileError, message: str):
+    """A request Files turns down. `data` is the detail a client reads beside the message."""
+
+    def __init__(self, reason: FileError, message: str, data: dict | None = None):
         self.reason = reason
         self.message = message
+        self.data = data
         super().__init__(message)
 
 
@@ -316,6 +323,8 @@ def too_large_message(limit: int) -> str:
 class Files(Protocol):
     """The Workspace's file records, in the scope's Workspace, except `by_id`."""
 
+    def workspace_id(self) -> str: ...
+
     def by_id(self, file_id: str) -> StoredFile | None:
         """The record with this id in any Workspace, in any state: the caller is not known yet."""
 
@@ -340,12 +349,29 @@ class Files(Protocol):
 
     def usage(self) -> StorageUsage: ...
 
+    def folder_named(self, path: str) -> str | None:
+        """The folder at `path` that holds an active record, found whatever its letter case:
+        that folder's own path, or None."""
+
 
 class FileContent(Protocol):
     def load(self, file: StoredFile) -> bytes: ...
 
     def open(self, file: StoredFile, span: tuple[int, int] | None):
         """A readable handle on the stored bytes, `span` inclusive, or all of them."""
+
+    async def store(self, workspace_id: str, file_id: str, name: str, data: bytes) -> str:
+        """Save new content before a record refers to it: its storage key. ValueError when the
+        store refuses the name."""
+
+    async def read_key(self, storage_key: str) -> bytes:
+        """The content under a storage key. FileNotFoundError when there is none."""
+
+    async def drop(self, storage_key: str) -> None:
+        """Delete the content under a storage key. Raises when the store cannot."""
+
+    def poster(self, file_id: str, storage_key: str, size: int | None, requester: tuple[str, str]):
+        """A video file's poster image, made in the slot of `requester`."""
 
 
 class FileAccess(Protocol):
@@ -357,6 +383,10 @@ class FileAccess(Protocol):
     def visible(self, reader: Reader, files: Sequence[StoredFile]) -> list[StoredFile]: ...
 
     def right(self, reader: Reader, file: StoredFile, right: str) -> RightFact: ...
+
+    def manageable(self, reader: Reader, file: StoredFile) -> bool:
+        """Whether the reader may change who sees the file: its owner, an admin, a machine
+        credential or a holder of the share right."""
 
     def metadata(self, reader: Reader, files: Sequence[StoredFile]) -> dict[str, dict]: ...
 
@@ -371,6 +401,12 @@ class FileAccess(Protocol):
     def person(self, email: str) -> FileReader: ...
 
     def room_audience(self, room) -> RoomAudience: ...
+
+    def user_id(self, email: str) -> str:
+        """The signed-in person's user id."""
+
+    def connection(self, credential: str) -> str | None:
+        """The unscoped connection a credential names, never the shared Workspace credential."""
 
 
 # ---------------------------------------------------------------------------
@@ -395,6 +431,12 @@ class OpenedFile:
     def open(self, span: tuple[int, int] | None):
         """A readable handle on the stored bytes, `span` inclusive, or all of them."""
         return self._content.open(self.file, span)
+
+    def poster(self, requester: tuple[str, str]) -> Callable[[], object]:
+        """The video poster job for this file in the slot of `requester`. The record's facts are
+        taken now, so the job runs after the caller has released its database session."""
+        file_id, storage_key, size = self.file.id, self.file.storage_key, self.file.size
+        return lambda: self._content.poster(file_id, storage_key, size, requester)
 
 
 class AttachedFile(OpenedFile):
@@ -422,11 +464,18 @@ class FilesPort(Protocol):
     def read_file(self, reader: FileReader, file: StoredFile, *, details: bool = False) -> OpenedFile:
         """The located `file` opened for `reader`, or FileRejected; with its metadata when `details`."""
 
+    def details(self, reader: Reader, file: StoredFile) -> dict: ...
+
+    def poster_owner(self, reader: FileReader, credential: str | None) -> tuple[str, str]: ...
+
     def bot_reader(self, agent_name: str, owner_email: str | None) -> BotReader: ...
 
     def bot_may(self, bot: BotReader, file: StoredFile, right: str) -> bool: ...
 
     def bot_read(self, bot: BotReader, file_id: str | None, path: str | None) -> OpenedFile | None: ...
+
+    def bot_folder(self, folder: str) -> str:
+        """The folder a bot's listing names, in the letter case Files holds it, or as named."""
 
     def bot_files(self, bot: BotReader, folder: str) -> list[StoredFile]: ...
 
@@ -491,6 +540,22 @@ class FileReads:
             raise FileRejected("forbidden", "No access to this file")
         return OpenedFile(file, self.stored, self.access.file_metadata(held, file) if details else None)
 
+    def details(self, reader, file):
+        """The reader's access metadata on a file a write returned: its owner, effective
+        visibility and whether the reader may manage it."""
+        return self.access.file_metadata(reader, file)
+
+    def poster_owner(self, reader, credential):
+        """Whose slot a video poster is made in: a signed-in person's, else the connection's the
+        credential names (never the shared Workspace credential), else the Workspace's. The slot
+        follows the verified credential, not a name a token holder may choose."""
+        if isinstance(reader, PersonReader) and reader.email:
+            return "user", self.access.user_id(reader.email)
+        connection = self.access.connection(credential) if credential else None
+        if connection:
+            return "node", connection
+        return "workspace", self.files.workspace_id()
+
     # -- bots -----------------------------------------------------------------
 
     def bot_reader(self, agent_name, owner_email):
@@ -521,6 +586,9 @@ class FileReads:
     def bot_read(self, bot, file_id, path):
         record = self._bot_find(bot, file_id, path)
         return OpenedFile(record, self.stored) if record is not None else None
+
+    def bot_folder(self, folder):
+        return (self.files.folder_named(folder) or folder) if folder else folder
 
     def bot_files(self, bot, folder):
         rows = self.files.bot_reach(bot.reader, "active", folder or None, True)

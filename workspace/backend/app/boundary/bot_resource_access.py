@@ -1,4 +1,4 @@
-"""Authorize access to files and Knowledge on behalf of a bot."""
+"""Authorize access to Knowledge on behalf of a bot, and reach Files' bot operations (business/files.py)."""
 
 from typing import Optional
 
@@ -25,12 +25,6 @@ def bot_resource_access(db, workspace_id: str, agent_name: str, owner_email: Opt
     return bot, may
 
 
-def bot_file_access(db, cfg, owner_email: Optional[str]):
-    """The bot and `may(record, right)` on Files, as Files decides them (business/files.py)."""
-    from app.boundary.files import bot_file_rights
-    return bot_file_rights(db, str(cfg.workspace_id), cfg.agent_name, owner_email)
-
-
 def _wake_message(db, workspace_id, fields: dict) -> Optional[dict]:
     """The wake's message as the attachment helpers read an event."""
     row = EventStore(db, workspace_id, Service()).get_events(ReceiptId(fields["e"])).get(fields["e"]) if fields.get("e") else None
@@ -54,7 +48,7 @@ def message_files(db, cfg, fields: dict) -> list:
 
 def attachments_for_post(db, cfg, owner_email: Optional[str], channel, reader: Optional[str], wanted) -> list:
     """The `files` of a post, as a person's message carries them (the web's
-    use-chat-send.ts: fileId, filename, contentType, url), or files_write.Refused.
+    use-chat-send.ts: fileId, filename, contentType, url), or FileRejected (business/files.py).
 
     `channel` is the room, or None for a direct message, whose one reader is
     `reader` (the source it answers). Files decides (business/files.py).

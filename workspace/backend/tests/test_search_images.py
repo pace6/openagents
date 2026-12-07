@@ -119,7 +119,7 @@ def _fake_result(content=PNG_BYTES, content_type="image/png", status=200, final_
 
 
 def _patch_safe_fetch(result):
-    from app.services import files_write as files_mod
+    from app.infrastructure import file_download as files_mod
     return patch.object(files_mod, "safe_fetch", new=AsyncMock(return_value=result))
 
 

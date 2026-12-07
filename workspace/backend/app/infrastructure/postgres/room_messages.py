@@ -260,9 +260,9 @@ class PostgresRoomPosting:
             if changes.title is not None:
                 room.title = changes.title
                 # The room's folder in Files is its title (pixel-team #151).
-                from app.services.chat_folders import follow_room_title
+                from app.infrastructure.postgres.file_bridges import follow_room_folder
                 db.flush()
-                follow_room_title(db, str(workspace.id), room.name)
+                follow_room_folder(db, str(workspace.id), room.name)
             if changes.posting_person:
                 upsert_human_collaborator(workspace, message.payload, db, message.metadata)
                 join_channel_as_human(room, message.payload, db, message.metadata)

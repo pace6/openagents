@@ -983,7 +983,7 @@ class TestBuiltinPresence:
     ):
         import base64
         from app import cache
-        from app.routers import files
+        from app import storage
         from app.storage import LocalFileStore
 
         data = _create_workspace(client)
@@ -996,7 +996,7 @@ class TestBuiltinPresence:
                 feed.append(json.loads(payload))
 
         monkeypatch.setattr(cache, "publish_event", publish)
-        monkeypatch.setattr(files, "get_file_store", lambda: store)
+        monkeypatch.setattr(storage, "get_file_store", lambda: store)
         response = client.post("/v1/files/base64", headers=_hdr(data), json={
             "network": data["workspaceId"],
             "channel_name": ch,

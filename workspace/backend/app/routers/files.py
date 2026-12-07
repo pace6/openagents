@@ -17,57 +17,36 @@ POST   /v1/files/trash/purge      Delete trash entries permanently
 
 import asyncio
 import base64
-import hashlib
 import logging
 import re
-import uuid
-from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, File, Form, Header, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
-from app.business.files import BrowseQuery, FileQuery, FileRejected
-from app.business.owned_changes import FileChange, FileChangeKind
-from app.boundary.files import file_reader, file_reads, located_file, rejection_status
-from app.boundary.owned_change_recording import record_file_change, stage_file_change
+from app.business.file_writes import CONFLICT_MODES, UPLOADER, FileWriter, SingleUpload
+from app.business.files import KEEP_FILE, BrowseQuery, FileQuery, FileRejected, basename as _basename
+from app.business.files import normalize_folder_path as _normalize_folder_path
+from app.boundary.files import (
+    EventCredential, file_details, file_reader, poster_image, file_reads, file_writes, located_file, rejection_status,
+)
 from app.config import config
 from app.database import get_db
 from app.business.file_types import FILTER_GROUPS, KIND_GROUPS, kind_for, video_type
 from app.net_security import OUTBOUND_USER_AGENT
-from app.models import FileRecord, Node, User, Workspace
+from app.models import Workspace
 from app.response import ResponseCode, json_response, success_response
 from app.services.message_staging import try_stage_message
 from app.routers.network import (
     _resolve_workspace,
     _verify_workspace_access,
 )
-from app.services.access_model import (
-    agent_name_from_source,
-    allowed,
-    can_manage,
-    can_read_file,
-    normalize_visibility,
-    resource_for_file,
-    resource_meta,
-)
-from app.services import files_write
-from app.services.files_write import (
-    CONFLICT_MODES,
-    KEEP_FILE,
-    Refused,
-    basename as _basename,
-    normalize_folder_path as _normalize_folder_path,
-    trash_key as _trash_key,
-)
+from app.services.access_model import agent_name_from_source
 from app.services.visibility import resolve_viewer
-from app.services.personal_files import default_file_folder
-from app.services.public_shares import revoke_file_links
-from app.storage import StoredSizeMismatch, get_file_store
+from app.storage import StoredSizeMismatch
 from openagents.core.onm_events import Event
 
 logger = logging.getLogger(__name__)
@@ -90,6 +69,8 @@ def _viewer_for(db, workspace, token, authorization, source=None):
 
 
 def _owner_for(viewer, source: Optional[str]) -> Optional[str]:
+    """The owner of a record web_projects and live_previews write themselves (Files' own
+    writes take it from business/file_writes.owner_for)."""
     if viewer.kind == "human" and viewer.email:
         return f"human:{viewer.email}"
     if viewer.kind == "agent":
@@ -98,28 +79,18 @@ def _owner_for(viewer, source: Optional[str]) -> Optional[str]:
     return src or None
 
 
-def _visibility_for(viewer, channel_name: Optional[str], requested: Optional[str]) -> Optional[str]:
-    if requested == "inherit" and channel_name:
-        return None
-    v = normalize_visibility(requested)
-    if v in ("private", "public"):
-        return v
-    if viewer.machine:
-        return "public"
-    return None if channel_name else "private"
+def _writer(db, workspace, token, authorization, source=None) -> FileWriter:
+    """The caller of a write, and the `source` it names (the agent a machine credential claims,
+    the owner of a machine's new record and the event source)."""
+    return FileWriter(file_reader(_viewer_for(db, workspace, token, authorization, source)), source)
 
 
-def _access_meta(db, workspace_id, viewer, record: FileRecord) -> dict:
-    return resource_meta(db, str(workspace_id), viewer, resource_for_file(record))
+def _refused(exc: FileRejected):
+    return json_response(ResponseCode(rejection_status(exc)), exc.message, data=exc.data)
 
 
-def _rights(db, workspace, viewer) -> tuple:
-    """(may_read, may_act) on a file record for the caller: the rights reading
-    and deleting one file take, which files_write applies to every record a
-    change touches (as it does for the bots' tools)."""
-    wid = str(workspace.id)
-    return (lambda r: can_read_file(db, wid, viewer, r),
-            lambda r: allowed(db, viewer, resource_for_file(r), "act", wid))
+def _events(db, workspace, token) -> EventCredential:
+    return EventCredential(db, workspace, token or workspace.password_hash)
 
 # Content types safe to render inline in the workspace origin. Raster images
 # only — NOT image/svg+xml (scriptable) and NOT text/html.
@@ -131,17 +102,6 @@ INLINE_SAFE_CONTENT_TYPES = {
     "image/bmp",
     "image/x-icon",
 }
-
-
-def _organize_filename(db: Session, workspace_id, filename: str, folder: Optional[str] = None) -> str:
-    """A bare name goes into `folder` (services/chat_files: the room's or the
-    chat's folder for the day) under its own name, "(2)" when taken; a name
-    with a folder in it stays where it says."""
-    if "/" in filename:
-        return filename
-    from app.services.chat_files import free_path
-    name = files_write.sanitize_upload_name(filename) or "file"
-    return free_path(db, workspace_id, folder or "uploaded_files", name)
 
 
 # ---------------------------------------------------------------------------
@@ -201,12 +161,8 @@ class FolderRenameRequest(BaseModel):
 # Folders are purely logical: there is no folder table, only the path prefix in
 # `FileRecord.filename`. An empty folder is kept alive by a zero-byte `.keep`
 # record, the same convention the UI used to write by hand. The changes
-# themselves are in services/files_write.py, which the bots' tools share.
+# themselves are Files' writes (business/file_writes.py), which the bots' tools share.
 # ---------------------------------------------------------------------------
-
-def _refused(r: Refused):
-    return json_response(ResponseCode(r.status), r.message, data=r.data)
-
 
 @router.post("/files/folders")
 async def create_folder(
@@ -227,17 +183,15 @@ async def create_folder(
     if not _verify_workspace_access(workspace, x_workspace_token, authorization):
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
 
-    _viewer = _viewer_for(db, workspace, x_workspace_token, authorization, request.source)
+    writer = _writer(db, workspace, x_workspace_token, authorization, request.source)
     try:
-        event = files_write.make_folder(db, str(workspace.id), path, source=request.source or "human:user",
-                                        owner=_owner_for(_viewer, request.source))
-    except Refused as r:
-        return _refused(r)
+        # Keeps the folder even when its separate change record is refused.
+        with file_writes(db, workspace.id) as writes:
+            change = await writes.make_folder(writer, path)
+    except FileRejected as exc:
+        return _refused(exc)
 
-    # Keep the folder even when its separate change record is refused.
-    db.commit()
-
-    record_file_change(db, workspace, event, token=x_workspace_token or workspace.password_hash)
+    _events(db, workspace, x_workspace_token).record([change])
 
     return success_response({"path": path})
 
@@ -267,19 +221,15 @@ async def rename_folder(
     if not _verify_workspace_access(workspace, x_workspace_token, authorization):
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
 
-    may_read, may_act = _rights(db, workspace, _viewer_for(db, workspace, x_workspace_token, authorization,
-                                                           request.source))
+    writer = _writer(db, workspace, x_workspace_token, authorization, request.source)
     try:
-        count, event = files_write.rename_folder(db, str(workspace.id), path, new_path,
-                                                 source=request.source or "human:user",
-                                                 may_read=may_read, may_act=may_act)
-    except Refused as r:
-        return _refused(r)
+        # Saves the prefix rewrite before its separate change record.
+        with file_writes(db, workspace.id) as writes:
+            count, change = writes.rename_folder(writer, path, new_path)
+    except FileRejected as exc:
+        return _refused(exc)
 
-    # Save the prefix rewrite before attempting its separate change record.
-    db.commit()
-
-    record_file_change(db, workspace, event, token=x_workspace_token or workspace.password_hash)
+    _events(db, workspace, x_workspace_token).record([change])
 
     return success_response({"path": new_path, "updated": count})
 
@@ -305,32 +255,17 @@ async def delete_folder(
     if not _verify_workspace_access(workspace, x_workspace_token, authorization):
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
 
-    may_read, may_act = _rights(db, workspace, _viewer_for(db, workspace, x_workspace_token, authorization, source))
+    writer = _writer(db, workspace, x_workspace_token, authorization, source)
     try:
-        records = files_write.existing_folder(db, str(workspace.id), folder, may_read=may_read, may_act=may_act)
-    except Refused as r:
-        return _refused(r)
+        # Saves the soft-delete before its separate change record.
+        with file_writes(db, workspace.id) as writes:
+            count, change = writes.delete_folder(writer, folder)
+    except FileRejected as exc:
+        return _refused(exc)
 
-    for record in records:
-        record.status = "deleted"
-    revoke_file_links(db, [r.id for r in records])
+    _events(db, workspace, x_workspace_token).record([change])
 
-    # Save the soft-delete before attempting its separate change record.
-    db.commit()
-
-    record_file_change(
-        db,
-        workspace,
-        FileChange(
-            type=FileChangeKind.FOLDER_DELETED,
-            source=source or "human:user",
-            target="core",
-            payload={"path": folder, "count": len(records)},
-        ),
-        token=x_workspace_token or workspace.password_hash,
-    )
-
-    return success_response({"path": folder, "deleted": len(records)})
+    return success_response({"path": folder, "deleted": count})
 
 
 # ---------------------------------------------------------------------------
@@ -383,74 +318,41 @@ async def upload_file(
     if not _verify_workspace_access(workspace, x_workspace_token, authorization):
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
 
-    _viewer = _viewer_for(db, workspace, x_workspace_token, authorization, source)
-    from app.services import virtual_rooms
-    virtual = virtual_rooms.upload_room(workspace.id, channel_name, _viewer.agent_name)
-    if virtual:
-        channel_name = None
-        uploaded_by = f"openagents:{virtual.bot}"
-        dm_with = f"human:{virtual.owner}"
-    filename = _organize_filename(db, workspace.id, filename, default_file_folder(db, workspace.id, _viewer, channel_name, dm_with))
-    # Save to storage backend (use basename for physical storage, full path for DB)
-    file_id = str(uuid.uuid4())
-    store = get_file_store()
-    storage_name = filename.rsplit("/", 1)[-1] if "/" in filename else filename
-    loop = asyncio.get_event_loop()
-    try:
-        storage_key = await loop.run_in_executor(
-            None, store.save, str(workspace.id), file_id, storage_name, data,
-        )
-    except ValueError as exc:
-        return json_response(ResponseCode.BAD_REQUEST, str(exc))
-
-    # Insert DB record
-    record = FileRecord(
-        id=file_id,
-        workspace_id=str(workspace.id),
-        filename=filename,
-        content_type=content_type,
-        size=len(data),
-        storage_key=storage_key,
-        uploaded_by=uploaded_by,
-        channel_name=channel_name,
-        owner=_owner_for(_viewer, uploaded_by),
-        visibility="private" if virtual else _visibility_for(_viewer, channel_name, visibility),
-    )
-    db.add(record)
-
-    # Emit event
-    event = FileChange(
-        type=FileChangeKind.UPLOADED,
-        source=uploaded_by,
-        target=f"channel/{channel_name}" if channel_name else "core",
-        payload={
-            "file_id": file_id,
-            "filename": filename,
-            "content_type": content_type,
-            "size": len(data),
-        },
-    )
-    if virtual:
-        await virtual_rooms.commit_upload(db, workspace.id, virtual, store, storage_key)
-    elif stage_file_change(db, workspace, event, token=x_workspace_token or workspace.password_hash):
-        db.commit()
+    writer = _writer(db, workspace, x_workspace_token, authorization, source)
+    result = await _upload(db, workspace, writer, x_workspace_token, SingleUpload(
+        filename, data, content_type, channel_name, dm_with, visibility, uploaded_by, UPLOADER))
+    if isinstance(result, Response):
+        return result
+    record = result.record
 
     return success_response({
-        "id": file_id,
-        "filename": filename,
+        "id": record.id,
+        "filename": record.filename,
         "content_type": content_type,
         "size": len(data),
-        "uploaded_by": uploaded_by,
-        "channel_name": channel_name,
+        "uploaded_by": result.uploaded_by,
+        "channel_name": result.room,
         "created_at": record.created_at.isoformat() if record.created_at else None,
-        **_access_meta(db, workspace.id, _viewer, record),
+        **file_details(db, workspace.id, result.reader, record),
     })
+
+
+async def _upload(db, workspace, writer: FileWriter, token, upload: SingleUpload):
+    """One uploaded file, or the refusal's response. An assistant note that is gone (410), or
+    whose room store cannot be reached (503), is raised as an HTTP error, as it always was."""
+    try:
+        with file_writes(db, workspace.id) as writes:
+            return await writes.upload_file(writer, upload, _events(db, workspace, token))
+    except FileRejected as exc:
+        if exc.reason in ("gone", "unavailable"):
+            raise HTTPException(rejection_status(exc), exc.message) from exc
+        return _refused(exc)
 
 
 async def _post_attachment_message(
     db: Session,
     workspace: Workspace,
-    record: FileRecord,
+    record,
     caption: Optional[str],
     token: Optional[str],
     *,
@@ -521,69 +423,29 @@ async def upload_file_base64(
     if not _verify_workspace_access(workspace, x_workspace_token, authorization):
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
 
-    _viewer = _viewer_for(db, workspace, x_workspace_token, authorization, body.source)
-    from app.services import virtual_rooms
-    virtual = virtual_rooms.upload_room(workspace.id, body.channel_name, _viewer.agent_name)
-    channel_name = None if virtual else body.channel_name
-    source = f"openagents:{virtual.bot}" if virtual else body.source or "human:user"
-    dm_with = f"human:{virtual.owner}" if virtual else body.dm_with
-    organized_filename = _organize_filename(db, workspace.id, body.filename, default_file_folder(db, workspace.id, _viewer, channel_name, dm_with))
-
-    file_id = str(uuid.uuid4())
-    store = get_file_store()
-    storage_name = organized_filename.rsplit("/", 1)[-1] if "/" in organized_filename else organized_filename
-    loop = asyncio.get_event_loop()
-    try:
-        storage_key = await loop.run_in_executor(
-            None, store.save, str(workspace.id), file_id, storage_name, data,
-        )
-    except ValueError as exc:
-        return json_response(ResponseCode.BAD_REQUEST, str(exc))
-
-    record = FileRecord(
-        id=file_id,
-        workspace_id=str(workspace.id),
-        filename=organized_filename,
-        content_type=body.content_type,
-        size=len(data),
-        storage_key=storage_key,
-        uploaded_by=source,
-        channel_name=channel_name,
-        owner=_owner_for(_viewer, body.source),
-        visibility="private" if virtual else _visibility_for(_viewer, channel_name, body.visibility),
-    )
-    db.add(record)
-
-    event = FileChange(
-        type=FileChangeKind.UPLOADED,
-        source=source,
-        target=f"channel/{channel_name}" if channel_name else "core",
-        payload={
-            "file_id": file_id,
-            "filename": organized_filename,
-            "content_type": body.content_type,
-            "size": len(data),
-        },
-    )
-    if virtual:
-        await virtual_rooms.commit_upload(db, workspace.id, virtual, store, storage_key)
-    elif stage_file_change(db, workspace, event, token=x_workspace_token or workspace.password_hash):
-        db.commit()
+    writer = _writer(db, workspace, x_workspace_token, authorization, body.source)
+    result = await _upload(db, workspace, writer, x_workspace_token, SingleUpload(
+        body.filename, data, body.content_type, body.channel_name, body.dm_with, body.visibility,
+        body.source or "human:user", body.source))
+    if isinstance(result, Response):
+        return result
+    record = result.record
 
     posted = False
     if body.post_to_channel:
-        posted = await _post_attachment_message(db, workspace, record, body.caption, x_workspace_token, virtual=virtual)
+        posted = await _post_attachment_message(db, workspace, record, body.caption, x_workspace_token,
+                                                virtual=result.note)
 
     return success_response({
-        "id": file_id,
-        "filename": organized_filename,
+        "id": record.id,
+        "filename": record.filename,
         "content_type": body.content_type,
         "size": len(data),
-        "uploaded_by": source,
-        "channel_name": channel_name,
+        "uploaded_by": result.uploaded_by,
+        "channel_name": result.room,
         "created_at": record.created_at.isoformat() if record.created_at else None,
         "posted_to_channel": posted,
-        **_access_meta(db, workspace.id, _viewer, record),
+        **file_details(db, workspace.id, result.reader, record),
     })
 
 
@@ -591,7 +453,7 @@ async def upload_file_base64(
 # POST /v1/files/from_url — download a URL into workspace storage (for agents)
 # ---------------------------------------------------------------------------
 
-# Shared with /v1/fetch (and files_write.fetch_url, which sends it) — see
+# Shared with /v1/fetch (and infrastructure/file_download.fetch_url, which sends it) — see
 # OUTBOUND_USER_AGENT for why they must match.
 _DOWNLOAD_UA = OUTBOUND_USER_AGENT
 
@@ -612,77 +474,29 @@ async def upload_file_from_url(
     if not _verify_workspace_access(workspace, x_workspace_token, authorization):
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
 
-    _viewer = _viewer_for(db, workspace, x_workspace_token, authorization, body.source)
-    from app.services import virtual_rooms
-    virtual = virtual_rooms.upload_room(workspace.id, body.channel_name, _viewer.agent_name)
-    channel_name = None if virtual else body.channel_name
-    source = f"openagents:{virtual.bot}" if virtual else body.source or "human:user"
-
-    try:
-        data, content_type, url_name = await files_write.fetch_url(body.url)
-    except Refused as r:
-        return _refused(r)
-
-    filename = body.filename or url_name
-    dm_with = f"human:{virtual.owner}" if virtual else body.dm_with
-    organized_filename = _organize_filename(db, workspace.id, filename, default_file_folder(db, workspace.id, _viewer, channel_name, dm_with))
-
-    file_id = str(uuid.uuid4())
-    store = get_file_store()
-    storage_name = organized_filename.rsplit("/", 1)[-1] if "/" in organized_filename else organized_filename
-    loop = asyncio.get_event_loop()
-    try:
-        storage_key = await loop.run_in_executor(
-            None, store.save, str(workspace.id), file_id, storage_name, data,
-        )
-    except ValueError as exc:
-        return json_response(ResponseCode.BAD_REQUEST, str(exc))
-
-    record = FileRecord(
-        id=file_id,
-        workspace_id=str(workspace.id),
-        filename=organized_filename,
-        content_type=content_type,
-        size=len(data),
-        storage_key=storage_key,
-        uploaded_by=source,
-        channel_name=channel_name,
-        owner=_owner_for(_viewer, body.source),
-        visibility="private" if virtual else _visibility_for(_viewer, channel_name, body.visibility),
-    )
-    db.add(record)
-
-    event = FileChange(
-        type=FileChangeKind.UPLOADED,
-        source=source,
-        target=f"channel/{channel_name}" if channel_name else "core",
-        payload={
-            "file_id": file_id,
-            "filename": organized_filename,
-            "content_type": content_type,
-            "size": len(data),
-            "source_url": body.url,
-        },
-    )
-    if virtual:
-        await virtual_rooms.commit_upload(db, workspace.id, virtual, store, storage_key)
-    elif stage_file_change(db, workspace, event, token=x_workspace_token or workspace.password_hash):
-        db.commit()
+    writer = _writer(db, workspace, x_workspace_token, authorization, body.source)
+    result = await _upload(db, workspace, writer, x_workspace_token, SingleUpload(
+        body.filename, None, None, body.channel_name, body.dm_with, body.visibility,
+        body.source or "human:user", body.source, url=body.url))
+    if isinstance(result, Response):
+        return result
+    record = result.record
 
     posted = False
     if body.post_to_channel:
-        posted = await _post_attachment_message(db, workspace, record, body.caption, x_workspace_token, virtual=virtual)
+        posted = await _post_attachment_message(db, workspace, record, body.caption, x_workspace_token,
+                                                virtual=result.note)
 
     return success_response({
-        "id": file_id,
-        "filename": organized_filename,
-        "content_type": content_type,
-        "size": len(data),
-        "uploaded_by": source,
-        "channel_name": channel_name,
+        "id": record.id,
+        "filename": record.filename,
+        "content_type": record.content_type,
+        "size": record.size,
+        "uploaded_by": result.uploaded_by,
+        "channel_name": result.room,
         "source_url": body.url,
         "posted_to_channel": posted,
-        **_access_meta(db, workspace.id, _viewer, record),
+        **file_details(db, workspace.id, result.reader, record),
     })
 
 
@@ -741,79 +555,24 @@ async def upload_files_to_folder(
     if not files:
         return json_response(ResponseCode.BAD_REQUEST, "No files in the request")
 
-    uploaded_by = source or "human:user"
-    _viewer = _viewer_for(db, workspace, x_workspace_token, authorization, source)
-    _owner = _owner_for(_viewer, uploaded_by)
-    _vis = _visibility_for(_viewer, channel_name, visibility)
-    may_read, may_act = _rights(db, workspace, _viewer)
-    store = get_file_store()
-    loop = asyncio.get_event_loop()
-
-    # Names already in use, plus the ones this request hands out — two files
-    # named report.pdf in one drop must not both become report.pdf.
-    taken = files_write.active_names(db, str(workspace.id))
+    writer = _writer(db, workspace, x_workspace_token, authorization, source)
+    # Same event as POST /files: existing listeners need not learn a second
+    # upload route. Each is recorded after the batch commits: a refused event
+    # must not cost the user their upload.
+    with file_writes(db, workspace.id) as writes:
+        batch = await writes.upload_files(writer, folder, files, on_conflict, channel_name, visibility)
 
     uploaded: list[dict] = []
-    skipped: list[dict] = []
-    pending_events: list[FileChange] = []
-
-    for upload in files:
-        name = files_write.sanitize_upload_name(upload.filename or "")
-        if not name:
-            skipped.append({"filename": upload.filename, "reason": "invalid_name"})
-            continue
-
-        data = await upload.read()
-        if len(data) > config.MAX_FILE_SIZE:
-            skipped.append({
-                "filename": name,
-                "reason": "too_large",
-                "detail": f"Maximum size: {config.MAX_FILE_SIZE // (1024 * 1024)}MB",
-            })
-            continue
-
-        try:
-            target, replaced_ids = files_write.upload_target(db, str(workspace.id), folder, name, on_conflict, taken,
-                                                             may_read=may_read, may_act=may_act)
-        except Refused as r:
-            # `replace` over a file the caller may not change is that file's
-            # owner's to decide; the rest of the drop still lands.
-            skipped.append({"filename": name, "reason": "no_access" if r.status == 403 else "exists"})
-            continue
-        replaced = bool(replaced_ids)
-
-        content_type = upload.content_type or "application/octet-stream"
-        file_id = str(uuid.uuid4())
-        try:
-            storage_key = await loop.run_in_executor(
-                None, store.save, str(workspace.id), file_id, _basename(target), data,
-            )
-        except ValueError as exc:
-            skipped.append({"filename": name, "reason": "storage_error", "detail": str(exc)})
-            continue
-
-        # Same event as POST /files — existing listeners shouldn't have to
-        # learn about a second upload route. They're emitted after the commit
-        # below: a rejected event must not cost the user their upload.
-        record, event = files_write.add_file(
-            db, str(workspace.id), file_id, target, data, content_type, storage_key,
-            uploaded_by=uploaded_by, owner=_owner, visibility=_vis, channel_name=channel_name,
-            replaced_ids=replaced_ids,
-        )
-        taken.add(target)
-        pending_events.append(event)
-
-        kind = kind_for(target, content_type)
-        payload = _file_payload(record, _basename(target), kind, KIND_GROUPS[kind],
-                                _access_meta(db, workspace.id, _viewer, record))
-        payload["replaced"] = replaced
-        payload["renamed_from"] = name if _basename(target) != name else None
+    for done in batch.files:
+        record = done.record
+        kind = kind_for(record.filename, record.content_type)
+        payload = _file_payload(record, _basename(record.filename), kind, KIND_GROUPS[kind], done.metadata)
+        payload["replaced"] = done.replaced
+        payload["renamed_from"] = done.name if _basename(record.filename) != done.name else None
         uploaded.append(payload)
+    skipped = batch.skipped
 
-    db.commit()
-
-    for event in pending_events:
-        record_file_change(db, workspace, event, token=x_workspace_token or workspace.password_hash)
+    _events(db, workspace, x_workspace_token).record(batch.changes)
 
     return success_response({
         "path": folder or "",
@@ -886,19 +645,14 @@ async def move_to_trash(
     if not _verify_workspace_access(workspace, x_workspace_token, authorization):
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
 
-    may_read, may_act = _rights(db, workspace, _viewer_for(db, workspace, x_workspace_token, authorization,
-                                                           request.source))
+    writer = _writer(db, workspace, x_workspace_token, authorization, request.source)
     try:
-        entries, not_found, pending_events = files_write.trash(
-            db, str(workspace.id), file_ids=request.file_ids or [], paths=request.paths or [],
-            source=request.source or "human:user", may_read=may_read, may_act=may_act)
-    except Refused as r:
-        return _refused(r)
+        with file_writes(db, workspace.id) as writes:
+            entries, not_found, changes = writes.trash(writer, request.file_ids or [], request.paths or [])
+    except FileRejected as exc:
+        return _refused(exc)
 
-    db.commit()
-
-    for event in pending_events:
-        record_file_change(db, workspace, event, token=x_workspace_token or workspace.password_hash)
+    _events(db, workspace, x_workspace_token).record(changes)
 
     return success_response({
         "entries": entries,
@@ -969,21 +723,17 @@ async def restore_from_trash(
     if not request.all and not request.trash_ids:
         return json_response(ResponseCode.BAD_REQUEST, "Pass trash_ids or all=true")
 
-    may_read, may_act = _rights(db, workspace, _viewer_for(db, workspace, x_workspace_token, authorization,
-                                                           request.source))
+    writer = _writer(db, workspace, x_workspace_token, authorization, request.source)
     try:
-        entries, not_found, events = files_write.restore(
-            db, str(workspace.id), trash_ids=None if request.all else (request.trash_ids or []),
-            source=request.source or "human:user", may_read=may_read, may_act=may_act)
-    except Refused as r:
-        return _refused(r)
+        with file_writes(db, workspace.id) as writes:
+            entries, not_found, changes = writes.restore(
+                writer, None if request.all else (request.trash_ids or []))
+    except FileRejected as exc:
+        return _refused(exc)
     if not entries:
         return success_response({"entries": [], "restored_count": 0, "not_found": not_found})
 
-    db.commit()
-
-    for event in events:
-        record_file_change(db, workspace, event, token=x_workspace_token or workspace.password_hash)
+    _events(db, workspace, x_workspace_token).record(changes)
 
     return success_response({
         "entries": entries,
@@ -1018,50 +768,21 @@ async def purge_trash(
         return json_response(ResponseCode.BAD_REQUEST, "Pass trash_ids or all=true")
 
     # `all` is everything in the trash the caller may see, as the list shows it.
-    may_read, may_act = _rights(db, workspace, _viewer_for(db, workspace, x_workspace_token, authorization,
-                                                           request.source))
+    writer = _writer(db, workspace, x_workspace_token, authorization, request.source)
     try:
-        grouped, not_found = files_write.trash_selection(
-            db, str(workspace.id), None if request.all else (request.trash_ids or []),
-            may_read=may_read, may_act=may_act)
-    except Refused as r:
-        return _refused(r)
-    records = [r for group in grouped.values() for r in group]
+        with file_writes(db, workspace.id) as writes:
+            purged = await writes.purge(writer, None if request.all else (request.trash_ids or []))
+    except FileRejected as exc:
+        return _refused(exc)
 
-    store = get_file_store()
-    loop = asyncio.get_event_loop()
-    purged_ids = set()
-    storage_errors = 0
-
-    for record in records:
-        try:
-            await loop.run_in_executor(None, store.delete, record.storage_key)
-        except Exception:  # noqa: BLE001 — see docstring
-            storage_errors += 1
-            logger.warning("Trash purge: could not delete %s", record.storage_key, exc_info=True)
-        purged_ids.add(_trash_key(record))
-        db.delete(record)
-
-    db.commit()
-
-    if records:
-        record_file_change(
-            db,
-            workspace,
-            FileChange(
-                type=FileChangeKind.TRASH_PURGED,
-                source=request.source or "human:user",
-                target="core",
-                payload={"count": len(records)},
-            ),
-            token=x_workspace_token or workspace.password_hash,
-        )
+    if purged.change is not None:
+        _events(db, workspace, x_workspace_token).record([purged.change])
 
     return success_response({
-        "purged_count": len(records),
-        "entry_count": len(purged_ids),
-        "storage_errors": storage_errors,
-        "not_found": not_found,
+        "purged_count": purged.purged,
+        "entry_count": purged.entries,
+        "storage_errors": purged.storage_errors,
+        "not_found": purged.not_found,
     })
 
 
@@ -1145,7 +866,7 @@ def _storage_payload(usage) -> dict:
 # a file ID.
 # ---------------------------------------------------------------------------
 
-def _file_payload(record: FileRecord, relative: str, kind: str, group: str, meta: Optional[dict] = None) -> dict:
+def _file_payload(record, relative: str, kind: str, group: str, meta: Optional[dict] = None) -> dict:
     return {
         **(meta or {}),
         "id": record.id,
@@ -1263,57 +984,41 @@ async def move_file(
 ):
     """Rename one file or move it to another folder (Pixel Team #75).
 
-    The same change the bots' workspace_move_file makes (files_write.move_file):
+    The same change the bots' workspace_manage_files move makes (Files' move_file):
     the `act` right on the file, a folder that exists (found whatever its
     letter case), and a name nobody else has (409). A viewer cannot.
     """
-    record = db.execute(select(FileRecord).where(FileRecord.id == file_id)).scalar_one_or_none()
-    if not record or record.status != "active" or _basename(record.filename) == KEEP_FILE:
+    try:
+        record = located_file(db, file_id)
+    except FileRejected as exc:
+        return _refused(exc)
+    if _basename(record.filename) == KEEP_FILE:
         return json_response(ResponseCode.NOT_FOUND, "File not found")
     workspace = _resolve_workspace(db, body.network)
     if not workspace or str(workspace.id) != str(record.workspace_id):
         return json_response(ResponseCode.NOT_FOUND, "File not found")
     if not _verify_workspace_access(workspace, x_workspace_token, authorization):
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
-    wid = str(workspace.id)
-    viewer = _viewer_for(db, workspace, x_workspace_token, authorization, body.source)
-    may_read, may_act = _rights(db, workspace, viewer)
-    if not may_read(record):
-        return json_response(ResponseCode.NOT_FOUND, "File not found")
-    from app.access import verify_workspace_access
-    if not verify_workspace_access(workspace, x_workspace_token, authorization, db, min_role="member"):
-        return json_response(ResponseCode.FORBIDDEN, "Only workspace members can move files")
+    writer = _writer(db, workspace, x_workspace_token, authorization, body.source)
 
-    raw = (body.path or "").strip().lstrip("/")
-    folder_part, _, name = raw.rpartition("/")
+    def member() -> bool:
+        from app.access import verify_workspace_access
+        return verify_workspace_access(workspace, x_workspace_token, authorization, db, min_role="member")
+
     try:
-        if not name:
-            raise Refused(400, "Invalid file name")
-        folder = ""
-        if folder_part:
-            folder = files_write.folder_named(db, wid, folder_part)
-            if not folder:
-                raise Refused(404, f'Folder "{folder_part}" not found')
-        target = f"{folder}/{name}" if folder else name
-        # A file named like a folder beside it would hide one of them.
-        if files_write.folder_named(db, wid, target):
-            raise Refused(409, f'"{target}" already exists')
-        before = record.filename
-        event = files_write.move_file(db, wid, record, target,
-                                      source=body.source or "human:user", may_act=may_act)
-    except Refused as r:
-        db.rollback()
-        return _refused(r)
-    if event is not None:
-        db.commit()
-        record_file_change(db, workspace, event, token=x_workspace_token or workspace.password_hash)
+        with file_writes(db, workspace.id) as writes:
+            moved = writes.move_file(writer, record, body.path, member=member)
+    except FileRejected as exc:
+        return _refused(exc)
+    if moved.change is not None:
+        _events(db, workspace, x_workspace_token).record([moved.change])
     return success_response({
         "id": record.id,
         "filename": record.filename,
-        "previous_filename": before,
+        "previous_filename": moved.previous,
         "content_type": record.content_type,
         "size": record.size,
-        **_access_meta(db, workspace.id, viewer, record),
+        **file_details(db, workspace.id, moved.reader, record),
     })
 
 
@@ -1326,33 +1031,21 @@ def update_file_access(
     db: Session = Depends(get_db),
 ):
     """Owner / admin (or a holder of the share right) changes a file's visibility."""
-    record = db.execute(
-        select(FileRecord).where(FileRecord.id == file_id)
-    ).scalar_one_or_none()
-    if not record or record.status != "active":
-        return json_response(ResponseCode.NOT_FOUND, "File not found")
+    try:
+        record = located_file(db, file_id)
+    except FileRejected as exc:
+        return _refused(exc)
     workspace = _resolve_workspace(db, body.network)
     if not workspace or str(workspace.id) != str(record.workspace_id):
         return json_response(ResponseCode.NOT_FOUND, "File not found")
     if not _verify_workspace_access(workspace, x_workspace_token, authorization):
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
-    _viewer = _viewer_for(db, workspace, x_workspace_token, authorization)
-    if not can_manage(db, _viewer, resource_for_file(record), str(workspace.id)):
-        if not can_read_file(db, str(workspace.id), _viewer, record):
-            return json_response(ResponseCode.NOT_FOUND, "File not found")
-        return json_response(ResponseCode.FORBIDDEN, "Only the file's owner or an admin can change who sees it")
-    if body.visibility is not None:
-        raw = (body.visibility or "").strip().lower()
-        if raw in ("inherit", "", "null"):
-            if not record.channel_name:
-                return json_response(ResponseCode.BAD_REQUEST, "Only files attached to a thread can inherit its visibility")
-            record.visibility = None
-        else:
-            vis = normalize_visibility(raw)
-            if vis not in ("private", "public"):
-                return json_response(ResponseCode.BAD_REQUEST, "visibility must be 'private', 'public' or 'inherit'")
-            record.visibility = vis
-    db.commit()
+    writer = _writer(db, workspace, x_workspace_token, authorization, None)
+    try:
+        with file_writes(db, workspace.id) as writes:
+            held = writes.set_file_visibility(writer, record, body.visibility)
+    except FileRejected as exc:
+        return _refused(exc)
     return success_response({
         "id": record.id,
         "filename": record.filename,
@@ -1361,7 +1054,7 @@ def update_file_access(
         "uploaded_by": record.uploaded_by,
         "channel_name": record.channel_name,
         "created_at": record.created_at.isoformat() if record.created_at else None,
-        **_access_meta(db, workspace.id, _viewer, record),
+        **file_details(db, workspace.id, held, record),
     })
 
 
@@ -1388,92 +1081,22 @@ async def update_file_content(
     db: Session = Depends(get_db),
 ):
     """Overwrite a markdown file's text in place. Markdown only, for now."""
-    record = db.execute(
-        select(FileRecord).where(FileRecord.id == file_id)
-    ).scalar_one_or_none()
-    if not record or record.status != "active":
-        return json_response(ResponseCode.NOT_FOUND, "File not found")
+    try:
+        record = located_file(db, file_id)
+    except FileRejected as exc:
+        return _refused(exc)
     workspace = _resolve_workspace(db, body.network)
     if not workspace or str(workspace.id) != str(record.workspace_id):
         return json_response(ResponseCode.NOT_FOUND, "File not found")
     if not _verify_workspace_access(workspace, x_workspace_token, authorization):
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
-    # Editing takes `act`, same as editing a knowledge entry or deleting the file.
-    _viewer = _viewer_for(db, workspace, x_workspace_token, authorization, body.source)
-    may_read, may_act = _rights(db, workspace, _viewer)
-    if not may_read(record):
-        return json_response(ResponseCode.NOT_FOUND, "File not found")
-    if kind_for(record.filename, record.content_type) != "markdown":
-        return json_response(ResponseCode.BAD_REQUEST, "Only markdown files can be edited")
-    if not may_act(record):
-        return json_response(ResponseCode.FORBIDDEN, "No permission to edit this file")
-
-    data = body.content.encode("utf-8")
-    if len(data) > config.MAX_FILE_SIZE:
-        return json_response(
-            ResponseCode.BAD_REQUEST,
-            f"File too large. Maximum size: {config.MAX_FILE_SIZE // (1024*1024)}MB",
-        )
-
-    store = get_file_store()
-    loop = asyncio.get_event_loop()
-    if body.base_sha256:
-        try:
-            current = await loop.run_in_executor(None, store.read, record.storage_key)
-        except FileNotFoundError:
-            current = b""
-        if hashlib.sha256(current).hexdigest() != body.base_sha256.strip().lower():
-            return json_response(
-                ResponseCode.CONFLICT,
-                "This file changed since you opened it. Reload it to see the latest version.",
-            )
-
-    # Links and grants use the file ID. A fresh object key keeps an older
-    # in-flight poster job from publishing stale bytes under the current key.
-    old_key = record.storage_key
+    writer = _writer(db, workspace, x_workspace_token, authorization, body.source)
     try:
-        storage_key = await loop.run_in_executor(
-            None, store.save, str(workspace.id), file_id, f"revision-{uuid.uuid4().hex}", data,
-        )
-    except ValueError as exc:
-        return json_response(ResponseCode.BAD_REQUEST, str(exc))
-
-    async def discard(unreferenced):
-        try:
-            await loop.run_in_executor(None, store.delete, unreferenced)
-        except Exception:
-            logger.warning("Could not remove unreferenced object for file %s", file_id)
-
-    try:
-        changed = db.execute(update(FileRecord).where(
-            FileRecord.id == file_id, FileRecord.storage_key == old_key,
-            FileRecord.status == "active", FileRecord.filename == record.filename,
-        ).values(storage_key=storage_key, size=len(data)))
-    except Exception:
-        db.rollback()
-        await discard(storage_key)
-        raise
-    if not changed.rowcount:
-        db.rollback()
-        await discard(storage_key)
-        return json_response(ResponseCode.CONFLICT, "This file changed. Reload it before saving.")
-    db.commit()
-    # Only remove the superseded object after the new reference is durable.
-    # A storage cleanup failure does not turn a committed edit into a failed save.
-    await discard(old_key)
-
-    event = FileChange(
-        type=FileChangeKind.UPDATED,
-        source=_viewer.label,
-        target=f"channel/{record.channel_name}" if record.channel_name else "core",
-        payload={
-            "file_id": record.id,
-            "filename": record.filename,
-            "content_type": record.content_type,
-            "size": record.size,
-        },
-    )
-    record_file_change(db, workspace, event, token=x_workspace_token or workspace.password_hash)
+        with file_writes(db, workspace.id) as writes:
+            replaced = await writes.replace_file(writer, record, body.content, body.base_sha256)
+    except FileRejected as exc:
+        return _refused(exc)
+    _events(db, workspace, x_workspace_token).record([replaced.change])
 
     return success_response({
         "id": record.id,
@@ -1483,8 +1106,8 @@ async def update_file_content(
         "uploaded_by": record.uploaded_by,
         "channel_name": record.channel_name,
         "created_at": record.created_at.isoformat() if record.created_at else None,
-        "sha256": hashlib.sha256(data).hexdigest(),
-        **_access_meta(db, workspace.id, _viewer, record),
+        "sha256": replaced.sha256,
+        **file_details(db, workspace.id, replaced.reader, record),
     })
 
 
@@ -1524,7 +1147,7 @@ def _readable_active_file(file_id, x_workspace_token, authorization, db, *, deta
 @router.get("/files/{file_id}/poster")
 def file_poster(file_id: str, x_workspace_token: Optional[str] = Header(None),
                 authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
-    from app.services.video_poster import PosterBusy, poster
+    from app.services.video_poster import PosterBusy
     result = _readable_active_file(file_id, x_workspace_token, authorization, db)
     if isinstance(result, Response):
         return result
@@ -1532,20 +1155,10 @@ def file_poster(file_id: str, x_workspace_token: Optional[str] = Header(None),
     record = opened.file
     if not video_type(record.filename, record.content_type):
         return success_response({"image": None})
-    key, size = record.storage_key, record.size
-    # The file ACL uses the viewer. Slot ownership uses the verified credential:
-    # a workspace or device token holder may choose its X-Agent-Name header.
-    if viewer.is_human and viewer.email:
-        requester = ("user", db.scalars(select(User.id).where(User.email == viewer.email)).one())
-    elif x_workspace_token and x_workspace_token != workspace.password_hash and (node_id := db.scalar(
-            select(Node.id).where(Node.workspace_id == workspace.id, Node.token == x_workspace_token,
-                                  Node.scope_channel.is_(None)))):
-        requester = ("node", node_id)
-    else:
-        requester = ("workspace", str(workspace.id))
-    db.close()
     try:
-        return success_response({"image": poster(get_file_store(), file_id, key, size, requester)})
+        # The file ACL uses the viewer. Slot ownership uses the verified credential:
+        # a workspace or device token holder may choose its X-Agent-Name header.
+        return success_response({"image": poster_image(db, workspace.id, opened, viewer, x_workspace_token)})
     except PosterBusy:
         response = json_response(ResponseCode.TOO_MANY_REQUESTS, "Poster worker busy")
         response.headers["Retry-After"] = "1"
@@ -1705,12 +1318,10 @@ async def delete_file(
     db: Session = Depends(get_db),
 ):
     """Soft-delete a file."""
-    record = db.execute(
-        select(FileRecord).where(FileRecord.id == file_id)
-    ).scalar_one_or_none()
-
-    if not record or record.status != "active":
-        return json_response(ResponseCode.NOT_FOUND, "File not found")
+    try:
+        record = located_file(db, file_id)
+    except FileRejected as exc:
+        return _refused(exc)
 
     workspace = _resolve_workspace(db, str(record.workspace_id))
     if not workspace:
@@ -1719,25 +1330,11 @@ async def delete_file(
     if not _verify_workspace_access(workspace, x_workspace_token, authorization):
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
 
-    may_read, may_act = _rights(db, workspace, _viewer_for(db, workspace, x_workspace_token, authorization))
-    if not may_read(record):
-        return json_response(ResponseCode.NOT_FOUND, "File not found")
-    if not may_act(record):
-        return json_response(ResponseCode.FORBIDDEN, "No access to this file")
-
-    record.status = "deleted"
-    revoke_file_links(db, [record.id])
-
-    event = FileChange(
-        type=FileChangeKind.DELETED,
-        source="human:user",
-        target="core",
-        payload={
-            "file_id": file_id,
-            "filename": record.filename,
-        },
-    )
-    if stage_file_change(db, workspace, event, token=x_workspace_token or workspace.password_hash):
-        db.commit()
+    writer = _writer(db, workspace, x_workspace_token, authorization, None)
+    try:
+        with file_writes(db, workspace.id) as writes:
+            writes.delete_file(writer, record, _events(db, workspace, x_workspace_token))
+    except FileRejected as exc:
+        return _refused(exc)
 
     return success_response({"id": file_id, "status": "deleted"})

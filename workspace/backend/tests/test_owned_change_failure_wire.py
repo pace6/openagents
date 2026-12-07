@@ -43,7 +43,7 @@ def browser(monkeypatch):
 @pytest.fixture
 def storage(monkeypatch, tmp_path):
     store = LocalFileStore(str(tmp_path))
-    monkeypatch.setattr("app.routers.files.get_file_store", lambda: store)
+    monkeypatch.setattr("app.storage.get_file_store", lambda: store)
     return store
 
 

@@ -454,8 +454,8 @@ One tool for the four organising actions rather than four tools: they take
 the same arguments, and every tool listed costs every bot's context on every
 run. Read and upload stay apart because their arguments and answers differ.
 
-The changes go through `services/files_write.py`, which `routers/files.py`
-uses too: the same size limit (`MAX_FILE_SIZE`), safe names, the URL
+The changes go through Files' write operations (`business/file_writes.py`),
+which `routers/files.py` uses too: the same size limit (`MAX_FILE_SIZE`), safe names, the URL
 download's checks (no internal address, no web page), the "(2)" rule and the
 trash. Who may: the bot's rights in the access model, which include its
 owner's unless other people may call the bot (as for the knowledge base).
@@ -494,7 +494,7 @@ The day is Bangkok's. A taken name gets "(2)", as everywhere in Files; a
 name with a folder in it goes where it says. A room keeps one folder: its
 files are found by `channel_name`, a second room with the same title gets
 "(2)", and renaming a room (by hand, or its first message's title) moves
-its folder to the new title (`follow_room_title`). The path is only where a
+its folder to the new title (`follow_room_folder`, the Room folder bridge). The path is only where a
 file shows in Files: who may read it is unchanged, and Files lists a folder
 only to someone who may read a file in it, so a private room's title is not
 shown to the rest of the team. Files saved before 2026-12-07 stay where
@@ -567,8 +567,8 @@ stateless streamable HTTP, one JSON-RPC message per POST, GET 405.
 
 `POST /v1/files/{id}/move` `{network, path}` (Pixel Team #75, the app's Files
 page) renames a file or moves it: `path` is the whole new path, `"a/b/name.pdf"`
-or `"name.pdf"` at the top. It is the bots' `workspace_move_file`
-(`files_write.move_file`) for a person: the `act` right on the file, a member
+or `"name.pdf"` at the top. It is the bots' `workspace_manage_files` move
+(Files' `move_file` and `bot_change`) for a person: the `act` right on the file, a member
 (not a viewer), a folder that exists (found whatever its letter case, 404
 otherwise), and 409 for a name another file or folder has there. A file the
 caller cannot read is 404. `PATCH /v1/files/{id}` still changes visibility only.

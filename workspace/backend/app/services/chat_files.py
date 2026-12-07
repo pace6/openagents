@@ -18,10 +18,10 @@ from typing import Optional
 
 from sqlalchemy import select
 
+from app.business.file_writes import next_free_name
 from app.models import FileRecord, WorkspaceCollaborator, WorkspaceMember
-from app.services import files_write as fw
-from app.services.chat_folders import (  # noqa: F401  (day, follow_room_title: used by callers)
-    CHAT, _free, _holds, day, follow_room_title, room_folder, segment,
+from app.services.chat_folders import (  # noqa: F401  (day: used by callers)
+    CHAT, _free, _holds, day, room_folder, segment,
 )
 from app.services.personal_files import personal_folder
 
@@ -82,4 +82,4 @@ def free_path(db, workspace_id: str, folder: str, name: str) -> str:
         FileRecord.status == "active",
         FileRecord.filename.startswith(f"{folder}/", autoescape=True),
     )).scalars().all())
-    return fw.next_free_name(taken, folder, name)
+    return next_free_name(taken, folder, name)

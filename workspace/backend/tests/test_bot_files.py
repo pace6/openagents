@@ -121,7 +121,7 @@ def test_a_bot_uploads_text_base64_and_a_url_into_a_folder_it_makes(client, work
     from app.net_security import SafeFetchResult
     fetched = SafeFetchResult(content=b"%PDF-1.7", status_code=200, headers={"content-type": "application/pdf"},
                               final_url="https://example.com/r/plan.pdf", truncated=False)
-    with patch("app.services.files_write.safe_fetch", new=AsyncMock(return_value=fetched)):
+    with patch("app.infrastructure.file_download.safe_fetch", new=AsyncMock(return_value=fetched)):
         got = _call(client, key, "workspace_upload_file", {"reference": ref, "folder": "Notes",
                                                             "url": "https://example.com/r/plan.pdf"})
     assert got["isError"] is False, got
@@ -129,7 +129,7 @@ def test_a_bot_uploads_text_base64_and_a_url_into_a_folder_it_makes(client, work
     assert pdf.content_type == "application/pdf" and get_file_store().read(pdf.storage_key) == b"%PDF-1.7"
     page = SafeFetchResult(content=b"<html>", status_code=200, headers={"content-type": "text/html"},
                            final_url="https://example.com/", truncated=False)
-    with patch("app.services.files_write.safe_fetch", new=AsyncMock(return_value=page)):
+    with patch("app.infrastructure.file_download.safe_fetch", new=AsyncMock(return_value=page)):
         refused = _call(client, key, "workspace_upload_file", {"reference": ref, "url": "https://example.com/"})
     assert refused["isError"] is True and "web page" in _said(refused)
 

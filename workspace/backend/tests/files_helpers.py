@@ -102,7 +102,7 @@ def fake_download(monkeypatch, content, content_type, url="https://example.com/r
     from app.net_security import SafeFetchResult
     result = SafeFetchResult(content=content, status_code=200, headers={"content-type": content_type},
                              final_url=url, truncated=False)
-    monkeypatch.setattr("app.services.files_write.safe_fetch", AsyncMock(return_value=result))
+    monkeypatch.setattr("app.infrastructure.file_download.safe_fetch", AsyncMock(return_value=result))
 
 
 def add_file(db, ws, store, filename, owner, visibility, data=b"abc", content_type="text/markdown",

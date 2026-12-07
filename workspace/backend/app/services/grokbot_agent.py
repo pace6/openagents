@@ -563,7 +563,7 @@ def pass_back(cfg, fields: dict) -> str:
 
 async def post_text(db, cfg, fields: dict, text, files=None, owner: Optional[str] = None, *, read_attachments) -> dict:
     """Post a bot's answer, with any files from Files, where a wake points (Grok Bot, ChatGPT dots)."""
-    from app.services import files_write
+    from app.business.files import FileRejected
     from app.services.cloud_agent import _post_response
 
     text = (text or "").strip() if isinstance(text, str) else ""
@@ -598,7 +598,7 @@ async def post_text(db, cfg, fields: dict, text, files=None, owner: Optional[str
                     return _tool_text("Room no longer exists.", error=True)
                 reader = f"human:{room.owner}"
             attached = read_attachments(db, cfg, owner, channel, reader, files)
-        except files_write.Refused as r:
+        except FileRejected as r:
             return _tool_text(f"Refused: {r.message}", error=True)
     called = bot_post.called_room_bots(db, channel, cfg.agent_name, text) if channel else None
     # An @name starts a new request. @bots carries the wake's depth on, so

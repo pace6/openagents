@@ -8,7 +8,6 @@ import pytest
 
 from app import storage
 from app.models import FileRecord
-from app.routers import files
 from app.storage import FallbackFileStore, LocalFileStore, S3FileStore
 from tests.test_file_rights import _add
 from tests.test_shared_in_chat import _get, _say
@@ -24,8 +23,7 @@ def clip(db, workspace, people, tmp_path, monkeypatch):
     row.size = len(data)
     row.storage_key = store.save(workspace["id"], fid, "clip.mp4", data)
     db.commit()
-    monkeypatch.setattr(files, "get_file_store", lambda: store)
-    # The download reads its bytes through Files (infrastructure/file_storage.py).
+    # The download and the poster read their bytes through Files (infrastructure/file_storage.py).
     monkeypatch.setattr(storage, "get_file_store", lambda: store)
     monkeypatch.setattr(store, "read", lambda *a: pytest.fail("video downloaded into memory before playback"))
     return fid, data, store

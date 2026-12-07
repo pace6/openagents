@@ -1,6 +1,7 @@
 """A file sent in a chat goes to chat/<room or chat>/<day>/ (pixel-team #151)."""
 from datetime import datetime, timezone
 
+from app.infrastructure.postgres.file_bridges import follow_room_folder
 from app.models import Channel, FileRecord, WorkspaceCollaborator
 from app.services import chat_files
 from app.services.access_model import Principal
@@ -19,7 +20,7 @@ def _person(db, ws, email, name):
 
 def _send(client, db, ws, monkeypatch, tmp_path, name, email="maya@example.com", **data):
     from app.storage import LocalFileStore
-    monkeypatch.setattr("app.routers.files.get_file_store", lambda: LocalFileStore(str(tmp_path)))
+    monkeypatch.setattr("app.storage.get_file_store", lambda: LocalFileStore(str(tmp_path)))
     monkeypatch.setattr("app.routers.files._viewer_for",
                         lambda *a: Principal("human", email=email, workspace_id=ws["id"]))
     r = client.post("/v1/files", headers={"X-Workspace-Token": ws["token"]},
@@ -54,7 +55,7 @@ def test_a_renamed_room_takes_its_folder_along(client, db, workspace, monkeypatc
     path = _send(client, db, workspace, monkeypatch, tmp_path, "a.txt", channel_name="r1")
     room = db.query(Channel).filter_by(workspace_id=workspace["id"], name="r1").one()
     room.title = "งาน/ลูกค้า"
-    chat_files.follow_room_title(db, workspace["id"], "r1")
+    follow_room_folder(db, workspace["id"], "r1")
     db.commit()
     record = db.query(FileRecord).filter_by(workspace_id=workspace["id"]).one()
     assert path.startswith("chat/ห้องใหม่/")

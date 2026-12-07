@@ -353,7 +353,6 @@ def test_pixel_bot_mcp_reply_excludes_a_second_final_answer(scene, client, db):
 def local_files(monkeypatch, tmp_path):
     store = LocalFileStore(str(tmp_path))
     monkeypatch.setattr("app.storage.get_file_store", lambda: store)
-    monkeypatch.setattr("app.routers.files.get_file_store", lambda: store)
     return store
 
 
@@ -425,7 +424,7 @@ def test_virtual_upload_is_private_to_bot_and_owner(scene, client, db, local_fil
             upload = client.post("/v1/files", headers=_agent(scene), data=fields,
                                  files={"file": ("note.txt", b"Private file", "text/plain")})
         elif transport == "from_url":
-            monkeypatch.setattr("app.services.files_write.fetch_url",
+            monkeypatch.setattr("app.infrastructure.file_download.fetch_url",
                                 AsyncMock(return_value=(b"Private file", "text/plain", "note.txt")))
             upload = client.post("/v1/files/from_url", headers=_agent(scene),
                                  json={**fields, "url": "https://example.test/file", "post_to_channel": True})
@@ -817,7 +816,7 @@ def test_virtual_upload_fetches_and_saves_before_locking_source(scene, client, l
         if getattr(execution.statement, "_for_update_arg", None) is not None:
             order.append("lock")
 
-    monkeypatch.setattr("app.services.files_write.fetch_url", fetch)
+    monkeypatch.setattr("app.infrastructure.file_download.fetch_url", fetch)
     monkeypatch.setattr(local_files, "save", save)
     event.listen(TestingSessionLocal, "do_orm_execute", capture)
     try:

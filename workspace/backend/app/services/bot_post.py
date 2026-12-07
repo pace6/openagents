@@ -228,10 +228,10 @@ async def call(db, name: str, link, provider: str, args: dict, by_reference, *, 
     target = f"channel/{channel.name}"
     if key and _posted_before(db, cfg, target, key):
         return _text(f"Already posted in {_label(channel)} with this key; not posted again.")
-    from app.services import files_write
+    from app.business.files import FileRejected
     try:
         attached = read_attachments(db, cfg, link.owner, channel, None, files)
-    except files_write.Refused as r:
+    except FileRejected as r:
         return _text(f"Refused: {r.message}", error=True)
 
     await _post_response(

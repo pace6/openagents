@@ -398,28 +398,6 @@ def revoke(db: Session, kind: str, resource_ids: Iterable[str]) -> None:
     )
 
 
-def revoke_file_links(db: Session, file_ids: Iterable[str]) -> None:
-    revoke(db, "file", file_ids)
-
-
-def move_file_links(db: Session, old_ids: Iterable[str], new_id: str) -> None:
-    """A file replaced by a new upload at the same path keeps its public link:
-    the link serves its snapshot, and refreshing it picks up the new file."""
-    ids = [str(i) for i in old_ids if i]
-    if not ids:
-        return
-    links = db.execute(
-        select(PublicShare).where(PublicShare.resource_kind == "file", PublicShare.resource_id.in_(ids),
-                                  PublicShare.revoked_at.is_(None)).order_by(PublicShare.created_at.desc())
-    ).scalars().all()
-    # Several records at one path can each have had a link; one file has one.
-    for i, link in enumerate(links):
-        if i == 0:
-            link.resource_id = str(new_id)
-        else:
-            link.revoked_at = _now()
-
-
 def creator_can_still_share(db: Session, workspace: Workspace, link: PublicShare, obj) -> bool:
     created_by = link.created_by or ""
     if not created_by.startswith("human:"):

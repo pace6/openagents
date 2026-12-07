@@ -2,28 +2,34 @@
 
 from typing import Optional
 
-from app.boundary.bot_resource_access import (
-    bot_file_access, bot_resource_access, knowledge_reader, opened_message_files,
-)
-from app.boundary.files import BotListing, bot_read
-from app.boundary.owned_change_recording import record_entry_change, record_file_change
+from app.boundary.bot_resource_access import bot_resource_access, knowledge_reader, opened_message_files
+from app.boundary.files import BotListing, EventCredential, bot_read, file_writes
+from app.boundary.owned_change_recording import record_entry_change
+from app.business.file_writes import BotChange, BotUpload, BotWake, NoFileWrites
+from app.business.files import FileRejected
 from app.models import Workspace
 from app.services import bot_files, bot_knowledge, knowledge_write
-from app.services import files_write as fw
-from app.services.access_model import role_for_email
 from app.services.bot_paging import InvalidCursor
 from app.services.bot_tool_io import string_arg, text_result
 
 
-def _file_write_error(db, cfg, owner_email: Optional[str]) -> Optional[str]:
-    """Why the bot may not change Files, or None when it may."""
-    owner = (owner_email or "").strip().lower()
-    if not owner:
-        return "You have no owner in this team, so you cannot change Files."
-    workspace = db.get(Workspace, str(cfg.workspace_id))
-    if workspace is None or role_for_email(db, workspace, owner) is None:
-        return "Your owner is no longer in this team, so you cannot change Files."
-    return None
+def _wake(fields: dict) -> BotWake:
+    """The room the bot was woken in (None for a one-to-one chat) and who wrote to it."""
+    target = fields.get("c") or ""
+    return BotWake(target.removeprefix("channel/") if target.startswith("channel/") else None,
+                   str(fields.get("s") or ""))
+
+
+def _upload(args: dict) -> BotUpload:
+    return BotUpload(string_arg(args, "folder") or "", args.get("create_folder") is True, string_arg(args, "name"),
+                     string_arg(args, "text"), string_arg(args, "base64"), string_arg(args, "url"),
+                     string_arg(args, "content_type"), string_arg(args, "visibility"))
+
+
+def _change(args: dict) -> BotChange:
+    return BotChange(string_arg(args, "action"), string_arg(args, "path") or "", string_arg(args, "file_id"),
+                     string_arg(args, "to") or "", args.get("create_folder") is True,
+                     string_arg(args, "trash_id") or "")
 
 
 async def call_file_tool(db, name: str, cfg, fields: dict, args: dict, owner_email: Optional[str] = None,
@@ -56,21 +62,21 @@ async def call_file_tool(db, name: str, cfg, fields: dict, args: dict, owner_ema
         except InvalidCursor as exc:
             return text_result(str(exc), error=True)
 
-    problem = _file_write_error(db, cfg, owner_email)
-    if problem:
-        return text_result(problem, error=True)
     try:
-        if name == "workspace_upload_file":
-            answer, events = await bot_files.upload(db, cfg, fields, owner_email, args)
-        else:
-            _, may = bot_file_access(db, cfg, owner_email)
-            answer, events = bot_files.manage(db, cfg, args, may=may)
-    except fw.Refused as r:
-        db.rollback()
-        return text_result(f"Refused: {r.message}", error=True)
-    workspace = db.get(Workspace, str(cfg.workspace_id))
-    for event in events if workspace is not None else []:
-        record_file_change(db, workspace, event, token=workspace.password_hash)
+        with file_writes(db, wid) as writes:
+            if name == "workspace_upload_file":
+                uploaded = await writes.bot_upload(cfg.agent_name, owner_email, _wake(fields), _upload(args))
+                answer, changes = bot_files.upload_answer(uploaded), uploaded.changes
+            else:
+                changed = await writes.bot_change(cfg.agent_name, owner_email, _change(args))
+                answer, changes = bot_files.change_answer(changed), changed.changes
+    except NoFileWrites as exc:
+        return text_result(exc.message, error=True)
+    except FileRejected as exc:
+        return text_result(f"Refused: {exc.message}", error=True)
+    workspace = db.get(Workspace, wid)
+    if workspace is not None:
+        EventCredential(db, workspace, workspace.password_hash).record(changes)
     return text_result(answer)
 
 

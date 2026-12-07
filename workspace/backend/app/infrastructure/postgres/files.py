@@ -1,14 +1,15 @@
 """PostgreSQL file records and the access model's file facts, in the request's scope."""
 
-from sqlalchemy import case, func, or_, select
+from sqlalchemy import case, func, or_, select, update
 
 from app.business.files import (
-    AgentReader, FileReader, MachineReader, PersonReader, RightFact, RoomAudience, StorageUsage, reader_of,
+    AgentReader, FileReader, FileRejected, MachineReader, PersonReader, RightFact, RoomAudience, StorageUsage,
+    reader_of,
 )
 from app.infrastructure.postgres.conversations import _scope_state
-from app.models import FileRecord, Workspace, WorkspaceMember
+from app.models import FileRecord, Node, User, Workspace, WorkspaceMember
 from app.services.access_model import (
-    Principal, _owner_principal, agent_usable_by, can_read_file, channel_participant_emails, explain,
+    Principal, _owner_principal, agent_usable_by, can_manage, can_read_file, channel_participant_emails, explain,
     file_metadata_many, file_read_clause, filter_files, resource_for_channel, resource_for_file, resource_meta,
     role_for_email,
 )
@@ -39,6 +40,74 @@ def _reader(principal: Principal) -> FileReader:
 
 
 class PostgresFileRecords:
+    def workspace_id(self):
+        return str(_db()[1])
+
+    def in_folder(self, path):
+        db, workspace = _db()
+        return list(db.execute(select(FileRecord).where(
+            FileRecord.workspace_id == workspace, FileRecord.status == "active",
+            # autoescape: `startswith` compiles to LIKE, where `_` matches any
+            # single character — and "uploaded_files/" is a real folder here.
+            FileRecord.filename.startswith(f"{path}/", autoescape=True),
+        )).scalars().all())
+
+    def folder_named(self, path):
+        if not path:
+            return None
+        db, workspace = _db()
+        # Compared with `=`, not LIKE: SQLite's LIKE ignores letter case.
+        if db.execute(select(FileRecord.id).where(
+                FileRecord.workspace_id == workspace, FileRecord.status == "active",
+                func.substr(FileRecord.filename, 1, len(path) + 1) == f"{path}/").limit(1)).first():
+            return path
+        hit = db.execute(select(FileRecord.filename).where(
+            FileRecord.workspace_id == workspace, FileRecord.status == "active",
+            func.lower(FileRecord.filename).startswith(f"{path.lower()}/", autoescape=True)).limit(1)).scalar()
+        return hit[:len(path)] if hit else None
+
+    def at(self, path):
+        db, workspace = _db()
+        return db.execute(select(FileRecord).where(
+            FileRecord.workspace_id == workspace, FileRecord.filename == path, FileRecord.status == "active",
+        )).scalars().all()
+
+    def active_names(self):
+        db, workspace = _db()
+        return set(db.execute(select(FileRecord.filename).where(
+            FileRecord.workspace_id == workspace, FileRecord.status == "active",
+        )).scalars().all())
+
+    def add(self, file, *, flush):
+        db, workspace = _db()
+        record = FileRecord(id=file.id, workspace_id=str(workspace), filename=file.filename,
+                            content_type=file.content_type, size=file.size, storage_key=file.storage_key,
+                            uploaded_by=file.uploaded_by, channel_name=file.channel_name, owner=file.owner,
+                            visibility=file.visibility)
+        db.add(record)
+        if flush:
+            db.flush()
+        return record
+
+    def save(self, file):
+        # A record the operation loaded is in the session: its changes are staged already.
+        _db()[0].add(file)
+
+    def remove(self, file):
+        _db()[0].delete(file)
+
+    def replace_content(self, file, old_key, new_key, size):
+        db, _ = _db()
+        changed = db.execute(update(FileRecord).where(
+            FileRecord.id == file.id, FileRecord.storage_key == old_key,
+            FileRecord.status == "active", FileRecord.filename == file.filename,
+        ).values(storage_key=new_key, size=size))
+        return bool(changed.rowcount)
+
+    def make_public(self, file):
+        """Issues' publish of an attached file, staged in Issues' unit of work."""
+        file.visibility = "public"
+
     def by_id(self, file_id):
         db, _ = _db()
         return db.execute(select(FileRecord).where(FileRecord.id == file_id)).scalar_one_or_none()
@@ -114,6 +183,63 @@ class PostgresFileRecords:
         return StorageUsage(int(active), int(trash))
 
 
+class PostgresFilePlacement:
+    """Where a bare name goes, by services/personal_files and services/chat_files unchanged."""
+
+    def folder(self, reader, room, dm_with):
+        from app.services.personal_files import default_file_folder
+        db, workspace = _db()
+        return default_file_folder(db, workspace, _principal(reader, workspace), room, dm_with)
+
+    def free_path(self, folder, name):
+        from app.services.chat_files import free_path
+        db, workspace = _db()
+        return free_path(db, workspace, folder, name)
+
+
+_NOTE_ERRORS = {410: "gone", 503: "unavailable"}
+
+
+def _note_rejected(exc):
+    """services/virtual_rooms' HTTP refusal as Files' refusal: 410 a gone room, 503 no room store."""
+    if exc.status_code not in _NOTE_ERRORS:
+        return exc
+    return FileRejected(_NOTE_ERRORS[exc.status_code], str(exc.detail))
+
+
+class AssistantNoteUploads:
+    """An upload into an assistant note's room, by services/virtual_rooms unchanged."""
+
+    def is_note_room(self, room):
+        from app.services import virtual_rooms
+        return virtual_rooms.is_assistant_room(room)
+
+    def room(self, room, agent_name):
+        from fastapi import HTTPException
+        from app.services import virtual_rooms
+        _, workspace = _db()
+        try:
+            return virtual_rooms.upload_room(workspace, room, agent_name)
+        except HTTPException as exc:
+            raise _note_rejected(exc) from exc
+
+    def owner(self, room):
+        from app.services import virtual_rooms
+        _, workspace = _db()
+        note = virtual_rooms.find(workspace, room, best_effort=True)
+        return note.owner if note else None
+
+    async def commit(self, note, storage_key):
+        from fastapi import HTTPException
+        from app import storage
+        from app.services import virtual_rooms
+        db, workspace = _db()
+        try:
+            await virtual_rooms.commit_upload(db, workspace, note, storage.get_file_store(), storage_key)
+        except HTTPException as exc:
+            raise _note_rejected(exc) from exc
+
+
 class PostgresFileAccess:
     def hold(self, reader):
         _, workspace = _db()
@@ -131,6 +257,23 @@ class PostgresFileAccess:
         db, workspace = _db()
         why = explain(db, _principal(reader, workspace), resource_for_file(file), right, workspace)
         return RightFact(why.allowed, why.reason == "inherited_from_owner")
+
+    def manageable(self, reader, file):
+        db, workspace = _db()
+        return can_manage(db, _principal(reader, workspace), resource_for_file(file), workspace)
+
+    def user_id(self, email):
+        db, _ = _db()
+        return db.scalars(select(User.id).where(User.email == email)).one()
+
+    def connection(self, token):
+        """The unscoped connection a credential other than the shared Workspace credential names."""
+        db, workspace = _db()
+        found = db.get(Workspace, workspace)
+        if found is None or token == found.password_hash:
+            return None
+        return db.scalar(select(Node.id).where(Node.workspace_id == found.id, Node.token == token,
+                                               Node.scope_channel.is_(None)))
 
     def metadata(self, reader, files):
         db, workspace = _db()

@@ -21,7 +21,7 @@ from app.models import (
     Channel, FileRecord, Issue, IssueBoard, IssueComment, IssueThread, KnowledgeEntry,
     User, WorkflowRun, Workspace, WorkspaceMember, WorkspaceMembership,
 )
-from app.services.access_model import Principal, can_manage, can_read_knowledge, resource_for_file
+from app.services.access_model import Principal, can_read_knowledge
 
 logger = logging.getLogger("app.routers.issues")
 
@@ -269,8 +269,14 @@ def _reader_principal(reader, workspace):
 
 
 class PostgresIssueAttachments:
-    def __init__(self, file_access):
+    def __init__(self, file_records, file_access):
+        self.file_records = file_records
         self.file_access = file_access
+
+    @staticmethod
+    def _file_reader(reader):
+        return reader_of(reader.kind, email=reader.email, role=reader.role, agent_name=reader.agent_name,
+                         owner_email=reader.owner_email)
 
     def _facts(self, model, ids, can_read):
         db, workspace = _db()
@@ -293,18 +299,18 @@ class PostgresIssueAttachments:
 
     def files(self, ids, reader):
         # Files answers who reads a file, with one held reader for the whole selection.
-        held = self.file_access.hold(reader_of(reader.kind, email=reader.email, role=reader.role,
-                                               agent_name=reader.agent_name, owner_email=reader.owner_email))
+        held = self.file_access.hold(self._file_reader(reader))
         return [IssueFileFact(row, active, readable)
                 for row, active, readable in self._facts(
                     FileRecord, ids, lambda row: self.file_access.readable(held, row))]
 
     def may_share_file(self, file, reader):
-        db, workspace = _db()
-        return can_manage(db, _reader_principal(reader, workspace), resource_for_file(file), workspace)
+        # Files answers who may manage a file.
+        return self.file_access.manageable(self._file_reader(reader), file)
 
     def make_public(self, file):
-        file.visibility = "public"
+        # Files' port write, staged in Issues' unit of work.
+        self.file_records.make_public(file)
 
 
 class PostgresIssueBridges:

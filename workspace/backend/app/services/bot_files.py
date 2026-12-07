@@ -11,7 +11,9 @@ by id or path, with the bot's own rights. A photo comes back as an MCP image
 (so the bot looks at it), a text file as text.
 
 workspace_list_files, workspace_upload_file and workspace_manage_files list,
-add to and organise Files, through services/files_write.py as the web does.
+add to and organise Files. The changes are Files' write operations
+(business/file_writes.py), the same the web's requests use; this module
+holds the tools' schemas and words their answers.
 
 workspace_post_reply and workspace_post_message take `files` (Pixel Team #66):
 files in Files, by file_id or path, that go with the message as a person's
@@ -28,14 +30,9 @@ the web takes. It never deletes for good: the trash only, no purge.
 from app.services.bot_paging import Document, InvalidCursor, Page, schemas
 from app.services.bot_tool_io import string_arg, text_result
 import base64
-import binascii
 import io
 import logging
-import mimetypes
-import uuid
 from typing import Optional
-
-from sqlalchemy import select
 
 logger = logging.getLogger(__name__)
 
@@ -215,28 +212,6 @@ def open_file(record, filename: str, where: str, images: bool, args: dict, cfg, 
 # The team's Files, with the bot's rights
 # ---------------------------------------------------------------------------
 
-def find_file(db, cfg, file_id: Optional[str], path: Optional[str]):
-    """The active file in Files a file_id or path names, excluding folder markers.
-
-    workspace_manage_files finds what it changes here; the reads go through Files (business/files.py).
-    """
-    from app.models import FileRecord
-    wid = str(cfg.workspace_id)
-    record = None
-    if file_id and file_id.strip():
-        record = db.execute(select(FileRecord).where(
-            FileRecord.id == file_id.strip(), FileRecord.workspace_id == wid, FileRecord.status == "active",
-        )).scalar_one_or_none()
-    elif path and path.strip("/ "):
-        record = db.execute(select(FileRecord).where(
-            FileRecord.filename == path.strip().strip("/"), FileRecord.workspace_id == wid,
-            FileRecord.status == "active",
-        ).limit(1)).scalars().first()
-    if record is None or record.filename.rsplit("/", 1)[-1] == ".keep":
-        return None
-    return record
-
-
 def _size(n: Optional[int]) -> str:
     n = n or 0
     if n < 1024:
@@ -247,8 +222,8 @@ def _size(n: Optional[int]) -> str:
 
 
 def list_files(db, cfg, owner_email: Optional[str], args: dict, *, listing) -> dict:
-    """workspace_list_files. `listing` reads what the bot may see: `files(folder)` and `trash()`."""
-    from app.services import files_write as fw
+    """workspace_list_files. `listing` reads what the bot may see: `folder(path)`, `files(folder)` and `trash()`."""
+    from app.business.files import KEEP_FILE, normalize_folder_path
     if args.get("trash") is True:
         page = Page.open(args, "file-trash", cfg.workspace_id, cfg.agent_name, owner_email)
         entries = listing.trash()
@@ -261,11 +236,10 @@ def list_files(db, cfg, owner_email: Optional[str], args: dict, *, listing) -> d
                                  empty="The trash has nothing you may see."))
 
     raw = string_arg(args, "folder") or ""
-    folder = fw.normalize_folder_path(raw) if raw.strip("/ ") else ""
+    folder = normalize_folder_path(raw) if raw.strip("/ ") else ""
     if folder is None:
         return text_result("That is not a folder path.", error=True)
-    if folder:
-        folder = fw.folder_named(db, str(cfg.workspace_id), folder) or folder
+    folder = listing.folder(folder)
     recursive = args.get("recursive") is True
     page = Page.open(args, "files", cfg.workspace_id, cfg.agent_name, owner_email, folder, recursive)
     rows = listing.files(folder)
@@ -282,7 +256,7 @@ def list_files(db, cfg, owner_email: Optional[str], args: dict, *, listing) -> d
         shown = above if recursive else above[:1]
         for sub in shown:
             folders.setdefault(sub, 0)
-        if parts[-1] == fw.KEEP_FILE:
+        if parts[-1] == KEEP_FILE:
             continue
         for sub in shown:
             folders[sub] += 1
@@ -298,202 +272,33 @@ def list_files(db, cfg, owner_email: Optional[str], args: dict, *, listing) -> d
     return text_result(page.render(lines[page.offset:], header=heading, empty="(empty)"))
 
 
-def _destination(db, wid: str, value: str, create: bool) -> str:
-    """The existing folder `value` names (its own letter case), or `value` itself with `create`."""
-    from app.services import files_write as fw
-    if not value:
-        return ""
-    found = fw.folder_named(db, wid, value)
-    if found:
-        return found
-    if not create:
-        raise fw.Refused(404, f'Files has no folder "{value}". Call again with create_folder true to make it.')
-    return value
+def upload_answer(uploaded) -> str:
+    """workspace_upload_file's answer for what Files saved (business/file_writes.BotUploaded)."""
+    record, leaf = uploaded.record, uploaded.leaf
+    who = {"public": "everyone in the team", "private": "you and your owner"}.get(uploaded.visibility,
+                                                                                 "the people of this room")
+    renamed = f' ("{leaf}" was taken)' if uploaded.target.rsplit("/", 1)[-1] != leaf else ""
+    return (f"Saved {uploaded.target}{renamed}, {_size(record.size)}, {uploaded.content_type}: "
+            f"file_id {record.id}. Seen by {who}.")
 
 
-async def upload(db, cfg, fields: dict, owner_email: Optional[str], args: dict) -> tuple:
-    """(the answer, the events to emit) for workspace_upload_file."""
-    from app.services import files_write as fw
-    from app.storage import get_file_store
-
-    wid = str(cfg.workspace_id)
-    sources = [k for k in ("text", "base64", "url") if string_arg(args, k) is not None]
-    if len(sources) != 1:
-        raise fw.Refused(400, "Give exactly one of text, base64 or url.")
-    raw = string_arg(args, "folder") or ""
-    folder = fw.normalize_folder_path(raw) if raw.strip("/ ") else ""
-    if folder is None:
-        raise fw.Refused(400, "That is not a folder path.")
-    folder = _destination(db, wid, folder, args.get("create_folder") is True)
-    room = (fields.get("c") or "").removeprefix("channel/") if (fields.get("c") or "").startswith("channel/") else None
-    if not folder:
-        # No folder named: where a file sent in this chat goes (services/
-        # chat_files, pixel-team #149, #151), so bots stop filling the top level.
-        from app.services.personal_files import default_file_folder
-        from app.services.access_model import Principal
-        from app.services import virtual_rooms as vr
-        me = Principal("agent", agent_name=cfg.agent_name, owner_email=owner_email, workspace_id=wid)
-        sender = str(fields.get("s") or "")
-        if room and vr.is_assistant_room(room):
-            note = vr.find(wid, room, best_effort=True)
-            dm_with, in_room = (f"human:{note.owner}" if note else None), None
-        elif room:
-            dm_with, in_room = None, room
-        else:
-            # A one-to-one chat with this bot: the person who wrote to it.
-            dm_with, in_room = (sender if sender.startswith("human:") else None), None
-        folder = default_file_folder(db, wid, me, in_room, dm_with) or ""
-
-    name = string_arg(args, "name")
-    content_type = (string_arg(args, "content_type") or "").strip() or None
-    if sources[0] == "text":
-        data = args["text"].encode("utf-8")
-    elif sources[0] == "base64":
-        try:
-            data = base64.b64decode(args["base64"], validate=True)
-        except (binascii.Error, ValueError):
-            raise fw.Refused(400, "Invalid base64 content")
-    else:
-        data, fetched_type, url_name = await fw.fetch_url(args["url"].strip())
-        name = name or url_name
-        content_type = content_type or fetched_type
-    fw.check_size(data)
-    leaf = fw.sanitize_upload_name(name or "")
-    if not leaf:
-        raise fw.Refused(400, "Give the file a name, e.g. \"notes.md\".")
-    if not content_type:
-        guessed = mimetypes.guess_type(leaf)[0]
-        content_type = guessed or ("text/plain" if sources[0] == "text" else "application/octet-stream")
-
-    vis = string_arg(args, "visibility")
-    from app.services import virtual_rooms
-    from fastapi import HTTPException
-    try:
-        virtual = virtual_rooms.upload_room(wid, room, cfg.agent_name)
-    except HTTPException as exc:
-        raise fw.Refused(exc.status_code, str(exc.detail)) from exc
-    if virtual:
-        visibility, channel_name = "private", None
-    elif vis in ("public", "private"):
-        visibility, channel_name = vis, None
-    elif room:
-        visibility, channel_name = None, room   # the room's people, as a file put into a thread on the web
-    else:
-        visibility, channel_name = "private", None
-
-    target, _ = fw.upload_target(db, wid, folder, leaf, "rename", fw.active_names(db, wid))
-    file_id = str(uuid.uuid4())
-    try:
-        store = get_file_store()
-        storage_key = store.save(wid, file_id, fw.basename(target), data)
-    except ValueError as exc:
-        raise fw.Refused(400, str(exc))
-    source = f"openagents:{cfg.agent_name}"
-    record, event = fw.add_file(db, wid, file_id, target, data, content_type, storage_key, uploaded_by=source,
-                                owner=source, visibility=visibility, channel_name=channel_name,
-                                source_url=(args["url"].strip() if sources[0] == "url" else None))
-    if virtual:
-        try:
-            await virtual_rooms.commit_upload(db, wid, virtual, store, storage_key)
-        except HTTPException as exc:
-            raise fw.Refused(exc.status_code, str(exc.detail)) from exc
-    else:
-        db.commit()
-    who = {"public": "everyone in the team", "private": "you and your owner"}.get(visibility, "the people of this room")
-    renamed = f' ("{leaf}" was taken)' if fw.basename(target) != leaf else ""
-    return (f"Saved {target}{renamed}, {_size(record.size)}, {content_type}: file_id {file_id}. Seen by {who}.",
-            [] if virtual else [event])
-
-
-def manage(db, cfg, args: dict, *, may) -> tuple:
-    """(the answer, the events to emit) for workspace_manage_files."""
-    from app.services import files_write as fw
-
-    wid = str(cfg.workspace_id)
-    may_act = lambda r: may(r, "act")  # noqa: E731
-    source = f"openagents:{cfg.agent_name}"
-    action = string_arg(args, "action")
-    raw = (string_arg(args, "path") or "").strip().strip("/")
-    file_id = string_arg(args, "file_id")
-
-    if action == "create_folder":
-        path = fw.normalize_folder_path(raw)
-        if not path:
-            raise fw.Refused(400, "Give the folder's path, e.g. \"Reports/2026\".")
-        existing = fw.folder_named(db, wid, path)
-        if existing:
-            raise fw.Refused(400, f'Folder "{existing}" already exists')
-        event = fw.make_folder(db, wid, path, source=source, owner=source)
-        db.commit()
-        return f"Made the folder {path}.", [event]
-
-    if action == "restore":
-        trash_id = (string_arg(args, "trash_id") or "").strip()
-        if not trash_id:
-            raise fw.Refused(400, "Give the trash_id workspace_list_files lists with trash true.")
-        entry = [r for r in fw.trashed_records(db, wid) if fw.trash_key(r) == trash_id]
-        if not entry or not all(may(r, "read") for r in entry):
-            raise fw.Refused(404, "No trash entry with that trash_id that you may see.")
-        entries, _, events = fw.restore(db, wid, trash_ids=[trash_id], source=source, may_act=may_act)
-        db.commit()
-        got = entries[0]
+def change_answer(changed) -> str:
+    """workspace_manage_files' answer for what Files did (business/file_writes.BotChanged)."""
+    if changed.kind == "folder_made":
+        return f"Made the folder {changed.path}."
+    if changed.kind == "restored":
+        got = changed.entry
         renamed = f" ({got['renamed_count']} under a new name, theirs being taken)" if got["renamed_count"] else ""
         names = ", ".join(f["filename"] for f in got["files"][:10]) or "an empty folder"
-        return f"Restored {got['file_count']} files{renamed}: {names}.", events
-
-    if action not in ("move", "trash"):
-        raise fw.Refused(400, "action is one of create_folder, move, trash, restore.")
-
-    record = find_file(db, cfg, file_id, None if file_id else raw)
-    if record is not None and not may(record, "read"):
-        record = None
-    folder = None
-    if record is None:
-        if file_id or not raw:
-            raise fw.Refused(404, "No file there that you may see." if (file_id or raw) else "Give a path or a file_id.")
-        folder = fw.normalize_folder_path(raw)
-        folder = fw.folder_named(db, wid, folder) if folder else None
-        if not folder or not any(may(r, "read") for r in fw.folder_records(db, wid, folder)):
-            raise fw.Refused(404, f'No file or folder "{raw}" that you may see.')
-
-    if action == "trash":
-        if record is not None:
-            entries, _, events = fw.trash(db, wid, file_ids=[record.id], source=source, may_act=may_act)
-        else:
-            entries, _, events = fw.trash(db, wid, paths=[folder], source=source, may_act=may_act)
-        db.commit()
-        e = entries[0]
+        return f"Restored {got['file_count']} files{renamed}: {names}."
+    if changed.kind == "trashed":
+        e = changed.entry
         what = f"the folder {e['path']} ({e['file_count']} files)" if e["kind"] == "folder" else e["path"]
-        return f"Moved {what} to the trash: trash_id {e['trash_id']} brings it back.", events
-
-    to = (string_arg(args, "to") or "").strip()
-    if not to.strip("/"):
-        raise fw.Refused(400, "Give the new path in to.")
-    create = args.get("create_folder") is True
-    if record is not None:
-        into = fw.normalize_folder_path(to)
-        if into is None:
-            raise fw.Refused(400, "That is not a path.")
-        existing = fw.folder_named(db, wid, into)
-        if to.endswith("/") or existing:
-            target = f"{_destination(db, wid, into, create)}/{fw.basename(record.filename)}"
-        else:
-            parent = _destination(db, wid, fw.dirname(into), create)
-            target = f"{parent}/{fw.basename(into)}" if parent else fw.basename(into)
-        before = record.filename
-        event = fw.move_file(db, wid, record, target, source=source, may_act=may_act)
-        if event is None:
-            return f"{before} is there already.", []
-        db.commit()
-        return f"Moved {before} to {record.filename}.", [event]
-
-    new = fw.normalize_folder_path(to)
-    if new is None:
-        raise fw.Refused(400, "That is not a folder path.")
-    parent = _destination(db, wid, fw.dirname(new), create)
-    new = f"{parent}/{fw.basename(new)}" if parent else fw.basename(new)
-    if new == folder:
-        return f"The folder is {folder} already.", []
-    count, event = fw.rename_folder(db, wid, folder, new, source=source, may_act=may_act)
-    db.commit()
-    return f"Moved the folder {folder} to {new} ({count} files and folders with it).", [event]
+        return f"Moved {what} to the trash: trash_id {e['trash_id']} brings it back."
+    if changed.kind == "file_in_place":
+        return f"{changed.previous} is there already."
+    if changed.kind == "file_moved":
+        return f"Moved {changed.previous} to {changed.path}."
+    if changed.kind == "folder_in_place":
+        return f"The folder is {changed.path} already."
+    return f"Moved the folder {changed.previous} to {changed.path} ({changed.count} files and folders with it)."

@@ -30,6 +30,7 @@ from app.business.approvals import (
 from app.business.conversations import ConversationReads, Message
 from app.business.deferred_routing import RouteDeferred
 from app.business.direct_messages import DirectMessages
+from app.business.file_writes import FileWrites
 from app.business.files import FileReads
 from app.business.issues import IssueOperations
 from app.business.issue_discussion import IssueDiscussions
@@ -60,7 +61,11 @@ from app.infrastructure.postgres.conversations import (
     schedule_effects,
 )
 from app.infrastructure.postgres.direct_messages import PostgresDirectMessageContext
-from app.infrastructure.postgres.files import PostgresFileAccess, PostgresFileRecords
+from app.infrastructure.file_download import UrlFileDownloads
+from app.infrastructure.postgres.file_bridges import PostgresFileLinks, follow_room_folder
+from app.infrastructure.postgres.files import (
+    AssistantNoteUploads, PostgresFileAccess, PostgresFilePlacement, PostgresFileRecords,
+)
 from app.infrastructure.postgres.deferred_routing import PostgresDeferredRouting
 from app.infrastructure.postgres.issues import (
     PostgresIssueAttachments, PostgresIssueBoards, PostgresIssueBridges, PostgresIssueSignals, PostgresIssues,
@@ -201,11 +206,16 @@ def bind_read_ports():
 
     work = PostgresUnitOfWork(schedule_effects)
     rooms, room_access = PostgresRooms(), PostgresRoomAccess()
-    file_access = PostgresFileAccess()
-    bind_files(FileReads(PostgresFileRecords(), StoredFileContent(), file_access, lambda: config.MAX_FILE_SIZE),
-               open_read_scope)
+    file_records, file_content, file_access = PostgresFileRecords(), StoredFileContent(), PostgresFileAccess()
+    max_file_size = lambda: config.MAX_FILE_SIZE  # noqa: E731
+    file_reads = FileReads(file_records, file_content, file_access, max_file_size)
+    file_writes = FileWrites(work, file_records, file_content, file_access, PostgresFileLinks(),
+                             PostgresFilePlacement(), AssistantNoteUploads(), UrlFileDownloads(), max_file_size,
+                             file_reads.bot_reader)
+    bind_files(file_reads, file_writes, open_read_scope, follow_room_folder)
     issues, issue_signals = PostgresIssues(), PostgresIssueSignals()
-    issue_attachments, issue_bridges = PostgresIssueAttachments(file_access), PostgresIssueBridges()
+    issue_attachments = PostgresIssueAttachments(file_records, file_access)
+    issue_bridges = PostgresIssueBridges()
     bind_owned_change_recording(
         FileChanges(work, PostgresFiles()),
         EntryChanges(work, PostgresEntries()),
