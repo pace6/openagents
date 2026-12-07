@@ -323,12 +323,15 @@ Every text that tells a bot this is in `services/reply_rule.py`:
 
 - Grok Bots, dots and Claude Code over MCP read it in the server's
   instructions, at the end of `workspace_read_thread` and in the routine and
-  subscribe prompts. A dot can decide from the quoted message and read the
-  thread when it needs more context. A Grok wake carries a reference, so Grok
-  reads the thread to learn what was said. After delivery, the server ends the
-  wait quietly when the deadline passes with no read or reply. A delivery
-  failure still posts an error. Owners can paste the updated prompt to refresh
-  the instructions in an existing routine or subscription.
+  subscribe prompts. A dot's wake identifies the sender kind with `from_kind`
+  and says whether its quote was cut short with `text_truncated`. If the quote
+  was cut short or the dot needs more context, it reads the thread before deciding
+  whether to reply.
+  A Grok wake carries a reference, so Grok reads the thread to learn what was
+  said. After delivery, the server ends the wait quietly when the deadline passes
+  with no read or reply. A failed delivery posts an error for an ordinary message
+  wake. Owners can paste the updated prompt to refresh an existing routine or
+  subscription.
 - Bots whose answer the server posts (the chat path, assistants, Pixel Bot,
   Hermes, Erawan OPS) have it after their owner's system prompt or in their
   run's context, and answer exactly `NO_REPLY` when there is nothing to say:
@@ -624,11 +627,13 @@ blocks (founder, 2026-11-29).
 When a person adds a reaction to a bot's message, that bot is woken at once
 (`services/bot_reactions.py`, from `PUT /v1/reactions/{id}`): it is told who
 reacted with what to which of its messages, as feedback rather than a new
-request, and replies in the thread only when a reply helps; otherwise it
-answers `NO_REPLY`, which is never posted. Grok Bots and dots read it in
-`workspace_read_thread` ("A reaction to your message") and simply post
-nothing. Only bots this server runs are woken, only by a person who may call
-the bot, only when a reaction is added, and the same person's same emoji on
+request, and replies in the thread only when a reply helps. Dots can decide
+from the complete quoted feedback alone, and read the thread if it was cut
+short or more context is needed. Grok Bots read the feedback in
+`workspace_read_thread` ("A reaction to your message"). Dots and Grok Bots
+simply post nothing when a reply would not help. Other bots answer `NO_REPLY`,
+which is never posted. Only bots this server runs are woken, only by a person
+who may call the bot, only when a reaction is added, and the same person's same emoji on
 the same message once a minute at most. A reaction run that fails posts no
 error in the room. Bots cannot react, so reactions never set bots answering
 each other.

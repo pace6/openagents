@@ -44,9 +44,9 @@ SERVER = (
 )
 
 DOT_CONTEXT = (
-    "Decide whether to reply from the quoted message in data.text. If the quote is enough to decide "
-    "that no reply is needed, stop without reading. If you need more context to reply, call "
-    "workspace_read_thread with data.reference."
+    "Use data.from_kind (person or bot) when deciding whether to reply to the quoted message in data.text. "
+    "If data.text_truncated is true or you need more context, call workspace_read_thread with data.reference "
+    "before deciding. Otherwise you may decide from the quote alone and stop without reading if no reply is needed."
 )
 
 GROK_CONTEXT = (

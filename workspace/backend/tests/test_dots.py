@@ -8,6 +8,7 @@ import json
 import re
 import time
 import uuid
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -124,6 +125,13 @@ def _trigger(db, ws, content="@dot what changed?", target=CHANNEL, source=HUMAN)
             "payload": event.payload, "metadata": {}}
 
 
+def _room_post_ids(db, workspace):
+    return set(db.scalars(select(EventRecord.id).where(
+        EventRecord.network_id == workspace["id"], EventRecord.target == CHANNEL,
+        EventRecord.type == "workspace.message.posted",
+    )))
+
+
 def _cfg(db, name="dot"):
     db.expire_all()
     return db.execute(select(CloudAgentConfig).where(CloudAgentConfig.agent_name == name)).scalar_one()
@@ -136,6 +144,8 @@ def test_joins_without_a_key_and_hands_out_a_plugin_url_and_subscribe_message(cl
     assert "/v1/mcp/dots/dtk_" in setup["pluginUrl"]
     assert 'bot = "dot"' in setup["subscribePrompt"] and "message.created" in setup["subscribePrompt"]
     assert "data.text" in setup["subscribePrompt"] and "stop without reading" in setup["subscribePrompt"]
+    assert "data.text_truncated is true" in setup["subscribePrompt"]
+    assert "a person or a bot" in setup["subscribePrompt"]
     assert setup["subscribed"] is False and setup["lastContactAt"] is None
 
 
@@ -147,8 +157,10 @@ def test_mcp_advertises_events_and_tools_for_the_right_key_only(client, workspac
     assert init["result"]["capabilities"] == {"tools": {"listChanged": False}, "events": {}}
     instructions = init["result"]["instructions"]
     assert "data.text" in instructions and "stop without reading" in instructions
+    assert "data.from_kind" in instructions and "data.text_truncated is true" in instructions
     listed = {t["name"]: t for t in _mcp(client, key, "tools/list").json()["result"]["tools"]}
     assert "when you need more context" in listed["workspace_read_thread"]["description"]
+    assert "data.text_truncated is true" in listed["workspace_read_thread"]["description"]
     tools = set(listed)
     # Pixel Team #67: a dot makes the folder its entry goes in.
     for tool in ("workspace_create_knowledge", "workspace_update_knowledge"):
@@ -163,6 +175,10 @@ def test_mcp_advertises_events_and_tools_for_the_right_key_only(client, workspac
     (event,) = _mcp(client, key, "events/list").json()["result"]["events"]
     assert event["name"] == "message.created" and event["delivery"] == ["webhook"]
     assert event["inputSchema"]["required"] == ["bot"]
+    payload = event["payloadSchema"]["properties"]
+    assert payload["text_truncated"]["type"] == "boolean"
+    assert payload["from_kind"]["enum"] == ["person", "bot"]
+    assert "reply only when called for" in payload["reference"]["description"]
 
     assert _mcp(client, key[:-2] + "xx", "tools/list").status_code == 401
     assert _mcp(client, "gbk_x", "tools/list").status_code == 401
@@ -244,6 +260,7 @@ def test_a_mention_is_an_event_the_dot_answers_through_its_tools(client, workspa
     assert post["id"] == sent["eventId"] and sent["cursor"] is None
     data = sent["data"]
     assert data["kind"] == "message" and data["bot"] == "dot" and "what changed?" in data["text"]
+    assert data["from_kind"] == "person" and data["text_truncated"] is False
 
     thread = _call(client, key, "workspace_read_thread", {"reference": data["reference"]})
     assert thread["isError"] is False and "what changed?" in thread["content"][0]["text"]
@@ -349,6 +366,7 @@ def test_a_delivered_dot_wake_without_a_read_or_reply_posts_nothing(client, work
     _subscribe(client, _key(_setup(client, workspace)))
     event = _trigger(db, workspace)
     event["metadata"]["target_agents"] = ["dot"]
+    before = _room_post_ids(db, workspace)
     monkeypatch.setattr(grok, "_REPLY_TIMEOUT", 0)
 
     with caplog.at_level("INFO", logger=dots.__name__):
@@ -356,8 +374,48 @@ def test_a_delivered_dot_wake_without_a_read_or_reply_posts_nothing(client, work
 
     (sent,) = chatgpt.events
     assert sent["data"]["text"] == event["payload"]["content"]
-    assert _posts(db) == []
+    assert _room_post_ids(db, workspace) == before
     assert "no read or reply" in caplog.text
+
+
+@pytest.mark.parametrize(("source", "text", "kind", "truncated"), [
+    pytest.param(HUMAN, "a" * 4001, "person", True, id="long-person-message"),
+    pytest.param("openagents:reviewer", "@dot any changes?", "bot", False, id="short-bot-message"),
+])
+def test_dot_wake_identifies_sender_kind_and_truncation(client, workspace, chatgpt, db, monkeypatch,
+                                                       source, text, kind, truncated):
+    _add_dot(client, workspace)
+    _subscribe(client, _key(_setup(client, workspace)))
+    event = _trigger(db, workspace, source=source, content=text)
+    monkeypatch.setattr(grok, "_wait_for_wake", AsyncMock(return_value=True))
+
+    asyncio.run(dots.invoke_dots_agent(db, workspace["id"], event, _cfg(db), 0))
+
+    (sent,) = chatgpt.events
+    assert sent["data"]["text"] == text[:4000]
+    assert sent["data"]["text_truncated"] is truncated
+    assert sent["data"]["from_kind"] == kind
+
+
+def test_a_delivered_dot_reaction_does_not_wait_or_post(client, workspace, chatgpt, db, monkeypatch):
+    _add_dot(client, workspace)
+    _subscribe(client, _key(_setup(client, workspace)))
+    previous = _trigger(db, workspace, source="openagents:dot", content="Reviewed the changes.")
+    event = _trigger(db, workspace, content="Founder reacted 👍")
+    event["metadata"] = {
+        "target_agents": ["dot"],
+        "reaction": {"message_id": previous["id"], "text": event["payload"]["content"]},
+    }
+    before = _room_post_ids(db, workspace)
+    wait_for_wake = AsyncMock(return_value=False)
+    monkeypatch.setattr(grok, "_wait_for_wake", wait_for_wake)
+
+    asyncio.run(cloud_agent.invoke_cloud_agents(workspace["id"], event))
+
+    (sent,) = chatgpt.events
+    assert sent["data"]["text"] == "Founder reacted 👍"
+    wait_for_wake.assert_not_awaited()
+    assert _room_post_ids(db, workspace) == before
 
 
 @pytest.mark.parametrize("reaction", [False, True], ids=["message", "reaction"])

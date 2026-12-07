@@ -350,6 +350,11 @@ def test_grok_posts_an_error_only_when_delivery_fails(client, workspace, db, mon
     _route(db, "grok")
     event = _trigger(db, workspace)
     event["metadata"]["target_agents"] = ["grok"]
+    room_posts = select(EventRecord).where(
+        EventRecord.network_id == workspace["id"], EventRecord.target == CHANNEL,
+        EventRecord.type == "workspace.message.posted",
+    )
+    before = {post.id for post in db.scalars(room_posts)}
     sent = []
 
     def receive(request):
@@ -365,14 +370,13 @@ def test_grok_posts_an_error_only_when_delivery_fails(client, workspace, db, mon
         asyncio.run(cloud_agent.invoke_cloud_agents(workspace["id"], event))
 
     assert sent == [httpx.URL(WEBHOOK)]
-    posts = db.scalars(select(EventRecord).where(
-        EventRecord.network_id == workspace["id"], EventRecord.source == "openagents:grok", EventRecord.target == CHANNEL,
-    )).all()
+    posts = [post for post in db.scalars(room_posts) if post.id not in before]
     if status == 200:
         assert posts == []
         assert "no read or reply" in caplog.text
     else:
         (error,) = posts
+        assert error.source == "openagents:grok"
         assert "Grok Bot refused the routine key." in error.payload["content"]
 
 
