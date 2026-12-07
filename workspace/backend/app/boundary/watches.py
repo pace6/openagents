@@ -6,7 +6,6 @@ from datetime import datetime, timezone
 
 from app.access import verify_workspace_access
 from app.business.watches import DEFAULT_EXPIRY_BATCH, WatchCaller, WatchFollowUp, WatchItem, WatchPort, WatchRecord
-from app.models import Workspace
 from app.services.visibility import resolve_viewer
 from app.services.workspace_directory import resolve_workspace
 
@@ -25,7 +24,7 @@ def bind_watches(operations: WatchPort, follow_up: WatchFollowUp, open_scope) ->
 def watch_request(db, ref, token, authorization, *, stop=False, agent=None, identify=True):
     with _open_scope(db) as scope:
         if stop:
-            workspace = db.get(Workspace, _operations.workspace_for_watch(ref))
+            workspace = scope.workspaces[_operations.workspace_for_watch(ref)]
         else:
             workspace = resolve_workspace(db, ref)
         if workspace is None:

@@ -8,7 +8,7 @@ from functools import partial
 from importlib.util import resolve_name
 from inspect import getargvalues
 from pathlib import Path
-from types import FunctionType, MemberDescriptorType, MethodType, ModuleType
+from types import FunctionType, MemberDescriptorType, MethodType, ModuleType, SimpleNamespace
 
 import pytest
 
@@ -91,6 +91,7 @@ LEGACY_HOSTED_POST_BRIDGES = {
     ("app.services.cloud_agent.HostedPost", "watches",
      "app.read_composition.WatchFollowUpRunner"): "Agent runtimes",
 }
+HOSTED_POST_BINDINGS = ("_post_direct_reply", "_post_room_reply")
 # Ordinary imports also appear in the post-startup object graph.
 LEGACY_IMPORTED_GLOBALS = {
     ("app.services.bot_rooms", "conversation_reads",
@@ -360,7 +361,7 @@ def _is_receiver(module):
     return any(module == prefix or module.startswith(prefix + ".") for prefix in BRIDGE_RECEIVERS)
 
 
-def _function_references(function):
+def _function_references(function, *, follow_receiver_globals=False):
     cells = {}
     for name, cell in zip(function.__code__.co_freevars, function.__closure__ or ()):
         try:
@@ -379,7 +380,7 @@ def _function_references(function):
     for index, instruction in enumerate(instructions):
         if instruction.opname == "LOAD_GLOBAL":
             value = function.__globals__.get(instruction.argval)
-            if _is_receiver(owner) and not isinstance(value, ModuleType):
+            if not follow_receiver_globals and _is_receiver(owner) and not isinstance(value, ModuleType):
                 # The referenced variable is already an audited module root.
                 continue
         elif instruction.opname == "LOAD_DEREF":
@@ -394,9 +395,9 @@ def _function_references(function):
         yield value
 
 
-def _object_references(value):
+def _object_references(value, *, follow_receiver_globals=False):
     if isinstance(value, FunctionType):
-        yield from _function_references(value)
+        yield from _function_references(value, follow_receiver_globals=follow_receiver_globals)
     elif isinstance(value, MethodType):
         yield value.__func__
         yield value.__self__
@@ -427,12 +428,17 @@ def _object_references(value):
         for owner in type(value).__mro__:
             if owner.__module__.startswith(("app.", "tests.")):
                 yield owner
-            for descriptor in vars(owner).values():
-                if isinstance(descriptor, MemberDescriptorType):
-                    try:
-                        yield descriptor.__get__(value)
-                    except AttributeError:
-                        continue
+        yield from (field for _, field in _slot_fields(value))
+
+
+def _slot_fields(value):
+    for owner in type(value).__mro__:
+        for name, descriptor in vars(owner).items():
+            if isinstance(descriptor, MemberDescriptorType):
+                try:
+                    yield name, descriptor.__get__(value)
+                except AttributeError:
+                    continue
 
 
 def _boundary_target(value):
@@ -560,22 +566,106 @@ def test_startup_boundary_bridges_are_listed(integration_app):
     assert_listed(startup_bridges(tuple(sys.modules.values())), {**LEGACY_STARTUP_BRIDGES, **LEGACY_IMPORTED_GLOBALS})
 
 
-def test_hosted_post_request_bridges_are_listed(integration_app):
-    """Inspect dependencies handed to the runtime by the bound hosted post callbacks."""
-    from app.boundary.conversations import _hosted_post
-    from app.business.conversations import AppendedMessage, Message
+def _request_bridge_target(value):
+    if isinstance(value, ModuleType):
+        return value.__name__ if is_forbidden(value.__name__) else None
+    if isinstance(value, MethodType):
+        value = value.__func__
+    if isinstance(value, FunctionType):
+        module = value.__globals__.get("__name__", "")
+        name = value.__qualname__
+    else:
+        owner = value if isinstance(value, type) else type(value)
+        module, name = owner.__module__, owner.__qualname__
+    return f"{module}.{name}" if is_forbidden(module) else None
 
-    message = Message("reply", "workspace", "workspace.message.posted", "openagents:bot", "channel/room",
-                      1, {"content": "reply"}, {}, "channel")
-    result = _hosted_post(AppendedMessage(message, ()))
+
+def _request_bridge_targets(value):
+    """Follow stored Python references and named globals without calling the returned dependencies."""
+    pending = [value]
+    seen = {}
+    while pending:
+        value = pending.pop()
+        if id(value) in seen:
+            continue
+        seen[id(value)] = value
+        if target := _request_bridge_target(value):
+            yield target
+        else:
+            pending.extend(_object_references(value, follow_receiver_globals=True))
+
+
+def _hosted_post_bridges(result):
     receiver = f"{type(result).__module__}.{type(result).__qualname__}"
-    bridges = set()
-    for field, value in vars(result).items():
-        owner = type(value).__module__
-        if owner == COMPOSITION or is_forbidden(owner):
-            bridges.add((receiver, field, f"{owner}.{type(value).__qualname__}"))
-        bridges.update((receiver, field, target) for target in _boundary_arguments(value))
-    assert_listed(bridges, LEGACY_HOSTED_POST_BRIDGES)
+    fields = (*getattr(result, "__dict__", {}).items(), *_slot_fields(result))
+    return {(receiver, field, target) for field, value in fields
+            for target in _request_bridge_targets(value)}
+
+
+async def _post_hosted_reply(db, workspace, binding):
+    from app.event_context import EventContext
+    from app.models import Workspace
+    from app.services import cloud_agent
+    from openagents.core.onm_events import Event
+
+    direct = binding == "_post_direct_reply"
+    workspace_id = workspace["id"]
+    sender = "openagents:agent-alpha"
+    target = "human:test@example.com" if direct else "channel/" + workspace["channel"]["name"]
+    event = Event(type="workspace.message.posted", source=sender, target=target,
+                  payload={"content": "Hosted reply", "message_type": "chat"}, metadata={},
+                  visibility="direct" if direct else "channel", network=workspace_id)
+    context = EventContext(network_id=workspace_id, agent_address=sender, db=db,
+                           workspace=db.get(Workspace, workspace_id), token=workspace["token"])
+    return await getattr(cloud_agent, binding)(event, context)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("binding", HOSTED_POST_BINDINGS)
+async def test_hosted_post_request_bridges_are_listed(db, workspace, binding):
+    result = await _post_hosted_reply(db, workspace, binding)
+    assert_listed(_hosted_post_bridges(result), LEGACY_HOSTED_POST_BRIDGES)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("binding", HOSTED_POST_BINDINGS)
+async def test_hosted_post_request_audit_rejects_an_extra_bound_method(db, workspace, monkeypatch, binding):
+    from app.services import cloud_agent
+
+    original = getattr(cloud_agent, binding)
+
+    async def hand_off_extra_method(event, context):
+        result = await original(event, context)
+        object.__setattr__(result, "extra", result.watches.wake_watchers)
+        return result
+
+    monkeypatch.setattr(cloud_agent, binding, hand_off_extra_method)
+    result = await _post_hosted_reply(db, workspace, binding)
+    with pytest.raises(AssertionError, match=r"Unlisted edges:.*'extra'.*WatchFollowUpRunner\.wake_watchers"):
+        assert_listed(_hosted_post_bridges(result), LEGACY_HOSTED_POST_BRIDGES)
+
+
+def test_hosted_post_request_audit_follows_wrapped_callable_and_object(integration_app):
+    from app.boundary.conversations import post_hosted_room_reply
+    from app.boundary.watches import watch_follow_up
+    from app.routers.watches import CreateWatchRequest
+
+    runner = watch_follow_up()
+
+    def wrapper():
+        return runner.wake_watchers
+
+    class SlottedResult:
+        __slots__ = ("extra",)
+
+    result = SlottedResult()
+    result.extra = {"callbacks": [partial(post_hosted_room_reply), wrapper],
+                    "request": SimpleNamespace(type=CreateWatchRequest)}
+    assert {(field, target) for _, field, target in _hosted_post_bridges(result)} == {
+        ("extra", "app.boundary.conversations.post_hosted_room_reply"),
+        ("extra", "app.read_composition.WatchFollowUpRunner"),
+        ("extra", "app.routers.watches.CreateWatchRequest"),
+    }
 
 
 def test_startup_audits_detect_a_boundary_callback_given_to_the_composed_adapter(integration_app, monkeypatch):
