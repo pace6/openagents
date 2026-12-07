@@ -3,8 +3,8 @@
 import logging
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
-from datetime import datetime
-from decimal import Decimal
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Protocol
 
 from app.business.approvals import ApprovalWorkspace
@@ -66,6 +66,55 @@ class GrantRecord(Protocol):
     revoked_at: datetime | None
 
 
+class GrantResource(Protocol):
+    kind: str
+    id: str
+
+
+@dataclass(frozen=True)
+class ResourceGrantInput:
+    grantee_kind: str
+    grantee_id: str
+    rights: list[str] | None
+    scope: object
+    expires_at: str | None
+    budget: float | None
+    note: str | None
+
+
+GRANT_RIGHTS = ("read", "act", "share")
+GRANTEE_KINDS = ("human", "agent", "group")
+
+
+def grant_expiry(raw: str | None) -> datetime | None:
+    if raw is None or not raw.strip():
+        return None
+    stamp = raw.strip()
+    if stamp.endswith("Z"):
+        stamp = stamp[:-1] + "+00:00"
+    try:
+        when = datetime.fromisoformat(stamp)
+    except ValueError as exc:
+        raise SharingRefused(400, "expires_at must be an ISO-8601 timestamp") from exc
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    if when <= datetime.now(timezone.utc):
+        raise SharingRefused(400, "expires_at must be in the future")
+    return when
+
+
+def grant_budget(raw: float | None) -> Decimal | None:
+    if raw is None:
+        return None
+    try:
+        budget = Decimal(str(raw))
+    except InvalidOperation as exc:
+        raise SharingRefused(400, "budget must be a number") from exc
+    if budget < 0:
+        raise SharingRefused(400, "budget must be >= 0")
+    return budget
+
+
 @dataclass(frozen=True)
 class ResourceGrantDraft:
     resource_kind: str
@@ -100,6 +149,8 @@ class ManagedAgent(RequestAgent, Protocol):
 
 
 class SharingMemberships(Protocol):
+    def can_manage_grant(self, workspace: str, resource: GrantResource) -> bool: ...
+
     def agent(self, workspace: str, name: str, *, active: bool = True) -> ManagedAgent | None: ...
 
     def personal(self, workspace: str, agent: str) -> bool: ...
@@ -122,6 +173,10 @@ class SharingMemberships(Protocol):
 
 
 class SharingGrants(Protocol):
+    def group_exists(self, workspace: str, group: str) -> bool: ...
+
+    def resource_grants(self, workspace: str, resource: GrantResource) -> list[GrantRecord]: ...
+
     def direct_grants(self, workspace: str, agent: str) -> list[DirectGrantView]: ...
 
     def has_direct_grant(self, workspace: str, agent: str, email: str) -> bool: ...
@@ -163,10 +218,13 @@ class AgentSharingPort(Protocol):
     def invite_room_participant(self, workspace: ApprovalWorkspace, actor: SharingActor, room: str,
                                 email: str, note: str | None) -> AgentInvitation: ...
 
-    def grant_resource(self, workspace: str, actor: SharingActor, draft: ResourceGrantDraft,
-                       title: str) -> tuple[GrantRecord, bool]: ...
+    def resource_grants(self, workspace: str, resource: GrantResource) -> list[GrantRecord]: ...
 
-    def revoke_resource_grant(self, grant: GrantRecord, by: str) -> bool: ...
+    def grant_resource(self, workspace: ApprovalWorkspace, actor: SharingActor, resource: GrantResource,
+                       query: ResourceGrantInput, by: str, title: str) -> tuple[GrantRecord, bool]: ...
+
+    def revoke_resource_grant(self, workspace: str, resource: GrantResource | None, grant: GrantRecord,
+                              administrator: bool, by: str) -> bool: ...
 
     def stage_request_reviewer(self, workspace: str, email: str | None, human: bool, admin: bool,
                                agent: ManagedAgent, reviewer: str) -> None: ...
@@ -306,12 +364,48 @@ class AgentSharing:
         sent = self.invites.email(workspace, invite, actor.email, url)
         return AgentInvitation(invite.email, invite.token, url, sent)
 
-    def grant_resource(self, workspace, actor, draft, title):
+    def _require_grant_manager(self, workspace, resource):
+        if not self.access.can_manage_grant(workspace, resource):
+            raise SharingRefused(403, "Only the owner, an admin, or someone with the share right can manage access")
+
+    def resource_grants(self, workspace, resource):
+        self._require_grant_manager(workspace, resource)
+        return self.grants.resource_grants(workspace, resource)
+
+    def _resource_grantee(self, workspace, kind, key):
+        kind = kind.strip().lower()
+        if kind not in GRANTEE_KINDS:
+            raise SharingRefused(400, f"grantee_kind must be one of {', '.join(GRANTEE_KINDS)}")
+        if kind == "human":
+            email = normal_email(key)
+            if not email or "@" not in email:
+                raise SharingRefused(400, "grantee_id must be an email")
+            if not self.access.member(workspace, email):
+                raise SharingRefused(400, "That person is not a member of this workspace — invite them first")
+            return kind, email
+        key = key.strip()
+        if kind == "agent":
+            self._agent(str(workspace.id), key)
+        elif not self.grants.group_exists(str(workspace.id), key):
+            raise SharingRefused(404, "Group not found")
+        return kind, key
+
+    def grant_resource(self, workspace, actor, resource, query, by, title):
         self.work.open()
         try:
-            grant, created = self.grants.create_resource_grant(workspace, draft)
+            wid = str(workspace.id)
+            self._require_grant_manager(wid, resource)
+            kind, key = self._resource_grantee(workspace, query.grantee_kind, query.grantee_id)
+            supplied = {value.strip().lower() for value in query.rights or []}
+            if supplied.difference(GRANT_RIGHTS):
+                raise SharingRefused(400, f"rights must be a subset of {list(GRANT_RIGHTS)}")
+            rights = [right for right in GRANT_RIGHTS if right in supplied] or ["read", "act"]
+            draft = ResourceGrantDraft(resource.kind, resource.id, kind, key, rights, query.scope,
+                                       grant_expiry(query.expires_at), grant_budget(query.budget), by,
+                                       (query.note or "").strip() or None)
+            grant, created = self.grants.create_resource_grant(wid, draft)
             if created and draft.grantee_kind == "human" and draft.grantee_id != actor.email:
-                self.notifications.notify(workspace, NotificationDraft(
+                self.notifications.notify(wid, NotificationDraft(
                     f"human:{actor.email}" if actor.email else "system:sharing",
                     f"{self._label(actor)} shared the {draft.resource_kind} “{title}” with you",
                     draft.note or f"You can now access “{title}”.", recipient_email=draft.grantee_id,
@@ -323,9 +417,13 @@ class AgentSharing:
             raise
         return grant, created
 
-    def revoke_resource_grant(self, grant, by):
+    def revoke_resource_grant(self, workspace, resource, grant, administrator, by):
         self.work.open()
         try:
+            if resource is not None:
+                self._require_grant_manager(workspace, resource)
+            elif not administrator:
+                raise SharingRefused(403, "Only an admin can revoke a grant on a deleted resource")
             already = grant.revoked_at is not None
             self.grants.revoke_resource_grant(grant, by)
             self._commit()

@@ -167,18 +167,6 @@ class NotificationApprovalStatuses(Protocol):
     def badge_pending(self, email: str) -> int: ...
 
 
-class NotificationBadge:
-    def __init__(self, notifications: Notifications, approvals: NotificationApprovalStatuses):
-        self.notifications = notifications
-        self.approvals = approvals
-
-    def badge(self, email: str) -> int:
-        email = (email or "").strip().lower()
-        if not email:
-            return 0
-        return min(MAX_BADGE, self.notifications.badge_unread(email) + self.approvals.badge_pending(email))
-
-
 def _sender_from_source(source: str) -> str:
     if not isinstance(source, str) or not source.startswith("human:"):
         return ""
@@ -233,16 +221,23 @@ class NotificationPort(Protocol):
     def dismiss(self, notification_id: str, caller: WorkspaceCredentials) -> str: ...
 
 
-class NotificationOperations(NotificationBadge):
+class NotificationOperations:
     def __init__(self, work: UnitOfWork, notifications: Notifications, access: NotificationAccess,
                  approvals: NotificationApprovalStatuses, unread_cutoff: Callable[[], datetime], *,
                  workspace_access: WorkspaceAccess, staging: NotificationStaging):
-        super().__init__(notifications, approvals)
+        self.notifications = notifications
+        self.approvals = approvals
         self.work = work
         self.access = access
         self.unread_cutoff = unread_cutoff
         self.workspace_access = workspace_access
         self.staging = staging
+
+    def badge(self, email: str) -> int:
+        email = (email or "").strip().lower()
+        if not email:
+            return 0
+        return min(MAX_BADGE, self.notifications.badge_unread(email) + self.approvals.badge_pending(email))
 
     def notify(self, workspace: str, draft: NotificationDraft) -> NotificationRow:
         priority = draft.priority or "normal"

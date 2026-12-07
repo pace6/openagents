@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable, Collection, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, Protocol
 
+from app.business.access import SharedEventAccess, authorized_message
 from app.business.approval_cards import STATUS_APPROVED, request_text, serialize
 from app.business.approvals import ApprovalRecord, ApprovalWorkspace, HeldApprovalStaging, TaskSubject, held_approval_draft
 from app.business.conversations import Message
@@ -267,6 +269,58 @@ class SharingProjections(Protocol):
     def shared_agents(self) -> set[str]: ...
 
 
+@dataclass(frozen=True)
+class DiscoverySharingFact:
+    agent: str
+    status: str | None
+    service_room: str | None
+    owner_matches: bool | None
+    enabled: bool | None
+    mode: str | None
+
+
+class SharingProjectionFacts(Protocol):
+    def is_guest_agent(self, agent: RequestAgent) -> bool: ...
+
+    def room_batch(self, room: RequestRoom, agents: Collection[RequestAgent], requester: str,
+                   people: set[str], read_room_sharing: bool) -> RoomRequestFacts: ...
+
+    def discovery_sharing(self) -> Sequence[DiscoverySharingFact]: ...
+
+    def issue_shared_agents(self) -> set[str]: ...
+
+
+class SharingProjectionOperations:
+    def __init__(self, workspace: str, facts: SharingProjectionFacts, room: RoomRequestFacts,
+                 guests: GuestAgentRights, issues: IssueRequestFacts):
+        self.workspace = workspace
+        self.facts = facts
+        self.room = room
+        self.guests = guests
+        self.issues = issues
+
+    def for_room(self, room, agents, requester, people):
+        if not agents or not requester:
+            return {}
+        ordinary = [agent for agent in agents if agent.status != "removed"
+                    and not self.facts.is_guest_agent(agent) and agent.agent_name != "yumi"]
+        batch = None
+        if ordinary and not self.guests.is_guest(requester):
+            batch = self.facts.room_batch(room, ordinary, requester, people,
+                                          requester in people and not room.service_id)
+        names = {agent.agent_name for agent in ordinary} if batch is not None else set()
+        return {agent.agent_name: RoomRequestAccess(
+            batch if agent.agent_name in names else self.room, self.guests, self.issues,
+        ).room_request_access(self.workspace, room, agent, requester) for agent in agents}
+
+    def shared_agents(self):
+        names = {fact.agent for fact in self.facts.discovery_sharing()
+                 if fact.status is not None and fact.status != "removed" and fact.service_room is None
+                 and fact.owner_matches and (fact.enabled is True or fact.mode == "approval")}
+        names.update(self.facts.issue_shared_agents())
+        return names
+
+
 def sharing_mode(setting: SharingSetting | None) -> SharingMode:
     if setting and getattr(setting, "enabled", False):
         return "yes"
@@ -339,8 +393,22 @@ class ApprovalPostDraft:
 class SharingMessages(Protocol):
     def prepare(self, workspace: ApprovalWorkspace, draft: ApprovalPostDraft) -> Message: ...
 
-    def stage(self, workspace: ApprovalWorkspace, message: Message, *, approved_agent: str | None = None,
-              allow_refusal: bool = False) -> bool: ...
+    async def stage(self, workspace: ApprovalWorkspace, message: Message, *, approved_agent: str | None = None,
+                    allow_refusal: bool = False) -> bool: ...
+
+    def refused(self, workspace: ApprovalWorkspace, *, allow_refusal: bool) -> None: ...
+
+
+def stage_sharing_message(access: SharedEventAccess, messages: SharingMessages, workspace: ApprovalWorkspace,
+                          message: Message, *, approved_agent: str | None = None, allow_refusal=False) -> bool:
+    async def stage():
+        allowed = authorized_message(message, access.message_credential(workspace))
+        if allowed is None:
+            messages.refused(workspace, allow_refusal=allow_refusal)
+            return False
+        return await messages.stage(workspace, allowed, approved_agent=approved_agent, allow_refusal=allow_refusal)
+
+    return asyncio.run(stage())
 
 
 class HeldReleaseFacts(Protocol):
@@ -381,10 +449,15 @@ class HoldableMessage(Protocol):
     metadata: dict
 
 
+class HeldCardCredentialRefused(ValueError):
+    pass
+
+
 async def stage_held_work(message: HoldableMessage, workspace: ApprovalWorkspace, targets: list[str],
                           reviewers: Sequence[RequestReviewer], post_card: Callable[[Message], Awaitable[None]], *,
                           messages: Callable[[ApprovalWorkspace, ApprovalPostDraft], Message], tasks: HeldTasks,
-                          approvals: HeldApprovalStaging, notifications: NotificationStaging, after_commit=None):
+                          approvals: HeldApprovalStaging, notifications: NotificationStaging, after_commit=None,
+                          direct_access: SharedEventAccess | None = None):
     message.metadata["target_agents"] = targets or [NO_RESPONSE]
     if not reviewers:
         return message
@@ -403,6 +476,8 @@ async def stage_held_work(message: HoldableMessage, workspace: ApprovalWorkspace
             {"approval_id": request.id, "target_agents": [NO_RESPONSE]},
         ))
         approvals.update(request, {"request_event_id": card.id})
+        if direct_access is not None and not direct_access.event_write_allowed(workspace):
+            raise HeldCardCredentialRefused("rejected by guard")
         await post_card(card)
         task = tasks.linked_task(wid, room)
         if task is not None:
@@ -419,11 +494,13 @@ async def stage_held_work(message: HoldableMessage, workspace: ApprovalWorkspace
 
 
 class HeldWork:
-    def __init__(self, access: HeldReleaseFacts, messages: SharingMessages, tasks: HeldTasks, writes: HeldDecisionWrites):
+    def __init__(self, access: HeldReleaseFacts, messages: SharingMessages, tasks: HeldTasks, writes: HeldDecisionWrites,
+                 credentials: SharedEventAccess):
         self.access = access
         self.messages = messages
         self.tasks = tasks
         self.writes = writes
+        self.credentials = credentials
 
     def stage_held_decision(self, workspace: ApprovalWorkspace, request: ApprovalRecord, actor_label: str) -> None:
         requirements = request.policy_requirements
@@ -453,7 +530,8 @@ class HeldWork:
              "target_agents": [request.requested_by] if approved else ["__no_response__"]},
         ))
         self.writes.update(request, {"resolution_event_id": message.id})
-        self.messages.stage(workspace, message, approved_agent=request.requested_by if approved else None)
+        stage_sharing_message(self.credentials, self.messages, workspace, message,
+                              approved_agent=request.requested_by if approved else None)
         task = self.tasks.linked_task(wid, request.channel_name)
         if approved and task is not None and task.status == "need_input":
             self.tasks.resume(task)

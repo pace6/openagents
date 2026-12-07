@@ -5,12 +5,14 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol
 
-from app.business.access import DecisionActor
+from app.business.access import DecisionActor, SharedEventAccess
 from app.business.approval_cards import STATUS_APPROVED, request_text, resolution_text, serialize
 from app.business.approvals import ApprovalRecord, ApprovalWorkspace
 from app.business.conversations import UnitOfWork
 from app.business.notifications import NotificationDraft, NotificationStaging
-from app.business.sharing import ApprovalPostDraft, RequestAgent, RequestRoom, SharingDecisionRefused, SharingMessages, SharingMode
+from app.business.sharing import (
+    ApprovalPostDraft, RequestAgent, RequestRoom, SharingDecisionRefused, SharingMessages, SharingMode, stage_sharing_message,
+)
 
 
 class ConsentScope(StrEnum):
@@ -89,16 +91,20 @@ class ConsentPort(Protocol):
     def pending_agent_access(self, workspace: str, room: str, agents: Collection[str],
                              person: str | None) -> tuple[set[str], set[str]]: ...
 
+    def stage_consent_decision(self, workspace: ApprovalWorkspace, request: ApprovalRecord, actor: DecisionActor) -> None: ...
+
 
 class AgentConsent:
     def __init__(self, work: UnitOfWork, access: ConsentAccess, requests: ConsentRequests,
-                 grants: ConsentGrants, messages: SharingMessages, notifications: NotificationStaging):
+                 grants: ConsentGrants, messages: SharingMessages, notifications: NotificationStaging,
+                 credentials: SharedEventAccess):
         self.work = work
         self.access = access
         self.requests = requests
         self.grants = grants
         self.messages = messages
         self.notifications = notifications
+        self.credentials = credentials
 
     def pending_agent_access(self, workspace, room, agents, person):
         if not agents or not person:
@@ -149,9 +155,9 @@ class AgentConsent:
         request = self.requests.create(wid, ConsentDraft(
             room.name, member.agent_name, query.scope, owner, person, f"Share {name} with {label}", details,
         ))
-        card = self._card(workspace, request, person, label, request_text(request))
+        card = self._card(workspace, request, person, label, request_text(request), sender_email=person)
         self.requests.request_card(request, card.id)
-        if self.messages.stage(workspace, card, allow_refusal=True):
+        if stage_sharing_message(self.credentials, self.messages, workspace, card, allow_refusal=True):
             self._commit()
         self.notifications.notify(wid, NotificationDraft(
             "system:approval", request.action, f"{label} requested access to {name}.",
@@ -181,14 +187,17 @@ class AgentConsent:
             self.grants.grant(wid, scope, room, member.agent_name, person, owner, f"Approved sharing request {request.id}")
         card = self._card(workspace, request, actor.id, actor.label, resolution_text(request, actor.label))
         self.requests.decision_card(request, card.id)
-        if self.messages.stage(workspace, card, allow_refusal=True):
+        if stage_sharing_message(self.credentials, self.messages, workspace, card, allow_refusal=True):
             self._commit()
 
-    def _card(self, workspace, request, person, label, content):
+    def _card(self, workspace, request, person, label, content, *, sender_email=None):
+        payload = {"content": content, "message_type": "approval", "sender_type": "human",
+                   "sender_name": label, "approval": serialize(request)}
+        if sender_email is not None:
+            payload["sender_email"] = sender_email
         return self.messages.prepare(workspace, ApprovalPostDraft(
             f"human:{person}", f"channel/{request.channel_name}", "channel",
-            {"content": content, "message_type": "approval", "sender_type": "human", "sender_name": label,
-             "sender_email": person, "approval": serialize(request)},
+            payload,
             {"approval_id": request.id, "target_agents": ["__no_response__"]},
         ))
 

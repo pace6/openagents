@@ -3,11 +3,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.business.approval_cards import STATUS_PENDING
+from app.business.access import DecisionActor, ScopedMessageCredential, SharedMessageCredential, authorized_message
+from app.business.agent_consent import AgentConsent, ConsentScope
+from app.business.approval_cards import STATUS_APPROVED, STATUS_PENDING, STATUS_REJECTED
 from app.business.conversations import Message
-from app.business.room_approval import RequestReviewer
+from app.business.room_approval import THREAD_KIND, RequestReviewer
 from app.business.sharing import (
-    RoomRequestAccess, StartRefused, StarterAccess, agent_service_right, directory_hidden_agents, stage_held_work,
+    GuestLinkFacts, HeldWork, RoomRequestAccess, SharingDecisionRefused, StartRefused, StarterAccess,
+    agent_service_right, directory_hidden_agents, stage_held_work,
 )
 
 
@@ -35,6 +38,12 @@ class RoomFacts:
         self.issuer = None
         self.issue_mode = None
         self.setting = SimpleNamespace(enabled=False, mode="approval")
+        self.agent_attached = True
+        self.guest_live = False
+        self.guest_turns = False
+        self.scoped_turns = False
+        self.listed = False
+        self.link = None
 
     def is_guest(self, email):
         return email.endswith("@guest.invalid")
@@ -54,7 +63,22 @@ class RoomFacts:
         return self.persons
 
     def has_agent(self, room, agent):
-        return True
+        return self.agent_attached
+
+    def guest_owner_can_connect(self, room, agent):
+        return self.guest_live
+
+    def supports_guest_turns(self, agent):
+        return self.guest_turns
+
+    def supports_scoped_turns(self, agent):
+        return self.scoped_turns
+
+    def session_link(self, email):
+        return self.link
+
+    def lists_agent(self, room, agent):
+        return self.listed
 
     def room_grants(self, room, agent, email):
         self.calls.append("room_grants")
@@ -82,6 +106,50 @@ def test_room_request_precedence(direct, issuer, issue, expected, calls):
 
     assert reads.room_request_access("workspace", Room(), Agent(), "caller@example.test") == expected
     assert facts.calls == calls
+
+
+def test_unattached_agent_skips_room_grants_and_settings_but_keeps_issue_check():
+    facts = RoomFacts()
+    facts.issuer = "human:owner@example.test"
+    facts.setting.enabled = True
+    facts.agent_attached = False
+    reads = RoomRequestAccess(facts, facts, facts)
+
+    assert reads.room_request_access("workspace", Room(), Agent(), "caller@example.test") == "no"
+    assert facts.calls == ["explicit", "participants", "issue"]
+    facts.issue_mode = "approval"
+    assert reads.room_request_access("workspace", Room(), Agent(), "caller@example.test") == "approval"
+
+
+def test_guest_owned_agent_requires_live_connection_and_both_capabilities_for_other_callers():
+    facts = RoomFacts()
+    reads = RoomRequestAccess(facts, facts, facts)
+    owner = "guest-owner@guest.invalid"
+    agent = Agent(owner_email=owner)
+    room = Room()
+    assert reads.room_request_access("workspace", room, agent, owner) == "no"
+    facts.guest_live = True
+    assert reads.room_request_access("workspace", room, agent, owner) == "yes"
+    facts.guest_turns = True
+    assert reads.room_request_access("workspace", room, agent, "caller@example.test") == "no"
+    facts.scoped_turns = True
+    assert reads.room_request_access("workspace", room, agent, "caller@example.test") == "yes"
+    assert facts.calls == []
+
+
+def test_guest_requester_needs_live_link_with_turns_and_a_listed_agent():
+    facts = RoomFacts()
+    reads = RoomRequestAccess(facts, facts, facts)
+    requester = "guest-caller@guest.invalid"
+    room, agent = Room(), Agent()
+    assert reads.room_request_access("workspace", room, agent, requester) == "no"
+    facts.link = GuestLinkFacts("workspace", room.name, False, True, None, "require")
+    facts.guest_turns = True
+    assert reads.room_request_access("workspace", room, agent, requester) == "no"
+    facts.listed = True
+    assert reads.room_request_access("workspace", room, agent, requester) == "yes"
+    assert reads.room_request_access("other", room, agent, requester) == "no"
+    assert facts.calls == []
 
 
 def test_existing_room_removal_and_legacy_mode_do_not_enable_direct_start():
@@ -195,3 +263,146 @@ async def test_held_work_stages_the_card_task_and_notice_and_removes_only_held_r
     assert calls[-1][1].action_ref == "request"
     assert task.status == "need_input"
     assert message.metadata["target_agents"] == ["allowed"]
+
+
+class DecisionMemory(RoomFacts):
+    def __init__(self):
+        super().__init__()
+        self.agent_row = Agent()
+        self.room_row = Room()
+        self.task = SimpleNamespace(status="need_input")
+        self.saved_grants = []
+        self.saved_messages = []
+        self.commits = 0
+        self.flushed = False
+
+    def room(self, workspace, name):
+        return self.room_row if name == self.room_row.name else None
+
+    def agent(self, workspace, name):
+        return self.agent_row if name == self.agent_row.agent_name else None
+
+    def lock_agent(self, workspace, name):
+        return self.agent(workspace, name)
+
+    def release_people(self, room, issue_request):
+        return self.persons
+
+    def attached(self, room, agent):
+        return self.agent_attached
+
+    def member(self, workspace, person):
+        return person in self.persons
+
+    def room_request_access(self, workspace, room, agent, person):
+        return self.setting.mode or "no"
+
+    def grant(self, workspace, scope, room, agent, person, owner, note):
+        self.saved_grants.append((scope, agent, person, owner))
+
+    def prepare(self, workspace, draft):
+        return Message("decision", workspace.id, "workspace.message.posted", draft.source, draft.target,
+                       1, draft.payload, draft.metadata, draft.visibility)
+
+    def message_credential(self, workspace):
+        return SharedMessageCredential()
+
+    async def stage(self, workspace, message, *, approved_agent=None, allow_refusal=False):
+        self.saved_messages.append((message, approved_agent))
+        return True
+
+    def decision_card(self, request, message_id):
+        request.resolution_event_id = message_id
+
+    def linked_task(self, workspace, room):
+        return self.task
+
+    def resume(self, task):
+        task.status = "in_progress"
+
+    def update(self, request, values):
+        request.__dict__.update(values)
+
+    def flush(self):
+        self.flushed = True
+
+    def write(self):
+        assert self.saved_messages
+
+    def commit(self):
+        self.commits += 1
+
+
+def decision_record(kind, status):
+    return SimpleNamespace(
+        id="request", channel_name="general", requested_by="reviewer", kind=kind, action="Review the report",
+        details=None, risk=None, required_role="any", assignee_email="owner@example.test",
+        policy_requirements={"share_requester": "caller@example.test", "agent_owner": "owner@example.test",
+                             "service_trigger": {"source": "human:caller@example.test", "target": "channel/general",
+                                                 "payload": {"sender_email": "caller@example.test", "content": "Review it"}}},
+        status=status, resolved_by="owner@example.test", resolved_by_role=None, resolved_at=None, note=None,
+        request_event_id="card", resolution_event_id=None, expires_at=None, created_at=None,
+    )
+
+
+@pytest.mark.parametrize("status", [STATUS_APPROVED, STATUS_REJECTED])
+def test_consent_decision_stages_the_result_and_only_approval_stages_a_grant(status):
+    memory = DecisionMemory()
+    memory.agent_attached = True
+    operations = AgentConsent(memory, memory, memory, memory, memory, memory, memory)
+    record = decision_record(ConsentScope.ROOM, status)
+    operations.stage_consent_decision(SimpleNamespace(id="workspace"), record,
+                                      DecisionActor("owner@example.test", "Owner", "member"))
+
+    expected = [(ConsentScope.ROOM, "reviewer", "caller@example.test", "owner@example.test")]
+    assert memory.saved_grants == (expected if status == STATUS_APPROVED else [])
+    message, approved_agent = memory.saved_messages[0]
+    assert (record.resolution_event_id, memory.commits, approved_agent) == (message.id, 1, None)
+    assert "sender_email" not in message.payload
+    assert message.payload["approval"]["status"] == status
+
+
+@pytest.mark.parametrize("status,attached,mode,refused", [
+    (STATUS_APPROVED, True, "approval", False),
+    (STATUS_APPROVED, False, "approval", True),
+    (STATUS_APPROVED, True, "no", True),
+    (STATUS_REJECTED, False, "no", False),
+])
+def test_held_decision_rechecks_current_attachment_and_right_before_releasing(status, attached, mode, refused):
+    memory = DecisionMemory()
+    memory.agent_attached = attached
+    memory.setting.mode = mode
+    operations = HeldWork(memory, memory, memory, memory, memory)
+    record = decision_record(THREAD_KIND, status)
+    workspace = SimpleNamespace(id="workspace")
+
+    if refused:
+        with pytest.raises(SharingDecisionRefused, match="Agent sharing changed") as exc:
+            operations.stage_held_decision(workspace, record, "Owner")
+        assert exc.value.status == 403
+        assert record.resolution_event_id is None
+        assert memory.saved_messages == []
+        assert not memory.flushed
+        assert memory.task.status == "need_input"
+        return
+
+    operations.stage_held_decision(workspace, record, "Owner")
+    approved = status == STATUS_APPROVED
+    (post, target), = memory.saved_messages
+    assert record.resolution_event_id == post.id and memory.flushed
+    assert post.metadata["target_agents"] == (["reviewer"] if approved else ["__no_response__"])
+    assert target == ("reviewer" if approved else None)
+    assert memory.task.status == ("in_progress" if approved else "need_input")
+
+
+def test_scoped_message_credential_only_allows_own_room_and_strips_borrowed_identity():
+    message = Message("event", "workspace", "workspace.message.posted", "openagents:guest", "channel/general", 1,
+                      {"content": "Reply", "sender_email": "someone@example.test"},
+                      {"target_agents": ["another"], "agent_mode": "answer"}, "channel")
+    assert authorized_message(message, None) is None
+    assert authorized_message(message, ScopedMessageCredential("other", "general")) is None
+    assert authorized_message(message, ScopedMessageCredential("guest", "other")) is None
+    assert authorized_message(message, SharedMessageCredential()) is message
+    allowed = authorized_message(message, ScopedMessageCredential("guest", "general"))
+    assert allowed.payload == {"content": "Reply"}
+    assert allowed.metadata == {"target_agents": ["__no_response__"], "agent_mode": "answer"}

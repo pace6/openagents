@@ -7,7 +7,9 @@ from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from typing import Protocol, TypedDict
 
-from app.business.access import ApprovalCaller, DecisionActor, LockedDecisionAccess, WorkspaceCredentials
+from app.business.access import (
+    ApprovalCaller, DecisionActor, LockedDecisionAccess, SharedEventAccess, WorkspaceCredentials, authorized_message,
+)
 from app.business.approval_cards import (
     STATUS_APPROVED, STATUS_EXPIRED, STATUS_PENDING, STATUS_REJECTED, kind_class, notification_copy,
     request_text, resolution_text, serialize,
@@ -166,13 +168,12 @@ class SavedPolicy(Protocol):
     rules: list
 
 
-class ApprovalAccess(Protocol):
+class ApprovalAccess(SharedEventAccess, Protocol):
     def agent_owner(self, workspace: str, agent: str) -> str | None: ...
     def owners(self, workspace: str) -> dict[str, str | None]: ...
     def reviewers(self, workspace: str) -> Sequence[tuple[str, str]]: ...
     def reviewer_role(self, workspace: str, email: str | None) -> str | None: ...
     def policy_editor(self, caller: WorkspaceCredentials) -> str: ...
-    def event_write_allowed(self, workspace: ApprovalWorkspace, message: Message) -> Message | None: ...
 
 
 class ApprovalApplicability(Protocol):
@@ -545,7 +546,7 @@ class ApprovalOperations:
 
     def _post(self, workspace, message, *, pinned=None):
         async def stage():
-            allowed = self.access.event_write_allowed(workspace, message)
+            allowed = authorized_message(message, self.access.message_credential(workspace))
             if allowed is None:
                 self.messages.refused(workspace)
                 if pinned:

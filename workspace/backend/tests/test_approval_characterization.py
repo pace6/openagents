@@ -940,6 +940,7 @@ def test_service_grant_controls_service_listing_without_revealing_backing_agent(
     service = saved(client.post(path, headers=owner, json={
         "agent_name": "agent-alpha", "name": "Review reports", "instructions": "Check the sources",
     }))
+    assert service["can_manage"] is True and service["instructions"] == "Check the sources"
     assert saved(client.get(path, headers=requester)) == []
     grant = saved(client.post("/v1/grants", headers=owner, json={
         "network": ws_id, "resource_kind": "service", "resource_id": service["id"],
@@ -947,12 +948,58 @@ def test_service_grant_controls_service_listing_without_revealing_backing_agent(
     }))
     visible, = saved(client.get(path, headers=requester))
     assert visible["id"] == service["id"]
+    assert visible["can_manage"] is False
     assert "instructions" not in visible
     directory = saved(client.get(route(workspace, "agents/directory"), headers=requester))["agents"]
     assert "agent-alpha" not in {agent["agent_name"] for agent in directory}
 
     assert client.delete(route(workspace, f"grants/{grant['id']}"), headers=owner).status_code == 200
     assert saved(client.get(path, headers=requester)) == []
+    with Session(db.get_bind()) as reader:
+        assert reader.get(ResourceGrant, grant["id"]).revoked_at is not None
+
+
+@pytest.mark.parametrize("kind", ["agent", "service"])
+def test_grant_manager_refusal_precedes_grantee_validation_and_deleted_resource_requires_admin(
+    client, db, workspace, sign_in, kind,
+):
+    from app.models import AgentService
+
+    owner = sign_in(workspace, "agent-owner")
+    member = sign_in(workspace, "requester")
+    admin = sign_in(workspace, "other-admin", "admin")
+    ws_id = workspace["id"]
+    channel = room(db, workspace, "grant-authority")
+    attach_private_agent(db, workspace, channel)
+    resource_id = "agent-alpha"
+    if kind == "service":
+        resource_id = saved(client.post(route(workspace, "services"), headers=owner, json={
+            "agent_name": "agent-alpha", "name": "Review reports",
+        }))["id"]
+    query = {"network": ws_id, "resource_kind": kind, "resource_id": resource_id}
+    invalid = {**query, "grantee_kind": "other", "grantee_id": "???", "rights": ["invalid"]}
+    manager_error = "Only the owner, an admin, or someone with the share right can manage access"
+    assert_error(client.get("/v1/grants", params=query, headers=member), 403, manager_error)
+    assert_error(client.post("/v1/grants", headers=member, json=invalid), 403, manager_error)
+    assert_error(client.post("/v1/grants", headers=owner, json=invalid), 400,
+                 "grantee_kind must be one of human, agent, group")
+    grant = saved(client.post("/v1/grants", headers=owner, json={
+        **query, "grantee_kind": "human", "grantee_id": "requester@issue.test", "rights": ["read"],
+    }))
+    path = route(workspace, f"grants/{grant['id']}")
+    assert_error(client.delete(path, headers=member), 403, manager_error)
+    with Session(db.get_bind()) as writer:
+        if kind == "agent":
+            writer.get(WorkspaceMember, (ws_id, resource_id)).status = "removed"
+        else:
+            writer.delete(writer.get(AgentService, resource_id))
+        writer.commit()
+    assert_error(client.delete(path, headers=owner), 403, "Only an admin can revoke a grant on a deleted resource")
+    with Session(db.get_bind()) as reader:
+        assert reader.get(ResourceGrant, grant["id"]).revoked_at is None
+    assert saved(client.delete(path, headers=admin)) == {
+        "revoked": True, "id": grant["id"], "already_revoked": False,
+    }
     with Session(db.get_bind()) as reader:
         assert reader.get(ResourceGrant, grant["id"]).revoked_at is not None
 
@@ -1069,6 +1116,35 @@ def test_agent_access_requests_keep_distinct_grant_scopes_and_no_deadline(
     direct = client.post("/v1/agents/agent-alpha/requests", headers=requester,
                          json={"network": ws_id, "content": "Open a direct work room"})
     assert direct.status_code == (403 if thread_only else 200)
+
+
+@pytest.mark.parametrize("thread_only", [False, True], ids=["direct", "thread"])
+@pytest.mark.parametrize("decision, status", [("approve", "approved"), ("reject", "rejected")])
+def test_consent_request_and_decision_card_payloads(
+    client, db, workspace, sign_in, monkeypatch, thread_only, decision, status,
+):
+    from app.config import config
+
+    owner = sign_in(workspace, "agent-owner")
+    requester = sign_in(workspace, "requester")
+    channel = room(db, workspace, "consent-card")
+    attach_private_agent(db, workspace, channel)
+    monkeypatch.setattr(config, "THREAD_AGENT_ACCESS_ENABLED", True)
+    kind = "thread-access-requests" if thread_only else "sharing-requests"
+    request = saved(client.post(f"/v1/channels/{channel}/agents/agent-alpha/{kind}",
+                                headers=requester, json={"network": workspace["id"]}))
+    assert saved(decide(client, workspace, request["id"], owner, decision))["status"] == status
+
+    with Session(db.get_bind()) as reader:
+        approval = reader.get(ApprovalRequest, request["id"])
+        request_event = reader.get(EventRecord, approval.request_event_id)
+        decision_event = reader.get(EventRecord, approval.resolution_event_id)
+        assert request_event.payload["sender_email"] == "requester@issue.test"
+        assert decision_event.source == "human:agent-owner@issue.test"
+        assert set(decision_event.payload) == {"content", "message_type", "sender_type", "sender_name", "approval"}
+        assert decision_event.payload["message_type"] == "approval"
+        assert decision_event.payload["sender_type"] == "human"
+        assert decision_event.payload["approval"]["status"] == status
 
 
 def test_policy_replacement_keeps_actor_and_scope_precedence(client, db, workspace, sign_in):

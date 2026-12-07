@@ -150,7 +150,7 @@ class PostgresApprovalPolicies:
         return replace_approval_policy(_db(), workspace, scope, rules, editor)
 
 
-class PostgresApprovalAccess:
+class PostgresApprovalAccess(PostgresSharedEventAccess):
     def agent_owner(self, workspace, agent):
         return agent_owner_email(_db(), workspace, agent)
 
@@ -173,9 +173,6 @@ class PostgresApprovalAccess:
     def policy_editor(self, caller):
         user = resolve_current_user(_db(), caller.authorization)
         return user.email if user else "token"
-
-    def event_write_allowed(self, workspace, message):
-        return PostgresSharedEventAccess(_db()).message_credential(workspace, message)
 
 
 class PostgresApprovalSubjects:

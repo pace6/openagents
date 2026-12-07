@@ -1,6 +1,5 @@
 """Stage Sharing cards and held requests in the owner's existing transaction."""
 
-import asyncio
 import logging
 
 from openagents.core.onm_events import Event
@@ -92,22 +91,23 @@ class PostgresSharingMessages:
     def prepare(self, workspace, draft):
         return prepare_sharing_message(workspace, draft)
 
-    def stage(self, workspace, message, *, approved_agent=None, allow_refusal=False):
+    async def stage(self, workspace, message, *, approved_agent=None, allow_refusal=False):
         try:
-            asyncio.run(self._stage(workspace, message, approved_agent))
+            await self._stage(workspace, message, approved_agent)
         except EventRejected:
             if not allow_refusal:
                 raise
             return False
         return True
 
+    def refused(self, workspace, *, allow_refusal):
+        logger.warning("auth: rejected unauthorized/insufficient-role event for workspace %s", workspace.id)
+        if not allow_refusal:
+            raise EventRejected("auth", "rejected by guard")
+
     async def _stage(self, workspace, message, approved_agent):
         db = _db()
         token = workspace.password_hash
-        message = PostgresSharedEventAccess(db).message_credential(workspace, message)
-        if message is None:
-            logger.warning("auth: rejected unauthorized/insufficient-role event for workspace %s", workspace.id)
-            raise EventRejected("auth", "rejected by guard")
 
         approved = ApprovedTarget(approved_agent) if approved_agent else None
         if message.target.startswith(("human:", "openagents:")):
@@ -138,7 +138,7 @@ async def gate_direct_requests(event, db, workspace, post_card, *, approvals, no
                  for member in request_members(db, workspace, targets) if member.request_approver_email]
     return await stage_held_work(event, workspace, targets, reviewers, post_card, messages=prepare_sharing_message,
                                  tasks=PostgresHeldTasks(db), approvals=approvals, notifications=notifications,
-                                 after_commit=after_commit)
+                                 after_commit=after_commit, direct_access=PostgresSharedEventAccess(db))
 
 
 def room_approval_facts(event, db, workspace, targets, bearer):

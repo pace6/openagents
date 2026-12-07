@@ -25,7 +25,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.boundary.sharing import agent_sharing_operations
-from app.business.agent_sharing import ResourceGrantDraft
+from app.business.agent_sharing import ResourceGrantInput, SharingRefused
 from app.database import get_db
 from app.models import ResourceGrant, SecurityGroup, WorkspaceMember
 from app.response import ResponseCode, json_response, success_response
@@ -217,6 +217,13 @@ def list_grants(
     res, err = _resource_or_err(db, ctx, resource_kind, resource_id)
     if err:
         return err
+    if res.kind in ("agent", "service"):
+        with agent_sharing_operations(db, ctx.wid, ctx.viewer) as (sharing, _):
+            try:
+                grants = sharing.resource_grants(ctx.wid, res)
+            except SharingRefused as exc:
+                return json_response(exc.status, str(exc))
+        return success_response({"grants": [serialize_grant(db, ctx.wid, g) for g in grants]})
     err = _manager_or_err(db, ctx, res)
     if err:
         return err
@@ -238,6 +245,18 @@ def add_grant(
     res, err = _resource_or_err(db, ctx, body.resource_kind, body.resource_id)
     if err:
         return err
+    by = ctx.viewer.email or ctx.viewer.label
+    if res.kind in ("agent", "service"):
+        query = ResourceGrantInput(body.grantee_kind, body.grantee_id, body.rights, body.scope,
+                                   body.expires_at, body.budget, body.note)
+        with agent_sharing_operations(db, ctx.wid, ctx.viewer) as (sharing, actor):
+            try:
+                grant, created = sharing.grant_resource(ctx.workspace, actor, res, query, by, _resource_title(res))
+            except SharingRefused as exc:
+                return json_response(exc.status, str(exc))
+        logger.info("grants: %s granted %s on %s/%s to %s:%s", by, grant.rights, res.kind, res.id,
+                    grant.grantee_kind, grant.grantee_id)
+        return success_response({**serialize_grant(db, ctx.wid, grant), "created": created})
     err = _manager_or_err(db, ctx, res)
     if err:
         return err
@@ -261,16 +280,6 @@ def add_grant(
         if budget < 0:
             return json_response(ResponseCode.BAD_REQUEST, "budget must be >= 0")
     note = (body.note or "").strip() or None
-    by = ctx.viewer.email or ctx.viewer.label
-
-    if res.kind in ("agent", "service"):
-        with agent_sharing_operations(db, ctx.wid, ctx.viewer) as (sharing, actor):
-            grant, created = sharing.grant_resource(ctx.wid, actor, ResourceGrantDraft(
-                res.kind, res.id, kind, gid, rights, body.scope, expires_at, budget, by, note,
-            ), _resource_title(res))
-        logger.info("grants: %s granted %s on %s/%s to %s:%s", by, rights, res.kind, res.id, kind, gid)
-        return success_response({**serialize_grant(db, ctx.wid, grant), "created": created})
-
     grant, created = create_grant(
         db, ctx.wid, resource_kind=res.kind, resource_id=res.id, grantee_kind=kind, grantee_id=gid,
         rights=rights, scope=body.scope, expires_at=expires_at, budget=budget, granted_by=by, note=note,
@@ -310,20 +319,23 @@ def delete_grant(
     if g is None:
         return json_response(ResponseCode.NOT_FOUND, "Grant not found")
     res = load_resource(db, ctx.wid, g.resource_kind, g.resource_id)
+    by = ctx.viewer.email or ctx.viewer.label
+    if g.resource_kind in ("agent", "service"):
+        with agent_sharing_operations(db, ctx.wid, ctx.viewer) as (sharing, _):
+            try:
+                already = sharing.revoke_resource_grant(ctx.wid, res, g, ctx.is_admin, by)
+            except SharingRefused as exc:
+                return json_response(exc.status, str(exc))
+        return success_response({"revoked": True, "id": g.id, "already_revoked": already})
     if res is not None:
         err = _manager_or_err(db, ctx, res)
         if err:
             return err
     elif not ctx.is_admin:
         return json_response(ResponseCode.FORBIDDEN, "Only an admin can revoke a grant on a deleted resource")
-    by = ctx.viewer.email or ctx.viewer.label
-    if g.resource_kind in ("agent", "service"):
-        with agent_sharing_operations(db, ctx.wid, ctx.viewer) as (sharing, _):
-            already = sharing.revoke_resource_grant(g, by)
-    else:
-        already = g.revoked_at is not None
-        revoke_grant(db, g, by)
-        db.commit()
+    already = g.revoked_at is not None
+    revoke_grant(db, g, by)
+    db.commit()
     return success_response({"revoked": True, "id": g.id, "already_revoked": already})
 
 

@@ -6,8 +6,8 @@ from datetime import timezone
 
 from fastapi import HTTPException
 
-from app.business.access import WorkspaceCredentials, WorkspaceRequestAccess
-from app.business.routines import CancelRoutine, PersonalRoutineAgent, Routine, RoutineCaller, RoutinePort
+from app.business.access import WorkspaceCredentials
+from app.business.routines import CancelRoutine, PersonalRoutineAgent, Routine, RoutineCaller, RoutinePort, RoutineRequestPort
 from app.business.scheduling import Timer, TimerPort
 from app.response import json_response
 from app.services.workspace_directory import resolve_workspace
@@ -15,10 +15,10 @@ from app.services.workspace_directory import resolve_workspace
 
 _operations: RoutinePort
 _timers: TimerPort
-_request_access: WorkspaceRequestAccess
+_request_access: RoutineRequestPort
 
 
-def bind_routines(operations: RoutinePort, open_scope, request_access: WorkspaceRequestAccess):
+def bind_routines(operations: RoutinePort, open_scope, request_access: RoutineRequestPort):
     global _operations, _open_scope, _request_access
     _operations, _open_scope, _request_access = operations, open_scope, request_access
 
@@ -29,9 +29,7 @@ def bind_timers(timers: TimerPort) -> None:
 
 
 def _caller(workspace, token, authorization) -> RoutineCaller:
-    if workspace is None:
-        return RoutineCaller(None, False)
-    return RoutineCaller(str(workspace.id), _request_access.request_allowed(workspace, WorkspaceCredentials(token, authorization)))
+    return _request_access.authorize_request(workspace, WorkspaceCredentials(token, authorization))
 
 
 @contextmanager

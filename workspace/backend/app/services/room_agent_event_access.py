@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.business.access import scoped_post_fields
 from app.models import Channel, ChannelMember, Node, ThreadGuest, ThreadGuestLink, WorkspaceMember
 from app.services.guest_identity import is_guest_email
 
@@ -59,18 +60,8 @@ def scoped_event_allowed(node: Node, event) -> bool:
     return False
 
 
-SAFE_POST_METADATA = frozenset({"agent_mode", "stop_notice", "status_kind", "model", "todos", "session_id", "client_key"})
-SAFE_POST_PAYLOAD_DROP = ("attachments", "acting_for", "mentions", "target_agents", "sender_email", "requester_email")
-
-
 def sanitize_scoped_post(event) -> None:
     """Make a guest agent's post a plain reply without borrowed identity."""
     if event.type != "workspace.message.posted":
         return
-    meta = {k: v for k, v in (event.metadata or {}).items() if k in SAFE_POST_METADATA}
-    meta["target_agents"] = ["__no_response__"]
-    event.metadata = meta
-    payload = dict(event.payload or {})
-    for key in SAFE_POST_PAYLOAD_DROP:
-        payload.pop(key, None)
-    event.payload = payload
+    event.payload, event.metadata = scoped_post_fields(event.payload, event.metadata)

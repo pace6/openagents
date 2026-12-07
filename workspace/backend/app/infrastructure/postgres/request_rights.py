@@ -5,10 +5,10 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, select
 
 from app.business.issue_discussion import IssueSharingReads
-from app.business.sharing import GuestLinkFacts, RoomRequestAccess
+from app.business.sharing import DiscoverySharingFact, GuestLinkFacts, RoomRequestAccess, SharingProjectionOperations
 from app.infrastructure.postgres.conversations import _scope_state, open_read_scope
 from app.infrastructure.postgres.issue_discussion import PostgresIssueDiscussionStore, PostgresIssueRequestAccess
 from app.infrastructure.postgres.issues import PostgresIssues
@@ -152,65 +152,54 @@ def room_request_access(db, workspace, room, agent, email):
         return operations.room_request_access(str(workspace), room, agent, email)
 
 
-def room_request_access_for_agents(db, workspace, channel, members, email, people):
-    if not members or not email:
-        return {}
-    ordinary = [member for member in members
-                if member.status != "removed" and not is_guest_agent(member) and member.agent_name != "yumi"]
-    batch = None
-    if ordinary and not is_guest_email(email):
+class PostgresSharingProjectionFacts:
+    def __init__(self, db, workspace, issues):
+        self.db = db
+        self.workspace = workspace
+        self.issues = issues
+
+    def is_guest_agent(self, agent):
+        return is_guest_agent(agent)
+
+    def room_batch(self, channel, members, email, people, read_room_sharing):
+        db, workspace = self.db, self.workspace
         principal = Principal("human", email=email, workspace_id=str(workspace))
-        agents = {member.agent_name for member in ordinary}
-        explicit = explicit_agent_access(db, workspace, principal, ordinary)
+        agents = {member.agent_name for member in members}
+        explicit = explicit_agent_access(db, workspace, principal, members)
         thread_grants = defaultdict(list)
         sharing_by_owner = {}
-        if email in people and not channel.service_id:
+        if read_room_sharing:
             for grant in grants_for_pairs(db, workspace, [("human", email)], "thread_agent",
                                           [f"{channel.id}:{name}" for name in agents]):
                 thread_grants[grant.resource_id].append(grant)
             sharing_by_owner = {setting.owner_email: setting for setting in db.scalars(
                 select(ChannelAgentSharing).where(ChannelAgentSharing.channel_id == channel.id)
             )}
-        batch = RoomBatch(people, agents, explicit, thread_grants, sharing_by_owner)
-    guests = PostgresGuestAgentRights(db, workspace)
-    issues = PostgresIssueRequestFacts(db, workspace)
-    return {member.agent_name: RoomRequestAccess(
-        PostgresRoomRequestFacts(db, workspace, batch if batch and member.agent_name in batch.agents else None),
-        guests, issues,
-    ).room_request_access(str(workspace), channel, member, email) for member in members}
+        return PostgresRoomRequestFacts(db, workspace, RoomBatch(people, agents, explicit, thread_grants, sharing_by_owner))
 
+    def discovery_sharing(self):
+        wid = str(self.workspace)
+        rows = self.db.execute(select(
+            WorkspaceMember.agent_name, WorkspaceMember.status, Channel.service_id,
+            ChannelAgentSharing.owner_email == func.lower(WorkspaceMember.owner_email),
+            ChannelAgentSharing.enabled, ChannelAgentSharing.mode,
+        ).join(ChannelMember, ChannelMember.agent_name == WorkspaceMember.agent_name)
+            .join(Channel, Channel.id == ChannelMember.channel_id)
+            .join(ChannelAgentSharing, ChannelAgentSharing.channel_id == Channel.id)
+            .join(ChannelHumanMember, (ChannelHumanMember.channel_id == Channel.id)
+                  & (ChannelHumanMember.user_email == ChannelAgentSharing.owner_email))
+            .where(WorkspaceMember.workspace_id == wid, Channel.workspace_id == wid))
+        return [DiscoverySharingFact(*row) for row in rows]
 
-def shared_agent_names(db, workspace):
-    shared = set(db.execute(select(WorkspaceMember.agent_name)
-        .join(ChannelMember, ChannelMember.agent_name == WorkspaceMember.agent_name)
-        .join(Channel, Channel.id == ChannelMember.channel_id)
-        .join(ChannelAgentSharing, ChannelAgentSharing.channel_id == Channel.id)
-        .join(ChannelHumanMember, ChannelHumanMember.channel_id == Channel.id)
-        .where(WorkspaceMember.workspace_id == str(workspace), Channel.workspace_id == str(workspace),
-               WorkspaceMember.status != "removed", Channel.service_id.is_(None),
-               ChannelAgentSharing.owner_email == func.lower(WorkspaceMember.owner_email),
-               ChannelHumanMember.user_email == ChannelAgentSharing.owner_email,
-               or_(ChannelAgentSharing.enabled.is_(True), ChannelAgentSharing.mode == "approval"))
-    ).scalars().all())
-    shared.update(PostgresIssueRequestFacts(db, workspace).issue_shared_agents())
-    return shared
-
-
-class PostgresSharingProjections:
-    def __init__(self, db, workspace):
-        self.db = db
-        self.workspace = workspace
-
-    def for_room(self, room, agents, requester, people):
-        return room_request_access_for_agents(self.db, self.workspace, room, agents, requester, people)
-
-    def shared_agents(self):
-        return shared_agent_names(self.db, self.workspace)
+    def issue_shared_agents(self):
+        return self.issues.issue_shared_agents()
 
 
 @contextmanager
 def open_sharing_projections(db, workspace):
-    yield PostgresSharingProjections(db, workspace)
+    issues = PostgresIssueRequestFacts(db, workspace)
+    yield SharingProjectionOperations(str(workspace), PostgresSharingProjectionFacts(db, workspace, issues),
+                                      PostgresRoomRequestFacts(db, workspace), PostgresGuestAgentRights(db, workspace), issues)
 
 
 class PostgresStarterFacts:

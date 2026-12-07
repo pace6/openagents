@@ -11,8 +11,8 @@ from app.business.agent_sharing import DirectGrantView, TargetedInvite
 from app.config import config
 from app.infrastructure.postgres.agent_consent import PostgresConsentAccess
 from app.infrastructure.postgres.conversations import _scope_state
-from app.models import ChannelAgentSharing, User, WorkspaceInvite, WorkspaceMember, WorkspaceMembership
-from app.services.access_model import active_grants, create_grant, revoke_grant, revoke_grants
+from app.models import ChannelAgentSharing, SecurityGroup, User, WorkspaceInvite, WorkspaceMember, WorkspaceMembership
+from app.services.access_model import active_grants, can_manage, create_grant, revoke_grant, revoke_grants
 from app.services.personal_assistant import is_yumi
 
 
@@ -24,6 +24,10 @@ def _db():
 
 
 class PostgresSharingMemberships(PostgresConsentAccess):
+    def can_manage_grant(self, workspace, resource):
+        store = _scope_state.get().store
+        return can_manage(store.db, store.authority.principal, resource, workspace)
+
     def agent(self, workspace, name, *, active=True):
         query = select(WorkspaceMember).where(
             WorkspaceMember.workspace_id == workspace, WorkspaceMember.agent_name == name,
@@ -65,6 +69,14 @@ def _labels(db, emails):
 
 
 class PostgresSharingGrants:
+    def group_exists(self, workspace, group):
+        return _db().scalar(select(SecurityGroup.id).where(
+            SecurityGroup.workspace_id == workspace, SecurityGroup.id == group,
+        )) is not None
+
+    def resource_grants(self, workspace, resource):
+        return active_grants(_db(), workspace, resource.kind, resource.id)
+
     def _direct(self, workspace, agent, email=None):
         grantee = ("human", email) if email else None
         return [grant for grant in active_grants(_db(), workspace, "agent", agent, grantee)

@@ -21,6 +21,22 @@ class ServiceAgreement:
 
 class ServiceRecord(StartService, Protocol):
     owner_email: str
+    description: str
+    instructions: str
+    example_requests: list[str]
+    required_inputs: str | None
+    request_approver_email: str | None
+
+
+def service_view(service: ServiceRecord, person: str | None) -> dict:
+    view = {key: getattr(service, key) for key in (
+        "id", "agent_name", "owner_email", "name", "description", "example_requests",
+        "required_inputs", "request_approver_email",
+    )}
+    view["can_manage"] = service.owner_email == person
+    if view["can_manage"]:
+        view["instructions"] = service.instructions
+    return view
 
 
 class ServiceAgreementsStore(Protocol):
@@ -39,10 +55,10 @@ class ServiceAgreementsStore(Protocol):
 
 
 class ServiceAgreementsPort(Protocol):
-    def list_services(self, workspace: str) -> list[ServiceRecord]: ...
+    def list_services(self, workspace: str, person: str | None) -> list[dict]: ...
 
     def agree_service(self, workspace: str, person: str | None, agreement: ServiceAgreement,
-                      key: str | None = None) -> ServiceRecord: ...
+                      key: str | None = None) -> dict: ...
 
 
 class ServiceAgreements:
@@ -50,8 +66,10 @@ class ServiceAgreements:
         self.work = work
         self.services = services
 
-    def list_services(self, workspace):
-        return [service for service in self.services.all_services(workspace) if self.services.service_act(workspace, service)]
+    def list_services(self, workspace, person):
+        services = [service for service in self.services.all_services(workspace)
+                    if self.services.service_act(workspace, service)]
+        return [service_view(service, person) for service in services]
 
     def agree_service(self, workspace, person, agreement, key=None):
         self.work.open()
@@ -77,4 +95,4 @@ class ServiceAgreements:
         except Exception:
             self.work.rollback()
             raise
-        return service
+        return service_view(service, person)

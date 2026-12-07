@@ -6,12 +6,13 @@ from datetime import datetime, timezone
 from sqlalchemy import func, or_, select, update
 
 from app.business.notifications import (
-    BADGE_SIGNAL_KINDS, SIGNAL_KINDS, NotificationAudience, NotificationBadge, NotificationInsert, NotificationQuery,
-    NotificationStager,
+    BADGE_SIGNAL_KINDS, SIGNAL_KINDS, NotificationAudience, NotificationInsert, NotificationOperations,
+    NotificationPort, NotificationQuery, NotificationStager,
 )
 from app.infrastructure.issue_signals import issue_signal_channel
+from app.infrastructure.postgres.access import PostgresWorkspaceAccess
 from app.infrastructure.postgres.approvals import PostgresApprovals
-from app.infrastructure.postgres.conversations import _scope_state, open_read_scope
+from app.infrastructure.postgres.conversations import PostgresUnitOfWork, _scope_state, open_read_scope, schedule_effects
 from app.models import NotificationRecord, Workspace
 from app.services.notify import schedule_push
 from app.services.unread_window import unread_cutoff_ms
@@ -121,9 +122,19 @@ class PostgresNotificationDelivery:
         schedule_push(_scope_state.get().store.db, push, after_commit)
 
 
+def notification_operations(work, notifications, approvals, workspace_access, staging) -> NotificationPort:
+    return NotificationOperations(work, notifications, PostgresNotificationAccess(), approvals, notification_cutoff,
+                                  workspace_access=workspace_access, staging=staging)
+
+
 def badge_for_session(db, email: str) -> int:
+    notifications = PostgresNotifications()
+    operations = notification_operations(
+        PostgresUnitOfWork(schedule_effects), notifications, PostgresApprovals(), PostgresWorkspaceAccess(),
+        NotificationStager(notifications, PostgresNotificationDelivery()),
+    )
     with open_read_scope(db, ""):
-        return NotificationBadge(PostgresNotifications(), PostgresApprovals()).badge(email)
+        return operations.badge(email)
 
 
 def stage_notification_in_session(db, workspace, draft, *, after_commit=None):

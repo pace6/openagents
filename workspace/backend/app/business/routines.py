@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import Protocol
 from uuid import uuid4
 
+from app.business.access import WorkspaceCredentials, WorkspaceRef, WorkspaceRequestAccess
 from app.business.conversations import UnitOfWork
 from app.business.room_names import PERSONAL_ONLY
 from app.business.rooms import RoomDraft, Rooms
@@ -36,6 +37,20 @@ class PersonalRoutineAgent(RoutineRejected):
 class RoutineCaller:
     workspace: str | None
     allowed: bool
+
+
+class RoutineRequestPort(Protocol):
+    def authorize_request(self, workspace: WorkspaceRef | None, credentials: WorkspaceCredentials) -> RoutineCaller: ...
+
+
+class RoutineRequestOperations:
+    def __init__(self, access: WorkspaceRequestAccess):
+        self.access = access
+
+    def authorize_request(self, workspace, credentials):
+        if workspace is None:
+            return RoutineCaller(None, False)
+        return RoutineCaller(str(workspace.id), self.access.request_allowed(workspace, credentials))
 
 
 @dataclass(frozen=True)

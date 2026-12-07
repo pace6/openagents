@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.business.approval_policy import ApprovalRefused, PolicyRule, validate_rules
-from app.business.access import ApprovalCaller, DecisionActor, WorkspaceCredentials
+from app.business.access import ApprovalCaller, DecisionActor, SharedMessageCredential, WorkspaceCredentials
 from app.business.approvals import (
     ActionApproval, ApprovalDecision, ApprovalOperations, DecisionKind, HeldApprovalDraft, SpecialApprovalKind,
 )
@@ -89,10 +89,10 @@ class MemoryApproval:
         assert workspace is self.workspace_row
         return SimpleNamespace(id="message", payload=draft.payload)
 
-    def event_write_allowed(self, workspace, message):
+    def message_credential(self, workspace):
         assert workspace is self.workspace_row
         self.calls.append("event credential")
-        return message if self.accepted else None
+        return SharedMessageCredential() if self.accepted else None
 
     async def stage(self, workspace, message, *, pinned):
         self.calls.append(("stage", pinned, message.payload.get("sender_name")))

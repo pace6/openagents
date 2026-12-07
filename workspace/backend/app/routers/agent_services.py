@@ -45,22 +45,14 @@ def _agree(db, ctx, body, key=None):
             service = services.agree_service(ctx.wid, ctx.viewer.email, ServiceAgreement(**body.model_dump()), key)
         except StartRefused as exc:
             raise HTTPException(exc.status, str(exc)) from exc
-    return success_response(serialize(service, ctx.viewer.email))
-
-
-def serialize(service, email):
-    result = {key: getattr(service, key) for key in ('id','agent_name','owner_email','name','description','example_requests','required_inputs','request_approver_email')}
-    result['can_manage'] = service.owner_email == email
-    if result['can_manage']:
-        result['instructions'] = service.instructions
-    return result
+    return success_response(service)
 
 @router.get("")
 def list_services(network: str, db: Session = Depends(get_db), x_workspace_token: Optional[str] = Header(None), authorization: Optional[str] = Header(None)):
     ctx, err = _load(db, network, x_workspace_token, authorization)
     if err: return err
     with service_agreements(db, ctx.wid, ctx.viewer) as services:
-        return success_response([serialize(service, ctx.viewer.email) for service in services.list_services(ctx.wid)])
+        return success_response(services.list_services(ctx.wid, ctx.viewer.email))
 
 @router.post("")
 def create_service(body: ServiceInput, network: str, db: Session = Depends(get_db), x_workspace_token: Optional[str] = Header(None), authorization: Optional[str] = Header(None)):

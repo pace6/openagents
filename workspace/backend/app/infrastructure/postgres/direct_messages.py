@@ -7,10 +7,10 @@ from sqlalchemy import select
 from openagents.core.onm_events import Event
 from openagents.core.onm_mods import EventRejected
 
-from app.access import verify_workspace_access
 from app.business.approvals import HeldApprovalStaging
 from app.business.conversations import Message
 from app.business.notifications import NotificationStaging
+from app.business.sharing import HeldCardCredentialRefused
 from app.infrastructure.postgres.conversations import _scope_state
 from app.models import User, Workspace, WorkspaceMember
 from app.services.agent_sessions import validate_session
@@ -73,13 +73,12 @@ class PostgresDirectMessageContext:
                       visibility=message.visibility, network=store.workspace_id)
 
         async def append(card):
-            # The server creates this card with the workspace credential.
-            # A room-scoped guest connection can never authorize a DM.
-            if not verify_workspace_access(workspace, workspace.password_hash, None, db=db, min_role="member"):
-                raise EventRejected("auth", "rejected by guard")
             stage_card(Message(card.id, store.workspace_id, card.type, card.source, card.target,
                                card.timestamp, card.payload, card.metadata, card.visibility))
 
-        gated = await gate_direct_requests(event, db, workspace, append, approvals=self.approvals,
-                                           notifications=self.notifications, after_commit=after_commit)
+        try:
+            gated = await gate_direct_requests(event, db, workspace, append, approvals=self.approvals,
+                                               notifications=self.notifications, after_commit=after_commit)
+        except HeldCardCredentialRefused as exc:
+            raise EventRejected("auth", str(exc)) from exc
         return replace(message, metadata=gated.metadata)

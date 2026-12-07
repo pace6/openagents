@@ -81,13 +81,43 @@ TEMPORARY_IMPORTS = {
     ("app.infrastructure.postgres.approvals", "app.services.approval_cards", "linked_task"):
         "Tasks slice: the linked task read before approval parking or restoration.",
     ("app.infrastructure.postgres.approvals", "app.services.approvals", "agent_owner_email"):
-        "Approval/Sharing push 3: the current agent owner fact for requests and approval readback.",
+        "Approval/Sharing push 4: Approval and artifact publication still share the current agent owner lookup.",
+    ("app.infrastructure.postgres.agent_consent", "app.services.approvals", "agent_owner_email"):
+        "Approval/Sharing push 4: consent and artifact publication still share the current agent owner lookup.",
+    ("app.infrastructure.postgres.held_work", "app.services.approval_cards", "linked_task"):
+        "Tasks slice: look up the linked task before parking or releasing held work.",
+    ("app.infrastructure.postgres.agent_sharing", "app.services.access_model", "can_manage"):
+        "Sharing/Workspace push 2: the resource-management fact for grant operations.",
+    ("app.infrastructure.postgres.held_work", "app.services.access_model", "can_use_service"):
+        "Sharing/Workspace push 2: the fresh service act fact before held release.",
+    ("app.infrastructure.postgres.request_rights", "app.services.access_model", "can_use_service"):
+        "Sharing/Workspace push 2: service act for starter authorization and service listings.",
+    ("app.infrastructure.postgres.room_messages", "app.services.access_model", "can_use_service"):
+        "Sharing/Workspace push 2: service act for room message routing.",
+    ("app.infrastructure.postgres.request_rights", "app.services.access_model", "can_start_agent_thread"):
+        "Sharing/Workspace push 2: the explicit-start fact for agent starter authorization.",
+    ("app.routers.events", "app.services.access_model", "can_start_agent_thread"):
+        "Sharing/Workspace push 2: explicit start for raw room creation.",
+    ("app.routers.network", "app.services.access_model", "can_start_agent_thread"):
+        "Sharing/Workspace push 2: explicit start in discovery capabilities.",
+    ("app.infrastructure.postgres.request_rights", "app.services.access_model", "explicit_agent_access"):
+        "Sharing/Workspace push 2: explicit act facts for the bulk room roster.",
+    ("app.infrastructure.postgres.request_rights", "app.services.access_model", "explain"):
+        "Sharing/Workspace push 2: explicit act without room sharing for a single room request.",
+    ("app.infrastructure.postgres.watches", "app.services.access_model", "can_use_agent"):
+        "Sharing/Workspace push 2: the agent act fact used by Watch.",
+    ("app.infrastructure.postgres.issue_discussion", "app.services.access_model", "explain"):
+        "Sharing/Workspace push 2: the explicit agent act fact used by Issues.",
+    ("app.routers.network", "app.services.visibility", "hidden_agent_names"):
+        "Sharing/Workspace push 2: bulk directory visibility in discovery.",
+    ("app.routers.sharing", "app.services.visibility", "hidden_agent_names"):
+        "Sharing/Workspace push 2: bulk visibility in the agent directory.",
+    ("app.routers.workspaces", "app.services.access_model", "hidden_agent_names"):
+        "Sharing/Workspace push 2: bulk visibility in Workspace reads.",
+    ("app.infrastructure.postgres.room_messages", "app.services.visibility", "hidden_agent_names"):
+        "Sharing/Workspace push 2: bulk visibility in room routing.",
     ("app.infrastructure.postgres.access", "app.services.room_agent_event_access", "scoped_node"):
-        "Sharing/Workspace: the scoped connection lookup for an event write.",
-    ("app.infrastructure.postgres.access", "app.services.room_agent_event_access", "scoped_event_allowed"):
-        "Sharing/Workspace: the scoped connection's right to post the event.",
-    ("app.infrastructure.postgres.access", "app.services.room_agent_event_access", "sanitize_scoped_post"):
-        "Sharing/Workspace: the payload and target limits on a scoped post.",
+        "Sharing/Workspace push 2: the scoped connection lookup for an event write.",
     ("app.infrastructure.postgres.notifications", "app.services.visibility", "hidden_channel_names"):
         "Sharing/Workspace push 2: the room visibility fact for the notification inbox.",
     ("app.read_composition", "app.services.public_shares", "resolve_request"):
