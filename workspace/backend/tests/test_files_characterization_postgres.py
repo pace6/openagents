@@ -265,6 +265,42 @@ def test_an_issue_checks_all_its_files_with_the_groups_its_reader_had_at_the_fir
         assert other.query(SecurityGroupMember).filter_by(group_id=group).count() == 0
 
 
+def test_an_issue_checks_sharing_with_the_groups_its_reader_has_when_the_share_is_checked(
+        client, pg, db, workspace, store, sign_in):
+    ben = sign_in(workspace, "ben")
+    fid = add_file(db, workspace, store, "plan.md", "human:mia@issue.test", "private")
+    group = SecurityGroup(workspace_id=workspace["id"], name="Sharers", slug="sharers", kind="custom")
+    db.add(group)
+    db.flush()
+    db.add(SecurityGroupMember(group_id=group.id, principal_kind="human", principal_id="ben@issue.test"))
+    create_grant(db, workspace["id"], resource_kind="file", resource_id=fid, grantee_kind="group",
+                 grantee_id=group.id, rights=["read", "share"], granted_by="mia@issue.test")
+    db.commit()
+    group_id = group.id
+    leave = text("DELETE FROM security_group_members WHERE principal_id = 'ben@issue.test'")
+
+    def read_checked(statement, parameters):
+        return "FROM resource_grants" in statement and fid in str(parameters)
+
+    # Ben leaves the group right after the file's read check. The read stands; the share check
+    # that follows reads his groups again, without the one he left.
+    url = f"/v1/issues?network={workspace['id']}"
+    with after_first(pg, read_checked, leave) as fired:
+        refused = client.post(url, headers=ben, json={"title": "Plan", "file_ids": [fid]})
+    assert fired, "the file's read check ran no grant query"
+    assert (refused.status_code, refused.json()["detail"]) == (403, "You cannot share this attachment with the issue")
+    with Session(pg) as other:
+        assert other.get(FileRecord, fid).visibility == "private"
+
+    # Back in the group, the same request shares it.
+    with pg.begin() as other:
+        other.execute(text("INSERT INTO security_group_members (group_id, principal_kind, principal_id) "
+                           "VALUES (:group, 'human', 'ben@issue.test')"), {"group": group_id})
+    saved(client.post(url, headers=ben, json={"title": "Plan", "file_ids": [fid]}))
+    with Session(pg) as other:
+        assert other.get(FileRecord, fid).visibility == "public"
+
+
 def test_info_poster_and_download_decide_on_the_record_their_first_file_query_found(
         client, pg, db, workspace, store, sign_in):
     mia = sign_in(workspace, "mia") | machine(workspace)

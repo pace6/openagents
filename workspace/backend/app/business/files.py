@@ -362,7 +362,11 @@ class FileContent(Protocol):
 
     async def store(self, workspace_id: str, file_id: str, name: str, data: bytes) -> str:
         """Save new content before a record refers to it: its storage key. ValueError when the
-        store refuses the name."""
+        store refuses the name. The operation waits for the store without holding the event loop."""
+
+    def store_now(self, workspace_id: str, file_id: str, name: str, data: bytes) -> str:
+        """`store`, holding the event loop until the content is saved, so no other request runs
+        between the operation's name check and its record write. ValueError as `store`."""
 
     async def read_key(self, storage_key: str) -> bytes:
         """The content under a storage key. FileNotFoundError when there is none."""
@@ -407,6 +411,10 @@ class FileAccess(Protocol):
 
     def connection(self, credential: str) -> str | None:
         """The unscoped connection a credential names, never the shared Workspace credential."""
+
+    def credential_holds(self, credential, role: str) -> bool:
+        """Whether the request's credential (Boundary's opaque value) holds at least `role` in
+        the Workspace, by the existing Access rule."""
 
 
 # ---------------------------------------------------------------------------
@@ -458,8 +466,9 @@ class FilesPort(Protocol):
 
     def list_trash(self, reader: FileReader) -> list[dict]: ...
 
-    def locate(self, file_id: str, *, trashed: bool = False) -> StoredFile:
-        """The record a file id names in any Workspace, before the caller is known, or FileRejected."""
+    def locate(self, file_id: str, *, trashed: bool = False, movable: bool = False) -> StoredFile:
+        """The record a file id names in any Workspace, before the caller is known, or FileRejected.
+        With `movable`, a folder's `.keep` record is refused as missing."""
 
     def read_file(self, reader: FileReader, file: StoredFile, *, details: bool = False) -> OpenedFile:
         """The located `file` opened for `reader`, or FileRejected; with its metadata when `details`."""
@@ -526,11 +535,14 @@ class FileReads:
         records = self.files.trashed()
         return trash_entries(records if isinstance(reader, MachineReader) else self.access.visible(reader, records))
 
-    def locate(self, file_id, *, trashed=False):
+    def locate(self, file_id, *, trashed=False, movable=False):
         """The caller's credentials are checked against the Workspace of the record
-        found here, and read_file then decides on this same record."""
+        found here, and read_file then decides on this same record. With `movable`, a
+        folder's `.keep` record is not found: it is the folder, not a file to move."""
         file = self.files.by_id(file_id)
         if file is None or file.status not in readable_statuses(trashed):
+            raise FileRejected("missing", "File not found")
+        if movable and basename(file.filename) == KEEP_FILE:
             raise FileRejected("missing", "File not found")
         return file
 

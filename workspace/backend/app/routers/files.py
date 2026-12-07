@@ -27,8 +27,10 @@ from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app.business.file_writes import CONFLICT_MODES, UPLOADER, FileWriter, SingleUpload
-from app.business.files import KEEP_FILE, BrowseQuery, FileQuery, FileRejected, basename as _basename
+from app.business.file_writes import (
+    CONFLICT_MODES, UPLOADER, FileWriter, SentBytes, SentUrl, SingleUpload, folder_rename_changes_nothing,
+)
+from app.business.files import BrowseQuery, FileQuery, FileRejected, basename as _basename
 from app.business.files import normalize_folder_path as _normalize_folder_path
 from app.boundary.files import (
     EventCredential, file_details, file_reader, poster_image, file_reads, file_writes, located_file, rejection_status,
@@ -82,7 +84,8 @@ def _owner_for(viewer, source: Optional[str]) -> Optional[str]:
 def _writer(db, workspace, token, authorization, source=None) -> FileWriter:
     """The caller of a write, and the `source` it names (the agent a machine credential claims,
     the owner of a machine's new record and the event source)."""
-    return FileWriter(file_reader(_viewer_for(db, workspace, token, authorization, source)), source)
+    return FileWriter(file_reader(_viewer_for(db, workspace, token, authorization, source)), source,
+                      (token, authorization))
 
 
 def _refused(exc: FileRejected):
@@ -90,7 +93,9 @@ def _refused(exc: FileRejected):
 
 
 def _events(db, workspace, token) -> EventCredential:
-    return EventCredential(db, workspace, token or workspace.password_hash)
+    """The request's event credential: its own token, else the shared Workspace credential
+    read again for each event."""
+    return EventCredential(db, workspace, token)
 
 # Content types safe to render inline in the workspace origin. Raster images
 # only — NOT image/svg+xml (scriptable) and NOT text/html.
@@ -185,9 +190,10 @@ async def create_folder(
 
     writer = _writer(db, workspace, x_workspace_token, authorization, request.source)
     try:
-        # Keeps the folder even when its separate change record is refused.
+        # Keeps the folder even when its separate change record is refused. The save holds the
+        # event loop, so no other request runs between the name check and the record.
         with file_writes(db, workspace.id) as writes:
-            change = await writes.make_folder(writer, path)
+            change = writes.make_folder(writer, path)
     except FileRejected as exc:
         return _refused(exc)
 
@@ -208,11 +214,11 @@ async def rename_folder(
     new_path = _normalize_folder_path(request.new_path)
     if not path or not new_path:
         return json_response(ResponseCode.BAD_REQUEST, "Invalid folder path")
-    if path == new_path:
-        return success_response({"path": new_path, "updated": 0})
-    # Moving a folder inside itself would orphan every record under it
-    if new_path.startswith(f"{path}/"):
-        return json_response(ResponseCode.BAD_REQUEST, "Cannot move a folder into itself")
+    try:
+        if folder_rename_changes_nothing(path, new_path):
+            return success_response({"path": new_path, "updated": 0})
+    except FileRejected as exc:
+        return _refused(exc)
 
     workspace = _resolve_workspace(db, request.network)
     if not workspace:
@@ -229,7 +235,8 @@ async def rename_folder(
     except FileRejected as exc:
         return _refused(exc)
 
-    _events(db, workspace, x_workspace_token).record([change])
+    if change is not None:
+        _events(db, workspace, x_workspace_token).record([change])
 
     return success_response({"path": new_path, "updated": count})
 
@@ -320,16 +327,16 @@ async def upload_file(
 
     writer = _writer(db, workspace, x_workspace_token, authorization, source)
     result = await _upload(db, workspace, writer, x_workspace_token, SingleUpload(
-        filename, data, content_type, channel_name, dm_with, visibility, uploaded_by, UPLOADER))
+        SentBytes(filename, data, content_type), channel_name, dm_with, visibility, uploaded_by, UPLOADER))
     if isinstance(result, Response):
         return result
     record = result.record
 
     return success_response({
         "id": record.id,
-        "filename": record.filename,
+        "filename": result.filename,
         "content_type": content_type,
-        "size": len(data),
+        "size": result.size,
         "uploaded_by": result.uploaded_by,
         "channel_name": result.room,
         "created_at": record.created_at.isoformat() if record.created_at else None,
@@ -425,7 +432,7 @@ async def upload_file_base64(
 
     writer = _writer(db, workspace, x_workspace_token, authorization, body.source)
     result = await _upload(db, workspace, writer, x_workspace_token, SingleUpload(
-        body.filename, data, body.content_type, body.channel_name, body.dm_with, body.visibility,
+        SentBytes(body.filename, data, body.content_type), body.channel_name, body.dm_with, body.visibility,
         body.source or "human:user", body.source))
     if isinstance(result, Response):
         return result
@@ -438,9 +445,9 @@ async def upload_file_base64(
 
     return success_response({
         "id": record.id,
-        "filename": record.filename,
+        "filename": result.filename,
         "content_type": body.content_type,
-        "size": len(data),
+        "size": result.size,
         "uploaded_by": result.uploaded_by,
         "channel_name": result.room,
         "created_at": record.created_at.isoformat() if record.created_at else None,
@@ -476,8 +483,8 @@ async def upload_file_from_url(
 
     writer = _writer(db, workspace, x_workspace_token, authorization, body.source)
     result = await _upload(db, workspace, writer, x_workspace_token, SingleUpload(
-        body.filename, None, None, body.channel_name, body.dm_with, body.visibility,
-        body.source or "human:user", body.source, url=body.url))
+        SentUrl(body.url, body.filename), body.channel_name, body.dm_with, body.visibility,
+        body.source or "human:user", body.source))
     if isinstance(result, Response):
         return result
     record = result.record
@@ -489,9 +496,9 @@ async def upload_file_from_url(
 
     return success_response({
         "id": record.id,
-        "filename": record.filename,
-        "content_type": record.content_type,
-        "size": record.size,
+        "filename": result.filename,
+        "content_type": result.content_type,
+        "size": result.size,
         "uploaded_by": result.uploaded_by,
         "channel_name": result.room,
         "source_url": body.url,
@@ -989,11 +996,10 @@ async def move_file(
     letter case), and a name nobody else has (409). A viewer cannot.
     """
     try:
-        record = located_file(db, file_id)
+        # A folder's `.keep` record is not a file to move: not found (Files decides).
+        record = located_file(db, file_id, movable=True)
     except FileRejected as exc:
         return _refused(exc)
-    if _basename(record.filename) == KEEP_FILE:
-        return json_response(ResponseCode.NOT_FOUND, "File not found")
     workspace = _resolve_workspace(db, body.network)
     if not workspace or str(workspace.id) != str(record.workspace_id):
         return json_response(ResponseCode.NOT_FOUND, "File not found")
@@ -1001,13 +1007,9 @@ async def move_file(
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
     writer = _writer(db, workspace, x_workspace_token, authorization, body.source)
 
-    def member() -> bool:
-        from app.access import verify_workspace_access
-        return verify_workspace_access(workspace, x_workspace_token, authorization, db, min_role="member")
-
     try:
         with file_writes(db, workspace.id) as writes:
-            moved = writes.move_file(writer, record, body.path, member=member)
+            moved = writes.move_file(writer, record, body.path)
     except FileRejected as exc:
         return _refused(exc)
     if moved.change is not None:

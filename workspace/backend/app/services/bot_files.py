@@ -284,21 +284,25 @@ def upload_answer(uploaded) -> str:
 
 def change_answer(changed) -> str:
     """workspace_manage_files' answer for what Files did (business/file_writes.BotChanged)."""
-    if changed.kind == "folder_made":
-        return f"Made the folder {changed.path}."
-    if changed.kind == "restored":
-        got = changed.entry
-        renamed = f" ({got['renamed_count']} under a new name, theirs being taken)" if got["renamed_count"] else ""
-        names = ", ".join(f["filename"] for f in got["files"][:10]) or "an empty folder"
-        return f"Restored {got['file_count']} files{renamed}: {names}."
-    if changed.kind == "trashed":
-        e = changed.entry
-        what = f"the folder {e['path']} ({e['file_count']} files)" if e["kind"] == "folder" else e["path"]
-        return f"Moved {what} to the trash: trash_id {e['trash_id']} brings it back."
-    if changed.kind == "file_in_place":
-        return f"{changed.previous} is there already."
-    if changed.kind == "file_moved":
-        return f"Moved {changed.previous} to {changed.path}."
-    if changed.kind == "folder_in_place":
-        return f"The folder is {changed.path} already."
-    return f"Moved the folder {changed.previous} to {changed.path} ({changed.count} files and folders with it)."
+    from app.business.file_writes import (
+        EntryRestored, EntryTrashed, FileInPlace, FileMoved, FolderInPlace, FolderMade, FolderMoved,
+    )
+    match changed:
+        case FolderMade(path=path):
+            return f"Made the folder {path}."
+        case EntryRestored(entry=got):
+            renamed = f" ({got['renamed_count']} under a new name, theirs being taken)" if got["renamed_count"] else ""
+            names = ", ".join(f["filename"] for f in got["files"][:10]) or "an empty folder"
+            return f"Restored {got['file_count']} files{renamed}: {names}."
+        case EntryTrashed(entry=e):
+            what = f"the folder {e['path']} ({e['file_count']} files)" if e["kind"] == "folder" else e["path"]
+            return f"Moved {what} to the trash: trash_id {e['trash_id']} brings it back."
+        case FileInPlace(path=path):
+            return f"{path} is there already."
+        case FileMoved(path=path, previous=previous):
+            return f"Moved {previous} to {path}."
+        case FolderInPlace(path=path):
+            return f"The folder is {path} already."
+        case FolderMoved(path=path, previous=previous, count=count):
+            return f"Moved the folder {previous} to {path} ({count} files and folders with it)."
+    raise TypeError(f"Not a bot change: {changed!r}")

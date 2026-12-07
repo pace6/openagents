@@ -116,6 +116,17 @@ def label_of(reader: FileReader) -> str:
     return "machine" if isinstance(reader, MachineReader) else "anonymous"
 
 
+def folder_rename_changes_nothing(path: str, new_path: str) -> bool:
+    """Whether renaming the folder `path` to `new_path` changes nothing (the same path). Refused
+    as "invalid" when `new_path` is inside `path`: the move would orphan every record under it.
+    Both checks need no Workspace, so a request makes them before it resolves one."""
+    if path == new_path:
+        return True
+    if new_path.startswith(f"{path}/"):
+        raise FileRejected("invalid", "Cannot move a folder into itself")
+    return False
+
+
 def _target(record: StoredFile) -> str:
     return f"channel/{record.channel_name}" if record.channel_name else "core"
 
@@ -130,10 +141,12 @@ def _change(kind: FileChangeKind, source: str, payload: dict, target: str = "cor
 
 @dataclass(frozen=True)
 class FileWriter:
-    """The caller of a write: its reader, and the `source` the request names (None when it names none)."""
+    """The caller of a write: its reader, the `source` the request names (None when it names
+    none) and the request's credential, an opaque value only FileAccess.credential_holds reads."""
 
     reader: FileReader
     source: str | None = None
+    credential: object = None
 
     @property
     def label(self) -> str:
@@ -155,35 +168,55 @@ class NewFile:
 
 
 @dataclass(frozen=True)
-class SingleUpload:
-    """One file sent over HTTP: its bytes, or a URL to download them from (`data` None).
+class SentBytes:
+    """An upload's bytes, sent under `name`."""
 
-    `uploader` is the source the upload names. The owner rule reads `owner_source`, or, when
-    it is UPLOADER, the uploader as an assistant note leaves it (the note's bot in a note's room).
-    """
-
-    name: str | None
-    data: bytes | None
+    name: str
+    data: bytes
     content_type: str | None
-    room: str | None
-    dm_with: str | None
-    visibility: str | None
-    uploader: str
-    owner_source: object = None
-    url: str | None = None
+
+
+@dataclass(frozen=True)
+class SentUrl:
+    """A URL to download an upload's bytes from, and the name to give them (else the URL's)."""
+
+    url: str
+    name: str | None = None
 
 
 #: SingleUpload.owner_source: the owner rule reads the uploader an assistant note leaves.
 UPLOADER = object()
 
 
+@dataclass(frozen=True)
+class SingleUpload:
+    """One file sent over HTTP: its bytes, or a URL to download them from.
+
+    `uploader` is the source the upload names. The owner rule reads `owner_source`, or, when
+    it is UPLOADER, the uploader as an assistant note leaves it (the note's bot in a note's room).
+    """
+
+    content: SentBytes | SentUrl
+    room: str | None
+    dm_with: str | None
+    visibility: str | None
+    uploader: str
+    owner_source: object = None
+
+
 @dataclass
 class Uploaded:
+    """A saved upload. `filename`, `content_type` and `size` are the upload's own, as it was
+    saved: a later change to the record does not change them."""
+
     record: StoredFile
     reader: HeldReader
     uploaded_by: str
     room: str | None
     note: object | None
+    filename: str
+    content_type: str | None
+    size: int
 
 
 class IncomingFile(Protocol):
@@ -292,16 +325,57 @@ class BotChange:
     trash_id: str
 
 
-@dataclass
-class BotChanged:
-    """What a bot's change did, for its answer. `kind` names the case the answer reports."""
+@dataclass(frozen=True)
+class FolderMade:
+    path: str
+    changes: list[FileChange]
 
-    kind: str
+
+@dataclass(frozen=True)
+class EntryRestored:
+    entry: dict
+    changes: list[FileChange]
+
+
+@dataclass(frozen=True)
+class EntryTrashed:
+    entry: dict
+    changes: list[FileChange]
+
+
+@dataclass(frozen=True)
+class FileInPlace:
+    """The file is at the new path already: nothing changed."""
+
+    path: str
     changes: list[FileChange] = field(default_factory=list)
-    path: str | None = None
-    previous: str | None = None
-    count: int = 0
-    entry: dict | None = None
+
+
+@dataclass(frozen=True)
+class FileMoved:
+    path: str
+    previous: str
+    changes: list[FileChange]
+
+
+@dataclass(frozen=True)
+class FolderInPlace:
+    """The folder is at the new path already: nothing changed."""
+
+    path: str
+    changes: list[FileChange] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class FolderMoved:
+    path: str
+    previous: str
+    count: int
+    changes: list[FileChange]
+
+
+#: What a bot's change did, for its answer: one case per outcome, each with its own facts.
+BotChanged = FolderMade | EntryRestored | EntryTrashed | FileInPlace | FileMoved | FolderInPlace | FolderMoved
 
 
 class NoFileWrites(FileRejected):
@@ -340,6 +414,10 @@ class FileRecords(Files, Protocol):
     def replace_content(self, file: StoredFile, old_key: str, new_key: str, size: int) -> bool:
         """Point the record at new content only while it is active, still holds `old_key` and
         keeps its name: whether it did."""
+
+    def make_public(self, file: StoredFile) -> None:
+        """Stage the file's visibility as public, in the caller's unit of work (Issues' publish
+        of an attached file)."""
 
 
 class FileLinks(Protocol):
@@ -399,13 +477,13 @@ class FileWritesPort(Protocol):
     async def upload_files(self, writer: FileWriter, folder: str | None, incoming: Sequence[IncomingFile],
                            on_conflict: str, room: str | None, visibility: str | None) -> BatchUpload: ...
 
-    async def make_folder(self, writer: FileWriter, path: str) -> FileChange: ...
+    def make_folder(self, writer: FileWriter, path: str) -> FileChange: ...
 
-    def rename_folder(self, writer: FileWriter, path: str, new_path: str) -> tuple[int, FileChange]: ...
+    def rename_folder(self, writer: FileWriter, path: str, new_path: str) -> tuple[int, FileChange | None]: ...
 
     def delete_folder(self, writer: FileWriter, path: str) -> tuple[int, FileChange]: ...
 
-    def move_file(self, writer: FileWriter, file: StoredFile, path: str, *, member: Callable[[], bool]) -> Moved: ...
+    def move_file(self, writer: FileWriter, file: StoredFile, path: str) -> Moved: ...
 
     def trash(self, writer: FileWriter, file_ids: Sequence[str], paths: Sequence[str]) -> tuple: ...
 
@@ -516,8 +594,17 @@ class FileWrites:
         return target, replaced
 
     async def _store(self, file_id: str, name: str, data: bytes) -> str:
+        """Store without holding the event loop: another request may run during the wait."""
         try:
             return await self.content.store(self.files.workspace_id(), file_id, name, data)
+        except ValueError as exc:
+            raise FileRejected("invalid", str(exc)) from exc
+
+    def _store_now(self, file_id: str, name: str, data: bytes) -> str:
+        """Store holding the event loop, so no other request takes the name between the
+        operation's free-name check and its record write."""
+        try:
+            return self.content.store_now(self.files.workspace_id(), file_id, name, data)
         except ValueError as exc:
             raise FileRejected("invalid", str(exc)) from exc
 
@@ -548,12 +635,13 @@ class FileWrites:
             room, uploaded_by, dm_with = None, f"openagents:{note.bot}", f"human:{note.owner}"
         else:
             room, uploaded_by, dm_with = upload.room, upload.uploader, upload.dm_with
-        if upload.data is None:
+        sent = upload.content
+        if isinstance(sent, SentUrl):
             # Preparation: the download is an outside wait before any write.
-            data, content_type, url_name = await self.downloads.fetch(upload.url)
-            name = upload.name or url_name
+            data, content_type, url_name = await self.downloads.fetch(sent.url)
+            name = sent.name or url_name
         else:
-            data, content_type, name = upload.data, upload.content_type, upload.name
+            data, content_type, name = sent.data, sent.content_type, sent.name
         folder = self.placement.folder(reader, room, dm_with)
         if "/" in name:
             filename = name
@@ -568,14 +656,14 @@ class FileWrites:
             "private" if note is not None else default_visibility(reader, room, upload.visibility), room,
         ), flush=False)
         payload = {"file_id": file_id, "filename": filename, "content_type": content_type, "size": len(data)}
-        if upload.data is None:
-            payload["source_url"] = upload.url
+        if isinstance(sent, SentUrl):
+            payload["source_url"] = sent.url
         change = _change(FileChangeKind.UPLOADED, uploaded_by, payload, f"channel/{room}" if room else "core")
         if note is not None:
             await self.notes.commit(note, storage_key)
         elif events.stage(change):
             self._commit()
-        return Uploaded(record, held, uploaded_by, room, note)
+        return Uploaded(record, held, uploaded_by, room, note, filename, content_type, len(data))
 
     async def upload_files(self, writer, folder, incoming, on_conflict, room, visibility):
         """Files into one folder, under their own names, each on its own: a bad one is skipped
@@ -628,19 +716,20 @@ class FileWrites:
 
     # -- folders ----------------------------------------------------------------
 
-    async def _make_folder(self, path: str, source: str, owner: str | None) -> FileChange:
+    def _make_folder(self, path: str, source: str, owner: str | None) -> FileChange:
         if self.files.in_folder(path):
             raise FileRejected("invalid", f'Folder "{path}" already exists')
         file_id = str(uuid.uuid4())
-        storage_key = await self._store(file_id, KEEP_FILE, b"")
+        # No other request may make the same folder between the check above and the add.
+        storage_key = self._store_now(file_id, KEEP_FILE, b"")
         # Folders are shared structure; files carry their own visibility.
         self.files.add(NewFile(file_id, f"{path}/{KEEP_FILE}", "text/plain", 0, storage_key, source, owner,
                                "public", None), flush=False)
         return _change(FileChangeKind.FOLDER_CREATED, source, {"path": path})
 
-    async def make_folder(self, writer, path):
+    def make_folder(self, writer, path):
         """An empty folder: its zero-byte, public `.keep` record. Commits, then Boundary records the event."""
-        change = await self._make_folder(path, writer.label, owner_for(writer.reader, writer.source))
+        change = self._make_folder(path, writer.label, owner_for(writer.reader, writer.source))
         self._commit()
         return change
 
@@ -658,7 +747,10 @@ class FileWrites:
                                      {"path": path, "new_path": new_path, "count": len(records)})
 
     def rename_folder(self, writer, path, new_path):
-        """Rename or move a folder by rewriting its records' path prefix. Commits, then Boundary records."""
+        """Rename or move a folder by rewriting its records' path prefix. Commits, then Boundary
+        records. A rename to the same path changes nothing and commits nothing: (0, None)."""
+        if folder_rename_changes_nothing(path, new_path):
+            return 0, None
         held = self.access.hold(writer.reader)
         moved = self._rename_folder(path, new_path, writer.label, self._readable(held), self._actable(held))
         self._commit()
@@ -699,17 +791,20 @@ class FileWrites:
             "content_type": record.content_type, "size": record.size,
         }, _target(record))
 
-    def move_file(self, writer, file, path, *, member):
+    def move_file(self, writer, file, path):
         """Rename one file or move it into an existing folder (found whatever its letter case).
 
-        An unreadable file is not found; then only a Workspace member may move (`member()`, the
-        request credential's fact, which Boundary answers). A refused move rolls back; a move to
-        where the file is commits nothing. Otherwise it commits, then Boundary records.
+        A folder's `.keep` record is not a file to move: not found. An unreadable file is not
+        found; then only a caller whose credential holds the member role may move. A refused
+        move rolls back; a move to where the file is commits nothing. Otherwise it commits,
+        then Boundary records.
         """
+        if basename(file.filename) == KEEP_FILE:
+            raise FileRejected("missing", "File not found")
         held = self.access.hold(writer.reader)
         if not self.access.readable(held, file):
             raise FileRejected("missing", "File not found")
-        if not member():
+        if not self.access.credential_holds(writer.credential, "member"):
             raise FileRejected("forbidden", "Only workspace members can move files")
         raw = (path or "").strip().lstrip("/")
         folder_part, _, name = raw.rpartition("/")
@@ -1073,7 +1168,8 @@ class FileWrites:
 
         target, _ = self._place(folder, leaf, "rename", self.files.active_names(), None, None)
         file_id = str(uuid.uuid4())
-        storage_key = await self._store(file_id, basename(target), data)
+        # No other request may take the free name between the check above and the add.
+        storage_key = self._store_now(file_id, basename(target), data)
         source = f"openagents:{agent_name}"
         record, change = self._add(file_id, target, data, content_type, storage_key, uploaded_by=source, owner=source,
                                    visibility=visibility, room=channel_name,
@@ -1111,9 +1207,9 @@ class FileWrites:
             existing = self.files.folder_named(path)
             if existing:
                 raise FileRejected("invalid", f'Folder "{existing}" already exists')
-            made = await self._make_folder(path, source, source)
+            made = self._make_folder(path, source, source)
             self._commit()
-            return BotChanged("folder_made", [made], path=path)
+            return FolderMade(path, [made])
 
         if change.action == "restore":
             trash_id = (change.trash_id or "").strip()
@@ -1124,7 +1220,7 @@ class FileWrites:
                 raise FileRejected("missing", "No trash entry with that trash_id that you may see.")
             entries, _, events = self._restore([trash_id], source, None, act)
             self._commit()
-            return BotChanged("restored", events, entry=entries[0])
+            return EntryRestored(entries[0], events)
 
         if change.action not in ("move", "trash"):
             raise FileRejected("invalid", "action is one of create_folder, move, trash, restore.")
@@ -1148,7 +1244,7 @@ class FileWrites:
             else:
                 entries, _, events = self._trash([], [folder], source, None, act)
             self._commit()
-            return BotChanged("trashed", events, entry=entries[0])
+            return EntryTrashed(entries[0], events)
 
         to = (change.to or "").strip()
         if not to.strip("/"):
@@ -1166,9 +1262,9 @@ class FileWrites:
             before = record.filename
             moved = self._move(record, target, source, act)
             if moved is None:
-                return BotChanged("file_in_place", previous=before)
+                return FileInPlace(before)
             self._commit()
-            return BotChanged("file_moved", [moved], path=record.filename, previous=before)
+            return FileMoved(record.filename, before, [moved])
 
         new = normalize_folder_path(to)
         if new is None:
@@ -1176,10 +1272,10 @@ class FileWrites:
         parent = self._destination(dirname(new), change.create_folder)
         new = f"{parent}/{basename(new)}" if parent else basename(new)
         if new == folder:
-            return BotChanged("folder_in_place", path=folder)
+            return FolderInPlace(folder)
         count, renamed = self._rename_folder(folder, new, source, None, act)
         self._commit()
-        return BotChanged("folder_moved", [renamed], path=new, previous=folder, count=count)
+        return FolderMoved(new, folder, count, [renamed])
 
     def _bot_find(self, file_id: str | None, path: str | None) -> StoredFile | None:
         """The active file a file_id or path names, folder markers excluded."""

@@ -1,9 +1,11 @@
 """Named bridges between Files and the modules whose state a file change touches.
 
 - Files to Sharing: a file's public links follow its delete, trash and replace, staged in
-  Files' unit of work. Sharing/Workspace replaces this bridge with its own port.
+  Files' unit of work. A replace points the newest link of the replaced files at the new
+  file and revokes their other links. Sharing/Workspace replaces this bridge with its own port.
 - Room to Files: a renamed room's folder takes the room's new title, staged in Room's unit
-  of work, and never stops the rename.
+  of work. The bridge swallows an exception the follow raises; a failed write still leaves
+  the transaction unusable, so the rename then fails with it.
 """
 
 import logging
@@ -73,5 +75,6 @@ def follow_room_folder(db, workspace_id: str, room: str) -> None:
             record.filename = f"{new}/{record.filename[len(now) + 1:]}"
         db.flush()
     except Exception:
-        # A folder's name never stops a room from being renamed.
+        # Logged and swallowed; a failed write has already made the transaction unusable,
+        # so the rename's commit fails with it (test_files_characterization_cross pins a 500).
         logger.exception("chat_files: could not move the folder of room %s", room)

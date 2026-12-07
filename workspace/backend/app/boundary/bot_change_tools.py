@@ -76,7 +76,8 @@ async def call_file_tool(db, name: str, cfg, fields: dict, args: dict, owner_ema
         return text_result(f"Refused: {exc.message}", error=True)
     workspace = db.get(Workspace, wid)
     if workspace is not None:
-        EventCredential(db, workspace, workspace.password_hash).record(changes)
+        # The shared Workspace credential, read again for each event.
+        EventCredential(db, workspace, None).record(changes)
     return text_result(answer)
 
 

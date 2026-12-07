@@ -40,14 +40,14 @@ def rejection_status(exc: FileRejected) -> int:
     return _STATUS[exc.reason]
 
 
-def located_file(db, file_id: str, *, trashed: bool = False):
+def located_file(db, file_id: str, *, trashed: bool = False, movable: bool = False):
     """The record a file id names, found before the caller is known, or FileRejected.
 
     No Workspace is known yet, so the scope names none; the request keeps the
-    record, and read_file decides on it once the caller is known.
+    record, and read_file or the write decides on it once the caller is known.
     """
     with file_reads(db, None) as files:
-        return files.locate(file_id, trashed=trashed)
+        return files.locate(file_id, trashed=trashed, movable=movable)
 
 
 def file_details(db, workspace_id, reader, file) -> dict:
@@ -70,18 +70,26 @@ def poster_image(db, workspace_id, opened, viewer, credential):
 # ---------------------------------------------------------------------------
 
 class EventCredential:
-    """FileEvents for one request: its event credential decides whether a change's event is staged."""
+    """FileEvents for one request: its event credential decides whether a change's event is staged.
+
+    `token` is the credential the request presented, or None. Without one, each event presents
+    the shared Workspace credential as the Workspace holds it when that event is recorded: a
+    credential rotated after an earlier event's commit is read again.
+    """
 
     def __init__(self, db, workspace, token):
         self.db, self.workspace, self.token = db, workspace, token
 
+    def _token(self):
+        return self.token or self.workspace.password_hash
+
     def stage(self, change) -> bool:
-        return stage_file_change(self.db, self.workspace, change, token=self.token)
+        return stage_file_change(self.db, self.workspace, change, token=self._token())
 
     def record(self, changes) -> None:
         """Record each committed change's event, in order, each in its own commit."""
         for change in changes:
-            record_file_change(self.db, self.workspace, change, token=self.token)
+            record_file_change(self.db, self.workspace, change, token=self._token())
 
 
 def room_folder_follows(db, workspace_id, room: str) -> None:

@@ -8,7 +8,8 @@ from datetime import datetime
 import pytest
 
 from app.business.file_writes import (
-    UPLOADER, BotChange, BotUpload, BotWake, FileWriter, FileWrites, NewFile, NoFileWrites, SingleUpload,
+    UPLOADER, BotChange, BotUpload, BotWake, EntryTrashed, FileInPlace, FileMoved, FileWriter, FileWrites,
+    FolderMoved, NewFile, NoFileWrites, SentBytes, SentUrl, SingleUpload,
 )
 from app.business.files import (
     AgentReader, BotReader, FileRejected, MachineReader, PersonReader, RightFact,
@@ -149,6 +150,14 @@ class MemoryContent:
         self.stored[key] = data
         return key
 
+    def store_now(self, workspace_id, file_id, name, data):
+        self.log.append(("store_now", name))
+        if self.refuse_store:
+            raise ValueError(self.refuse_store)
+        key = f"{workspace_id}/{file_id}/{name}"
+        self.stored[key] = data
+        return key
+
     async def read_key(self, key):
         if key not in self.stored:
             raise FileNotFoundError(key)
@@ -194,6 +203,11 @@ class MemoryAccess:
 
     def person(self, email):
         return PersonReader(email, self.roles.get(email))
+
+    def credential_holds(self, credential, role):
+        # A test credential is the set of roles it holds.
+        self.log.append(("holds", role))
+        return role in (credential or ())
 
 
 class MemoryLinks:
@@ -331,7 +345,16 @@ class Incoming:
 # -- upload_file ------------------------------------------------------------------
 
 def _single(name="a.txt", data=b"abc", room=None, visibility=None, uploader="human:user", owner=UPLOADER, url=None):
-    return SingleUpload(name, data, "text/plain", room, None, visibility, uploader, owner, url=url)
+    sent = SentUrl(url, name) if url is not None else SentBytes(name, data, "text/plain")
+    return SingleUpload(sent, room, None, visibility, uploader, owner)
+
+
+def test_an_upload_keeps_its_own_facts_after_the_record_changes(log):
+    ops, _, _ = writes(log)
+    uploaded = run(ops.upload_file(FileWriter(ALICE), _single(), MemoryEvents(log)))
+    filename = uploaded.record.filename
+    uploaded.record.filename, uploaded.record.size = "Moved/b.txt", 99
+    assert (uploaded.filename, uploaded.content_type, uploaded.size) == (filename, "text/plain", 3)
 
 
 def test_an_upload_commits_only_when_its_event_was_staged(log):
@@ -396,6 +419,8 @@ def test_a_url_upload_downloads_before_it_places_or_stores_and_names_its_source(
     steps = [c[0] for c in log if isinstance(c, tuple) and c[0] in ("fetch", "placement", "store", "add")]
     assert steps == ["fetch", "placement", "store", "add"]
     assert uploaded.record.filename.endswith("/pic.png") and uploaded.record.content_type == "image/png"
+    assert (uploaded.filename, uploaded.content_type, uploaded.size) == \
+        (uploaded.record.filename, "image/png", len(b"downloaded"))
 
 
 def test_a_refused_download_writes_nothing(log):
@@ -465,11 +490,13 @@ def test_a_batch_snapshots_each_record_before_its_commit(log):
 
 def test_a_made_folder_is_a_public_keep_record_and_an_existing_one_is_refused(log):
     ops, records, _ = writes(log, File("k", "Docs/.keep"))
-    change = run(ops.make_folder(FileWriter(ALICE), "New"))
+    change = ops.make_folder(FileWriter(ALICE), "New")
     keep = next(f for f in records.records.values() if f.filename == "New/.keep")
     assert (keep.visibility, keep.size, keep.owner) == ("public", 0, "human:alice@test")
     assert change.type == FileChangeKind.FOLDER_CREATED and commits(log) == 1
-    assert rejected_async(ops.make_folder(FileWriter(ALICE), "Docs")).message == 'Folder "Docs" already exists'
+    # The `.keep` is saved holding the event loop: no other request runs between the check and the add.
+    assert ("store_now", ".keep") in log and not any(isinstance(c, tuple) and c[0] == "store" for c in log)
+    assert rejected(lambda: ops.make_folder(FileWriter(ALICE), "Docs")).message == 'Folder "Docs" already exists'
 
 
 def test_a_folder_rename_refuses_in_order_into_itself_then_unseen_then_not_actable_then_taken(log):
@@ -477,6 +504,8 @@ def test_a_folder_rename_refuses_in_order_into_itself_then_unseen_then_not_actab
     ops, _, _ = writes(log, *files, reads={"alice@test": {"a"}}, acts={"alice@test": {"a"}})
     assert rejected(lambda: ops.rename_folder(FileWriter(ALICE), "Nope", "Nope/In")).message == \
         "Cannot move a folder into itself"
+    assert ops.rename_folder(FileWriter(ALICE), "Nope", "Nope") == (0, None)
+    assert commits(log) == 0 and not any(isinstance(c, tuple) and c[0] == "hold" for c in log)
     assert rejected(lambda: ops.rename_folder(FileWriter(ALICE), "Nope", "X")).reason == "missing"
     refused = rejected(lambda: ops.rename_folder(FileWriter(ALICE), "Docs", "Other"))
     # The private `.keep` does not lock the folder; `b`, unseen, does.
@@ -501,22 +530,28 @@ def test_the_legacy_folder_delete_revokes_every_records_links_and_commits(log):
 
 # -- move_file ------------------------------------------------------------------
 
-def _member(log, answer=True):
-    def member():
-        log.append("member")
-        return answer
-    return member
+MEMBER = {"member"}
 
 
-def test_a_move_checks_readable_then_member_then_the_path(log):
+def _mover(source=None, roles=MEMBER):
+    return FileWriter(ALICE, source, roles)
+
+
+def test_a_move_checks_keep_then_readable_then_member_then_the_path(log):
+    keep = File("k", "Docs/.keep", visibility="public")
+    ops, _, _ = writes(log, keep, acts={"alice@test": {"k"}})
+    refused = rejected(lambda: ops.move_file(_mover(), keep, "b.txt"))
+    assert (refused.reason, refused.message) == ("missing", "File not found") and not log
+
     file = File("f", "a.txt")
     ops, _, _ = writes(log, file)
-    refused = rejected(lambda: ops.move_file(FileWriter(ALICE), file, "b.txt", member=_member(log)))
-    assert refused.reason == "missing" and "member" not in log
+    refused = rejected(lambda: ops.move_file(_mover(), file, "b.txt"))
+    assert refused.reason == "missing" and ("holds", "member") not in log
 
     ops, _, _ = writes(log, file, reads={"alice@test": {"f"}})
-    refused = rejected(lambda: ops.move_file(FileWriter(ALICE), file, "b.txt", member=_member(log, False)))
+    refused = rejected(lambda: ops.move_file(_mover(roles=set()), file, "b.txt"))
     assert (refused.reason, refused.message) == ("forbidden", "Only workspace members can move files")
+    assert ("holds", "member") in log
 
 
 @pytest.mark.parametrize("path, reason, message", [
@@ -529,7 +564,7 @@ def test_a_refused_move_rolls_back(log, path, reason, message):
     file = File("f", "a.txt")
     ops, _, _ = writes(log, file, File("d", "Docs/x.txt"), File("b", "b.txt"),
                        reads={"alice@test": {"f"}}, acts={"alice@test": {"f"}})
-    refused = rejected(lambda: ops.move_file(FileWriter(ALICE), file, path, member=_member(log)))
+    refused = rejected(lambda: ops.move_file(_mover(), file, path))
     assert (refused.reason, refused.message) == (reason, message)
     assert log[-1] == "rollback" and commits(log) == 0 and file.filename == "a.txt"
 
@@ -537,18 +572,18 @@ def test_a_refused_move_rolls_back(log, path, reason, message):
 def test_a_move_into_a_folder_found_whatever_its_case_commits_and_a_move_in_place_commits_nothing(log):
     file = File("f", "a.txt", channel_name="r1")
     ops, _, _ = writes(log, file, File("d", "Docs/x.txt"), reads={"alice@test": {"f"}}, acts={"alice@test": {"f"}})
-    moved = ops.move_file(FileWriter(ALICE, "openagents:x"), file, "docs/b.txt", member=_member(log))
+    moved = ops.move_file(_mover("openagents:x"), file, "docs/b.txt")
     assert (file.filename, moved.previous) == ("Docs/b.txt", "a.txt") and commits(log) == 1
     assert (moved.change.source, moved.change.target) == ("openagents:x", "channel/r1")
     log.clear()
-    assert ops.move_file(FileWriter(ALICE), file, "Docs/b.txt", member=_member(log)).change is None
+    assert ops.move_file(_mover(), file, "Docs/b.txt").change is None
     assert commits(log) == 0
 
 
 def test_a_move_without_the_act_right_is_refused(log):
     file = File("f", "a.txt")
     ops, _, _ = writes(log, file, reads={"alice@test": {"f"}})
-    refused = rejected(lambda: ops.move_file(FileWriter(ALICE), file, "b.txt", member=_member(log)))
+    refused = rejected(lambda: ops.move_file(_mover(), file, "b.txt"))
     assert (refused.reason, refused.message) == ("forbidden", "No access to this file")
 
 
@@ -710,7 +745,34 @@ def test_a_purge_drops_each_content_before_its_one_commit_and_counts_failed_drop
     assert purged.change.payload == {"count": 2}
 
     log.clear()
+    # A purge that finds nothing still commits, and records no event.
     assert run(ops.purge(FileWriter(ALICE), ["t9"])).change is None
+    assert commits(log) == 1
+
+
+def _partly_actable(one_entry):
+    """A readable, actable trashed file and a readable one the caller may not act on, in one
+    trash entry or in two."""
+    return (File("a", "a.txt", visibility="public", status="deleted", trash_id="t1"),
+            File("b", "b.txt", visibility="public", status="deleted", trash_id="t1" if one_entry else "t2"))
+
+
+@pytest.mark.parametrize("one_entry", [True, False])
+def test_a_restore_with_a_record_the_caller_may_not_act_on_restores_nothing(log, one_entry):
+    files = _partly_actable(one_entry)
+    ops, _, _ = writes(log, *files, acts={"alice@test": {"a"}})
+    refused = rejected(lambda: ops.restore(FileWriter(ALICE), ["t1", "t2"]))
+    assert refused.reason == "forbidden" and commits(log) == 0
+    assert all(f.status == "deleted" for f in files) and not any(isinstance(c, tuple) and c[0] == "save" for c in log)
+
+
+@pytest.mark.parametrize("one_entry", [True, False])
+def test_a_purge_with_a_record_the_caller_may_not_act_on_drops_nothing(log, one_entry):
+    files = _partly_actable(one_entry)
+    ops, records, content = writes(log, *files, acts={"alice@test": {"a"}})
+    refused = rejected_async(ops.purge(FileWriter(ALICE), ["t1", "t2"]))
+    assert refused.reason == "forbidden" and commits(log) == 0 and len(records.records) == 2
+    assert not any(isinstance(c, tuple) and c[0] in ("drop", "remove") for c in log)
 
 
 # -- bots -------------------------------------------------------------------------
@@ -769,6 +831,9 @@ def test_a_bots_upload_into_an_assistant_note_is_private_and_records_no_event(lo
     uploaded = run(ops.bot_upload("writer", "alice@test", BotWake("note-1", ""), _upload()))
     assert uploaded.visibility == "private" and uploaded.changes == [] and commits(log) == 0
     assert ("placement", None, "human:bee@test") in log
+    # The note's own commit (UploadNotes.commit) saves it.
+    assert log[-1] == ("note_commit", uploaded.record.storage_key)
+    assert ("store_now", "a.md") in log
 
 
 def _change(action, path="", file_id=None, to="", create=False, trash_id=""):
@@ -796,13 +861,13 @@ def test_a_bots_trash_move_and_folder_move(log):
     files = (File("a", "D/a.txt", visibility="public"), File("k", "E/.keep", visibility="public"))
     ops, _, _ = writes(log, *files, roles={"alice@test": "member"}, acts={"writer": {"a", "k"}})
     in_place = run(ops.bot_change("writer", "alice@test", _change("move", "D/a.txt", to="D/")))
-    assert (in_place.kind, in_place.previous) == ("file_in_place", "D/a.txt") and commits(log) == 0
+    assert in_place == FileInPlace("D/a.txt") and commits(log) == 0
     moved = run(ops.bot_change("writer", "alice@test", _change("move", file_id="a", to="e/")))
-    assert (moved.kind, moved.path, moved.previous) == ("file_moved", "E/a.txt", "D/a.txt")
+    assert isinstance(moved, FileMoved) and (moved.path, moved.previous) == ("E/a.txt", "D/a.txt")
     folder = run(ops.bot_change("writer", "alice@test", _change("move", "E", to="F/G", create=True)))
-    assert (folder.kind, folder.path, folder.count) == ("folder_moved", "F/G", 2)
+    assert isinstance(folder, FolderMoved) and (folder.path, folder.previous, folder.count) == ("F/G", "E", 2)
     trashed = run(ops.bot_change("writer", "alice@test", _change("trash", "F/G")))
-    assert trashed.kind == "trashed" and trashed.entry["kind"] == "folder" and commits(log) == 3
+    assert isinstance(trashed, EntryTrashed) and trashed.entry["kind"] == "folder" and commits(log) == 3
 
 
 @pytest.mark.parametrize("change, message", [

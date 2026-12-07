@@ -266,6 +266,14 @@ class PostgresFileAccess:
         db, _ = _db()
         return db.scalars(select(User.id).where(User.email == email)).one()
 
+    def credential_holds(self, credential, role):
+        """The existing Access rule on the request's (token, authorization), for the Workspace
+        the request resolved (the session keeps that loaded row)."""
+        from app.access import verify_workspace_access
+        db, workspace = _db()
+        token, authorization = credential
+        return verify_workspace_access(db.get(Workspace, workspace), token, authorization, db, min_role=role)
+
     def connection(self, token):
         """The unscoped connection a credential other than the shared Workspace credential names."""
         db, workspace = _db()
