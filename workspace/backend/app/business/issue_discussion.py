@@ -224,7 +224,12 @@ def effective_roster(creator: IssueAuthor, authors: Sequence[IssueAuthor], rooms
 
 def mentioned_issue_agents(text: str, candidates: Sequence[str]) -> list[str]:
     prose = re.sub(r"```[\s\S]*?```|`[^`\n]*`|(?m:^>.*$)", "", text)
-    return [name for name in candidates if re.search(r"(?<![\w@])@" + re.escape(name) + r"(?![\w@-]|\.[\w-])", prose)]
+    positions = []
+    for name in candidates:
+        match = re.search(r"(?<![\w@])@" + re.escape(name) + r"(?![\w@-]|\.[\w-])", prose)
+        if match:
+            positions.append((match.start(), name))
+    return [name for _, name in sorted(positions)]
 
 
 def issue_followers(issue: IssueRecord) -> set[str]:
@@ -432,8 +437,8 @@ class IssueDiscussions(IssueSharingReads):
         if human:
             visible = self._visible_rooms(issue, reader)
             roster = {person["source"] for person in self._roster(issue, visible)}
-            active = sorted(member.agent_name for member in self.discussion.active_agents()
-                            if f"openagents:{member.agent_name}" in roster)
+            active = [member.agent_name for member in self.discussion.active_agents()
+                      if f"openagents:{member.agent_name}" in roster]
             targets = mentioned_issue_agents(draft.content.strip(), active)
             if targets and issue.status == "closed":
                 raise IssueRejected("conflict", "Reopen the issue before asking an agent to work")
@@ -543,7 +548,7 @@ class IssueDiscussions(IssueSharingReads):
 
     def _dispatch_after_comment(self, issue, author, reader, content, files, targets, reply_room, receipt):
         permitted, warning = [], None
-        for name in targets:
+        for name in sorted(targets):
             member = self.issues.agent(name)
             if reader.kind != "machine" and self.request_access(issue, member, author.source.removeprefix("human:")) == "no":
                 owner = member.owner_email if member else None
@@ -556,7 +561,10 @@ class IssueDiscussions(IssueSharingReads):
             return CommentReceipt(receipt, dispatch_error=warning)
 
         try:
-            request = WorkRequest("" if reply_room else issue.title, author, tuple(permitted), content)
+            # A fresh room's generated kickoff names the selected agents in
+            # roster order. A reply starts with the person's own words.
+            recipients = [name for name in targets if name in permitted] if reply_room else permitted
+            request = WorkRequest("" if reply_room else issue.title, author, tuple(recipients), content)
             if reply_room:
                 channel = reply_room.name
                 wake = self._post_work(channel, request, content, self.discussion.ordered_files(files))

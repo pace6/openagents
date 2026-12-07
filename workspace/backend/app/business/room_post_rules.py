@@ -121,7 +121,6 @@ class RoomPostRules:
                           metadata={key: value for key, value in (request.metadata or {}).items()
                                     if key not in PRIVATE_METADATA})
         payload, metadata = message.payload, message.metadata
-        metadata.pop("blocked_agents", None)
         source = message.source
         room_target = isinstance(message.target, RoomAddress)
         person = source.startswith("human:")

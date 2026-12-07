@@ -1,9 +1,14 @@
 """Decisions shared by the Workspace room routes."""
 
 import re
+from collections import defaultdict
 from collections.abc import Collection
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
+
+from markdown_it import MarkdownIt
+from markdown_it.rules_inline.backticks import backtick
+from markdown_it.rules_inline.state_inline import StateInline
 
 from app.business.message_identity import human_sender_email
 
@@ -108,8 +113,57 @@ def explicit_human_mentions(content, known_agents):
     return _known_agent_mentions(_without_code(content), known_agents)
 
 
+def _locate_inline_code(state: StateInline, silent: bool) -> bool:
+    start, count = state.pos, len(state.tokens)
+    matched = backtick(state, silent)
+    if len(state.tokens) > count and state.tokens[-1].type == "code_inline":
+        state.tokens[-1].meta["source_span"] = (start, state.pos)
+    return matched
+
+
+_CODE_MARKDOWN = MarkdownIt("commonmark", {"html": False}).enable("table").enable("strikethrough")
+_CODE_MARKDOWN.inline.ruler.at("backticks", _locate_inline_code)
+
+
+def _inline_without_code(content: str, spans: list[tuple[int, int]]) -> str:
+    chunks, end = [], 0
+    for start, stop in spans:
+        chunks.extend((content[end:start], " "))
+        end = stop
+    chunks.append(content[end:])
+    return "".join(chunks)
+
+
 def _without_code(content: str) -> str:
-    return re.sub(r"```[\s\S]*?```|`[^`]*`", "", content)
+    if not any(marker in content for marker in ("`", "~~~", "    ", "\t")):
+        return content
+
+    # Leave source lines alone unless Markdown renders code there. Table cells
+    # share a line range, so keep the other cells when masking code in one.
+    inline_blocks: dict[tuple[int, int], list[str]] = defaultdict(list)
+    replacements: dict[tuple[int, int], list[str]] = {}
+    for token in _CODE_MARKDOWN.parse(content):
+        if token.map is None:
+            continue
+        start, stop = token.map
+        lines = (start, stop)
+        if token.type in ("fence", "code_block"):
+            replacements[lines] = [" "]
+        elif token.type == "inline":
+            spans = [child.meta["source_span"] for child in token.children or () if child.type == "code_inline"]
+            inline_blocks[lines].append(_inline_without_code(token.content, spans) if spans else token.content)
+            if spans:
+                replacements[lines] = inline_blocks[lines]
+    if not replacements:
+        return content
+
+    source = content.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    prose, end = [], 0
+    for (start, stop), parts in sorted(replacements.items()):
+        prose.extend(source[end:start])
+        prose.append(" ".join(parts))
+        end = stop
+    return "\n".join(prose + source[end:])
 
 
 def _known_agent_mentions(text: str, known_agents: list[str]) -> list[str]:
@@ -244,7 +298,7 @@ def addresses_people_only(event) -> bool:
     people = payload.get("mentioned_humans")
     if isinstance(people, list) and any(isinstance(x, str) and "@" in x for x in people):
         return True
-    content = str(payload.get("content") or "")
+    content = _without_code(str(payload.get("content") or ""))
     return has_all_mention(content) or bool(_PERSON_MENTION_RE.search(content))
 
 
