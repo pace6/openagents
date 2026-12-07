@@ -972,13 +972,35 @@ def test_grant_manager_refusal_precedes_grantee_validation_and_deleted_resource_
     channel = room(db, workspace, "grant-authority")
     attach_private_agent(db, workspace, channel)
     resource_id = "agent-alpha"
+    title = "Alpha reviewer"
+    agent = db.get(WorkspaceMember, (ws_id, resource_id))
+    agent.display_name = title
+    agent.example_requests = ["Check the report"]
+    db.commit()
     if kind == "service":
         resource_id = saved(client.post(route(workspace, "services"), headers=owner, json={
             "agent_name": "agent-alpha", "name": "Review reports",
         }))["id"]
+        title = resource_id
     query = {"network": ws_id, "resource_kind": kind, "resource_id": resource_id}
     invalid = {**query, "grantee_kind": "other", "grantee_id": "???", "rights": ["invalid"]}
     manager_error = "Only the owner, an admin, or someone with the share right can manage access"
+    preview_path = "/v1/grants/preview"
+    invalid_preview = {**query, "grantee_kind": "other", "grantee_id": "???"}
+    assert_error(client.get(preview_path, params={**invalid_preview, "resource_id": "not-here"}, headers=member),
+                 404, f"{kind} not found")
+    assert_error(client.get(preview_path, params=invalid_preview, headers=member), 403, manager_error)
+    assert_error(client.get(preview_path, params=invalid_preview, headers=owner), 400,
+                 "grantee_kind must be one of human, agent, group")
+    items = [{"kind": kind, "id": resource_id, "title": title}]
+    if kind == "agent":
+        items.append({"kind": "example_request", "id": f"{resource_id}#0", "title": "Check the report"})
+    preview = {"resource_kind": kind, "resource_id": resource_id, "title": title, "items": items}
+    assert saved(client.get(preview_path, params={**query, "grantee_kind": "other"}, headers=owner)) == preview
+    grantee = {"grantee_kind": "human", "grantee_id": " REQUESTER@issue.test "}
+    assert saved(client.get(preview_path, params={**query, **grantee}, headers=owner)) == {
+        **preview, "grantee": {"kind": "human", "id": "requester@issue.test", "label": "Requester"},
+    }
     assert_error(client.get("/v1/grants", params=query, headers=member), 403, manager_error)
     assert_error(client.post("/v1/grants", headers=member, json=invalid), 403, manager_error)
     assert_error(client.post("/v1/grants", headers=owner, json=invalid), 400,

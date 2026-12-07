@@ -75,7 +75,7 @@ TEMPORARY_IMPORTS = {
     ("app.infrastructure.postgres.access", "app.access", "approval_decision_actor"):
         "Sharing/Workspace push 2: the role and profile fact after the approval lock.",
     ("app.infrastructure.postgres.access", "app.access", "verify_workspace_access"):
-        "Sharing/Workspace push 2: Workspace access for policy replacement and notification id operations.",
+        "Sharing/Workspace push 2: Workspace facts for policy replacement, notification id operations, Routine requests and shared event staging.",
     ("app.infrastructure.postgres.approvals", "app.access", "resolve_current_user"):
         "Sharing/Workspace push 2: the profile read for the policy editor.",
     ("app.infrastructure.postgres.approvals", "app.services.approval_cards", "linked_task"):
@@ -106,6 +106,20 @@ TEMPORARY_IMPORTS = {
         "Sharing/Workspace push 2: explicit act without room sharing for a single room request.",
     ("app.infrastructure.postgres.watches", "app.services.access_model", "can_use_agent"):
         "Sharing/Workspace push 2: the agent act fact used by Watch.",
+    ("app.routers.network", "app.services.access_model", "agent_usable_by"):
+        "Sharing/Workspace push 2: bulk live act in discovery.",
+    ("app.routers.sharing", "app.services.access_model", "agent_usable_by"):
+        "Sharing/Workspace push 2: bulk live act in the room roster and agent directory.",
+    ("app.routers.agent_profile", "app.services.access_model", "agent_usable_by"):
+        "Sharing/Workspace push 2: bulk live act for the agent profile.",
+    ("app.routers.agent_profile", "app.services.visibility", "can_use_agent"):
+        "Sharing/Workspace push 2: generic agent act for the agent profile.",
+    ("app.routers.sharing", "app.services.visibility", "can_use_agent"):
+        "Sharing/Workspace push 2: generic agent act for pinning an agent.",
+    ("app.infrastructure.postgres.rooms", "app.services.access_model", "can_use_agent"):
+        "Sharing/Workspace push 2: generic agent act for room lifecycle and raw room members.",
+    ("app.services.bot_reactions", "app.services.access_model", "can_use_agent"):
+        "Sharing/Workspace push 2: generic agent act at the bot reaction entry.",
     ("app.infrastructure.postgres.issue_discussion", "app.services.access_model", "explain"):
         "Sharing/Workspace push 2: the explicit agent act fact used by Issues.",
     ("app.routers.network", "app.services.visibility", "hidden_agent_names"):

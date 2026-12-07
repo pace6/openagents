@@ -133,6 +133,9 @@ def test_guest_owned_agent_requires_live_connection_and_both_capabilities_for_ot
     facts.guest_turns = True
     assert reads.room_request_access("workspace", room, agent, "caller@example.test") == "no"
     facts.scoped_turns = True
+    facts.guest_turns = False
+    assert reads.room_request_access("workspace", room, agent, "caller@example.test") == "no"
+    facts.guest_turns = True
     assert reads.room_request_access("workspace", room, agent, "caller@example.test") == "yes"
     assert facts.calls == []
 
@@ -148,6 +151,9 @@ def test_guest_requester_needs_live_link_with_turns_and_a_listed_agent():
     assert reads.room_request_access("workspace", room, agent, requester) == "no"
     facts.listed = True
     assert reads.room_request_access("workspace", room, agent, requester) == "yes"
+    facts.guest_turns = False
+    assert reads.room_request_access("workspace", room, agent, requester) == "no"
+    facts.guest_turns = True
     assert reads.room_request_access("other", room, agent, requester) == "no"
     assert facts.calls == []
 

@@ -274,7 +274,6 @@ class DiscoverySharingFact:
     agent: str
     status: str | None
     service_room: str | None
-    owner_matches: bool | None
     enabled: bool | None
     mode: str | None
 
@@ -316,7 +315,7 @@ class SharingProjectionOperations:
     def shared_agents(self):
         names = {fact.agent for fact in self.facts.discovery_sharing()
                  if fact.status is not None and fact.status != "removed" and fact.service_room is None
-                 and fact.owner_matches and (fact.enabled is True or fact.mode == "approval")}
+                 and (fact.enabled is True or fact.mode == "approval")}
         names.update(self.facts.issue_shared_agents())
         return names
 

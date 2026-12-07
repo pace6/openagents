@@ -348,10 +348,10 @@ def update_my_agent_sharing(
         return err
     with agent_sharing_operations(db, ctx.wid, ctx.viewer) as (sharing, actor):
         try:
-            mode = sharing.set_room_sharing(ctx.wid, actor, channel, body.mode, body.enabled)
+            setting = sharing.set_room_sharing(ctx.wid, actor, channel, body.mode, body.enabled)
         except SharingRefused as exc:
             return json_response(exc.status, str(exc))
-    return success_response({"enabled": mode == "yes", "mode": mode})
+    return success_response({"enabled": setting.enabled, "mode": setting.mode})
 
 
 class AgentSharingRequest(BaseModel):

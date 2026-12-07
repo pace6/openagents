@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from app.database import SessionLocal
 from app.models import (
-    ApprovalRequest, Channel, ChannelHumanMember, ChannelMember, DeviceToken, EventRecord, FileRecord, Issue, IssueThread,
+    ApprovalRequest, Channel, ChannelAgentSharing, ChannelHumanMember, ChannelMember, DeviceToken, EventRecord, FileRecord, Issue, IssueThread,
     KanbanTask, KnowledgeEntry, NotificationRecord, PublicShare, ResourceGrant, User, Workspace, WorkspaceMember,
     WorkspaceMembership,
 )
@@ -73,6 +73,52 @@ def wait_for_lock(engine, blocker, query, request):
                 return
             time.sleep(0.02)
     pytest.fail(f"No request waiting on PostgreSQL backend {blocker}")
+
+
+def test_room_sharing_patch_reads_the_setting_after_commit(client, pg, db, workspace, sign_in):
+    owner = sign_in(workspace, "sharing-owner")
+    email = "sharing-owner@issue.test"
+    channel = room(db, workspace, "sharing-readback", visibility="private", owner=email)
+    channel_id = db.scalar(select(Channel.id).where(Channel.workspace_id == workspace["id"], Channel.name == channel))
+    db.add(ChannelHumanMember(channel_id=channel_id, user_email=email))
+    db.commit()
+    path = f"/v1/channels/{channel}/my-agent-sharing"
+
+    def patch(mode):
+        return client.patch(path, headers=owner, json={"network": workspace["id"], "mode": mode})
+
+    assert saved(patch("no")) == {"enabled": False, "mode": "no"}
+    committed, release = Event(), Event()
+    sharing_key = (channel_id, email)
+
+    def find_first_writer(session, _flush_context):
+        if session.get_bind() is pg and any(
+            isinstance(row, ChannelAgentSharing) and (row.channel_id, row.owner_email) == sharing_key and row.mode == "yes"
+            for row in session.dirty
+        ):
+            session.info["pause_sharing_readback"] = True
+
+    def pause_after_commit(session):
+        if session.info.pop("pause_sharing_readback", False):
+            committed.set()
+            assert release.wait(8), "Timed out waiting for the second sharing PATCH"
+
+    event.listen(Session, "after_flush", find_first_writer)
+    event.listen(Session, "after_commit", pause_after_commit)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            first = executor.submit(patch, "yes")
+            try:
+                assert committed.wait(5), "The first sharing PATCH did not commit"
+                with Session(pg) as reader:
+                    assert reader.get(ChannelAgentSharing, sharing_key).mode == "yes"
+                assert saved(patch("approval")) == {"enabled": False, "mode": "approval"}
+            finally:
+                release.set()
+            assert saved(first.result(timeout=5)) == {"enabled": False, "mode": "approval"}
+    finally:
+        event.remove(Session, "after_commit", pause_after_commit)
+        event.remove(Session, "after_flush", find_first_writer)
 
 
 @pytest.fixture

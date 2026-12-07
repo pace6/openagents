@@ -11,7 +11,9 @@ from app.business.approvals import ApprovalWorkspace
 from app.business.conversations import UnitOfWork
 from app.business.notifications import NotificationDraft, NotificationStaging
 from app.business.room_names import PERSONAL_ONLY
-from app.business.sharing import RequestAgent, RequestRoom, SharingDecisionRefused, SharingMode, agent_owned_by
+from app.business.sharing import (
+    RequestAgent, RequestRoom, SharingDecisionRefused, SharingMode, SharingSetting, agent_owned_by,
+)
 
 
 logger = logging.getLogger("app.routers.sharing")
@@ -66,9 +68,17 @@ class GrantRecord(Protocol):
     revoked_at: datetime | None
 
 
-class GrantResource(Protocol):
+@dataclass(frozen=True)
+class GrantResource:
     kind: str
     id: str
+    owner: str | None
+
+
+@dataclass(frozen=True)
+class RoomSharingView:
+    enabled: bool
+    mode: str
 
 
 @dataclass(frozen=True)
@@ -165,7 +175,7 @@ class SharingMemberships(Protocol):
 
     def people(self, room: RequestRoom) -> Collection[str]: ...
 
-    def set_room_sharing(self, room: RequestRoom, owner: str, mode: SharingMode) -> None: ...
+    def set_room_sharing(self, room: RequestRoom, owner: str, mode: SharingMode) -> SharingSetting: ...
 
     def request_reviewer(self, workspace: str, email: str) -> bool: ...
 
@@ -174,6 +184,8 @@ class SharingMemberships(Protocol):
 
 class SharingGrants(Protocol):
     def group_exists(self, workspace: str, group: str) -> bool: ...
+
+    def grantee_label(self, workspace: str, kind: str, key: str) -> str: ...
 
     def resource_grants(self, workspace: str, resource: GrantResource) -> list[GrantRecord]: ...
 
@@ -211,7 +223,7 @@ class AgentSharingPort(Protocol):
     def revoke_agent(self, workspace: str, actor: SharingActor, agent: str, email: str) -> str | None: ...
 
     def set_room_sharing(self, workspace: str, actor: SharingActor, room: str, mode: SharingMode | None,
-                         enabled: bool | None) -> SharingMode: ...
+                         enabled: bool | None) -> RoomSharingView: ...
 
     def revoke_room_agent(self, workspace: str, actor: SharingActor, room: str, agent: str, email: str) -> None: ...
 
@@ -219,6 +231,9 @@ class AgentSharingPort(Protocol):
                                 email: str, note: str | None) -> AgentInvitation: ...
 
     def resource_grants(self, workspace: str, resource: GrantResource) -> list[GrantRecord]: ...
+
+    def preview_grant(self, workspace: ApprovalWorkspace, resource: GrantResource, title: str,
+                      examples: Sequence[str], grantee_kind: str | None, grantee_id: str | None) -> dict: ...
 
     def grant_resource(self, workspace: ApprovalWorkspace, actor: SharingActor, resource: GrantResource,
                        query: ResourceGrantInput, by: str, title: str) -> tuple[GrantRecord, bool]: ...
@@ -325,12 +340,12 @@ class AgentSharing:
             if mode is None and enabled is None:
                 raise SharingRefused(400, "Choose no, yes, or approval")
             mode = mode or ("yes" if enabled else "no")
-            self.access.set_room_sharing(row, email, mode)
+            setting = self.access.set_room_sharing(row, email, mode)
             self._commit()
         except Exception:
             self.work.rollback()
             raise
-        return mode
+        return RoomSharingView(setting.enabled, setting.mode)
 
     def revoke_room_agent(self, workspace, actor, room, agent, email):
         self.work.open()
@@ -371,6 +386,18 @@ class AgentSharing:
     def resource_grants(self, workspace, resource):
         self._require_grant_manager(workspace, resource)
         return self.grants.resource_grants(workspace, resource)
+
+    def preview_grant(self, workspace, resource, title, examples, grantee_kind, grantee_id):
+        wid = str(workspace.id)
+        self._require_grant_manager(wid, resource)
+        items = [{"kind": resource.kind, "id": resource.id, "title": title}]
+        items.extend({"kind": "example_request", "id": f"{resource.id}#{index}", "title": example}
+                     for index, example in enumerate(examples))
+        result = {"resource_kind": resource.kind, "resource_id": resource.id, "title": title, "items": items}
+        if grantee_kind and grantee_id:
+            kind, key = self._resource_grantee(workspace, grantee_kind, grantee_id)
+            result["grantee"] = {"kind": kind, "id": key, "label": self.grants.grantee_label(wid, kind, key)}
+        return result
 
     def _resource_grantee(self, workspace, kind, key):
         kind = kind.strip().lower()

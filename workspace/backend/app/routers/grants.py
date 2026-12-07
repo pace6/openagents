@@ -25,7 +25,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.boundary.sharing import agent_sharing_operations
-from app.business.agent_sharing import ResourceGrantInput, SharingRefused
+from app.business.agent_sharing import GrantResource, ResourceGrantInput, SharingRefused
 from app.database import get_db
 from app.models import ResourceGrant, SecurityGroup, WorkspaceMember
 from app.response import ResponseCode, json_response, success_response
@@ -103,6 +103,10 @@ def _manager_or_err(db: Session, ctx: _Ctx, res: Resource):
     if not can_manage(db, ctx.viewer, res, ctx.wid):
         return json_response(ResponseCode.FORBIDDEN, "Only the owner, an admin, or someone with the share right can manage access")
     return None
+
+
+def _sharing_resource(res: Resource) -> GrantResource:
+    return GrantResource(res.kind, res.id, res.owner)
 
 
 def _parse_expires(raw: Optional[str]):
@@ -189,6 +193,15 @@ def preview_grant(
     res, err = _resource_or_err(db, ctx, resource_kind, resource_id)
     if err:
         return err
+    if res.kind in ("agent", "service"):
+        examples = (res.obj.example_requests or ()) if res.kind == "agent" else ()
+        with agent_sharing_operations(db, ctx.wid, ctx.viewer) as (sharing, _):
+            try:
+                preview = sharing.preview_grant(ctx.workspace, _sharing_resource(res), _resource_title(res),
+                                                examples, grantee_kind, grantee_id)
+            except SharingRefused as exc:
+                return json_response(exc.status, str(exc))
+        return success_response(preview)
     err = _manager_or_err(db, ctx, res)
     if err:
         return err
@@ -220,7 +233,7 @@ def list_grants(
     if res.kind in ("agent", "service"):
         with agent_sharing_operations(db, ctx.wid, ctx.viewer) as (sharing, _):
             try:
-                grants = sharing.resource_grants(ctx.wid, res)
+                grants = sharing.resource_grants(ctx.wid, _sharing_resource(res))
             except SharingRefused as exc:
                 return json_response(exc.status, str(exc))
         return success_response({"grants": [serialize_grant(db, ctx.wid, g) for g in grants]})
@@ -251,7 +264,8 @@ def add_grant(
                                    body.expires_at, body.budget, body.note)
         with agent_sharing_operations(db, ctx.wid, ctx.viewer) as (sharing, actor):
             try:
-                grant, created = sharing.grant_resource(ctx.workspace, actor, res, query, by, _resource_title(res))
+                grant, created = sharing.grant_resource(ctx.workspace, actor, _sharing_resource(res), query, by,
+                                                        _resource_title(res))
             except SharingRefused as exc:
                 return json_response(exc.status, str(exc))
         logger.info("grants: %s granted %s on %s/%s to %s:%s", by, grant.rights, res.kind, res.id,
@@ -323,7 +337,8 @@ def delete_grant(
     if g.resource_kind in ("agent", "service"):
         with agent_sharing_operations(db, ctx.wid, ctx.viewer) as (sharing, _):
             try:
-                already = sharing.revoke_resource_grant(ctx.wid, res, g, ctx.is_admin, by)
+                resource = _sharing_resource(res) if res is not None else None
+                already = sharing.revoke_resource_grant(ctx.wid, resource, g, ctx.is_admin, by)
             except SharingRefused as exc:
                 return json_response(exc.status, str(exc))
         return success_response({"revoked": True, "id": g.id, "already_revoked": already})

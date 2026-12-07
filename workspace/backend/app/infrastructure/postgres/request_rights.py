@@ -181,11 +181,11 @@ class PostgresSharingProjectionFacts:
         wid = str(self.workspace)
         rows = self.db.execute(select(
             WorkspaceMember.agent_name, WorkspaceMember.status, Channel.service_id,
-            ChannelAgentSharing.owner_email == func.lower(WorkspaceMember.owner_email),
             ChannelAgentSharing.enabled, ChannelAgentSharing.mode,
         ).join(ChannelMember, ChannelMember.agent_name == WorkspaceMember.agent_name)
             .join(Channel, Channel.id == ChannelMember.channel_id)
-            .join(ChannelAgentSharing, ChannelAgentSharing.channel_id == Channel.id)
+            .join(ChannelAgentSharing, (ChannelAgentSharing.channel_id == Channel.id)
+                  & (ChannelAgentSharing.owner_email == func.lower(WorkspaceMember.owner_email)))
             .join(ChannelHumanMember, (ChannelHumanMember.channel_id == Channel.id)
                   & (ChannelHumanMember.user_email == ChannelAgentSharing.owner_email))
             .where(WorkspaceMember.workspace_id == wid, Channel.workspace_id == wid))

@@ -1461,9 +1461,7 @@ def grantee_label(db: Session, workspace_id: str, grantee_kind: str, grantee_id:
 
 
 def grant_preview(db: Session, workspace_id: str, resource: Resource) -> List[dict]:
-    """What becomes accessible with a grant on `resource`: channels → the
-    thread + its files + its tasks; agents → profile + example requests;
-    files/knowledge → the item."""
+    """Preview the resources covered by a legacy grant."""
     wid = str(workspace_id)
     items: List[dict] = []
     if resource.kind == "channel":
@@ -1482,11 +1480,6 @@ def grant_preview(db: Session, workspace_id: str, resource: Resource) -> List[di
             )
         ).all()
         items.extend({"kind": "task", "id": tid, "title": title} for tid, title in tasks)
-    elif resource.kind == "agent":
-        m: WorkspaceMember = resource.obj
-        items.append({"kind": "agent", "id": m.agent_name, "title": m.display_name or f"@{m.agent_name}"})
-        for i, ex in enumerate(m.example_requests or []):
-            items.append({"kind": "example_request", "id": f"{m.agent_name}#{i}", "title": ex})
     elif resource.kind == "file":
         f: FileRecord = resource.obj
         items.append({"kind": "file", "id": f.id, "title": f.filename})
