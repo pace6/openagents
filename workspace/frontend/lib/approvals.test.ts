@@ -97,3 +97,16 @@ it('normalizes flag-only metadata and preserves reviewer restrictions when appro
   expect(canActOnApproval({ ...me('member'), email: 'sam@example.com' }, named, true)).toBe(true);
   expect(canActOnApproval({ ...me('member'), email: 'other@example.com' }, named, true)).toBe(false);
 });
+
+it('offers the inline approval action to an admin on an owner-only request', () => {
+  const approval = approvalFromMetadata({
+    approval: {
+      id: 'owner-only',
+      status: 'pending',
+      required_role: 'any',
+      assignee_email: 'bot-owner@example.com',
+      policy_requirements: { owner_only: true },
+    },
+  })!;
+  expect(canActOnApproval({ ...me('admin'), email: 'another-admin@example.com' }, approval, true)).toBe(true);
+});
