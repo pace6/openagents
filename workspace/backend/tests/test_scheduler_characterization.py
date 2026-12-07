@@ -385,6 +385,10 @@ def test_watch_ignores_attachment_only_posts_and_direct_replies(client, db, work
 def test_sharing_persists_the_persons_kickoff_without_waking_the_watch(
     client, db, workspace, sign_in, delivery,
 ):
+    """The request kickoff always has a human source, which the Watch filter skips.
+
+    The Sharing path's Watch call is pinned by review only.
+    """
     who = sign_in(workspace, "requester")
     room(db, workspace, "origin")
     watch = saved(new_watch(client, workspace, subject_kind="agent", subject="agent-alpha"))["watch"]

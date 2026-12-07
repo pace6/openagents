@@ -195,10 +195,12 @@ def test_timer_commits_with_watch_expiry_or_at_the_end_and_rolls_back_with_a_rej
     before = ("active", "active" if watch_id else None, empty)
     assert state() == before
     snapshots = [before]
+    commits = []
 
     def observe_commit(session):
         if session.get_bind() is pg and not session.in_nested_transaction():
             snapshot = state()
+            commits.append(snapshot)
             if snapshot != snapshots[-1]:
                 snapshots.append(snapshot)
 
@@ -224,6 +226,10 @@ def test_timer_commits_with_watch_expiry_or_at_the_end_and_rolls_back_with_a_rej
     }[expiry]
     assert state() == expected
     assert snapshots == ([before, expected] if expected != before else [before])
+    if expiry == "none":
+        # Approval expiry commits its own session while the timer is pending.
+        # The final due-pass commit makes the timer and its post visible.
+        assert commits == [before, expected]
 
 
 def test_v79_due_trigger_logs_and_raises_after_a_watch_insert_fails(client, db, pg, workspace, delivery, caplog):
@@ -320,24 +326,47 @@ def queue_members(reader, workspace, name):
     )))
 
 
-@pytest.mark.parametrize("fail_save", [False, True])
-def test_reassignment_persists_the_new_agreement_atomically(client, pg, workspace, reassignment, fail_save):
+@pytest.mark.parametrize("outcome", ["sequential", "concurrent", "rejected"])
+def test_reassignment_persists_the_new_agreement_atomically(client, pg, workspace, reassignment, outcome):
     routine_id, edit, context = reassignment
     with Session(pg) as reader:
         old_members = queue_members(reader, workspace, "routines:agent-alpha")
         old_next = reader.get(RoutineRecord, routine_id).next_fires_at
     assert old_members == {"agent-alpha"}
 
-    if fail_save:
+    def queue_run(request):
+        started = datetime.now(timezone.utc)
+        result = request.post(route(workspace, f"routines/{routine_id}/run"), headers=machine(workspace))
+        finished = datetime.now(timezone.utc)
+        assert saved(result) == {"status": "queued"}
+        return started, finished
+
+    if outcome == "rejected":
         with reject_write(pg, "routines", "UPDATE", "NEW.created_by = 'alternate'"):
             response = edit()
         assert response.status_code == 500 and response.text == "Internal Server Error"
+    elif outcome == "concurrent":
+        context.release.clear()
+        run_submitted = Event()
+
+        async def observe_request(scope, receive, send):
+            if scope["type"] == "http":
+                run_submitted.set()
+            await client.app(scope, receive, send)
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            patch = workers.submit(edit)
+            try:
+                assert context.called.wait(5)
+                run = workers.submit(queue_run, TestClient(observe_request))
+                assert run_submitted.wait(5)
+            finally:
+                context.release.set()
+            assert saved(patch.result(timeout=10))["id"] == routine_id
+            queued_not_before, queued_not_after = run.result(timeout=10)
     else:
         assert saved(edit())["id"] == routine_id
-        queued_not_before = datetime.now(timezone.utc)
-        result = client.post(route(workspace, f"routines/{routine_id}/run"), headers=machine(workspace))
-        queued_not_after = datetime.now(timezone.utc)
-        assert saved(result) == {"status": "queued"}
+        queued_not_before, queued_not_after = queue_run(client)
     assert context.called.is_set()
 
     with Session(pg) as reader:
@@ -345,7 +374,7 @@ def test_reassignment_persists_the_new_agreement_atomically(client, pg, workspac
         queue = reader.scalar(select(Channel).where(Channel.workspace_id == workspace["id"],
                                                     Channel.name == "routines:alternate"))
         assert queue_members(reader, workspace, "routines:agent-alpha") == old_members
-        if fail_save:
+        if outcome == "rejected":
             assert queue is None
             assert (row.created_by, row.channel_name, row.message, row.context, row.next_fires_at) == (
                 "agent-alpha", "routines:agent-alpha", "Inspect the queue", "Use the saved instructions.", old_next,
