@@ -327,10 +327,11 @@ async def conversation_targets(event, channel, db, workspace, known_agents, defe
     if sender:
         people.add(sender.lower())
     if not candidates:
+        if blocked_agents:
+            # Preparation has already queued notices for the denied addresses.
+            return []
         from app.services.room_notices import blocked_notice
         for member in members:
-            if member.agent_name in blocked_agents:
-                continue
             if on_blocked is None:
                 blocked_notice(db, workspace, channel, member, message_id=event.id)
             else:

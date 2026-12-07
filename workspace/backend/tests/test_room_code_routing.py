@@ -156,7 +156,7 @@ def test_room_preserves_distinct_denial_notices(client, workspace, thread, ann, 
 @pytest.mark.parametrize(("content", "blocked", "notified"), [
     pytest.param("Please explain", [], ["agent-private", "agent-other-private"], id="no-handle"),
     pytest.param("Please explain `@bots @agent-private`", ["agent-private"],
-                 ["agent-private", "agent-other-private"], id="code-only-denial"),
+                 ["agent-private"], id="code-only-denial"),
 ])
 def test_unaddressed_message_with_no_eligible_room_bot(client, workspace, thread, ann, db, content, blocked, notified):
     thread.response_mode = "proactive"
