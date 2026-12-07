@@ -21,6 +21,13 @@ def test_code_example_does_not_expand_a_named_recipient(client, workspace, threa
     assert message["metadata"]["target_agents"] == ["agent-alpha"]
 
 
+def test_double_backtick_code_alone_does_not_wake_the_named_bot(client, workspace, thread, ann, db):
+    thread.response_mode = "passive"
+    db.commit()
+    message = post_room_message(client, workspace, thread, "Please explain ``@agent-beta``", headers=ann)
+    assert message["metadata"]["target_agents"] == ["__no_response__"]
+
+
 @pytest.mark.parametrize(("footnote", "targets"), [
     pytest.param("`@bots`", ["agent-alpha"], id="group-in-code"),
     pytest.param("`example` then ask @agent-beta", ["agent-alpha", "agent-beta"], id="named-outside-code"),
@@ -176,9 +183,10 @@ def test_unaddressed_message_with_no_eligible_room_bot(client, workspace, thread
 @pytest.mark.parametrize(("source", "kind", "content", "denial", "targets"), [
     ("human:alice", "chat", "@agent-alpha please review", ["agent-alpha"], ["agent-alpha"]),
     ("human:alice", "chat", "@agent-alpha please review", True, ["agent-alpha"]),
+    ("human:alice", "chat", "Please ask @agent-alpha", True, ["agent-alpha"]),
     ("openagents:agent-alpha", "chat", "Later I mentioned @agent-beta", ["agent-beta"], ["__no_response__"]),
     ("human:alice", "status", "Request status", ["agent-alpha"], None),
-], ids=["person-list", "person-boolean", "bot-chat", "non-chat"])
+], ids=["person-list", "person-boolean", "non-leading-person-boolean", "bot-chat", "non-chat"])
 def test_unchecked_denial_metadata_remains_on_the_wire(client, workspace, thread, db, source, kind, content,
                                                        denial, targets):
     thread.visibility = "public"

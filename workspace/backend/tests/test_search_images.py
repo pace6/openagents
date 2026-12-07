@@ -8,10 +8,13 @@ Brave Search and the file download are mocked.
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 from sqlalchemy import select
 
 from app.models import EventRecord, FileRecord
+from tests.characterization_helpers import machine, saved, sign_in  # noqa: F401
 from tests.conftest import TestingSessionLocal
+from tests.test_room_mention_characterization import ann, no_push, thread  # noqa: F401
 
 PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"0" * 100
 
@@ -219,6 +222,39 @@ class TestBase64PostToChannel:
         }, headers={"X-Workspace-Token": workspace["token"]})
         assert resp.status_code == 200, resp.json()
         assert resp.json()["data"]["posted_to_channel"] is True
+
+
+@pytest.mark.parametrize("transport", ["base64", "from-url-named", "from-url-derived"])
+@pytest.mark.parametrize("with_caption", [False, True], ids=["filename", "caption"])
+def test_human_attachment_post_routes_from_caption_or_filename(client, db, workspace, thread, transport, with_caption):
+    thread.visibility = "public"
+    thread.response_mode = "passive"
+    db.commit()
+    filename = "@agent-alpha ask @agent-beta report.md"
+    caption = "@agent-alpha please ask @agent-beta to review" if with_caption else None
+    fields = {"network": workspace["id"], "channel_name": thread.name, "post_to_channel": True, "caption": caption}
+    if transport == "base64":
+        response = client.post("/v1/files/base64", headers=machine(workspace), json={
+            **fields, "filename": filename, "content_base64": "YQ==", "content_type": "text/markdown",
+        })
+    else:
+        url = "https://files.example.test/report.md"
+        if transport == "from-url-named":
+            fields["filename"] = f"@agent-beta reports/{filename}"
+        else:
+            url = f"https://files.example.test/{filename}"
+        with _patch_safe_fetch(_fake_result(content=b"a", content_type="text/markdown", final_url=url)):
+            response = client.post("/v1/files/from_url", headers=machine(workspace), json={**fields, "url": url})
+    data = saved(response)
+    assert data["posted_to_channel"] is True
+    post = db.scalars(select(EventRecord).where(
+        EventRecord.network_id == workspace["id"], EventRecord.target == f"channel/{thread.name}",
+        EventRecord.type == "workspace.message.posted",
+    )).one()
+    assert post.source == "human:user"
+    assert post.payload["content"] == (caption or filename)
+    assert post.payload["attachments"][0]["file_id"] == data["id"]
+    assert post.metadata_["target_agents"] == (["agent-alpha", "agent-beta"] if with_caption else ["agent-alpha"])
 
 
 # ---------------------------------------------------------------------------

@@ -6,6 +6,7 @@ from pydantic_core import PydanticCustomError
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from app.business.room_routing import HumanMentionRule
 from app.database import get_db
 from app.models import Channel
 from app.response import json_response, success_response
@@ -92,7 +93,8 @@ def start_service_request(sid: str, body: RequestInput, network: str, background
     notices = []
     posted = try_stage_message_blocking(Event(type="workspace.message.posted", source=source, target=f"channel/{name}",
         payload={"content": f"@{service.agent_name} {content}", "sender_email": email, "message_type": "chat"},
-        metadata={"sender_email": email}), ctx.workspace, db, token=ctx.workspace.password_hash, notices=notices)
+        metadata={"sender_email": email}), ctx.workspace, db, token=ctx.workspace.password_hash, notices=notices,
+        mention_rule=HumanMentionRule.LEADING_FIRST)
     if posted is None:
         raise HTTPException(502, "Request created but could not be delivered")
     db.commit()

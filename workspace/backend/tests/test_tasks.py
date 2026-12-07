@@ -12,7 +12,7 @@ import pytest
 from sqlalchemy import select
 
 from app.services.message_staging import try_stage_message_blocking
-from app.models import Channel, KanbanTask, Workspace
+from app.models import Channel, EventRecord, KanbanTask, Workspace, WorkspaceMember
 from openagents.core.onm_events import Event
 
 
@@ -189,7 +189,10 @@ class TestFileAttachments:
 
 class TestAssign:
     def test_assign_creates_thread_and_moves_in_progress(self, client, workspace, db):
-        task = _create(client, workspace).json()["data"]
+        db.add(WorkspaceMember(workspace_id=workspace["id"], agent_name="agent-beta", status="online"))
+        db.commit()
+        title = "Review the report from @agent-beta"
+        task = _create(client, workspace, title=title).json()["data"]
         resp = client.post(
             f"/v1/tasks/{task['id']}/assign",
             json={"network": workspace["id"], "agent": "agent-alpha"},
@@ -207,6 +210,12 @@ class TestAssign:
         ).scalar_one_or_none()
         assert channel is not None
         assert channel.master_agent == "agent-alpha"
+        kickoff = db.scalars(select(EventRecord).where(
+            EventRecord.target == f"channel/{channel.name}", EventRecord.type == "workspace.message.posted",
+        )).one()
+        assert kickoff.payload["content"].startswith("@agent-alpha ")
+        assert f"**{title}**" in kickoff.payload["content"]
+        assert kickoff.metadata_["target_agents"] == ["agent-alpha"]
 
     def test_preassign_does_not_run(self, client, workspace, db):
         """Creating a task with an assignee records it but does NOT start work."""

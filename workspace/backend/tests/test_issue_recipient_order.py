@@ -62,6 +62,13 @@ def saved_comment_and_post_ids(db, workspace, issue_id):
     return comments, posts
 
 
+def newly_committed_room_posts(session, workspace, earlier_ids):
+    return session.scalars(select(EventRecord).where(
+        EventRecord.network_id == workspace["id"], EventRecord.type == "workspace.message.posted",
+        EventRecord.target.startswith("channel/"), EventRecord.id.not_in(earlier_ids),
+    )).all()
+
+
 @pytest.mark.parametrize("explicit_reply", [True, False], ids=["reply", "continuation"])
 @pytest.mark.parametrize(("content", "targets"), [
     pytest.param("Please ask @agent-alpha+ops\n\n> See`x`@agent-beta", ["__no_response__"], id="suffix-and-quote"),
@@ -81,12 +88,15 @@ def test_linked_issue_work_uses_room_leading_rule(client, db, workspace, sign_in
     room, reply = link_passive_room(client, db, workspace, iid, member, explicit_reply)
     wake = AsyncMock()
     monkeypatch.setattr(cloud_agent, "invoke_cloud_agents", wake)
+    _, earlier_posts = saved_comment_and_post_ids(db, workspace, iid)
 
     data = saved(comment(client, workspace, iid, member, content, **reply))
     assert data["channel_name"] == room
-    post = db.get(EventRecord, wake.await_args.args[1]["id"])
-    assert post.payload["content"] == content
-    assert post.metadata_["target_agents"] == targets
+    with Session(db.get_bind()) as committed:
+        (post,) = newly_committed_room_posts(committed, workspace, earlier_posts)
+        assert (post.target, post.payload["content"], post.metadata_["target_agents"]) == (
+            f"channel/{room}", content, targets,
+        )
 
 
 @pytest.mark.parametrize("explicit_reply", [True, False], ids=["reply", "continuation"])
@@ -106,6 +116,7 @@ def test_issue_work_keeps_access_warning_and_progress(client, db, workspace, sig
     room, reply = link_passive_room(client, db, workspace, iid, member, explicit_reply)
     wake = AsyncMock()
     monkeypatch.setattr(cloud_agent, "invoke_cloud_agents", wake)
+    _, earlier_posts = saved_comment_and_post_ids(db, workspace, iid)
 
     data = saved(comment(client, workspace, iid, member, content, **reply))
     assert data["channel_name"] == room
@@ -116,16 +127,15 @@ def test_issue_work_keeps_access_warning_and_progress(client, db, workspace, sig
     with Session(db.get_bind()) as committed:
         assert committed.get(IssueComment, data["id"]).content == content
         assert committed.get(Issue, iid).status == "in_progress"
-        post = committed.get(EventRecord, wake.await_args.args[1]["id"])
-        assert post.target == f"channel/{room}"
-        assert post.payload["content"] == content
+        posts = newly_committed_room_posts(committed, workspace, earlier_posts)
+        (notice,) = [event for event in posts if event.source == "system:workspace"
+                     and event.metadata_.get("system_notice") == "agent_access_required"]
+        assert notice.target == f"channel/{room}"
+        assert "agent-beta" in notice.payload["content"]
+        (post,) = [event for event in posts if event.id != notice.id]
+        assert (post.target, post.payload["content"]) == (f"channel/{room}", content)
         assert post.metadata_["blocked_agents"] == ["agent-beta"]
         assert post.metadata_["target_agents"] == ["__no_response__"]
-        notice = committed.scalars(select(EventRecord).where(
-            EventRecord.target == f"channel/{room}", EventRecord.source == "system:workspace",
-            EventRecord.metadata_["system_notice"].as_string() == "agent_access_required",
-        )).one()
-        assert "agent-beta" in notice.payload["content"]
 
 
 @pytest.mark.parametrize(("kind", "content", "targets"), [

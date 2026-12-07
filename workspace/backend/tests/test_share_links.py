@@ -670,6 +670,13 @@ def test_owner_can_require_approval_before_a_guest_request_runs(client, db, no_p
     data = _published(client, link_expires_at=(datetime.now(timezone.utc) + timedelta(days=7)).isoformat())
     _join(client, data, ["guest_turns"])
     owner = {"X-Workspace-Token": data["token"]}
+    added = client.post(f"/v1/guest-links/jam/agents?network={data['slug']}", headers=owner,
+                        json={"name": "proofreader", "type": "claude"})
+    assert added.status_code == 200, added.text
+    assert _join_as(client, data, "proofreader", data["token"], ["guest_turns"]).status_code == 200
+    channel = db.query(Channel).filter_by(workspace_id=data["workspaceId"], name=data["channel"]["name"]).one()
+    assert channel.response_mode == "passive"
+    assert {member.agent_name for member in channel.participants} == {"pr-reviewer", "proofreader"}
     link_id = data["link"]["id"]
     r = client.patch(f"/v1/guest-links/{link_id}?network={data['workspaceId']}", json={"approval_mode": "owner"}, headers=owner)
     assert r.status_code == 200, r.text
@@ -681,7 +688,8 @@ def test_owner_can_require_approval_before_a_guest_request_runs(client, db, no_p
     g = _guest(client, token)
     comment = _post(client, token, g["session"], "just a comment")
     assert "share_request" not in comment.json()["data"]["metadata"], "comments need no approval"
-    asked = _post(client, token, g["session"], "@pr-reviewer review https://github.com/a/b/pull/3").json()["data"]
+    content = "@pr-reviewer review with @proofreader"
+    asked = _post(client, token, g["session"], content).json()["data"]
     assert asked["metadata"]["share_request"]["status"] == "pending"
     held = db.get(EventRecord, asked["id"])
     assert held.metadata_.get("target_agents") == ["__no_response__"], "held from the agent"
@@ -700,7 +708,8 @@ def test_owner_can_require_approval_before_a_guest_request_runs(client, db, no_p
     req = db.get(ThreadGuestRequest, rid)
     db.refresh(req)
     released = db.get(EventRecord, req.released_event_id)
-    assert released.metadata_.get("target_agents") == ["pr-reviewer"], "approval sends it to the agent"
+    assert released.metadata_.get("target_agents") == ["pr-reviewer", "proofreader"]
+    assert released.payload["content"] == content
     assert released.source == held.source and released.metadata_["share_released_from"] == held.id
     msgs = _messages(client, token)
     note = [m for m in msgs if m["metadata"].get("share_request_update")]

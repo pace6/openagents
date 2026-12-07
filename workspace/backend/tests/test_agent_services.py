@@ -29,6 +29,8 @@ def share(client, ws, sid, who='adam'):
 
 
 def test_separate_audiences_and_private_agent(client, workspace, db, owner):
+    db.add(WorkspaceMember(workspace_id=workspace["id"], agent_name="agent-beta", status="online"))
+    db.commit()
     review = make(client,workspace)
     deploy = make(client,workspace,'Deploy')
     share(client,workspace,review['id'])
@@ -41,10 +43,12 @@ def test_separate_audiences_and_private_agent(client, workspace, db, owner):
     assert forged.status_code == 403
     denied=client.post(path(workspace,f"/{deploy['id']}/requests"),headers=_bearer('adam'),json={'content':'Do it'})
     assert denied.status_code == 403
-    result=client.post(path(workspace,f"/{review['id']}/requests"),headers=_bearer('adam'),json={'content':'Check code'})
+    text = "Check code with @agent-beta"
+    result=client.post(path(workspace,f"/{review['id']}/requests"),headers=_bearer('adam'),json={'content':text})
     assert result.status_code == 200, result.text
     channel=result.json()['data']['channel']
     event=db.execute(select(EventRecord).where(EventRecord.target==f'channel/{channel}',EventRecord.type=='workspace.message.posted')).scalar_one()
+    assert event.payload['content'] == f'@agent-alpha {text}'
     assert event.metadata_['target_agents'] == ['agent-alpha']
     context=client.get(f"/v1/agents/agent-alpha/shared-context?network={workspace['id']}&channel={channel}&requester_email=adam@acme.test",headers={'X-Workspace-Token':workspace['token']})
     assert context.status_code == 200,context.text

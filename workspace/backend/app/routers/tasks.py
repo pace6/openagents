@@ -26,6 +26,7 @@ from app.boundary.issues import (
     http_issue_discussions, http_issues, issue_access, require_issue_author, resolve_issue_viewer,
 )
 from app.boundary.room_lifecycle import stage_trusted_room
+from app.business.room_routing import HumanMentionRule
 from app.database import get_db
 from app.models import Channel, KanbanTask, Workflow, Workspace, WorkspaceMember
 from app.response import ResponseCode, json_response, success_response
@@ -637,7 +638,8 @@ def assign_task(
         },
         metadata={"target_agents": [agent]},
     )
-    if try_stage_message_blocking(kickoff, workspace, db, token=x_workspace_token) is not None:
+    if try_stage_message_blocking(kickoff, workspace, db, token=x_workspace_token,
+                                  mention_rule=HumanMentionRule.LEADING_FIRST) is not None:
         db.commit()
 
     # 3. Move the card to In Progress.

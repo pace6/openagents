@@ -32,6 +32,7 @@ from app.business.file_writes import (
 )
 from app.business.files import BrowseQuery, FileQuery, FileRejected, RequestCredential, basename as _basename
 from app.business.files import normalize_folder_path as _normalize_folder_path
+from app.business.room_routing import HumanMentionRule
 from app.boundary.files import (
     EventRecorder, file_details, file_reader, poster_image, file_reads, file_writes, located_file, rejection_status,
 )
@@ -373,6 +374,7 @@ async def _post_attachment_message(
     """
     if not record.channel_name and virtual is None:
         return False
+    mention_rule = HumanMentionRule.ANYWHERE if caption else HumanMentionRule.LEADING_FIRST
     event = Event(
         type="workspace.message.posted",
         source=record.uploaded_by,
@@ -395,7 +397,8 @@ async def _post_attachment_message(
         _, dm = await deliver(db, workspace, event)
         if dm:
             await asyncio.to_thread(fanout_for_event, str(workspace.id), dm)
-    elif await try_stage_message(event, workspace, db, token=token or workspace.password_hash) is not None:
+    elif await try_stage_message(event, workspace, db, token=token or workspace.password_hash,
+                                mention_rule=mention_rule) is not None:
         db.commit()
     return True
 

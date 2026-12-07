@@ -13,6 +13,7 @@ from app.business.direct_messages import DirectMessagePort, DirectMessageStaging
 from app.business.room_messages import (
     RecordedNotice, RoomAddress, RoomFollowUps, RoomMessagePort, RoomMessageStaging, RoomPostMessage, WorkspaceAddress,
 )
+from app.business.room_routing import HumanMentionRule
 
 
 _binding: tuple[ConversationReadPort, Callable[..., AbstractContextManager]]
@@ -51,7 +52,8 @@ def _room_post(event) -> RoomPostMessage:
 
 
 async def stage_produced_message(event, workspace, db, *, token=None, bearer=None, pinned=None, item=None,
-                                 notices=None, stage_parent=None):
+                                 notices=None, stage_parent=None,
+                                 mention_rule: HumanMentionRule = HumanMentionRule.ANYWHERE):
     from openagents.core.onm_mods import EventRejected
     from app.event_context import EventContext
 
@@ -73,7 +75,8 @@ async def stage_produced_message(event, workspace, db, *, token=None, bearer=Non
         _, room_scope = _room_posts
         with room_scope(db, event.network, parent_owns_commit=True, schedule=schedule, token=token, bearer=bearer,
                         collect_notices=notices is not None):
-            posted = await rooms.stage_message(_room_post(event), pinned, stage_parent=stage_parent)
+            posted = await rooms.stage_message(_room_post(event), pinned, stage_parent=stage_parent,
+                                               mention_rule=mention_rule)
     if notices is not None:
         notices.extend(posted.notices)
     saved = posted.message
