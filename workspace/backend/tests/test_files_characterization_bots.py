@@ -1,8 +1,9 @@
 """Characterizations of the bot file tools and the message-attachment reads (#139 track B, push 1).
 
-The bot tools run through the Grok MCP door here; tests/test_bot_files.py,
-tests/test_bot_mcp.py and tests/test_dots.py reach the other doors. Message
-attachments are read through the functions the hosted runtimes call.
+The bot tools run through the Grok MCP door here; the Dots and Claude MCP doors,
+and the message-attachment reads through the callers that run in production,
+are in test_files_characterization_doors.py. The attachment pins below call the
+shared reads directly, for the rules each caller inherits.
 """
 
 import time
@@ -13,9 +14,9 @@ from app.firebase_auth import mint_workspace_session
 from app.models import EventRecord, FileRecord
 from app.services.message_attachments import attachments_note, has_files, readable_attachments, run_files
 from tests.characterization_helpers import machine, saved, sign_in  # noqa: F401
-from tests.files_helpers import add_file, event_types, row, store  # noqa: F401
+from tests.files_helpers import add_file, event_types, outside_world, row, store  # noqa: F401
 from tests.test_bot_files import _said, _setup_files
-from tests.test_grokbot import OWNER, _call, _grant, quiet_side_effects, session_secret  # noqa: F401
+from tests.test_grokbot import OWNER, _call, _grant, session_secret  # noqa: F401
 
 
 def _person(email):

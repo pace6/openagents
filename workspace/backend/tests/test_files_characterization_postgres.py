@@ -7,13 +7,18 @@ bot's list reaches through the Grok MCP door, as in test_files_characterization_
 
 from datetime import datetime, timedelta, timezone
 
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
 from app.models import FileRecord
 from app.services.access_model import create_grant
 from tests.characterization_helpers import machine, saved, sign_in  # noqa: F401
-from tests.files_helpers import add_file, store  # noqa: F401
+from tests.files_helpers import add_file, event_types, outside_world, store  # noqa: F401
 from tests.postgres_helpers import pg  # noqa: F401
 from tests.test_bot_files import _said, _setup_files
-from tests.test_grokbot import _call, _grant, quiet_side_effects, session_secret  # noqa: F401
+from tests.test_grokbot import _call, _grant, session_secret  # noqa: F401
 
 # Oldest first. Mia reads her own, the public ones and the one Ben grants her.
 LAYOUT = (
@@ -97,3 +102,44 @@ def test_a_bots_list_reaches_its_own_its_owners_and_the_public_files(client, wor
     seen = listed()
     assert "- Notes/grok.md ·" in seen and "- Reports/q3.md ·" in seen
     assert "Reports/salary.md" not in seen and "Reports/board.md" not in seen
+
+
+@pytest.fixture
+def http(integration_app):
+    with_errors = TestClient(integration_app, raise_server_exceptions=False)
+    try:
+        yield with_errors
+    finally:
+        with_errors.close()
+
+
+def test_a_purge_whose_commit_fails_leaves_the_records_without_their_content(http, pg, db, workspace, store, sign_in):
+    mia = sign_in(workspace, "mia") | machine(workspace)
+    ws = workspace["id"]
+    made = saved(http.post("/v1/files", headers=mia, data={"network": ws},
+                           files={"file": ("report.md", b"# Q3", "text/markdown")}))
+    entry = saved(http.post("/v1/files/trash", headers=mia, json={"network": ws, "file_ids": [made["id"]]}))
+    trash_id = entry["entries"][0]["trash_id"]
+    with Session(pg) as other:
+        before = other.get(FileRecord, made["id"])
+        key, deleted_at, trash_path = before.storage_key, before.deleted_at, before.trash_path
+    # The DELETE itself passes; PostgreSQL refuses the transaction at COMMIT.
+    with pg.begin() as conn:
+        conn.execute(text("CREATE FUNCTION refuse_commit() RETURNS trigger LANGUAGE plpgsql AS "
+                          "'BEGIN RAISE EXCEPTION ''test database refused the commit''; END'"))
+        conn.execute(text("CREATE CONSTRAINT TRIGGER refused_files_purge AFTER DELETE ON files "
+                          "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_commit()"))
+    try:
+        failed = http.post("/v1/files/trash/purge", headers=mia, json={"network": ws, "trash_ids": [trash_id]})
+    finally:
+        with pg.begin() as conn:
+            conn.execute(text("DROP TRIGGER refused_files_purge ON files"))
+            conn.execute(text("DROP FUNCTION refuse_commit()"))
+    assert failed.status_code == 500
+    with Session(pg) as other:
+        left = other.get(FileRecord, made["id"])
+        assert (left.status, left.trash_id, left.trash_path, left.deleted_at, left.storage_key) == (
+            "deleted", trash_id, trash_path, deleted_at, key)
+    with pytest.raises(FileNotFoundError):
+        store.read(key)
+    assert event_types(db, workspace) == ["workspace.file.uploaded", "workspace.file.deleted"]

@@ -19,6 +19,33 @@ FILE_EVENTS = (
 )
 
 
+@pytest.fixture(autouse=True)
+def outside_world(monkeypatch):
+    """Only what leaves this machine is replaced: a push to a person's devices.
+
+    Workflow, Watch follow-ups, hosted bot invocations and the Slack relay's
+    decision still run, on the test database; a test that wakes a hosted bot
+    replaces that bot's own transport. Returns the pushes that would have gone out.
+    """
+    from app.services import push
+
+    pushed = []
+    monkeypatch.setattr(push, "send_to_devices",
+                        lambda devices, alert, data, db=None: pushed.append((devices, alert, data)) or [])
+    return pushed
+
+
+def observed(model, key):
+    """The row as another connection sees it: only what was committed."""
+    from app.database import SessionLocal
+
+    with SessionLocal() as other:
+        found = other.get(model, key)
+        if found is not None:
+            other.expunge(found)
+        return found
+
+
 @pytest.fixture
 def store(monkeypatch, tmp_path):
     """The Workspace's file store, on a directory this test can look into."""
@@ -81,10 +108,12 @@ def link_revoked(db, link_id):
     return db.get(PublicShare, link_id).revoked_at is not None
 
 
-def refuse_writes(db, table, operation):
-    """Make the database refuse every `operation` (INSERT, UPDATE or DELETE) on `table`."""
+def refuse_writes(db, table, operation, when=None):
+    """Make the database refuse every `operation` (INSERT, UPDATE or DELETE) on `table`,
+    or only the rows `when` (an SQL condition on NEW or OLD) holds for."""
+    condition = f"WHEN {when}" if when else ""
     db.execute(text(f"""
-        CREATE TRIGGER refused_{table}_{operation.lower()} BEFORE {operation} ON {table}
+        CREATE TRIGGER refused_{table}_{operation.lower()} BEFORE {operation} ON {table} {condition}
         BEGIN SELECT RAISE(ABORT, 'test database refused the write'); END
     """))
     db.commit()

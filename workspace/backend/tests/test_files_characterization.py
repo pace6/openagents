@@ -17,9 +17,9 @@ from app.services.access_model import create_grant
 from app.services.chat_files import day
 from tests.characterization_helpers import machine, saved, sign_in  # noqa: F401
 from tests.files_helpers import (
-    add_file, event_types, fake_download, file_events, link_revoked, public_link, refuse_writes, row, store,  # noqa: F401
+    add_file, event_types, fake_download, file_events, link_revoked, observed, outside_world, public_link,  # noqa: F401
+    refuse_writes, row, store,  # noqa: F401
 )
-from tests.test_visibility import no_push  # noqa: F401
 
 
 @pytest.fixture
@@ -106,6 +106,61 @@ def test_a_base64_upload_posted_to_the_room_commits_the_file_then_the_message(cl
     assert message.payload["content"] == "Q3 chart"
     assert message.payload["attachments"] == [{"file_id": got["id"], "filename": record.filename,
                                                "content_type": "image/png", "size": 4}]
+
+
+def test_a_single_upload_and_its_event_are_one_commit(http, db, workspace, store, sign_in, monkeypatch):
+    from app.routers import files as files_router
+
+    mia = sign_in(workspace, "mia") | machine(workspace)
+    stage = files_router.stage_file_change
+    seen = []
+
+    def watched(session, ws, change, *, token):
+        staged = stage(session, ws, change, token=token)
+        seen.append(observed(FileRecord, change.payload["file_id"]))
+        return staged
+
+    monkeypatch.setattr(files_router, "stage_file_change", watched)
+    made = saved(upload(http, workspace, mia))
+    # When the event is staged, nothing of the upload is committed; after, both are.
+    assert seen == [None] and observed(FileRecord, made["id"]) is not None
+    refuse_writes(db, "events", "INSERT", when="NEW.type = 'workspace.file.uploaded'")
+    failed = upload(http, workspace, mia, name="second.md", data=b"second")
+    assert failed.status_code == 500
+    # The refused event takes the record with it; the content was stored before and stays.
+    assert [r.id for r in db.scalars(select(FileRecord)).all()] == [made["id"]]
+    kept = {p.name for p in store.base_dir.rglob("*") if p.is_file()}
+    assert any(name.endswith("second.md") for name in kept)
+
+
+def test_a_posted_base64_upload_keeps_its_file_when_the_message_fails(http, db, workspace, store):
+    room = workspace["channel"]["name"]
+    refuse_writes(db, "events", "INSERT", when="NEW.type = 'workspace.message.posted'")
+    answer = http.post("/v1/files/base64", headers=machine(workspace), json={
+        "network": workspace["id"], "filename": "chart.png", "content_base64": "iVBORw==",
+        "content_type": "image/png", "channel_name": room, "source": "openagents:agent-alpha",
+        "post_to_channel": True, "caption": "Q3 chart",
+    })
+    assert answer.status_code == 500
+    # The file and its upload event were committed before the message was tried.
+    (record,) = db.scalars(select(FileRecord)).all()
+    assert observed(FileRecord, record.id).filename.endswith("/chart.png")
+    assert event_types(db, workspace) == ["workspace.file.uploaded"]
+    assert db.scalars(select(EventRecord).where(EventRecord.type == "workspace.message.posted",
+                                                EventRecord.source == "openagents:agent-alpha")).all() == []
+
+
+def test_a_batch_commits_its_files_then_records_each_event_on_its_own(http, db, workspace, store, sign_in):
+    mia = sign_in(workspace, "mia") | machine(workspace)
+    ws = workspace["id"]
+    saved(http.post("/v1/files/folders", headers=mia, json={"network": ws, "path": "Plans"}))
+    refuse_writes(db, "events", "INSERT", when="NEW.type = 'workspace.file.uploaded'")
+    failed = http.post("/v1/files/upload", headers=mia, data={"network": ws, "path": "Plans"},
+                       files=[("files", ("a.md", b"a", "text/markdown")), ("files", ("b.md", b"b", "text/markdown"))])
+    assert failed.status_code == 500
+    names = sorted(r.filename for r in db.scalars(select(FileRecord)).all())
+    assert names == ["Plans/.keep", "Plans/a.md", "Plans/b.md"]
+    assert event_types(db, workspace) == ["workspace.folder.created"]
 
 
 def test_a_url_upload_records_its_source_and_refuses_a_web_page(client, db, workspace, store, monkeypatch):
@@ -195,7 +250,7 @@ def test_the_legacy_deletes_leave_no_trash_metadata_and_one_names_no_caller(clie
                       files=[("files", ("x.md", b"x", "text/markdown"))]))
     assert saved(client.delete(f"/v1/files/folders?network={ws}&path=Old", headers=mia)) == {"path": "Old", "deleted": 2}
     folder = db.scalars(select(FileRecord).where(FileRecord.filename.like("Old/%"))).all()
-    assert {(r.status, r.trash_id) for r in folder} == {("deleted", None)}
+    assert {(r.status, r.trash_id, r.deleted_at, r.trash_path) for r in folder} == {("deleted", None, None, None)}
     events = [(kind, source, payload) for kind, source, _, payload in file_events(db, workspace)]
     # The single delete always says human:user, whoever asked.
     assert ("workspace.file.deleted", "human:user", {"file_id": single["id"], "filename": single["filename"]}) in events
@@ -212,7 +267,8 @@ def test_a_stale_workspace_credential_makes_a_single_delete_answer_200_and_save_
     made = saved(upload(client, workspace, mia | machine(workspace)))
     answer = client.delete(f"/v1/files/{made['id']}", headers=stale(mia))
     assert answer.status_code == 200 and answer.json()["data"] == {"id": made["id"], "status": "deleted"}
-    assert row(db, made["id"]).status == "active"
+    record = row(db, made["id"])
+    assert record.status == "active" and store.read(record.storage_key) == b"# Q3"
     assert event_types(db, workspace) == ["workspace.file.uploaded"]
 
 
@@ -365,3 +421,22 @@ def test_a_browser_element_downloads_with_the_credential_in_the_query(client, db
     assert client.get(f"/v1/files/{made['id']}?token={workspace['token']}").status_code == 200
     ranged = client.get(f"/v1/files/{made['id']}?token={workspace['token']}", headers={"Range": "bytes=1-"})
     assert (ranged.status_code, ranged.content, ranged.headers["content-range"]) == (206, b"ng", "bytes 1-2/3")
+
+
+def test_the_query_credential_is_the_readers_and_a_room_scoped_one_is_refused(client, db, workspace, store, sign_in):
+    from app.models import Node
+
+    mia = sign_in(workspace, "mia")
+    ben = sign_in(workspace, "ben")
+    made = saved(upload(client, workspace, mia | machine(workspace), name="p.png", data=b"png", content_type="image/png"))
+    url = f"/v1/files/{made['id']}"
+    # The machine token alone passes; with it, the person in access_token decides.
+    reader = ben["Authorization"].removeprefix("Bearer ")
+    assert client.get(f"{url}?token={workspace['token']}&access_token={reader}").status_code == 403
+    db.add(Node(workspace_id=workspace["id"], node_key="guest-device", token="scoped-device-token",
+                scope_channel=workspace["channel"]["name"], scope_agent="agent-alpha"))
+    db.commit()
+    for credential in ({"params": {"token": "scoped-device-token"}},
+                       {"headers": {"X-Workspace-Token": "scoped-device-token"}}):
+        refused = client.get(url, **credential)
+        assert (refused.status_code, refused.json()["message"]) == (401, "Invalid workspace credentials")
