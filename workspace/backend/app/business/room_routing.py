@@ -1,7 +1,7 @@
 """Decisions shared by the Workspace room routes."""
 
 import re
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import List, Optional
@@ -17,6 +17,10 @@ from app.business.message_identity import human_sender_email
 
 TASK_CHANNEL_PREFIX = "task:"
 DEFAULT_TITLES = {"New Thread", "Session 1", None, ""}
+_ADDRESS_RE = re.compile(r"@([\w-]+)")
+_BOTS_ALL_RE = re.compile(r"(?<![\w.@+-])@all(?![\w@+-]|\.[\w])", re.IGNORECASE)
+_BOTS_ONLY_RE = re.compile(r"(?<![\w.@+-])@bots(?![\w@+-]|\.[\w])", re.IGNORECASE)
+_BOTS_ONLY_THAI_RE = re.compile(r"(?<![\w.@+-])@บอท(?![A-Za-z0-9_@+-])")
 
 
 def title_from_message(room, content):
@@ -32,7 +36,7 @@ def extract_mentions(content: str, known_agents: List[str]) -> List[str]:
     if not content or not known_agents:
         return []
     # Match @word patterns (agent names are alphanumeric + hyphens)
-    raw_mentions = re.findall(r"@([\w-]+)", content)
+    raw_mentions = _ADDRESS_RE.findall(content)
     # Only return mentions that match actual workspace members
     known_set = set(known_agents)
     return [m for m in raw_mentions if m in known_set]
@@ -112,8 +116,8 @@ def explicit_agent_targets(
 
 
 def explicit_human_mentions(content, known_agents):
-    text, _ = _mention_texts(content)
-    return _known_agent_mentions(text, known_agents)
+    mentions, _, _ = _prose_mentions(content, known_agents)
+    return mentions
 
 
 def _locate_inline_code(state: StateInline, silent: bool) -> bool:
@@ -173,10 +177,10 @@ def _table_source(line: str) -> tuple[str, list[int]]:
     return "".join(line[i] for i in columns), columns
 
 
-def _mask_inline_code(
-    token: Token, source: list[str], masked: list[list[str]], table_rows: dict[int, tuple[str, list[int], int]],
+def _inline_code_spans(
+    token: Token, source: list[str], line_offsets: list[int], table_rows: dict[int, tuple[str, list[int], int]],
     *, in_cell: bool,
-) -> None:
+) -> Iterator[tuple[int, int]]:
     spans = iter(child.meta["source_span"] for child in token.children or () if child.type == "code_inline")
     span = next(spans, None)
     if span is None and not in_cell:
@@ -207,22 +211,20 @@ def _mask_inline_code(
             if start < stop:
                 first = columns[column + start - offset]
                 last = columns[column + stop - offset - 1] + 1
-                masked[row][first:last] = " " * (last - first)
+                yield line_offsets[row] + first, line_offsets[row] + last
             if span[1] > end:
                 break
             span = next(spans, None)
         offset = end + 1
 
 
-def _mention_texts(content: str) -> tuple[str, str]:
-    """Return text for the named matcher and for literal group or denied addresses."""
+def _renderer_code_spans(content: str) -> Iterator[tuple[int, int]]:
     if not any(marker in content for marker in ("`", "~~~", "    ", "\t")):
-        return content, content
+        return
 
-    # Keep offsets in the original text while collecting both kinds of code spans.
-    parts = re.split(r"(\r\n?|\n)", content)
-    source = [line.replace("\x00", "\ufffd") for line in parts[::2]]
-    masked = [list(line) for line in parts[::2]]
+    line_breaks = re.compile(r"\r\n?|\n")
+    source = line_breaks.split(content.replace("\x00", "\ufffd"))
+    line_offsets = [0, *(match.end() for match in line_breaks.finditer(content)), len(content)]
     table_rows: dict[int, tuple[str, list[int], int]] = {}
     tokens = _CODE_MARKDOWN.parse(content)
     for index, token in enumerate(tokens):
@@ -232,38 +234,58 @@ def _mention_texts(content: str) -> tuple[str, str]:
         if token.type in ("fence", "code_block"):
             width = token.meta.get("footnote_body_width", len(source[start]))
             column = len(source[start]) - width
-            for row in range(start, stop):
-                masked[row][column:] = " " * (len(source[row]) - column)
-                column = 0
+            yield line_offsets[start] + column, line_offsets[stop]
         elif token.type == "inline":
             in_cell = tokens[index - 1].type in ("th_open", "td_open")
-            _mask_inline_code(token, source, masked, table_rows, in_cell=in_cell)
-    parts[::2] = ["".join(line) for line in masked]
-    rendered = "".join(parts)
+            yield from _inline_code_spans(token, source, line_offsets, table_rows, in_cell=in_cell)
 
-    # v81 deletes its spans before matching names. Literal addresses keep the
-    # opening delimiter as a boundary, so @bo`x`ts cannot become @bots.
-    names, literals, end = [], [], 0
+
+def _prose_mentions(
+    content: str, known_agents: list[str], blocked_agents: Collection[str] = (), *, check_groups: bool = False,
+) -> tuple[list[str], bool, bool]:
+    code = bytearray(len(content))
+    for start, stop in _renderer_code_spans(content):
+        code[start:stop] = b"\x01" * (stop - start)
+
+    # v81 deletes its spans before matching names. Track the source of each
+    # retained character so an address can cross a deleted span as it did at v81.
+    parts, offsets, end = [], [], 0
     for match in _LEGACY_CODE_SPANS.finditer(content):
         start, stop = match.span()
-        prose = rendered[end:start]
-        names.append(prose)
-        literals.extend((prose, content[start]))
+        parts.append(content[end:start])
+        offsets.extend(range(end, start))
+        code[start:stop] = b"\x01" * (stop - start)
         end = stop
-    tail = rendered[end:]
-    names.append(tail)
-    literals.append(tail)
-    return "".join(names), "".join(literals)
+    if parts:
+        parts.append(content[end:])
+        offsets.extend(range(end, len(content)))
+    source_indices = offsets if parts else range(len(content))
+    mentions = list(dict.fromkeys(
+        match[1] for match in _known_agent_matches("".join(parts) if parts else content, known_agents)
+        if not any(code[i] for i in source_indices[match.start():match.end()])
+    ))
+
+    # Group and denial detection read literal addresses at v81. Check those
+    # matches in the same original coordinates, including their code boundaries.
+    group = check_groups and any(
+        not any(code[match.start():match.end()])
+        for pattern in (_BOTS_ALL_RE, _BOTS_ONLY_RE, _BOTS_ONLY_THAI_RE)
+        for match in pattern.finditer(content)
+    )
+    denied = bool(blocked_agents) and any(
+        match[1] in blocked_agents and not any(code[match.start():match.end()])
+        for match in _ADDRESS_RE.finditer(content)
+    )
+    return mentions, group, denied
 
 
-def _known_agent_mentions(text: str, known_agents: list[str]) -> list[str]:
+def _known_agent_matches(text: str, known_agents: list[str]) -> Iterator[re.Match[str]]:
     if not known_agents:
-        return []
+        return
     # CJK text need not put spaces around mentions. Match known handles while
     # keeping ASCII email addresses and longer handles out of the match.
     handles = "|".join(re.escape(name) for name in sorted(known_agents, key=len, reverse=True))
-    names = re.findall(rf"(?<![a-zA-Z0-9_@.+-])@({handles})(?![a-zA-Z0-9_@+-]|\.[a-zA-Z0-9_])", text)
-    return list(dict.fromkeys(names))
+    yield from re.finditer(rf"(?<![a-zA-Z0-9_@.+-])@({handles})(?![a-zA-Z0-9_@+-]|\.[a-zA-Z0-9_])", text)
 
 
 class HumanMentionRule(Enum):
@@ -283,6 +305,7 @@ def human_mention_targets(
     mention_rule: HumanMentionRule = HumanMentionRule.ANYWHERE,
 ) -> list[str] | None:
     """Return targets for a person's post, or None to continue recipient selection."""
+    allowed_agents = [name for name in known_agents if name not in blocked_agents]
     if mention_rule is HumanMentionRule.LEADING_FIRST:
         # Issue work and an active workflow step keep the leading-address rule.
         if extract_leading_mention(content, known_agents):
@@ -296,15 +319,15 @@ def human_mention_targets(
         if blocked_agents:
             return []
         text = _LEGACY_CODE_SPANS.sub("", content)
-        literal_text = content
+        mentions = list(dict.fromkeys(match[1] for match in _known_agent_matches(text, allowed_agents)))
+        group = not guest and (has_bots_all_mention(content) or has_bots_only_mention(content))
+        denied = False
     else:
-        text, literal_text = _mention_texts(content)
+        mentions, group, denied = _prose_mentions(content, allowed_agents, blocked_agents, check_groups=not guest)
 
-    allowed_agents = [name for name in known_agents if name not in blocked_agents]
-    mentions = _known_agent_mentions(text, allowed_agents)
-    if not guest and (has_bots_all_mention(literal_text) or has_bots_only_mention(literal_text)):
+    if group:
         mentions = list(dict.fromkeys(mentions + [name for name in allowed_agents if name in room_bot_names]))
-    if not mentions and extract_mentions(literal_text, list(blocked_agents)):
+    if not mentions and denied:
         return []  # Never redirect a denied explicit request to someone else.
 
     if mentions or response_mode == "passive":
@@ -388,15 +411,14 @@ def has_all_mention(content: str) -> bool:
 
 def has_bots_all_mention(content: str) -> bool:
     """@all alone (not @everyone or @ทุกคน): everyone in the room, its bots too (Pixel Team #39)."""
-    return bool(re.search(r"(?<![\w.@+-])@all(?![\w@+-]|\.[\w])", content, re.IGNORECASE))
+    return bool(_BOTS_ALL_RE.search(content))
 
 
 def has_bots_only_mention(content: str) -> bool:
     """@bots or @บอท alone: every bot in the room and none of its people
     (Pixel Team #53), so a bot can ask the others to follow up with their
     owners. A person's or a bot's: bot_post.called_room_bots."""
-    return bool(re.search(r"(?<![\w.@+-])@bots(?![\w@+-]|\.[\w])", content, re.IGNORECASE)
-                or re.search(r"(?<![\w.@+-])@บอท(?![A-Za-z0-9_@+-])", content))
+    return bool(_BOTS_ONLY_RE.search(content) or _BOTS_ONLY_THAI_RE.search(content))
 
 
 _PERSON_MENTION_RE = re.compile(r"(?<![\w.@-])@[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")

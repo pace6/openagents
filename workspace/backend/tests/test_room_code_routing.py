@@ -43,6 +43,9 @@ def test_double_backtick_code_alone_does_not_wake_the_named_bot(client, workspac
                  ["__no_response__"], id="cross-reference-definitions"),
     pytest.param("Please review note`example`@agent-beta", ["__no_response__"], id="joined-prefix"),
     pytest.param("Please review @agent-beta`example`+ops", ["__no_response__"], id="joined-suffix"),
+    pytest.param("Please review note``example``@agent-beta", ["__no_response__"], id="double-backtick-prefix"),
+    pytest.param("Please review @agent-beta``example``+ops", ["__no_response__"], id="double-backtick-suffix"),
+    pytest.param("Please review @agent-be`example`ta", ["agent-beta"], id="joined-handle"),
     pytest.param("Please see this.\n\n[^@agent-beta]: ~~~\n    example\n    ~~~",
                  ["agent-beta"], id="footnote-fence-label"),
 ])
@@ -172,6 +175,7 @@ def test_code_only_denied_agent_keeps_notice(client, workspace, thread, ann, db,
 @pytest.mark.parametrize(("content", "allow_alpha"), [
     pytest.param("Please explain `@bots @agent-private`", False, id="only-denied-member"),
     pytest.param("Please ask @agent-private+ops", True, id="denied-with-suffix"),
+    pytest.param("Please ask @agent-private`example`ops", True, id="denied-before-code"),
 ])
 def test_room_preserves_denial_and_saves_one_notice(client, workspace, thread, ann, db, content, allow_alpha):
     thread.response_mode = "proactive"
