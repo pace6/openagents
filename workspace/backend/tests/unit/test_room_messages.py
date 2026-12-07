@@ -33,7 +33,7 @@ class RoomPorts:
     def allow_stale_session(self, message):
         return False
 
-    async def prepare(self, request, *, selected=None):
+    async def prepare(self, request, *, mention_rule=None):
         assert not self.work.writes and not self.work.claims
         self.preparations += 1
         post = replace(request, payload={**request.payload, "sender_display_name": "Alice"})
@@ -159,7 +159,7 @@ def test_stage_parent_runs_after_preparation_and_before_room_writes(room_posts):
 
 def test_rejected_preparation_does_not_run_stage_parent():
     class RefusedRoom(RoomPorts):
-        async def prepare(self, request, *, selected=None):
+        async def prepare(self, request, *, mention_rule=None):
             raise RoomMessageRejected("private_thread")
 
     work = MemoryWork()

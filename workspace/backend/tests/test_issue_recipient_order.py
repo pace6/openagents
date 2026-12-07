@@ -3,8 +3,12 @@
 from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
-from app.models import Channel, ChannelMember, CloudAgentConfig, EventRecord, IssueThread, WorkflowRun, WorkspaceMember
+from app.models import (
+    Channel, ChannelMember, CloudAgentConfig, EventRecord, Issue, IssueComment, IssueThread, WorkflowRun, WorkspaceMember,
+)
 from app.services import cloud_agent
 from tests.characterization_helpers import machine, saved, sign_in  # noqa: F401
 from tests.test_issue_characterization import comment, create, make_agent_private, url
@@ -24,6 +28,104 @@ def link_newer_competing_room(db, workspace, issue_id, *agents):
     db.add(IssueThread(issue_id=issue_id, channel_id=newer.id))
     db.add_all([ChannelMember(channel_id=newer.id, agent_name=agent) for agent in agents])
     db.commit()
+
+
+def link_passive_room(client, db, workspace, issue_id, headers, explicit_reply):
+    room = Channel(workspace_id=workspace["id"], name="issue-work-existing", status="active", visibility="public",
+                   response_mode="passive")
+    db.add(room)
+    db.flush()
+    agents = ("agent-alpha", "agent-beta")
+    db.add_all([ChannelMember(channel_id=room.id, agent_name=agent) for agent in agents])
+    reply = {}
+    if explicit_reply:
+        db.add(EventRecord(
+            id="prior-issue-work", network_id=workspace["id"], type="workspace.message.posted",
+            source="openagents:agent-alpha", target=f"channel/{room.name}", timestamp=100,
+            payload={"content": "Earlier work", "message_type": "chat"},
+        ))
+        reply["reply_to_event_id"] = "prior-issue-work"
+    db.commit()
+    saved(client.post(url(workspace, f"/{issue_id}/links"), headers=headers, json={"channel_name": room.name}))
+    if explicit_reply:
+        link_newer_competing_room(db, workspace, issue_id, *agents)
+    return room.name, reply
+
+
+def saved_comment_and_post_ids(db, workspace, issue_id):
+    with Session(db.get_bind()) as committed:
+        comments = set(committed.scalars(select(IssueComment.id).where(IssueComment.issue_id == issue_id)))
+        posts = set(committed.scalars(select(EventRecord.id).where(
+            EventRecord.network_id == workspace["id"], EventRecord.type == "workspace.message.posted",
+            EventRecord.target.startswith("channel/"),
+        )))
+    return comments, posts
+
+
+@pytest.mark.parametrize("explicit_reply", [True, False], ids=["reply", "continuation"])
+@pytest.mark.parametrize(("content", "targets"), [
+    pytest.param("Please ask @agent-alpha+ops\n\n> See`x`@agent-beta", ["__no_response__"], id="suffix-and-quote"),
+    pytest.param("Please ask @agent-alpha and @bots", ["agent-alpha", "agent-beta"], id="group-bots"),
+    pytest.param("Please ask @agent-alpha and @all", ["agent-alpha", "agent-beta"], id="group-all"),
+    pytest.param("@agent-alpha review with @all", ["agent-alpha"], id="leading-before-group"),
+    pytest.param("@agent-alpha review with @agent-beta", ["agent-alpha"], id="leading-before-later-bot"),
+])
+def test_linked_issue_work_uses_room_leading_rule(client, db, workspace, sign_in, monkeypatch,
+                                                  explicit_reply, content, targets):
+    member = sign_in(workspace, "reviewer")
+    db.get(WorkspaceMember, (workspace["id"], "agent-alpha")).owner_email = "reviewer@issue.test"
+    db.add(WorkspaceMember(workspace_id=workspace["id"], agent_name="agent-beta",
+                           owner_email="reviewer@issue.test", status="online"))
+    db.commit()
+    iid = create(client, workspace, member)["id"]
+    room, reply = link_passive_room(client, db, workspace, iid, member, explicit_reply)
+    wake = AsyncMock()
+    monkeypatch.setattr(cloud_agent, "invoke_cloud_agents", wake)
+
+    data = saved(comment(client, workspace, iid, member, content, **reply))
+    assert data["channel_name"] == room
+    post = db.get(EventRecord, wake.await_args.args[1]["id"])
+    assert post.payload["content"] == content
+    assert post.metadata_["target_agents"] == targets
+
+
+@pytest.mark.parametrize("explicit_reply", [True, False], ids=["reply", "continuation"])
+@pytest.mark.parametrize("content", [
+    pytest.param("Please ask @agent-alpha+ops and @agent-beta", id="allowed-suffixed"),
+    pytest.param("Please ask @agent-alpha and @agent-beta+ops", id="denied-suffixed"),
+])
+def test_issue_work_keeps_access_warning_and_progress(client, db, workspace, sign_in, monkeypatch,
+                                                       explicit_reply, content):
+    member = sign_in(workspace, "reviewer")
+    sign_in(workspace, "owner")
+    db.get(WorkspaceMember, (workspace["id"], "agent-alpha")).owner_email = "reviewer@issue.test"
+    db.add(WorkspaceMember(workspace_id=workspace["id"], agent_name="agent-beta",
+                           owner_email="owner@issue.test", status="online"))
+    db.commit()
+    iid = create(client, workspace, member)["id"]
+    room, reply = link_passive_room(client, db, workspace, iid, member, explicit_reply)
+    wake = AsyncMock()
+    monkeypatch.setattr(cloud_agent, "invoke_cloud_agents", wake)
+
+    data = saved(comment(client, workspace, iid, member, content, **reply))
+    assert data["channel_name"] == room
+    assert data["dispatch_error"] == (
+        "Your comment was posted, but agent-beta wasn’t asked to work. "
+        "Ask Owner to enable sharing or require approval in this issue’s Details."
+    )
+    with Session(db.get_bind()) as committed:
+        assert committed.get(IssueComment, data["id"]).content == content
+        assert committed.get(Issue, iid).status == "in_progress"
+        post = committed.get(EventRecord, wake.await_args.args[1]["id"])
+        assert post.target == f"channel/{room}"
+        assert post.payload["content"] == content
+        assert post.metadata_["blocked_agents"] == ["agent-beta"]
+        assert post.metadata_["target_agents"] == ["__no_response__"]
+        notice = committed.scalars(select(EventRecord).where(
+            EventRecord.target == f"channel/{room}", EventRecord.source == "system:workspace",
+            EventRecord.metadata_["system_notice"].as_string() == "agent_access_required",
+        )).one()
+        assert "agent-beta" in notice.payload["content"]
 
 
 @pytest.mark.parametrize(("kind", "content", "targets"), [
@@ -112,10 +214,18 @@ def test_issue_comment_preserves_mention_acceptance(client, db, workspace, sign_
 
     wake = AsyncMock()
     monkeypatch.setattr(cloud_agent, "invoke_cloud_agents", wake)
+    before = saved_comment_and_post_ids(db, workspace, iid) if targets is None else None
     response = comment(client, workspace, iid, member, content, **reply)
     assert response.status_code == http_status, response.text
     if targets is None:
         wake.assert_not_awaited()
+        comments, posts = saved_comment_and_post_ids(db, workspace, iid)
+        expected_comments = before[0] | {saved(response)["id"]} if http_status == 200 else before[0]
+        assert comments == expected_comments
+        assert posts == before[1]
+        if http_status == 200:
+            with Session(db.get_bind()) as committed:
+                assert committed.get(IssueComment, saved(response)["id"]).content == content
     else:
         assert saved(response)["channel_name"] == room
         post = db.get(EventRecord, wake.await_args.args[1]["id"])
@@ -138,6 +248,7 @@ def test_issue_mention_routes_fresh_work(client, db, workspace, sign_in, monkeyp
     }))
     wake = AsyncMock()
     monkeypatch.setattr(cloud_agent, "invoke_cloud_agents", wake)
+    before = saved_comment_and_post_ids(db, workspace, iid) if targets is None else None
     response = saved(comment(client, workspace, iid, member, content))
     if targets:
         assert response.get("channel_name"), response
@@ -146,6 +257,11 @@ def test_issue_mention_routes_fresh_work(client, db, workspace, sign_in, monkeyp
     else:
         assert not response.get("channel_name")
         wake.assert_not_awaited()
+        comments, posts = saved_comment_and_post_ids(db, workspace, iid)
+        assert comments == before[0] | {response["id"]}
+        assert posts == before[1]
+        with Session(db.get_bind()) as committed:
+            assert committed.get(IssueComment, response["id"]).content == content
 
 
 @pytest.mark.parametrize("explicit_reply", [True, False], ids=["reply", "continuation"])

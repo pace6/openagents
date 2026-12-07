@@ -14,7 +14,8 @@ from app.business.issue_discussion import (
 )
 from app.business.files import reader_of
 from app.business.issues import IssueAuthor
-from app.business.room_messages import RoomAddress, RoomMessageStaging, RoomPostMessage, SelectedRecipients
+from app.business.room_messages import RoomAddress, RoomMessageStaging, RoomPostMessage
+from app.business.room_routing import HumanMentionRule
 from app.business.rooms import RoomLifecycleEvent, RoomLifecycleKind, RoomLifecyclePort
 from app.infrastructure.issue_discussion import comment_data, discussion_entries
 from app.infrastructure.issue_signals import append_issue_comment
@@ -268,10 +269,9 @@ class PostgresIssueWorkRooms:
             "content": content, "message_type": "chat", "sender_name": request.author.name,
             "sender_email": source.removeprefix("human:") if "@" in source else None,
             **({"attachments": [asdict(file) for file in files]} if files else {}),
-        })
+        }, metadata={"target_agents": list(request.agents)})
         message = RoomPostMessage(event.id, store.workspace_id, event.type, event.source, RoomAddress(event.target),
                                   event.timestamp, event.payload, event.metadata, event.visibility)
         with self.post_scope(store.db, store.workspace_id, parent_owns_commit=True, schedule=self.schedule,
                              token=workspace.password_hash, collect_notices=False):
-            selected = SelectedRecipients(request.agents) if request.agents else None
-            return asyncio.run(self.posts.stage_message(message, selected)).message
+            return asyncio.run(self.posts.stage_message(message, mention_rule=HumanMentionRule.LEADING_FIRST)).message

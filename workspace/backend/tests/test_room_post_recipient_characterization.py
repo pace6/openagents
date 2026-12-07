@@ -40,6 +40,19 @@ def test_room_http_client_target_agents_do_not_override_routing(client, workspac
     assert response.json()["data"]["metadata"]["target_agents"] == ["agent-alpha"]
 
 
+def test_room_http_client_cannot_select_the_issue_mention_rule(client, workspace, thread, ann):
+    response = client.post("/v1/events", headers=ann, json={
+        "network": workspace["id"],
+        "type": "workspace.message.posted",
+        "source": "human:ann@issue.test",
+        "target": f"channel/{thread.name}",
+        "payload": {"content": "@agent-alpha review with @agent-beta", "message_type": "chat"},
+        "metadata": {"mention_rule": "leading_first"},
+    })
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["metadata"]["target_agents"] == ["agent-alpha", "agent-beta"]
+
+
 @pytest.mark.parametrize("content", [
     pytest.param("Review this with @agent-beta", id="mention-after-text"),
     pytest.param("@agent-beta review this", id="mention-before-text"),

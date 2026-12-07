@@ -236,12 +236,12 @@ class PostgresRoomPosting:
                                                    projected_person=_prospective_person(message, identity))
 
     async def conversation_targets(self, message, room, candidates, identity, notices, *, blocked_agents,
-                                   workflow_step=False):
+                                   mention_rule):
         db, workspace = _database()
         return await routing.conversation_targets(message, room, db, workspace, candidates, defer=identity.defer_routing,
             projected_person=_prospective_person(message, identity),
             blocked_agents=blocked_agents,
-            workflow_step=workflow_step,
+            mention_rule=mention_rule,
             on_blocked=lambda name: notices.append(self.blocked_notice(room, name)))
 
     async def legacy_targets(self, message, room, identity, *, workflow):

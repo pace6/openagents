@@ -94,7 +94,7 @@ class MemoryRoomFacts:
         return []
 
     async def conversation_targets(self, message, room, candidates, identity, notices, *, blocked_agents,
-                                   workflow_step=False):
+                                   mention_rule):
         self.trace.append(("conversation", room.status, room.title))
         self.conversation_candidates = candidates
         self.conversation_deferred = identity.defer_routing

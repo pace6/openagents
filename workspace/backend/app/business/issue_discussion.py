@@ -16,7 +16,6 @@ from app.business.issues import (
     IssueRoomAccess, IssueSignals, Issues, parse_bot_issue_number, select_issue_attachments, set_issue_status,
 )
 from app.business.room_names import PERSONAL_ONLY
-from app.business.room_routing import explicit_human_mentions, human_mentions_in_prose, mask_markdown_code
 
 logger = logging.getLogger("app.routers.issues")
 WORK_FAILED = "Your comment was saved, but the agent request could not be delivered. Check the linked work before trying again."
@@ -224,12 +223,6 @@ def effective_roster(creator: IssueAuthor, authors: Sequence[IssueAuthor], rooms
 
 
 def mentioned_issue_agents(text: str, candidates: Sequence[str]) -> list[str]:
-    prose = re.sub(r"(?m:^>.*$)", "", mask_markdown_code(text))
-    return human_mentions_in_prose(prose, list(candidates))
-
-
-def issue_request_mentions(text: str, candidates: Sequence[str]) -> list[str]:
-    # Issue comment and reply admission retain their original address syntax.
     prose = re.sub(r"```[\s\S]*?```|`[^`\n]*`|(?m:^>.*$)", "", text)
     return [name for name in candidates if re.search(r"(?<![\w@])@" + re.escape(name) + r"(?![\w@-]|\.[\w-])", prose)]
 
@@ -435,13 +428,13 @@ class IssueDiscussions(IssueSharingReads):
                     and (event.payload or {}).get("message_type", "chat") == "chat")
 
     def _comment_targets(self, issue, reader, draft, *, human):
-        visible, active, targets = [], [], []
+        visible, targets = [], []
         if human:
             visible = self._visible_rooms(issue, reader)
             roster = {person["source"] for person in self._roster(issue, visible)}
             active = sorted(member.agent_name for member in self.discussion.active_agents()
                             if f"openagents:{member.agent_name}" in roster)
-            targets = issue_request_mentions(draft.content.strip(), active)
+            targets = mentioned_issue_agents(draft.content.strip(), active)
             if targets and issue.status == "closed":
                 raise IssueRejected("conflict", "Reopen the issue before asking an agent to work")
 
@@ -456,12 +449,11 @@ class IssueDiscussions(IssueSharingReads):
                 raise IssueRejected("conflict", "This thread cannot receive replies")
             if not targets or not set(targets).issubset({member.agent_name for member in room.participants}):
                 raise IssueRejected("invalid", "Mention an agent in the thread you are replying to")
-            return targets, room, active
+            return targets, room
 
         candidates = [room for room in visible if targets and room.status == "active" and not room.service_id
                       and set(targets).issubset({member.agent_name for member in room.participants})]
-        room = max(candidates, key=lambda room: (room.last_event_at or 0, room.created_at, room.name), default=None)
-        return targets, room, active
+        return targets, max(candidates, key=lambda room: (room.last_event_at or 0, room.created_at, room.name), default=None)
 
     def comment(self, key, author, reader, draft):
         with self._transaction():
@@ -473,16 +465,14 @@ class IssueDiscussions(IssueSharingReads):
             content = draft.content.strip()
             if not content and not files:
                 raise IssueRejected("invalid", "Comment cannot be empty")
-            requested, reply_room, active = self._comment_targets(issue, reader, draft, human=human)
-            targets = mentioned_issue_agents(content, active) if reply_room else requested
+            targets, reply_room = self._comment_targets(issue, reader, draft, human=human)
             content += self._comment_context(draft, reader, human)
             written = self.discussion.append(issue, author, content, files, draft.source_event_id)
             if human:
                 self.signals.activity(issue, author, draft.content, "commented on")
             self._commit()
             receipt = self.discussion.comment_receipt(written)
-        return self._dispatch_after_comment(issue, author, reader, content, files, targets, reply_room, receipt,
-                                            requested=requested)
+        return self._dispatch_after_comment(issue, author, reader, content, files, targets, reply_room, receipt)
 
     def _comment_files(self, draft, reader, human):
         if not draft.file_ids:
@@ -551,11 +541,9 @@ class IssueDiscussions(IssueSharingReads):
             self._commit()
             return issue
 
-    def _dispatch_after_comment(self, issue, author, reader, content, files, targets, reply_room, receipt, *, requested):
+    def _dispatch_after_comment(self, issue, author, reader, content, files, targets, reply_room, receipt):
         permitted, warning = [], None
-        # A reply may pass Issue admission with an address that Room treats as
-        # unaddressed. Keep the Issue access check before posting it to Room.
-        for name in sorted(targets or (requested if reply_room else ())):
+        for name in targets:
             member = self.issues.agent(name)
             if reader.kind != "machine" and self.request_access(issue, member, author.source.removeprefix("human:")) == "no":
                 owner = member.owner_email if member else None
@@ -568,12 +556,7 @@ class IssueDiscussions(IssueSharingReads):
             return CommentReceipt(receipt, dispatch_error=warning)
 
         try:
-            recipients = permitted
-            if reply_room:
-                # Quotes cannot select a recipient, but they can order the
-                # recipients already chosen for the existing room.
-                recipients = explicit_human_mentions(content, permitted) if targets else []
-            request = WorkRequest("" if reply_room else issue.title, author, tuple(recipients), content)
+            request = WorkRequest("" if reply_room else issue.title, author, tuple(permitted), content)
             if reply_room:
                 channel = reply_room.name
                 wake = self._post_work(channel, request, content, self.discussion.ordered_files(files))

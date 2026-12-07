@@ -49,9 +49,9 @@ def test_passive_mentions_do_not_select_an_agent(text):
     assert mentioned_issue_agents(text, ["agent-alpha"]) == []
 
 
-def test_exact_mentions_match_once_in_first_named_order():
+def test_exact_mentions_match_once_in_candidate_order():
     assert mentioned_issue_agents("@agent-beta then (@agent-alpha), again @agent-alpha.",
-                                  ["agent-alpha", "agent-beta"]) == ["agent-beta", "agent-alpha"]
+                                  ["agent-alpha", "agent-beta"]) == ["agent-alpha", "agent-beta"]
 
 
 @pytest.mark.parametrize("status,personal,grant,has_roster,setting,expected", [

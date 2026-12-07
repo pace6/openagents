@@ -8,6 +8,7 @@ from typing import List, Optional
 from sqlalchemy import select
 
 from app.business.room_routing import (
+    HumanMentionRule,
     addresses_people_only,
     has_single_agent_assignment, is_routing_agent_online, routing_choice,
     extract_leading_mention,
@@ -280,7 +281,7 @@ def _decide_recipient(candidate_names, participant_lines, people, plan, history,
 
 async def conversation_targets(event, channel, db, workspace, known_agents, defer=False, *,
                                 projected_person=None, on_blocked=None, blocked_agents: tuple[str, ...] = (),
-                                workflow_step: bool = False):
+                                mention_rule: HumanMentionRule = HumanMentionRule.ANYWHERE):
     """None defers agent coordination; [] explicitly means no agent response.
 
     ``defer``: a person's send answers before the routing model is asked;
@@ -306,7 +307,7 @@ async def conversation_targets(event, channel, db, workspace, known_agents, defe
         guest=is_guest_source(event.source),
         blocked_agents=blocked_agents,
         people_only=addresses_people_only(event),
-        workflow_step=workflow_step,
+        mention_rule=mention_rule,
     )
     if targets is not None:
         return targets

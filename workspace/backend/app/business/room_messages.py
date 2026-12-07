@@ -8,7 +8,7 @@ from typing import Protocol
 from app.business.conversations import AppendedMessage, ApprovedTarget, Message, UnitOfWork
 from app.business.direct_messages import SESSION_REVOKED
 from app.business.room_approval import RoomApproval, RoomApprovalFacts, plan_approval, request_targets
-from app.business.room_routing import title_from_message
+from app.business.room_routing import HumanMentionRule, title_from_message
 from app.business.task_progress import TaskProgressState
 
 
@@ -85,18 +85,11 @@ class RoutingAssignment:
 
 
 @dataclass(frozen=True)
-class SelectedRecipients:
-    """Recipients of a server-written post that still needs normal room preparation."""
-
-    agents: tuple[str, ...]
-
-
-@dataclass(frozen=True)
 class RecordedNotice:
     """A decision line stored by the parent without addressing an agent."""
 
 
-PreparedDestination = RoutingAssignment | SelectedRecipients | ApprovedTarget | RecordedNotice
+PreparedDestination = RoutingAssignment | ApprovedTarget | RecordedNotice
 
 
 class RoomMessageStore(Protocol):
@@ -108,7 +101,8 @@ class RoomMessageStore(Protocol):
 
 
 class RoomPostPreparation(Protocol):
-    async def prepare(self, message: RoomPostMessage, *, selected: SelectedRecipients | None = None) -> PreparedRoomPost: ...
+    async def prepare(self, message: RoomPostMessage, *,
+                      mention_rule: HumanMentionRule = HumanMentionRule.ANYWHERE) -> PreparedRoomPost: ...
 
 
 class RoomPostContext(Protocol):
@@ -150,6 +144,7 @@ class RoomMessagePort(Protocol):
 
 class RoomMessageStaging(Protocol):
     async def stage_message(self, message: RoomPostMessage, prepared: PreparedDestination | None = None, *,
+                            mention_rule: HumanMentionRule = HumanMentionRule.ANYWHERE,
                             stage_parent: Callable[[], None] | None = None) -> AppendedMessage: ...
 
 
@@ -170,14 +165,13 @@ class RoomMessages:
         return await self._post(reply, key)
 
     async def stage_message(self, message: RoomPostMessage, prepared: PreparedDestination | None = None, *,
+                            mention_rule: HumanMentionRule = HumanMentionRule.ANYWHERE,
                             stage_parent: Callable[[], None] | None = None) -> AppendedMessage:
         """Post within the calling operation's unit of work."""
         if isinstance(prepared, RecordedNotice):
             return self.messages.append_notice(message)
         if prepared is None:
-            plan = await self.preparation.prepare(message)
-        elif isinstance(prepared, SelectedRecipients):
-            plan = await self.preparation.prepare(message, selected=prepared)
+            plan = await self.preparation.prepare(message, mention_rule=mention_rule)
         else:
             # These callers already assigned or approved a specific target.
             targets = list(prepared.agents) if isinstance(prepared, RoutingAssignment) else [prepared.agent]

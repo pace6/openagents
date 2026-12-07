@@ -4,6 +4,7 @@ import re
 from collections import defaultdict
 from collections.abc import Collection
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 from typing import List, Optional
 
 from markdown_it import MarkdownIt
@@ -111,7 +112,7 @@ def explicit_agent_targets(
 
 
 def explicit_human_mentions(content, known_agents):
-    return human_mentions_in_prose(mask_markdown_code(content), known_agents)
+    return _known_agent_mentions(mask_markdown_code(content), known_agents)
 
 
 def _locate_inline_code(state: StateInline, silent: bool) -> bool:
@@ -163,7 +164,7 @@ _CODE_MARKDOWN.block.ruler.before("reference", "footnote_body", _parse_footnote_
 def _inline_without_code(content: str, spans: list[tuple[int, int]]) -> str:
     chunks, end = [], 0
     for start, stop in spans:
-        chunks.extend((content[end:start], " " + "\n" * content[start:stop].count("\n")))
+        chunks.extend((content[end:start], " "))
         end = stop
     chunks.append(content[end:])
     return "".join(chunks)
@@ -183,7 +184,7 @@ def mask_markdown_code(content: str) -> str:
         start, stop = token.map
         lines = (start, stop)
         if token.type in ("fence", "code_block"):
-            replacements[lines] = [" " + "\n" * (stop - start - 1)]
+            replacements[lines] = [" "]
         elif token.type == "inline":
             spans = [child.meta["source_span"] for child in token.children or () if child.type == "code_inline"]
             inline_blocks[lines].append(_inline_without_code(token.content, spans) if spans else token.content)
@@ -196,15 +197,12 @@ def mask_markdown_code(content: str) -> str:
     prose, end = [], 0
     for (start, stop), parts in sorted(replacements.items()):
         prose.extend(source[end:start])
-        # Inline tokens omit quote markers. Keep the original quoted lines
-        # identifiable for callers that exclude quoted text after masking.
-        for line_number, line in enumerate(" ".join(parts).split("\n"), start):
-            prose.append(f"> {line}" if line_number < stop and source[line_number].startswith(">") else line)
+        prose.append(" ".join(parts))
         end = stop
     return "\n".join(prose + source[end:])
 
 
-def human_mentions_in_prose(text: str, known_agents: list[str]) -> list[str]:
+def _known_agent_mentions(text: str, known_agents: list[str]) -> list[str]:
     if not known_agents:
         return []
     # CJK text need not put spaces around mentions. Match known handles while
@@ -212,6 +210,11 @@ def human_mentions_in_prose(text: str, known_agents: list[str]) -> list[str]:
     handles = "|".join(re.escape(name) for name in sorted(known_agents, key=len, reverse=True))
     names = re.findall(rf"(?<![a-zA-Z0-9_@.+-])@({handles})(?![a-zA-Z0-9_@+-]|\.[a-zA-Z0-9_])", text)
     return list(dict.fromkeys(names))
+
+
+class HumanMentionRule(Enum):
+    ANYWHERE = "anywhere"
+    LEADING_FIRST = "leading_first"
 
 
 def human_mention_targets(
@@ -223,14 +226,19 @@ def human_mention_targets(
     guest: bool,
     blocked_agents: Collection[str],
     people_only: bool,
-    workflow_step: bool = False,
+    mention_rule: HumanMentionRule = HumanMentionRule.ANYWHERE,
 ) -> list[str] | None:
     """Return targets for a person's post, or None to continue recipient selection."""
-    if workflow_step:
-        # An active step reads the original post under its single-assignee rule.
-        lead = extract_leading_mention(content, known_agents)
-        if lead:
-            return [lead]
+    if mention_rule is HumanMentionRule.LEADING_FIRST:
+        # Issue work and an active workflow step keep the leading-address rule.
+        if extract_leading_mention(content, known_agents):
+            targets = []
+            remaining = content.lstrip()
+            while (name := extract_leading_mention(remaining, known_agents)):
+                if name not in targets:
+                    targets.append(name)
+                remaining = re.sub(r"^\s*(?:(?:,|and\b|&)\s*)?(?=@)", "", remaining[len(name) + 1:]).lstrip()
+            return targets
         if blocked_agents:
             return []
         text = re.sub(r"```[\s\S]*?```|`[^`]*`", "", content)
@@ -240,7 +248,7 @@ def human_mention_targets(
         group_text = text
 
     allowed_agents = [name for name in known_agents if name not in blocked_agents]
-    mentions = human_mentions_in_prose(text, allowed_agents)
+    mentions = _known_agent_mentions(text, allowed_agents)
     if not guest and (has_bots_all_mention(group_text) or has_bots_only_mention(group_text)):
         mentions = list(dict.fromkeys(mentions + [name for name in allowed_agents if name in room_bot_names]))
     if not mentions and extract_mentions(text, list(blocked_agents)):
