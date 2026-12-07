@@ -27,25 +27,27 @@ def test_room_mentions_keep_order_and_reject_email_addresses():
 
 @pytest.mark.parametrize(("content", "options", "targets"), [
     ("@reviewer and @worker @reviewer please check", {}, ["reviewer", "worker"]),
-    ("@worker review with @reviewer", {}, ["worker"]),
+    ("@worker review with @reviewer", {}, ["worker", "reviewer"]),
+    ("@worker and@reviewer please check", {}, ["worker"]),
     ("Please ask @reviewer and @worker", {}, ["reviewer", "worker"]),
-    ("@worker ask @all to read", {"people_only": True}, ["worker"]),
-    ("@worker ask @bots to read", {}, ["worker"]),
+    ("@worker ask @all to read", {"people_only": True}, ["worker", "reviewer"]),
+    ("@worker ask @bots to read", {}, ["worker", "reviewer"]),
     ("Please ask @reviewer and @all", {"people_only": True}, ["reviewer", "worker"]),
     ("Please ask @reviewer and @bots", {}, ["reviewer", "worker"]),
     ("Please ask @reviewer and @bots", {"guest": True}, ["reviewer"]),
     ("@worker review with @private", {"blocked_agents": ["private"]}, ["worker"]),
-    ("Please ask @worker and @private", {"blocked_agents": ["private"]}, []),
+    ("Please ask @worker and @private", {"blocked_agents": ["private"]}, ["worker"]),
+    ("Please ask @private", {"blocked_agents": ["private"]}, []),
     ("Please take a look", {"response_mode": "passive"}, []),
     ("Please ask @reviewer", {"response_mode": "passive"}, ["reviewer"]),
     ("Hello team", {"people_only": True}, []),
     ("Please take a look", {}, None),
 ])
-def test_human_mention_decision_preserves_v81_rules(content, options, targets):
+def test_human_mention_targets(content, options, targets):
     facts = dict(response_mode="proactive", guest=False, blocked_agents=[], people_only=False)
     facts.update(options)
     assert human_mention_targets(
-        content, ["worker", "reviewer", "other-room"], {"worker", "reviewer"}, **facts,
+        content, ["worker", "reviewer", "private", "other-room"], {"worker", "reviewer"}, **facts,
     ) == targets
 
 

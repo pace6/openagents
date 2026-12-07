@@ -5,7 +5,9 @@ from typing import Protocol
 
 from app.business.conversations import Message
 from app.business.direct_messages import NO_RESPONSE, PRIVATE_METADATA
-from app.business.room_messages import PreparedRoomPost, RoomAddress, RoomChanges, RoomNotice, RoomPostMessage
+from app.business.room_messages import (
+    PreparedRoomPost, RoomAddress, RoomChanges, RoomNotice, RoomPostMessage, SelectedRecipients,
+)
 from app.business.room_routing import (
     TASK_CHANNEL_PREFIX,
     director_rule,
@@ -113,7 +115,7 @@ class RoomPostRules:
     def __init__(self, facts: RoomRoutingFacts):
         self.facts = facts
 
-    async def prepare(self, request: RoomPostMessage) -> PreparedRoomPost:
+    async def prepare(self, request: RoomPostMessage, *, selected: SelectedRecipients | None = None) -> PreparedRoomPost:
         message = replace(request, payload=dict(request.payload or {}),
                           metadata={key: value for key, value in (request.metadata or {}).items()
                                     if key not in PRIVATE_METADATA})
@@ -163,13 +165,6 @@ class RoomPostRules:
             return PreparedRoomPost(message, changes, check_archive=True)
 
         notices = []
-        if person and identity.scope_checks_mentions:
-            known, denied = self.facts.allowed_agents(message, room, identity.email, members)
-            if room:
-                metadata["blocked_agents"] = denied
-                notices.extend(self.facts.blocked_notice(room, member.agent_name)
-                               for member in members if member.agent_name in denied)
-        mentions = extract_mentions(content, known)
         if person and room and not identity.guest:
             title = title_from_message(room, content)
             changes = replace(changes, title=title, posting_person=identity.email)
@@ -183,6 +178,17 @@ class RoomPostRules:
                                         agents_to_join=tuple(joins), drop_no_response_member=drop_sentinel),
                                     route_completion=complete, classify_task=task,
                                     check_archive=bool(person and room), check_title=bool(person and room and not identity.guest))
+
+        if selected is not None:
+            return planned(list(selected.agents), joins=selected.agents, drop_sentinel=True)
+
+        if person and identity.scope_checks_mentions:
+            known, denied = self.facts.allowed_agents(message, room, identity.email, members)
+            if room:
+                metadata["blocked_agents"] = denied
+                notices.extend(self.facts.blocked_notice(room, member.agent_name)
+                               for member in members if member.agent_name in denied)
+        mentions = extract_mentions(content, known)
 
         if not room:
             return planned()

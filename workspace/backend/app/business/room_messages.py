@@ -85,11 +85,18 @@ class RoutingAssignment:
 
 
 @dataclass(frozen=True)
+class SelectedRecipients:
+    """Recipients of a server-written post that still needs normal room preparation."""
+
+    agents: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class RecordedNotice:
     """A decision line stored by the parent without addressing an agent."""
 
 
-PreparedDestination = RoutingAssignment | ApprovedTarget | RecordedNotice
+PreparedDestination = RoutingAssignment | SelectedRecipients | ApprovedTarget | RecordedNotice
 
 
 class RoomMessageStore(Protocol):
@@ -101,7 +108,7 @@ class RoomMessageStore(Protocol):
 
 
 class RoomPostPreparation(Protocol):
-    async def prepare(self, message: RoomPostMessage) -> PreparedRoomPost: ...
+    async def prepare(self, message: RoomPostMessage, *, selected: SelectedRecipients | None = None) -> PreparedRoomPost: ...
 
 
 class RoomPostContext(Protocol):
@@ -169,6 +176,8 @@ class RoomMessages:
             return self.messages.append_notice(message)
         if prepared is None:
             plan = await self.preparation.prepare(message)
+        elif isinstance(prepared, SelectedRecipients):
+            plan = await self.preparation.prepare(message, selected=prepared)
         else:
             # These callers already assigned or approved a specific target.
             targets = list(prepared.agents) if isinstance(prepared, RoutingAssignment) else [prepared.agent]

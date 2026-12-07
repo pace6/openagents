@@ -127,20 +127,13 @@ def human_mention_targets(
     people_only: bool,
 ) -> list[str] | None:
     """Return targets for a person's post, or None to continue recipient selection."""
-    leading = []
-    remaining = content.lstrip()
-    while (name := extract_leading_mention(remaining, known_agents)):
-        if name not in leading:
-            leading.append(name)
-        remaining = re.sub(r"^\s*(?:(?:,|and\b|&)\s*)?(?=@)", "", remaining[len(name) + 1:]).lstrip()
-    if leading:
-        return leading
-    if blocked_agents:
+    allowed_agents = [name for name in known_agents if name not in blocked_agents]
+    mentions = explicit_human_mentions(content, allowed_agents)
+    if blocked_agents and not mentions:
         return []  # Never redirect a denied explicit request to someone else.
 
-    mentions = explicit_human_mentions(content, known_agents)
     if not guest and (has_bots_all_mention(content) or has_bots_only_mention(content)):
-        mentions = list(dict.fromkeys(mentions + [name for name in known_agents if name in room_bot_names]))
+        mentions = list(dict.fromkeys(mentions + [name for name in allowed_agents if name in room_bot_names]))
     if mentions or response_mode == "passive":
         return mentions
     if people_only:

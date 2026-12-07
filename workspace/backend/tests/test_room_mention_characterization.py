@@ -1,4 +1,4 @@
-"""v81 room routing outcomes at the message posting entry points."""
+"""Room mention routing outcomes at the message posting entry points."""
 
 import pytest
 
@@ -45,25 +45,30 @@ def post_room_message(client, workspace, room, content, *, headers, source="huma
 @pytest.mark.parametrize(("content", "targets"), [
     pytest.param("@agent-alpha please review", ["agent-alpha"], id="leading-bot"),
     pytest.param("@agent-beta @agent-alpha please review", ["agent-beta", "agent-alpha"], id="consecutive-leading"),
-    pytest.param("@agent-alpha please review with @agent-beta", ["agent-alpha"], id="leading-and-later"),
+    pytest.param("@agent-alpha and@agent-beta please review", ["agent-alpha"], id="leading-and-without-space"),
+    pytest.param("@agent-alpha please review with @agent-beta", ["agent-alpha", "agent-beta"], id="leading-and-later"),
     pytest.param("Please review with @agent-beta", ["agent-beta"], id="later-only"),
-    pytest.param("@agent-alpha ask @all to review", ["agent-alpha"], id="leading-and-all"),
-    pytest.param("@agent-alpha ask @bots to review", ["agent-alpha"], id="leading-and-bots"),
+    pytest.param("@agent-alpha ask @all to review", ["agent-alpha", "agent-beta"], id="leading-and-all"),
+    pytest.param("@agent-alpha ask @bots to review", ["agent-alpha", "agent-beta"], id="leading-and-bots"),
 ])
 def test_room_post_routes_human_mentions(client, workspace, thread, ann, content, targets):
     message = post_room_message(client, workspace, thread, content, headers=ann)
     assert message["metadata"]["target_agents"] == targets
 
 
-def test_leading_allowed_bot_still_receives_post_with_a_blocked_bot(client, workspace, thread, ann, db):
+@pytest.mark.parametrize(("content", "targets"), [
+    pytest.param("@agent-alpha review with @agent-private", ["agent-alpha"], id="leading-allowed"),
+    pytest.param("Hi @agent-alpha @agent-private", ["agent-alpha"], id="later-allowed"),
+])
+def test_room_post_routes_allowed_mentions_with_a_denied_bot(client, workspace, thread, ann, db, content, targets):
     db.add(WorkspaceMember(workspace_id=workspace["id"], agent_name="agent-private",
                            owner_email="ben@issue.test", status="online"))
     db.add(ChannelMember(channel_id=thread.id, agent_name="agent-private"))
     db.commit()
 
-    message = post_room_message(client, workspace, thread, "@agent-alpha review with @agent-private", headers=ann)
+    message = post_room_message(client, workspace, thread, content, headers=ann)
     assert message["metadata"]["blocked_agents"] == ["agent-private"]
-    assert message["metadata"]["target_agents"] == ["agent-alpha"]
+    assert message["metadata"]["target_agents"] == targets
 
 
 def test_passive_room_still_routes_a_persons_later_mention(client, workspace, thread, ann, db):

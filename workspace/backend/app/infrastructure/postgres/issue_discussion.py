@@ -14,7 +14,7 @@ from app.business.issue_discussion import (
 )
 from app.business.files import reader_of
 from app.business.issues import IssueAuthor
-from app.business.room_messages import RoomAddress, RoomMessageStaging, RoomPostMessage
+from app.business.room_messages import RoomAddress, RoomMessageStaging, RoomPostMessage, SelectedRecipients
 from app.business.rooms import RoomLifecycleEvent, RoomLifecycleKind, RoomLifecyclePort
 from app.infrastructure.issue_discussion import comment_data, discussion_entries
 from app.infrastructure.issue_signals import append_issue_comment
@@ -260,17 +260,18 @@ class PostgresIssueWorkRooms:
             getattr(event.visibility, "value", event.visibility)))
         return name
 
-    def stage_post(self, room, request, content, files):
+    def stage_post(self, room, request, content, files, *, kickoff=False):
         store = _store()
         workspace = store.db.get(Workspace, store.workspace_id)
         source = request.author.source
+        selected = SelectedRecipients(request.agents) if kickoff else None
         event = Event(type="workspace.message.posted", source=source, target=f"channel/{room}", payload={
             "content": content, "message_type": "chat", "sender_name": request.author.name,
             "sender_email": source.removeprefix("human:") if "@" in source else None,
             **({"attachments": [asdict(file) for file in files]} if files else {}),
-        }, metadata={"target_agents": list(request.agents)})
+        }, metadata={} if kickoff else {"target_agents": list(request.agents)})
         message = RoomPostMessage(event.id, store.workspace_id, event.type, event.source, RoomAddress(event.target),
                                   event.timestamp, event.payload, event.metadata, event.visibility)
         with self.post_scope(store.db, store.workspace_id, parent_owns_commit=True, schedule=self.schedule,
                              token=workspace.password_hash, collect_notices=False):
-            return asyncio.run(self.posts.stage_message(message)).message
+            return asyncio.run(self.posts.stage_message(message, selected)).message

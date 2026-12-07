@@ -177,7 +177,8 @@ class IssueWorkRooms(Protocol):
     def workspace_id(self) -> str: ...
     def event_write_allowed(self) -> bool: ...
     def stage_room(self, request: WorkRequest) -> str: ...
-    def stage_post(self, room: str, request: WorkRequest, content: str, files: list[FileView]) -> Message: ...
+    def stage_post(self, room: str, request: WorkRequest, content: str, files: list[FileView], *,
+                   kickoff: bool = False) -> Message: ...
 
 
 class IssueDiscussionSignals(IssueSignals, Protocol):
@@ -565,7 +566,9 @@ class IssueDiscussions(IssueSharingReads):
                 channel = self._create_work_room(request)
                 self._link_work_room(issue, channel)
                 attachments = self.task_attachments(issue.id, files)
-                wake = self._post_work(channel, request, self._kickoff_text(issue, request, discussion), attachments)
+                wake = self._post_work(
+                    channel, request, self._kickoff_text(issue, request, discussion), attachments, kickoff=True,
+                )
             self._record_work_progress(issue.id)
         except Exception:
             logger.exception("Issue comment saved but agent dispatch failed")
@@ -588,11 +591,11 @@ class IssueDiscussions(IssueSharingReads):
             self.issues.link_room(issue, str(channel.id))
             self._commit()
 
-    def _post_work(self, room, request, text, files):
+    def _post_work(self, room, request, text, files, *, kickoff=False):
         with self._transaction():
             if not self.rooms.event_write_allowed():
                 raise IssueRejected("forbidden", "rejected by guard")
-            posted = self.rooms.stage_post(room, request, text, files)
+            posted = self.rooms.stage_post(room, request, text, files, kickoff=kickoff)
             self._commit()
             return posted
 

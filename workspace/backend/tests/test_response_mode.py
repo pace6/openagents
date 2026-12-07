@@ -57,13 +57,12 @@ def test_passive_requires_an_agent_mention(db, multi_agent_workspace, content, e
 
 
 @pytest.mark.parametrize('mode', ['proactive', 'passive'])
-def test_denied_mention_is_not_redirected(db, multi_agent_workspace, mode):
-    # "hey @a, cc @b" with @a denied must not hand a's request to b.
+def test_allowed_mention_routes_alongside_denied_mention(db, multi_agent_workspace, mode):
     ws, ch = multi_agent_workspace['workspace'], multi_agent_workspace['channel']
     ch.response_mode = mode
     event = _make_event('human:user', f'channel/{ch.name}', 'hey @agent-master, cc @agent-worker')
     event.metadata['blocked_agents'] = ['agent-master']
-    assert _run(conversation_targets(event, ch, db, ws, ['agent-worker'])) == []
+    assert _run(conversation_targets(event, ch, db, ws, ['agent-worker'])) == ['agent-worker']
 
 
 def test_passive_agent_reply_does_not_start_a_loop(db, multi_agent_workspace):
