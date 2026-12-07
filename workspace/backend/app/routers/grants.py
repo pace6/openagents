@@ -25,7 +25,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.boundary.sharing import agent_sharing_operations
-from app.business.agent_sharing import GrantResource, ResourceGrantInput, SharingRefused
+from app.business.agent_sharing import AgentGrantResource, GrantResource, ResourceGrantInput, ServiceGrantResource, SharingRefused
 from app.database import get_db
 from app.models import ResourceGrant, SecurityGroup, WorkspaceMember
 from app.response import ResponseCode, json_response, success_response
@@ -106,7 +106,11 @@ def _manager_or_err(db: Session, ctx: _Ctx, res: Resource):
 
 
 def _sharing_resource(res: Resource) -> GrantResource:
-    return GrantResource(res.kind, res.id, res.owner)
+    if res.kind == "agent":
+        return AgentGrantResource(res.id, res.owner, res.obj.display_name, res.obj.example_requests or ())
+    if res.kind == "service":
+        return ServiceGrantResource(res.id, res.owner)
+    raise ValueError(f"Unsupported Sharing grant resource: {res.kind}")
 
 
 def _parse_expires(raw: Optional[str]):
@@ -194,11 +198,9 @@ def preview_grant(
     if err:
         return err
     if res.kind in ("agent", "service"):
-        examples = (res.obj.example_requests or ()) if res.kind == "agent" else ()
         with agent_sharing_operations(db, ctx.wid, ctx.viewer) as (sharing, _):
             try:
-                preview = sharing.preview_grant(ctx.workspace, _sharing_resource(res), _resource_title(res),
-                                                examples, grantee_kind, grantee_id)
+                preview = sharing.preview_grant(ctx.workspace, _sharing_resource(res), grantee_kind, grantee_id)
             except SharingRefused as exc:
                 return json_response(exc.status, str(exc))
         return success_response(preview)
@@ -264,8 +266,7 @@ def add_grant(
                                    body.expires_at, body.budget, body.note)
         with agent_sharing_operations(db, ctx.wid, ctx.viewer) as (sharing, actor):
             try:
-                grant, created = sharing.grant_resource(ctx.workspace, actor, _sharing_resource(res), query, by,
-                                                        _resource_title(res))
+                grant, created = sharing.grant_resource(ctx.workspace, actor, _sharing_resource(res), query, by)
             except SharingRefused as exc:
                 return json_response(exc.status, str(exc))
         logger.info("grants: %s granted %s on %s/%s to %s:%s", by, grant.rights, res.kind, res.id,

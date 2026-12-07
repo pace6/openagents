@@ -88,6 +88,8 @@ TEMPORARY_IMPORTS = {
         "Tasks slice: look up the linked task before parking or releasing held work.",
     ("app.infrastructure.postgres.agent_sharing", "app.services.access_model", "can_manage"):
         "Sharing/Workspace push 2: the resource-management fact for grant operations.",
+    ("app.infrastructure.postgres.agent_sharing", "app.services.access_model", "grantee_label"):
+        "Sharing/Workspace push 2: the grantee label and identifier fallback for grant previews.",
     ("app.infrastructure.postgres.held_work", "app.services.access_model", "can_use_service"):
         "Sharing/Workspace push 2: the fresh service act fact before held release.",
     ("app.infrastructure.postgres.request_rights", "app.services.access_model", "can_use_service"):

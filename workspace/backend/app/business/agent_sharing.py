@@ -5,7 +5,7 @@ from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
-from typing import Protocol
+from typing import ClassVar, Literal, Protocol
 
 from app.business.approvals import ApprovalWorkspace
 from app.business.conversations import UnitOfWork
@@ -69,10 +69,30 @@ class GrantRecord(Protocol):
 
 
 @dataclass(frozen=True)
-class GrantResource:
-    kind: str
+class AgentGrantResource:
+    kind: ClassVar[Literal["agent"]] = "agent"
     id: str
     owner: str | None
+    display_name: str | None
+    examples: Sequence[str]
+
+    @property
+    def title(self) -> str:
+        return self.display_name or f"@{self.id}"
+
+
+@dataclass(frozen=True)
+class ServiceGrantResource:
+    kind: ClassVar[Literal["service"]] = "service"
+    id: str
+    owner: str | None
+
+    @property
+    def title(self) -> str:
+        return self.id
+
+
+GrantResource = AgentGrantResource | ServiceGrantResource
 
 
 @dataclass(frozen=True)
@@ -232,11 +252,11 @@ class AgentSharingPort(Protocol):
 
     def resource_grants(self, workspace: str, resource: GrantResource) -> list[GrantRecord]: ...
 
-    def preview_grant(self, workspace: ApprovalWorkspace, resource: GrantResource, title: str,
-                      examples: Sequence[str], grantee_kind: str | None, grantee_id: str | None) -> dict: ...
+    def preview_grant(self, workspace: ApprovalWorkspace, resource: GrantResource,
+                      grantee_kind: str | None, grantee_id: str | None) -> dict: ...
 
     def grant_resource(self, workspace: ApprovalWorkspace, actor: SharingActor, resource: GrantResource,
-                       query: ResourceGrantInput, by: str, title: str) -> tuple[GrantRecord, bool]: ...
+                       query: ResourceGrantInput, by: str) -> tuple[GrantRecord, bool]: ...
 
     def revoke_resource_grant(self, workspace: str, resource: GrantResource | None, grant: GrantRecord,
                               administrator: bool, by: str) -> bool: ...
@@ -387,12 +407,14 @@ class AgentSharing:
         self._require_grant_manager(workspace, resource)
         return self.grants.resource_grants(workspace, resource)
 
-    def preview_grant(self, workspace, resource, title, examples, grantee_kind, grantee_id):
+    def preview_grant(self, workspace, resource, grantee_kind, grantee_id):
         wid = str(workspace.id)
         self._require_grant_manager(wid, resource)
+        title = resource.title
         items = [{"kind": resource.kind, "id": resource.id, "title": title}]
-        items.extend({"kind": "example_request", "id": f"{resource.id}#{index}", "title": example}
-                     for index, example in enumerate(examples))
+        if isinstance(resource, AgentGrantResource):
+            items.extend({"kind": "example_request", "id": f"{resource.id}#{index}", "title": example}
+                         for index, example in enumerate(resource.examples))
         result = {"resource_kind": resource.kind, "resource_id": resource.id, "title": title, "items": items}
         if grantee_kind and grantee_id:
             kind, key = self._resource_grantee(workspace, grantee_kind, grantee_id)
@@ -417,7 +439,7 @@ class AgentSharing:
             raise SharingRefused(404, "Group not found")
         return kind, key
 
-    def grant_resource(self, workspace, actor, resource, query, by, title):
+    def grant_resource(self, workspace, actor, resource, query, by):
         self.work.open()
         try:
             wid = str(workspace.id)
@@ -432,6 +454,7 @@ class AgentSharing:
                                        (query.note or "").strip() or None)
             grant, created = self.grants.create_resource_grant(wid, draft)
             if created and draft.grantee_kind == "human" and draft.grantee_id != actor.email:
+                title = resource.title
                 self.notifications.notify(wid, NotificationDraft(
                     f"human:{actor.email}" if actor.email else "system:sharing",
                     f"{self._label(actor)} shared the {draft.resource_kind} “{title}” with you",
