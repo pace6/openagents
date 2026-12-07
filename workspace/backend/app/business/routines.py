@@ -83,6 +83,13 @@ class Routine:
     created_at: datetime | None = None
     stored_schedule: StoredSchedule | None = None
 
+    def __post_init__(self) -> None:
+        if self.stored_schedule is None:
+            if self.schedule is None:
+                raise ValueError("A routine requires a schedule or stored schedule fields")
+        elif self.schedule != self.stored_schedule.effective():
+            raise ValueError("The routine schedule must match the stored schedule fields")
+
     @property
     def schedule_fields(self) -> RoutineSchedule | StoredSchedule:
         if self.stored_schedule is not None:

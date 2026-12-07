@@ -4,11 +4,36 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.business.routine_schedule import DailySchedule, IntervalSchedule, RoutineScheduleInput, compute_next_fires_at
+from app.business.routine_schedule import (
+    DailySchedule, IntervalSchedule, RoutineScheduleInput, StoredSchedule, compute_next_fires_at,
+)
 from app.business.routines import (
     CancelRoutine, CreateRoutine, EditRoutine, PersonalRoutineAgent, QueueRoutine, Routine, RoutineCaller,
     RoutineFire, RoutineOperations, RoutineRejected, RoutineReply, SourceRoom,
 )
+
+
+@pytest.mark.parametrize("schedule, stored", [
+    (None, None),
+    (None, StoredSchedule(None, None, None, 20)),
+    (IntervalSchedule(15), StoredSchedule(None, None, None, 20)),
+    (DailySchedule(9, 0), StoredSchedule(9, 30, None, None)),
+])
+def test_routine_refuses_inconsistent_schedule_facts(schedule, stored):
+    with pytest.raises(ValueError, match="schedule"):
+        Routine("r", "ws", "Daily", "Task", None, schedule, "one", "queue",
+                datetime.now(timezone.utc), stored_schedule=stored)
+
+
+@pytest.mark.parametrize("schedule, stored", [
+    (None, StoredSchedule(9, None, None, None)),
+    (IntervalSchedule(15), StoredSchedule(None, 30, None, 15)),
+])
+def test_routine_keeps_incomplete_or_stray_stored_fields(schedule, stored):
+    routine = Routine("r", "ws", "Daily", "Task", None, schedule, "one", "queue",
+                      datetime.now(timezone.utc), stored_schedule=stored)
+    assert routine.schedule == schedule
+    assert routine.schedule_fields == stored
 
 
 class MemoryRoutinePorts:

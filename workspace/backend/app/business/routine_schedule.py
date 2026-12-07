@@ -39,6 +39,13 @@ class StoredSchedule:
     days: list[int] | None
     interval_minutes: int | None
 
+    def effective(self) -> RoutineSchedule | None:
+        if self.interval_minutes is not None:
+            return IntervalSchedule(self.interval_minutes)
+        if self.hour is not None and self.minute is not None:
+            return DailySchedule(self.hour, self.minute, self.days)
+        return None
+
 
 class ScheduleRejected(ValueError):
     pass
