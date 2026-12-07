@@ -2,16 +2,38 @@
 
 import pytest
 
-from app.models import Channel, ChannelMember, WorkspaceMember
+from app.config import config
+from app.models import Channel, ChannelHumanMember, ChannelMember, WorkspaceMember
 from app.services.guest_identity import GUEST_CAPABILITY
-from tests.characterization_helpers import join_share_guest, published_share, saved, share_token
-from tests.test_issues import _bearer, two_members  # noqa: F401
-from tests.test_routing_choice import thread  # noqa: F401
+from tests.characterization_helpers import join_share_guest, published_share, saved, share_token, sign_in  # noqa: F401
 from tests.test_visibility import no_push  # noqa: F401
 
 
-def post_room_message(client, workspace, room, content, *, source="human:ann@acme.test", headers=None):
-    return saved(client.post("/v1/events", headers=headers if headers is not None else _bearer("ann"), json={
+@pytest.fixture
+def ann(workspace, sign_in):
+    return sign_in(workspace, "ann")
+
+
+@pytest.fixture
+def thread(db, workspace, ann, sign_in, monkeypatch):
+    sign_in(workspace, "ben")
+    monkeypatch.setattr(config, "ROUTER_LLM_ENABLED", False)
+    db.get(WorkspaceMember, (workspace["id"], "agent-alpha")).owner_email = "ann@issue.test"
+    db.add(WorkspaceMember(workspace_id=workspace["id"], agent_name="agent-beta",
+                           owner_email="ann@issue.test", status="online"))
+    room = Channel(workspace_id=workspace["id"], name="routing-test", title="Routing test",
+                   status="active", visibility="private")
+    db.add(room)
+    db.flush()
+    db.add_all(ChannelMember(channel_id=room.id, agent_name=name) for name in ("agent-alpha", "agent-beta"))
+    db.add_all(ChannelHumanMember(channel_id=room.id, user_email=email)
+               for email in ("ann@issue.test", "ben@issue.test"))
+    db.commit()
+    return room
+
+
+def post_room_message(client, workspace, room, content, *, headers, source="human:ann@issue.test"):
+    return saved(client.post("/v1/events", headers=headers, json={
         "network": workspace["id"],
         "type": "workspace.message.posted",
         "source": source,
@@ -28,26 +50,26 @@ def post_room_message(client, workspace, room, content, *, source="human:ann@acm
     pytest.param("@agent-alpha ask @all to review", ["agent-alpha"], id="leading-and-all"),
     pytest.param("@agent-alpha ask @bots to review", ["agent-alpha"], id="leading-and-bots"),
 ])
-def test_room_post_routes_human_mentions(client, workspace, thread, content, targets):
-    message = post_room_message(client, workspace, thread, content)
+def test_room_post_routes_human_mentions(client, workspace, thread, ann, content, targets):
+    message = post_room_message(client, workspace, thread, content, headers=ann)
     assert message["metadata"]["target_agents"] == targets
 
 
-def test_leading_allowed_bot_still_receives_post_with_a_blocked_bot(client, workspace, thread, db):
+def test_leading_allowed_bot_still_receives_post_with_a_blocked_bot(client, workspace, thread, ann, db):
     db.add(WorkspaceMember(workspace_id=workspace["id"], agent_name="agent-private",
-                           owner_email="ben@acme.test", status="online"))
+                           owner_email="ben@issue.test", status="online"))
     db.add(ChannelMember(channel_id=thread.id, agent_name="agent-private"))
     db.commit()
 
-    message = post_room_message(client, workspace, thread, "@agent-alpha review with @agent-private")
+    message = post_room_message(client, workspace, thread, "@agent-alpha review with @agent-private", headers=ann)
     assert message["metadata"]["blocked_agents"] == ["agent-private"]
     assert message["metadata"]["target_agents"] == ["agent-alpha"]
 
 
-def test_passive_room_still_routes_a_persons_later_mention(client, workspace, thread, db):
+def test_passive_room_still_routes_a_persons_later_mention(client, workspace, thread, ann, db):
     thread.response_mode = "passive"
     db.commit()
-    message = post_room_message(client, workspace, thread, "Please review with @agent-beta")
+    message = post_room_message(client, workspace, thread, "Please review with @agent-beta", headers=ann)
     assert message["metadata"]["target_agents"] == ["agent-beta"]
 
 
