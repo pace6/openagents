@@ -8,12 +8,12 @@ from typing import List, Optional
 from sqlalchemy import select
 
 from app.business.room_routing import (
-    addresses_people_only, has_bots_all_mention, has_bots_only_mention,
+    addresses_people_only,
     has_single_agent_assignment, is_routing_agent_online, routing_choice,
-    explicit_human_mentions,
     extract_leading_mention,
     fallback_targets,
     has_response_mode,
+    human_mention_targets,
     named_agent_recipient,
 )
 from app.config import config
@@ -288,44 +288,26 @@ async def conversation_targets(event, channel, db, workspace, known_agents, defe
     if not has_response_mode(channel):
         return None
     content = str((event.payload or {}).get("content") or "")
-    lead = extract_leading_mention(content, known_agents)
     if (event.source or "").startswith("openagents:"):
         if (channel.response_mode or "proactive") != "passive":
             return None
         sender = event.source[len("openagents:"):]
+        lead = extract_leading_mention(content, known_agents)
         return [lead] if lead and lead != sender else []
     if not (event.source or "").startswith("human:"):
         return None
-    if lead:
-        # Consecutive leading mentions address multiple agents in either mode.
-        targets = []
-        remaining = content.lstrip()
-        while (name := extract_leading_mention(remaining, known_agents)):
-            if name not in targets:
-                targets.append(name)
-            remaining = re.sub(r"^\s*(?:(?:,|and\b|&)\s*)?(?=@)", "", remaining[len(name) + 1:]).lstrip()
-        return targets
-    # An @agent anywhere in a person's message addresses that agent, in either
-    # mode: "看一下这个 @codex" means the same as "@codex 看一下这个".
-    if event.metadata.get("blocked_agents"):
-        return []  # Never redirect a denied explicit request to someone else.
-    mentions = explicit_human_mentions(content, known_agents)
-    # @all from a person calls every bot in the room as well as its people
-    # (Pixel Team #39); @everyone and @ทุกคน call the people only, and @bots
-    # or @บอท the bots only (#53). A bot's own @all never gets here (this is a
-    # person's message): bots would wake each other. A bot's @bots is
-    # bot_post.called_room_bots, where the chain's depth ends it.
     from app.services.guest_identity import is_guest_source
-    if (event.source.startswith("human:") and not is_guest_source(event.source)
-            and (has_bots_all_mention(content) or has_bots_only_mention(content))):
-        in_room = {p.agent_name for p in channel.participants or [] if p.agent_name != "__no_response__"}
-        mentions = list(dict.fromkeys(mentions + [n for n in known_agents if n in in_room]))
-    if (channel.response_mode or "proactive") == "passive":
-        return mentions
-    if addresses_people_only(event) and not mentions:
-        return []
-    if mentions:
-        return mentions
+    targets = human_mention_targets(
+        content,
+        known_agents,
+        {p.agent_name for p in channel.participants or [] if p.agent_name != "__no_response__"},
+        response_mode=channel.response_mode,
+        guest=is_guest_source(event.source),
+        blocked_agents=event.metadata.get("blocked_agents") or (),
+        people_only=addresses_people_only(event),
+    )
+    if targets is not None:
+        return targets
     from app.models import WorkspaceMember
     from app.services.access_model import channel_participant_emails
     from app.services.message_identity import human_sender_email

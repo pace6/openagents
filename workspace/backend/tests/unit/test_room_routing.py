@@ -1,5 +1,7 @@
 from types import SimpleNamespace as Record
 
+import pytest
+
 from app.business.room_routing import (
     director_rule,
     explicit_agent_targets,
@@ -8,6 +10,7 @@ from app.business.room_routing import (
     extract_mentions,
     fallback_targets,
     has_response_mode,
+    human_mention_targets,
     named_agent_recipient,
 )
 
@@ -20,6 +23,30 @@ def test_room_mentions_keep_order_and_reject_email_addresses():
     assert explicit_human_mentions("`@reviewer` @worker@example.test 你好@reviewer @worker", known) == [
         "reviewer", "worker",
     ]
+
+
+@pytest.mark.parametrize(("content", "options", "targets"), [
+    ("@reviewer and @worker @reviewer please check", {}, ["reviewer", "worker"]),
+    ("@worker review with @reviewer", {}, ["worker"]),
+    ("Please ask @reviewer and @worker", {}, ["reviewer", "worker"]),
+    ("@worker ask @all to read", {"people_only": True}, ["worker"]),
+    ("@worker ask @bots to read", {}, ["worker"]),
+    ("Please ask @reviewer and @all", {"people_only": True}, ["reviewer", "worker"]),
+    ("Please ask @reviewer and @bots", {}, ["reviewer", "worker"]),
+    ("Please ask @reviewer and @bots", {"guest": True}, ["reviewer"]),
+    ("@worker review with @private", {"blocked_agents": ["private"]}, ["worker"]),
+    ("Please ask @worker and @private", {"blocked_agents": ["private"]}, []),
+    ("Please take a look", {"response_mode": "passive"}, []),
+    ("Please ask @reviewer", {"response_mode": "passive"}, ["reviewer"]),
+    ("Hello team", {"people_only": True}, []),
+    ("Please take a look", {}, None),
+])
+def test_human_mention_decision_preserves_v81_rules(content, options, targets):
+    facts = dict(response_mode="proactive", guest=False, blocked_agents=[], people_only=False)
+    facts.update(options)
+    assert human_mention_targets(
+        content, ["worker", "reviewer", "other-room"], {"worker", "reviewer"}, **facts,
+    ) == targets
 
 
 def test_agent_targets_distinguish_unspecified_and_explicitly_silent():
