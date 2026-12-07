@@ -256,3 +256,12 @@ def test_pixel_bot_reaches_files_through_bot_tools(client, workspace, db, monkey
     assert shown["ok"] is False and "text only" in shown["text"]
     assert tool("workspace_manage_files", {"action": "trash", "path": "Notes"})["ok"] is True
     assert _by_name(db, workspace, "Notes/n.md") is None
+
+
+def test_a_bot_that_names_no_folder_saves_into_its_askers_own_folder(client, workspace, db, monkeypatch):
+    # pixel-team #149: never the top level of Files.
+    ids, ref, key = _setup_files(client, workspace, db, monkeypatch)
+    saved = _call(client, key, "workspace_upload_file", {"reference": ref, "name": "build.log", "text": "ok"})
+    assert saved["isError"] is False, saved
+    record = _by_name(db, workspace, f"people/{OWNER}/build.log")
+    assert record is not None and get_file_store().read(record.storage_key) == b"ok"

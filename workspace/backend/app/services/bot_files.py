@@ -42,6 +42,8 @@ from sqlalchemy import or_, select
 logger = logging.getLogger(__name__)
 
 _FOLDER = "A folder in Files, e.g. \"Reports\" or \"Reports/2026\"; leave out for the top level."
+_UPLOAD_FOLDER = ("A folder in Files, e.g. \"Reports\" or \"Reports/2026\"; leave out for the own folder of whoever "
+                  "asked (people/<their email>), never the top level.")
 _CREATE_FOLDER = "Make the folder when Files has none by that name (an existing one is found whatever its letter case)."
 
 TOOLS = [
@@ -91,7 +93,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "reference": {"type": "string", "description": "The wake payload's reference, exactly as received."},
-                "folder": {"type": "string", "description": _FOLDER},
+                "folder": {"type": "string", "description": _UPLOAD_FOLDER},
                 "create_folder": {"type": "boolean", "description": _CREATE_FOLDER},
                 "name": {"type": "string", "description": "The file's name, e.g. \"notes.md\". Optional with url."},
                 "text": {"type": "string", "description": "The file's content as text. Give one of text, base64 or url."},
@@ -353,6 +355,15 @@ async def upload(db, cfg, fields: dict, owner_email: Optional[str], args: dict) 
     if folder is None:
         raise fw.Refused(400, "That is not a folder path.")
     folder = _destination(db, wid, folder, args.get("create_folder") is True)
+    room = (fields.get("c") or "").removeprefix("channel/") if (fields.get("c") or "").startswith("channel/") else None
+    if not folder:
+        # No folder named: the asker's own folder, as a file saved with a bare
+        # name over HTTP (services/personal_files), so bots stop filling the
+        # top level (pixel-team #149).
+        from app.services.personal_files import personal_folder
+        from app.services.thread_activity import reply_requester
+        asker = reply_requester(db, wid, f"openagents:{cfg.agent_name}", f"channel/{room}", {}) if room else None
+        folder = personal_folder(asker or owner_email) or ""
 
     name = string_arg(args, "name")
     content_type = (string_arg(args, "content_type") or "").strip() or None
@@ -376,7 +387,6 @@ async def upload(db, cfg, fields: dict, owner_email: Optional[str], args: dict) 
         content_type = guessed or ("text/plain" if sources[0] == "text" else "application/octet-stream")
 
     vis = string_arg(args, "visibility")
-    room = (fields.get("c") or "").removeprefix("channel/") if (fields.get("c") or "").startswith("channel/") else None
     from app.services import virtual_rooms
     from fastapi import HTTPException
     try:

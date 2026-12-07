@@ -431,6 +431,10 @@ files to its posts: A bot's message with files, below):
   A taken name gets "(2)", never overwritten. The file is the bot's
   (`openagents:<bot>`); `visibility` public or private, else it follows the
   room the bot was asked in, as a file a person puts into a thread does.
+  With no `folder` it goes into the asker's own folder (`people/<email>`,
+  the person whose message woke the bot in that room, else the bot's
+  owner), as a file a person saves with a bare name does
+  (`services/personal_files.py`), never the top level (Pixel Team #149).
 - `workspace_manage_files` with `action`: `create_folder`, `move` (a file or
   a folder, by `path` or `file_id`, `to` its new path: rename or move),
   `trash` and `restore` (`trash_id`). No purge: nothing a bot does deletes
