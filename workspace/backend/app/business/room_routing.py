@@ -7,7 +7,6 @@ from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
 from markdown_it import MarkdownIt
-from markdown_it.rules_block.reference import reference
 from markdown_it.rules_block.state_block import StateBlock
 from markdown_it.rules_inline.backticks import backtick
 from markdown_it.rules_inline.state_inline import StateInline
@@ -126,18 +125,39 @@ def _locate_inline_code(state: StateInline, silent: bool) -> bool:
 _FOOTNOTE_DEFINITION = re.compile(r"\[\^[^\]\r\n]+\]:")
 
 
-def _reference_without_footnotes(state: StateBlock, start_line: int, end_line: int, silent: bool) -> bool:
-    # The chat renderer parses GFM footnote bodies as Markdown. Keep them
-    # available for inline code parsing when using the CommonMark backend parser.
+def _parse_footnote_body(state: StateBlock, start_line: int, end_line: int, silent: bool) -> bool:
     start = state.bMarks[start_line] + state.tShift[start_line]
-    if _FOOTNOTE_DEFINITION.match(state.src, start):
+    label = _FOOTNOTE_DEFINITION.match(state.src, start)
+    if label is None or state.is_code_block(start_line):
         return False
-    return reference(state, start_line, end_line, silent)
+    if silent:
+        return True
+
+    indent = state.blkIndent + 4
+    stop = start_line + 1
+    while stop < end_line:
+        next_line = state.skipEmptyLines(stop)
+        if next_line >= end_line or state.sCount[next_line] < indent:
+            break
+        stop = next_line + 1
+
+    first_line = state.src[label.end():state.eMarks[start_line]].lstrip(" \t")
+    continuation = state.getLines(start_line + 1, stop, indent, False)
+    body = StateBlock(first_line + "\n" + continuation, state.md, state.env, state.tokens)
+    body.level = state.level + 1
+    first_token = len(state.tokens)
+    state.md.block.tokenize(body, 0, body.lineMax)
+    for token in state.tokens[first_token:]:
+        if token.map is not None:
+            token.map = [line + start_line for line in token.map]
+    state.line = stop
+    return True
 
 
 _CODE_MARKDOWN = MarkdownIt("commonmark", {"html": False}).enable("table").enable("strikethrough")
 _CODE_MARKDOWN.inline.ruler.at("backticks", _locate_inline_code)
-_CODE_MARKDOWN.block.ruler.at("reference", _reference_without_footnotes)
+_CODE_MARKDOWN.block.ruler.before("reference", "footnote_body", _parse_footnote_body,
+                                {"alt": ["paragraph", "reference"]})
 
 
 def _inline_without_code(content: str, spans: list[tuple[int, int]]) -> str:
@@ -200,14 +220,27 @@ def human_mention_targets(
     guest: bool,
     blocked_agents: Collection[str],
     people_only: bool,
+    workflow_step: bool = False,
 ) -> list[str] | None:
     """Return targets for a person's post, or None to continue recipient selection."""
+    if workflow_step:
+        # An active step reads the original post under its single-assignee rule.
+        lead = extract_leading_mention(content, known_agents)
+        if lead:
+            return [lead]
+        if blocked_agents:
+            return []
+        text = re.sub(r"```[\s\S]*?```|`[^`]*`", "", content)
+        group_text = content
+    else:
+        text = mask_markdown_code(content)
+        group_text = text
+
     allowed_agents = [name for name in known_agents if name not in blocked_agents]
-    text = mask_markdown_code(content)
     mentions = _known_agent_mentions(text, allowed_agents)
-    if not guest and (has_bots_all_mention(text) or has_bots_only_mention(text)):
+    if not guest and (has_bots_all_mention(group_text) or has_bots_only_mention(group_text)):
         mentions = list(dict.fromkeys(mentions + [name for name in allowed_agents if name in room_bot_names]))
-    if not mentions and _known_agent_mentions(text, list(blocked_agents)):
+    if not mentions and extract_mentions(text, list(blocked_agents)):
         return []  # Never redirect a denied explicit request to someone else.
 
     if mentions or response_mode == "passive":

@@ -16,7 +16,7 @@ from app.business.issues import (
     IssueRoomAccess, IssueSignals, Issues, parse_bot_issue_number, select_issue_attachments, set_issue_status,
 )
 from app.business.room_names import PERSONAL_ONLY
-from app.business.room_routing import explicit_human_mentions, mask_markdown_code
+from app.business.room_routing import explicit_human_mentions
 
 logger = logging.getLogger("app.routers.issues")
 WORK_FAILED = "Your comment was saved, but the agent request could not be delivered. Check the linked work before trying again."
@@ -224,13 +224,7 @@ def effective_roster(creator: IssueAuthor, authors: Sequence[IssueAuthor], rooms
 
 
 def mentioned_issue_agents(text: str, candidates: Sequence[str]) -> list[str]:
-    prose = mask_markdown_code(re.sub(r"(?m:^>.*$)", "", text))
-    positions = []
-    for name in candidates:
-        match = re.search(r"(?<![\w@])@" + re.escape(name) + r"(?![\w@-]|\.[\w-])", prose)
-        if match:
-            positions.append((match.start(), name))
-    return [name for _, name in sorted(positions)]
+    return explicit_human_mentions(re.sub(r"(?m:^>.*$)", "", text), list(candidates))
 
 
 def issue_followers(issue: IssueRecord) -> set[str]:

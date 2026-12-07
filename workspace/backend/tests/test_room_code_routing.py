@@ -24,6 +24,9 @@ def test_code_example_does_not_expand_a_named_recipient(client, workspace, threa
 @pytest.mark.parametrize(("footnote", "targets"), [
     pytest.param("`@bots`", ["agent-alpha"], id="group-in-code"),
     pytest.param("`example` then ask @agent-beta", ["agent-alpha", "agent-beta"], id="named-outside-code"),
+    pytest.param("~~~text\n    @bots\n    ~~~", ["agent-alpha"], id="tilde-fence"),
+    pytest.param("```text\n    @bots\n    ```", ["agent-alpha"], id="backtick-fence"),
+    pytest.param("\n\n        @bots", ["agent-alpha"], id="indented-block"),
 ])
 def test_passive_footnote_keeps_prose_and_masks_code(client, workspace, thread, ann, db, footnote, targets):
     thread.response_mode = "passive"
@@ -38,6 +41,19 @@ def keep_only_alpha(db, room):
     db.execute(delete(ChannelHumanMember).where(
         ChannelHumanMember.channel_id == room.id, ChannelHumanMember.user_email == "ben@issue.test",
     ))
+
+
+def add_denied_agent(db, workspace, thread, name="agent-private"):
+    db.add(WorkspaceMember(workspace_id=workspace["id"], agent_name=name,
+                           owner_email="ben@issue.test", status="online"))
+    db.add(ChannelMember(channel_id=thread.id, agent_name=name))
+
+
+def denial_notices(db, target):
+    return db.scalars(select(EventRecord).where(
+        EventRecord.target == target, EventRecord.source == "system:workspace",
+        EventRecord.metadata_["system_notice"].as_string() == "agent_access_required",
+    )).all()
 
 
 @pytest.mark.parametrize("mode", ["passive", "proactive"])
@@ -86,9 +102,7 @@ def test_people_only_check_keeps_raw_text(client, workspace, thread, ann, db, ro
 def test_code_only_denied_agent_keeps_notice(client, workspace, thread, ann, db, group):
     thread.response_mode = "proactive"
     keep_only_alpha(db, thread)
-    db.add(WorkspaceMember(workspace_id=workspace["id"], agent_name="agent-private",
-                           owner_email="ben@issue.test", status="online"))
-    db.add(ChannelMember(channel_id=thread.id, agent_name="agent-private"))
+    add_denied_agent(db, workspace, thread)
     db.commit()
     message = post_room_message(client, workspace, thread, f"Please explain `{group} @agent-private`", headers=ann)
     meta = message["metadata"]
@@ -100,12 +114,43 @@ def test_code_only_denied_agent_keeps_notice(client, workspace, thread, ann, db,
         control = post_room_message(client, workspace, thread, "Please explain the example", headers=ann)
         assert meta["routing_choice"] == control["metadata"]["routing_choice"]
         assert meta["routing_choice"]["candidates"] == ["agent-alpha"]
-    notice = db.scalars(select(EventRecord).where(
-        EventRecord.target == message["target"], EventRecord.source == "system:workspace",
-        EventRecord.metadata_["system_notice"].as_string() == "agent_access_required",
-    )).one()
+    (notice,) = denial_notices(db, message["target"])
     assert "agent-private" in notice.payload["content"]
     assert notice.metadata_["target_agents"] == ["__no_response__"]
+
+
+@pytest.mark.parametrize(("content", "allow_alpha"), [
+    pytest.param("Please explain `@bots @agent-private`", False, id="only-denied-member"),
+    pytest.param("Please ask @agent-private+ops", True, id="denied-with-suffix"),
+])
+def test_room_preserves_denial_and_saves_one_notice(client, workspace, thread, ann, db, content, allow_alpha):
+    thread.response_mode = "proactive"
+    keep_only_alpha(db, thread)
+    if not allow_alpha:
+        db.execute(delete(ChannelMember).where(ChannelMember.channel_id == thread.id))
+    add_denied_agent(db, workspace, thread)
+    db.commit()
+
+    message = post_room_message(client, workspace, thread, content, headers=ann)
+    meta = message["metadata"]
+    assert meta["blocked_agents"] == ["agent-private"]
+    assert meta["target_agents"] == ["__no_response__"]
+    assert "routing_choice" not in meta
+    (notice,) = denial_notices(db, message["target"])
+    assert "agent-private" in notice.payload["content"]
+
+
+def test_room_preserves_distinct_denial_notices(client, workspace, thread, ann, db):
+    thread.response_mode = "proactive"
+    add_denied_agent(db, workspace, thread)
+    add_denied_agent(db, workspace, thread, "agent-other-private")
+    db.commit()
+    message = post_room_message(client, workspace, thread,
+                                "Please ask @agent-private and @agent-other-private", headers=ann)
+    assert message["metadata"]["target_agents"] == ["__no_response__"]
+    notices = denial_notices(db, message["target"])
+    assert len(notices) == 2
+    assert len({notice.payload["content"] for notice in notices}) == 2
 
 
 @pytest.mark.parametrize(("source", "kind", "content", "denial", "targets"), [

@@ -106,7 +106,8 @@ class RoomRoutingFacts(Protocol):
     async def conversation_targets(self, message: Message, room: PostingRoom, candidates: list[str],
                                    identity: RoomPostingIdentity,
                                    notices: list[RoomNotice], *,
-                                   blocked_agents: tuple[str, ...]) -> list[str] | None: ...
+                                   blocked_agents: tuple[str, ...],
+                                   workflow_step: bool = False) -> list[str] | None: ...
 
     async def legacy_targets(self, message: Message, room: PostingRoom, identity: RoomPostingIdentity, *,
                              workflow: bool) -> list[str]: ...
@@ -192,13 +193,15 @@ class RoomPostRules:
 
         if not room:
             return planned()
-        if selected is None and room.personal:
+        if room.personal:
             return planned(["yumi"] if source.startswith(("human:", "system:watch")) else [])
-        if selected is None and (workflow := self.facts.workflow(room)) is not None:
+        if (workflow := self.facts.workflow(room)) is not None:
             step_agent = workflow.step_agent
             if step_agent and source.startswith(("system:", "human:")):
-                targets = await self.facts.conversation_targets(message, room, [step_agent],
-                              replace(identity, defer_routing=False), notices, blocked_agents=blocked_agents) if person else None
+                targets = await self.facts.conversation_targets(
+                    message, room, [step_agent], replace(identity, defer_routing=False), notices,
+                    blocked_agents=blocked_agents, workflow_step=True,
+                ) if person else None
                 return planned([step_agent] if targets is None else targets, joins=(step_agent,))
             return planned([])
         if not person and not agent:
@@ -218,10 +221,9 @@ class RoomPostRules:
 
         candidates = [name for name in known if name not in protected]
         verdict = director_rule(message, room, mentions, identity.email)
-        conversation = list(selected.agents) if selected is not None else None
+        conversation = None
         if verdict == "informational":
-            if conversation is None:
-                conversation = await self.facts.director_targets(message, room, candidates, identity)
+            conversation = await self.facts.director_targets(message, room, candidates, identity)
             if not conversation:
                 for key in ("routing_choice", "routing_decision", "router_unavailable"):
                     metadata.pop(key, None)
@@ -232,6 +234,8 @@ class RoomPostRules:
         if verdict == "non_director":
             metadata["from_non_director"] = True
             metadata["director_email"] = room.director_email
+        if conversation is None and selected is not None:
+            conversation = [name for name in selected.agents if name in candidates]
         if conversation is None:
             conversation = await self.facts.conversation_targets(
                 message, room, candidates, identity, notices, blocked_agents=blocked_agents,
