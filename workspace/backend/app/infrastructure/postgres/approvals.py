@@ -20,7 +20,6 @@ from app.models import (
     WorkspaceMembership,
 )
 from app.services.approval_cards import linked_task
-from app.services.approvals import agent_owner_email
 from app.services.event_store import EventStore, ReceiptId, Service
 
 logger = logging.getLogger("app.boundary.event_access")
@@ -28,6 +27,13 @@ logger = logging.getLogger("app.boundary.event_access")
 
 def _db():
     return _scope_state.get().store.db
+
+
+def agent_owner_email(db, workspace_id: str, agent: str) -> str | None:
+    row = db.scalars(select(WorkspaceMember).where(
+        WorkspaceMember.workspace_id == workspace_id, WorkspaceMember.agent_name == agent,
+    )).one_or_none()
+    return normalize_email(row.owner_email) if row else None
 
 
 def approval_policy_row(db, workspace_id, scope):

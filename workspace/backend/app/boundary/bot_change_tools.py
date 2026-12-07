@@ -1,10 +1,12 @@
 """File and knowledge tool entries that record changes after their state commits."""
 
+from functools import partial
 from typing import Optional
 
 from app.boundary.bot_resource_access import bot_resource_access, knowledge_reader, opened_message_files
 from app.boundary.files import BotListing, EventRecorder, bot_read, file_writes
 from app.boundary.owned_change_recording import record_entry_change
+from app.boundary.public_shares import stage_knowledge_link_revocation
 from app.business.file_writes import BotChange, BotUpload, BotWake, NoFileWrites
 from app.business.files import FileRejected
 from app.models import Workspace
@@ -108,7 +110,8 @@ async def call_knowledge_tool(db, name: str, cfg, owner_email: Optional[str], ar
     try:
         bot, may = knowledge_access()
         answer, event = bot_knowledge.write(db, name, cfg.workspace_id, cfg.agent_name, owner_email, args,
-                                            bot=bot, may=may)
+                                            bot=bot, may=may,
+                                            revoke_link=partial(stage_knowledge_link_revocation, db, cfg.workspace_id))
     except knowledge_write.NulInMarkdown as exc:
         return {**text_result(exc.message, error=True), "_meta": {"status": exc.status}}
     if event is None:

@@ -2,58 +2,31 @@
 
 - Files to Sharing: a file's public links follow its delete, trash and replace, staged in
   Files' unit of work. A replace points the newest link of the replaced files at the new
-  file and revokes their other links. Sharing/Workspace replaces this bridge with its own port.
+  file and revokes their other links through Sharing's staging port.
 - Room to Files: a renamed room's folder takes the room's new title, staged in Room's unit
   of work. The bridge swallows an exception the follow raises; a failed write still leaves
   the transaction unusable, so the rename then fails with it.
 """
 
 import logging
-from datetime import datetime, timezone
+from sqlalchemy import select
 
-from sqlalchemy import select, update
-
-from app.infrastructure.postgres.conversations import _scope_state
-from app.models import FileRecord, PublicShare
+from app.business.public_shares import PublicLinkStaging
+from app.models import FileRecord
 from app.services.chat_folders import CHAT, _free, _holds, _room, _room_folder_now, segment
 
 logger = logging.getLogger(__name__)
 
 
-def _db():
-    return _scope_state.get().store.db
-
-
 class PostgresFileLinks:
-    """Files to Sharing. The revoke is the statement services.public_shares.revoke runs for a file."""
+    def __init__(self, links: PublicLinkStaging):
+        self.links = links
 
     def revoke(self, file_ids):
-        ids = [str(i) for i in file_ids if i]
-        if not ids:
-            return
-        _db().execute(
-            update(PublicShare)
-            .where(PublicShare.resource_kind == "file", PublicShare.resource_id.in_(ids),
-                   PublicShare.revoked_at.is_(None))
-            .values(revoked_at=datetime.now(timezone.utc))
-        )
+        self.links.stage_revocation("file", file_ids)
 
     def move(self, old_ids, new_id):
-        """The link serves its snapshot, and refreshing it picks up the new file."""
-        ids = [str(i) for i in old_ids if i]
-        if not ids:
-            return
-        db = _db()
-        links = db.execute(
-            select(PublicShare).where(PublicShare.resource_kind == "file", PublicShare.resource_id.in_(ids),
-                                      PublicShare.revoked_at.is_(None)).order_by(PublicShare.created_at.desc())
-        ).scalars().all()
-        # Several records at one path can each have had a link; one file has one.
-        for i, link in enumerate(links):
-            if i == 0:
-                link.resource_id = str(new_id)
-            else:
-                link.revoked_at = datetime.now(timezone.utc)
+        self.links.stage_file_relocation(old_ids, new_id)
 
 
 def follow_room_folder(db, workspace_id: str, room: str) -> None:

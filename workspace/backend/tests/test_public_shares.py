@@ -9,7 +9,6 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import delete
 
-import app.routers.public_shares as public_routes
 from app.config import config
 from app.models import ApprovalRequest, PublicShare, User, WorkspaceMembership
 from tests.test_visibility import _bearer, _claims, _tok, no_push, people  # noqa: F401
@@ -292,11 +291,12 @@ def test_storage_errors_read_as_not_found(client, workspace, people, monkeypatch
     fid = _upload(client, workspace, mia)
     token = _token(_create(client, workspace, fid, mia))
 
-    class MissingObject:
-        def read(self, key):
-            raise RuntimeError("NoSuchKey")  # S3's own error type, not FileNotFoundError
+    from app.storage import get_file_store
 
-    monkeypatch.setattr(public_routes, "get_file_store", lambda: MissingObject())
+    def missing_object(key):
+        raise RuntimeError("NoSuchKey")  # S3's own error type, not FileNotFoundError
+
+    monkeypatch.setattr(get_file_store(), "read", missing_object)
     assert client.get(f"/v1/public/shares/{token}/content").status_code == 404
 
 

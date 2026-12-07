@@ -17,9 +17,8 @@ from urllib.parse import quote
 
 from markdown_it import MarkdownIt
 
+from app.business.public_shares import ASSET_SCHEME, PublicLink, aware, display_kind, is_web_project
 from app.config import config
-from app.models import PublicShare
-from app.services import public_shares as shares
 
 MAX_TEXT_BYTES = 2 * 1024 * 1024
 MAX_SHEET_ROWS = 500
@@ -123,37 +122,13 @@ def error_page(why: str, lang: str) -> str:
 _UPLOAD_STAMP = re.compile(r"^\d{8}_\d{6}_(?=.)")
 
 
-def display_title(link: PublicShare) -> str:
+def display_title(link: PublicLink) -> str:
     """The name people see: without the upload's timestamp prefix
     (20261113_191329_report.png) or a web project's bundle suffix."""
     title = link.title or ""
-    if shares.is_web_project(link.content_type) and title.endswith(".webproject.zip"):
+    if is_web_project(link.content_type) and title.endswith(".webproject.zip"):
         title = title[:-len(".webproject.zip")]
     return _UPLOAD_STAMP.sub("", title) or title
-
-
-def _kind(link: PublicShare) -> str:
-    type_ = (link.content_type or "").lower()
-    name = (link.title or "").lower()
-    if link.entrypoint:
-        return "page"
-    if shares.is_web_project(link.content_type):
-        return "none"
-    if link.resource_kind == "knowledge" or shares.is_markdown(type_, name):
-        return "markdown"
-    if type_ in ("text/csv", "text/tab-separated-values") or name.endswith((".csv", ".tsv")):
-        return "sheet"
-    if type_.startswith("image/"):
-        return "image"
-    if type_.startswith("video/"):
-        return "video"
-    if type_.startswith("audio/"):
-        return "audio"
-    if "pdf" in type_:
-        return "pdf"
-    if type_.startswith("text/") or type_ == "application/json" or name.endswith((".json", ".txt", ".log", ".yaml", ".yml")):
-        return "text"
-    return "none"
 
 
 def _parse_delimited(text: str, delimiter: str) -> list:
@@ -204,19 +179,19 @@ def _sheet(text: str, delimiter: str, s: dict) -> str:
     return "".join(out)
 
 
-def page(link: PublicShare, data: Optional[bytes], lang: str, format_date) -> str:
+def page(link: PublicLink, data: Optional[bytes], lang: str, format_date) -> str:
     """The viewer for a link ``resolve_public`` let through. ``data`` is the
     snapshot's bytes for the kinds rendered here (markdown, tables, text)."""
     s = _STRINGS[lang]
     esc = html.escape
     token = quote(link.token, safe="")
-    kind = _kind(link)
+    kind = display_kind(link)
     title = display_title(link)
     meta = [_size(link.size)]
     if link.snapshot_at:
         meta.append(s["shared"].format(date=format_date(link.snapshot_at)))
     if link.expires_at:
-        meta.append(s["expires"].format(date=format_date(shares._aware(link.expires_at))))
+        meta.append(s["expires"].format(date=format_date(aware(link.expires_at))))
     actions = ""
     if kind == "page":
         site = f"/v1/public/shares/{token}/site/{quote(link.entrypoint, safe='/')}"
@@ -239,7 +214,7 @@ def page(link: PublicShare, data: Optional[bytes], lang: str, format_date) -> st
     elif kind == "pdf":
         body = f"<iframe title=\"{esc(title)}\" src=\"{raw}\"></iframe>"
     elif kind == "markdown":
-        text = re.sub(rf"{re.escape(shares.ASSET_SCHEME)}(\d+)", lambda m: f"/{token}/assets/{m.group(1)}", text)
+        text = re.sub(rf"{re.escape(ASSET_SCHEME)}(\d+)", lambda m: f"/{token}/assets/{m.group(1)}", text)
         body = f"<article>{_md.render(text)}</article>"
     elif kind == "sheet":
         delimiter = "\t" if (link.title or "").lower().endswith(".tsv") or "tab-separated" in (link.content_type or "") else ","
@@ -260,13 +235,3 @@ def page(link: PublicShare, data: Optional[bytes], lang: str, format_date) -> st
     else:
         preview += "<meta name=\"twitter:card\" content=\"summary\">"
     return _shell(title or s["title"], header, body, lang, banner, preview)
-
-
-def renders_from_bytes(link: PublicShare) -> bool:
-    return _kind(link) in ("markdown", "sheet", "text")
-
-
-def inline_kind(link: PublicShare) -> Optional[str]:
-    """What /raw may serve inline: the media the page embeds, never HTML."""
-    kind = _kind(link)
-    return kind if kind in ("image", "video", "audio", "pdf") else None

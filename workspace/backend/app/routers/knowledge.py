@@ -33,6 +33,7 @@ from app.routers.network import (
     _verify_workspace_access,
 )
 from app.services import knowledge_write
+from app.boundary.public_shares import stage_knowledge_link_revocation
 from app.services.access_model import (
     agent_name_from_source,
     can_read_knowledge,
@@ -440,7 +441,10 @@ async def delete_knowledge(
 
     _viewer = _viewer_for(db, workspace, x_workspace_token, authorization)
     try:
-        event = knowledge_write.delete(db, str(workspace.id), entry, _viewer, source="human:user")
+        event = knowledge_write.delete(
+            db, str(workspace.id), entry, _viewer, source="human:user",
+            revoke_link=lambda key: stage_knowledge_link_revocation(db, str(workspace.id), key),
+        )
     except Refused as r:
         return _refused(r)
     record_entry_change(db, workspace, event, token=x_workspace_token)

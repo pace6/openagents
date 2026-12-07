@@ -30,7 +30,6 @@ SHARE_CONTENT_HOST, with a CSP that blocks every network request outside the
 page's own snapshot and every form submission.
 """
 
-import logging
 import re
 from datetime import datetime
 from typing import Optional
@@ -39,24 +38,22 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.boundary.public_shares import artifact_request, public_shares
+from app.business.public_shares import (
+    PublicShareRefused, PublicShareRequest as ArtifactLinkRequest, ReadPublicAsset, ReadPublicContent,
+    ReadPublicInline, ReadPublicMetadata, ReadPublicSite, ReadPublicViewer,
+)
 from app.config import config
 from app.database import get_db
-from app.models import Channel, PublicShare
 from app.response import ResponseCode, json_response, success_response
-from app.routers.network import _resolve_workspace, _verify_workspace_access
-from app.services import public_shares as shares
 from app.services.access_model import agent_name_from_source
-from app.services.visibility import resolve_viewer
-from app.storage import get_file_store
-
-logger = logging.getLogger(__name__)
+from app.services.web_project_archive import with_storage_shim
 
 router = APIRouter(prefix="/v1", tags=["Public shares"])
 
-_STATUS = {400: ResponseCode.BAD_REQUEST, 403: ResponseCode.FORBIDDEN, 404: ResponseCode.NOT_FOUND,
+_STATUS = {400: ResponseCode.BAD_REQUEST, 401: ResponseCode.UNAUTHORIZED, 403: ResponseCode.FORBIDDEN, 404: ResponseCode.NOT_FOUND,
            500: ResponseCode.INTERNAL_ERROR}
 
 
@@ -78,27 +75,8 @@ class PublicShareRequest(BaseModel):
     requester_email: Optional[str] = None
 
 
-def _authorize(db, network, kind, resource_id, token, authorization, source=None):
-    """(obj, workspace, viewer, error). The artifact must be active and live in
-    the workspace the caller named; the viewer must be able to read it."""
-    if kind not in shares.KINDS:
-        return None, None, None, json_response(ResponseCode.BAD_REQUEST, "kind must be file or knowledge")
-    workspace = _resolve_workspace(db, network)
-    if not workspace or workspace.status == "deleted":
-        return None, None, None, json_response(ResponseCode.NOT_FOUND, "Not found")
-    obj = shares.load_artifact(db, str(workspace.id), kind, resource_id)
-    if obj is None:
-        return None, None, None, json_response(ResponseCode.NOT_FOUND, "Not found")
-    if not _verify_workspace_access(workspace, token, authorization):
-        return None, None, None, json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
-    viewer = resolve_viewer(db, workspace, token, authorization, agent_name=agent_name_from_source(source))
-    if not shares.can_read_artifact(db, str(workspace.id), viewer, kind, obj):
-        return None, None, None, json_response(ResponseCode.FORBIDDEN, "No access to this artifact")
-    return obj, workspace, viewer, None
-
-
-def _person(viewer) -> bool:
-    return viewer.kind == "human" and bool(viewer.email)
+def _refused(error: PublicShareRefused):
+    return json_response(_STATUS[error.status], str(error))
 
 
 @router.get("/public-shares")
@@ -110,11 +88,11 @@ def get_public_share(
     authorization: Optional[str] = Header(None),
     db: Session = Depends(get_db),
 ):
-    obj, workspace, viewer, error = _authorize(db, network, kind, id, x_workspace_token, authorization)
-    if error:
-        return error
-    manage = _person(viewer) and shares.can_manage_artifact(db, str(workspace.id), viewer, kind, obj)
-    return success_response(shares.serialize(shares.current_share(db, workspace, kind, obj), manage))
+    try:
+        with artifact_request(db, network, kind, id, x_workspace_token, authorization) as (shares, artifact):
+            return success_response(shares.read_public_share(artifact))
+    except PublicShareRefused as error:
+        return _refused(error)
 
 
 @router.post("/public-shares")
@@ -124,14 +102,11 @@ def create_public_share(
     authorization: Optional[str] = Header(None),
     db: Session = Depends(get_db),
 ):
-    obj, workspace, viewer, error = _authorize(db, body.network, body.kind, body.id, x_workspace_token, authorization)
-    if error:
-        return error
     try:
-        link = shares.publish(db, workspace, viewer, body.kind, obj, body.expires_at)
-    except shares.ShareError as exc:
-        return json_response(_STATUS.get(exc.status, ResponseCode.BAD_REQUEST), exc.message)
-    return success_response(shares.serialize(link, True))
+        with artifact_request(db, body.network, body.kind, body.id, x_workspace_token, authorization) as (shares, artifact):
+            return success_response(shares.publish_public_share(artifact, body.expires_at))
+    except PublicShareRefused as error:
+        return _refused(error)
 
 
 @router.delete("/public-shares")
@@ -143,14 +118,11 @@ def revoke_public_share(
     authorization: Optional[str] = Header(None),
     db: Session = Depends(get_db),
 ):
-    obj, workspace, viewer, error = _authorize(db, network, kind, id, x_workspace_token, authorization)
-    if error:
-        return error
-    if not _person(viewer) or not shares.can_manage_artifact(db, str(workspace.id), viewer, kind, obj):
-        return json_response(ResponseCode.FORBIDDEN, "Only the artifact's owner or an admin can revoke a public link")
-    shares.revoke(db, kind, [obj.id])
-    db.commit()
-    return success_response(shares.serialize(None, True))
+    try:
+        with artifact_request(db, network, kind, id, x_workspace_token, authorization) as (shares, artifact):
+            return success_response(shares.revoke_public_share(artifact))
+    except PublicShareRefused as error:
+        return _refused(error)
 
 
 @router.post("/public-shares/requests")
@@ -162,29 +134,14 @@ def request_public_share(
 ):
     """An agent asks for a public link. Nothing is published: an approval card
     is posted in the thread, and a person who can manage the artifact decides."""
-    obj, workspace, viewer, error = _authorize(db, body.network, body.kind, body.id,
-                                               x_workspace_token, authorization, source=body.source)
-    if error:
-        return error
-    channel_name = (body.channel or "").strip()
-    channel = db.execute(select(Channel).where(
-        Channel.workspace_id == str(workspace.id), Channel.name == channel_name, Channel.status != "deleted",
-    )).scalar_one_or_none()
-    if channel is None:
-        return json_response(ResponseCode.NOT_FOUND, "Thread not found")
-    agent = viewer.agent_name or agent_name_from_source(body.source)
-    if not agent:
-        return json_response(ResponseCode.BAD_REQUEST,
-                             "Only an agent files a request; a signed-in person creates the link directly")
-    if body.expires_at is not None and shares._aware(body.expires_at) <= shares._now():
-        return json_response(ResponseCode.BAD_REQUEST, "Choose an expiry date in the future")
-    from app.services import approvals
-    request = shares.create_request(
-        db, workspace, channel_name=channel_name, agent=agent, kind=body.kind, obj=obj,
-        expires_at=body.expires_at, reason=body.reason, requester_email=body.requester_email,
-    )
-    db.commit()
-    return success_response(approvals.serialize_with_owner(db, request))
+    source_agent = agent_name_from_source(body.source)
+    query = ArtifactLinkRequest(body.channel, source_agent, body.expires_at, body.reason, body.requester_email)
+    try:
+        with artifact_request(db, body.network, body.kind, body.id, x_workspace_token, authorization,
+                              source_agent) as (shares, artifact):
+            return success_response(shares.request_public_share(artifact, query))
+    except PublicShareRefused as error:
+        return _refused(error)
 
 
 # ---------------------------------------------------------------------------
@@ -200,38 +157,13 @@ def _public_error(code: ResponseCode, message: str):
     return response
 
 
-def _read(key: str) -> Optional[bytes]:
-    try:
-        return get_file_store().read(key)
-    except Exception:  # noqa: BLE001 — S3 reports a missing object as its own error type
-        logger.warning("Public share: could not read %s", key, exc_info=True)
-        return None
-
-
 @router.get("/public/shares/{token}")
 def public_share_info(token: str, db: Session = Depends(get_db)):
-    link, why = shares.resolve_public(db, token)
-    if link is None:
-        return _public_error(ResponseCode.NOT_FOUND, why)
-    render_url = None
-    base = shares.render_base(token)
-    if base:
-        if link.entrypoint:
-            render_url = base + quote(link.entrypoint, safe="/")
-    return JSONResponse(success_response({
-        "kind": link.resource_kind,
-        "title": link.title,
-        "filename": link.title,
-        "content_type": link.content_type,
-        "size": link.size,
-        # When the copy was taken, not when the artifact was made.
-        "shared_at": link.snapshot_at.isoformat() if link.snapshot_at else None,
-        "expires_at": shares._aware(link.expires_at).isoformat() if link.expires_at else None,
-        "web_project": shares.is_web_project(link.content_type),
-        "render_url": render_url,
-        # Where the link lives: the share domain's own viewer when there is one.
-        "public_url": shares.public_url(token),
-    }), headers=_NO_REFERRER)
+    try:
+        with public_shares(db) as shares:
+            return JSONResponse(success_response(shares.read_token(token, ReadPublicMetadata())), headers=_NO_REFERRER)
+    except PublicShareRefused as error:
+        return _public_error(ResponseCode.NOT_FOUND, str(error))
 
 
 _RANGE = re.compile(r"bytes=(\d*)-(\d*)$")
@@ -273,63 +205,36 @@ def _download(data: bytes, filename: str, content_type: Optional[str], range_hea
 
 @router.get("/public/shares/{token}/content")
 def public_share_content(token: str, request: Request, db: Session = Depends(get_db)):
-    link, why = shares.resolve_public(db, token)
-    if link is None:
-        return _public_error(ResponseCode.NOT_FOUND, why)
-    data = _read(link.storage_key)
-    if data is None:
-        return _public_error(ResponseCode.NOT_FOUND, "The shared copy could not be read")
-    filename = link.title if link.resource_kind == "file" else f"{link.title}.md"
-    return _download(data, filename, link.content_type, request.headers.get("range"))
+    try:
+        with public_shares(db) as shares:
+            copy = shares.read_token(token, ReadPublicContent())
+        return _download(copy.content, copy.filename, copy.content_type, request.headers.get("range"))
+    except PublicShareRefused as error:
+        return _public_error(ResponseCode.NOT_FOUND, str(error))
 
 
 @router.get("/public/shares/{token}/assets/{index}")
 def public_share_asset(token: str, index: int, db: Session = Depends(get_db)):
-    link, why = shares.resolve_public(db, token)
-    if link is None:
-        return _public_error(ResponseCode.NOT_FOUND, why)
-    assets = link.assets or []
-    if index < 0 or index >= len(assets):
-        return _public_error(ResponseCode.NOT_FOUND, "Not found")
-    asset = assets[index]
-    data = _read(asset["storage_key"])
-    if data is None:
-        return _public_error(ResponseCode.NOT_FOUND, "The shared copy could not be read")
-    return _download(data, asset.get("filename") or f"image-{index}", asset.get("content_type"), None)
+    try:
+        with public_shares(db) as shares:
+            copy = shares.read_token(token, ReadPublicAsset(index))
+        return _download(copy.content, copy.filename, copy.content_type, None)
+    except PublicShareRefused as error:
+        return _public_error(ResponseCode.NOT_FOUND, str(error))
 
 
 @router.get("/public/shares/{token}/site/{asset_path:path}")
 def public_share_site(token: str, asset_path: str, request: Request, db: Session = Depends(get_db)):
     """A shared HTML page or web project, rendered. Only on the share domain:
     on the API's own host this is a 404, so a shared page never runs there."""
-    host = (request.headers.get("host") or "").split(":")[0].lower()
-    if not config.SHARE_CONTENT_HOST or host != config.SHARE_CONTENT_HOST:
+    if not _on_share_host(request):
         return _public_error(ResponseCode.NOT_FOUND, "Not found")
-    link, why = shares.resolve_public(db, token)
-    if link is None:
-        return _public_error(ResponseCode.NOT_FOUND, why)
-    data = _read(link.storage_key)
-    if data is None:
-        return _public_error(ResponseCode.NOT_FOUND, "The shared copy could not be read")
-    from app.routers.web_projects import open_archive, valid_path, with_storage_shim
-    if shares.is_web_project(link.content_type):
-        from fastapi import HTTPException
-        if not valid_path(asset_path):
-            return _public_error(ResponseCode.NOT_FOUND, "Not found")
-        try:
-            archive, _ = open_archive(data)
-        except HTTPException:
-            return _public_error(ResponseCode.NOT_FOUND, "Not found")
-        with archive:
-            try:
-                content = archive.read(asset_path)
-            except KeyError:
-                return _public_error(ResponseCode.NOT_FOUND, "Not found")
-        mime = shares.guess_type(asset_path)
-    elif shares.is_html(link.content_type, link.title) and asset_path == "index.html":
-        content, mime = data, "text/html"
-    else:
-        return _public_error(ResponseCode.NOT_FOUND, "Not found")
+    try:
+        with public_shares(db) as shares:
+            copy = shares.read_token(token, ReadPublicSite(asset_path))
+    except PublicShareRefused as error:
+        return _public_error(ResponseCode.NOT_FOUND, str(error))
+    content, mime = copy.content, copy.content_type
     if mime == "text/html":
         content = with_storage_shim(content)
     asset_base = f"{config.SHARE_CONTENT_HOST}/v1/public/shares/{token}/site/"
@@ -374,31 +279,25 @@ def public_share_view(token: str, request: Request, db: Session = Depends(get_db
     if not _on_share_host(request):
         return _public_error(ResponseCode.NOT_FOUND, "Not found")
     lang = share_viewer.language(request.headers.get("accept-language"))
-    link, why = shares.resolve_public(db, token)
-    if link is None:
-        return _html(share_viewer.error_page(why, lang), 404)
-    data = _read(link.storage_key) if share_viewer.renders_from_bytes(link) else None
-    if share_viewer.renders_from_bytes(link) and data is None:
-        return _html(share_viewer.error_page("", lang), 404)
+    try:
+        with public_shares(db) as shares:
+            view = shares.read_token(token, ReadPublicViewer())
+    except PublicShareRefused as error:
+        return _html(share_viewer.error_page(str(error), lang), 404)
     fmt = (lambda d: d.strftime("%Y-%m-%d")) if lang == "zh" else (lambda d: f"{d:%b} {d.day}, {d.year}")
-    return _html(share_viewer.page(link, data, lang, fmt))
+    return _html(share_viewer.page(view.link, view.content, lang, fmt))
 
 
 @router.api_route("/public/shares/{token}/raw", methods=["GET", "HEAD"])
 def public_share_raw(token: str, request: Request, db: Session = Depends(get_db)):
     """The image, video, audio or PDF the viewer embeds, served inline (with
     ranges, so media seeks). Never HTML: that is only ever framed from /site/."""
-    from app.services import share_viewer
     if not _on_share_host(request):
         return _public_error(ResponseCode.NOT_FOUND, "Not found")
-    link, why = shares.resolve_public(db, token)
-    if link is None:
-        return _public_error(ResponseCode.NOT_FOUND, why)
-    kind = share_viewer.inline_kind(link)
-    if kind is None:
-        return _public_error(ResponseCode.NOT_FOUND, "Not found")
-    data = _read(link.storage_key)
-    if data is None:
-        return _public_error(ResponseCode.NOT_FOUND, "The shared copy could not be read")
-    return _download(data, link.title, link.content_type, request.headers.get("range"),
-                     inline=True, sandbox=kind != "pdf")
+    try:
+        with public_shares(db) as shares:
+            copy = shares.read_token(token, ReadPublicInline())
+        return _download(copy.content, copy.filename, copy.content_type, request.headers.get("range"),
+                         inline=True, sandbox=copy.sandbox)
+    except PublicShareRefused as error:
+        return _public_error(ResponseCode.NOT_FOUND, str(error))

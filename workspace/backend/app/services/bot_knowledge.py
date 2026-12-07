@@ -232,7 +232,7 @@ def _folder(db, workspace_id: str, owner_email: Optional[str], value: Optional[s
     return made
 
 
-def write(db, name: str, workspace_id: str, agent_name: str, owner_email: Optional[str], args: dict, *, bot, may):
+def write(db, name: str, workspace_id: str, agent_name: str, owner_email: Optional[str], args: dict, *, bot, may, revoke_link):
     """Create, edit or delete as the bot: (the answer, the event to emit or None)."""
     wid = str(workspace_id)
     source = f"openagents:{agent_name}"
@@ -254,7 +254,7 @@ def write(db, name: str, workspace_id: str, agent_name: str, owner_email: Option
             return "No entry with that id that you may read.", None
         act = lambda e: may(e, "act")  # noqa: E731
         if name == "workspace_delete_knowledge":
-            event = knowledge_write.delete(db, wid, entry, bot, source=source, may_act=act)
+            event = knowledge_write.delete(db, wid, entry, bot, source=source, may_act=act, revoke_link=revoke_link)
             return f"Deleted \"{entry.title}\".", event
         fields = {k: _given(args, k) for k in ("title", "content", "description", "folder")}
         if fields["title"] is not None:

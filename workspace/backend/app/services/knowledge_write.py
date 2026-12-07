@@ -268,7 +268,7 @@ def update(db: Session, ws_id: str, entry: KnowledgeEntry, viewer, *, source: st
                  payload={"entry_id": entry.id, "slug": entry.slug, "title": entry.title})
 
 
-def delete(db: Session, ws_id: str, entry: KnowledgeEntry, viewer, *, source: str,
+def delete(db: Session, ws_id: str, entry: KnowledgeEntry, viewer, *, source: str, revoke_link: Callable[[str], None],
            may_act: Optional[Callable[[KnowledgeEntry], bool]] = None) -> EntryChange:
     """Soft-delete the entry (its status becomes "deleted"): the deleted event."""
     if not (may_act or _may_act(db, viewer, ws_id))(entry):
@@ -276,8 +276,7 @@ def delete(db: Session, ws_id: str, entry: KnowledgeEntry, viewer, *, source: st
     entry.status = "deleted"
     entry.updated_by = source
     entry.updated_at = datetime.now(timezone.utc)
-    from app.services.public_shares import revoke as revoke_public_shares
-    revoke_public_shares(db, "knowledge", [entry.id])
+    revoke_link(entry.id)
     db.commit()
     return EntryChange(type=EntryChangeKind.DELETED, source=source, target="core",
                  payload={"entry_id": entry.id, "slug": entry.slug})

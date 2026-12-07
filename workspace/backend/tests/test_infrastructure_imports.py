@@ -25,7 +25,6 @@ STANDING_EDGES = {
 }
 LEGACY_EDGES = {
     ("app.services.guest_links", "app.boundary.conversations"): "Guest chat reads, removed by the Sharing/Access slice.",
-    ("app.services.public_shares", "app.routers.web_projects"): "Shared project archive reads, removed by the Sharing/Access slice.",
     ("app.services.bot_rooms", "app.boundary.conversations"): "Bot room reads, removed by the bot tools boundary slice.",
     ("app.services.grokbot_agent", "app.boundary.conversations"): "Grok thread-history reads through conversation_reads; removed with the agent runtimes slice.",
     ("app.services.hermes_agent", "app.boundary.conversations"): "Hermes context reads and read receipts; removed with the hosted-agent runtime slice.",
@@ -42,7 +41,6 @@ ROOM_ROUTING_EDGES = (
     ("app.services.hermes_agent", "app.boundary.conversations"),
     ("app.services.hermes_agent", "app.routers.bot_mcp"),
     ("app.services.message_attachments", "app.boundary.files"),
-    ("app.services.public_shares", "app.routers.web_projects"),
     ("app.services.virtual_replies", "app.boundary.files"),
     ("app.services.yumi", "app.main"),
 )
@@ -80,10 +78,6 @@ TEMPORARY_IMPORTS = {
         "Sharing/Workspace push 2: the profile read for the policy editor.",
     ("app.infrastructure.postgres.approvals", "app.services.approval_cards", "linked_task"):
         "Tasks slice: the linked task read before approval parking or restoration.",
-    ("app.infrastructure.postgres.approvals", "app.services.approvals", "agent_owner_email"):
-        "Approval/Sharing push 4: Approval and artifact publication still share the current agent owner lookup.",
-    ("app.infrastructure.postgres.agent_consent", "app.services.approvals", "agent_owner_email"):
-        "Approval/Sharing push 4: consent and artifact publication still share the current agent owner lookup.",
     ("app.infrastructure.postgres.held_work", "app.services.approval_cards", "linked_task"):
         "Tasks slice: look up the linked task before parking or releasing held work.",
     ("app.infrastructure.postgres.agent_sharing", "app.services.access_model", "can_manage"):
@@ -136,15 +130,24 @@ TEMPORARY_IMPORTS = {
         "Sharing/Workspace push 2: the scoped connection lookup for an event write.",
     ("app.infrastructure.postgres.notifications", "app.services.visibility", "hidden_channel_names"):
         "Sharing/Workspace push 2: the room visibility fact for the notification inbox.",
-    ("app.read_composition", "app.services.public_shares", "resolve_request"):
-        "Approval/Sharing push 4: the artifact-publication decision bridge.",
+    ("app.infrastructure.postgres.public_shares", "app.services.workspace_directory", "resolve_workspace"):
+        "Sharing/Workspace push 2: locate the named Workspace before checking artifact credentials.",
+    ("app.infrastructure.postgres.public_shares", "app.services.access_model", "workspace_human_role"):
+        "Sharing/Workspace push 2: current membership of the link creator or approver.",
+    ("app.infrastructure.postgres.public_shares", "app.services.access_model", "can_manage"):
+        "Sharing/Workspace push 2: the artifact and embedded-image management facts.",
+    ("app.infrastructure.postgres.public_shares", "app.services.access_model", "can_read_file"):
+        "Sharing/Workspace push 2: file readability in the artifact link and embedded-image checks.",
+    ("app.infrastructure.postgres.public_shares", "app.services.access_model", "can_read_knowledge"):
+        "Knowledge slice: entry readability in the artifact link check.",
+    ("app.infrastructure.postgres.public_shares", "app.services.knowledge_body", "read"):
+        "Knowledge slice: the current entry body for copies and digests.",
     ("app.infrastructure.postgres.files", "app.access", "verify_workspace_access"):
         "Sharing/Workspace push 2: the Access facts for a file event's credential (FileEvents) "
         "and a file move's member check (FileAccess.credential_holds).",
 }
 BRIDGE_RECEIVERS = ("app.services", "app.infrastructure", "app.business", "app.mods")
 MESSAGE_STAGING_OWNERS = {
-    "app.services.public_shares": "Approval/Sharing",
     "app.services.guest_links": "Sharing/Access",
     "app.services.workflow": "Workflow",
     "app.services.integrations": "Service integrations",
@@ -884,8 +887,7 @@ def test_message_staging_bridge_owners_match_its_legacy_callers():
             continue
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))):
             if (isinstance(node, ast.ImportFrom) and node.module == "app.services.message_staging"
-                    and any(name.name in {"stage_message", "try_stage_message", "try_stage_message_blocking",
-                                          "stage_legacy_approval_message"}
+                    and any(name.name in {"stage_message", "try_stage_message", "try_stage_message_blocking"}
                             for name in node.names)):
                 callers.add(module)
     assert_listed(callers, MESSAGE_STAGING_OWNERS)

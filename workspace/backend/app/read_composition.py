@@ -14,6 +14,7 @@ from app.boundary.notifications import bind_notifications
 from app.boundary.jobs import bind_due_jobs
 from app.boundary.agent_lifecycle import bind_agent_lifecycle
 from app.boundary.room_lifecycle import bind_room_lifecycle
+from app.boundary.public_shares import bind_public_shares
 from app.boundary.routines import bind_routines, bind_timers
 from app.boundary.watches import bind_watches
 from app.boundary.conversations import (
@@ -40,6 +41,7 @@ from app.business.issues import IssueOperations
 from app.business.issue_discussion import IssueDiscussions
 from app.business.network_events import RoomAgentWork, WorkspaceEvents
 from app.business.notifications import NotificationStager
+from app.business.public_shares import PublicShareDecisionStaging, PublicShareOperations, StagePublicLinks
 from app.business.owned_changes import BrowserChanges, EntryChanges, FileChanges
 from app.business.room_completion import RoomCompletion, RoomCompletionPort
 from app.business.room_lifecycle import RoomLifecycle
@@ -67,6 +69,10 @@ from app.infrastructure.postgres.conversations import (
 from app.infrastructure.postgres.direct_messages import PostgresDirectMessageContext
 from app.infrastructure.file_download import UrlFileDownloads
 from app.infrastructure.postgres.file_bridges import PostgresFileLinks, follow_room_folder
+from app.infrastructure.postgres.public_shares import (
+    PostgresPublicArtifacts, PostgresPublicLinks, PostgresPublicShareApprovals, PostgresPublicShareWork,
+    StoredPublicCopies, StoredPublicShareArchive, WorkspacePublicShareAddress,
+)
 from app.infrastructure.postgres.files import (
     AssistantNoteUploads, PostgresFileAccess, PostgresFileEvents, PostgresFilePlacement, PostgresFileRecords,
 )
@@ -135,16 +141,15 @@ class ApprovalExpiryRunner:
 class ApprovalDecisionStaging:
     """Keep each special decision in the session and order of the Approval operation."""
 
-    def __init__(self, held_work, consent):
+    def __init__(self, held_work, consent, public_shares: PublicShareDecisionStaging):
         self._held_work = held_work
         self._consent = consent
+        self._public_shares = public_shares
 
     def artifact(self, workspace: ApprovalWorkspace, approval: ApprovalRecord, actor: DecisionActor) -> None:
-        from app.services.public_shares import resolve_request
-
         db = _scope_state.get().store.db
         with db.no_autoflush:
-            resolve_request(db, workspace, approval, actor.id, actor.label)
+            self._public_shares.stage_public_share_decision(workspace, approval, actor)
 
     def consent(self, workspace: ApprovalWorkspace, approval: ApprovalRecord, actor: DecisionActor) -> None:
         self._consent.stage_consent_decision(workspace, approval, actor)
@@ -221,7 +226,9 @@ def bind_read_ports():
     max_file_size = lambda: config.MAX_FILE_SIZE  # noqa: E731
     file_reads = FileReads(file_records, file_content, file_access, max_file_size)
     file_changes = FileChanges(work, PostgresFiles())
-    file_writes = FileWrites(work, file_records, file_content, file_access, PostgresFileLinks(),
+    public_links = PostgresPublicLinks()
+    public_link_staging = StagePublicLinks(public_links)
+    file_writes = FileWrites(work, file_records, file_content, file_access, PostgresFileLinks(public_link_staging),
                              PostgresFilePlacement(), AssistantNoteUploads(), UrlFileDownloads(),
                              PostgresFileEvents(file_changes), max_file_size, file_reads.bot_reader)
     bind_files(file_reads, file_writes, open_read_scope, follow_room_folder)
@@ -286,6 +293,12 @@ def bind_read_ports():
     approval_access = PostgresApprovalAccess()
     sharing_messages = PostgresSharingMessages(posts, direct, open_room_post_scope, schedule_parent_post)
     sharing_credentials = PostgresSharedEventAccess()
+    public_shares = PublicShareOperations(
+        PostgresPublicShareWork(schedule_effects), PostgresPublicArtifacts(), public_links, StoredPublicCopies(),
+        PostgresPublicShareApprovals(), StoredPublicShareArchive(), WorkspacePublicShareAddress(),
+        sharing_messages, sharing_credentials, notification_staging,
+    )
+    bind_public_shares(public_shares, public_link_staging, open_read_scope)
     held_work = HeldWork(PostgresHeldReleaseFacts(), sharing_messages, PostgresHeldTasks(), approvals, sharing_credentials)
     consent = AgentConsent(work, PostgresConsentAccess(), PostgresConsentRequests(), PostgresConsentGrants(),
                            sharing_messages, notification_staging, sharing_credentials)
@@ -295,7 +308,8 @@ def bind_read_ports():
     approval_operations = ApprovalOperations(
         work, approvals, PostgresApprovalPolicies(), approval_access, ModelApprovalApplicability(),
         PostgresApprovalSubjects(), approvals, PostgresApprovalMessages(posts, open_room_post_scope, schedule_parent_post),
-        notification_staging, ApprovalDecisionStaging(held_work, consent), config.APPROVAL_TTL_HOURS, workspace_access=workspace_access,
+        notification_staging, ApprovalDecisionStaging(held_work, consent, public_shares), config.APPROVAL_TTL_HOURS,
+        workspace_access=workspace_access,
     )
     bind_approvals(approval_operations, open_read_scope)
     bind_notifications(notification_operations(work, notifications, approvals, workspace_access, notification_staging),
