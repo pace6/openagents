@@ -30,6 +30,7 @@ from typing import Optional
 
 from sqlalchemy import case, or_, select
 
+from app.services.owned_change_recording import record_entry_change
 from app.models import KnowledgeBody, KnowledgeEntry, Workspace
 from app.services import knowledge_body, knowledge_write
 from app.services.access_model import Principal, agent_usable_by, explain, resource_for_knowledge
@@ -320,10 +321,9 @@ async def call(db, name: str, cfg, owner_email: Optional[str], args: dict) -> di
     if event is None:
         return text(answer, error=True)
     # The web's knowledge pages refresh on this event, as for a person's edit.
-    from app.routers.network import _emit_event
     workspace = db.get(Workspace, str(cfg.workspace_id))
     if workspace is not None:
-        await _emit_event(event, workspace, db, token=workspace.password_hash)
+        record_entry_change(db, workspace, event, token=workspace.password_hash)
     return text(answer)
 
 

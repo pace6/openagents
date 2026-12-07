@@ -440,12 +440,12 @@ class TestRouterOpenClose:
         assert row.session_id == "sess-1"  # session recorded despite init failure
 
     @patch("app.routers.browser.BrowserManager")
-    def test_event_pipeline_failure_does_not_lose_tab(self, MockManager, client, db):
+    def test_open_change_record_failure_does_not_lose_tab(self, MockManager, client, db):
         ws = _create_workspace(client)
         manager = _mock_cloud_manager()
         _patch_manager_cls(MockManager, manager)
 
-        with patch("app.routers.browser._emit_event", AsyncMock(side_effect=RuntimeError("pipeline down"))):
+        with patch("app.routers.browser.record_browser_change", side_effect=RuntimeError("recorder down")):
             resp = _open_tab(client, ws)
         assert resp.status_code == 200
 

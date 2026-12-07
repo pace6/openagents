@@ -61,6 +61,14 @@ def test_saves_markdown_in_place(client, db, workspace):
     assert record.storage_key != old_key and not get_file_store().exists(old_key)
     assert get_file_store().read(record.storage_key).decode("utf-8") == edited
 
+    page = client.get("/v1/events", params={"network": workspace["id"], "type": "workspace.file.updated"},
+                      headers=_headers(workspace))
+    assert page.status_code == 200, page.text
+    (event,) = page.json()["data"]["events"]
+    assert event["target"] == "core" and event["visibility"] == "channel"
+    assert event["payload"] == {"file_id": file_id, "filename": record.filename, "content_type": "text/markdown",
+                                "size": len(edited.encode("utf-8"))}
+
 
 def test_refuses_a_stale_save(client, workspace):
     original = b"v1\n"

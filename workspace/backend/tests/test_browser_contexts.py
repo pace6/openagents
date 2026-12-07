@@ -5,9 +5,14 @@ Tests for persistent browser contexts.
 BrowserManager is mocked since we don't run real Browserbase sessions in tests.
 """
 
+import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
+
+from app.models import BrowserTab
 
 
 # ---------------------------------------------------------------------------
@@ -69,6 +74,33 @@ def _persist_tab(client, workspace, tab_id, name):
     )
 
 
+def reject_browser_event(db, event_type):
+    db.execute(text(f"""
+        CREATE TRIGGER reject_browser_event BEFORE INSERT ON events
+        WHEN NEW.type = '{event_type}'
+        BEGIN SELECT RAISE(ABORT, 'browser event rejected'); END
+    """))
+    db.commit()
+
+
+@patch("app.routers.browser.BrowserManager")
+def test_browser_close_survives_rejected_best_effort_event(MockManager, client, db):
+    ws = _create_workspace(client)
+    manager = _mock_manager()
+    MockManager.get.return_value = manager
+    tab = _open_tab(client, ws, manager)
+    reject_browser_event(db, "workspace.browser.tab.closed")
+
+    response = client.delete(f"/v1/browser/tabs/{tab['id']}",
+                             headers={"X-Workspace-Token": ws["token"]})
+    assert response.status_code == 200, response.text
+    assert db.get(BrowserTab, tab["id"]).status == "closed"
+    page = client.get("/v1/events", params={"network": ws["id"], "type": "workspace.browser.tab.closed"},
+                      headers={"X-Workspace-Token": ws["token"]})
+    assert page.status_code == 200, page.text
+    assert page.json()["data"]["events"] == []
+
+
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
@@ -77,12 +109,17 @@ class TestPersistTab:
     """POST /v1/browser/tabs/{tab_id}/persist"""
 
     @patch("app.routers.browser.BrowserManager")
-    def test_persist_tab_creates_context(self, MockManager, client):
+    def test_persist_tab_creates_context(self, MockManager, client, monkeypatch):
+        from app import cache
+        from app.services.agent_stream import ui_wake_channel
+
         ws = _create_workspace(client)
         manager = _mock_manager()
         MockManager.get.return_value = manager
 
         tab = _open_tab(client, ws, manager, url="https://linkedin.com/feed")
+        published = []
+        monkeypatch.setattr(cache, "publish_event", lambda channel, body: published.append((channel, body)))
         resp = _persist_tab(client, ws, tab["id"], "LinkedIn Account")
 
         assert resp.status_code == 200
@@ -92,6 +129,34 @@ class TestPersistTab:
         assert ctx["domain"] == "linkedin.com"
         assert ctx["status"] == "active"
         assert data["tab"]["context_id"] == ctx["id"]
+        page = client.get("/v1/events", params={"network": ws["id"], "type": "workspace.browser.context.created"},
+                          headers={"X-Workspace-Token": ws["token"]})
+        assert page.status_code == 200, page.text
+        (event,) = page.json()["data"]["events"]
+        assert (event["source"], event["target"], event["visibility"]) == ("human:user", "core", "channel")
+        assert event["payload"] == {"context_id": ctx["id"], "name": ctx["name"], "tab_id": tab["id"],
+                                    "domain": "linkedin.com"}
+        panel = ui_wake_channel(ws["id"])
+        assert [json.loads(body)["topics"] for channel, body in published if channel == panel] == [
+            ["browser_contexts", "browser_tabs", "discover"],
+        ]
+        assert not [body for channel, body in published if channel == f"ws:{ws['id']}:events"]
+
+    @patch("app.routers.browser.BrowserManager")
+    def test_browser_context_event_failure_aborts_the_context_change(self, MockManager, client, db):
+        ws = _create_workspace(client)
+        manager = _mock_manager()
+        MockManager.get.return_value = manager
+        tab = _open_tab(client, ws, manager)
+        reject_browser_event(db, "workspace.browser.context.created")
+
+        with pytest.raises(IntegrityError, match="browser event rejected"):
+            _persist_tab(client, ws, tab["id"], "Uncommitted context")
+
+        assert db.get(BrowserTab, tab["id"]).context_id is None
+        contexts = client.get("/v1/browser/contexts", params={"network": ws["id"]},
+                              headers={"X-Workspace-Token": ws["token"]})
+        assert contexts.json()["data"]["contexts"] == []
 
     @patch("app.routers.browser.BrowserManager")
     def test_persist_tab_rejects_duplicate_name(self, MockManager, client):

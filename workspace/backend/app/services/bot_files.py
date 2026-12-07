@@ -25,6 +25,7 @@ the trash), and changes only records it may act on, as deleting one file on
 the web takes. It never deletes for good: the trash only, no purge.
 """
 
+from app.services.owned_change_recording import record_file_change
 from app.services.bot_paging import Document, InvalidCursor, Page, schemas
 from app.services.event_store import EventStore, ReceiptId, Service
 import base64
@@ -655,8 +656,7 @@ async def call(db, name: str, cfg, fields: dict, args: dict, owner_email: Option
         return _text(f"Refused: {r.message}", error=True)
     # The web's Files pages hear of it as of a person's change.
     from app.models import Workspace
-    from app.routers.network import _emit_event
     workspace = db.get(Workspace, str(cfg.workspace_id))
     for event in events if workspace is not None else []:
-        await _emit_event(event, workspace, db, token=workspace.password_hash)
+        record_file_change(db, workspace, event, token=workspace.password_hash)
     return _text(answer)

@@ -253,7 +253,7 @@ def send_event(
 
     Deliberately a `def` handler (threadpool): the pipeline's DB writes,
     pool-checkout waits, and the sync LLM routing call must never run on
-    the event loop — see _emit_event_blocking in routers/network.py.
+    the event loop.
     """
     if not body.network:
         return json_response(ResponseCode.BAD_REQUEST, "Missing required field: network")

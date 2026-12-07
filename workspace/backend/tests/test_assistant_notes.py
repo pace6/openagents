@@ -440,6 +440,9 @@ def test_virtual_upload_is_private_to_bot_and_owner(scene, client, db, local_fil
         return
     record = db.get(FileRecord, file_id)
     assert record.visibility == "private" and record.channel_name is None
+    assert db.scalar(select(EventRecord.id).where(
+        EventRecord.network_id == scene.wid, EventRecord.type == "workspace.file.uploaded",
+    )) is None
     assert client.get(f"/v1/files/{file_id}", headers=scene.owner).content == b"Private file"
     assert client.get(f"/v1/files/{file_id}", headers=scene.other).status_code == 403
 

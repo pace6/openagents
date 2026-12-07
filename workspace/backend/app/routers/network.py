@@ -11,7 +11,6 @@ GET  /v1/discover     Discover agents, channels, resources
 GET  /v1/profile      Network profile metadata
 """
 
-import asyncio
 import logging
 import re
 from datetime import datetime, timedelta, timezone
@@ -26,10 +25,8 @@ from app.boundary.agent_lifecycle import emit_agent_lifecycle
 from app.config import config
 from app.database import get_db
 from app.models import Channel, CloudAgentConfig, Workspace, WorkspaceMember
-from app.pipeline_factory import pipeline
 from app.response import ResponseCode, json_response, success_response
 from openagents.core.onm_events import Event
-from openagents.core.onm_mods import EventRejected, PipelineContext
 
 logger = logging.getLogger(__name__)
 
@@ -157,23 +154,6 @@ def _check_lifecycle_auth(
     return None
 
 
-async def _emit_event(event: Event, workspace, db: Session, token: str = None):
-    """Emit an event at the caller's existing commit point. Return None on rejection."""
-    context = PipelineContext(
-        network_id=str(workspace.id),
-        agent_address=event.source,
-        db=db,
-        workspace=workspace,
-        token=token,
-    )
-    try:
-        result = await pipeline.process(event, context)
-    except EventRejected:
-        return None
-    db.commit()
-    return result
-
-
 HOSTED_DEVICE_TYPE = "hosted"
 
 
@@ -236,21 +216,6 @@ def agent_runtime_fields(member: WorkspaceMember, runtime_by_id: dict, viewer=No
         "runtime_status": rt.get("status") if (member.node_id and not is_cloud) else ("online" if is_cloud else None),
         "runtime_name": rt.get("name") if member.node_id and (viewer is None or viewer.machine or viewer.email == member.owner_email) else None,
     }
-
-
-def _emit_event_blocking(event: Event, workspace, db: Session, token: str = None):
-    """Sync variant of _emit_event for `def` (threadpool) handlers.
-
-    The pipeline is async-shaped but everything inside it is synchronous
-    I/O — sync SQLAlchemy, the sync OpenAI/Anthropic router clients, sync
-    Redis publish — so when an async handler awaited it, all of that ran ON
-    the uvicorn event loop. A 2s pool-checkout wait or a multi-second LLM
-    routing call froze the whole worker (even /health and CORS preflights).
-    Running it under asyncio.run() inside a threadpool handler keeps those
-    waits in a thread. Safe because no mod touches the outer loop (no
-    create_task / get_running_loop / loop-bound clients).
-    """
-    return asyncio.run(_emit_event(event, workspace, db, token=token))
 
 
 # ---------------------------------------------------------------------------

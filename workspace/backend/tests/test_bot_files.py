@@ -101,6 +101,14 @@ def test_a_bot_uploads_text_base64_and_a_url_into_a_folder_it_makes(client, work
     assert (record.owner, record.uploaded_by, record.channel_name, record.visibility) == (
         "openagents:grok", "openagents:grok", "general", None)
     assert get_file_store().read(record.storage_key) == b"# A"
+    page = client.get("/v1/events", params={"network": workspace["id"], "type": "workspace.file.uploaded"},
+                      headers={"X-Workspace-Token": workspace["token"]})
+    assert page.status_code == 200, page.text
+    (event,) = page.json()["data"]["events"]
+    assert (event["source"], event["target"], event["visibility"]) == (
+        "openagents:grok", "channel/general", "channel",
+    )
+    assert event["payload"]["file_id"] == record.id
     # A taken name is never overwritten; an existing folder is found whatever its case.
     again = _call(client, key, "workspace_upload_file", {"reference": ref, "folder": "notes", "name": "a.md",
                                                           "base64": base64.b64encode(b"\x89PNGdata").decode(),

@@ -35,7 +35,7 @@ from app.models import FileRecord
 from app.net_security import OUTBOUND_USER_AGENT, UnsafeURLError, safe_fetch
 from app.services.public_shares import move_file_links, revoke_file_links
 from app.storage import get_file_store
-from openagents.core.onm_events import Event
+from app.business.owned_changes import FileChange, FileChangeKind
 
 KEEP_FILE = ".keep"
 CONFLICT_MODES = ("rename", "replace", "error")
@@ -193,7 +193,7 @@ def existing_folder(db: Session, workspace_id: str, path: str, *, may_read: MayA
 # Folders
 # ---------------------------------------------------------------------------
 
-def make_folder(db: Session, workspace_id: str, path: str, *, source: str, owner: Optional[str]) -> Event:
+def make_folder(db: Session, workspace_id: str, path: str, *, source: str, owner: Optional[str]) -> FileChange:
     """An empty folder, its zero-byte `.keep` record added (not committed): the created event."""
     if folder_records(db, workspace_id, path):
         raise Refused(400, f'Folder "{path}" already exists')
@@ -213,7 +213,7 @@ def make_folder(db: Session, workspace_id: str, path: str, *, source: str, owner
         owner=owner,
         visibility="public",  # folders are shared structure; files carry their own
     ))
-    return Event(type="workspace.folder.created", source=source, target="core", payload={"path": path})
+    return FileChange(type=FileChangeKind.FOLDER_CREATED, source=source, target="core", payload={"path": path})
 
 
 def rename_folder(db: Session, workspace_id: str, path: str, new_path: str, *, source: str,
@@ -228,8 +228,8 @@ def rename_folder(db: Session, workspace_id: str, path: str, new_path: str, *, s
         raise Refused(400, f'Folder "{new_path}" already exists')
     for record in records:
         record.filename = f"{new_path}/{record.filename[len(path) + 1:]}"
-    return len(records), Event(
-        type="workspace.folder.renamed", source=source, target="core",
+    return len(records), FileChange(
+        type=FileChangeKind.FOLDER_RENAMED, source=source, target="core",
         payload={"path": path, "new_path": new_path, "count": len(records)},
     )
 
@@ -293,8 +293,8 @@ def add_file(db: Session, workspace_id: str, file_id: str, target: str, data: by
     payload = {"file_id": file_id, "filename": target, "content_type": content_type, "size": len(data)}
     if source_url:
         payload["source_url"] = source_url
-    return record, Event(
-        type="workspace.file.uploaded", source=uploaded_by,
+    return record, FileChange(
+        type=FileChangeKind.UPLOADED, source=uploaded_by,
         target=f"channel/{channel_name}" if channel_name else "core", payload=payload,
     )
 
@@ -337,7 +337,7 @@ async def fetch_url(url: str) -> tuple:
 # ---------------------------------------------------------------------------
 
 def move_file(db: Session, workspace_id: str, record: FileRecord, new_path: str, *, source: str,
-              may_act: MayAct = None) -> Event:
+              may_act: MayAct = None) -> FileChange:
     """Rename a file or move it to another folder (not committed): the updated
     event, or None when the file is there already.
 
@@ -356,8 +356,8 @@ def move_file(db: Session, workspace_id: str, record: FileRecord, new_path: str,
         raise Refused(409, f'"{target}" already exists')
     previous = record.filename
     record.filename = target
-    return Event(
-        type="workspace.file.updated", source=source,
+    return FileChange(
+        type=FileChangeKind.UPDATED, source=source,
         target=f"channel/{record.channel_name}" if record.channel_name else "core",
         payload={"file_id": record.id, "filename": target, "previous_filename": previous,
                  "content_type": record.content_type, "size": record.size},
@@ -480,8 +480,8 @@ def trash(db: Session, workspace_id: str, *, file_ids: Iterable[str] = (), paths
             continue
         _check_act([record], may_act, "this file")
         claimed.add(record.id)
-        planned.append(([record], record.filename, "file", Event(
-            type="workspace.file.deleted", source=source, target="core",
+        planned.append(([record], record.filename, "file", FileChange(
+            type=FileChangeKind.DELETED, source=source, target="core",
             payload={"file_id": record.id, "filename": record.filename},
         )))
 
@@ -503,8 +503,8 @@ def trash(db: Session, workspace_id: str, *, file_ids: Iterable[str] = (), paths
             not_found.append(raw_path)
             continue
         claimed.update(r.id for r in records)
-        planned.append((records, folder, "folder", Event(
-            type="workspace.folder.deleted", source=source, target="core",
+        planned.append((records, folder, "folder", FileChange(
+            type=FileChangeKind.FOLDER_DELETED, source=source, target="core",
             payload={"path": folder, "count": len(records)},
         )))
 
@@ -576,6 +576,6 @@ def restore(db: Session, workspace_id: str, *, trash_ids: Optional[Iterable[str]
             "files": [{"id": r.id, "filename": r.filename} for r in counted],
         })
 
-    events = [Event(type="workspace.file.restored", source=source, target="core",
+    events = [FileChange(type=FileChangeKind.RESTORED, source=source, target="core",
                     payload={"trash_id": e["trash_id"], "count": e["file_count"]}) for e in entries]
     return entries, not_found, events

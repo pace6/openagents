@@ -96,6 +96,8 @@ package "Business Logic" as BL #D6EAF8 {
     component OFi [
     upload_file, replace_file
     organise_files, list_files, read_file
+    stage_file_change, record_file_change
+    publish_web_project, publish_live_preview
     ]
     interface "Files" as PFi
     interface "FileContent" as PFc
@@ -105,6 +107,7 @@ package "Business Logic" as BL #D6EAF8 {
     write_entry, edit_entry, delete_entry
     restore_entry, search_knowledge, read_entry
     organise_entry_folders
+    record_entry_change
     ]
     interface "Entries" as PKn
   }
@@ -121,6 +124,7 @@ package "Business Logic" as BL #D6EAF8 {
     component OBr [
     open_tab, navigate_tab, close_tab
     save_context, delete_context
+    stage_browser_change, record_browser_change
     ]
     interface "BrowserTabs" as PBr
   }
@@ -252,6 +256,7 @@ endlegend
 |Issues |Board, issue, comment |Yes |Issues
 |Files |File and folder |Yes |Files, FileContent
 |Knowledge |Knowledge entry and folder |Yes |Entries
+|Browser |Browser tab and saved context |No |BrowserTabs
 |Sharing |Owner, grant, group |Yes |Grants, Groups
 |Routine |Routine; a run is the fire message the routine posts |No |Routines
 |Approval |Approval request and policy |No (Domain model, open question 5) |Approvals
@@ -560,9 +565,13 @@ Proposed change: today a comment that tags an agent on the issue's roster, on an
 |Participant: upload a file, or several |`upload++_++file(participant, folder, files)` |`FileContent.store`, `Files.save`, `Files.record++_++change` (where the upload records a file event)
 |Participant: replace a file's content |`replace++_++file(participant, file, content)` |`FileContent.store`, `Files.replace++_++content`, `FileContent.drop`, `Files.record++_++change`
 |Participant: organise files (make a folder, rename, move, delete, restore) |`organise++_++files(participant, change)` |`Files.save`, `Files.record++_++change`
+|Participant: stage a file event with an ordinary single upload or direct file deletion |`stage++_++file++_++change(participant, change)` |`Files.record++_++change`
+|Participant: record a committed file, folder or trash change |`record++_++file++_++change(participant, change)` |`Files.record++_++change`
 |Participant: list a folder |`list++_++files(participant, folder)` |`Files.find`
 |Participant: read a file |`read++_++file(participant, file)` |`Files.get`, then `FileContent.load`
 |===
+
+An ordinary single HTTP upload and a direct file deletion stage their event in the caller's transaction. When the event credential allows the record, the caller commits the event with the file change. An upload into an assistant note's private room records no file event. Batch uploads, bot file writes, folder changes, file moves and replacements, batch trash, restore and purge save the file or folder state first. Each permitted event then has its own commit, in the order the caller prepared those records.
 
 Attaching a file to a message or a comment is part of posting it (`post++_++message`, `send++_++message`, `comment`).
 
@@ -576,7 +585,10 @@ Attaching a file to a message or a comment is part of posting it (`post++_++mess
 |Participant: write or edit an entry |`write++_++entry(participant, entry)`, `edit++_++entry(participant, entry, change)` |`Entries.save`, `Entries.record++_++change`
 |Participant: delete an entry, or restore a deleted one |`delete++_++entry(participant, entry)`, `restore++_++entry(participant, entry)` |`Entries.delete`, `Entries.restore`, `Entries.record++_++change`
 |Participant: organise the folders holding entries |`organise++_++entry++_++folders(participant, change)` |`Entries.record++_++change` (when a folder is renamed or deleted)
+|Participant: record a committed entry or folder change |`record++_++entry++_++change(participant, change)` |`Entries.record++_++change`
 |Participant: search and read entries |`search++_++knowledge(participant, query)`, `read++_++entry(participant, entry)` |`Entries.find`, `Entries.get`
+
+The entry or folder change is committed before its event is attempted. The event has its own commit when the event credential allows it. A REST entry supplies only the Workspace credential from the request, if any, to record the event. The person's sign-in can authorize the state change. Bot tools supply the Workspace's shared credential when set. Creating an empty folder records no event.
 |===
 
 *Sharing*
@@ -609,7 +621,22 @@ Attaching a file to a message or a comment is part of posting it (`post++_++mess
 |Sub use case |Driving port |Driven ports
 |Participant: open, navigate or close a tab |`open++_++tab(participant, tab)`, `navigate++_++tab(participant, tab, url)`, `close++_++tab(participant, tab)` |`BrowserTabs.record++_++change`
 |Participant: save or delete a browser context |`save++_++context(participant, context)`, `delete++_++context(participant, context)` |`BrowserTabs.record++_++change`
+|Participant: stage a navigation or context event |`stage++_++browser++_++change(participant, change)` |`BrowserTabs.record++_++change`
+|Participant or Scheduler: record a committed tab open or close |`record++_++browser++_++change(participant++_++or++_++scheduler, change)` |`BrowserTabs.record++_++change`
 |===
+
+After the provider work, navigation and context changes stage their events in the caller's transaction. When the event credential allows the record, the caller commits the event with the tab or context change. Opening and closing save state before attempting a separate event. Idle cleanup attempts its event after saving the tab's outcome when it can load the Workspace. Failure to record an open or close cannot undo the committed state.
+
+*G2. Person: see what an agent built, inside the Workspace.* Why: the result is reviewed where the work was discussed.
+
+[cols=",,",options="header",]
+|===
+|Sub use case |Driving port |Driven ports
+|Participant: publish or update a web project |`publish++_++web++_++project(participant, project)` |`FileContent.store`, `Files.save`, `Files.record++_++change`
+|Participant: publish or update a live preview |`publish++_++live++_++preview(participant, preview)` |`FileContent.store`, `Files.save`, `Files.record++_++change`
+|===
+
+Each publication saves its file before calling `record++_++file++_++change` (F1). When recorded, it is a file upload event addressed to its room or to the Workspace, carrying the file id, name, media type and size.
 
 *Routine*
 
@@ -675,10 +702,10 @@ Each driven port is an interface Business Logic declares and owns. A contract st
 |NetworkEvents: `append`, `page` |The events exchanged over the agent network |`append` stages an accepted open-ended event with its kind, sender, destination, visibility, payload and metadata and returns its id and time. `page` returns events the caller may read, filtered by the requested scope, event kind or kind prefix, and text. Events follow the requested (time, id) order and can be paged using before or after cursors. A page can contain both commands and other events. |That a reader is told of a new event; a reader pages for it.
 |Presence: `append` |A browser connection's join, heartbeat and leave records |Saves the existing presence event with the browser connection ID for the presence poll. |A browser reporting when it leaves.
 |Issues: `create`, `save`, `get`, `find`, `append++_++comment` |An issue and its comments |`create` gives each issue its own number within its Workspace, also under concurrent creation; moving the issue to another board keeps its number. `find` matches text in titles and descriptions, case-insensitive. `append++_++comment` records the comment and its activity together, and once per source when the comment carries an agent's result. |—
-|Files: `save`, `find`, `get`, `replace++_++content(file, old, new)`, `record++_++change` |A file's place, name and state |`replace++_++content` switches the file's content and its size only while the file is active, still holds `old` and still has the same name; the file keeps its id and links. `record++_++change` stages the typed file, folder or trash event at the producer's existing commit point. |—
+|Files: `save`, `find`, `get`, `replace++_++content(file, old, new)`, `record++_++change` |A file's place, name and state |`replace++_++content` switches the file's content and its size only while the file is active, still holds `old` and still has the same name; the file keeps its id and links. `record++_++change` stages an upload, update, deletion, restore, folder creation, folder rename, folder deletion or trash purge event in the supplied unit of work. A web project or live preview uses the upload event with its own media type. |Delivery to a live subscriber. A separate file event may be absent even when the file change committed.
 |FileContent: `store`, `load`, `drop` |A file's content |`store` runs during the operation, before the file record refers to the content (preparation, above). `load` of content that is missing answers "not found". When `Files.replace++_++content` refuses because the file changed, the operation drops the content it stored. |One change across both stores: an operation that fails after `store` for another reason leaves stored content with no file record, a troubleshooting leftover under Article 3
-|Entries: `save`, `delete`, `restore`, `find`, `get`, `record++_++change` |A knowledge entry |`save` writes an entry's details and body together. `delete` moves the entry to the trash and keeps its slug and body; `restore` brings it back. `find` matches text in title, description, folder, slug and body, case-insensitive, only in entries the reader may see, and ranks matches in the details before body-only matches. `get` takes an id or a slug. `record++_++change` stages the entry or folder event after the state has committed. |—
-|BrowserTabs: `record++_++change` |Changes to a browser tab or context |Stages a typed record in the producer's existing unit of work. Keep a distinct commit for a change that is already recorded separately from the browser state. |—
+|Entries: `save`, `delete`, `restore`, `find`, `get`, `record++_++change` |A knowledge entry |`save` writes an entry's details and body together. `delete` moves the entry to the trash and keeps its slug and body; `restore` brings it back. `find` matches text in title, description, folder, slug and body, case-insensitive, only in entries the reader may see, and ranks matches in the details before body-only matches. `get` takes an id or a slug. `record++_++change` stages an entry creation, update, deletion or restore event, or a folder rename or deletion event. The operation commits that event after the state has committed. |An event for a change whose separate record is refused or fails. Delivery to a live subscriber.
+|BrowserTabs: `record++_++change` |Changes to a browser tab or context |Stages a tab open, navigation or close, or a context creation or deletion event in the supplied unit of work. A deletion can name a deleted context or the tab whose context was removed. An idle close includes its reason. |An event for an open or close whose separate record is refused or fails. Confirmation that the provider released a closed tab's session. Delivery to a live subscriber.
 |Grants: `save`, `revoke`, `active(thing)`, `available++_++groups`, `grant++_++room` |A grant to a person, an agent or a group |`active` returns the grants on a thing that are in force. An authorization check that starts after the commit sees a saved or revoked grant once the permission cache has been told of the change, which happens after the commit. `available++_++groups` returns the requested groups that belong to the Workspace. `grant++_++room` stages read and act rights for a group on the room, leaving an identical active grant in place. |Checks already running when the change commits. If telling the cache fails, checks may use the old answer for as long as a cached answer lives (30 seconds today).
 |Groups: `save`, `add++_++member`, `remove++_++member`, `of(participant)` |A group and the people and agents in it |A custom group holds people and agents of the Workspace. The members of a built-in group follow from the Workspace's roles and cannot be added or removed. `of` returns the groups a participant is in. |—
 |Routines: `save`, `claim++_++due(now)`, `runs(routine)` |A routine |`claim++_++due` hands each due routine to one caller only, once per due time, and moves its next due time on in the same step. `runs` returns the routine's recent runs, read from its fire messages and the agent's answers after them. |—

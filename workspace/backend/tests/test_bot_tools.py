@@ -1,6 +1,7 @@
 """Issues for bots that call no MCP server of ours (routers/bot_tools.py, services/bot_issues.py)."""
 
 import asyncio
+import json
 import re
 import time
 import uuid
@@ -78,9 +79,14 @@ def test_a_run_opens_an_issue_for_the_asker_on_a_board_it_makes(client, workspac
     assert "ขาย" in listed["text"]
 
 
-def test_a_run_writes_to_the_knowledge_base_and_reads_it_back(client, workspace, db):
+def test_a_run_writes_to_the_knowledge_base_and_reads_it_back(client, workspace, db, monkeypatch):
+    from app import cache
     from app.models import KnowledgeEntry
+    from app.services.agent_stream import ui_wake_channel
+
     cfg = _team(db, workspace)
+    published = []
+    monkeypatch.setattr(cache, "publish_event", lambda channel, body: published.append((channel, body)))
     ref = bot_issues.run_reference(cfg, "channel/general", f"human:{ASKER}")
     made = _post(client, {"reference": ref, "tool": "workspace_create_knowledge",
                           "args": {"title": "วันหยุดบริษัท", "content": "หยุด 10 ถึง 13 ธันวาคม"}})
@@ -93,6 +99,18 @@ def test_a_run_writes_to_the_knowledge_base_and_reads_it_back(client, workspace,
     assert edited["ok"] is True
     read = _post(client, {"reference": ref, "tool": "workspace_read_knowledge", "args": {"id": entry.id}})
     assert "หยุด 11 ถึง 13 ธันวาคม" in read["text"]
+    page = client.get("/v1/events", params={"network": workspace["id"], "type": "workspace.knowledge"},
+                      headers={"X-Workspace-Token": workspace["token"]})
+    assert page.status_code == 200, page.text
+    events = page.json()["data"]["events"]
+    assert [event["type"] for event in events] == ["workspace.knowledge.created", "workspace.knowledge.updated"]
+    assert all(event["source"] == "openagents:nok" and event["target"] == "core"
+               and event["payload"]["entry_id"] == entry.id for event in events)
+    panel = ui_wake_channel(workspace["id"])
+    assert [json.loads(body)["topics"] for channel, body in published if channel == panel] == [
+        ["knowledge"], ["discover"], ["knowledge"], ["discover"],
+    ]
+    assert not [body for channel, body in published if channel == f"ws:{workspace['id']}:events"]
 
 
 def test_a_bot_with_the_tool_is_told_the_tool_alone_never_a_url_to_post():

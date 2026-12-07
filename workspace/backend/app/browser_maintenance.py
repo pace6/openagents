@@ -38,6 +38,8 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select, update
 
+from app.business.owned_changes import BrowserChange, BrowserChangeKind
+from app.services.owned_change_recording import record_browser_change
 from app.browser import BrowserManager
 from app.browser_creds import BrowserCredentialError, resolve_tab_key
 from app.models import BrowserTab, BrowserUsage, Workspace
@@ -66,23 +68,20 @@ def _finalize_usage(db, tab_id: str, now: datetime) -> None:
             usage.duration_seconds = int((now - started).total_seconds())
 
 
-async def _emit_tab_closed(db, workspace: Workspace, tab: BrowserTab) -> None:
+def _record_tab_closed(db, workspace: Workspace, tab: BrowserTab) -> None:
     """Best-effort tab.closed event so connected UIs drop the tab."""
     try:
-        from app.routers.network import _emit_event
-        from openagents.core.onm_events import Event
-
         payload = {"tab_id": tab.id, "reason": "idle"}
         if tab.context_id:
             payload["context_id"] = tab.context_id
             payload["persistent"] = True
-        event = Event(
-            type="workspace.browser.tab.closed",
+        event = BrowserChange(
+            type=BrowserChangeKind.TAB_CLOSED,
             source="system",
             target="core",
             payload=payload,
         )
-        await _emit_event(event, workspace, db, token=workspace.password_hash)
+        record_browser_change(db, workspace, event, token=workspace.password_hash)
     except Exception as e:
         logger.warning("tab.closed event failed for reaped tab %s: %s", tab.id, e)
 
@@ -206,7 +205,7 @@ async def sweep_browser_tabs() -> dict:
                         tab.id, BROWSER_TAB_IDLE_MINUTES, released)
             workspace = _workspace_for(db, tab)
             if workspace:
-                await _emit_tab_closed(db, workspace, tab)
+                _record_tab_closed(db, workspace, tab)
 
         # ── 2. Retry releasing orphaned BF sessions (within retry window) ──
         orphans = db.execute(

@@ -24,11 +24,11 @@ from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.services.owned_change_recording import record_entry_change
 from app.database import get_db
 from app.models import KnowledgeEntry, KnowledgeFolder, Workspace
 from app.response import ResponseCode, json_response, success_response
 from app.routers.network import (
-    _emit_event,
     _resolve_workspace,
     _verify_workspace_access,
 )
@@ -168,7 +168,7 @@ async def rename_knowledge_folder(body: RenameKnowledgeFolderRequest, db: Sessio
         db.rollback()
         return json_response(ResponseCode(r.status), r.message)
     if event:
-        await _emit_event(event, workspace, db, token=x_workspace_token)
+        record_entry_change(db, workspace, event, token=x_workspace_token)
     return success_response({"path": path, "updated": count})
 
 
@@ -185,7 +185,7 @@ async def delete_knowledge_folder(network: str = Query(...), path: str = Query(.
     except Refused as r:
         db.rollback()
         return json_response(ResponseCode(r.status), r.message)
-    await _emit_event(event, workspace, db, token=x_workspace_token)
+    record_entry_change(db, workspace, event, token=x_workspace_token)
     return success_response({"path": deleted, "status": "deleted"})
 
 
@@ -234,7 +234,7 @@ async def create_knowledge(
         )
     except Refused as r:
         return _refused(r)
-    await _emit_event(event, workspace, db, token=x_workspace_token)
+    record_entry_change(db, workspace, event, token=x_workspace_token)
 
     result = _serialize(entry, _meta(db, ws_id, _viewer, entry))
     result["content"] = body.content
@@ -400,7 +400,7 @@ async def update_knowledge(
         )
     except Refused as r:
         return _refused(r)
-    await _emit_event(event, workspace, db, token=x_workspace_token)
+    record_entry_change(db, workspace, event, token=x_workspace_token)
 
     result = _serialize(entry, _meta(db, ws_id, _viewer, entry))
     if body.content is not None:
@@ -443,7 +443,7 @@ async def delete_knowledge(
         event = knowledge_write.delete(db, str(workspace.id), entry, _viewer, source="human:user")
     except Refused as r:
         return _refused(r)
-    await _emit_event(event, workspace, db, token=x_workspace_token)
+    record_entry_change(db, workspace, event, token=x_workspace_token)
 
     return success_response({"id": entry_id, "status": "deleted"})
 
@@ -478,5 +478,5 @@ async def restore_knowledge(
     except Refused as r:
         db.rollback()
         return json_response(ResponseCode(r.status), r.message)
-    await _emit_event(event, workspace, db, token=x_workspace_token)
+    record_entry_change(db, workspace, event, token=x_workspace_token)
     return success_response(_serialize(entry, _meta(db, ws_id, _viewer, entry)))

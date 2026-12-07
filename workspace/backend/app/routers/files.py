@@ -31,6 +31,8 @@ from pydantic import BaseModel
 from sqlalchemy import case, func, select, update
 from sqlalchemy.orm import Session
 
+from app.business.owned_changes import FileChange, FileChangeKind
+from app.services.owned_change_recording import record_file_change, stage_file_change
 from app.config import config
 from app.database import get_db
 from app.file_types import FILTER_GROUPS, KIND_GROUPS, kind_for, video_type
@@ -39,7 +41,6 @@ from app.models import FileRecord, Node, User, Workspace
 from app.response import ResponseCode, json_response, success_response
 from app.services.message_staging import try_stage_message
 from app.routers.network import (
-    _emit_event,
     _resolve_workspace,
     _verify_workspace_access,
 )
@@ -251,12 +252,10 @@ async def create_folder(
     except Refused as r:
         return _refused(r)
 
-    # Commit the mutation before emitting: _emit_event only commits on the
-    # success path and rolls back on EventRejected, which would silently drop
-    # this write while still returning 200. Matches the trash routes.
+    # Keep the folder even when its separate change record is refused.
     db.commit()
 
-    await _emit_event(event, workspace, db, token=x_workspace_token or workspace.password_hash)
+    record_file_change(db, workspace, event, token=x_workspace_token or workspace.password_hash)
 
     return success_response({"path": path})
 
@@ -295,11 +294,10 @@ async def rename_folder(
     except Refused as r:
         return _refused(r)
 
-    # Commit before emitting (see create_folder) so an EventRejected can't
-    # silently discard the prefix rewrite while returning 200.
+    # Save the prefix rewrite before attempting its separate change record.
     db.commit()
 
-    await _emit_event(event, workspace, db, token=x_workspace_token or workspace.password_hash)
+    record_file_change(db, workspace, event, token=x_workspace_token or workspace.password_hash)
 
     return success_response({"path": new_path, "updated": count})
 
@@ -335,19 +333,18 @@ async def delete_folder(
         record.status = "deleted"
     revoke_file_links(db, [r.id for r in records])
 
-    # Commit before emitting (see create_folder) so an EventRejected can't
-    # silently discard the soft-delete while returning 200.
+    # Save the soft-delete before attempting its separate change record.
     db.commit()
 
-    await _emit_event(
-        Event(
-            type="workspace.folder.deleted",
+    record_file_change(
+        db,
+        workspace,
+        FileChange(
+            type=FileChangeKind.FOLDER_DELETED,
             source=source or "human:user",
             target="core",
             payload={"path": folder, "count": len(records)},
         ),
-        workspace,
-        db,
         token=x_workspace_token or workspace.password_hash,
     )
 
@@ -437,8 +434,8 @@ async def upload_file(
     db.add(record)
 
     # Emit event
-    event = Event(
-        type="workspace.file.uploaded",
+    event = FileChange(
+        type=FileChangeKind.UPLOADED,
         source=uploaded_by,
         target=f"channel/{channel_name}" if channel_name else "core",
         payload={
@@ -450,8 +447,8 @@ async def upload_file(
     )
     if virtual:
         await virtual_rooms.commit_upload(db, workspace.id, virtual, store, storage_key)
-    else:
-        await _emit_event(event, workspace, db, token=x_workspace_token or workspace.password_hash)
+    elif stage_file_change(db, workspace, event, token=x_workspace_token or workspace.password_hash):
+        db.commit()
 
     return success_response({
         "id": file_id,
@@ -571,8 +568,8 @@ async def upload_file_base64(
     )
     db.add(record)
 
-    event = Event(
-        type="workspace.file.uploaded",
+    event = FileChange(
+        type=FileChangeKind.UPLOADED,
         source=source,
         target=f"channel/{channel_name}" if channel_name else "core",
         payload={
@@ -584,8 +581,8 @@ async def upload_file_base64(
     )
     if virtual:
         await virtual_rooms.commit_upload(db, workspace.id, virtual, store, storage_key)
-    else:
-        await _emit_event(event, workspace, db, token=x_workspace_token or workspace.password_hash)
+    elif stage_file_change(db, workspace, event, token=x_workspace_token or workspace.password_hash):
+        db.commit()
 
     posted = False
     if body.post_to_channel:
@@ -668,8 +665,8 @@ async def upload_file_from_url(
     )
     db.add(record)
 
-    event = Event(
-        type="workspace.file.uploaded",
+    event = FileChange(
+        type=FileChangeKind.UPLOADED,
         source=source,
         target=f"channel/{channel_name}" if channel_name else "core",
         payload={
@@ -682,8 +679,8 @@ async def upload_file_from_url(
     )
     if virtual:
         await virtual_rooms.commit_upload(db, workspace.id, virtual, store, storage_key)
-    else:
-        await _emit_event(event, workspace, db, token=x_workspace_token or workspace.password_hash)
+    elif stage_file_change(db, workspace, event, token=x_workspace_token or workspace.password_hash):
+        db.commit()
 
     posted = False
     if body.post_to_channel:
@@ -771,7 +768,7 @@ async def upload_files_to_folder(
 
     uploaded: list[dict] = []
     skipped: list[dict] = []
-    pending_events: list[Event] = []
+    pending_events: list[FileChange] = []
 
     for upload in files:
         name = files_write.sanitize_upload_name(upload.filename or "")
@@ -829,7 +826,7 @@ async def upload_files_to_folder(
     db.commit()
 
     for event in pending_events:
-        await _emit_event(event, workspace, db, token=x_workspace_token or workspace.password_hash)
+        record_file_change(db, workspace, event, token=x_workspace_token or workspace.password_hash)
 
     return success_response({
         "path": folder or "",
@@ -917,7 +914,7 @@ async def move_to_trash(
     db.commit()
 
     for event in pending_events:
-        await _emit_event(event, workspace, db, token=x_workspace_token or workspace.password_hash)
+        record_file_change(db, workspace, event, token=x_workspace_token or workspace.password_hash)
 
     return success_response({
         "entries": entries,
@@ -1001,7 +998,7 @@ async def restore_from_trash(
     db.commit()
 
     for event in events:
-        await _emit_event(event, workspace, db, token=x_workspace_token or workspace.password_hash)
+        record_file_change(db, workspace, event, token=x_workspace_token or workspace.password_hash)
 
     return success_response({
         "entries": entries,
@@ -1063,15 +1060,15 @@ async def purge_trash(
     db.commit()
 
     if records:
-        await _emit_event(
-            Event(
-                type="workspace.trash.purged",
+        record_file_change(
+            db,
+            workspace,
+            FileChange(
+                type=FileChangeKind.TRASH_PURGED,
                 source=request.source or "human:user",
                 target="core",
                 payload={"count": len(records)},
             ),
-            workspace,
-            db,
             token=x_workspace_token or workspace.password_hash,
         )
 
@@ -1442,7 +1439,7 @@ async def move_file(
         return _refused(r)
     if event is not None:
         db.commit()
-        await _emit_event(event, workspace, db, token=x_workspace_token or workspace.password_hash)
+        record_file_change(db, workspace, event, token=x_workspace_token or workspace.password_hash)
     return success_response({
         "id": record.id,
         "filename": record.filename,
@@ -1598,8 +1595,8 @@ async def update_file_content(
     # A storage cleanup failure does not turn a committed edit into a failed save.
     await discard(old_key)
 
-    event = Event(
-        type="workspace.file.updated",
+    event = FileChange(
+        type=FileChangeKind.UPDATED,
         source=_viewer.label,
         target=f"channel/{record.channel_name}" if record.channel_name else "core",
         payload={
@@ -1609,7 +1606,7 @@ async def update_file_content(
             "size": record.size,
         },
     )
-    await _emit_event(event, workspace, db, token=x_workspace_token or workspace.password_hash)
+    record_file_change(db, workspace, event, token=x_workspace_token or workspace.password_hash)
 
     return success_response({
         "id": record.id,
@@ -1864,8 +1861,8 @@ async def delete_file(
     record.status = "deleted"
     revoke_file_links(db, [record.id])
 
-    event = Event(
-        type="workspace.file.deleted",
+    event = FileChange(
+        type=FileChangeKind.DELETED,
         source="human:user",
         target="core",
         payload={
@@ -1873,6 +1870,7 @@ async def delete_file(
             "filename": record.filename,
         },
     )
-    await _emit_event(event, workspace, db, token=x_workspace_token or workspace.password_hash)
+    if stage_file_change(db, workspace, event, token=x_workspace_token or workspace.password_hash):
+        db.commit()
 
     return success_response({"id": file_id, "status": "deleted"})

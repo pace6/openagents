@@ -20,6 +20,7 @@ from app.business.conversations import ConversationReads, Message
 from app.business.deferred_routing import RouteDeferred
 from app.business.direct_messages import DirectMessages
 from app.business.network_events import RoomAgentWork, WorkspaceEvents
+from app.business.owned_changes import BrowserChanges, EntryChanges, FileChanges
 from app.business.room_completion import RoomCompletion, RoomCompletionPort
 from app.business.room_lifecycle import RoomLifecycle
 from app.business.room_messages import RoomMessages
@@ -36,6 +37,7 @@ from app.infrastructure.postgres.conversations import (
 from app.infrastructure.postgres.direct_messages import PostgresDirectMessageContext
 from app.infrastructure.postgres.deferred_routing import PostgresDeferredRouting
 from app.infrastructure.postgres.network_events import PostgresAgentCommands, PostgresNetworkEvents
+from app.infrastructure.postgres.owned_changes import PostgresBrowserTabs, PostgresEntries, PostgresFiles
 from app.infrastructure.postgres.room_completion import PostgresRoomCompletion
 from app.infrastructure.postgres.room_messages import PostgresRoomPosting, open_room_post_scope
 from app.infrastructure.postgres.rooms import PostgresRoomAccess, PostgresRooms
@@ -44,6 +46,7 @@ from app.infrastructure.room_delivery import RoomDelivery
 from app.services import completion_routing
 from app.services.event_delivery import notify_hosted_reply, notify_posted_people, publish_event_snapshot
 from app.services.message_staging import bind_message_writes
+from app.services.owned_change_recording import bind_owned_change_recording
 
 
 logger = logging.getLogger(__name__)
@@ -104,6 +107,12 @@ def bind_read_ports():
             schedule_effects(effect)
 
     work = PostgresUnitOfWork(schedule_effects)
+    bind_owned_change_recording(
+        FileChanges(work, PostgresFiles()),
+        EntryChanges(work, PostgresEntries()),
+        BrowserChanges(work, PostgresBrowserTabs()),
+        open_read_scope,
+    )
     lifecycle = PostgresAgentLifecycle()
     rooms, room_access = PostgresRooms(), PostgresRoomAccess()
     bind_agent_lifecycle(AgentLifecycle(work, lifecycle, rooms), open_read_scope)

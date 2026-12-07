@@ -32,6 +32,8 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select, text, update
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import OperationalError
+from app.business.owned_changes import BrowserChange, BrowserChangeKind
+from app.services.owned_change_recording import record_browser_change, stage_browser_change
 from app.access import resolve_current_user
 from starlette.concurrency import run_in_threadpool
 
@@ -52,7 +54,6 @@ from app.models import BrowserContext, BrowserTab, BrowserUsage, Channel, Worksp
 from app.response import ResponseCode, json_response, success_response
 from app.services.message_staging import try_stage_message
 from app.routers.network import (
-    _emit_event,
     _resolve_workspace,
     _verify_workspace_access,
 )
@@ -863,13 +864,13 @@ async def open_tab(
     db.add(usage)
 
     # Commit BEFORE emitting the event: the BF session already exists, and a
-    # rejected/failed event pipeline must not roll back the only record of it
+    # refused or failed change record must not roll back the only record of it
     # (that's a leaked session the sweeper could never find).
     db.commit()
 
     try:
-        event = Event(
-            type="workspace.browser.tab.opened",
+        event = BrowserChange(
+            type=BrowserChangeKind.TAB_OPENED,
             source=body.source or "human:user",
             target="core",
             payload={
@@ -879,7 +880,7 @@ async def open_tab(
                 **({"context_id": record.context_id} if record.context_id else {}),
             },
         )
-        await _emit_event(event, workspace, db, token=x_workspace_token or workspace.password_hash)
+        record_browser_change(db, workspace, event, token=x_workspace_token or workspace.password_hash)
     except Exception as e:
         logger.warning("tab.opened event failed for %s (tab kept): %s", tab_id, e)
 
@@ -1207,13 +1208,14 @@ async def navigate_tab(
     if not actor.startswith("openagents:"):
         _record_activity(tab_id, "navigate", actor)
 
-    event = Event(
-        type="workspace.browser.tab.navigated",
+    event = BrowserChange(
+        type=BrowserChangeKind.TAB_NAVIGATED,
         source="system",
         target="core",
         payload={"tab_id": tab_id, "url": tab.url, "title": tab.title},
     )
-    await _emit_event(event, workspace, db, token=x_workspace_token or workspace.password_hash)
+    if stage_browser_change(db, workspace, event, token=x_workspace_token or workspace.password_hash):
+        db.commit()
 
     await _record_browser_work(db, workspace, tab, actor, body.channel, "navigate")
 
@@ -1947,13 +1949,14 @@ async def persist_tab(
     tab.context_id = context.id
     _touch(tab)
 
-    event = Event(
-        type="workspace.browser.context.created",
+    event = BrowserChange(
+        type=BrowserChangeKind.CONTEXT_CREATED,
         source=tab.created_by,
         target="core",
         payload={"context_id": context.id, "name": body.name, "tab_id": tab_id, "domain": domain},
     )
-    await _emit_event(event, workspace, db, token=x_workspace_token or workspace.password_hash)
+    if stage_browser_change(db, workspace, event, token=x_workspace_token or workspace.password_hash):
+        db.commit()
 
     return success_response({
         "tab": _tab_to_dict(tab),
@@ -2008,13 +2011,14 @@ async def unpersist_tab(
     tab.context_id = None
     _touch(tab)
 
-    event = Event(
-        type="workspace.browser.context.deleted",
+    event = BrowserChange(
+        type=BrowserChangeKind.CONTEXT_DELETED,
         source="system",
         target="core",
         payload={"tab_id": tab_id, "context_name": ctx.name if ctx else None},
     )
-    await _emit_event(event, workspace, db, token=x_workspace_token or workspace.password_hash)
+    if stage_browser_change(db, workspace, event, token=x_workspace_token or workspace.password_hash):
+        db.commit()
 
     return success_response(_tab_to_dict(tab))
 
@@ -2087,13 +2091,14 @@ async def delete_context(
 
     ctx.status = "deleted"
 
-    event = Event(
-        type="workspace.browser.context.deleted",
+    event = BrowserChange(
+        type=BrowserChangeKind.CONTEXT_DELETED,
         source="system",
         target="core",
         payload={"context_id": context_id, "name": ctx.name},
     )
-    await _emit_event(event, workspace, db, token=x_workspace_token or workspace.password_hash)
+    if stage_browser_change(db, workspace, event, token=x_workspace_token or workspace.password_hash):
+        db.commit()
 
     return success_response({"id": context_id, "status": "deleted"})
 
@@ -2177,13 +2182,13 @@ async def close_tab_now(db: Session, workspace, tab_id: str, token: Optional[str
         payload["persistent"] = True
 
     try:
-        event = Event(
-            type="workspace.browser.tab.closed",
+        event = BrowserChange(
+            type=BrowserChangeKind.TAB_CLOSED,
             source="system",
             target="core",
             payload=payload,
         )
-        await _emit_event(event, workspace, db, token=token or workspace.password_hash)
+        record_browser_change(db, workspace, event, token=token or workspace.password_hash)
     except Exception as e:
         logger.warning("tab.closed event failed for %s: %s", tab_id, e)
 

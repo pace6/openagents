@@ -11,6 +11,7 @@ from app import cache
 from app.business.agent_lifecycle import AgentLifecycleEvent
 from app.business.rooms import RoomLifecycleEvent
 from app.business.network_events import CONTROL_EVENT, AgentCommand, NetworkEvent, NetworkEventPage
+from app.business.owned_changes import BrowserChange, EntryChange, FileChange
 from app.infrastructure.postgres.conversations import (
     PostgresUnitOfWork, _scope_state, open_read_scope, schedule_effects,
 )
@@ -22,7 +23,9 @@ from app.services.event_store import (
 
 
 logger = logging.getLogger(__name__)
-EventToAppend = TypeVar("EventToAppend", AgentCommand, AgentLifecycleEvent, RoomLifecycleEvent)
+EventToAppend = TypeVar(
+    "EventToAppend", AgentCommand, AgentLifecycleEvent, RoomLifecycleEvent, FileChange, EntryChange, BrowserChange,
+)
 
 
 class PostgresNetworkEvents:

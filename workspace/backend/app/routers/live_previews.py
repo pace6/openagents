@@ -25,12 +25,12 @@ from app.models import BrowserTab, FileRecord
 from app.net_security import UnsafeURLError, safe_fetch
 from app.response import success_response
 from app.routers.files import _owner_for, _viewer_for
-from app.routers.network import _emit_event_blocking
+from app.services.owned_change_recording import record_file_change
 from app.routers.sharing import _load
 from app.routers.web_projects import target_channel
 from app.services.access_model import allowed, can_read_file, resource_for_file
 from app.storage import get_file_store
-from openagents.core.onm_events import Event
+from app.business.owned_changes import FileChange, FileChangeKind
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix='/v1', tags=['live-previews'])
@@ -125,7 +125,7 @@ def default_title(url: str) -> str:
     return urlsplit(url).hostname or 'Live preview'
 
 
-def publish(body: PublishLivePreview, preview_id, db, token, authorization):
+def publish_live_preview(body: PublishLivePreview, preview_id, db, token, authorization):
     ctx, error = _load(db, body.network, token, authorization)
     if error: return error
     ctx.viewer = _viewer_for(db, ctx.workspace, token, authorization, body.source)
@@ -159,10 +159,12 @@ def publish(body: PublishLivePreview, preview_id, db, token, authorization):
     if old_key:
         try: store.delete(old_key)
         except Exception: pass
-    _emit_event_blocking(Event(type='workspace.file.uploaded', source=ctx.viewer.label,
+    record_file_change(db, ctx.workspace, FileChange(
+        type=FileChangeKind.UPLOADED,
+        source=ctx.viewer.label,
         target=f'channel/{row.channel_name}' if row.channel_name else 'core',
-        payload={'file_id': row.id, 'filename': row.filename, 'content_type': LIVE_PREVIEW_TYPE, 'size': row.size}),
-        ctx.workspace, db, token=token or ctx.workspace.password_hash)
+        payload={'file_id': row.id, 'filename': row.filename, 'content_type': LIVE_PREVIEW_TYPE, 'size': row.size},
+    ), token=token or ctx.workspace.password_hash)
     return ctx.workspace, ctx.viewer.is_agent, {'id': row.id, 'title': title, 'url': url}
 
 
@@ -186,8 +188,8 @@ async def close_duplicate_tabs(db, workspace, url: str, token) -> list:
 
 
 async def publish_and_tidy(body, preview_id, db, token, authorization):
-    # publish emits its event with asyncio.run, which needs a thread without a loop.
-    result = await run_in_threadpool(publish, body, preview_id, db, token, authorization)
+    # Bundle storage and the separate file change record use synchronous I/O.
+    result = await run_in_threadpool(publish_live_preview, body, preview_id, db, token, authorization)
     if not isinstance(result, tuple):
         return result
     workspace, by_agent, data = result

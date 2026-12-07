@@ -50,6 +50,15 @@ def test_publish_into_thread_inherits_access_and_update_keeps_the_pin(client, wo
                      headers=_bearer('mia', workspace)).json()['data']
     assert pin['artifact'] == ref
 
+    page = client.get("/v1/events", params={
+        "network": workspace["id"], "type": "workspace.file.uploaded", "target": "channel/settings-test",
+    }, headers={"X-Workspace-Token": workspace["token"]})
+    assert page.status_code == 200, page.text
+    events = page.json()["data"]["events"]
+    assert len(events) == 2
+    assert all(event["visibility"] == "channel" and event["payload"]["file_id"] == pid
+               and event["payload"]["content_type"] == live_previews.LIVE_PREVIEW_TYPE for event in events)
+
 
 def test_private_preview_is_hidden_from_others(client, workspace, people):
     pid = create(client, workspace, visibility='private').json()['data']['id']

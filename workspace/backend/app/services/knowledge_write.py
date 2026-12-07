@@ -8,9 +8,8 @@ The REST API (app/routers/knowledge.py) and the bots' tools
 same checks a person does: the size limit, the folder that must exist, the
 unique slug, the `act` right and the refused decision logs.
 
-Each write commits and hands back the event it makes; the caller emits it
-(app/routers/network.py: _emit_event), which is what refreshes the web's
-knowledge pages.
+Each write commits the knowledge state and returns its change record for the
+caller to save separately.
 """
 
 import logging
@@ -25,7 +24,7 @@ from sqlalchemy.orm import Session
 from app.models import KnowledgeEntry, KnowledgeFolder, Workspace
 from app.services import knowledge_body
 from app.services.access_model import allowed, can_manage, normalize_visibility, resource_for_knowledge
-from openagents.core.onm_events import Event
+from app.business.owned_changes import EntryChange, EntryChangeKind
 
 logger = logging.getLogger(__name__)
 
@@ -224,7 +223,7 @@ def create(db: Session, ws_id: str, viewer, *, title: str, content: str, folder:
     db.flush()
     knowledge_body.write(db, entry_id, content)
     db.commit()
-    event = Event(type="workspace.knowledge.created", source=source, target="core",
+    event = EntryChange(type=EntryChangeKind.CREATED, source=source, target="core",
                   payload={"entry_id": entry_id, "slug": slug, "title": title})
     return entry, event
 
@@ -232,7 +231,7 @@ def create(db: Session, ws_id: str, viewer, *, title: str, content: str, folder:
 def update(db: Session, ws_id: str, entry: KnowledgeEntry, viewer, *, source: str,
            title: Optional[str] = None, content: Optional[str] = None, description: Optional[str] = None,
            folder: Optional[str] = None, visibility: Optional[str] = None,
-           may_act: Optional[Callable[[KnowledgeEntry], bool]] = None) -> Event:
+           may_act: Optional[Callable[[KnowledgeEntry], bool]] = None) -> EntryChange:
     """Change the fields given (None leaves one as it is): the updated event.
 
     Editing takes the `act` right (owner, admin, machine, a grant with act, or
@@ -265,12 +264,12 @@ def update(db: Session, ws_id: str, entry: KnowledgeEntry, viewer, *, source: st
     entry.updated_by = source
     entry.updated_at = datetime.now(timezone.utc)
     db.commit()
-    return Event(type="workspace.knowledge.updated", source=source, target="core",
+    return EntryChange(type=EntryChangeKind.UPDATED, source=source, target="core",
                  payload={"entry_id": entry.id, "slug": entry.slug, "title": entry.title})
 
 
 def delete(db: Session, ws_id: str, entry: KnowledgeEntry, viewer, *, source: str,
-           may_act: Optional[Callable[[KnowledgeEntry], bool]] = None) -> Event:
+           may_act: Optional[Callable[[KnowledgeEntry], bool]] = None) -> EntryChange:
     """Soft-delete the entry (its status becomes "deleted"): the deleted event."""
     if not (may_act or _may_act(db, viewer, ws_id))(entry):
         raise Refused(403, "No access to this knowledge entry")
@@ -280,11 +279,11 @@ def delete(db: Session, ws_id: str, entry: KnowledgeEntry, viewer, *, source: st
     from app.services.public_shares import revoke as revoke_public_shares
     revoke_public_shares(db, "knowledge", [entry.id])
     db.commit()
-    return Event(type="workspace.knowledge.deleted", source=source, target="core",
+    return EntryChange(type=EntryChangeKind.DELETED, source=source, target="core",
                  payload={"entry_id": entry.id, "slug": entry.slug})
 
 
-def restore(db: Session, ws_id: str, entry: KnowledgeEntry, viewer, *, source: str) -> Event:
+def restore(db: Session, ws_id: str, entry: KnowledgeEntry, viewer, *, source: str) -> EntryChange:
     """Bring a deleted entry back where it was: the restored event.
 
     Takes the `act` right, as deleting does. Its folder, and any folder above
@@ -302,7 +301,7 @@ def restore(db: Session, ws_id: str, entry: KnowledgeEntry, viewer, *, source: s
     entry.updated_by = source
     entry.updated_at = datetime.now(timezone.utc)
     db.commit()
-    return Event(type="workspace.knowledge.restored", source=source, target="core",
+    return EntryChange(type=EntryChangeKind.RESTORED, source=source, target="core",
                  payload={"entry_id": entry.id, "slug": entry.slug, "title": entry.title})
 
 
@@ -366,7 +365,7 @@ def rename_folder(db: Session, ws_id: str, viewer, *, path: str, new_path: str, 
         e.folder_path = new + e.folder_path[len(old):]
     db.commit()
     count = sum(1 for e in entries if e.status == "active")
-    event = Event(type="workspace.knowledge.folder_renamed", source=source, target="core",
+    event = EntryChange(type=EntryChangeKind.FOLDER_RENAMED, source=source, target="core",
                   payload={"path": old, "new_path": new, "count": count})
     return new, count, event
 
@@ -390,5 +389,5 @@ def delete_folder(db: Session, ws_id: str, *, path: str, source: str):
             KnowledgeFolder.workspace_id == ws_id, _under(KnowledgeFolder.path, old))).scalars().all():
         db.delete(f)
     db.commit()
-    return old, Event(type="workspace.knowledge.folder_deleted", source=source, target="core",
+    return old, EntryChange(type=EntryChangeKind.FOLDER_DELETED, source=source, target="core",
                       payload={"path": old})

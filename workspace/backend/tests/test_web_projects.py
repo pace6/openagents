@@ -63,6 +63,15 @@ def test_bundle_preview_assets_and_stable_pin_update(client,workspace,people,db)
     row=db.get(FileRecord,pid); db.refresh(row)
     assert row.visibility is None and row.channel_name=='settings-test'
 
+    page = client.get("/v1/events", params={
+        "network": workspace["id"], "type": "workspace.file.uploaded", "target": "channel/settings-test",
+    }, headers={"X-Workspace-Token": workspace["token"]})
+    assert page.status_code == 200, page.text
+    events = page.json()["data"]["events"]
+    assert len(events) == 2
+    assert all(event["visibility"] == "channel" and event["payload"]["file_id"] == pid
+               and event["payload"]["content_type"] == web_projects.PROJECT_TYPE for event in events)
+
 
 def test_private_expiry_and_revocation(client,workspace,people,db):
     pid=create(client,workspace).json()['data']['id']

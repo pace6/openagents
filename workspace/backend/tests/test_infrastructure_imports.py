@@ -22,7 +22,6 @@ STANDING_EDGES = {
     ("app.services.agent_hub", "app.routers.network"): IN_PROCESS_CLIENT,
 }
 LEGACY_EDGES = {
-    ("app.browser_maintenance", "app.routers.network"): "Browser event recording, removed by #148 push 4.",
     ("app.services.thread_agent_requests", "app.routers.issues"): "Issue participation reads, removed by the Issues slice.",
     ("app.services.guest_links", "app.boundary.conversations"): "Guest chat reads, removed by the Sharing/Access slice.",
     ("app.services.guest_links", "app.routers.network"): "Guest workspace lookup and presence, removed by the Sharing/Access slice.",
@@ -30,9 +29,7 @@ LEGACY_EDGES = {
     ("app.services.service_requests", "app.routers.issues"): "Issue participation on an approval release, removed by the Issues slice.",
     ("app.services.agent_sharing_requests", "app.routers.sharing"): "Agent sharing request membership, removed by the Sharing/Access slice.",
     ("app.services.public_shares", "app.routers.web_projects"): "Shared project archive reads, removed by the Sharing/Access slice.",
-    ("app.services.bot_files", "app.routers.network"): "Bot file posting, removed by the Files slice.",
     ("app.services.bot_issues", "app.routers.issues"): "Bot issue operations, removed by the Issues slice.",
-    ("app.services.bot_knowledge", "app.routers.network"): "Bot knowledge posting, removed by the Knowledge slice.",
     ("app.services.bot_rooms", "app.boundary.conversations"): "Bot room reads, removed by the bot tools boundary slice.",
     ("app.services.grokbot_agent", "app.boundary.conversations"): "Grok context reads, removed by the agent runtimes slice.",
     ("app.services.hermes_agent", "app.boundary.conversations"): "Hermes context reads, removed by the agent runtimes slice.",
@@ -42,9 +39,7 @@ LEGACY_EDGES = {
 # Each allowance applies only to the named first import and terminal edge.
 ROOM_ROUTING_EDGES = (
     ("app.services.agent_sharing_requests", "app.routers.sharing"),
-    ("app.services.bot_files", "app.routers.network"),
     ("app.services.bot_issues", "app.routers.issues"),
-    ("app.services.bot_knowledge", "app.routers.network"),
     ("app.services.bot_rooms", "app.boundary.conversations"),
     ("app.services.grokbot_agent", "app.boundary.conversations"),
     ("app.services.guest_links", "app.boundary.conversations"),

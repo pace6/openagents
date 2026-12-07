@@ -21,8 +21,8 @@ from app.database import get_db
 from app.models import Channel, FileRecord, ProjectPreviewTicket, Workspace, WorkspaceMember
 from app.response import success_response
 from app.routers.sharing import _load
-from app.routers.network import _emit_event_blocking
-from openagents.core.onm_events import Event
+from app.services.owned_change_recording import record_file_change
+from app.business.owned_changes import FileChange, FileChangeKind
 from app.routers.files import _owner_for, _viewer_for
 from app.routers.browser import _browser_conversation
 from app.services.access_model import Principal, allowed, can_read_file, can_view_channel, resource_for_file, workspace_human_roles
@@ -151,7 +151,7 @@ def target_channel(db, ctx, channel_name):
     return channel_name
 
 
-def publish(body, project_id, db, token, authorization):
+def publish_web_project(body, project_id, db, token, authorization):
     ctx, error = _load(db, body.network, token, authorization)
     if error: return error
     ctx.viewer = _viewer_for(db, ctx.workspace, token, authorization, body.source)
@@ -185,18 +185,23 @@ def publish(body, project_id, db, token, authorization):
     if old_key:
         try: store.delete(old_key)
         except Exception: pass
-    _emit_event_blocking(Event(type='workspace.file.uploaded', source=ctx.viewer.label, target=f'channel/{row.channel_name}' if row.channel_name else 'core', payload={'file_id':row.id, 'filename':row.filename, 'content_type':PROJECT_TYPE, 'size':row.size}), ctx.workspace, db, token=token or ctx.workspace.password_hash)
+    record_file_change(db, ctx.workspace, FileChange(
+        type=FileChangeKind.UPLOADED,
+        source=ctx.viewer.label,
+        target=f'channel/{row.channel_name}' if row.channel_name else 'core',
+        payload={'file_id': row.id, 'filename': row.filename, 'content_type': PROJECT_TYPE, 'size': row.size},
+    ), token=token or ctx.workspace.password_hash)
     return success_response({'id': row.id, 'filename': row.filename, 'revision': revision(row), 'entrypoint': body.entrypoint, 'file_count': len(body.files)})
 
 
 @router.post('/web-projects')
 def create_project(body: PublishProject, db: Session = Depends(get_db), x_workspace_token: Optional[str] = Header(None), authorization: Optional[str] = Header(None)):
-    return publish(body, None, db, x_workspace_token, authorization)
+    return publish_web_project(body, None, db, x_workspace_token, authorization)
 
 
 @router.put('/web-projects/{project_id}')
 def update_project(project_id: str, body: PublishProject, db: Session = Depends(get_db), x_workspace_token: Optional[str] = Header(None), authorization: Optional[str] = Header(None)):
-    return publish(body, project_id, db, x_workspace_token, authorization)
+    return publish_web_project(body, project_id, db, x_workspace_token, authorization)
 
 
 @router.get('/web-projects/{project_id}')
