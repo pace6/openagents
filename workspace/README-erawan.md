@@ -323,12 +323,12 @@ Every text that tells a bot this is in `services/reply_rule.py`:
 
 - Grok Bots, dots and Claude Code over MCP read it in the server's
   instructions, at the end of `workspace_read_thread` and in the routine and
-  subscribe prompts. Routines and subscriptions made before keep the old
-  "post once" text until their owners paste the prompt again; the end of
-  `workspace_read_thread`, sent on every wake, has the rule at once. A bot
-  that read the thread and posted nothing has answered; the room hears "hasn't
-  answered" only when it did not even read the message in time
-  (`grokbot_agent.note_read`, in the one server process's memory).
+  subscribe prompts. A dot can decide from the quoted message and read the
+  thread when it needs more context. A Grok wake carries a reference, so Grok
+  reads the thread to learn what was said. After delivery, the server ends the
+  wait quietly when the deadline passes with no read or reply. A delivery
+  failure still posts an error. Owners can paste the updated prompt to refresh
+  the instructions in an existing routine or subscription.
 - Bots whose answer the server posts (the chat path, assistants, Pixel Bot,
   Hermes, Erawan OPS) have it after their owner's system prompt or in their
   run's context, and answer exactly `NO_REPLY` when there is nothing to say:

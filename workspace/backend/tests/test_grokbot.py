@@ -3,11 +3,13 @@
 import asyncio
 import uuid
 
+import httpx
 import pytest
 from sqlalchemy import select
 
 from app.config import config
 from app.models import CloudAgentConfig, EventRecord, WorkspaceMember
+from app.services import cloud_agent
 from app.services import grokbot_agent as grok
 from app.services.hermes_agent import AgentRunError
 
@@ -73,6 +75,7 @@ def test_joins_without_a_key_and_hands_out_its_plugin_setup(client, workspace):
     assert setup["headerName"] == "x-workspace-key"
     assert setup["connectionKey"].startswith("gbk_")
     assert "@grok" in setup["routinePrompt"]
+    assert "Call workspace_read_thread" in setup["routinePrompt"]
     # Added by asking a Bot in chat: the message carries the URL and the key.
     assert setup["mcpUrl"] in setup["pluginPrompt"] and setup["connectionKey"] in setup["pluginPrompt"]
     assert setup["webhookSet"] is False
@@ -84,7 +87,10 @@ def test_mcp_lists_its_tools_for_the_right_key_only(client, workspace):
 
     r = _mcp(client, key, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
     assert r.json()["result"]["capabilities"] == {"tools": {"listChanged": False}}
-    names = {t["name"] for t in _mcp(client, key, "tools/list").json()["result"]["tools"]}
+    assert "no message text" in r.json()["result"]["instructions"]
+    tools = {t["name"]: t for t in _mcp(client, key, "tools/list").json()["result"]["tools"]}
+    assert "no message text" in tools["workspace_read_thread"]["description"]
+    names = set(tools)
     assert names == {"workspace_read_thread", "workspace_post_reply", "workspace_ack", "workspace_read_file", "workspace_room_activity", "workspace_read_room", "workspace_search_rooms", "workspace_request_approval", "workspace_check_approval",
                      "workspace_search_knowledge", "workspace_read_knowledge",
                      "workspace_create_knowledge", "workspace_update_knowledge", "workspace_delete_knowledge",
@@ -338,22 +344,36 @@ def test_somebody_elses_key_cannot_use_a_reference(client, workspace, db, monkey
     assert read["isError"] is True
 
 
-def test_no_answer_in_time_is_said_in_the_thread(workspace, db, monkeypatch):
-    cfg = CloudAgentConfig(workspace_id=workspace["id"], agent_name="grok", provider="grokbot",
-                           model="grokbot", api_key="crsr_abc", base_url=WEBHOOK)
-    db.add(cfg)
-    db.commit()
+@pytest.mark.parametrize("status", [200, 403], ids=["delivered-without-read-or-reply", "refused"])
+def test_grok_posts_an_error_only_when_delivery_fails(client, workspace, db, monkeypatch, caplog, status):
+    _add_grok(client, workspace)
+    _route(db, "grok")
+    event = _trigger(db, workspace)
+    event["metadata"]["target_agents"] = ["grok"]
+    sent = []
 
-    async def fake_wake(*_a):
-        return None
+    def receive(request):
+        sent.append(request.url)
+        return httpx.Response(status)
 
-    async def silent(*_a):
-        return False
+    make_client = httpx.AsyncClient
+    transport = httpx.MockTransport(receive)
+    monkeypatch.setattr(grok.httpx, "AsyncClient", lambda **kwargs: make_client(transport=transport, **kwargs))
+    monkeypatch.setattr(grok, "_REPLY_TIMEOUT", 0)
 
-    monkeypatch.setattr(grok, "_wake", fake_wake)
-    monkeypatch.setattr(grok, "_wait_for_wake", silent)
-    with pytest.raises(AgentRunError, match="hasn't answered in .* nor read the message"):
-        asyncio.run(grok.invoke_grokbot_agent(db, workspace["id"], _trigger(db, workspace), cfg, 0))
+    with caplog.at_level("INFO", logger=grok.__name__):
+        asyncio.run(cloud_agent.invoke_cloud_agents(workspace["id"], event))
+
+    assert sent == [httpx.URL(WEBHOOK)]
+    posts = db.scalars(select(EventRecord).where(
+        EventRecord.network_id == workspace["id"], EventRecord.source == "openagents:grok", EventRecord.target == CHANNEL,
+    )).all()
+    if status == 200:
+        assert posts == []
+        assert "no read or reply" in caplog.text
+    else:
+        (error,) = posts
+        assert "Grok Bot refused the routine key." in error.payload["content"]
 
 
 def test_a_grok_that_read_the_message_and_posted_nothing_chose_not_to_answer(client, workspace, db, monkeypatch):
@@ -385,8 +405,6 @@ def test_a_grok_without_its_webhook_says_to_finish_setup(workspace, db):
 
 
 def test_routine_refusals_are_worded_for_the_room():
-    import httpx
-
     def r(code, body):
         return httpx.Response(code, json=body)
 

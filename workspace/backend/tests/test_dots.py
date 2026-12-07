@@ -135,6 +135,7 @@ def test_joins_without_a_key_and_hands_out_a_plugin_url_and_subscribe_message(cl
     setup = _setup(client, workspace)
     assert "/v1/mcp/dots/dtk_" in setup["pluginUrl"]
     assert 'bot = "dot"' in setup["subscribePrompt"] and "message.created" in setup["subscribePrompt"]
+    assert "data.text" in setup["subscribePrompt"] and "stop without reading" in setup["subscribePrompt"]
     assert setup["subscribed"] is False and setup["lastContactAt"] is None
 
 
@@ -144,7 +145,10 @@ def test_mcp_advertises_events_and_tools_for_the_right_key_only(client, workspac
 
     init = _mcp(client, key, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}}).json()
     assert init["result"]["capabilities"] == {"tools": {"listChanged": False}, "events": {}}
+    instructions = init["result"]["instructions"]
+    assert "data.text" in instructions and "stop without reading" in instructions
     listed = {t["name"]: t for t in _mcp(client, key, "tools/list").json()["result"]["tools"]}
+    assert "when you need more context" in listed["workspace_read_thread"]["description"]
     tools = set(listed)
     # Pixel Team #67: a dot makes the folder its entry goes in.
     for tool in ("workspace_create_knowledge", "workspace_update_knowledge"):
@@ -315,7 +319,6 @@ def test_signed_dot_thread_read_translates_the_dm_port_page(client, workspace, c
 
 
 def test_a_dot_that_read_the_message_and_posted_nothing_chose_not_to_answer(client, workspace, chatgpt, db, monkeypatch):
-    # Pixel Team #72: posting nothing is the dot's answer; never reading it is a failure the room hears of.
     _add_dot(client, workspace)
     key = _key(_setup(client, workspace))
     _subscribe(client, key)
@@ -338,16 +341,44 @@ def test_a_dot_that_read_the_message_and_posted_nothing_chose_not_to_answer(clie
     asyncio.run(invoke())
     db.expire_all()
     assert db.get(WorkspaceMember, (workspace["id"], "dot")).busy_channels == []
+    assert _posts(db) == []
 
-    async def never(*_a):
-        return False
 
-    monkeypatch.setattr(dots, "_deliver", deliver)
-    monkeypatch.setattr(grok, "_wait_for_wake", never)
-    with pytest.raises(AgentRunError, match="nor read the message"):
-        asyncio.run(dots.invoke_dots_agent(db, workspace["id"], _trigger(db, workspace), _cfg(db), 0))
-    db.expire_all()
-    assert db.execute(select(EventRecord).where(EventRecord.source == "openagents:dot")).first() is None
+def test_a_delivered_dot_wake_without_a_read_or_reply_posts_nothing(client, workspace, chatgpt, db, monkeypatch, caplog):
+    _add_dot(client, workspace)
+    _subscribe(client, _key(_setup(client, workspace)))
+    event = _trigger(db, workspace)
+    event["metadata"]["target_agents"] = ["dot"]
+    monkeypatch.setattr(grok, "_REPLY_TIMEOUT", 0)
+
+    with caplog.at_level("INFO", logger=dots.__name__):
+        asyncio.run(cloud_agent.invoke_cloud_agents(workspace["id"], event))
+
+    (sent,) = chatgpt.events
+    assert sent["data"]["text"] == event["payload"]["content"]
+    assert _posts(db) == []
+    assert "no read or reply" in caplog.text
+
+
+@pytest.mark.parametrize("reaction", [False, True], ids=["message", "reaction"])
+def test_dot_delivery_refusal_only_posts_an_error_for_a_message(client, workspace, chatgpt, db, monkeypatch, reaction):
+    _add_dot(client, workspace)
+    _subscribe(client, _key(_setup(client, workspace)))
+    chatgpt.status = 403
+    event = _trigger(db, workspace)
+    event["metadata"]["target_agents"] = ["dot"]
+    if reaction:
+        event["metadata"]["reaction"] = {"message_id": event["id"], "text": "Founder reacted 👍"}
+    monkeypatch.setattr(grok, "_REPLY_TIMEOUT", 0)
+
+    asyncio.run(cloud_agent.invoke_cloud_agents(workspace["id"], event))
+
+    assert len(chatgpt.events) == 1
+    if reaction:
+        assert _posts(db) == []
+    else:
+        (error,) = _posts(db)
+        assert "ChatGPT did not take the message for the dot (HTTP 403)." in error.payload["content"]
 
 
 def test_a_referenced_post_in_another_room_satisfies_the_wake(client, workspace, chatgpt, db, monkeypatch):

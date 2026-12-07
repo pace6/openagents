@@ -39,8 +39,19 @@ _OTHER_ROOM = "To answer in another Workspace room, use workspace_post_message w
 
 # The MCP server's instructions to the bot (grokbot_agent, dots_agent).
 SERVER = (
-    'For kind "message", start with workspace_read_thread. Reply only when called for, using '
-    f"workspace_post_reply with the same reference at most once. {_OTHER_ROOM}"
+    f"{_PEOPLE} {_BOTS} Otherwise post nothing. Use workspace_post_reply with the same reference "
+    f"at most once. {_OTHER_ROOM}"
+)
+
+DOT_CONTEXT = (
+    "Decide whether to reply from the quoted message in data.text. If the quote is enough to decide "
+    "that no reply is needed, stop without reading. If you need more context to reply, call "
+    "workspace_read_thread with data.reference."
+)
+
+GROK_CONTEXT = (
+    "The wake carries no message text. Call workspace_read_thread with the payload's reference "
+    "to learn what was said."
 )
 
 # The rule in a Grok routine's or a dot's subscription instructions.
