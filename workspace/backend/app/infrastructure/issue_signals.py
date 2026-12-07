@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from sqlalchemy import select
 
 from app.business.issue_discussion import issue_followers
+from app.business.notifications import NotificationDraft
 from app.models import IssueComment, NotificationRecord
 
 
@@ -32,8 +33,8 @@ def issue_signal_channel(issue_id) -> str:
 
 def signal_issue_people(db, workspace, issue, actor, emails, kind, title, message):
     """File personal unread signals about an issue; never to the actor."""
+    from app.infrastructure.postgres.notifications import stage_notification_in_session
     from app.services.people_notify import _is_member
-    from app.services.notify import notify
 
     me = actor.removeprefix("human:").lower()
     sent = set()
@@ -55,8 +56,7 @@ def signal_issue_people(db, workspace, issue, actor, emails, kind, title, messag
             latest.title, latest.message, latest.created_by = title, message, actor
             latest.created_at = datetime.now(timezone.utc)
             continue
-        notify(
-            db, str(workspace.id),
+        stage_notification_in_session(db, str(workspace.id), NotificationDraft(
             source=actor,
             kind=kind,
             recipient_email=email,
@@ -66,7 +66,7 @@ def signal_issue_people(db, workspace, issue, actor, emails, kind, title, messag
             reason="mention",
             # Phones open `channel` as a thread; an issue id would not resolve.
             push=False,
-        )
+        ))
     return sent
 
 

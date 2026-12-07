@@ -10,11 +10,10 @@ import logging
 import threading
 from dataclasses import asdict
 
-from sqlalchemy import event as sa_event, func, select
+from sqlalchemy import event as sa_event, select
 
 from app.business.notifications import (
-    BADGE_SIGNAL_KINDS, REASON_APPROVAL, REASON_ERROR, REASON_TASK_COMPLETED, NotificationDraft, NotificationPush,
-    stage_notification,
+    REASON_APPROVAL, REASON_ERROR, REASON_TASK_COMPLETED, NotificationDraft, NotificationPush,
 )
 from app.database import SessionLocal
 from app.models import NotificationRecord
@@ -48,17 +47,11 @@ def notify(
     justify a phone buzzing — worth finding later, not worth interrupting
     anyone for.
     """
+    from app.infrastructure.postgres.notifications import stage_notification_in_session
+
     draft = NotificationDraft(source, title, message, priority, channel_name, thread_id, link_url,
                               reason, push, recipient_email, kind, action_ref)
-
-    def insert(values):
-        record = NotificationRecord(**asdict(values))
-        db.add(record)
-        db.flush()
-        return record
-
-    return stage_notification(workspace_id, draft, insert,
-                              lambda snapshot, register: schedule_push(db, snapshot, register), after_commit)
+    return stage_notification_in_session(db, workspace_id, draft, after_commit=after_commit)
 
 
 def schedule_push(db, push: NotificationPush, after_commit=None) -> None:
@@ -68,14 +61,6 @@ def schedule_push(db, push: NotificationPush, after_commit=None) -> None:
     else:
         after_commit(lambda: _dispatch(snapshot))
 
-
-def badge_unread(db, email: str) -> int:
-    return db.execute(select(func.count()).select_from(NotificationRecord).where(
-        NotificationRecord.recipient_email == email,
-        NotificationRecord.status == "active",
-        NotificationRecord.is_read.is_(False),
-        NotificationRecord.kind.in_(BADGE_SIGNAL_KINDS),
-    )).scalar() or 0
 
 def _dispatch(snapshot: dict) -> None:
     """Hand the send to a daemon thread.

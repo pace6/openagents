@@ -5,11 +5,15 @@ from datetime import datetime, timezone
 
 from sqlalchemy import func, or_, select, update
 
-from app.business.notifications import SIGNAL_KINDS, NotificationAudience, NotificationInsert, NotificationQuery
+from app.business.notifications import (
+    BADGE_SIGNAL_KINDS, SIGNAL_KINDS, NotificationAudience, NotificationBadge, NotificationInsert, NotificationQuery,
+    NotificationStager,
+)
 from app.infrastructure.issue_signals import issue_signal_channel
-from app.infrastructure.postgres.conversations import _scope_state
+from app.infrastructure.postgres.approvals import PostgresApprovals
+from app.infrastructure.postgres.conversations import _scope_state, open_read_scope
 from app.models import NotificationRecord, Workspace
-from app.services.notify import badge_unread, schedule_push
+from app.services.notify import schedule_push
 from app.services.unread_window import unread_cutoff_ms
 from app.services.visibility import hidden_channel_names
 
@@ -49,7 +53,13 @@ class PostgresNotifications:
         )) or 0
 
     def badge_unread(self, email):
-        return badge_unread(_scope_state.get().store.db, email)
+        db = _scope_state.get().store.db
+        return db.execute(select(func.count()).select_from(NotificationRecord).where(
+            NotificationRecord.recipient_email == email,
+            NotificationRecord.status == "active",
+            NotificationRecord.is_read.is_(False),
+            NotificationRecord.kind.in_(BADGE_SIGNAL_KINDS),
+        )).scalar() or 0
 
     def _audience(self, workspace: str, audience: NotificationAudience):
         row = NotificationRecord
@@ -109,3 +119,15 @@ class PostgresNotificationAccess:
 class PostgresNotificationDelivery:
     def schedule(self, push, after_commit):
         schedule_push(_scope_state.get().store.db, push, after_commit)
+
+
+def badge_for_session(db, email: str) -> int:
+    with open_read_scope(db, ""):
+        return NotificationBadge(PostgresNotifications(), PostgresApprovals()).badge(email)
+
+
+def stage_notification_in_session(db, workspace, draft, *, after_commit=None):
+    with open_read_scope(db, workspace):
+        return NotificationStager(PostgresNotifications(), PostgresNotificationDelivery()).notify(
+            workspace, draft, after_commit=after_commit,
+        )

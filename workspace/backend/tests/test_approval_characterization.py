@@ -1030,7 +1030,11 @@ def test_policy_replacement_refuses_workspace_then_admin_then_invalid_rules(clie
     assert_error(client.put("/v1/approval-policy", headers=admin, json=invalid), 400, "Unknown action kind")
 
 
-def test_badge_counts_distinct_pending_approvals_across_workspaces_even_for_read_notices(client, db, workspace, sign_in):
+def test_badge_counts_distinct_pending_approvals_across_workspaces_even_for_read_notices(
+    client, db, workspace, sign_in, monkeypatch,
+):
+    from app.services import push
+
     headers = sign_in(workspace, "badge-reviewer")
     email = "badge-reviewer@issue.test"
     other = saved(client.post("/v1/workspaces", json={"name": "Second badge workspace", "agent_name": "badge-bot"}))
@@ -1052,3 +1056,14 @@ def test_badge_counts_distinct_pending_approvals_across_workspaces_even_for_read
     db.commit()
 
     assert saved(client.get("/v1/account/badge", headers=headers)) == {"count": 3}
+
+    sent = []
+
+    def send_apns(tokens, alert, data, badge=None):
+        sent.append((tokens, badge))
+        return [], []
+
+    monkeypatch.setattr(push.apns_client, "send_push", send_apns)
+    device = SimpleNamespace(device_type=push.APNS_DEVICE_TYPE, fcm_token="badge-device", user_email=email)
+    push.send_to_devices([device], push.PushAlert(title="Review", body="Waiting", thread_id=None), {}, db=db)
+    assert sent == [(["badge-device"], 3)]

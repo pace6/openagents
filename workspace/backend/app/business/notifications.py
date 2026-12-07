@@ -167,11 +167,16 @@ class NotificationApprovalStatuses(Protocol):
     def badge_pending(self, email: str) -> int: ...
 
 
-def badge_count(email: str, unread_signals: Callable[[str], int], pending_notices: Callable[[str], int]) -> int:
-    email = (email or "").strip().lower()
-    if not email:
-        return 0
-    return min(MAX_BADGE, unread_signals(email) + pending_notices(email))
+class NotificationBadge:
+    def __init__(self, notifications: Notifications, approvals: NotificationApprovalStatuses):
+        self.notifications = notifications
+        self.approvals = approvals
+
+    def badge(self, email: str) -> int:
+        email = (email or "").strip().lower()
+        if not email:
+            return 0
+        return min(MAX_BADGE, self.notifications.badge_unread(email) + self.approvals.badge_pending(email))
 
 
 def _sender_from_source(source: str) -> str:
@@ -228,14 +233,13 @@ class NotificationPort(Protocol):
     def dismiss(self, notification_id: str, caller: WorkspaceCredentials) -> str: ...
 
 
-class NotificationOperations:
+class NotificationOperations(NotificationBadge):
     def __init__(self, work: UnitOfWork, notifications: Notifications, access: NotificationAccess,
                  approvals: NotificationApprovalStatuses, unread_cutoff: Callable[[], datetime], *,
                  workspace_access: WorkspaceAccess, staging: NotificationStaging):
+        super().__init__(notifications, approvals)
         self.work = work
-        self.notifications = notifications
         self.access = access
-        self.approvals = approvals
         self.unread_cutoff = unread_cutoff
         self.workspace_access = workspace_access
         self.staging = staging
@@ -271,9 +275,6 @@ class NotificationOperations:
         unread = self.notifications.unread_count(workspace, audience)
         statuses = self.approvals.statuses(workspace, [row.action_ref for row in rows if row.action_ref])
         return InboxPage(rows, unread, statuses)
-
-    def badge(self, email: str) -> int:
-        return badge_count(email, self.notifications.badge_unread, self.approvals.badge_pending)
 
     def mark_read(self, notification_id: str, caller: WorkspaceCredentials) -> str:
         row = self._authorized_notification(notification_id, caller)

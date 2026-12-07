@@ -10,12 +10,8 @@ Sent with every iPhone push (apns_client, `aps.badge`) and read by the app
 reads something, since a push never comes to take the number down.
 """
 
-from functools import partial
-
-from app.business.notifications import badge_count
-from app.services.approvals import badge_pending
-from app.services.notify import badge_unread
+from app.infrastructure.postgres.notifications import badge_for_session
 
 
 def badge_for(db, email: str) -> int:
-    return badge_count(email, partial(badge_unread, db), partial(badge_pending, db))
+    return badge_for_session(db, email)

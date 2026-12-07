@@ -68,6 +68,10 @@ ADAPTER_EDGE_EXCEPTIONS = {
 LEGACY_ADAPTER_IMPORTS = {
     ("app.routers.workspaces", "app.infrastructure.postgres.network_events"): "W4/W5 model and skill commands.",
     ("app.services.guest_links", "app.infrastructure.postgres.network_events"): "Sharing relocation commands.",
+    ("app.services.notify", "app.infrastructure.postgres.notifications"):
+        "Stage notification rows in legacy producers' sessions. Removal owner: Workflow.",
+    ("app.services.badge", "app.infrastructure.postgres.notifications"):
+        "Read the Notifications badge in the APNs fanout session. Removal owner: push delivery, not yet in a slice.",
 }
 # These imports are permitted by the tier rules and tracked until their owners move them.
 TEMPORARY_IMPORTS = {

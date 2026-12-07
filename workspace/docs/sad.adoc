@@ -888,7 +888,7 @@ Timer writes go to the first Routine claim attempt's commit, including a losing 
 [cols=",,",options="header",]
 |===
 |Sub use case |Driving port |Driven ports
-|Agent: request approval for an action |`request++_++approval(workspace, request)` |`ApprovalSubjects.workspace`, `ApprovalAccess.agent++_++owner`, `ApprovalPolicies.read`, `ApprovalApplicability.match`, `ApprovalStaging.create`, `ApprovalAccess.event++_++write++_++allowed`, `ApprovalMessages.prepare`, `ApprovalMessages.refused`, `ApprovalMessages.stage`, `ApprovalSubjects.task`, `ApprovalSubjects.park`, `ApprovalAccess.reviewers`, `Notifications.notify`
+|Agent: request approval for an action |`request++_++approval(workspace, request)` |`ApprovalSubjects.workspace`, `ApprovalAccess.agent++_++owner`, `ApprovalPolicies.read`, `ApprovalApplicability.match`, `ApprovalStaging.create`, `ApprovalAccess.event++_++write++_++allowed`, `ApprovalMessages.prepare`, `ApprovalMessages.refused`, `ApprovalMessages.stage`, `ApprovalSubjects.task`, `ApprovalSubjects.park`, `ApprovalAccess.reviewers`, `NotificationStaging.notify`
 |Participant: read one request |`read++_++approval(workspace, approval++_++id, requesting++_++agent)` |`Approvals.get`, `ApprovalAccess.agent++_++owner`
 |Participant: list requests and pending counts |`list++_++approvals(workspace, query)` |`Approvals.page`, `Approvals.pending++_++by++_++agent`, `ApprovalAccess.owners`
 |Participant: read effective and saved policy |`read++_++policy(workspace, scope)` |`ApprovalPolicies.read`
@@ -925,7 +925,7 @@ The scheduler selects due pending requests on a separate session without taking 
 |===
 |Sub use case |Driving port |Driven ports
 |Participant: file a notification |`notify(workspace, draft)` |`NotificationStaging.notify`, `NotificationWrites.insert`, `NotificationDelivery.schedule`
-|Participant: list notifications and the unread count |`list++_++notifications(workspace, viewer, query)` |`NotificationAccess.hidden++_++rooms`, `Notifications.page`, `Notifications.unread++_++count`, `Approvals.statuses`
+|Participant: list notifications and the unread count |`list++_++notifications(workspace, viewer, query)` |`NotificationAccess.hidden++_++rooms`, `Notifications.page`, `Notifications.unread++_++count`, `NotificationApprovalStatuses.statuses`
 |Person: count items for the phone badge |`badge(email)` |`Notifications.badge++_++unread`, `NotificationApprovalStatuses.badge++_++pending`
 |Participant: read a notification by id or open a push |`read++_++notification(notification++_++id, caller)` |`Notifications.locate`, `WorkspaceAccess.allowed`
 |Participant: mark one notification read |`mark++_++read(notification++_++id, caller)` |`Notifications.locate`, `WorkspaceAccess.allowed`, `Notifications.mark++_++read`

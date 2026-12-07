@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 from openagents.core.onm_events import Event
 from openagents.core.onm_mods import EventRejected
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.access import resolve_current_user, verify_workspace_access
 from app.business.approval_cards import STATUS_PENDING
@@ -16,9 +16,12 @@ from app.business.approvals import HeldApprovalKind
 from app.business.conversations import ApprovedTarget, Message
 from app.business.room_messages import RoomAddress, RoomMessageStaging, RoomPostMessage
 from app.infrastructure.postgres.conversations import _scope_state
-from app.models import ApprovalPolicy, ApprovalRequest, CloudAgentConfig, User, Workspace, WorkspaceMember, WorkspaceMembership
+from app.models import (
+    ApprovalPolicy, ApprovalRequest, CloudAgentConfig, NotificationRecord, User, Workspace, WorkspaceMember,
+    WorkspaceMembership,
+)
 from app.services.approval_cards import linked_task
-from app.services.approvals import agent_owner_email, badge_pending
+from app.services.approvals import agent_owner_email
 from app.services.event_store import EventStore, ReceiptId, Service
 from app.services.room_agent_event_access import sanitize_scoped_post, scoped_event_allowed, scoped_node
 
@@ -105,7 +108,13 @@ class PostgresApprovals:
         return dict(_db().execute(select(row.id, row.status).where(row.workspace_id == workspace, row.id.in_(ids))).all())
 
     def badge_pending(self, email):
-        return badge_pending(_db(), email)
+        return _db().execute(select(func.count(func.distinct(ApprovalRequest.id))).select_from(NotificationRecord).join(
+            ApprovalRequest, ApprovalRequest.id == NotificationRecord.action_ref,
+        ).where(
+            NotificationRecord.recipient_email == email,
+            NotificationRecord.kind == "approval",
+            ApprovalRequest.status == STATUS_PENDING,
+        )).scalar() or 0
 
     def create(self, workspace, request, values):
         row = ApprovalRequest(workspace_id=workspace, channel_name=request.room, requested_by=request.agent,
