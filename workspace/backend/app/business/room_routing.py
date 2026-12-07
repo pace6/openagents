@@ -1,6 +1,7 @@
 """Decisions shared by the Workspace room routes."""
 
 import re
+from collections.abc import Collection
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
@@ -113,6 +114,38 @@ def explicit_human_mentions(content, known_agents):
     handles = "|".join(re.escape(name) for name in sorted(known_agents, key=len, reverse=True))
     names = re.findall(rf"(?<![a-zA-Z0-9_@.+-])@({handles})(?![a-zA-Z0-9_@+-]|\.[a-zA-Z0-9_])", text)
     return list(dict.fromkeys(names))
+
+
+def human_mention_targets(
+    content: str,
+    known_agents: list[str],
+    room_bot_names: set[str],
+    *,
+    response_mode: str | None,
+    guest: bool,
+    blocked_agents: Collection[str],
+    people_only: bool,
+) -> list[str] | None:
+    """Return targets for a person's post, or None to continue recipient selection."""
+    leading = []
+    remaining = content.lstrip()
+    while (name := extract_leading_mention(remaining, known_agents)):
+        if name not in leading:
+            leading.append(name)
+        remaining = re.sub(r"^\s*(?:(?:,|and\b|&)\s*)?(?=@)", "", remaining[len(name) + 1:]).lstrip()
+    if leading:
+        return leading
+    if blocked_agents:
+        return []  # Never redirect a denied explicit request to someone else.
+
+    mentions = explicit_human_mentions(content, known_agents)
+    if not guest and (has_bots_all_mention(content) or has_bots_only_mention(content)):
+        mentions = list(dict.fromkeys(mentions + [name for name in known_agents if name in room_bot_names]))
+    if mentions or response_mode == "passive":
+        return mentions
+    if people_only:
+        return []
+    return None
 
 
 def named_agent_recipient(content, members, human_names=()):
