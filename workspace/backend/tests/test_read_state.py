@@ -185,3 +185,26 @@ def test_hidden_threads_and_token_only_callers_store_nothing(client, workspace, 
 def test_invalid_updates_rejected(client, workspace, people, markers):
     r = client.post('/v1/read-state', json={'network': workspace['id'], 'markers': markers}, headers=_as('adam', workspace))
     assert r.status_code in (400, 422), r.text
+
+
+def test_readers_of_a_room_and_of_a_direct_chat(client, workspace, people, db):
+    # Pixel Team #155: read receipts.
+    _thread(client, workspace, name='sales', by='adam', visibility='workspace')
+    _mark(client, workspace, 'mia', {'sales': 150_000})
+    _mark(client, workspace, 'adam', {'sales': 160_000})
+    r = client.get('/v1/read-state/readers', params={'network': workspace['id'], 'session': 'sales'}, headers=_as('adam', workspace))
+    assert r.json()['data']['readers'] == {MIA: 150_000}
+    _thread(client, workspace, name='his', by='adam', visibility='private')
+    r = client.get('/v1/read-state/readers', params={'network': workspace['id'], 'session': 'his'}, headers=_as('vic', workspace))
+    assert r.status_code == 404
+    dm = f'dm:human:{ADAM},human:{MIA}'
+    _mark(client, workspace, 'mia', {dm: 170_000})
+    r = client.get('/v1/read-state/readers', params={'network': workspace['id'], 'session': dm}, headers=_as('adam', workspace))
+    assert r.json()['data']['readers'] == {MIA: 170_000}
+    r = client.get('/v1/read-state/readers', params={'network': workspace['id'], 'session': dm}, headers=_as('vic', workspace))
+    assert r.status_code == 404
+    bot = f'dm:human:{ADAM},openagents:nok'
+    r = client.get('/v1/read-state/readers', params={'network': workspace['id'], 'session': bot}, headers=_as('adam', workspace))
+    assert r.json()['data']['readers'] == {}
+    r = client.get('/v1/read-state/readers', params={'network': workspace['id'], 'session': 'sales'}, headers=_tok(workspace))
+    assert r.status_code == 403

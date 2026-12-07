@@ -77,6 +77,20 @@ def stored_markers(db, workspace_id, email, session_ids=None, since=None):
     return dict(db.execute(query).all())
 
 
+def readers_of(db, workspace_id, session_id, but=None, only=None):
+    """{email: read_at} of everyone who has read one conversation, `but` left
+    out; `only` (a list of emails) narrows it to those people."""
+    if only is not None and not only:
+        return {}
+    query = select(ReadMarker.user_email, ReadMarker.read_at).where(
+        ReadMarker.workspace_id == str(workspace_id), ReadMarker.session_id == session_id)
+    if but:
+        query = query.where(ReadMarker.user_email != but)
+    if only is not None:
+        query = query.where(ReadMarker.user_email.in_(list(only)))
+    return dict(db.execute(query).all())
+
+
 def merge_markers(sent, stored):
     """Newest of the client's local marker and the stored one, per session."""
     merged = dict(sent)

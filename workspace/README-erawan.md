@@ -126,6 +126,17 @@ server-generated JPEG thumbnail, with no separate request from the viewer.
 Successful lookups are cached in Redis for a day, and misses for ten minutes.
 The preview is stored on the original message and sent via the live stream.
 
+## Who has read a chat (read receipts)
+
+`GET /v1/read-state/readers?network=&session=` (Pixel Team #155) answers
+`{readers: {email: read_at_ms}}` for one room (`session` = its name, to anyone
+who may read it) or for the caller's own direct chat (`session` = its
+`dm:<address>,<address>` key, to one of its two people), the caller left out.
+It reads the same per-person read markers `POST /v1/read-state` keeps for
+unread counts; bots keep none. The phone app shows "อ่านแล้ว" from it and asks
+again every 10 seconds while a chat is on screen. Nobody can turn it off (the
+founder, 2026-12-07).
+
 ## Pictures and pages of a chat
 
 `GET /v1/shared-in-chat?network=&kind=picture|media|web` with `channel=` (a room the
