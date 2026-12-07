@@ -7,9 +7,7 @@ file. The viewer's own browser loads the URL in a sandboxed frame; nothing is
 proxied. The status probe is the only server-side request, and it goes through
 the SSRF-safe fetcher.
 """
-import json
 import logging
-import uuid
 from typing import Literal, Optional
 from urllib.parse import urlsplit
 
@@ -20,49 +18,28 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
+from app.boundary.files import EventRecorder, file_publications, file_reader, rejection_status
+from app.business.file_publications import (
+    LIVE_PREVIEW_TYPE, LOOPBACK, MAX_PREVIEW_URL as MAX_URL, PreviewRequest, live_preview_of,
+)
+from app.business.file_writes import FileWriter
+from app.business.files import FileRejected, RequestCredential
 from app.database import get_db
 from app.models import BrowserTab, FileRecord
 from app.net_security import UnsafeURLError, safe_fetch
 from app.response import success_response
-from app.routers.files import _owner_for, _viewer_for
-from app.boundary.owned_change_recording import record_file_change
+from app.routers.files import _viewer_for
 from app.routers.sharing import _load
-from app.routers.web_projects import target_channel
-from app.services.access_model import allowed, can_read_file, resource_for_file
 from app.storage import get_file_store
-from app.business.owned_changes import FileChange, FileChangeKind
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix='/v1', tags=['live-previews'])
-LIVE_PREVIEW_TYPE = 'application/vnd.openagents.live-preview+json'
-SUFFIX = '.livepreview.json'
-MAX_URL = 2048
-LOOPBACK = {'localhost', '127.0.0.1', '::1', '[::1]'}
 # Statuses a tunnel or proxy returns when the server behind it is gone.
 DOWN_STATUSES = {502, 503, 504, 521, 522, 523, 530}
 
 
-def check_url(url: str) -> str:
-    """https anywhere, or http on this machine (browsers allow both in a frame)."""
-    url = (url or '').strip()
-    if not url or len(url) > MAX_URL or any(ord(c) < 33 for c in url):
-        raise HTTPException(400, 'Enter the full preview address, for example https://name.trycloudflare.com.')
-    try:
-        parts = urlsplit(url)
-        parts.port
-    except ValueError:
-        raise HTTPException(400, 'The preview address is not a valid URL.')
-    host = (parts.hostname or '').lower()
-    if not host:
-        raise HTTPException(400, 'The preview address has no host.')
-    if parts.username or parts.password:
-        raise HTTPException(400, 'Remove the user name or password from the preview address.')
-    if parts.scheme == 'https' or (parts.scheme == 'http' and host in LOOPBACK):
-        return url
-    if parts.scheme == 'http':
-        raise HTTPException(400, 'Use an https address. Browsers block plain http pages inside the workspace; '
-                                 'a tunnel such as cloudflared gives your local server an https address.')
-    raise HTTPException(400, 'Only https addresses can be previewed.')
+def refused(exc: FileRejected) -> HTTPException:
+    return HTTPException(rejection_status(exc), exc.message)
 
 
 class PublishLivePreview(BaseModel):
@@ -74,21 +51,36 @@ class PublishLivePreview(BaseModel):
     visibility: Literal['private', 'public', 'inherit'] = 'inherit'
 
 
-def readable(db, ctx, preview_id, lock=False):
-    query = select(FileRecord).where(FileRecord.id == preview_id)
-    row = db.execute(query.with_for_update() if lock else query).scalar_one_or_none()
-    if (not row or str(row.workspace_id) != ctx.wid or row.status != 'active'
-            or row.content_type != LIVE_PREVIEW_TYPE or not can_read_file(db, ctx.wid, ctx.viewer, row)):
-        raise HTTPException(404, 'Live preview not available.')
-    return row
+def readable(db, ctx, preview_id):
+    """The live preview the caller may read (a Files Publication)."""
+    try:
+        with file_publications(db, ctx.wid) as publications:
+            return publications.publication(file_reader(ctx.viewer), preview_id, LIVE_PREVIEW_TYPE)
+    except FileRejected as exc:
+        raise refused(exc)
+
+
+def opened_preview(db, ctx, found) -> dict:
+    """The URL and title the readable preview's stored content holds."""
+    try:
+        with file_publications(db, ctx.wid) as publications:
+            preview = publications.live_preview(found)
+    except FileRejected as exc:
+        raise refused(exc)
+    return {'url': preview.url, 'title': preview.title}
 
 
 def read_preview(row) -> dict:
+    """A stored preview's URL and title, for a record found without a reader (preview_for_url)."""
     try:
-        data = json.loads(get_file_store().read(row.storage_key))
-        return {'url': check_url(data['url']), 'title': str(data.get('title') or '')[:120]}
-    except (HTTPException, ValueError, KeyError, TypeError, RuntimeError, OSError):
+        data = get_file_store().read(row.storage_key)
+    except (ValueError, KeyError, TypeError, RuntimeError, OSError):
         raise HTTPException(404, 'Live preview not available.')
+    try:
+        preview = live_preview_of(data)
+    except FileRejected as exc:
+        raise refused(exc)
+    return {'url': preview.url, 'title': preview.title}
 
 
 def origin_of(url: str) -> Optional[str]:
@@ -121,51 +113,20 @@ def preview_for_url(db, workspace_id: str, url: str):
     return None
 
 
-def default_title(url: str) -> str:
-    return urlsplit(url).hostname or 'Live preview'
-
-
 def publish_live_preview(body: PublishLivePreview, preview_id, db, token, authorization):
+    """Boundary of Files' publish_live_preview: translates the request and the answer."""
     ctx, error = _load(db, body.network, token, authorization)
     if error: return error
     ctx.viewer = _viewer_for(db, ctx.workspace, token, authorization, body.source)
-    url = check_url(body.url)
-    row = readable(db, ctx, preview_id, lock=True) if preview_id else None
-    if row:
-        if not allowed(db, ctx.viewer, resource_for_file(row), 'act', workspace_id=ctx.wid):
-            raise HTTPException(403, 'You cannot update this live preview.')
-        title = (body.title or '').strip() or read_preview(row)['title'] or default_title(url)
-    else:
-        if body.channel_name:
-            body.channel_name = target_channel(db, ctx, body.channel_name)
-        if body.visibility == 'inherit' and not body.channel_name:
-            raise HTTPException(400, 'Select a thread to inherit its sharing.')
-        title = (body.title or '').strip() or default_title(url)
-    data = json.dumps({'url': url, 'title': title}).encode()
-    store = get_file_store()
-    key = store.save(ctx.wid, str(uuid.uuid4()), 'live-preview.json', data)
-    old_key = row.storage_key if row else None
-    if not row:
-        row = FileRecord(id=str(uuid.uuid4()), workspace_id=ctx.wid, uploaded_by=ctx.viewer.label,
-            owner=_owner_for(ctx.viewer, body.source), channel_name=body.channel_name,
-            visibility=None if body.visibility == 'inherit' else body.visibility)
-        db.add(row)
-    row.filename = title + SUFFIX
-    row.content_type = LIVE_PREVIEW_TYPE; row.size = len(data); row.storage_key = key
+    writer = FileWriter(file_reader(ctx.viewer), RequestCredential(token, authorization), body.source)
+    request = PreviewRequest(body.url, body.title, body.channel_name, body.visibility)
     try:
-        db.commit()
-    except Exception:
-        db.rollback(); store.delete(key); raise
-    if old_key:
-        try: store.delete(old_key)
-        except Exception: pass
-    record_file_change(db, ctx.workspace, FileChange(
-        type=FileChangeKind.UPLOADED,
-        source=ctx.viewer.label,
-        target=f'channel/{row.channel_name}' if row.channel_name else 'core',
-        payload={'file_id': row.id, 'filename': row.filename, 'content_type': LIVE_PREVIEW_TYPE, 'size': row.size},
-    ), token=token or ctx.workspace.password_hash)
-    return ctx.workspace, ctx.viewer.is_agent, {'id': row.id, 'title': title, 'url': url}
+        with file_publications(db, ctx.wid) as publications:
+            published = publications.publish_live_preview(writer, preview_id, request)
+    except FileRejected as exc:
+        raise refused(exc)
+    EventRecorder(db, ctx.workspace, token).record([published.change])
+    return ctx.workspace, ctx.viewer.is_agent, {'id': published.record.id, 'title': published.title, 'url': published.url}
 
 
 async def close_duplicate_tabs(db, workspace, url: str, token) -> list:
@@ -213,9 +174,11 @@ async def update_live_preview(preview_id: str, body: PublishLivePreview, db: Ses
 def get_live_preview(preview_id: str, network: str = Query(...), db: Session = Depends(get_db), x_workspace_token: Optional[str] = Header(None), authorization: Optional[str] = Header(None)):
     ctx, error = _load(db, network, x_workspace_token, authorization)
     if error: return error
-    row = readable(db, ctx, preview_id)
-    return success_response({'id': row.id, **read_preview(row),
-        'can_update': allowed(db, ctx.viewer, resource_for_file(row), 'act', workspace_id=ctx.wid)})
+    found = readable(db, ctx, preview_id)
+    preview = opened_preview(db, ctx, found)
+    with file_publications(db, ctx.wid) as publications:
+        can_update = publications.may_update(found)
+    return success_response({'id': found.record.id, **preview, 'can_update': can_update})
 
 
 def frame_blocked(headers) -> bool:
@@ -255,6 +218,6 @@ async def probe(url: str) -> dict:
 async def live_preview_status(preview_id: str, network: str = Query(...), db: Session = Depends(get_db), x_workspace_token: Optional[str] = Header(None), authorization: Optional[str] = Header(None)):
     ctx, error = _load(db, network, x_workspace_token, authorization)
     if error: return error
-    url = read_preview(readable(db, ctx, preview_id))['url']
+    url = opened_preview(db, ctx, readable(db, ctx, preview_id))['url']
     db.close()
     return success_response({'url': url, **(await probe(url))})

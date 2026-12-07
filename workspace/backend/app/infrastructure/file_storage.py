@@ -29,6 +29,10 @@ class StoredFileContent:
         store = storage.get_file_store()
         await asyncio.get_running_loop().run_in_executor(None, store.delete, storage_key)
 
+    def drop_now(self, storage_key):
+        # On the calling thread: a publication runs on a worker thread and waits there.
+        storage.get_file_store().delete(storage_key)
+
     def poster(self, file_id, storage_key, size, requester):
         """A video file's poster image (services/video_poster), made in the slot of `requester`."""
         from app.services.video_poster import poster

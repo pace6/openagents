@@ -10,12 +10,13 @@ from app.business.files import (
     reader_of,
 )
 from app.infrastructure.postgres.conversations import _scope_state
-from app.models import FileRecord, Node, User, Workspace, WorkspaceMember
+from app.models import Channel, FileRecord, Node, User, Workspace, WorkspaceMember
 from app.services.access_model import (
-    Principal, _owner_principal, agent_usable_by, can_manage, can_read_file, channel_participant_emails, explain,
-    file_metadata_many, file_read_clause, filter_files, resource_for_channel, resource_for_file, resource_meta,
-    role_for_email,
+    Principal, _owner_principal, agent_usable_by, can_manage, can_read_file, can_view_channel,
+    channel_participant_emails, explain, file_metadata_many, file_read_clause, filter_files, resource_for_channel,
+    resource_for_file, resource_meta, role_for_email,
 )
+from app.services.event_store import POSTED, AddressPair, EventMatch, EventStore, Latest, Order, Projection, Service
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +117,10 @@ class PostgresFileRecords:
     def by_id(self, file_id):
         db, _ = _db()
         return db.execute(select(FileRecord).where(FileRecord.id == file_id)).scalar_one_or_none()
+
+    def lock(self, file_id):
+        db, _ = _db()
+        return db.execute(select(FileRecord).where(FileRecord.id == file_id).with_for_update()).scalar_one_or_none()
 
     def get(self, file_id):
         db, workspace = _db()
@@ -348,3 +353,33 @@ class PostgresFileAccess:
         emails = set(channel_participant_emails(db, room)) | ({owner.lower()} if owner else set())
         return RoomAudience(False, tuple(
             _reader(Principal("human", email=email, role=role_for_email(db, found, email))) for email in emails))
+
+
+class PostgresPublicationRooms:
+    """The room a new web project or live preview goes into, checked as a browser tab's room is."""
+
+    def room(self, reader, name):
+        db, workspace = _db()
+        principal = _principal(reader, workspace)
+        if name.startswith("dm:"):
+            # A one-to-one chat has no room record: the reader must be one of its two sides, and the
+            # chat must hold a message. The same check as routers/browser._browser_conversation's.
+            actor = principal.label
+            addresses = name[3:].split(",")
+            if len(addresses) == 1:
+                addresses.append(actor)
+            if len(addresses) != 2 or actor not in addresses or len(set(addresses)) != 2:
+                return None
+            counterpart = next(address for address in addresses if address != actor)
+            if not counterpart.startswith(("human:", "openagents:")) or not counterpart.split(":", 1)[1]:
+                return None
+            exists = EventStore(db, str(workspace), Service()).read_events(
+                AddressPair(actor, counterpart), Latest(1, Order.UNSORTED), EventMatch(type=POSTED), Projection.ID,
+            )
+            return "dm:" + ",".join(sorted(addresses)) if exists else None
+        # A room with no thread record (the default "general") has nothing to protect.
+        room = db.execute(select(Channel).where(Channel.workspace_id == workspace, Channel.name == name)
+                          ).scalar_one_or_none()
+        if room is not None and (room.status == "deleted" or not can_view_channel(db, workspace, principal, room)):
+            return None
+        return name

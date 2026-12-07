@@ -5,7 +5,6 @@ import io
 import json
 import mimetypes
 import secrets
-import uuid
 import zipfile
 from datetime import datetime, timedelta, timezone
 from typing import Literal, Optional
@@ -16,22 +15,22 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
+from app.boundary.files import EventRecorder, file_publications, file_reader, rejection_status
+from app.business.file_publications import PROJECT_TYPE, ProjectRequest, project_revision
+from app.business.file_writes import FileWriter
+from app.business.files import FileRejected, RequestCredential
 from app.database import get_db
-from app.models import Channel, FileRecord, ProjectPreviewTicket, Workspace, WorkspaceMember
+from app.models import FileRecord, ProjectPreviewTicket, Workspace, WorkspaceMember
 from app.response import success_response
 from app.routers.sharing import _load
-from app.boundary.owned_change_recording import record_file_change
-from app.business.owned_changes import FileChange, FileChangeKind
-from app.routers.files import _owner_for, _viewer_for
-from app.routers.browser import _browser_conversation
-from app.services.access_model import Principal, allowed, can_read_file, can_view_channel, resource_for_file, workspace_human_roles
+from app.routers.files import _viewer_for
+from app.services.access_model import Principal, can_read_file, workspace_human_roles
 from app.services.web_project_archive import (
     MANIFEST, MAX_BYTES, MAX_FILES, InvalidProjectArchive, open_archive as unpack_archive, valid_path, with_storage_shim,
 )
 from app.storage import get_file_store
 
 router = APIRouter(prefix='/v1', tags=['web-projects'])
-PROJECT_TYPE = 'application/vnd.openagents.web-project+zip'
 
 
 class ProjectAsset(BaseModel):
@@ -51,23 +50,24 @@ class PublishProject(BaseModel):
 
 
 def bundle(body):
+    """The project's bundle, from the request's files; refused as "invalid" for a bad project."""
     if not valid_path(body.entrypoint) or not body.entrypoint.lower().endswith(('.html', '.htm')):
-        raise HTTPException(400, 'Choose an HTML entry page inside the project.')
+        raise FileRejected('invalid', 'Choose an HTML entry page inside the project.')
     out = io.BytesIO(); total = 0; paths = set()
     with zipfile.ZipFile(out, 'w', zipfile.ZIP_STORED) as archive:
         for asset in body.files:
             if not valid_path(asset.path) or asset.path in paths:
-                raise HTTPException(400, 'Project paths must be unique, relative, and exclude hidden files and dependency folders.')
+                raise FileRejected('invalid', 'Project paths must be unique, relative, and exclude hidden files and dependency folders.')
             try:
                 data = base64.b64decode(asset.content_base64, validate=True)
             except Exception:
-                raise HTTPException(400, 'Invalid file content.')
+                raise FileRejected('invalid', 'Invalid file content.')
             total += len(data)
             if total > MAX_BYTES:
-                raise HTTPException(400, 'Projects may contain up to 25 MB of files.')
+                raise FileRejected('invalid', 'Projects may contain up to 25 MB of files.')
             archive.writestr(asset.path, data); paths.add(asset.path)
         if body.entrypoint not in paths:
-            raise HTTPException(400, 'The entry page was not included in the project.')
+            raise FileRejected('invalid', 'The entry page was not included in the project.')
         archive.writestr(MANIFEST, json.dumps({'entrypoint': body.entrypoint, 'files': sorted(paths)}))
     return out.getvalue()
 
@@ -89,74 +89,44 @@ def open_archive(data):
 
 
 def revision(record):
-    return hashlib.sha256(record.storage_key.encode()).hexdigest()[:24]
+    return project_revision(record)
 
 
-def readable(db, ctx, project_id, lock=False):
-    query = select(FileRecord).where(FileRecord.id == project_id)
-    row = db.execute(query.with_for_update() if lock else query).scalar_one_or_none()
-    if not row or str(row.workspace_id) != ctx.wid or row.status != 'active' or row.content_type != PROJECT_TYPE or not can_read_file(db, ctx.wid, ctx.viewer, row):
-        raise HTTPException(404, 'Project not available.')
-    return row
+def refused(exc: FileRejected) -> HTTPException:
+    return HTTPException(rejection_status(exc), exc.message)
 
 
-def target_channel(db, ctx, channel_name):
-    """The thread a new artifact is published into, checked like a file upload."""
-    if channel_name.startswith('dm:'):
-        # A DM has no Channel row. Accept it when the caller is one of its two
-        # participants and the conversation exists, as the shared browser does.
-        conversation = _browser_conversation(db, ctx.wid, ctx.viewer.label, channel_name)
-        if not conversation:
-            raise HTTPException(404, 'Thread not available.')
-        return conversation[0]
-    # Like file uploads: a thread is checked, a channel without a thread row
-    # (the default "general") has nothing to protect.
-    channel = db.execute(select(Channel).where(Channel.workspace_id == ctx.wid, Channel.name == channel_name)).scalar_one_or_none()
-    if channel and (channel.status == 'deleted' or not can_view_channel(db, ctx.wid, ctx.viewer, channel)):
-        raise HTTPException(404, 'Thread not available.')
-    return channel_name
+def readable(db, ctx, project_id):
+    """The project the caller may read, and its held reader: (record, Publication)."""
+    try:
+        with file_publications(db, ctx.wid) as publications:
+            found = publications.publication(file_reader(ctx.viewer), project_id, PROJECT_TYPE)
+    except FileRejected as exc:
+        raise refused(exc)
+    return found.record, found
+
+
+def may_update(db, ctx, found) -> bool:
+    with file_publications(db, ctx.wid) as publications:
+        return publications.may_update(found)
 
 
 def publish_web_project(body, project_id, db, token, authorization):
+    """Boundary of Files' publish_web_project: translates the request and the answer. Old preview
+    tickets are invalidated by the version check in project_asset."""
     ctx, error = _load(db, body.network, token, authorization)
     if error: return error
     ctx.viewer = _viewer_for(db, ctx.workspace, token, authorization, body.source)
-    row = readable(db, ctx, project_id, lock=True) if project_id else None
-    if row:
-        if not allowed(db, ctx.viewer, resource_for_file(row), 'act', workspace_id=ctx.wid):
-            raise HTTPException(403, 'You cannot update this project.')
-        if body.expected_revision != revision(row):
-            raise HTTPException(409, 'The project changed. Refresh it before uploading an update.')
-    elif body.channel_name:
-        body.channel_name = target_channel(db, ctx, body.channel_name)
-    if not row and body.visibility == 'inherit' and not body.channel_name:
-        raise HTTPException(400, 'Select a thread to inherit its sharing.')
-    if not body.title.strip(): raise HTTPException(400, 'Enter a project name.')
-    data = bundle(body)
-    store = get_file_store()
-    key = store.save(ctx.wid, str(uuid.uuid4()), 'project.zip', data)
-    old_key = row.storage_key if row else None
-    if not row:
-        row = FileRecord(id=str(uuid.uuid4()), workspace_id=ctx.wid, uploaded_by=ctx.viewer.label,
-            owner=_owner_for(ctx.viewer, body.source), channel_name=body.channel_name,
-            visibility=None if body.visibility == 'inherit' else body.visibility)
-        db.add(row)
-    row.filename = body.title.strip() + '.webproject.zip'
-    row.content_type = PROJECT_TYPE; row.size = len(data); row.storage_key = key
+    writer = FileWriter(file_reader(ctx.viewer), RequestCredential(token, authorization), body.source)
+    request = ProjectRequest(body.title, body.channel_name, body.visibility, body.expected_revision,
+                             lambda: bundle(body))
     try:
-        db.commit()
-    except Exception:
-        db.rollback(); store.delete(key); raise
-    # Old preview tickets are invalidated by the version check below.
-    if old_key:
-        try: store.delete(old_key)
-        except Exception: pass
-    record_file_change(db, ctx.workspace, FileChange(
-        type=FileChangeKind.UPLOADED,
-        source=ctx.viewer.label,
-        target=f'channel/{row.channel_name}' if row.channel_name else 'core',
-        payload={'file_id': row.id, 'filename': row.filename, 'content_type': PROJECT_TYPE, 'size': row.size},
-    ), token=token or ctx.workspace.password_hash)
+        with file_publications(db, ctx.wid) as publications:
+            published = publications.publish_web_project(writer, project_id, request)
+    except FileRejected as exc:
+        raise refused(exc)
+    EventRecorder(db, ctx.workspace, token).record([published.change])
+    row = published.record
     return success_response({'id': row.id, 'filename': row.filename, 'revision': revision(row), 'entrypoint': body.entrypoint, 'file_count': len(body.files)})
 
 
@@ -174,7 +144,7 @@ def update_project(project_id: str, body: PublishProject, db: Session = Depends(
 def project_info(project_id: str, network: str = Query(...), db: Session = Depends(get_db), x_workspace_token: Optional[str] = Header(None), authorization: Optional[str] = Header(None)):
     ctx, error = _load(db, network, x_workspace_token, authorization)
     if error: return error
-    row = readable(db, ctx, project_id)
+    row, _ = readable(db, ctx, project_id)
     return success_response({'id':row.id, 'revision':revision(row)})
 
 
@@ -182,7 +152,7 @@ def project_info(project_id: str, network: str = Query(...), db: Session = Depen
 def preview_project(project_id: str, network: str = Query(...), db: Session = Depends(get_db), x_workspace_token: Optional[str] = Header(None), authorization: Optional[str] = Header(None)):
     ctx, error = _load(db, network, x_workspace_token, authorization)
     if error: return error
-    row = readable(db, ctx, project_id)
+    row, found = readable(db, ctx, project_id)
     archive, manifest = read_archive(row)
     archive.close()
     token = secrets.token_urlsafe(32)
@@ -193,7 +163,7 @@ def preview_project(project_id: str, network: str = Query(...), db: Session = De
         expires_at=now + timedelta(hours=1)))
     db.commit()
     return success_response({'id':row.id, 'revision':revision(row), 'entrypoint':manifest['entrypoint'],
-        'files':manifest['files'], 'can_update':allowed(db, ctx.viewer, resource_for_file(row), 'act', workspace_id=ctx.wid),
+        'files':manifest['files'], 'can_update':may_update(db, ctx, found),
         'preview_path':f"/v1/project-preview/{token}/{quote(manifest['entrypoint'], safe='/')}", 'expires_in':3600})
 
 

@@ -13,7 +13,9 @@ URL = 'https://ray-retired-actual-advocate.trycloudflare.com/signup-preview/inde
 
 @pytest.fixture(autouse=True)
 def store(tmp_path, monkeypatch):
-    monkeypatch.setattr(live_previews, 'get_file_store', lambda: LocalFileStore(str(tmp_path)))
+    # The Workspace's file store: Files stores a preview's content, the router reads it back.
+    from app import storage
+    monkeypatch.setattr(storage, '_store', LocalFileStore(str(tmp_path)))
 
 
 def create(client, workspace, user='mia', **body):

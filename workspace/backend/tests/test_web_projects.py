@@ -11,7 +11,9 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def store(tmp_path, monkeypatch):
-    monkeypatch.setattr(web_projects, 'get_file_store', lambda: LocalFileStore(str(tmp_path)))
+    # The Workspace's file store: Files stores a project's bundle, the router reads it back.
+    from app import storage
+    monkeypatch.setattr(storage, '_store', LocalFileStore(str(tmp_path)))
 
 
 def body(workspace, **updates):

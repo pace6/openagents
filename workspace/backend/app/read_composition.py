@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from functools import partial
 from inspect import iscoroutinefunction
 
-from app.boundary.files import bind_files
+from app.boundary.files import bind_file_publications, bind_files
 from app.boundary.issues import bind_issues
 from app.boundary.approvals import bind_approvals
 from app.boundary.notifications import bind_notifications
@@ -35,6 +35,7 @@ from app.business.sharing import HeldWork, StarterAccess
 from app.business.services import ServiceAgreements
 from app.business.deferred_routing import RouteDeferred
 from app.business.direct_messages import DirectMessages
+from app.business.file_publications import FilePublications
 from app.business.file_writes import FileWrites
 from app.business.files import FileReads
 from app.business.issues import IssueOperations
@@ -78,6 +79,7 @@ from app.infrastructure.postgres.public_shares import (
 )
 from app.infrastructure.postgres.files import (
     AssistantNoteUploads, PostgresFileAccess, PostgresFileEvents, PostgresFilePlacement, PostgresFileRecords,
+    PostgresPublicationRooms,
 )
 from app.infrastructure.postgres.deferred_routing import PostgresDeferredRouting
 from app.infrastructure.postgres.issues import (
@@ -239,6 +241,7 @@ def bind_read_ports():
                              PostgresFilePlacement(), AssistantNoteUploads(), UrlFileDownloads(),
                              PostgresFileEvents(file_changes), max_file_size, file_reads.bot_reader)
     bind_files(file_reads, file_writes, open_read_scope, follow_room_folder)
+    bind_file_publications(FilePublications(work, file_records, file_content, file_access, PostgresPublicationRooms()))
     issues, issue_signals = PostgresIssues(), PostgresIssueSignals()
     issue_attachments = PostgresIssueAttachments(file_records, file_access)
     issue_bridges = PostgresIssueBridges()

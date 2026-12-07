@@ -3,11 +3,13 @@
 from contextlib import contextmanager
 
 from app.boundary.owned_change_recording import record_file_change
+from app.business.file_publications import FilePublicationsPort
 from app.business.file_writes import FileWritesPort
 from app.business.files import FileReader, FileRejected, FilesPort, reader_of
 
 _operations: FilesPort
 _writes: FileWritesPort
+_publications: FilePublicationsPort
 _STATUS = {"missing": 404, "forbidden": 403, "invalid": 400, "conflict": 409, "gone": 410,
            "unavailable": 503}
 
@@ -28,6 +30,19 @@ def file_writes(db, workspace_id):
     """The write operations, in a scope on the request's session: they commit it."""
     with _open_scope(db, workspace_id):
         yield _writes
+
+
+def bind_file_publications(publications: FilePublicationsPort):
+    global _publications
+    _publications = publications
+
+
+@contextmanager
+def file_publications(db, workspace_id):
+    """The web project and live preview operations, in a scope on the request's session: a
+    publish commits it."""
+    with _open_scope(db, workspace_id):
+        yield _publications
 
 
 def file_reader(viewer) -> FileReader:

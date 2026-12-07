@@ -71,17 +71,6 @@ def _viewer_for(db, workspace, token, authorization, source=None):
     return resolve_viewer(db, workspace, token, authorization, agent_name=agent_name_from_source(source))
 
 
-def _owner_for(viewer, source: Optional[str]) -> Optional[str]:
-    """The owner of a record web_projects and live_previews write themselves (Files' own
-    writes take it from business/file_writes.owner_for)."""
-    if viewer.kind == "human" and viewer.email:
-        return f"human:{viewer.email}"
-    if viewer.kind == "agent":
-        return f"openagents:{viewer.agent_name}"
-    src = (source or "").strip()
-    return src or None
-
-
 def _writer(db, workspace, token, authorization, source=None) -> FileWriter:
     """The caller of a write, and the `source` it names (the agent a machine credential claims,
     the owner of a machine's new record and the event source)."""
