@@ -406,11 +406,14 @@ def _object_references(value, *, follow_receiver_globals=False):
         yield value.args
         yield value.keywords
         yield vars(value)
-    elif isinstance(value, dict):
-        yield from value.keys()
-        yield from value.values()
-    elif isinstance(value, (tuple, list, set, frozenset)):
-        yield from value
+    elif isinstance(value, (dict, tuple, list, set, frozenset)):
+        if isinstance(value, dict):
+            yield from value.keys()
+            yield from value.values()
+        else:
+            yield from value
+        if type(value) not in (dict, tuple, list, set, frozenset):
+            yield from _stored_references(value)
     elif isinstance(value, ModuleType):
         return
     elif isinstance(value, (staticmethod, classmethod)):
@@ -421,14 +424,18 @@ def _object_references(value, *, follow_receiver_globals=False):
                         if not name.startswith("__") or isinstance(item, (FunctionType, staticmethod, classmethod)))
             yield from value.__bases__
     elif not isinstance(value, (str, bytes, int, float, complex, type(None))):
-        try:
-            yield object.__getattribute__(value, "__dict__")
-        except AttributeError:
-            pass
-        for owner in type(value).__mro__:
-            if owner.__module__.startswith(("app.", "tests.")):
-                yield owner
-        yield from (field for _, field in _slot_fields(value))
+        yield from _stored_references(value)
+
+
+def _stored_references(value):
+    try:
+        yield object.__getattribute__(value, "__dict__")
+    except AttributeError:
+        pass
+    for owner in type(value).__mro__:
+        if owner.__module__.startswith(("app.", "tests.")):
+            yield owner
+    yield from (field for _, field in _slot_fields(value))
 
 
 def _slot_fields(value):
@@ -629,14 +636,27 @@ async def test_hosted_post_request_bridges_are_listed(db, workspace, binding):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("binding", HOSTED_POST_BINDINGS)
-async def test_hosted_post_request_audit_rejects_an_extra_bound_method(db, workspace, monkeypatch, binding):
+@pytest.mark.parametrize("storage", ("method", "attribute", "slot"))
+async def test_hosted_post_request_audit_rejects_an_extra_bound_method(db, workspace, monkeypatch, binding, storage):
     from app.services import cloud_agent
 
     original = getattr(cloud_agent, binding)
 
+    class AttributeHooks(dict):
+        pass
+
+    class SlotHooks(dict):
+        __slots__ = ("wake",)
+
     async def hand_off_extra_method(event, context):
         result = await original(event, context)
-        object.__setattr__(result, "extra", result.watches.wake_watchers)
+        method = result.watches.wake_watchers
+        if storage == "method":
+            extra = method
+        else:
+            extra = AttributeHooks() if storage == "attribute" else SlotHooks()
+            extra.wake = method
+        object.__setattr__(result, "extra", extra)
         return result
 
     monkeypatch.setattr(cloud_agent, binding, hand_off_extra_method)
