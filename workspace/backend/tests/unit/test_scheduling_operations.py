@@ -51,23 +51,27 @@ class MemoryTimers:
     def due(self, now):
         return [timer for timer in self.rows.values() if timer.status == "active" and timer.fires_at <= now]
 
-    def set_status(self, timer_id, workspace, status):
-        row = self.rows[timer_id]
-        assert row.workspace == workspace
-        self.rows[timer_id] = replace(row, status=status)
+    def set_status(self, timer, status):
+        row = self.rows[timer.id]
+        assert row.workspace == timer.workspace
+        self.rows[timer.id] = replace(row, status=status)
 
 
 class MemoryMessages:
     def __init__(self):
         self.posts = []
 
-    def workspace_exists(self, workspace):
-        return workspace != "missing"
+    def workspace(self, workspace):
+        if workspace == "missing":
+            return None
+        self.loaded = workspace
+        return self
 
-    def event_write_allowed(self, workspace):
-        return workspace != "refused"
+    def event_write_allowed(self):
+        return self.loaded != "refused"
 
     async def stage(self, chat):
+        assert self.loaded == chat.workspace
         self.posts.append(chat)
 
 
@@ -148,7 +152,7 @@ def test_losing_routine_claim_still_commits_the_carried_timer_transaction():
 
 
 def test_due_candidate_uses_the_interval_when_the_stored_row_also_has_a_daily_minute():
-    row = replace(_candidate().routine, schedule=StoredSchedule(None, 30, None, 15))
+    row = replace(_candidate().routine, schedule=IntervalSchedule(15), stored_schedule=StoredSchedule(None, 30, None, 15))
     store = SimpleNamespace(due=lambda now: [row])
     operations = RoutineScheduling(MemoryWork(), store, MemoryMessages())
     start = datetime.now(timezone.utc)

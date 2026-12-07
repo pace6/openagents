@@ -230,6 +230,13 @@ class WatchPort(WatchFollowUp, Protocol):
     async def expire_watch(self, watch_id: str) -> None: ...
 
 
+async def expire_watch_batch(watches: WatchPort, now: datetime, limit: int) -> int:
+    due = watches.expired_watches(now, limit)
+    for watch_id in due:
+        await watches.expire_watch(watch_id)
+    return len(due)
+
+
 class WatchOperations:
     def __init__(self, work: WatchWork, watches: Watches, access: WatchAccess, subjects: WatchSubjects,
                  messages: WatchMessages, delivery: WatchDelivery):

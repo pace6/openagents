@@ -60,9 +60,7 @@ def cancel_timer_request(db, timer_id, token, authorization) -> None:
     with _open_scope(db, None) as scope:
         target = _timers.timer_for_cancel(timer_id)
         workspace = scope.workspace(target.workspace)
-    caller = _caller(workspace, token, authorization)
-    with _open_scope(db, caller.workspace):
-        _timers.cancel_timer(caller, target)
+        _timers.cancel_timer(_caller(workspace, token, authorization), target)
 
 
 def routine_refusal(exc):

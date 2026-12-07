@@ -4,23 +4,19 @@ import asyncio
 import logging
 from datetime import datetime, timezone
 
-from sqlalchemy.exc import PendingRollbackError
-
-from app.boundary.watches import expire_due_watches
-from app.business.scheduling import RoutineSchedulePort, TimerPort
+from app.business.scheduling import DueJobPort
 
 
 logger = logging.getLogger(__name__)
 TIMER_LOOP_INTERVAL_SECONDS = 10
 MAINTENANCE_EVERY_N_CYCLES = 30
 
-_timers: TimerPort
-_routines: RoutineSchedulePort
+_due_jobs: DueJobPort
 
 
-def bind_due_jobs(timers: TimerPort, routines: RoutineSchedulePort, open_scope) -> None:
-    global _timers, _routines, _open_scope
-    _timers, _routines, _open_scope = timers, routines, open_scope
+def bind_due_jobs(due_jobs: DueJobPort) -> None:
+    global _due_jobs
+    _due_jobs = due_jobs
 
 
 async def run_due_pass() -> None:
@@ -29,39 +25,7 @@ async def run_due_pass() -> None:
 
 
 def _run_due_pass_blocking() -> None:
-    asyncio.run(_run_due_tick())
-
-
-async def _run_due_tick() -> None:
-    from app.database import SessionLocal
-
-    with SessionLocal() as db, _open_scope(db, None):
-        now = datetime.now(timezone.utc)
-        staged_timers = await _timers.stage_due_timers(now)
-        candidates = _routines.due_routines(now)
-        for candidate in candidates:
-            if _routines.claim_due_routine(candidate, now):
-                await _routines.fire_routine(candidate, now)
-
-        carry_timers = bool(staged_timers and not candidates)
-        expiry_failure = None
-        try:
-            await expire_due_watches(db, now, protect_timer_writes=carry_timers)
-        except Exception as exc:
-            logger.exception("Watch expiry failed")
-            if carry_timers and isinstance(exc, PendingRollbackError) and db.is_active:
-                expiry_failure = exc
-
-        try:
-            from app.services.approvals import expire_and_tell
-
-            await asyncio.to_thread(expire_and_tell)
-        except Exception:
-            logger.exception("Approval expiry failed")
-
-        db.commit()
-        if expiry_failure is not None:
-            raise expiry_failure
+    asyncio.run(_due_jobs.run_due_tick(datetime.now(timezone.utc)))
 
 
 async def run_scheduler(maintenance, onboarding, *, sleep=asyncio.sleep) -> None:

@@ -16,19 +16,24 @@ class PostgresScheduledMessages:
         self.open_room_scope = open_room_scope
         self.schedule = schedule
 
-    def workspace_exists(self, workspace):
+    def workspace(self, workspace):
         db = _scope_state.get().store.db
-        return db.scalars(select(Workspace).where(Workspace.id == workspace)).one_or_none() is not None
+        row = db.scalars(select(Workspace).where(Workspace.id == workspace)).one_or_none()
+        return PostgresScheduledWorkspace(self, db, row) if row is not None else None
 
-    def event_write_allowed(self, workspace):
-        db = _scope_state.get().store.db
-        row = db.get(Workspace, workspace)
+
+class PostgresScheduledWorkspace:
+    def __init__(self, messages: PostgresScheduledMessages, db, workspace: Workspace):
+        self.messages = messages
+        self.db = db
+        self.workspace = workspace
+
+    def event_write_allowed(self):
+        row = self.workspace
         # Room-scoped connection credentials can only post as their own agent.
-        return row is not None and verify_workspace_access(row, row.password_hash, None, db=db, min_role="member")
+        return verify_workspace_access(row, row.password_hash, None, db=self.db, min_role="member")
 
     async def stage(self, chat):
-        db = _scope_state.get().store.db
-        workspace = db.get(Workspace, chat.workspace)
         payload = {"content": chat.content, "message_type": "chat"}
         if isinstance(chat, RoutinePost):
             payload.update(routine_id=chat.routine_id, routine_agent=chat.agent, source_channel=chat.source_room)
@@ -36,6 +41,7 @@ class PostgresScheduledMessages:
                       payload=payload, metadata={"target_agents": [chat.agent]})
         message = RoomPostMessage(event.id, chat.workspace, event.type, event.source, RoomAddress(event.target),
                                   event.timestamp, event.payload, event.metadata, event.visibility)
-        with self.open_room_scope(db, chat.workspace, parent_owns_commit=True, schedule=self.schedule,
-                                  token=workspace.password_hash, bearer=None, collect_notices=False):
-            await self.rooms.stage_message(message)
+        with self.messages.open_room_scope(self.db, chat.workspace, parent_owns_commit=True,
+                                           schedule=self.messages.schedule, token=self.workspace.password_hash,
+                                           bearer=None, collect_notices=False):
+            await self.messages.rooms.stage_message(message)

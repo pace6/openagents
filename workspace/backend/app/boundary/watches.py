@@ -5,7 +5,9 @@ from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime, timezone
 
 from app.access import verify_workspace_access
-from app.business.watches import DEFAULT_EXPIRY_BATCH, WatchCaller, WatchFollowUp, WatchItem, WatchPort, WatchRecord
+from app.business.watches import (
+    DEFAULT_EXPIRY_BATCH, WatchCaller, WatchFollowUp, WatchItem, WatchPort, WatchRecord, expire_watch_batch,
+)
 from app.services.visibility import resolve_viewer
 from app.services.workspace_directory import resolve_workspace
 
@@ -45,13 +47,9 @@ def wake_watchers(workspace: str, snapshot: dict) -> None:
     watch_follow_up().wake_watchers(workspace, WatchItem.from_event(snapshot))
 
 
-async def expire_due_watches(db, now: datetime | None = None, limit: int = DEFAULT_EXPIRY_BATCH, *,
-                             protect_timer_writes: bool = False) -> int:
-    with _open_scope(db, protect_timer_writes=protect_timer_writes):
-        due = _operations.expired_watches(now or datetime.now(timezone.utc), limit)
-        for watch_id in due:
-            await _operations.expire_watch(watch_id)
-        return len(due)
+async def expire_due_watches(db, now: datetime | None = None, limit: int = DEFAULT_EXPIRY_BATCH) -> int:
+    with _open_scope(db):
+        return await expire_watch_batch(_operations, now or datetime.now(timezone.utc), limit)
 
 
 def watch_payload(record: WatchRecord) -> dict:

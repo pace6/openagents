@@ -17,7 +17,7 @@ from app.database import SessionLocal
 from app.models import (
     AgentWatch, Channel, ChannelMember, EventRecord, RoutineRecord, TimerRecord, Workspace, WorkspaceMember,
 )
-from app.services import router_model
+from app.services import poll_queries, router_model
 from tests.characterization_helpers import machine, saved
 from tests.postgres_helpers import pg  # noqa: F401
 from tests.scheduler_helpers import (
@@ -33,7 +33,7 @@ def scheduler_database(pg, monkeypatch):
 
 
 @contextmanager
-def reject_write(engine, table, when, condition):
+def reject_write(engine, table, when, condition, *, deferred=False):
     """A real trigger fault in the fixture's private PostgreSQL schema."""
     with engine.begin() as conn:
         conn.exec_driver_sql("""
@@ -43,8 +43,10 @@ def reject_write(engine, table, when, condition):
             END;
             $$
         """)
+        timing = "CONSTRAINT TRIGGER deny_scheduler_write AFTER" if deferred else "TRIGGER deny_scheduler_write BEFORE"
+        deferral = "DEFERRABLE INITIALLY DEFERRED" if deferred else ""
         conn.exec_driver_sql(f"""
-            CREATE TRIGGER deny_scheduler_write BEFORE {when} ON {table}
+            CREATE {timing} {when} ON {table} {deferral}
             FOR EACH ROW WHEN ({condition}) EXECUTE FUNCTION deny_scheduler_write()
         """)
     try:
@@ -128,6 +130,66 @@ def test_two_scheduler_passes_claim_the_same_due_time_only_once(client, db, pg, 
     after = read_state(pg, workspace, routine_id=routine_id)
     assert before[2] < datetime.now(timezone.utc) < after[2]
     assert after[3] is not None
+
+
+@pytest.mark.parametrize("last", ["cancel", "fire"])
+def test_concurrent_timer_writers_use_the_status_each_loaded(client, db, pg, workspace, delivery, last):
+    room(db, workspace, "origin")
+    timer_id = due_timer(client, db, workspace)
+    middle = "fire" if last == "cancel" else "cancel"
+    selected = {"cancel": Event(), "fire": Event()}
+    proceed = {"cancel": Event(), "fire": Event()}
+    ready_to_write, write = Event(), Event()
+    connections = {}
+
+    def after_select(conn, _cursor, statement, _parameters, _context, _many):
+        if statement.startswith("SELECT") and "FROM timers" in statement:
+            action = "fire" if "timers.fires_at <=" in statement else "cancel"
+            if not selected[action].is_set():
+                connections[action] = conn
+                selected[action].set()
+                assert proceed[action].wait(10)
+
+    def hold_last_write(session, *_args):
+        if (session.get_bind() is pg and proceed[last].is_set() and not ready_to_write.is_set()
+                and session.connection() is connections[last]):
+            ready_to_write.set()
+            assert write.wait(10)
+
+    def cancel():
+        response = client.delete(f"/v1/timers/{timer_id}", headers=machine(workspace))
+        assert response.status_code == 200, response.text
+        assert saved(response)["status"] == "cancelled"
+
+    actions = {"cancel": cancel, "fire": run_due_pass}
+    write_hook = "before_commit" if last == "cancel" else "before_flush"
+    event.listen(pg, "after_cursor_execute", after_select)
+    event.listen(Session, write_hook, hold_last_write)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            try:
+                middle_write = workers.submit(actions[middle])
+                assert selected[middle].wait(5)
+                last_write = workers.submit(actions[last])
+                assert selected[last].wait(5)
+                actions[last]()
+                proceed[last].set()
+                assert ready_to_write.wait(5)
+                proceed[middle].set()
+                middle_write.result(timeout=5)
+                assert read_state(pg, workspace, timer_id=timer_id)[0] == (
+                    "fired" if middle == "fire" else "cancelled"
+                )
+                write.set()
+                last_write.result(timeout=5)
+            finally:
+                for gate in (*proceed.values(), write):
+                    gate.set()
+    finally:
+        event.remove(pg, "after_cursor_execute", after_select)
+        event.remove(Session, write_hook, hold_last_write)
+    assert read_state(pg, workspace, timer_id=timer_id)[0] == ("cancelled" if last == "cancel" else "fired")
+    assert len(committed_messages(db, workspace, "system:timer")) == (1 if last == "cancel" else 2)
 
 
 def test_losing_first_routine_claim_commits_the_carried_timer(client, db, pg, workspace, delivery):
@@ -232,7 +294,36 @@ def test_timer_commits_with_watch_expiry_or_at_the_end_even_if_the_wake_rolls_ba
         assert not any("system:watch" in (data.get("m") or []) for _, data in delivery.events)
         expected_log = ("watches: wake-up rejected: rejected by guard" if expiry == "refused"
                         else "Watch expiry failed")
-        assert any(record.getMessage() == expected_log for record in caplog.records)
+        # A credential refusal attempts the expiry wake once and does not count a fire.
+        assert sum(record.getMessage() == expected_log for record in caplog.records) == 1
+        with Session(pg) as reader:
+            assert reader.get(AgentWatch, watch_id).fires == 0
+
+
+def test_failed_watch_expiry_preserves_timer_poll_head_only(client, db, pg, workspace, delivery, monkeypatch):
+    room(db, workspace, "origin")
+    timer_id = due_timer(client, db, workspace)
+    other = saved(client.post("/v1/workspaces", json={"name": "Watch Workspace", "agent_name": "watcher"}))
+    watch_workspace = {"id": other["workspaceId"], "token": other["token"]}
+    room(db, watch_workspace, "origin")
+    room(db, watch_workspace, "work")
+    watch_id = saved(new_watch(client, watch_workspace))["watch"]["id"]
+    make_due(db, AgentWatch, watch_id, "expires_at")
+    cached = {}
+    monkeypatch.setattr(poll_queries.cache, "get_bytes", cached.get)
+    monkeypatch.setattr(poll_queries.cache, "set_bytes", lambda key, value, _ttl: cached.update({key: value}))
+    timer_head = poll_queries.poll_generation(workspace["id"])
+    watch_head = poll_queries.poll_generation(watch_workspace["id"])
+    with reject_write(pg, "events", "INSERT", "NEW.source = 'system:watch'"):
+        with pytest.raises(PendingRollbackError):
+            run_due_pass()
+    assert read_state(pg, workspace, timer_id=timer_id)[0] == "fired"
+    assert read_state(pg, watch_workspace, watch_id=watch_id)[1] == "active"
+    assert committed_messages(db, workspace, "system:timer")
+    assert not committed_messages(db, watch_workspace, "system:watch")
+    assert poll_queries.poll_generation(workspace["id"]) != timer_head
+    assert poll_queries.poll_generation(watch_workspace["id"]) == watch_head
+    assert not delivery.invocations
 
 
 def test_v79_due_trigger_logs_and_raises_after_a_watch_insert_fails(client, db, pg, workspace, delivery, caplog):
@@ -295,6 +386,61 @@ def test_routine_claim_persists_and_post_faults_keep_different_last_fire_receipt
     if timer_id:
         assert read_state(pg, workspace, timer_id=timer_id)[0] == "fired"
         assert not any(data.get("m") == ["system:timer"] for _, data in delivery.events)
+
+
+def test_routine_fire_uses_the_workspace_loaded_before_the_queue_check(client, db, pg, workspace, delivery):
+    routine_id = due_routine(client, db, workspace)
+    checking_queue, proceed = Event(), Event()
+    def pause_on_queue_check(_conn, _cursor, statement, _parameters, context, _many):
+        if (not checking_queue.is_set() and statement.startswith("SELECT") and "events.source" in statement
+                and "system:routine" in context.compiled_parameters[0].values()):
+            checking_queue.set()
+            assert proceed.wait(10)
+
+    event.listen(pg, "after_cursor_execute", pause_on_queue_check)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            tick = worker.submit(run_due_pass)
+            try:
+                if not checking_queue.wait(5):
+                    tick.result(timeout=5)
+                    pytest.fail("Due pass ended without reading the queue")
+                with Session(pg) as writer:
+                    writer.get(Workspace, workspace["id"]).status = "deleted"
+                    writer.commit()
+            finally:
+                proceed.set()
+            tick.result(timeout=5)
+    finally:
+        event.remove(pg, "after_cursor_execute", pause_on_queue_check)
+    after = read_state(pg, workspace, routine_id=routine_id)
+    assert after[2] > datetime.now(timezone.utc)
+    assert after[3] is not None
+    fire, = committed_messages(db, workspace, "system:routine")
+    assert fire.payload["routine_id"] == routine_id
+
+
+def test_routine_fire_commit_failure_rolls_back_the_post_and_stamp(client, db, pg, workspace, delivery):
+    routine_id = due_routine(client, db, workspace)
+    staged = []
+
+    def observe_stamp(conn, _cursor, statement, _parameters, _context, _many):
+        if statement.startswith("UPDATE routines SET last_fired_at"):
+            staged.append(conn.scalar(text("SELECT count(*) FROM events WHERE source = 'system:routine'")))
+
+    event.listen(pg, "after_cursor_execute", observe_stamp)
+    try:
+        with reject_write(pg, "routines", "UPDATE", "NEW.last_fired_at IS DISTINCT FROM OLD.last_fired_at", deferred=True):
+            with pytest.raises(DBAPIError, match="test rejected scheduler write"):
+                run_due_pass()
+    finally:
+        event.remove(pg, "after_cursor_execute", observe_stamp)
+    assert staged == [1]
+    final = read_state(pg, workspace, routine_id=routine_id)
+    assert final[2] > datetime.now(timezone.utc)
+    assert final[3:] == (None, frozenset())
+    assert not delivery.invocations
+    assert not any(data.get("m") == ["system:routine"] for _, data in delivery.events)
 
 
 @pytest.fixture

@@ -24,6 +24,20 @@ from openagents.core.onm_events import Event
 from openagents.core.onm_mods import EventRejected
 
 
+def _carried_effects(db):
+    effects = {}
+    for key in ("conversation_caller_effects", "permission_scopes", "poll_head_workspaces",
+                "dm_workspaces", "dm_rewrite_workspaces"):
+        effects[key] = copy(db.info.get(key))
+    for key in ("agent_wakes", "ui_wakes"):
+        effects[key] = deepcopy(db.info.get(key))
+    notices = db.info.get("message_notices")
+    effects["message_notices"] = None if notices is None else {
+        message_id: records.copy() for message_id, records in notices.items()
+    }
+    return effects
+
+
 @dataclass
 class WatchScope:
     db: Session
@@ -173,10 +187,7 @@ class PostgresWatches:
         scope.expiry_savepoint = db.begin_nested()
         # The SAVEPOINT starts after the timer flush. Keep those commit hints
         # and callbacks if the nested Watch flush adds effects and then fails.
-        scope.carried_effects = {
-            key: deepcopy(db.info.get(key)) if key in ("agent_wakes", "ui_wakes") else copy(db.info.get(key))
-            for key in ("agent_wakes", "ui_wakes", "conversation_caller_effects", "permission_scopes", "message_notices")
-        }
+        scope.carried_effects = _carried_effects(db)
         try:
             yield
         except Exception:

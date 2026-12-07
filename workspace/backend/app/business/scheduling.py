@@ -1,14 +1,17 @@
 """One-shot timers and the Routine operations driven by each scheduler tick."""
 
 import logging
+from collections.abc import Awaitable, Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import ClassVar, Protocol
 from uuid import uuid4
 
 from app.business.conversations import UnitOfWork
-from app.business.routine_schedule import compute_next_fires_at, effective_schedule
+from app.business.routine_schedule import compute_next_fires_at
 from app.business.routines import ROUTINE_STUCK_MS, QueueHistory, Routine, RoutineCaller, RoutineRejected, Routines, run_outcome
+from app.business.watches import DEFAULT_EXPIRY_BATCH, WatchPort, expire_watch_batch
 
 
 logger = logging.getLogger(__name__)
@@ -83,13 +86,16 @@ class Timers(Protocol):
     def add(self, timer: Timer) -> None: ...
     def active(self, channel: str | None) -> list[Timer]: ...
     def due(self, now: datetime) -> list[Timer]: ...
-    def set_status(self, timer_id: str, workspace: str, status: str) -> None: ...
+    def set_status(self, timer: Timer | TimerCancellation, status: str) -> None: ...
+
+
+class ScheduledWorkspace(Protocol):
+    def event_write_allowed(self) -> bool: ...
+    async def stage(self, chat: ScheduledChat) -> None: ...
 
 
 class ScheduledMessages(Protocol):
-    def workspace_exists(self, workspace: str) -> bool: ...
-    def event_write_allowed(self, workspace: str) -> bool: ...
-    async def stage(self, chat: ScheduledChat) -> None: ...
+    def workspace(self, workspace: str) -> ScheduledWorkspace | None: ...
 
 
 class TimerPort(Protocol):
@@ -106,6 +112,50 @@ class RoutineSchedulePort(Protocol):
     async def fire_routine(self, candidate: DueRoutine, now: datetime) -> None: ...
 
 
+class DueTick(Protocol):
+    def watch_expiry(self, *, protect_timer_writes: bool) -> AbstractContextManager[None]: ...
+    def finish(self) -> None: ...
+
+
+class DuePassWork(Protocol):
+    def open(self) -> AbstractContextManager[DueTick]: ...
+
+
+class DueJobPort(Protocol):
+    async def run_due_tick(self, now: datetime) -> None: ...
+
+
+class DueJobs:
+    def __init__(self, work: DuePassWork, timers: TimerPort, routines: RoutineSchedulePort, watches: WatchPort,
+                 expire_approvals: Callable[[], Awaitable[None]]):
+        self.work = work
+        self.timers = timers
+        self.routines = routines
+        self.watches = watches
+        self.expire_approvals = expire_approvals
+
+    async def run_due_tick(self, now: datetime) -> None:
+        with self.work.open() as tick:
+            staged_timers = await self.timers.stage_due_timers(now)
+            candidates = self.routines.due_routines(now)
+            for candidate in candidates:
+                if self.routines.claim_due_routine(candidate, now):
+                    await self.routines.fire_routine(candidate, now)
+
+            try:
+                with tick.watch_expiry(protect_timer_writes=bool(staged_timers and not candidates)):
+                    await expire_watch_batch(self.watches, now, DEFAULT_EXPIRY_BATCH)
+            except Exception:
+                logger.exception("Watch expiry failed")
+
+            try:
+                await self.expire_approvals()
+            except Exception:
+                logger.exception("Approval expiry failed")
+
+            tick.finish()
+
+
 def _workspace(caller: RoutineCaller, missing: str) -> str:
     if caller.workspace is None:
         raise RoutineRejected(404, missing)
@@ -114,11 +164,11 @@ def _workspace(caller: RoutineCaller, missing: str) -> str:
     return caller.workspace
 
 
-async def _stage(messages: ScheduledMessages, chat: ScheduledChat) -> None:
-    if not messages.event_write_allowed(chat.workspace):
+async def _stage(workspace: ScheduledWorkspace, chat: ScheduledChat) -> None:
+    if not workspace.event_write_allowed():
         logger.warning("auth: rejected unauthorized/insufficient-role event for workspace %s", chat.workspace)
         raise RoutineRejected(403, "rejected by guard")
-    await messages.stage(chat)
+    await workspace.stage(chat)
 
 
 class TimerOperations:
@@ -163,7 +213,7 @@ class TimerOperations:
         self.work.open()
         try:
             self.work.write()
-            self.timers.set_status(timer.id, timer.workspace, "cancelled")
+            self.timers.set_status(timer, "cancelled")
             self.work.commit()
         except Exception:
             self.work.rollback()
@@ -172,13 +222,14 @@ class TimerOperations:
     async def stage_due_timers(self, now: datetime) -> int:
         due = self.timers.due(now)
         for timer in due:
-            self.timers.set_status(timer.id, timer.workspace, "fired")
-            if not self.messages.workspace_exists(timer.workspace):
+            self.timers.set_status(timer, "fired")
+            workspace = self.messages.workspace(timer.workspace)
+            if workspace is None:
                 continue
             agent = timer.creator.replace("openagents:", "")
             chat = TimerPost(timer.workspace, timer.channel, agent, f"⏰ Timer fired (set by @{agent}): {timer.message}")
             try:
-                await _stage(self.messages, chat)
+                await _stage(workspace, chat)
             except Exception:
                 logger.exception("Timer fire failed for %s", timer.id)
         return len(due)
@@ -229,7 +280,10 @@ class RoutineScheduling:
     def due_routines(self, now: datetime) -> list[DueRoutine]:
         candidates = []
         for row in self.routines.due(now):
-            schedule = effective_schedule(row.schedule)
+            schedule = row.schedule
+            if schedule is None:
+                # v80's daily-time computation rejects a missing hour or minute.
+                raise TypeError("Due routine has no complete schedule")
             next_fire = compute_next_fires_at(schedule.hour, schedule.minute, schedule.days, schedule.interval_minutes)
             candidates.append(DueRoutine(row, next_fire))
         return candidates
@@ -248,7 +302,8 @@ class RoutineScheduling:
     async def fire_routine(self, candidate: DueRoutine, now: datetime) -> None:
         routine = candidate.routine
         workspace, room = routine.workspace, routine.channel_name
-        if not self.messages.workspace_exists(workspace):
+        target = self.messages.workspace(workspace)
+        if target is None:
             return
         agent = routine.created_by.replace("openagents:", "")
         now_ms = int(now.timestamp() * 1000)
@@ -267,11 +322,12 @@ class RoutineScheduling:
         try:
             self.work.write()
             try:
-                await _stage(self.messages, RoutinePost(workspace, room, agent, _routine_content(routine), routine.id,
-                                                        routine.source_channel_name))
+                await _stage(target, RoutinePost(workspace, room, agent, _routine_content(routine), routine.id,
+                                                 routine.source_channel_name))
             except Exception:
                 logger.exception("Routine fire failed for %s", routine.id)
-            self.routines.stamp_fire(routine.id, now)
+            if routine.last_fired_at != now:
+                self.routines.stamp_fire(routine.id, now)
             self.work.commit()
         except Exception:
             self.work.rollback()

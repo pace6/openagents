@@ -14,9 +14,12 @@ def _timer(row):
 
 class PostgresTimers:
     def cancellation_target(self, timer_id):
-        db = _scope_state.get().store.db
-        row = db.execute(select(TimerRecord.workspace_id, TimerRecord.status).where(TimerRecord.id == timer_id)).one_or_none()
-        return TimerCancellation(timer_id, str(row.workspace_id), row.status) if row is not None else None
+        scope = _scope_state.get()
+        row = scope.store.db.scalars(select(TimerRecord).where(TimerRecord.id == timer_id)).one_or_none()
+        if row is None:
+            return None
+        scope.timer_rows[row.id] = row
+        return TimerCancellation(row.id, str(row.workspace_id), row.status)
 
     def get(self, timer_id):
         store = _scope_state.get().store
@@ -39,14 +42,13 @@ class PostgresTimers:
         return [_timer(row) for row in store.db.scalars(query.order_by(TimerRecord.fires_at.asc()))]
 
     def due(self, now):
-        db = _scope_state.get().store.db
-        return [_timer(row) for row in db.scalars(select(TimerRecord).where(
+        scope = _scope_state.get()
+        rows = scope.store.db.scalars(select(TimerRecord).where(
             TimerRecord.status == "active", TimerRecord.fires_at <= now,
-        ).limit(50))]
+        ).limit(50)).all()
+        scope.timer_rows.update((row.id, row) for row in rows)
+        return [_timer(row) for row in rows]
 
-    def set_status(self, timer_id, workspace, status):
-        db = _scope_state.get().store.db
-        row = db.scalars(select(TimerRecord).where(
-            TimerRecord.id == timer_id, TimerRecord.workspace_id == workspace,
-        )).one()
-        row.status = status
+    def set_status(self, timer, status):
+        if timer.status != status:
+            _scope_state.get().timer_rows[timer.id].status = status

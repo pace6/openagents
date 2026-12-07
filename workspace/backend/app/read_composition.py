@@ -32,7 +32,7 @@ from app.business.room_lifecycle import RoomLifecycle
 from app.business.room_messages import RoomMessages
 from app.business.room_post_rules import RoomPostRules
 from app.business.routines import RoutineOperations
-from app.business.scheduling import RoutineScheduling, TimerOperations
+from app.business.scheduling import DueJobs, RoutineScheduling, TimerOperations
 from app.business.task_progress import TaskProgress, TaskProgressPort
 from app.business.watches import WatchFollowUp, WatchItem, WatchOperations
 from app.database import SessionLocal
@@ -57,6 +57,7 @@ from app.infrastructure.postgres.room_completion import PostgresRoomCompletion
 from app.infrastructure.postgres.room_messages import PostgresRoomPosting, open_room_post_scope
 from app.infrastructure.postgres.rooms import PostgresRoomAccess, PostgresRooms
 from app.infrastructure.postgres.routines import PostgresRoutineAccess, PostgresRoutines, open_routine_scope
+from app.infrastructure.postgres.due_jobs import PostgresDuePassWork
 from app.infrastructure.postgres.scheduled_messages import PostgresScheduledMessages
 from app.infrastructure.postgres.stop_history import PostgresStopHistory
 from app.infrastructure.postgres.task_progress import PostgresTaskProgress
@@ -81,6 +82,12 @@ logger = logging.getLogger(__name__)
 def _background_scope(workspace_id, *, schedule):
     with SessionLocal() as db, open_read_scope(db, workspace_id, schedule=schedule):
         yield
+
+
+async def _expire_approvals():
+    from app.services.approvals import expire_and_tell
+
+    await asyncio.to_thread(expire_and_tell)
 
 
 async def run_with_async_effects(open_scope, operation, workspace_id, request):
@@ -199,12 +206,13 @@ def bind_read_ports():
     scheduled_messages = PostgresScheduledMessages(posts, open_room_post_scope, schedule_parent_post)
     timers = TimerOperations(work, PostgresTimers(), scheduled_messages)
     bind_timers(timers)
-    bind_due_jobs(timers, RoutineScheduling(work, routines, scheduled_messages), open_routine_scope)
     watch_store = PostgresWatches()
     watches = WatchOperations(watch_store, watch_store, PostgresWatchAccess(), PostgresWatchSubjects(),
                               PostgresWatchMessages(posts, open_room_post_scope, schedule_parent_post),
                               WatchWakeDelivery(invoke_hosted))
     bind_watches(watches, WatchFollowUpRunner(watches), open_watch_scope)
+    bind_due_jobs(DueJobs(PostgresDuePassWork(), timers, RoutineScheduling(work, routines, scheduled_messages),
+                          watches, _expire_approvals))
     bind_room_messages(posts, open_room_post_scope)
     bind_message_staging(posts, direct, open_read_scope, schedule_parent_post)
     issue_access = PostgresIssueDiscussionAccess()
