@@ -11,8 +11,6 @@ from sqlalchemy import delete, event, select, text
 from sqlalchemy.orm import Session
 
 from app import cache
-from app.config import config
-from app.firebase_auth import mint_workspace_session
 from app.models import (
     ApprovalRequest,
     Channel,
@@ -33,40 +31,15 @@ from app.models import (
 )
 from app.services import agent_stream, bot_issues, cloud_agent
 from tests.test_bot_tools import ASKER, _team
-from tests.test_share_links import _guest, _published, _token
+from tests.characterization_helpers import (
+    join_share_guest as _guest, machine, published_share as _published, saved,
+    share_token as _token, sign_in,  # noqa: F401
+)
 from tests.test_visibility import no_push  # noqa: F401
 
 
 def url(ws, suffix=""):
     return f"/v1/issues{suffix}?network={ws['id']}"
-
-
-def machine(ws):
-    return {"X-Workspace-Token": ws["token"]}
-
-
-def saved(response):
-    assert response.status_code == 200, response.text
-    return response.json()["data"]
-
-
-@pytest.fixture
-def sign_in(db, monkeypatch):
-    monkeypatch.setattr(config, "WORKSPACE_SESSION_SECRET", "issue-wire-test-secret-at-least-32-bytes")
-
-    def sign_in(ws, name, role="member"):
-        email = f"{name}@issue.test"
-        user = User(email=email, display_name=name.title())
-        db.add(user)
-        db.flush()
-        db.add(WorkspaceMembership(workspace_id=ws["id"], user_id=user.id, role=role))
-        db.commit()
-        token, _ = mint_workspace_session(
-            {"email": email, "display_name": user.display_name, "email_verified": True}
-        )
-        return {"Authorization": f"Bearer {token}"}
-
-    return sign_in
 
 
 def create(client, ws, headers, title="Inspect checkout", **fields):

@@ -7,27 +7,14 @@ import pytest
 from sqlalchemy import event, select, text
 from sqlalchemy.orm import sessionmaker
 
-from app.database import Base
 from app.models import Issue, NotificationRecord, Workspace
 from app.boundary.issue_tools import call_issue_tool
 from app.infrastructure.postgres.issues import PostgresIssueBoards, PostgresIssues, card_position
 from app.services import agent_stream
-from tests import conftest
+from tests.postgres_helpers import pg  # noqa: F401
 from tests.test_issue_boards import make_board, make_issue, url
 from tests.test_issue_kanban import move
 from tests.test_visibility import _bearer, no_push, people  # noqa: F401
-
-
-@pytest.fixture(autouse=True)
-def pg(postgres_scratch, monkeypatch):
-    engine, schema = postgres_scratch
-    monkeypatch.setattr(conftest, "TestingSessionLocal", sessionmaker(bind=engine, autoflush=False))
-    yield engine
-    # Every table is qualified with this suite's random schema. TRUNCATE
-    # without CASCADE cannot follow a reference into another schema.
-    tables = ", ".join(f'"{schema}"."{t.name}"' for t in Base.metadata.tables.values())
-    with engine.begin() as conn:
-        conn.execute(text(f"TRUNCATE {tables}"))
 
 
 def test_pages_rank_each_lane_independently_and_move_wakes_readers(client, db, workspace, people, monkeypatch):

@@ -8,8 +8,9 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 
 from app.models import Channel, EventRecord, Issue, IssueComment, Workspace
-from tests.test_issue_characterization import comment, create, machine, saved, sign_in, url  # noqa: F401
-from tests.test_issue_kanban_postgres import pg  # noqa: F401
+from tests.characterization_helpers import machine, saved, sign_in  # noqa: F401
+from tests.postgres_helpers import pg  # noqa: F401
+from tests.test_issue_characterization import comment, create, url
 from tests.test_visibility import no_push  # noqa: F401
 
 

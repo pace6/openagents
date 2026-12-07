@@ -5,8 +5,9 @@ import logging
 from sqlalchemy import event, select
 
 from app.models import Channel, IssueThread, WorkflowRun
-from tests.test_issue_characterization import create, saved, sign_in, url  # noqa: F401
-from tests.test_issue_kanban_postgres import pg  # noqa: F401
+from tests.characterization_helpers import saved, sign_in  # noqa: F401
+from tests.postgres_helpers import pg  # noqa: F401
+from tests.test_issue_characterization import create, url
 from tests.test_visibility import no_push  # noqa: F401
 
 

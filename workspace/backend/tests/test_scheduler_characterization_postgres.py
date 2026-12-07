@@ -1,6 +1,5 @@
 """Production scheduler transaction boundaries on an isolated PostgreSQL schema."""
 
-import asyncio
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -14,15 +13,15 @@ from sqlalchemy import event, select, text, update
 from sqlalchemy.exc import DBAPIError, PendingRollbackError
 from sqlalchemy.orm import Session
 
-from app import main
 from app.database import SessionLocal
 from app.models import (
     AgentWatch, Channel, ChannelMember, EventRecord, RoutineRecord, TimerRecord, Workspace, WorkspaceMember,
 )
-from app.services import router_model, watches
-from tests.test_issue_kanban_postgres import pg  # noqa: F401
-from tests.test_scheduler_characterization import (
-    committed_messages, delivery, machine, make_due, new_routine, new_timer, new_watch, room, route, saved,
+from app.services import router_model
+from tests.characterization_helpers import machine, saved
+from tests.postgres_helpers import pg  # noqa: F401
+from tests.scheduler_helpers import (
+    committed_messages, delivery, make_due, new_routine, new_timer, new_watch, room, route, run_due_pass,
 )
 
 
@@ -119,7 +118,7 @@ def test_two_scheduler_passes_claim_the_same_due_time_only_once(client, db, pg, 
     event.listen(pg, "after_cursor_execute", after_select)
     try:
         with ThreadPoolExecutor(max_workers=2) as workers:
-            passes = [workers.submit(asyncio.run, main._fire_due()) for _ in range(2)]
+            passes = [workers.submit(run_due_pass) for _ in range(2)]
             for tick in passes:
                 tick.result(timeout=10)
     finally:
@@ -151,7 +150,7 @@ def test_losing_first_routine_claim_commits_the_carried_timer(client, db, pg, wo
                 pid = winner.scalar(text("SELECT pg_backend_pid()"))
                 winner.execute(update(RoutineRecord).where(RoutineRecord.id == routine_id)
                                .values(next_fires_at=future_time))
-                tick = worker.submit(asyncio.run, main._fire_due())
+                tick = worker.submit(run_due_pass)
                 wait_for_blocked_writer(pg, pid, "UPDATE routines SET next_fires_at%", tick)
                 state = read_state(pg, workspace, timer_id=timer_id, watch_id=watch_id, routine_id=routine_id)
                 assert state[:2] == ("active", "active") and not state[4]
@@ -164,7 +163,7 @@ def test_losing_first_routine_claim_commits_the_carried_timer(client, db, pg, wo
 
 @pytest.mark.parametrize("expiry", ["none", "quiet", "silent", "refused", "failed-flush"])
 def test_timer_commits_with_watch_expiry_or_at_the_end_and_rolls_back_with_a_rejected_wake(
-    client, db, pg, workspace, delivery, monkeypatch, caplog, expiry,
+    client, db, pg, workspace, delivery, expiry,
 ):
     room(db, workspace, "origin")
     room(db, workspace, "work")
@@ -186,45 +185,59 @@ def test_timer_commits_with_watch_expiry_or_at_the_end_and_rolls_back_with_a_rej
             protected.require_login = True
             db.commit()
 
-    snapshots = []
-    expire = watches.expire_due
-
     def state():
         timer, watch, _, _, sources = read_state(pg, workspace, timer_id=timer_id, watch_id=watch_id)
         return timer, watch, sources
 
-    async def observe_expiry(db, now):
-        before = state()
-        try:
-            attempts = await expire(db, now)
-        except PendingRollbackError:
-            snapshots.append((before, None, state()))
-            raise
-        snapshots.append((before, attempts, state()))
-        return attempts
-
-    monkeypatch.setattr(watches, "expire_due", observe_expiry)
-    if expiry == "failed-flush":
-        with reject_write(pg, "events", "INSERT", "NEW.source = 'system:watch'"), pytest.raises(PendingRollbackError):
-            asyncio.run(main._fire_due())
-        assert "Watch expiry failed" in caplog.text
-    else:
-        asyncio.run(main._fire_due())
     empty = frozenset()
     only_timer = frozenset({"system:timer"})
     both = frozenset({"system:timer", "system:watch"})
-    if expiry == "none":
-        assert snapshots == [(("active", None, empty), 0, ("active", None, empty))]
-        assert state() == ("fired", None, only_timer)
-    else:
-        expected = {
-            "quiet": ("fired", "expired", only_timer),
-            "silent": ("fired", "expired", both),
-            "refused": ("active", "active", empty),
-            "failed-flush": ("active", "active", empty),
-        }[expiry]
-        assert snapshots == [(("active", "active", empty), None if expiry == "failed-flush" else 1, expected)]
-        assert state() == expected
+    before = ("active", "active" if watch_id else None, empty)
+    assert state() == before
+    snapshots = [before]
+
+    def observe_commit(session):
+        if session.get_bind() is pg and not session.in_nested_transaction():
+            snapshot = state()
+            if snapshot != snapshots[-1]:
+                snapshots.append(snapshot)
+
+    event.listen(Session, "after_commit", observe_commit)
+    try:
+        if expiry == "failed-flush":
+            with reject_write(pg, "events", "INSERT", "NEW.source = 'system:watch'"):
+                try:
+                    run_due_pass()
+                except PendingRollbackError:
+                    # The v79 trigger's exception is pinned in its own test.
+                    pass
+        else:
+            run_due_pass()
+    finally:
+        event.remove(Session, "after_commit", observe_commit)
+    expected = {
+        "none": ("fired", None, only_timer),
+        "quiet": ("fired", "expired", only_timer),
+        "silent": ("fired", "expired", both),
+        "refused": before,
+        "failed-flush": before,
+    }[expiry]
+    assert state() == expected
+    assert snapshots == ([before, expected] if expected != before else [before])
+
+
+def test_v79_due_trigger_logs_and_raises_after_a_watch_insert_fails(client, db, pg, workspace, delivery, caplog):
+    """Push 4 remaps these trigger-level observations independently of the stored state."""
+    room(db, workspace, "origin")
+    room(db, workspace, "work")
+    watch_id = saved(new_watch(client, workspace))["watch"]["id"]
+    make_due(db, AgentWatch, watch_id, "expires_at")
+    with reject_write(pg, "events", "INSERT", "NEW.source = 'system:watch'"):
+        # v79 trigger exception, independent of rollback.
+        with pytest.raises(PendingRollbackError):
+            run_due_pass()
+    # v79 trigger log, independent of the escape and the stored outcome.
+    assert any(record.getMessage() == "Watch expiry failed" for record in caplog.records)
 
 
 @pytest.mark.parametrize("failure", ["before-append", "after-flush"])
@@ -254,9 +267,9 @@ def test_routine_claim_persists_and_post_faults_keep_different_last_fire_receipt
         if failure == "after-flush":
             with reject_write(pg, "routines", "UPDATE", "NEW.last_fired_at IS NOT NULL"):
                 with pytest.raises(DBAPIError, match="test rejected scheduler write"):
-                    asyncio.run(main._fire_due())
+                    run_due_pass()
         else:
-            asyncio.run(main._fire_due())
+            run_due_pass()
     finally:
         event.remove(pg, "before_cursor_execute", observe_boundary)
 
@@ -275,27 +288,86 @@ def test_routine_claim_persists_and_post_faults_keep_different_last_fire_receipt
         assert not any(data.get("m") == ["system:timer"] for _, data in delivery.events)
 
 
-@pytest.mark.parametrize("fail_save", [False, True])
-def test_reassignment_stages_the_queue_before_context_generation_and_commits_it_with_the_routine(
-    client, db, pg, workspace, monkeypatch, fail_save, delivery,
-):
+@pytest.fixture
+def reassignment(client, db, workspace, monkeypatch, delivery):
     routine = saved(new_routine(client, workspace))
     db.add(WorkspaceMember(workspace_id=workspace["id"], agent_name="alternate", agent_type="claude"))
     db.commit()
-    provider_called = Event()
-    finish_context = Event()
-    writes = []
-    staged_routine = []
-    writer_pid = []
+    context = SimpleNamespace(called=Event(), release=Event())
+    context.release.set()
 
     def generate(**_):
-        provider_called.set()
-        assert finish_context.wait(5)
+        context.called.set()
+        assert context.release.wait(5)
         return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="New instructions"))])
 
     monkeypatch.setattr(router_model, "get_router_api_key", lambda: "test-key")
     monkeypatch.setattr(router_model, "get_llm_client",
                         lambda: (SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=generate))), "openai"))
+
+    def edit():
+        request = TestClient(client.app, raise_server_exceptions=False)
+        return request.patch(f"/v1/routines/{routine['id']}", headers=machine(workspace), json={
+            "network": workspace["id"], "source": "alternate", "message": "Check the report again",
+        })
+
+    return routine["id"], edit, context
+
+
+def queue_members(reader, workspace, name):
+    return set(reader.scalars(select(ChannelMember.agent_name).join(Channel).where(
+        Channel.workspace_id == workspace["id"], Channel.name == name,
+    )))
+
+
+@pytest.mark.parametrize("fail_save", [False, True])
+def test_reassignment_persists_the_new_agreement_atomically(client, pg, workspace, reassignment, fail_save):
+    routine_id, edit, context = reassignment
+    with Session(pg) as reader:
+        old_members = queue_members(reader, workspace, "routines:agent-alpha")
+        old_next = reader.get(RoutineRecord, routine_id).next_fires_at
+    assert old_members == {"agent-alpha"}
+
+    if fail_save:
+        with reject_write(pg, "routines", "UPDATE", "NEW.created_by = 'alternate'"):
+            response = edit()
+        assert response.status_code == 500 and response.text == "Internal Server Error"
+    else:
+        assert saved(edit())["id"] == routine_id
+        queued_not_before = datetime.now(timezone.utc)
+        result = client.post(route(workspace, f"routines/{routine_id}/run"), headers=machine(workspace))
+        queued_not_after = datetime.now(timezone.utc)
+        assert saved(result) == {"status": "queued"}
+    assert context.called.is_set()
+
+    with Session(pg) as reader:
+        row = reader.get(RoutineRecord, routine_id)
+        queue = reader.scalar(select(Channel).where(Channel.workspace_id == workspace["id"],
+                                                    Channel.name == "routines:alternate"))
+        assert queue_members(reader, workspace, "routines:agent-alpha") == old_members
+        if fail_save:
+            assert queue is None
+            assert (row.created_by, row.channel_name, row.message, row.context, row.next_fires_at) == (
+                "agent-alpha", "routines:agent-alpha", "Inspect the queue", "Use the saved instructions.", old_next,
+            )
+            assert queue_members(reader, workspace, "routines:alternate") == set()
+        else:
+            assert (row.created_by, row.channel_name, row.message, row.context) == (
+                "alternate", "routines:alternate", "Check the report again", "New instructions",
+            )
+            assert queue is not None
+            assert queue_members(reader, workspace, "routines:alternate") == {"alternate"}
+            assert queued_not_before <= row.next_fires_at <= queued_not_after
+            assert row.next_fires_at < old_next
+
+
+def test_v79_reassignment_flushes_and_blocks_run_now_while_awaiting_context(client, pg, workspace, reassignment):
+    """Push 3 remaps v79's provider-wait timing. The separate outcome pin stays."""
+    routine_id, edit, context = reassignment
+    context.release.clear()
+    writes = []
+    staged_routine = []
+    writer_pid = []
 
     def record_write(conn, _cursor, statement, _params, _context, _many):
         for prefix in ("INSERT INTO channels ", "INSERT INTO channel_members ", "UPDATE routines "):
@@ -304,58 +376,29 @@ def test_reassignment_stages_the_queue_before_context_generation_and_commits_it_
         if statement.startswith("UPDATE routines "):
             staged_routine.append(conn.execute(select(RoutineRecord.created_by, RoutineRecord.channel_name,
                                                       RoutineRecord.message, RoutineRecord.context)
-                                               .where(RoutineRecord.id == routine["id"])).one())
+                                               .where(RoutineRecord.id == routine_id)).one())
             writer_pid.append(conn.scalar(text("SELECT pg_backend_pid()")))
 
-    def edit():
-        request = TestClient(client.app, raise_server_exceptions=False)
-        return request.patch(f"/v1/routines/{routine['id']}", headers=machine(workspace), json={
-            "network": workspace["id"], "source": "alternate", "message": "Check the report again",
-        })
-
-    def exercise():
+    event.listen(pg, "after_cursor_execute", record_write)
+    try:
         with ThreadPoolExecutor(max_workers=2) as worker:
             request = worker.submit(edit)
-            run_now = None
             try:
-                assert provider_called.wait(5)
+                assert context.called.wait(5)
                 assert writes == ["INSERT INTO channels", "UPDATE routines"]
                 assert staged_routine == [
                     ("agent-alpha", "routines:agent-alpha", "Check the report again", "Use the saved instructions.")
                 ]
                 with Session(pg) as reader:
                     assert reader.scalar(select(Channel.id).where(Channel.name == "routines:alternate")) is None
-                    row = reader.get(RoutineRecord, routine["id"])
+                    row = reader.get(RoutineRecord, routine_id)
                     assert (row.created_by, row.message) == ("agent-alpha", "Inspect the queue")
-                if not fail_save:
-                    run_now = worker.submit(client.post, route(workspace, f"routines/{routine['id']}/run"),
-                                            headers=machine(workspace))
-                    wait_for_blocked_writer(pg, writer_pid[0], "%FROM routines%FOR UPDATE%", run_now)
+                run_now = worker.submit(client.post, route(workspace, f"routines/{routine_id}/run"),
+                                        headers=machine(workspace))
+                wait_for_blocked_writer(pg, writer_pid[0], "%FROM routines%FOR UPDATE%", run_now)
             finally:
-                finish_context.set()
-            result = request.result(timeout=10)
-            if run_now is not None:
-                assert saved(run_now.result(timeout=10)) == {"status": "queued"}
-            return result
-
-    event.listen(pg, "after_cursor_execute", record_write)
-    try:
-        if fail_save:
-            with reject_write(pg, "routines", "UPDATE", "NEW.created_by = 'alternate'"):
-                response = exercise()
-        else:
-            response = exercise()
+                context.release.set()
+            assert saved(request.result(timeout=10))["id"] == routine_id
+            assert saved(run_now.result(timeout=10)) == {"status": "queued"}
     finally:
         event.remove(pg, "after_cursor_execute", record_write)
-    with Session(pg) as reader:
-        row = reader.get(RoutineRecord, routine["id"])
-        queue = reader.scalar(select(Channel).where(Channel.name == "routines:alternate"))
-        if fail_save:
-            assert response.status_code == 500 and response.text == "Internal Server Error"
-            assert queue is None
-            assert (row.created_by, row.message, row.context) == ("agent-alpha", "Inspect the queue",
-                                                                  "Use the saved instructions.")
-        else:
-            assert saved(response)["id"] == routine["id"]
-            assert (row.created_by, row.channel_name, row.context) == ("alternate", queue.name, "New instructions")
-            assert reader.get(ChannelMember, (queue.id, "alternate")) is not None

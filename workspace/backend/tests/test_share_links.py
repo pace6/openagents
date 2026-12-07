@@ -10,46 +10,11 @@ from app.models import (
     Channel, EventRecord, ThreadGuest, ThreadGuestLink, User, Workspace, WorkspaceMember,
     WorkspaceMembership,
 )
+from tests.characterization_helpers import (
+    join_share_guest as _guest, publish_share as _publish, published_share as _published,
+    share_key as _key, share_token as _token,
+)
 from tests.test_visibility import no_push  # noqa: F401
-
-
-def _key():
-    return "pub-" + uuid.uuid4().hex
-
-
-def _publish(client, key=None, headers=None, **over):
-    body = {
-        "idempotency_key": key or _key(),
-        "title": "PR reviewer",
-        "agent_name": "pr-reviewer",
-        "agent_type": "claude",
-        "agent_display_name": "Claude Code",
-        "owner_name": "Alex",
-        "excerpts": [
-            {"author": "owner", "text": "Review PR #18 for accessibility and missing tests."},
-            {"author": "agent", "text": "I found one keyboard issue in the settings form."},
-        ],
-        "intro": "Paste a public GitHub pull request and mention me; I'll review it.",
-    }
-    body.update(over)
-    r = client.post("/v1/share/publish", json=body, headers=headers or {})
-    return r
-
-
-def _published(client, **over):
-    r = _publish(client, **over)
-    assert r.status_code == 200, r.text
-    return r.json()["data"]
-
-
-def _token(data):
-    return data["guestUrl"].rsplit("/", 1)[1]
-
-
-def _guest(client, token, name="Maya"):
-    r = client.post(f"/v1/guest-links/public/{token}/guests", json={"name": name})
-    assert r.status_code == 200, r.text
-    return r.json()["data"]
 
 
 def _post(client, token, session, content, key=None):

@@ -1,88 +1,32 @@
 """Watch, Routine and Timer behavior at v79, through their production entries."""
 
 import asyncio
-import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import event, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app import main
 from app.config import config
 from app.models import (
-    AgentWatch, Channel, ChannelMember, CloudAgentConfig, EventRecord, Node, RoutineRecord,
-    TimerRecord, Workspace, WorkspaceMember,
+    AgentWatch, Channel, ChannelHumanMember, ChannelMember, CloudAgentConfig, EventRecord, Node,
+    RoutineRecord, TimerRecord, Workspace, WorkspaceMember,
 )
-from app.services import agent_stream, cloud_agent, router_model, watches
+from app.services import agent_stream, bot_issues, event_delivery, router_model
 from app.services.access_model import create_grant
 from app.services.yumi import WorkspaceApi, execute_tool
-from tests.test_issue_characterization import machine, saved, sign_in  # noqa: F401
-from tests.test_share_links import _guest, _published, _token
-
-
-def route(workspace, path):
-    return f"/v1/{path}?network={workspace['id']}"
+from tests.characterization_helpers import (
+    join_share_guest, machine, published_share, saved, share_token, sign_in,  # noqa: F401
+)
+from tests.scheduler_helpers import (
+    committed_messages, delivery, make_due, new_routine, new_timer, new_watch, poll_agent, post, room, route, run_due_pass,
+)
 
 
 def refusal(response, status, message):
     assert response.status_code == status, response.text
     assert response.json() == {"code": status, "message": message, "data": None}
-
-
-def room(db, workspace, name, *, visibility="public", owner=None):
-    db.add(Channel(workspace_id=workspace["id"], name=name, title=name.title(),
-                   created_by="system:test", visibility=visibility, owner_email=owner))
-    db.commit()
-    return name
-
-
-def new_watch(client, workspace, *, headers=None, **fields):
-    body = {"network": workspace["id"], "source": "openagents:watcher",
-            "channel": "origin", "subject_kind": "thread", "subject": "work"}
-    return client.post("/v1/watches", headers=machine(workspace) if headers is None else headers,
-                       json={**body, **fields})
-
-
-def new_timer(client, workspace, *, headers=None, **fields):
-    body = {"network": workspace["id"], "source": "openagents:agent-alpha",
-            "channel": "origin", "delay": 60, "message": "Inspect the queue"}
-    return client.post("/v1/timers", headers=machine(workspace) if headers is None else headers,
-                       json={**body, **fields})
-
-
-def new_routine(client, workspace, *, headers=None, **fields):
-    body = {"network": workspace["id"], "source": "openagents:agent-alpha",
-            "name": "Queue check", "message": "Inspect the queue", "context": "Use the saved instructions.",
-            "interval_minutes": 60}
-    return client.post("/v1/routines", headers=machine(workspace) if headers is None else headers,
-                       json={**body, **fields})
-
-
-def post(client, workspace, channel="work", source="openagents:agent-alpha",
-         content="Queue is clear", metadata=None, **payload):
-    return saved(client.post("/v1/events", headers=machine(workspace), json={
-        "network": workspace["id"], "type": "workspace.message.posted", "source": source,
-        "target": f"channel/{channel}", "payload": {"content": content, **payload},
-        "metadata": metadata or {},
-    }))
-
-
-def committed_messages(db, workspace, source):
-    with Session(db.get_bind()) as reader:
-        return reader.scalars(select(EventRecord).where(EventRecord.network_id == workspace["id"],
-                                                        EventRecord.type == "workspace.message.posted",
-                                                        EventRecord.source == source)
-                              .order_by(EventRecord.timestamp, EventRecord.id)).all()
-
-
-def make_due(db, entity, row_id, column, **fields):
-    row = db.get(entity, row_id)
-    setattr(row, column, datetime.now(timezone.utc) - timedelta(seconds=30))
-    for key, value in fields.items():
-        setattr(row, key, value)
-    db.commit()
 
 
 @pytest.fixture
@@ -97,6 +41,9 @@ def credential_matrix(db, workspace, sign_in):
     viewer = sign_in(workspace, "viewer", "viewer")
     return {
         "machine": (machine(workspace), True),
+        "machine-repeated-as-bearer": (
+            {**machine(workspace), "Authorization": f"Bearer {workspace['token']}"}, True,
+        ),
         "device": ({"X-Workspace-Token": "unscoped-token"}, True),
         "scoped": ({"X-Workspace-Token": "scoped-token"}, False),
         "member": (member, True),
@@ -133,6 +80,30 @@ def test_workspace_gate_preserves_read_and_write_roles(client, db, workspace, cr
         previous_ids = ids
 
 
+@pytest.mark.parametrize(("kind", "create"), [
+    ("watches", new_watch), ("routines", new_routine), ("timers", new_timer),
+])
+def test_missing_deleted_and_legacy_open_workspaces(client, db, workspace, kind, create):
+    missing = {**workspace, "id": "00000000-0000-0000-0000-000000000001"}
+    refusal(client.get(route(missing, kind), headers=machine(workspace)), 404, "Network not found")
+    refusal(create(client, missing), 404, "Network not found")
+    room(db, workspace, "origin")
+    room(db, workspace, "work")
+    row = db.get(Workspace, workspace["id"])
+    row.status = "deleted"
+    db.commit()
+    refusal(client.get(route(workspace, kind), headers=machine(workspace)), 401, "Invalid credentials")
+    refusal(create(client, workspace), 401, "Invalid credentials")
+
+    row.status = "active"
+    row.password_hash = None
+    row.require_login = False
+    db.commit()
+    assert saved(client.get(route(workspace, kind)))[kind] == []
+    saved(create(client, workspace, headers={}))
+    assert len(saved(client.get(route(workspace, kind)))[kind]) == 1
+
+
 def test_watch_refusal_order_and_origin_access_without_watcher_ownership(client, db, workspace, sign_in):
     viewer = sign_in(workspace, "observer", "viewer")
     room(db, workspace, "origin")
@@ -148,6 +119,9 @@ def test_watch_refusal_order_and_origin_access_without_watcher_ownership(client,
             404, "Thread not found: missing")
     refusal(new_watch(client, workspace, headers=viewer, subject="origin"),
             400, "You already see your own thread — watch a different one")
+    refusal(new_watch(client, workspace, headers=viewer, source="openagents:agent-alpha",
+                     subject_kind="agent", subject="agent-alpha"),
+            400, "An agent cannot watch itself")
     private_watch = saved(new_watch(client, workspace, channel="private", subject="origin"))["watch"]
     missing_origin = saved(new_watch(client, workspace, channel="missing", subject="origin"))["watch"]
     open_watch = saved(new_watch(client, workspace, headers=viewer, subject_kind="agent",
@@ -250,37 +224,17 @@ def test_timer_wire_accepts_unverified_source_and_room_and_cancels_by_id(client,
     assert saved(client.delete(f"/v1/timers/{timer['id']}?network=ignored", headers=machine(workspace))) == {
         "id": timer["id"], "status": "cancelled"
     }
+    refusal(client.delete(route(workspace, "timers/unknown"), headers=machine(workspace)),
+            404, "Timer not found")
+    refusal(client.delete(route(workspace, f"timers/{timer['id']}"), headers=machine(workspace)),
+            400, "Timer is already cancelled")
     with Session(db.get_bind()) as reader:
         assert reader.get(TimerRecord, timer["id"]).status == "cancelled"
     assert committed_messages(db, workspace, "system:timer") == []
 
 
-@pytest.fixture
-def delivery(monkeypatch):
-    """Observe dispatch without calling an LLM, push provider or Redis."""
-    from app.services import notify, push
-
-    effects = SimpleNamespace(invocations=[], targets=[], pushes=[], notifications=[], events=[])
-    invoke = cloud_agent.invoke_cloud_agents
-
-    async def record_invocation(workspace_id, snapshot):
-        effects.invocations.append(snapshot)
-        await invoke(workspace_id, snapshot)
-
-    async def record_target(workspace_id, snapshot, agent_name, depth):
-        effects.targets.append((snapshot["source"], agent_name, depth))
-
-    monkeypatch.setattr(cloud_agent, "invoke_cloud_agents", record_invocation)
-    monkeypatch.setattr(cloud_agent, "_invoke_target", record_target)
-    monkeypatch.setattr(push, "fanout_for_event", lambda workspace_id, snapshot: effects.pushes.append(snapshot))
-    monkeypatch.setattr(notify, "_dispatch", effects.notifications.append)
-    monkeypatch.setattr(agent_stream.cache, "publish_event",
-                        lambda channel, value: effects.events.append((channel, json.loads(value))))
-    return effects
-
-
 def test_http_and_hosted_replies_coalesce_two_groups_without_pushing_the_wakes(
-    client, db, workspace, delivery, drain_workspace_executors,
+    client, db, workspace, delivery, drain_workspace_executors, monkeypatch, sign_in,
 ):
     for name in ("origin", "second-origin", "work"):
         room(db, workspace, name)
@@ -288,6 +242,19 @@ def test_http_and_hosted_replies_coalesce_two_groups_without_pushing_the_wakes(
     two = saved(new_watch(client, workspace, subject_kind="agent", subject="agent-alpha",
                           note="Second note"))["watch"]
     three = saved(new_watch(client, workspace, channel="second-origin", source="openagents:second"))["watch"]
+    invalidated = []
+    delete_key = event_delivery.cache.delete_key
+    wake_channel = agent_stream.wake_channel(workspace["id"])
+
+    def record_delete(key):
+        committed_wakes = sum(scope == wake_channel and data.get("m") == ["system:watch"]
+                              for scope, data in delivery.events)
+        invalidated.append((committed_wakes, key))
+        delete_key(key)
+
+    monkeypatch.setattr(event_delivery.cache, "delete_key", record_delete)
+    keys = {key for pair in event_delivery.poll_cache_keys_for(workspace["id"], "workspace.message.posted")
+            for key in pair}
     sent = post(client, workspace, metadata={"cloud_agent_depth": 1}, status_kind="success")
     wakes = committed_messages(db, workspace, "system:watch")
     assert len(wakes) == 2
@@ -300,13 +267,29 @@ def test_http_and_hosted_replies_coalesce_two_groups_without_pushing_the_wakes(
     assert first.metadata_["watch"]["kind"] == "completed"
     assert "First note" in first.payload["content"] and "Second note" in first.payload["content"]
     assert by_target["channel/second-origin"].metadata_["watch"]["ids"] == [three["id"]]
+    publications = [data for scope, data in delivery.events
+                    if scope == f"ws:{workspace['id']}:events" and data.get("source") == "system:watch"]
+    assert {data["id"] for data in publications} == {wake.id for wake in wakes}
+    assert keys
+    for committed_wakes in (1, 2):
+        assert keys <= {key for count, key in invalidated if count == committed_wakes}
     with Session(db.get_bind()) as reader:
         assert (reader.get(AgentWatch, one["id"]).fires, reader.get(AgentWatch, one["id"]).status) == (1, "exhausted")
         assert reader.get(AgentWatch, two["id"]).fires == 1
         assert reader.get(AgentWatch, three["id"]).fires == 1
 
-    asyncio.run(cloud_agent._post_response(db, workspace["id"], "channel/work", "agent-alpha",
-                                          "Hosted answer", 1, explicit_targets=[]))
+    sign_in(workspace, "hosted-asker")
+    cfg = CloudAgentConfig(workspace_id=workspace["id"], agent_name="agent-alpha", provider="openagents",
+                           model="test", api_key="")
+    db.add(cfg)
+    db.commit()
+    token = bot_issues.run_reference(cfg, "channel/work", "human:hosted-asker@issue.test", depth=1)
+    answer = client.post("/v1/mcp/bot", headers={"Authorization": f"Bearer {token}"}, json={
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "workspace_post_reply", "arguments": {"text": "Hosted answer"}},
+    })
+    assert answer.status_code == 200
+    assert answer.json()["result"]["isError"] is False
     drain_workspace_executors()
     wakes = committed_messages(db, workspace, "system:watch")
     hosted = [wake for wake in wakes if "Hosted answer" in wake.payload["content"]]
@@ -315,6 +298,29 @@ def test_http_and_hosted_replies_coalesce_two_groups_without_pushing_the_wakes(
     assert len([entry for entry in delivery.invocations if entry["source"] == "system:watch"]) == 4
     assert all(entry["source"] != "system:watch" for entry in delivery.pushes)
     assert not any(entry.get("source") == "system:watch" for entry in delivery.notifications)
+
+
+def test_watch_rechecks_private_membership_and_refuses_an_empty_nonpersonal_origin(client, db, workspace, delivery):
+    owner = "owner@example.test"
+    room(db, workspace, "work", visibility="private", owner=owner)
+    room(db, workspace, "origin", visibility="private", owner=owner)
+    room(db, workspace, "empty", visibility="private")
+    source = db.scalar(select(Channel).where(Channel.name == "work"))
+    origin = db.scalar(select(Channel).where(Channel.name == "origin"))
+    db.add(ChannelMember(channel_id=source.id, agent_name="agent-alpha"))
+    db.commit()
+    allowed = saved(new_watch(client, workspace))["watch"]
+    empty = saved(new_watch(client, workspace, channel="empty"))["watch"]
+    post(client, workspace, content="Initial answer")
+    db.add(ChannelHumanMember(channel_id=origin.id, user_email="new-reader@example.test"))
+    db.commit()
+    post(client, workspace, content="Answer after audience changed")
+    wake, = committed_messages(db, workspace, "system:watch")
+    assert wake.target == "channel/origin"
+    assert "Initial answer" in wake.payload["content"]
+    with Session(db.get_bind()) as reader:
+        assert reader.get(AgentWatch, allowed["id"]).fires == 1
+        assert reader.get(AgentWatch, empty["id"]).fires == 0
 
 
 def test_watch_rechecks_actual_room_readers_and_skips_guest_same_room_and_wake_depth(
@@ -363,27 +369,33 @@ def test_watch_candidate_types_use_the_real_post(client, db, workspace, delivery
     )
 
 
-def test_sharing_kickoff_runs_watch_hook_after_commit_but_a_person_does_not_wake_it(
-    client, db, workspace, sign_in, delivery, monkeypatch,
+def test_watch_ignores_attachment_only_posts_and_direct_replies(client, db, workspace, delivery):
+    room(db, workspace, "origin")
+    room(db, workspace, "work")
+    watch = saved(new_watch(client, workspace, subject_kind="agent", subject="agent-alpha"))["watch"]
+    attached = post(client, workspace, content="", attachments=[{"name": "notes.txt", "url": "https://example.test/notes.txt"}])
+    direct = post(client, workspace, target="human:test@example.com", visibility="direct", content="Direct answer")
+    with Session(db.get_bind()) as reader:
+        assert reader.get(EventRecord, attached["id"]).payload.get("attachments")
+        assert reader.get(EventRecord, direct["id"]).visibility == "direct"
+        assert reader.get(AgentWatch, watch["id"]).fires == 0
+    assert committed_messages(db, workspace, "system:watch") == []
+
+
+def test_sharing_persists_the_persons_kickoff_without_waking_the_watch(
+    client, db, workspace, sign_in, delivery,
 ):
     who = sign_in(workspace, "requester")
     room(db, workspace, "origin")
-    saved(new_watch(client, workspace, subject_kind="agent", subject="agent-alpha"))
-    observed = []
-    notify_watchers = watches.notify_watchers
-
-    def observe(workspace_id, snapshot):
-        with Session(db.get_bind()) as reader:
-            observed.append((snapshot["id"], reader.get(EventRecord, snapshot["id"]) is not None))
-        notify_watchers(workspace_id, snapshot)
-
-    monkeypatch.setattr(watches, "notify_watchers", observe)
+    watch = saved(new_watch(client, workspace, subject_kind="agent", subject="agent-alpha"))["watch"]
     request = saved(client.post("/v1/agents/agent-alpha/requests", headers=who,
                                 json={"network": workspace["id"], "content": "Inspect the queue"}))
     kickoff = [row for row in committed_messages(db, workspace, "human:Requester")
                if row.target == f"channel/{request['channel']}"]
     assert len(kickoff) == 1
-    assert observed == [(kickoff[0].id, True)]
+    assert [entry["id"] for entry in delivery.invocations] == [kickoff[0].id]
+    with Session(db.get_bind()) as reader:
+        assert reader.get(AgentWatch, watch["id"]).fires == 0
     assert committed_messages(db, workspace, "system:watch") == []
 
 
@@ -411,17 +423,21 @@ def test_routine_private_source_has_public_queue_and_full_readback_but_guest_pro
         assert reader.get(RoutineRecord, routine["id"]).status == "cancelled"
         assert reader.get(Channel, queue.id) is not None
 
-    share = _published(client)
+    refusal(client.delete(route(workspace, f"routines/{routine['id']}"), headers=viewer),
+            400, "Routine is already cancelled")
+    refusal(client.get(f"/v1/routines/{routine['id']}/runs?network=missing", headers=viewer),
+            401, "Invalid credentials")
+    share = published_share(client)
     share_workspace = {"id": share["workspaceId"], "token": share["token"]}
     origin = share["channel"]["name"]
-    visitor = _guest(client, _token(share))
+    visitor = join_share_guest(client, share_token(share))
     guest_headers = {"X-Guest-Session": visitor["session"]}
     for kind in ("routines", "watches", "timers"):
         refusal(client.get(route(share_workspace, kind), headers=guest_headers), 401, "Invalid credentials")
     linked = saved(new_routine(client, share_workspace, source="pr-reviewer", source_channel=origin))
     saved(new_routine(client, share_workspace, source="pr-reviewer", name="Unlinked"))
     full_share = saved(client.get(route(share_workspace, "routines"), headers=machine(share_workspace)))["routines"]
-    projected = saved(client.get(f"/v1/guest-links/public/{_token(share)}/resources"))["routines"]
+    projected = saved(client.get(f"/v1/guest-links/public/{share_token(share)}/resources"))["routines"]
     assert {row["name"] for row in full_share} == {"Queue check", "Unlinked"}
     assert [item["id"] for item in projected] == [linked["id"]]
     assert projected[0]["name"] == linked["name"]
@@ -467,9 +483,39 @@ def test_routine_provider_failure_stores_the_fallback_in_the_agreement(client, d
         assert reader.get(RoutineRecord, routine["id"]).context == expected
 
 
-def test_watch_excerpt_limit_and_note_order():
-    text = watches._wake_text("a", "r", "r", "reply", "x" * 701, ["one", "two"])
-    assert text == "👀 Watch update — a posted in thread r [reply]:\n\n" + "x" * 700 + " …\n\nYour note when you set this watch: one | two"
+@pytest.mark.parametrize("source", ["routine:legacy-queue", "routines:agent-alpha", "deleted-source"])
+def test_routine_create_and_edit_refuse_queue_and_deleted_source_rooms(client, db, workspace, source):
+    room(db, workspace, "routine:legacy-queue")
+    room(db, workspace, "deleted-source")
+    deleted = db.scalar(select(Channel).where(Channel.name == "deleted-source"))
+    deleted.status = "deleted"
+    db.commit()
+    routine = saved(new_routine(client, workspace, channel=source))
+    assert routine["source_channel_name"] is None
+    refusal(new_routine(client, workspace, source_channel=source), 400, "Source conversation not found")
+    refusal(client.patch(f"/v1/routines/{routine['id']}", headers=machine(workspace), json={
+        "network": workspace["id"], "source_channel": source,
+    }), 400, "Source conversation not found")
+    with Session(db.get_bind()) as reader:
+        assert reader.get(RoutineRecord, routine["id"]).source_channel_name is None
+
+
+def test_watch_excerpt_limit_and_grouped_notes_are_stored_in_the_wake(client, db, workspace, delivery):
+    room(db, workspace, "origin")
+    room(db, workspace, "work")
+    thread = saved(new_watch(client, workspace, note="My thread note"))["watch"]
+    agent = saved(new_watch(client, workspace, subject_kind="agent", subject="agent-alpha",
+                            note="My agent note"))["watch"]
+    post(client, workspace, content="x" * 701)
+    wake, = committed_messages(db, workspace, "system:watch")
+    notes = {thread["id"]: "My thread note", agent["id"]: "My agent note"}
+    watch_ids = wake.metadata_["watch"]["ids"]
+    assert set(watch_ids) == notes.keys()
+    assert wake.payload["content"] == (
+        '👀 Watch update — agent-alpha posted in "Work" (thread id: work) [reply]:\n\n'
+        + "x" * 700 + " …\n\nYour note when you set this watch: "
+        + " | ".join(notes[watch_id] for watch_id in watch_ids)
+    )
 
 
 @pytest.mark.parametrize("linked", [False, True])
@@ -483,7 +529,7 @@ def test_routine_scheduler_post_history_and_targeted_poll(client, db, workspace,
     db.commit()
     routine = saved(new_routine(client, workspace, source_channel="origin" if linked else None))
     make_due(db, RoutineRecord, routine["id"], "next_fires_at")
-    asyncio.run(main._fire_due())
+    run_due_pass()
 
     fired, = committed_messages(db, workspace, "system:routine")
     assert fired.target == "channel/routines:agent-alpha"
@@ -506,12 +552,8 @@ def test_routine_scheduler_post_history_and_targeted_poll(client, db, workspace,
         first_stamp = reader.get(RoutineRecord, routine["id"]).last_fired_at
         assert first_stamp is not None
 
-    def poll(agent, token):
-        return saved(client.get(route(workspace, "events") + f"&target_agents={agent}&type=workspace.message.posted",
-                                headers={"X-Workspace-Token": token, "X-Agent-Name": agent}))["events"]
-
-    assert [row["id"] for row in poll("agent-alpha", "target-device-token")] == [fired.id]
-    assert poll("other", "other-device-token") == []
+    assert [row["id"] for row in poll_agent(client, workspace, "agent-alpha", "target-device-token")] == [fired.id]
+    assert poll_agent(client, workspace, "other", "other-device-token") == []
     history_url = route(workspace, f"routines/{routine['id']}/runs")
     assert saved(client.get(history_url, headers=machine(workspace)))["runs"] == [{
         "id": fired.id, "started_at": fired.timestamp, "status": "waiting", "summary": None,
@@ -519,7 +561,7 @@ def test_routine_scheduler_post_history_and_targeted_poll(client, db, workspace,
     }]
 
     make_due(db, RoutineRecord, routine["id"], "next_fires_at")
-    asyncio.run(main._fire_due())
+    run_due_pass()
     with Session(db.get_bind()) as reader:
         row = reader.get(RoutineRecord, routine["id"])
         assert row.last_fired_at == first_stamp
@@ -533,6 +575,11 @@ def test_scheduler_observes_hosted_delivery_only_for_the_silent_watch(client, db
         room(db, workspace, name)
     db.add(CloudAgentConfig(workspace_id=workspace["id"], agent_name="agent-alpha", provider="openagents",
                             model="test", api_key=""))
+    db.add_all([
+        WorkspaceMember(workspace_id=workspace["id"], agent_name="other", agent_type="claude"),
+        Node(workspace_id=workspace["id"], node_key="target-device", token="target-device-token"),
+        Node(workspace_id=workspace["id"], node_key="other-device", token="other-device-token"),
+    ])
     db.commit()
     routine = saved(new_routine(client, workspace))
     timer = saved(new_timer(client, workspace))
@@ -541,7 +588,7 @@ def test_scheduler_observes_hosted_delivery_only_for_the_silent_watch(client, db
     make_due(db, TimerRecord, timer["id"], "fires_at")
     make_due(db, AgentWatch, watch["id"], "expires_at")
 
-    asyncio.run(main._fire_due())
+    run_due_pass()
     drain_workspace_executors()
 
     with Session(db.get_bind()) as reader:
@@ -551,11 +598,16 @@ def test_scheduler_observes_hosted_delivery_only_for_the_silent_watch(client, db
     timer_post, = committed_messages(db, workspace, "system:timer")
     assert timer_post.payload["content"] == "⏰ Timer fired (set by @agent-alpha): Inspect the queue"
     assert timer_post.metadata_["target_agents"] == ["agent-alpha"]
+    assert any(scope == agent_stream.wake_channel(workspace["id"]) and "system:timer" in data.get("m", [])
+               for scope, data in delivery.events)
+    for agent, token, expected in (("agent-alpha", "target-device-token", [timer_post.id]),
+                                   ("other", "other-device-token", [])):
+        inbox = poll_agent(client, workspace, agent, token)
+        assert [row["id"] for row in inbox if row["source"] == "system:timer"] == expected
     wake, = committed_messages(db, workspace, "system:watch")
     assert wake.metadata_["watch"] == {"ids": [watch["id"]], "kind": "expired",
                                         "subject_agent": None, "subject_thread": "work"}
     assert wake.payload["content"].startswith("⌛ Watch expired — no reply, error or task change from thread work")
     assert [entry["source"] for entry in delivery.invocations] == ["system:watch"]
-    assert delivery.targets == [("system:watch", "agent-alpha", 1)]
     assert not delivery.pushes
     assert [data["id"] for scope, data in delivery.events if scope == f"ws:{workspace['id']}:events"] == [wake.id]
