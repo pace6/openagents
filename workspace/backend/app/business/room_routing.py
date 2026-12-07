@@ -1,7 +1,6 @@
 """Decisions shared by the Workspace room routes."""
 
 import re
-from collections import defaultdict
 from collections.abc import Collection
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -11,6 +10,7 @@ from markdown_it import MarkdownIt
 from markdown_it.rules_block.state_block import StateBlock
 from markdown_it.rules_inline.backticks import backtick
 from markdown_it.rules_inline.state_inline import StateInline
+from markdown_it.token import Token
 
 from app.business.message_identity import human_sender_email
 
@@ -156,57 +156,88 @@ def _parse_footnote_body(state: StateBlock, start_line: int, end_line: int, sile
     return True
 
 
-_CODE_MARKDOWN = MarkdownIt("commonmark", {"html": False, "inline_definitions": True})
+_CODE_MARKDOWN = MarkdownIt("commonmark", {"html": False})
 _CODE_MARKDOWN.enable("table").enable("strikethrough")
 _CODE_MARKDOWN.inline.ruler.at("backticks", _locate_inline_code)
 _CODE_MARKDOWN.block.ruler.before("reference", "footnote_body", _parse_footnote_body,
                                 {"alt": ["paragraph", "reference"]})
 
 
-def _inline_without_code(content: str, spans: list[tuple[int, int]]) -> str:
-    chunks, end = [], 0
-    for start, stop in spans:
-        chunks.extend((content[end:start], " "))
-        end = stop
-    chunks.append(content[end:])
-    return "".join(chunks)
+def _blank_code(text: str) -> str:
+    return re.sub(r"[^\r\n]+", lambda line: " " * len(line[0]), text)
+
+
+def _table_source(line: str) -> tuple[str, list[int]]:
+    # Table cells share a row, and the tokenizer removes the escape before a pipe.
+    escapes = {match.start() for match in re.finditer(r"\\(?=\|)", line)}
+    columns = [i for i in range(len(line)) if i not in escapes]
+    return "".join(line[i] for i in columns), columns
+
+
+def _mask_inline_code(
+    token: Token, source: list[str], masked: list[list[str]], table_rows: dict[int, tuple[str, list[int], int]],
+    *, in_cell: bool,
+) -> None:
+    spans = iter(child.meta["source_span"] for child in token.children or () if child.type == "code_inline")
+    span = next(spans, None)
+    if span is None and not in_cell:
+        return
+
+    offset = 0
+    for row, line in enumerate(token.content.split("\n"), token.map[0]):
+        raw_line = source[row]
+        end = offset + len(line)
+        if in_cell:
+            if row not in table_rows:
+                cell_source, columns = _table_source(raw_line)
+                table_rows[row] = cell_source, columns, 0
+            cell_source, columns, cursor = table_rows[row]
+            column = cell_source.find(line, cursor)
+            if column >= 0:
+                table_rows[row] = cell_source, columns, column + len(line)
+        else:
+            # Container prefixes and virtual indentation are absent from the inline source.
+            stripped = line.lstrip(" \t")
+            offset = end - len(stripped)
+            columns = range(len(raw_line))
+            column = raw_line.rfind(stripped)
+
+        while column >= 0 and span is not None and span[0] < end:
+            start = max(span[0], offset)
+            stop = min(span[1], end)
+            if start < stop:
+                first = columns[column + start - offset]
+                last = columns[column + stop - offset - 1] + 1
+                masked[row][first:last] = " " * (last - first)
+            if span[1] > end:
+                break
+            span = next(spans, None)
+        offset = end + 1
 
 
 def mask_markdown_code(content: str) -> str:
     if not any(marker in content for marker in ("`", "~~~", "    ", "\t")):
         return content
 
-    # Table cells share a line range, so keep the other cells when masking code in one.
-    source = content.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    inline_blocks: dict[tuple[int, int], list[str]] = defaultdict(list)
-    replacements: dict[tuple[int, int], list[str]] = {}
-    for token in _CODE_MARKDOWN.parse(content):
+    # Match both kinds of code against the original text. Blanking one first can
+    # remove delimiters the other needs, including across Markdown blocks.
+    raw = content.replace("\r\n", "\n").replace("\r", "\n")
+    source = raw.replace("\x00", "\ufffd").split("\n")
+    legacy_masked = _LEGACY_CODE_SPANS.sub(lambda span: _blank_code(span[0]), content)
+    masked = [list(line) for line in legacy_masked.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    table_rows: dict[int, tuple[str, list[int], int]] = {}
+    tokens = _CODE_MARKDOWN.parse(raw)
+    for index, token in enumerate(tokens):
         if token.map is None:
             continue
         start, stop = token.map
-        lines = (start, stop)
         if token.type in ("fence", "code_block"):
-            replacements[lines] = [" "]
-        elif token.type == "definition":
-            # Definitions have no inline tokens. Keep v81's reading of their text outside code.
-            definition = "\n".join(source[start:stop])
-            masked = _LEGACY_CODE_SPANS.sub("", definition)
-            if masked != definition:
-                replacements[lines] = [masked]
+            for row in range(start, stop):
+                masked[row][:] = " " * len(source[row])
         elif token.type == "inline":
-            spans = [child.meta["source_span"] for child in token.children or () if child.type == "code_inline"]
-            inline_blocks[lines].append(_inline_without_code(token.content, spans) if spans else token.content)
-            if spans:
-                replacements[lines] = inline_blocks[lines]
-    if not replacements:
-        return content
-
-    prose, end = [], 0
-    for (start, stop), parts in sorted(replacements.items()):
-        prose.extend(source[end:start])
-        prose.append(" ".join(parts))
-        end = stop
-    return "\n".join(prose + source[end:])
+            in_cell = tokens[index - 1].type in ("th_open", "td_open")
+            _mask_inline_code(token, source, masked, table_rows, in_cell=in_cell)
+    return "\n".join("".join(line) for line in masked)
 
 
 def _known_agent_mentions(text: str, known_agents: list[str]) -> list[str]:

@@ -28,16 +28,36 @@ def test_double_backtick_code_alone_does_not_wake_the_named_bot(client, workspac
     assert message["metadata"]["target_agents"] == ["__no_response__"]
 
 
-@pytest.mark.parametrize(("title", "targets"), [
-    pytest.param("`@agent-beta`", ["__no_response__"], id="code"),
-    pytest.param("@agent-beta", ["agent-beta"], id="bare"),
+@pytest.mark.parametrize(("content", "targets"), [
+    pytest.param('Please review [the docs][doc].\n\n[doc]: https://example.test "`@agent-beta`"',
+                 ["__no_response__"], id="reference-title-code"),
+    pytest.param('Please review [the docs][doc].\n\n[doc]: https://example.test "@agent-beta"',
+                 ["agent-beta"], id="reference-title-bare"),
+    pytest.param('Please review [the docs](https://example.test "`@agent-beta`").',
+                 ["__no_response__"], id="inline-link-title"),
+    pytest.param('Please review ![`@agent-beta`](https://example.test/help.png).',
+                 ["__no_response__"], id="image-alt"),
+    pytest.param('Please review [A][a] and [B][b].\n\n'
+                 '[a]: https://example.test/a "`@agent-beta"\n\n'
+                 '[b]: https://example.test/b "example`"',
+                 ["__no_response__"], id="cross-reference-definitions"),
 ])
-def test_link_reference_title_keeps_v81_recipients(client, workspace, thread, ann, db, title, targets):
+def test_legacy_code_spans_keep_v81_recipients(client, workspace, thread, ann, db, content, targets):
     thread.response_mode = "passive"
     db.commit()
-    content = f'Please review [the docs][doc].\n\n[doc]: https://example.test "{title}"'
     message = post_room_message(client, workspace, thread, content, headers=ann)
     assert message["metadata"]["target_agents"] == targets
+
+
+@pytest.mark.parametrize("content", [
+    pytest.param("| ``@agent-beta\\|example`` | @agent-alpha |\n| --- | --- |", id="table-cell"),
+    pytest.param("> Explain ``this example\n> @agent-beta``\n\nPlease ask @agent-alpha", id="multiline-quote"),
+])
+def test_double_backtick_code_masks_only_its_span(client, workspace, thread, ann, db, content):
+    thread.response_mode = "passive"
+    db.commit()
+    message = post_room_message(client, workspace, thread, content, headers=ann)
+    assert message["metadata"]["target_agents"] == ["agent-alpha"]
 
 
 @pytest.mark.parametrize(("footnote", "targets"), [
