@@ -19,7 +19,7 @@ from app.business.conversations import (
 )
 from app.business.direct_messages import DeliveryConflict
 from app.infrastructure.direct_message_effects import DirectPostEffects
-from app.models import Channel as ChannelRecord, EventRecord, TimerRecord, Workspace
+from app.models import ApprovalRequest, Channel as ChannelRecord, EventRecord, PublicShare, TimerRecord, Workspace
 from app.services import read_state
 from app.services.event_store import (
     After, Agent, Before, BeforeTime, Channel, ChatKind, Cursor, DirectPair, EventMatch,
@@ -51,6 +51,8 @@ class ReadScope:
     reply_savepoint: SessionTransaction | None = None
     timer_rows: dict[str, TimerRecord] = field(default_factory=dict)
     scheduled_workspace: Workspace | None = None
+    public_link_rows: dict[str, PublicShare] = field(default_factory=dict)
+    public_approval_rows: dict[str, ApprovalRequest] = field(default_factory=dict)
 
 
 _scope_state: ContextVar[ReadScope] = ContextVar("conversation_read_scope")

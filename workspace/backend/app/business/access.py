@@ -1,6 +1,6 @@
 """Access facts that operations in other modules can ask for."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Protocol
 
 from app.business.conversations import Message
@@ -8,6 +8,23 @@ from app.business.conversations import Message
 
 class WorkspaceRef(Protocol):
     id: str
+
+
+@dataclass(frozen=True)
+class WorkspaceCollaboratorAccess:
+    email: str
+    role: str | None
+
+
+@dataclass(frozen=True)
+class WorkspaceAccessSnapshot:
+    id: str
+    status: str | None
+    password_hash: str | None = field(repr=False)
+    require_login: bool
+    legacy_machine_access: bool
+    creator_email: str | None
+    collaborators: tuple[WorkspaceCollaboratorAccess, ...]
 
 
 @dataclass(frozen=True)

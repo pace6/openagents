@@ -30,11 +30,12 @@ import re
 import uuid
 from contextvars import ContextVar
 from datetime import datetime, timezone
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from sqlalchemy import and_, event, func, or_, select, true
 from sqlalchemy.orm import Session
 
+from app.business.access import WorkspaceAccessSnapshot
 from app.business.room_lifecycle import can_manage_room
 from app.business.room_names import VISIBILITY_ALIASES as _VISIBILITY_ALIASES
 from app.business.room_names import normalize_visibility as normalize_visibility
@@ -199,7 +200,8 @@ class Principal:
         return f"Principal({self.kind}, {self.email or self.agent_name})"
 
 
-def is_machine_caller(workspace: Optional[Workspace], token: Optional[str], db: Optional[Session] = None) -> bool:
+def is_machine_caller(workspace: Workspace | WorkspaceAccessSnapshot | None, token: Optional[str],
+                      db: Optional[Session] = None) -> bool:
     """True when the caller presented a machine credential: the workspace
     token, or (when `db` is given) a per-device token of this workspace."""
     if not token:
@@ -228,8 +230,10 @@ def caller_email(db: Session, authorization: Optional[str]) -> Optional[str]:
     return _norm(user.email) if user else None
 
 
-def _load_workspace(db: Session, workspace: Union[Workspace, str, None]) -> Optional[Workspace]:
-    if workspace is None or isinstance(workspace, Workspace):
+def _load_workspace(
+    db: Session, workspace: Workspace | WorkspaceAccessSnapshot | str | None,
+) -> Workspace | WorkspaceAccessSnapshot | None:
+    if workspace is None or isinstance(workspace, (Workspace, WorkspaceAccessSnapshot)):
         return workspace
     return db.execute(select(Workspace).where(Workspace.id == str(workspace))).scalar_one_or_none()
 
@@ -294,7 +298,7 @@ def can_manage_thread_settings(db, principal, channel, *, people=None):
     return can_manage_room(email, owner, is_admin=principal.is_admin, people=people)
 
 
-def resolve_principal(db: Session, workspace: Union[Workspace, str, None], token: Optional[str],
+def resolve_principal(db: Session, workspace: Workspace | WorkspaceAccessSnapshot | str | None, token: Optional[str],
                       authorization: Optional[str], agent_name: Optional[str] = None) -> Principal:
     """A signed-in person is a person even when the client also sends the
     workspace token (the web app does). A machine credential with an agent
@@ -431,7 +435,7 @@ def workspace_human_roles(db: Session, workspace: Workspace) -> Dict[str, str]:
     return out
 
 
-def workspace_human_role(db: Session, workspace: Workspace, email: Optional[str]) -> Optional[str]:
+def workspace_human_role(db: Session, workspace: Workspace | WorkspaceAccessSnapshot, email: Optional[str]) -> Optional[str]:
     """One person's entry from workspace_human_roles, without loading everyone."""
     email = _norm(email)
     if not email:

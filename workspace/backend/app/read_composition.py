@@ -54,12 +54,15 @@ from app.business.watches import WatchFollowUp, WatchItem, WatchOperations
 from app.config import config
 from app.database import SessionLocal
 from app.infrastructure.approval_applicability import ModelApprovalApplicability
-from app.infrastructure.postgres.access import PostgresSharedEventAccess, PostgresWorkspaceAccess, PostgresWorkspaceRequestAccess
+from app.infrastructure.postgres.access import (
+    PostgresSharedEventAccess, PostgresWorkspaceAccess, PostgresWorkspaceRequestAccess, workspace_access_snapshot,
+)
 from app.infrastructure.direct_message_effects import DirectPostEffects
 from app.infrastructure.file_storage import StoredFileContent
 from app.infrastructure.postgres.agent_lifecycle import PostgresAgentLifecycle
 from app.infrastructure.postgres.approvals import (
     PostgresApprovalAccess, PostgresApprovalMessages, PostgresApprovalPolicies, PostgresApprovalSubjects, PostgresApprovals,
+    PostgresPublicArtifactApprovals,
 )
 from app.infrastructure.postgres.conversations import _effects as _effects
 from app.infrastructure.postgres.conversations import (
@@ -70,7 +73,7 @@ from app.infrastructure.postgres.direct_messages import PostgresDirectMessageCon
 from app.infrastructure.file_download import UrlFileDownloads
 from app.infrastructure.postgres.file_bridges import PostgresFileLinks, follow_room_folder
 from app.infrastructure.postgres.public_shares import (
-    PostgresPublicArtifacts, PostgresPublicLinks, PostgresPublicShareApprovals, PostgresPublicShareWork,
+    PostgresPublicArtifacts, PostgresPublicLinks, PostgresPublicShareWork,
     StoredPublicCopies, StoredPublicShareArchive, WorkspacePublicShareAddress,
 )
 from app.infrastructure.postgres.files import (
@@ -141,15 +144,19 @@ class ApprovalExpiryRunner:
 class ApprovalDecisionStaging:
     """Keep each special decision in the session and order of the Approval operation."""
 
-    def __init__(self, held_work, consent, public_shares: PublicShareDecisionStaging):
+    def __init__(self, held_work, consent, public_shares: PublicShareDecisionStaging,
+                 public_approvals: PostgresPublicArtifactApprovals):
         self._held_work = held_work
         self._consent = consent
         self._public_shares = public_shares
+        self._public_approvals = public_approvals
 
     def artifact(self, workspace: ApprovalWorkspace, approval: ApprovalRecord, actor: DecisionActor) -> None:
         db = _scope_state.get().store.db
         with db.no_autoflush:
-            self._public_shares.stage_public_share_decision(workspace, approval, actor)
+            self._public_shares.stage_public_share_decision(
+                workspace_access_snapshot(workspace), self._public_approvals.value(approval), actor,
+            )
 
     def consent(self, workspace: ApprovalWorkspace, approval: ApprovalRecord, actor: DecisionActor) -> None:
         self._consent.stage_consent_decision(workspace, approval, actor)
@@ -293,9 +300,10 @@ def bind_read_ports():
     approval_access = PostgresApprovalAccess()
     sharing_messages = PostgresSharingMessages(posts, direct, open_room_post_scope, schedule_parent_post)
     sharing_credentials = PostgresSharedEventAccess()
+    public_approvals = PostgresPublicArtifactApprovals(approvals)
     public_shares = PublicShareOperations(
         PostgresPublicShareWork(schedule_effects), PostgresPublicArtifacts(), public_links, StoredPublicCopies(),
-        PostgresPublicShareApprovals(), StoredPublicShareArchive(), WorkspacePublicShareAddress(),
+        public_approvals, StoredPublicShareArchive(), WorkspacePublicShareAddress(),
         sharing_messages, sharing_credentials, notification_staging,
     )
     bind_public_shares(public_shares, public_link_staging, open_read_scope)
@@ -308,7 +316,8 @@ def bind_read_ports():
     approval_operations = ApprovalOperations(
         work, approvals, PostgresApprovalPolicies(), approval_access, ModelApprovalApplicability(),
         PostgresApprovalSubjects(), approvals, PostgresApprovalMessages(posts, open_room_post_scope, schedule_parent_post),
-        notification_staging, ApprovalDecisionStaging(held_work, consent, public_shares), config.APPROVAL_TTL_HOURS,
+        notification_staging, ApprovalDecisionStaging(held_work, consent, public_shares, public_approvals),
+        config.APPROVAL_TTL_HOURS,
         workspace_access=workspace_access,
     )
     bind_approvals(approval_operations, open_read_scope)

@@ -1,6 +1,8 @@
 """Approval reads and writes on the session selected by the entry."""
 
 import logging
+from copy import deepcopy
+from dataclasses import fields
 from datetime import datetime, timezone
 
 from openagents.core.onm_events import Event
@@ -8,9 +10,9 @@ from openagents.core.onm_mods import EventRejected
 from sqlalchemy import func, select
 
 from app.access import resolve_current_user
-from app.business.approval_cards import STATUS_PENDING
+from app.business.approval_cards import STATUS_PENDING, serialize
 from app.business.approval_policy import RISKS, normalize_email
-from app.business.approvals import HeldApprovalKind
+from app.business.approvals import HeldApprovalKind, PublicArtifactApproval, SpecialApprovalKind
 from app.business.conversations import ApprovedTarget, Message
 from app.business.room_messages import RoomAddress, RoomMessageStaging, RoomPostMessage
 from app.infrastructure.postgres.access import PostgresSharedEventAccess
@@ -134,6 +136,14 @@ class PostgresApprovals:
             assignee_email=draft.assignee, status=STATUS_PENDING, policy_requirements=draft.requirements,
         ))
 
+    def create_public_artifact(self, workspace, draft):
+        return self._insert(ApprovalRequest(
+            workspace_id=workspace, channel_name=draft.room, requested_by=draft.agent,
+            kind=SpecialApprovalKind.PUBLIC_SHARE, action=draft.action, details=draft.details,
+            risk="medium", required_role="any", assignee_email=None, status=STATUS_PENDING,
+            policy_requirements=draft.requirements,
+        ))
+
     def _insert(self, row):
         db = _db()
         db.add(row)
@@ -146,6 +156,42 @@ class PostgresApprovals:
 
     def flush(self):
         _db().flush()
+
+
+class PostgresPublicArtifactApprovals:
+    def __init__(self, staging: PostgresApprovals):
+        self.staging = staging
+
+    def value(self, row):
+        _scope_state.get().public_approval_rows[row.id] = row
+        values = {field.name: getattr(row, field.name) for field in fields(PublicArtifactApproval)}
+        values["policy_requirements"] = deepcopy(values["policy_requirements"])
+        return PublicArtifactApproval(**values)
+
+    def pending(self, workspace, room, artifact_id):
+        row = _db().scalars(select(ApprovalRequest).where(
+            ApprovalRequest.workspace_id == workspace, ApprovalRequest.channel_name == room,
+            ApprovalRequest.kind == SpecialApprovalKind.PUBLIC_SHARE, ApprovalRequest.status == STATUS_PENDING,
+            ApprovalRequest.policy_requirements["share_artifact_id"].as_string() == artifact_id,
+        )).first()
+        return self.value(row) if row is not None else None
+
+    def stage_request(self, workspace, draft):
+        row = self.staging.create_public_artifact(workspace, draft)
+        return self.value(row)
+
+    def agent_owner(self, workspace, agent):
+        return agent_owner_email(_db(), workspace, agent)
+
+    def receipt(self, approval):
+        row = _scope_state.get().public_approval_rows[approval.id]
+        return serialize(row, owner_email=self.agent_owner(row.workspace_id, row.requested_by))
+
+    def stage_change(self, approval, change):
+        self.staging.update(_scope_state.get().public_approval_rows[approval.id], change)
+
+    def flush(self):
+        self.staging.flush()
 
 
 class PostgresApprovalPolicies:

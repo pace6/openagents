@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import delete, event, select, text, update
 from sqlalchemy.orm import Session
 
+from app import storage
 from app.database import SessionLocal
 from app.models import (
     ApprovalRequest, Channel, ChannelAgentSharing, ChannelHumanMember, ChannelMember, DeviceToken, EventRecord, FileRecord, Issue, IssueThread,
@@ -140,18 +141,23 @@ def snapshot_gate(monkeypatch):
     entered, release, completed = Event(), Event(), Event()
     store = get_file_store()
     save = store.save
+    saved_keys = []
 
     def gated_save(workspace_id, folder, filename, data):
         if folder.startswith("public-shares/") and not entered.is_set():
             entered.set()
             assert release.wait(8), "Test did not release the first snapshot write"
             key = save(workspace_id, folder, filename, data)
+            saved_keys.append(key)
             completed.set()
             return key
-        return save(workspace_id, folder, filename, data)
+        key = save(workspace_id, folder, filename, data)
+        if folder.startswith("public-shares/"):
+            saved_keys.append(key)
+        return key
 
     monkeypatch.setattr(store, "save", gated_save)
-    return entered, release, completed
+    return entered, release, completed, saved_keys
 
 
 @pytest.mark.parametrize("first", ["direct", "approve"])
@@ -159,7 +165,7 @@ def test_replacing_expired_link_preserves_both_write_orders_and_the_competing_re
     integration_app, client, pg, workspace, expired_artifact, snapshot_gate, first,
 ):
     owner, file_id, old_token, approval_id = expired_artifact
-    entered, release, completed = snapshot_gate
+    entered, release, completed, saved_keys = snapshot_gate
     observed = []
     publisher = None
 
@@ -230,6 +236,7 @@ def test_replacing_expired_link_preserves_both_write_orders_and_the_competing_re
             PublicShare.resource_id == file_id, PublicShare.revoked_at.is_(None)))
         assert retired.revoked_at is not None
         assert new_link.token != old_token
+        winning_key = new_link.storage_key
         token = new_link.token
         approval = reader.get(ApprovalRequest, approval_id)
         if first == "direct":
@@ -244,13 +251,74 @@ def test_replacing_expired_link_preserves_both_write_orders_and_the_competing_re
             assert approval.status == "approved"
             assert new_link.approval_id == approval_id
     assert client.get(f"/v1/public/shares/{token}/content").content == b"report"
+    assert len(set(saved_keys)) == 2 and winning_key in saved_keys
+    (losing_key,) = set(saved_keys) - {winning_key}
+    if first == "direct":
+        assert get_file_store().read(losing_key) == b"report"
+    else:
+        with pytest.raises(FileNotFoundError):
+            get_file_store().read(losing_key)
+
+
+@pytest.mark.parametrize("first", ["direct", "approve"])
+def test_cold_markdown_store_initializes_before_the_public_link_is_locked(
+    client, pg, workspace, sign_in, monkeypatch, first,
+):
+    owner = sign_in(workspace, "knowledge-owner")
+    markdown = "# Release notes\n\nReady."
+    entry = saved(client.post("/v1/knowledge", headers=owner, json={
+        "network": workspace["id"], "title": "Release notes", "content": markdown,
+    }))
+    query = {"network": workspace["id"], "kind": "knowledge", "id": entry["id"]}
+
+    def publish():
+        return client.post("/v1/public-shares", headers=owner, json=query)
+
+    old_token = saved(publish())["link"]["token"]
+    with Session(pg) as writer:
+        link = writer.scalar(select(PublicShare).where(PublicShare.token == old_token))
+        link.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+        writer.commit()
+    approval_id = saved(ask_public(client, workspace, entry["id"], headers=owner, kind="knowledge"))["id"]
+
+    store = get_file_store()
+    entered, release = Event(), Event()
+
+    def cold_store(*args, **kwargs):
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(10), "Test did not release object-store initialization"
+        return store
+
+    monkeypatch.setattr(storage, "_store", None)
+    monkeypatch.setattr(storage, "LocalFileStore", cold_store)
+    first_request = publish if first == "direct" else lambda: decide(client, workspace, approval_id, owner)
+    with ThreadPoolExecutor(max_workers=2) as worker:
+        waiting = worker.submit(first_request)
+        try:
+            assert entered.wait(5), "First publication did not initialize the store"
+            second = worker.submit(publish)
+            token = saved(second.result(timeout=5))["link"]["token"]
+            assert token != old_token
+            with Session(pg) as reader:
+                link = reader.scalar(select(PublicShare).where(PublicShare.token == token))
+                assert link.revoked_at is None
+                assert reader.get(ApprovalRequest, approval_id).status == "pending"
+        finally:
+            release.set()
+        response = saved(waiting.result(timeout=5))
+    if first == "direct":
+        assert response["link"]["token"] == token
+    else:
+        assert response["status"] == "approved"
+    assert client.get(f"/v1/public/shares/{token}/content").text == markdown
 
 
 def test_second_decision_waits_on_the_approval_row_until_the_first_commits(
     client, pg, workspace, expired_artifact, snapshot_gate,
 ):
     owner, _, _, approval_id = expired_artifact
-    entered, release, _completed = snapshot_gate
+    entered, release, _completed, _saved_keys = snapshot_gate
     lock_owner = []
 
     def observe(conn, _cursor, statement, _params, _context, _many):
@@ -1045,7 +1113,22 @@ def test_knowledge_link_approval_and_delete_keep_the_parent_commit(
         assert reader.scalar(select(PublicShare).where(PublicShare.token == token)).revoked_at is None
     assert client.get(content).text == report
 
-    assert saved(client.delete(path, headers=owner))["status"] == "deleted"
+    commits = []
+
+    def observe_commit(session):
+        if session.get_bind() is pg:
+            with pg.connect() as reader:
+                status = reader.scalar(select(KnowledgeEntry.status).where(KnowledgeEntry.id == entry["id"]))
+                revoked = reader.scalar(select(PublicShare.revoked_at).where(PublicShare.token == token))
+                commits.append((status, revoked is not None))
+
+    event.listen(Session, "before_commit", observe_commit)
+    try:
+        assert saved(client.delete(path, headers=owner))["status"] == "deleted"
+    finally:
+        event.remove(Session, "before_commit", observe_commit)
+    assert commits[0] == ("active", False)
+    assert all(phase in {("active", False), ("deleted", True)} for phase in commits)
     with Session(pg) as reader:
         assert reader.get(KnowledgeEntry, entry["id"]).status == "deleted"
         assert reader.scalar(select(PublicShare).where(PublicShare.token == token)).revoked_at is not None

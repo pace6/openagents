@@ -2,9 +2,19 @@
 
 from dataclasses import replace
 from app.access import approval_decision_actor, verify_workspace_access
-from app.business.access import DecisionActor, ScopedMessageCredential, SharedMessageCredential
+from app.business.access import (
+    DecisionActor, ScopedMessageCredential, SharedMessageCredential, WorkspaceAccessSnapshot, WorkspaceCollaboratorAccess,
+)
 from app.infrastructure.postgres.conversations import _scope_state
 from app.services.room_agent_event_access import scoped_node
+
+
+def workspace_access_snapshot(workspace):
+    return WorkspaceAccessSnapshot(
+        str(workspace.id), workspace.status, workspace.password_hash, workspace.require_login,
+        workspace.legacy_machine_access, workspace.creator_email,
+        tuple(WorkspaceCollaboratorAccess(entry.email, entry.role) for entry in (workspace.collaborators or ())),
+    )
 
 
 class PostgresWorkspaceRequestAccess:

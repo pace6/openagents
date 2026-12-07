@@ -1,5 +1,6 @@
-"""Artifact, approval and public-link persistence in the operation's session."""
+"""Artifact and public-link persistence in the operation's session."""
 
+from copy import deepcopy
 from datetime import datetime, timezone
 import logging
 import mimetypes
@@ -10,13 +11,14 @@ from urllib.parse import quote
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
-from app.business.approval_cards import STATUS_PENDING, serialize
 from app.business.approval_policy import normalize_email
-from app.business.public_shares import ArtifactUnreadable, PublicLinkCollision, REQUEST_KIND, SnapshotKeys
+from app.business.public_shares import (
+    ArtifactUnreadable, FileArtifact, KnowledgeArtifact, PublicLink, PublicLinkCollision, PublicLinkIdentity, SnapshotKeys,
+)
 from app.config import config
-from app.infrastructure.postgres.approvals import agent_owner_email
+from app.infrastructure.postgres.access import workspace_access_snapshot
 from app.infrastructure.postgres.conversations import PostgresUnitOfWork, _scope_state
-from app.models import ApprovalRequest, Channel, FileRecord, KnowledgeEntry, PublicShare, Workspace, WorkspaceMember
+from app.models import Channel, FileRecord, KnowledgeEntry, PublicShare, Workspace, WorkspaceMember
 from app.services.access_model import (
     Principal, can_manage, can_read_file, can_read_knowledge, resource_for_file, resource_for_knowledge,
     workspace_human_role,
@@ -51,30 +53,35 @@ class PostgresArtifactActor:
         self.agent_name = principal.agent_name
 
     def may_read(self, located):
-        read = can_read_file if located.kind == "file" else can_read_knowledge
-        return read(_db(), located.workspace_id, self.principal, located.row)
+        read = can_read_file if isinstance(located.artifact, FileArtifact) else can_read_knowledge
+        return read(_db(), located.workspace_id, self.principal, located.artifact)
 
     def may_manage(self, located):
-        resource = resource_for_file(located.row) if located.kind == "file" else resource_for_knowledge(located.row)
+        resource = (resource_for_file(located.artifact) if isinstance(located.artifact, FileArtifact)
+                    else resource_for_knowledge(located.artifact))
         return can_manage(_db(), self.principal, resource, located.workspace_id)
 
 
 class PostgresPublicArtifacts:
     def workspace_by_network(self, network):
-        return resolve_workspace(_db(), network)
+        row = resolve_workspace(_db(), network)
+        return workspace_access_snapshot(row) if row is not None else None
 
     def workspace(self, key):
-        return _db().get(Workspace, key)
+        row = _db().get(Workspace, key)
+        return workspace_access_snapshot(row) if row is not None else None
 
-    def artifact(self, key, kind):
-        if kind == "file":
-            return _db().get(FileRecord, key)
-        if kind == "knowledge":
-            return _db().get(KnowledgeEntry, key)
-        return None
+    def file(self, key):
+        row = _db().get(FileRecord, key)
+        if row is not None:
+            return FileArtifact(row.id, str(row.workspace_id), row.status, row.filename, row.content_type, row.size,
+                                row.storage_key, row.visibility, row.owner, row.uploaded_by, row.channel_name)
 
-    def image(self, key):
-        return _db().get(FileRecord, key)
+    def knowledge(self, key):
+        row = _db().get(KnowledgeEntry, key)
+        if row is not None:
+            return KnowledgeArtifact(row.id, str(row.workspace_id), row.status, row.title, row.slug, row.visibility,
+                                     row.owner, row.created_by)
 
     def room_exists(self, workspace, room):
         return _db().execute(select(Channel).where(
@@ -100,39 +107,54 @@ class PostgresPublicArtifacts:
 
 
 class PostgresPublicLinks:
+    @staticmethod
+    def _value(row):
+        _scope_state.get().public_link_rows[row.id] = row
+        return PublicLink(row.id, str(row.workspace_id), row.resource_kind, row.resource_id, row.token, row.created_by,
+                          row.title, row.content_type, row.size, row.storage_key, deepcopy(row.assets), row.entrypoint,
+                          row.expires_at, row.created_at, row.snapshot_at, row.revoked_at)
+
     def current(self, kind, key):
-        return _db().scalars(select(PublicShare).where(
+        row = _db().scalars(select(PublicShare).where(
             PublicShare.resource_kind == kind, PublicShare.resource_id == str(key), PublicShare.revoked_at.is_(None),
         ).order_by(PublicShare.created_at.desc())).first()
+        return self._value(row) if row is not None else None
 
     def by_token(self, token):
-        return _db().execute(select(PublicShare).where(PublicShare.token == token)).scalar_one_or_none()
+        row = _db().execute(select(PublicShare).where(PublicShare.token == token)).scalar_one_or_none()
+        return self._value(row) if row is not None else None
 
     def new(self, located):
-        return PublicShare(id=str(uuid.uuid4()), workspace_id=located.workspace_id,
-                           resource_kind=located.kind, resource_id=str(located.row.id), token=secrets.token_urlsafe(24))
+        return PublicLinkIdentity(str(uuid.uuid4()), located.workspace_id, located.kind, located.artifact.id,
+                                  secrets.token_urlsafe(24))
 
     def lock_retiring(self, link):
         _db().execute(select(PublicShare.id).where(PublicShare.id == link.id).with_for_update(key_share=True)).scalar_one()
 
     def retire(self, link, stamp):
-        link.revoked_at = stamp
+        _scope_state.get().public_link_rows[link.id].revoked_at = stamp
         _db().flush()
 
-    def stage_snapshot(self, link, snapshot, keys, *, fresh, creator, expiry, stamp, approval):
-        link.storage_key = keys.content
-        link.assets = keys.assets
-        link.title = snapshot.title
-        link.content_type = snapshot.content_type
-        link.size = len(snapshot.data)
-        link.snapshot_at = stamp
-        link.entrypoint = snapshot.entrypoint
-        link.created_by = creator
-        link.expires_at = expiry
+    def stage_snapshot(self, link, snapshot, keys, *, creator, expiry, stamp, approval):
+        existing = isinstance(link, PublicLink)
+        row = (_scope_state.get().public_link_rows[link.id] if existing else PublicShare(
+            id=link.id, workspace_id=link.workspace_id, resource_kind=link.resource_kind,
+            resource_id=link.resource_id, token=link.token,
+        ))
+        row.storage_key = keys.content
+        row.assets = keys.assets
+        row.title = snapshot.title
+        row.content_type = snapshot.content_type
+        row.size = len(snapshot.data)
+        row.snapshot_at = stamp
+        row.entrypoint = snapshot.entrypoint
+        row.created_by = creator
+        row.expires_at = expiry
         if approval:
-            link.approval_id = approval
-        if fresh:
-            _db().add(link)
+            row.approval_id = approval
+        if not existing:
+            _db().add(row)
+        return self._value(row)
 
     def flush_approval(self):
         db = _db()
@@ -143,7 +165,9 @@ class PostgresPublicLinks:
             raise PublicLinkCollision from exc
 
     def refresh(self, link):
-        _db().refresh(link)
+        row = _scope_state.get().public_link_rows[link.id]
+        _db().refresh(row)
+        return self._value(row)
 
     def revoke(self, kind, keys, when):
         ids = [str(key) for key in keys if key]
@@ -166,22 +190,31 @@ class PostgresPublicLinks:
                 link.revoked_at = datetime.now(timezone.utc)
 
 
-class StoredPublicCopies:
-    def read_artifact(self, located):
-        if located.kind == "knowledge":
-            return read_knowledge_body(_db(), located.row.id).encode("utf-8")
-        store = get_file_store()
-        try:
-            return store.read(located.row.storage_key)
-        except Exception as exc:
-            logger.warning("Public share: could not read %s", located.row.storage_key, exc_info=True)
-            raise ArtifactUnreadable("The file's data could not be read") from exc
+class StoredPublicImages:
+    def __init__(self, store):
+        self.store = store
 
     def read_image(self, image):
         try:
-            return get_file_store().read(image.storage_key)
+            return self.store.read(image.storage_key)
         except Exception:
             return None
+
+
+class StoredPublicCopies:
+    def read_artifact(self, located):
+        artifact = located.artifact
+        if isinstance(artifact, KnowledgeArtifact):
+            return read_knowledge_body(_db(), artifact.id).encode("utf-8")
+        store = get_file_store()
+        try:
+            return store.read(artifact.storage_key)
+        except Exception as exc:
+            logger.warning("Public share: could not read %s", artifact.storage_key, exc_info=True)
+            raise ArtifactUnreadable("The file's data could not be read") from exc
+
+    def prepare_images(self):
+        return StoredPublicImages(get_file_store())
 
     def read_snapshot(self, key):
         try:
@@ -209,40 +242,6 @@ class StoredPublicCopies:
                 store.delete(key)
             except Exception:
                 logger.warning("Public share: could not delete %s", key, exc_info=True)
-
-
-class PostgresPublicShareApprovals:
-    def pending(self, located, room):
-        return _db().scalars(select(ApprovalRequest).where(
-            ApprovalRequest.workspace_id == located.workspace_id, ApprovalRequest.channel_name == room,
-            ApprovalRequest.kind == REQUEST_KIND, ApprovalRequest.status == STATUS_PENDING,
-            ApprovalRequest.policy_requirements["share_artifact_id"].as_string() == str(located.row.id),
-        )).first()
-
-    def create(self, workspace, draft):
-        db = _db()
-        request = ApprovalRequest(workspace_id=workspace, channel_name=draft.room, requested_by=draft.agent,
-                                  kind=REQUEST_KIND, action=draft.action, details=draft.details,
-                                  risk="medium", required_role="any", assignee_email=None, status=STATUS_PENDING,
-                                  policy_requirements=draft.requirements)
-        db.add(request)
-        db.flush()
-        return request
-
-    def agent_owner(self, workspace, agent):
-        return agent_owner_email(_db(), workspace, agent)
-
-    def receipt(self, approval):
-        return serialize(approval, owner_email=self.agent_owner(approval.workspace_id, approval.requested_by))
-
-    def save_receipt(self, approval, event, *, decision):
-        if decision:
-            approval.resolution_event_id = event
-        else:
-            approval.request_event_id = event
-
-    def flush(self):
-        _db().flush()
 
 
 class StoredPublicShareArchive:

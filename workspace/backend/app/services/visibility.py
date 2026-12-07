@@ -17,11 +17,12 @@ keeps the M1 names and signatures so routers written against it keep working:
 
 from __future__ import annotations
 
-from typing import Optional, Set, Union
+from typing import Optional, Set
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.business.access import WorkspaceAccessSnapshot
 from app.models import Channel, Workspace
 from app.services import access_model as _am
 from app.services.access_model import (  # noqa: F401  (re-exported)
@@ -59,7 +60,7 @@ class Viewer(Principal):
         super().__init__("machine" if machine else "human", email=email, **kw)
 
 
-def resolve_viewer(db: Session, workspace: Union[Workspace, str, None], token: Optional[str],
+def resolve_viewer(db: Session, workspace: Workspace | WorkspaceAccessSnapshot | str | None, token: Optional[str],
                    authorization: Optional[str], agent_name: Optional[str] = None) -> Principal:
     """A signed-in person is a person even when the client also sends the
     workspace token (the web app does). Token-only callers are machines —

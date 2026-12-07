@@ -200,6 +200,48 @@ class ApprovalStaging(HeldApprovalStaging, Protocol):
     def flush(self) -> None: ...
 
 
+@dataclass(frozen=True)
+class PublicArtifactApprovalDraft:
+    room: str
+    agent: str
+    action: str
+    details: str
+    requirements: dict
+
+
+@dataclass(frozen=True)
+class PublicArtifactApproval:
+    id: str
+    workspace_id: str
+    channel_name: str
+    requested_by: str
+    kind: str
+    action: str
+    details: str | None
+    risk: str | None
+    required_role: str
+    assignee_email: str | None
+    policy_requirements: dict | None
+    status: str
+    resolved_by: str | None
+    resolved_by_role: str | None
+    note: str | None
+    resolution_event_id: str | None
+    request_event_id: str | None
+    created_at: datetime | None
+    resolved_at: datetime | None
+    expires_at: datetime | None
+
+
+class PublicArtifactApprovalStaging(Protocol):
+    def pending(self, workspace: str, room: str, artifact_id: str) -> PublicArtifactApproval | None: ...
+    def stage_request(self, workspace: str, draft: PublicArtifactApprovalDraft) -> PublicArtifactApproval: ...
+    def agent_owner(self, workspace: str, agent: str) -> str | None: ...
+    def receipt(self, approval: PublicArtifactApproval) -> dict: ...
+    def stage_change(self, approval: PublicArtifactApproval, change: ApprovalWrite) -> None: ...
+    def flush(self) -> None: ...
+
+
 def held_approval_draft(room, reviewer, details, trigger_id, snapshot) -> HeldApprovalDraft:
     kind = HeldApprovalKind(reviewer.kind)
     return HeldApprovalDraft(room, reviewer.agent_name, kind,

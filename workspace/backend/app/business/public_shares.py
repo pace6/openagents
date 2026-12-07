@@ -1,16 +1,16 @@
 """Public links to saved copies of individual workspace artifacts."""
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import hashlib
 import re
-from typing import Literal, Protocol, cast
+from typing import ClassVar, Literal, Protocol
 
-from app.business.access import DecisionActor, SharedEventAccess
+from app.business.access import DecisionActor, SharedEventAccess, WorkspaceAccessSnapshot
 from app.business.approval_cards import STATUS_APPROVED, request_text, resolution_text, serialize
 from app.business.approval_policy import normalize_email
-from app.business.approvals import ApprovalRecord, ApprovalWorkspace
+from app.business.approvals import PublicArtifactApproval, PublicArtifactApprovalDraft, PublicArtifactApprovalStaging
 from app.business.conversations import UnitOfWork
 from app.business.notifications import NotificationDraft, NotificationStaging
 from app.business.sharing import ApprovalPostDraft, SharingDecisionRefused, SharingMessages, stage_sharing_message
@@ -18,7 +18,6 @@ from app.business.sharing import ApprovalPostDraft, SharingDecisionRefused, Shar
 
 ArtifactKind = Literal["file", "knowledge"]
 KINDS = ("file", "knowledge")
-REQUEST_KIND = "public_share_request"
 WEB_PROJECT_TYPE = "application/vnd.openagents.web-project+zip"
 LIVE_PREVIEW_TYPE = "application/vnd.openagents.live-preview+json"
 ASSET_SCHEME = "oa-share-asset:"
@@ -48,26 +47,36 @@ class PublicLinkCollision(RuntimeError):
     pass
 
 
-class PublicWorkspace(ApprovalWorkspace, Protocol):
-    status: str
-
-
-class Artifact(Protocol):
+@dataclass(frozen=True)
+class FileArtifact:
+    kind: ClassVar[Literal["file"]] = "file"
     id: str
     workspace_id: str
-    status: str
-
-
-class FileArtifact(Artifact, Protocol):
+    status: str | None
     filename: str | None
     content_type: str | None
     size: int | None
     storage_key: str
+    visibility: str | None
+    owner: str | None
+    uploaded_by: str | None
+    channel_name: str | None
 
 
-class KnowledgeArtifact(Artifact, Protocol):
+@dataclass(frozen=True)
+class KnowledgeArtifact:
+    kind: ClassVar[Literal["knowledge"]] = "knowledge"
+    id: str
+    workspace_id: str
+    status: str | None
     title: str | None
     slug: str | None
+    visibility: str | None
+    owner: str | None
+    created_by: str | None
+
+
+Artifact = FileArtifact | KnowledgeArtifact
 
 
 class ArtifactActor(Protocol):
@@ -82,13 +91,16 @@ class ArtifactActor(Protocol):
 
 @dataclass(frozen=True)
 class LocatedArtifact:
-    workspace: PublicWorkspace
-    kind: ArtifactKind
-    row: Artifact
+    workspace: WorkspaceAccessSnapshot
+    artifact: Artifact
+
+    @property
+    def kind(self) -> ArtifactKind:
+        return self.artifact.kind
 
     @property
     def workspace_id(self) -> str:
-        return str(self.workspace.id)
+        return self.workspace.id
 
 
 @dataclass(frozen=True)
@@ -98,15 +110,6 @@ class PublicShareRequest:
     expires_at: datetime | None
     reason: str | None
     requester_email: str | None
-
-
-@dataclass(frozen=True)
-class LinkRequestDraft:
-    room: str
-    agent: str
-    action: str
-    details: str
-    requirements: dict
 
 
 @dataclass(frozen=True)
@@ -134,12 +137,17 @@ class SnapshotKeys:
         return [self.content, *(asset["storage_key"] for asset in self.assets or ())]
 
 
-class PublicLink(Protocol):
+@dataclass(frozen=True)
+class PublicLinkIdentity:
     id: str
     workspace_id: str
     resource_kind: ArtifactKind
     resource_id: str
     token: str
+
+
+@dataclass(frozen=True)
+class PublicLink(PublicLinkIdentity):
     created_by: str | None
     title: str
     content_type: str | None
@@ -154,45 +162,40 @@ class PublicLink(Protocol):
 
 
 class PublicArtifacts(Protocol):
-    def workspace_by_network(self, network: str) -> PublicWorkspace | None: ...
-    def workspace(self, key: str) -> PublicWorkspace | None: ...
-    def artifact(self, key: str, kind: str) -> Artifact | None: ...
-    def image(self, key: str) -> FileArtifact | None: ...
+    def workspace_by_network(self, network: str) -> WorkspaceAccessSnapshot | None: ...
+    def workspace(self, key: str) -> WorkspaceAccessSnapshot | None: ...
+    def file(self, key: str) -> FileArtifact | None: ...
+    def knowledge(self, key: str) -> KnowledgeArtifact | None: ...
     def room_exists(self, workspace: str, room: str) -> bool: ...
     def caller(self) -> ArtifactActor: ...
-    def member(self, workspace: PublicWorkspace, email: str) -> ArtifactActor | None: ...
+    def member(self, workspace: WorkspaceAccessSnapshot, email: str) -> ArtifactActor | None: ...
     def agent(self, workspace: str, agent: str) -> ArtifactActor: ...
 
 
 class PublicLinks(Protocol):
     def current(self, kind: ArtifactKind, key: str) -> PublicLink | None: ...
     def by_token(self, token: str) -> PublicLink | None: ...
-    def new(self, located: LocatedArtifact) -> PublicLink: ...
+    def new(self, located: LocatedArtifact) -> PublicLinkIdentity: ...
     def lock_retiring(self, link: PublicLink) -> None: ...
     def retire(self, link: PublicLink, stamp: datetime) -> None: ...
-    def stage_snapshot(self, link: PublicLink, snapshot: ShareSnapshot, keys: SnapshotKeys, *, fresh: bool,
-                       creator: str, expiry: datetime | None, stamp: datetime, approval: str | None) -> None: ...
+    def stage_snapshot(self, link: PublicLinkIdentity, snapshot: ShareSnapshot, keys: SnapshotKeys, *,
+                       creator: str, expiry: datetime | None, stamp: datetime, approval: str | None) -> PublicLink: ...
     def flush_approval(self) -> None: ...
-    def refresh(self, link: PublicLink) -> None: ...
+    def refresh(self, link: PublicLink) -> PublicLink: ...
     def revoke(self, kind: ArtifactKind, keys: Iterable[str], when: datetime) -> None: ...
     def relocate_files(self, old_keys: Iterable[str], new_key: str) -> None: ...
 
 
+class PublicImageCopies(Protocol):
+    def read_image(self, image: FileArtifact) -> bytes | None: ...
+
+
 class PublicCopies(Protocol):
     def read_artifact(self, located: LocatedArtifact) -> bytes: ...
-    def read_image(self, image: FileArtifact) -> bytes | None: ...
+    def prepare_images(self) -> PublicImageCopies: ...
     def read_snapshot(self, key: str) -> bytes | None: ...
-    def write_snapshot(self, link: PublicLink, snapshot: ShareSnapshot) -> SnapshotKeys: ...
+    def write_snapshot(self, link: PublicLinkIdentity, snapshot: ShareSnapshot) -> SnapshotKeys: ...
     def delete_objects(self, keys: Iterable[str]) -> None: ...
-
-
-class PublicShareApprovals(Protocol):
-    def pending(self, located: LocatedArtifact, room: str) -> ApprovalRecord | None: ...
-    def create(self, workspace: str, draft: LinkRequestDraft) -> ApprovalRecord: ...
-    def agent_owner(self, workspace: str, agent: str) -> str | None: ...
-    def receipt(self, approval: ApprovalRecord) -> dict: ...
-    def save_receipt(self, approval: ApprovalRecord, event: str, *, decision: bool) -> None: ...
-    def flush(self) -> None: ...
 
 
 class PublicShareAddress(Protocol):
@@ -267,7 +270,7 @@ class PublicLinkStaging(Protocol):
 
 
 class PublicShareDecisionStaging(Protocol):
-    def stage_public_share_decision(self, workspace: ApprovalWorkspace, request: ApprovalRecord,
+    def stage_public_share_decision(self, workspace: WorkspaceAccessSnapshot, request: PublicArtifactApproval,
                                     actor: DecisionActor) -> None: ...
 
 
@@ -295,10 +298,10 @@ def basename(name: str | None) -> str:
 
 
 def artifact_title(located: LocatedArtifact) -> str:
-    if located.kind == "file":
-        return basename(cast(FileArtifact, located.row).filename)
-    entry = cast(KnowledgeArtifact, located.row)
-    return entry.title or entry.slug or "Document"
+    artifact = located.artifact
+    if isinstance(artifact, FileArtifact):
+        return basename(artifact.filename)
+    return artifact.title or artifact.slug or "Document"
 
 
 def is_markdown(content_type: str | None, name: str | None) -> bool:
@@ -336,7 +339,7 @@ def display_kind(link: PublicLink) -> str:
 
 class PublicShareOperations:
     def __init__(self, work: UnitOfWork, artifacts: PublicArtifacts, links: PublicLinks, copies: PublicCopies,
-                 approvals: PublicShareApprovals, archive: PublicShareArchive, address: PublicShareAddress,
+                 approvals: PublicArtifactApprovalStaging, archive: PublicShareArchive, address: PublicShareAddress,
                  messages: SharingMessages, credentials: SharedEventAccess, notifications: NotificationStaging):
         self.work = work
         self.artifacts = artifacts
@@ -350,16 +353,21 @@ class PublicShareOperations:
         self.notifications = notifications
 
     def _artifact(self, workspace, kind, key):
-        artifact = self.artifacts.artifact(key, kind)
-        if artifact is None or artifact.status != "active" or str(artifact.workspace_id) != str(workspace.id):
+        if kind == "file":
+            artifact = self.artifacts.file(key)
+        elif kind == "knowledge":
+            artifact = self.artifacts.knowledge(key)
+        else:
             return None
-        return LocatedArtifact(workspace, kind, artifact)
+        if artifact is None or artifact.status != "active" or artifact.workspace_id != workspace.id:
+            return None
+        return LocatedArtifact(workspace, artifact)
 
     def locate(self, network, kind, key):
         if kind not in KINDS:
             raise PublicShareRefused(400, "kind must be file or knowledge")
         workspace = self.artifacts.workspace_by_network(network)
-        located = self._artifact(workspace, cast(ArtifactKind, kind), key) if workspace and workspace.status != "deleted" else None
+        located = self._artifact(workspace, kind, key) if workspace and workspace.status != "deleted" else None
         if located is None:
             raise PublicShareRefused(404, "Not found")
         return located
@@ -401,7 +409,7 @@ class PublicShareOperations:
         actor = self.artifacts.caller()
         self._require_read(located, actor)
         manage = self._person(actor) and actor.may_manage(located)
-        link = self.links.current(located.kind, located.row.id)
+        link = self.links.current(located.kind, located.artifact.id)
         return self._share_receipt(link if self._usable(located, link) else None, manage)
 
     def _commit(self):
@@ -437,7 +445,7 @@ class PublicShareOperations:
         except ArtifactUnreadable as exc:
             raise PublicShareRefused(404, str(exc)) from exc
 
-        link = self.links.current(located.kind, located.row.id)
+        link = self.links.current(located.kind, located.artifact.id)
         retiring = None
         if link is not None and not self._usable(located, link):
             revoked_at = now()
@@ -447,16 +455,14 @@ class PublicShareOperations:
                 self.links.lock_retiring(link)
                 retiring = link, revoked_at
             link = None
-        fresh = link is None
-        if fresh:
-            link = self.links.new(located)
-        old_keys = SnapshotKeys(link.storage_key, link.assets).all() if link.storage_key else []
-        keys = self.copies.write_snapshot(link, snapshot)
+        target = link if link is not None else self.links.new(located)
+        old_keys = SnapshotKeys(link.storage_key, link.assets).all() if link and link.storage_key else []
+        keys = self.copies.write_snapshot(target, snapshot)
         stamp = now()
         if retiring is not None:
             self.links.retire(*retiring)
-        self.links.stage_snapshot(link, snapshot, keys, fresh=fresh, creator=f"human:{creator.email}",
-                                  expiry=expiry, stamp=stamp, approval=approval)
+        link = self.links.stage_snapshot(target, snapshot, keys, creator=f"human:{creator.email}",
+                                         expiry=expiry, stamp=stamp, approval=approval)
         try:
             if approval is None:
                 self._commit()
@@ -465,13 +471,13 @@ class PublicShareOperations:
         except PublicLinkCollision:
             if approval is None:
                 self.work.rollback()
-                self.copies.delete_objects(SnapshotKeys(link.storage_key, link.assets).all())
-            winner = self.links.current(located.kind, located.row.id)
+                self.copies.delete_objects(keys.all())
+            winner = self.links.current(located.kind, located.artifact.id)
             if winner is None:
                 raise PublicShareRefused(500, "Couldn't create the public link")
             return winner
         if approval is None:
-            self.links.refresh(link)
+            link = self.links.refresh(link)
             self.copies.delete_objects(old_keys)
         return link
 
@@ -479,14 +485,16 @@ class PublicShareOperations:
         return hashlib.sha256(self.copies.read_artifact(located)).hexdigest()
 
     def _prepare_snapshot(self, located, creator, agent):
-        content_type = cast(FileArtifact, located.row).content_type if located.kind == "file" else "text/markdown"
-        if located.kind == "file" and content_type == LIVE_PREVIEW_TYPE:
+        artifact = located.artifact
+        is_file = isinstance(artifact, FileArtifact)
+        content_type = artifact.content_type if is_file else "text/markdown"
+        if is_file and content_type == LIVE_PREVIEW_TYPE:
             raise PublicShareRefused(400, "A live preview can't get a public link. Publish the site as a web project instead.")
         data = self.copies.read_artifact(located)
         title = artifact_title(located)
         content_type = content_type or "application/octet-stream"
         entrypoint = None
-        if located.kind == "file":
+        if is_file:
             if is_web_project(content_type):
                 entrypoint = self.archive.entrypoint(data)
                 if entrypoint is None:
@@ -500,6 +508,7 @@ class PublicShareOperations:
         return ShareSnapshot(title, content_type, data, images, entrypoint)
 
     def _embed_images(self, located, creator, agent, text, images):
+        source = self.copies.prepare_images()
         by_file = {}
 
         def swap(url):
@@ -511,14 +520,14 @@ class PublicShareOperations:
                 return f"{ASSET_SCHEME}{by_file[file_id]}"
             if len(images) >= MAX_ASSETS:
                 return url
-            image = self.artifacts.image(file_id)
-            if (image is None or image.status != "active" or str(image.workspace_id) != located.workspace_id
+            image = self.artifacts.file(file_id)
+            if (image is None or image.status != "active" or image.workspace_id != located.workspace_id
                     or not (image.content_type or "").startswith("image/") or (image.size or 0) > MAX_ASSET_BYTES):
                 return url
-            artifact = LocatedArtifact(located.workspace, "file", image)
+            artifact = LocatedArtifact(located.workspace, image)
             if not creator.may_manage(artifact) or (agent is not None and not agent.may_read(artifact)):
                 return url
-            data = self.copies.read_image(image)
+            data = source.read_image(image)
             if data is None:
                 return url
             by_file[file_id] = len(images)
@@ -538,7 +547,7 @@ class PublicShareOperations:
             self._require_read(located, actor)
             if not self._person(actor) or not actor.may_manage(located):
                 raise PublicShareRefused(403, "Only the artifact's owner or an admin can revoke a public link")
-            self.links.revoke(located.kind, [located.row.id], now())
+            self.links.revoke(located.kind, [located.artifact.id], now())
             self._commit()
         except Exception:
             self.work.rollback()
@@ -557,7 +566,7 @@ class PublicShareOperations:
             if not agent:
                 raise PublicShareRefused(400, "Only an agent files a request; a signed-in person creates the link directly")
             expiry = self._expiry(query.expires_at)
-            request = self.approvals.pending(located, room)
+            request = self.approvals.pending(located.workspace_id, room, located.artifact.id)
             if request is None:
                 request = self._record_request(located, room, agent, expiry, query.reason, query.requester_email)
             self._commit()
@@ -575,9 +584,9 @@ class PublicShareOperations:
             details.append(f"Reason given by {agent}: {reason.strip()[:500]}")
         wid = located.workspace_id
         owner = self.approvals.agent_owner(wid, agent)
-        request = self.approvals.create(wid, LinkRequestDraft(
+        request = self.approvals.stage_request(wid, PublicArtifactApprovalDraft(
             room, agent, f"Create a public link to {title}", "\n".join(details), {
-                "share_artifact_kind": located.kind, "share_artifact_id": str(located.row.id),
+                "share_artifact_kind": located.kind, "share_artifact_id": located.artifact.id,
                 "share_expires_at": expiry.isoformat() if expiry else None, "share_digest": self._digest(located),
             },
         ))
@@ -588,7 +597,7 @@ class PublicShareOperations:
                 "approval": serialize(request, owner_email=owner, requester_email=requester_email),
             }, {"approval_id": request.id},
         ))
-        self.approvals.save_receipt(request, card.id, decision=False)
+        self.approvals.stage_change(request, {"request_event_id": card.id})
         if stage_sharing_message(self.credentials, self.messages, located.workspace, card, allow_refusal=True):
             self._commit()
         for person in {email for email in (normalize_email(requester_email), owner) if email}:
@@ -601,7 +610,9 @@ class PublicShareOperations:
 
     def stage_public_share_decision(self, workspace, request, actor: DecisionActor):
         if request.status == STATUS_APPROVED:
-            self._publish_requested_share(workspace, request, actor)
+            note = self._publish_requested_share(workspace, request, actor)
+            self.approvals.stage_change(request, {"note": note})
+            request = replace(request, note=note)
         message = self.messages.prepare(workspace, ApprovalPostDraft(
             f"human:{actor.id}", f"channel/{request.channel_name}", "channel", {
                 "content": resolution_text(request, actor.label), "message_type": "chat", "sender_type": "human",
@@ -609,7 +620,7 @@ class PublicShareOperations:
                 "approval": self.approvals.receipt(request),
             }, {"approval_id": request.id, "target_agents": [request.requested_by]},
         ))
-        self.approvals.save_receipt(request, message.id, decision=True)
+        self.approvals.stage_change(request, {"resolution_event_id": message.id})
         stage_sharing_message(self.credentials, self.messages, workspace, message, approved_agent=request.requested_by)
 
     def _publish_requested_share(self, workspace, request, actor):
@@ -632,7 +643,7 @@ class PublicShareOperations:
             link = self._publish(located, approver, expiry, approval=request.id, agent=agent)
         except PublicShareRefused as exc:
             raise SharingDecisionRefused(exc.status, str(exc)) from exc
-        request.note = ((request.note or "") + f"\nPublic link: {self.address.url(link.token)}").strip()
+        return ((request.note or "") + f"\nPublic link: {self.address.url(link.token)}").strip()
 
     def _token_link(self, token):
         link = self.links.by_token(token)

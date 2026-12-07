@@ -4,7 +4,7 @@
 Workspace links (/<ws>/files/<id>, /<ws>/knowledge/<id>) only work for
 members who can already read the artifact. These links are for everyone else:
 the person opening one needs no account and no membership, and sees a copy of
-the artifact taken when the link was made (app/services/public_shares.py).
+the artifact taken when the link was made.
 
   GET    /v1/public-shares?network=&kind=&id=      the live link, if any
   POST   /v1/public-shares                         {network, kind, id, expires_at?} create or refresh

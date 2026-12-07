@@ -268,6 +268,21 @@ def test_artifact_link_checks_location_before_credentials_and_separates_read_fro
         assert_error(call(reader), 403, error)
 
 
+@pytest.mark.parametrize("method", ["GET", "POST", "DELETE"])
+def test_public_share_requires_read_access_even_for_a_signed_admin(client, workspace, sign_in, method):
+    owner = sign_in(workspace, "artifact-owner")
+    admin = sign_in(workspace, "artifact-admin", "admin")
+    file_id = upload_file(client, workspace, owner, visibility="private")
+    token = saved(publish_file(client, workspace, file_id, owner))["link"]["token"]
+    query = {"network": workspace["id"], "kind": "file", "id": file_id}
+    payload = {"json": query} if method == "POST" else {"params": query}
+
+    response = client.request(method, "/v1/public-shares", headers=admin, **payload)
+
+    assert_error(response, 403, "No access to this artifact")
+    assert saved(client.get("/v1/public-shares", params=query, headers=owner))["link"]["token"] == token
+
+
 def test_public_share_dedupe_uses_artifact_and_room_but_ignores_agent_reason_and_expiry(
     client, db, workspace, sign_in,
 ):
