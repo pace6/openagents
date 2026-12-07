@@ -40,10 +40,16 @@ def _wake_message(db, workspace_id, fields: dict) -> Optional[dict]:
             "timestamp": row.timestamp}
 
 
-def message_files(db, cfg, fields: dict) -> list:
-    from app.services.message_attachments import readable_attachments
+def opened_message_files(db, cfg, fields: dict) -> list:
+    """The wake message's attached files, opened for the bot: `.file`, `.name` and `.load()`."""
+    from app.services.message_attachments import opened_attachments
     event = _wake_message(db, cfg.workspace_id, fields)
-    return readable_attachments(db, cfg.workspace_id, event) if event else []
+    return opened_attachments(db, cfg.workspace_id, event) if event else []
+
+
+def message_files(db, cfg, fields: dict) -> list:
+    """(record, the name it was sent as) of each of the wake message's attached files."""
+    return [(found.file, found.name) for found in opened_message_files(db, cfg, fields)]
 
 
 def attachments_for_post(db, cfg, owner_email: Optional[str], channel, reader: Optional[str], wanted) -> list:

@@ -17,7 +17,10 @@ def _db():
     return store.db, store.workspace_id
 
 
-def _principal(reader: FileReader, workspace_id) -> Principal:
+def _principal(reader, workspace_id) -> Principal:
+    """A held reader is the access model's Principal itself, which keeps the group ids it read."""
+    if isinstance(reader, Principal):
+        return reader
     return Principal(reader.kind, reader.email, reader.role, reader.agent_name, reader.owner_email, workspace_id)
 
 
@@ -26,6 +29,10 @@ def _reader(principal: Principal) -> FileReader:
 
 
 class PostgresFileRecords:
+    def by_id(self, file_id):
+        db, _ = _db()
+        return db.execute(select(FileRecord).where(FileRecord.id == file_id)).scalar_one_or_none()
+
     def get(self, file_id):
         db, workspace = _db()
         record = db.get(FileRecord, file_id)
@@ -98,6 +105,10 @@ class PostgresFileRecords:
 
 
 class PostgresFileAccess:
+    def hold(self, reader):
+        _, workspace = _db()
+        return _principal(reader, workspace)
+
     def readable(self, reader, file):
         db, workspace = _db()
         return can_read_file(db, workspace, _principal(reader, workspace), file)

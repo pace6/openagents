@@ -4,7 +4,8 @@ The read decisions are made here: who sees which record, a bot's rights, which
 attached files go with a message, and whether every reader of a bot's post can
 open what it attaches. The adapters answer the access facts (FileAccess) and
 the records (Files) unchanged from the access model; the stored bytes come
-through FileContent.
+through FileContent, and a caller reaches them only through the OpenedFile that
+a read decision returns.
 """
 
 from __future__ import annotations
@@ -49,16 +50,35 @@ class FileReader:
         return self.kind == "machine"
 
 
+class HeldReader(Protocol):
+    """A reader that FileAccess.hold keeps for one operation. Every access fact asked
+    with the same HeldReader uses the group memberships first read for it."""
+
+    kind: str
+    email: str | None
+    role: str | None
+    agent_name: str | None
+    owner_email: str | None
+
+
+Reader = FileReader | HeldReader
+
+
 @dataclass(frozen=True)
 class BotReader:
-    """A bot reading Files: its own rights and its owner's, unless other people may call it."""
+    """A bot reading Files: its own rights and its owner's, unless other people may call it.
 
-    reader: FileReader
+    `reader` is held for the bot's whole tool call, so the Files query and every exact
+    check in that call use the same group memberships.
+    """
+
+    reader: HeldReader
     shared: bool
 
 
 class StoredFile(Protocol):
     id: str
+    workspace_id: str
     filename: str
     content_type: str | None
     size: int | None
@@ -154,12 +174,6 @@ class Browse:
     type_counts: dict[str, int]
 
 
-@dataclass(frozen=True)
-class AttachedFile:
-    file: StoredFile
-    name: str
-
-
 # ---------------------------------------------------------------------------
 # Names, folders and the trash
 # ---------------------------------------------------------------------------
@@ -247,7 +261,10 @@ def too_large_message(limit: int) -> str:
 # ---------------------------------------------------------------------------
 
 class Files(Protocol):
-    """The Workspace's file records, in the scope's Workspace."""
+    """The Workspace's file records, in the scope's Workspace, except `by_id`."""
+
+    def by_id(self, file_id: str) -> StoredFile | None:
+        """The record with this id in any Workspace, in any state: the caller is not known yet."""
 
     def get(self, file_id: str) -> StoredFile | None: ...
 
@@ -256,15 +273,16 @@ class Files(Protocol):
     def at_path(self, path: str) -> StoredFile | None:
         """The first active record at exactly `path`, in no set order."""
 
-    def page(self, reader: FileReader, query: FileQuery) -> tuple[list[StoredFile], int]:
+    def page(self, reader: Reader, query: FileQuery) -> tuple[list[StoredFile], int]:
         """One page of the records `reader` may read, newest first, and their total."""
 
-    def under(self, reader: FileReader, folder: str | None) -> list[StoredFile]:
+    def under(self, reader: Reader, folder: str | None) -> list[StoredFile]:
         """Every active record `reader` may read, inside `folder` at any depth or in the whole Workspace."""
 
-    def trashed(self) -> list[StoredFile]: ...
+    def trashed(self) -> list[StoredFile]:
+        """Every deleted record of the Workspace, with no read rule applied."""
 
-    def bot_reach(self, bot: FileReader, status: str, folder: str | None, by_name: bool) -> list[StoredFile]:
+    def bot_reach(self, bot: HeldReader, status: str, folder: str | None, by_name: bool) -> list[StoredFile]:
         """Records the bot or its owner may read: a superset the exact check narrows."""
 
     def usage(self) -> StorageUsage: ...
@@ -278,15 +296,18 @@ class FileContent(Protocol):
 
 
 class FileAccess(Protocol):
-    def readable(self, reader: FileReader, file: StoredFile) -> bool: ...
+    def hold(self, reader: Reader) -> HeldReader:
+        """`reader` kept for one operation: the facts asked with the result share its group memberships."""
 
-    def visible(self, reader: FileReader, files: Sequence[StoredFile]) -> list[StoredFile]: ...
+    def readable(self, reader: Reader, file: StoredFile) -> bool: ...
 
-    def right(self, reader: FileReader, file: StoredFile, right: str) -> RightFact: ...
+    def visible(self, reader: Reader, files: Sequence[StoredFile]) -> list[StoredFile]: ...
 
-    def metadata(self, reader: FileReader, files: Sequence[StoredFile]) -> dict[str, dict]: ...
+    def right(self, reader: Reader, file: StoredFile, right: str) -> RightFact: ...
 
-    def file_metadata(self, reader: FileReader, file: StoredFile) -> dict: ...
+    def metadata(self, reader: Reader, files: Sequence[StoredFile]) -> dict[str, dict]: ...
+
+    def file_metadata(self, reader: Reader, file: StoredFile) -> dict: ...
 
     def bot_shared(self, agent_name: str) -> bool:
         """Whether anyone other than the bot's owner may call it."""
@@ -300,6 +321,38 @@ class FileAccess(Protocol):
 
 
 # ---------------------------------------------------------------------------
+# Opened files
+# ---------------------------------------------------------------------------
+
+class OpenedFile:
+    """A file that the read operation let its reader open, on the record it decided on.
+
+    The stored bytes of a file are reached only through an OpenedFile.
+    `metadata` is the reader's access metadata on the file when the read asked for it.
+    """
+
+    def __init__(self, file: StoredFile, content: FileContent, metadata: dict | None = None):
+        self.file = file
+        self.metadata = metadata
+        self._content = content
+
+    def load(self) -> bytes:
+        return self._content.load(self.file)
+
+    def open(self, span: tuple[int, int] | None):
+        """A readable handle on the stored bytes, `span` inclusive, or all of them."""
+        return self._content.open(self.file, span)
+
+
+class AttachedFile(OpenedFile):
+    """An attached file that goes with a message, under the name it was sent as."""
+
+    def __init__(self, file: StoredFile, content: FileContent, name: str):
+        super().__init__(file, content)
+        self.name = name
+
+
+# ---------------------------------------------------------------------------
 # Driving port
 # ---------------------------------------------------------------------------
 
@@ -310,19 +363,17 @@ class FilesPort(Protocol):
 
     def list_trash(self, reader: FileReader) -> list[dict]: ...
 
-    def read_file(self, reader: FileReader, file_id: str, *, trashed: bool = False) -> StoredFile: ...
+    def locate(self, file_id: str, *, trashed: bool = False) -> StoredFile:
+        """The record a file id names in any Workspace, before the caller is known, or FileRejected."""
 
-    def file_metadata(self, reader: FileReader, file: StoredFile) -> dict: ...
-
-    def content(self, file: StoredFile) -> bytes: ...
-
-    def open_content(self, file: StoredFile, span: tuple[int, int] | None): ...
+    def read_file(self, reader: FileReader, file: StoredFile, *, details: bool = False) -> OpenedFile:
+        """The located `file` opened for `reader`, or FileRejected; with its metadata when `details`."""
 
     def bot_reader(self, agent_name: str, owner_email: str | None) -> BotReader: ...
 
     def bot_may(self, bot: BotReader, file: StoredFile, right: str) -> bool: ...
 
-    def bot_read(self, bot: BotReader, file_id: str | None, path: str | None) -> StoredFile | None: ...
+    def bot_read(self, bot: BotReader, file_id: str | None, path: str | None) -> OpenedFile | None: ...
 
     def bot_files(self, bot: BotReader, folder: str) -> list[StoredFile]: ...
 
@@ -347,8 +398,9 @@ class FileReads:
     # -- people and agents ----------------------------------------------------
 
     def list_files(self, reader, query):
-        rows, total = self.files.page(reader, query)
-        return FilePage(rows, total, self.access.metadata(reader, rows),
+        held = self.access.hold(reader)
+        rows, total = self.files.page(held, query)
+        return FilePage(rows, total, self.access.metadata(held, rows),
                         self.files.usage() if query.offset == 0 else None)
 
     def browse(self, reader, query):
@@ -363,35 +415,34 @@ class FileReads:
         folder = normalize_folder_path(query.path) if query.path else None
         if query.path and folder is None:
             raise FileRejected("invalid", "Invalid path")
-        records = self.files.under(reader, folder)
-        return _browse(records, folder, query, lambda page: self.access.metadata(reader, page))
+        held = self.access.hold(reader)
+        records = self.files.under(held, folder)
+        return _browse(records, folder, query, lambda page: self.access.metadata(held, page))
 
     def list_trash(self, reader):
         records = self.files.trashed()
         return trash_entries(records if reader.machine else self.access.visible(reader, records))
 
-    def read_file(self, reader, file_id, *, trashed=False):
-        file = self.files.get(file_id)
+    def locate(self, file_id, *, trashed=False):
+        """The caller's credentials are checked against the Workspace of the record
+        found here, and read_file then decides on this same record."""
+        file = self.files.by_id(file_id)
         if file is None or file.status not in readable_statuses(trashed):
             raise FileRejected("missing", "File not found")
-        if not self.access.readable(reader, file):
-            raise FileRejected("forbidden", "No access to this file")
         return file
 
-    def file_metadata(self, reader, file):
-        return self.access.file_metadata(reader, file)
-
-    def content(self, file):
-        return self.stored.load(file)
-
-    def open_content(self, file, span):
-        return self.stored.open(file, span)
+    def read_file(self, reader, file, *, details=False):
+        held = self.access.hold(reader)
+        if not self.access.readable(held, file):
+            raise FileRejected("forbidden", "No access to this file")
+        return OpenedFile(file, self.stored, self.access.file_metadata(held, file) if details else None)
 
     # -- bots -----------------------------------------------------------------
 
     def bot_reader(self, agent_name, owner_email):
         owner = (owner_email or "").strip().lower() or None
-        return BotReader(FileReader("agent", agent_name=agent_name, owner_email=owner), self.access.bot_shared(agent_name))
+        return BotReader(self.access.hold(FileReader("agent", agent_name=agent_name, owner_email=owner)),
+                         self.access.bot_shared(agent_name))
 
     def bot_may(self, bot, file, right):
         # A shared bot cannot use the access it inherits from its owner.
@@ -409,9 +460,13 @@ class FileReads:
             return None
         return record
 
-    def bot_read(self, bot, file_id, path):
+    def _bot_find(self, bot, file_id, path):
         record = self._find(file_id, path)
         return record if record is not None and self.bot_may(bot, record, "read") else None
+
+    def bot_read(self, bot, file_id, path):
+        record = self._bot_find(bot, file_id, path)
+        return OpenedFile(record, self.stored) if record is not None else None
 
     def bot_files(self, bot, folder):
         rows = self.files.bot_reach(bot.reader, "active", folder or None, True)
@@ -434,7 +489,7 @@ class FileReads:
             raise FileRejected("invalid", "files is a list of file_ids or paths in Files.")
         out = []
         for given in (w.strip() for w in wanted):
-            record = self.bot_read(bot, given, None) or self.bot_read(bot, None, given)
+            record = self._bot_find(bot, given, None) or self._bot_find(bot, None, given)
             if record is None:
                 raise FileRejected("missing", f'No file "{given}" in Files that you may read.')
             if any(a["fileId"] == record.id for a in out):
@@ -505,18 +560,20 @@ class FileReads:
         target = self.access.participant(reader) if reader else source
         if source is None or target is None:
             return []
+        source = self.access.hold(source)
+        target = source if not reader else self.access.hold(target)
         found = []
         for item in items[:MAX_ATTACHED_FILES]:
             record = self.files.active(str(item["fileId"]))
             if (record is not None and self.access.readable(source, record)
                     and (target is source or self.access.readable(target, record))):
                 given = item.get("filename") if isinstance(item.get("filename"), str) else ""
-                found.append(AttachedFile(record, basename(given or record.filename)[:255]))
+                found.append(AttachedFile(record, self.stored, basename(given or record.filename)[:255]))
         return found
 
     def recipient_reads(self, email, items):
         """Whether the person may open every attachment of a message sent to them."""
-        person = self.access.person(email)
+        person = self.access.hold(self.access.person(email))
         for item in items:
             file_id = (item.get("fileId") or item.get("file_id")) if isinstance(item, dict) else None
             record = self.files.get(file_id) if file_id else None

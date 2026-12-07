@@ -34,7 +34,7 @@ from sqlalchemy.orm import Session
 
 from app.business.files import BrowseQuery, FileQuery, FileRejected
 from app.business.owned_changes import FileChange, FileChangeKind
-from app.boundary.files import file_reader, file_reads, file_workspace, rejection_status
+from app.boundary.files import file_reader, file_reads, located_file, rejection_status
 from app.boundary.owned_change_recording import record_file_change, stage_file_change
 from app.config import config
 from app.database import get_db
@@ -1487,17 +1487,19 @@ async def update_file_content(
     })
 
 
-def _readable_file(file_id, token, authorization, db, *, trashed=False):
-    """(record, workspace, viewer) of a file the caller may read, or the refusal.
+def _readable_file(file_id, token, authorization, db, *, trashed=False, details=False):
+    """(opened file, workspace, viewer) of a file the caller may read, or the refusal.
 
-    The record's Workspace is found first, since the caller's credentials are
-    checked against it; Files then decides whether the caller reads the file.
+    The record is found first and kept, since the caller's credentials are
+    checked against its Workspace; Files then decides on that same record
+    whether the caller reads the file.
     """
-    workspace_id = file_workspace(db, file_id, trashed=trashed)
-    if workspace_id is None:
-        return json_response(ResponseCode.NOT_FOUND, "File not found")
+    try:
+        record = located_file(db, file_id, trashed=trashed)
+    except FileRejected as exc:
+        return json_response(ResponseCode(rejection_status(exc)), exc.message)
 
-    workspace = _resolve_workspace(db, workspace_id)
+    workspace = _resolve_workspace(db, str(record.workspace_id))
     if not workspace:
         return json_response(ResponseCode.NOT_FOUND, "Network not found")
 
@@ -1507,15 +1509,15 @@ def _readable_file(file_id, token, authorization, db, *, trashed=False):
     _viewer = _viewer_for(db, workspace, token, authorization)
     try:
         with file_reads(db, workspace.id) as files:
-            record = files.read_file(file_reader(_viewer), file_id, trashed=trashed)
+            opened = files.read_file(file_reader(_viewer), record, details=details)
     except FileRejected as exc:
         return json_response(ResponseCode(rejection_status(exc)), exc.message)
 
-    return record, workspace, _viewer
+    return opened, workspace, _viewer
 
 
-def _readable_active_file(file_id, x_workspace_token, authorization, db):
-    return _readable_file(file_id, x_workspace_token, authorization, db)
+def _readable_active_file(file_id, x_workspace_token, authorization, db, *, details=False):
+    return _readable_file(file_id, x_workspace_token, authorization, db, details=details)
 
 
 @router.get("/files/{file_id}/poster")
@@ -1525,7 +1527,8 @@ def file_poster(file_id: str, x_workspace_token: Optional[str] = Header(None),
     result = _readable_active_file(file_id, x_workspace_token, authorization, db)
     if isinstance(result, Response):
         return result
-    record, workspace, viewer = result
+    opened, workspace, viewer = result
+    record = opened.file
     if not video_type(record.filename, record.content_type):
         return success_response({"image": None})
     key, size = record.storage_key, record.size
@@ -1551,10 +1554,11 @@ def file_poster(file_id: str, x_workspace_token: Optional[str] = Header(None),
 @router.get("/files/{file_id}/info")
 def file_info(file_id: str, x_workspace_token: Optional[str] = Header(None),
               authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
-    result = _readable_active_file(file_id, x_workspace_token, authorization, db)
+    result = _readable_active_file(file_id, x_workspace_token, authorization, db, details=True)
     if isinstance(result, Response):
         return result
-    record, workspace, _viewer = result
+    opened, _workspace, _viewer = result
+    record = opened.file
     return success_response({
         "id": record.id,
         "filename": record.filename,
@@ -1563,13 +1567,8 @@ def file_info(file_id: str, x_workspace_token: Optional[str] = Header(None),
         "uploaded_by": record.uploaded_by,
         "channel_name": record.channel_name,
         "created_at": record.created_at.isoformat() if record.created_at else None,
-        **_file_metadata(db, workspace.id, _viewer, record),
+        **opened.metadata,
     })
-
-
-def _file_metadata(db, workspace_id, viewer, record) -> dict:
-    with file_reads(db, workspace_id) as files:
-        return files.file_metadata(file_reader(viewer), record)
 
 
 # ---------------------------------------------------------------------------
@@ -1644,7 +1643,8 @@ def download_file(
     result = _readable_file(file_id, effective_token, authorization, db, trashed=True)
     if isinstance(result, Response):
         return result
-    record, workspace, _viewer = result
+    opened, _workspace, _viewer = result
+    record = opened.file
 
     # Only render a narrow allowlist of raster image types inline. SVG (which
     # can carry <script>) and HTML are served as downloads, not inline, so a
@@ -1677,17 +1677,15 @@ def download_file(
         return Response(status_code=416, headers={**headers, "Content-Range": f"bytes */{record.size}"})
     try:
         video = video_type(filename, ct)
-        with file_reads(db, workspace.id) as files:
-            if range_header or video:
-                length = record.size
-                if span:
-                    length = span[1] - span[0] + 1
-                    headers["Content-Range"] = f"bytes {span[0]}-{span[1]}/{record.size}"
-                headers["Content-Length"] = str(length)
-                return _FileStream(files.open_content(record, span), length, status_code=206 if span else 200,
-                                   media_type=video or record.content_type, headers=headers)
-            content = files.content(record)
-        return Response(content=content, media_type=record.content_type, headers=headers)
+        if range_header or video:
+            length = record.size
+            if span:
+                length = span[1] - span[0] + 1
+                headers["Content-Range"] = f"bytes {span[0]}-{span[1]}/{record.size}"
+            headers["Content-Length"] = str(length)
+            return _FileStream(opened.open(span), length, status_code=206 if span else 200,
+                               media_type=video or record.content_type, headers=headers)
+        return Response(content=opened.load(), media_type=record.content_type, headers=headers)
     except StoredSizeMismatch:
         return json_response(ResponseCode.INTERNAL_ERROR, "Stored file size does not match its record")
     except FileNotFoundError:

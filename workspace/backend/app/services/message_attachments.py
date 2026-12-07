@@ -106,12 +106,18 @@ def has_files(db, workspace_id: str, event_data: dict, *, reader_address: str | 
         return False
 
 
-def readable_attachments(db, workspace_id: str, event_data: dict, *, reader_address: str | None = None) -> list:
-    """(FileRecord, the name it was sent as) for each attached file that goes with
-    the message, as Files decides them (app.boundary.files.attached_files)."""
+def opened_attachments(db, workspace_id: str, event_data: dict, *, reader_address: str | None = None) -> list:
+    """Each attached file that goes with the message, as Files decides and opens
+    them (app.boundary.files.attached_files): `.file`, `.name` and `.load()`."""
     from app.boundary.files import attached_files
     items = _attached(db, workspace_id, event_data, reader_address)
     return attached_files(db, str(workspace_id), event_data.get("source") or "", reader_address, items)
+
+
+def readable_attachments(db, workspace_id: str, event_data: dict, *, reader_address: str | None = None) -> list:
+    """(FileRecord, the name it was sent as) for each attached file that goes with the message."""
+    return [(found.file, found.name)
+            for found in opened_attachments(db, workspace_id, event_data, reader_address=reader_address)]
 
 
 def attachments_note(db, workspace_id: str, event_data: dict, sent=(), *, reader_address: str | None = None) -> str:
@@ -121,14 +127,14 @@ def attachments_note(db, workspace_id: str, event_data: dict, sent=(), *, reader
     far side names those, so they are left out here.
     """
     try:
-        from app.boundary.files import file_content
-        records = readable_attachments(db, workspace_id, event_data, reader_address=reader_address)
-        if not records:
+        opened = opened_attachments(db, workspace_id, event_data, reader_address=reader_address)
+        if not opened:
             return ""
         parts, named, budget = [], [], _TOTAL
-        for record, name in records:
+        for found in opened:
+            record, name = found.file, found.name
             if budget > 0 and is_text_file(record.content_type, record.filename):
-                data = file_content(db, str(workspace_id), record)
+                data = found.load()
                 if b"\x00" not in data[:4096]:
                     text = data.decode("utf-8", errors="replace")
                     cut = min(_PER_FILE, budget)
@@ -156,14 +162,14 @@ def run_files(db, workspace_id: str, event_data: dict, max_bytes: int, max_count
     takes them: {file id: {"name", "mime", "data" (base64)}}. A file over
     ``max_bytes`` stays out, and attachments_note names it as one not opened."""
     try:
-        from app.boundary.files import file_content
         out = {}
-        for record, name in readable_attachments(db, workspace_id, event_data, reader_address=reader_address):
+        for found in opened_attachments(db, workspace_id, event_data, reader_address=reader_address):
+            record, name = found.file, found.name
             if len(out) >= max_count:
                 break
             if is_text_file(record.content_type, record.filename) or record.size > max_bytes:
                 continue
-            data = file_content(db, str(workspace_id), record)
+            data = found.load()
             if len(data) > max_bytes:
                 continue
             out[record.id] = {"name": name, "mime": record.content_type,

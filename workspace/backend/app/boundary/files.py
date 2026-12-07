@@ -2,10 +2,7 @@
 
 from contextlib import contextmanager
 
-from sqlalchemy import select
-
-from app.business.files import FileReader, FileRejected, FilesPort, readable_statuses
-from app.models import FileRecord
+from app.business.files import FileReader, FileRejected, FilesPort
 
 _operations: FilesPort
 _STATUS = {"missing": 404, "forbidden": 403, "invalid": 400}
@@ -31,13 +28,14 @@ def rejection_status(exc: FileRejected) -> int:
     return _STATUS[exc.reason]
 
 
-def file_workspace(db, file_id: str, *, trashed: bool = False):
-    """The Workspace a file id belongs to, found before the caller is known; None
-    when no record in a state the read opens has that id."""
-    record = db.execute(select(FileRecord).where(FileRecord.id == file_id)).scalar_one_or_none()
-    if record is None or record.status not in readable_statuses(trashed):
-        return None
-    return str(record.workspace_id)
+def located_file(db, file_id: str, *, trashed: bool = False):
+    """The record a file id names, found before the caller is known, or FileRejected.
+
+    No Workspace is known yet, so the scope names none; the request keeps the
+    record, and read_file decides on it once the caller is known.
+    """
+    with file_reads(db, None) as files:
+        return files.locate(file_id, trashed=trashed)
 
 
 # ---------------------------------------------------------------------------
@@ -62,6 +60,7 @@ def bot_file_rights(db, workspace_id, agent_name, owner_email):
 
 
 def bot_read(db, workspace_id, agent_name, owner_email, file_id, path):
+    """The file the bot may read opened for it, or None."""
     with file_reads(db, workspace_id) as files:
         return files.bot_read(files.bot_reader(agent_name, owner_email), file_id, path)
 
@@ -91,11 +90,6 @@ def bot_post_attachments(db, workspace_id, agent_name, owner_email, room, reader
         raise _refused(exc) from exc
 
 
-def file_content(db, workspace_id, file) -> bytes:
-    with file_reads(db, workspace_id) as files:
-        return files.content(file)
-
-
 # ---------------------------------------------------------------------------
 # Files a message carries
 # ---------------------------------------------------------------------------
@@ -106,9 +100,9 @@ def attached_items(db, workspace_id, items: list, earlier) -> list:
 
 
 def attached_files(db, workspace_id, sender: str, reader, items: list) -> list:
-    """(file, the name it was sent as) for each attached file that goes with the message."""
+    """Each attached file that goes with the message, opened: `.file`, `.name` (as it was sent) and `.load()`."""
     with file_reads(db, workspace_id) as files:
-        return [(found.file, found.name) for found in files.attached_files(sender, reader, items)]
+        return files.attached_files(sender, reader, items)
 
 
 def recipient_reads(db, workspace_id, email: str, items) -> bool:
