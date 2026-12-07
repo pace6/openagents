@@ -674,7 +674,7 @@ To reorder a card, the operation takes the Workspace key and the board’s order
 |Participant: browse a folder's subtree |`browse(participant, query)` |`FileAccess.hold`, `Files.under`, `FileAccess.metadata`
 |Participant: list the trash |`list++_++trash(participant)` |`Files.trashed`, `FileAccess.visible` (a machine credential sees every entry)
 |Participant: read a file, its details or a byte range of it |`locate(file)`, then `read++_++file(participant, file)` |`Files.by++_++id`, `FileAccess.hold`, `FileAccess.readable`, `FileAccess.file++_++metadata`, then `FileContent.load` or `FileContent.open` through the opened file
-|Bot: attach files from Files to its post |`post++_++attachments(bot, files, room)` |`FileAccess.hold`, `Files.active` or `Files.at++_++path`, `FileAccess.right`, `FileAccess.metadata`, `FileAccess.participant`, `FileAccess.readable`, `FileAccess.room++_++audience`
+|Bot: attach files from Files to its post |`post++_++attachments(agent, owner, files, room)` |`FileAccess.hold`, `FileAccess.bot++_++shared`, `Files.active` or `Files.at++_++path`, `FileAccess.right`, `FileAccess.metadata`, `FileAccess.participant`, `FileAccess.readable`, `FileAccess.room++_++audience`
 |Hosted runtime or bot: the files a message carries |`attached++_++files(sender, reader, items)` |`FileAccess.participant`, `FileAccess.hold`, `Files.active`, `FileAccess.readable`, then `FileContent.load` through the opened file
 |===
 

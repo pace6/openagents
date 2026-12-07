@@ -131,6 +131,7 @@ class MemoryAccess:
         return {"visibility": file.visibility, "effective_visibility": file.visibility}
 
     def bot_shared(self, agent_name):
+        self.calls.append(("shared", agent_name))
         return agent_name in self.shared
 
     def participant(self, address):
@@ -302,14 +303,24 @@ def test_a_bot_read_opens_a_file_it_may_read_by_id_or_path_and_no_folder_marker(
 def test_a_bot_post_finds_its_files_with_the_bots_rights_and_refuses_one_it_may_not_read(calls):
     files, _ = reads(calls, File("a", visibility="public"), File("x"),
                      rights={("bot", "a", "read"): RightFact(True, False)})
-    bot = files.bot_reader("bot", None)
 
-    posted = files.post_attachments(bot, ["a", "a.txt"], room=object(), reader_address=None)
+    posted = files.post_attachments("bot", None, ["a", "a.txt"], room=object(), reader_address=None)
 
     assert [file.id for file in posted] == ["a"]
     with pytest.raises(FileRejected) as refused:
-        files.post_attachments(bot, ["x"], room=object(), reader_address=None)
+        files.post_attachments("bot", None, ["x"], room=object(), reader_address=None)
     assert refused.value.reason == "missing"
+
+
+def test_a_bot_post_without_files_or_with_malformed_files_settles_no_reader(calls):
+    files, _ = reads(calls, File("a", visibility="public"))
+
+    assert files.post_attachments("bot", None, None, room=object(), reader_address=None) == []
+    for wanted in ("a", ["a", " "], [7]):
+        with pytest.raises(FileRejected) as refused:
+            files.post_attachments("bot", None, wanted, room=object(), reader_address=None)
+        assert refused.value.reason == "invalid"
+    assert calls == []
 
 
 # -- files a message carries ---------------------------------------------------
@@ -409,21 +420,37 @@ def test_each_reader_case_holds_only_its_own_facts():
     assert reader_of("machine", agent_name="legacy") == MachineReader("legacy")
     for kind, facts in (("agent", {}), ("agent", {"agent_name": ""}), ("agent", {"agent_name": "bot", "role": "member"}),
                         ("machine", {"role": "owner"}), ("machine", {"email": "a@test"}),
-                        ("human", {"agent_name": "bot"}), ("human", {"owner_email": "o@test"}), ("robot", {})):
+                        ("human", {"agent_name": "bot"}), ("human", {"owner_email": "o@test"}),
+                        ("human", {"role": "admin"}), ("robot", {})):
         with pytest.raises(ValueError):
             reader_of(kind, **facts)
     with pytest.raises(ValueError):
         AgentReader("")
+    with pytest.raises(ValueError):
+        PersonReader(role="admin")
 
 
-def test_a_browsed_files_group_follows_its_kind(calls):
+def test_a_browsed_files_kind_and_group_follow_the_file(calls):
     files, _ = reads(calls, File("p", filename="p.png", content_type="image/png"),
                      File("d", filename="d.md", content_type="text/markdown"))
 
-    from app.business.file_types import KIND_GROUPS
+    from app.business.file_types import KIND_GROUPS, kind_for
     from app.business.files import BrowseQuery
     browsed = files.browse(ALICE, BrowseQuery())
 
     assert {f.file.id: (f.kind, f.group) for f in browsed.files} == {
-        f.file.id: (f.kind, KIND_GROUPS[f.kind]) for f in browsed.files}
-    assert "group" not in BrowsedFile.__dataclass_fields__
+        f.file.id: (kind_for(f.file.filename, f.file.content_type),
+                    KIND_GROUPS[kind_for(f.file.filename, f.file.content_type)]) for f in browsed.files}
+    assert set(BrowsedFile.__dataclass_fields__) == {"file", "relative"}
+
+
+def test_a_browsed_folders_name_and_depth_follow_its_path(calls):
+    files, _ = reads(calls, File("a", filename="Plans/2026/q1/a.md"))
+
+    from app.business.files import BrowsedFolder, BrowseQuery
+    browsed = files.browse(ALICE, BrowseQuery(path="Plans", recursive=True))
+
+    assert [(f.name, f.path, f.relative_path, f.depth) for f in browsed.folders] == [
+        ("2026", "Plans/2026", "2026", 0), ("q1", "Plans/2026/q1", "2026/q1", 1)]
+    assert set(BrowsedFolder.__dataclass_fields__) == {
+        "path", "relative_path", "file_count", "folder_count", "total_count"}

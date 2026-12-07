@@ -21,7 +21,6 @@ import hashlib
 import logging
 import re
 import uuid
-from dataclasses import asdict
 from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import quote
@@ -1220,7 +1219,9 @@ def browse_files(
     except FileRejected as exc:
         return json_response(ResponseCode(rejection_status(exc)), exc.message)
 
-    folders = [asdict(f) for f in found.folders]
+    folders = [{"name": f.name, "path": f.path, "relative_path": f.relative_path, "depth": f.depth,
+                "file_count": f.file_count, "folder_count": f.folder_count, "total_count": f.total_count}
+               for f in found.folders]
     return success_response({
         "path": found.path,
         "recursive": found.recursive,

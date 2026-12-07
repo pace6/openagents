@@ -38,10 +38,15 @@ class FileRejected(ValueError):
 @dataclass(frozen=True)
 class PersonReader:
     """A person: signed in with an email, or a visitor the Workspace lets in without one.
-    `role` is the person's role in the Workspace, None when they have none."""
+    `role` is the person's role in the Workspace, None when they have none. A visitor
+    without an email has no role."""
 
     email: str | None = None
     role: str | None = None
+
+    def __post_init__(self):
+        if self.role is not None and not self.email:
+            raise ValueError("A person without an email has no role")
 
 
 @dataclass(frozen=True)
@@ -71,10 +76,11 @@ def reader_of(kind: str, *, email: str | None = None, role: str | None = None, a
                 owner_email: str | None = None) -> FileReader:
     """The reader for a caller described field by field, as the access model describes one.
 
-    Refuses a combination no caller has: an agent without a name, or facts of
-    one kind of caller on another (a machine with a role, a person with an owner).
+    Refuses a combination no caller has: an agent without a name, a person with a
+    role but no email, or facts of one kind of caller on another (a machine with a
+    role, a person with an owner).
     """
-    if kind == "human" and agent_name is None and owner_email is None:
+    if kind == "human" and agent_name is None and owner_email is None and (email or role is None):
         return PersonReader(email, role)
     if kind == "agent" and agent_name and email is None and role is None:
         return AgentReader(agent_name, owner_email)
@@ -177,7 +183,10 @@ class BrowseQuery:
 class BrowsedFile:
     file: StoredFile
     relative: str
-    kind: str
+
+    @property
+    def kind(self) -> str:
+        return kind_for(self.file.filename, self.file.content_type)
 
     @property
     def group(self) -> str:
@@ -186,13 +195,19 @@ class BrowsedFile:
 
 @dataclass(frozen=True)
 class BrowsedFolder:
-    name: str
     path: str
     relative_path: str
-    depth: int
     file_count: int
     folder_count: int
     total_count: int
+
+    @property
+    def name(self) -> str:
+        return basename(self.relative_path)
+
+    @property
+    def depth(self) -> int:
+        return self.relative_path.count("/")
 
 
 @dataclass(frozen=True)
@@ -411,7 +426,8 @@ class FilesPort(Protocol):
 
     def bot_trash(self, bot: BotReader) -> list[dict]: ...
 
-    def post_attachments(self, bot: BotReader, wanted, room, reader_address: str | None) -> list[StoredFile]: ...
+    def post_attachments(self, agent_name: str, owner_email: str | None, wanted, room,
+                         reader_address: str | None) -> list[StoredFile]: ...
 
     def attached_items(self, items: list[dict], earlier: Callable[[int], Iterable[list[dict]]] | None) -> list[dict]: ...
 
@@ -508,17 +524,19 @@ class FileReads:
         rows = self.files.bot_reach(bot.reader, "deleted", None, False)
         return trash_entries([r for r in rows if self.bot_may(bot, r, "read")])
 
-    def post_attachments(self, bot, wanted, room, reader_address):
+    def post_attachments(self, agent_name, owner_email, wanted, room, reader_address):
         """The files a bot's post carries, each once, in the order asked for.
 
         Each is found by file_id or path with the bot's rights, as the bot reads
         a file: one it may not read is answered as one that is not there. The
         size limit holds, and every reader of the post must be able to open it.
+        The bot's reader is settled only once the post asks for files.
         """
         if wanted is None:
             return []
         if not isinstance(wanted, list) or not all(isinstance(w, str) and w.strip() for w in wanted):
             raise FileRejected("invalid", "files is a list of file_ids or paths in Files.")
+        bot = self.bot_reader(agent_name, owner_email)
         out = []
         for given in (w.strip() for w in wanted):
             record = self._bot_find(bot, given, None) or self._bot_find(bot, None, given)
@@ -657,13 +675,12 @@ def _browse(records, folder, query, metadata_for) -> Browse:
         if needle and needle not in relative.lower():
             continue
 
-        kind = kind_for(record.filename, record.content_type)
-        group = KIND_GROUPS[kind]
-        type_counts[group] = type_counts.get(group, 0) + 1
+        browsed = BrowsedFile(record, relative)
+        type_counts[browsed.group] = type_counts.get(browsed.group, 0) + 1
 
-        if query.type_group and group != query.type_group:
+        if query.type_group and browsed.group != query.type_group:
             continue
-        matched.append(BrowsedFile(record, relative, kind))
+        matched.append(browsed)
 
     descending = (query.order == "desc") if query.order else query.sort in ("recent", "size")
     if query.sort == "size":
@@ -685,10 +702,8 @@ def _browse(records, folder, query, metadata_for) -> Browse:
         if needle and needle not in basename(relative_path).lower():
             continue
         folders.append(BrowsedFolder(
-            name=basename(relative_path),
             path=f"{folder}/{relative_path}" if folder else relative_path,
             relative_path=relative_path,
-            depth=relative_path.count("/"),
             file_count=direct_counts[relative_path],
             folder_count=len(child_folders.get(relative_path, ())),
             total_count=total_counts[relative_path],

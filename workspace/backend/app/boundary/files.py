@@ -92,7 +92,7 @@ def bot_post_attachments(db, workspace_id, agent_name, owner_email, room, reader
     use-chat-send.ts: fileId, filename, contentType, url), or files_write.Refused."""
     try:
         with file_reads(db, workspace_id) as files:
-            found = files.post_attachments(files.bot_reader(agent_name, owner_email), wanted, room, reader)
+            found = files.post_attachments(agent_name, owner_email, wanted, room, reader)
     except FileRejected as exc:
         raise _refused(exc) from exc
     return [{"fileId": file.id, "filename": file.filename,
