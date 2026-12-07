@@ -8,11 +8,11 @@ from sqlalchemy import select
 
 from app.business.conversations import Message
 from app.business.direct_messages import NO_RESPONSE
-from app.business.room_completion import CompletionQuestion, CompletionUpdate, ReprepareCompletion
+from app.business.room_completion import CompletionAccess, CompletionQuestion, CompletionUpdate, ReprepareCompletion
 from app.config import config
 from app.infrastructure.postgres.conversations import _message, _scope_state
 from app.models import Channel, Workspace
-from app.services import completion_routing
+from app.services import room_completion
 from app.services.event_delivery import event_payload, publish_event_snapshot
 from app.services.event_store import ExactTarget, MessageIds, RowConsistency
 from app.services.thread_collaboration import instruction_blocks
@@ -36,8 +36,9 @@ def _stored_reply(answer):
 
 
 class PostgresRoomCompletion:
-    def __init__(self, messages):
+    def __init__(self, messages, access: CompletionAccess):
         self.messages = messages
+        self.access = access
 
     async def question(self, answer):
         db = _scope_state.get().store.db
@@ -47,8 +48,8 @@ class PostgresRoomCompletion:
                 return None
             reply, workspace, channel = saved
             message = replace(_message(reply), metadata=dict(reply.metadata_ or {}))
-            question = await completion_routing.completion_targets(
-                db, workspace, channel, message, prepare=True, committed=True,
+            question = await room_completion.completion_targets(
+                db, workspace, channel, message, access=self.access, prepare=True, committed=True,
             )
             return question if isinstance(question, CompletionQuestion) else None
         finally:
@@ -62,8 +63,9 @@ class PostgresRoomCompletion:
         reply, workspace, channel = saved
         message = replace(_message(reply), metadata=dict(reply.metadata_ or {}))
         assignment_id = str(uuid4())
-        targets = await completion_routing.completion_targets(
-            db, workspace, channel, message, committed=True, assignment_id=assignment_id, decision_before_lock=decision,
+        targets = await room_completion.completion_targets(
+            db, workspace, channel, message, access=self.access, committed=True,
+            assignment_id=assignment_id, decision_before_lock=decision,
         )
         if isinstance(targets, ReprepareCompletion):
             return targets

@@ -8,9 +8,10 @@ import json
 import logging
 
 from sqlalchemy import select
-from app.business.room_completion import CompletionDecision, CompletionQuestion, ReprepareCompletion
+from app.business.room_completion import CompletionAccess, CompletionDecision, CompletionQuestion, ReprepareCompletion
 from app.config import config
 from app.models import Channel, ChannelMember, WorkspaceMember
+from app.services import router_model
 from app.services.event_store import (
     ChatKind,
     EventMatch,
@@ -24,8 +25,8 @@ from app.services.event_store import (
     Service,
     Since,
 )
+from app.services.room_stop_history import is_room_stopped
 from app.services.thread_activity import sender_email
-from app.services.thread_agent_requests import request_access
 from app.services.thread_collaboration import instruction_blocks
 
 logger = logging.getLogger(__name__)
@@ -89,14 +90,11 @@ def message_data(event, limit=12000):
 
 
 async def decide(context):
-    from app.mods.workspace_mod import (
-        _anthropic_text, _get_llm_client, _get_router_model, _get_router_api_key,
-    )
     from app.services.message_router import uses_decisions
     # A decisions model answers a choice, not this JSON: handoffs use ROUTER_LLM.
     dedicated = bool(config.MESSAGE_ROUTER_MODEL) and not uses_decisions()
     if not config.ROUTER_LLM_ENABLED or not (
-            (dedicated and config.MESSAGE_ROUTER_API_KEY) or _get_router_api_key()):
+            (dedicated and config.MESSAGE_ROUTER_API_KEY) or router_model.get_router_api_key()):
         return {'action': 'wait', 'reason': 'Automatic continuation is unavailable.'}
     prompt = PROMPT + json.dumps(context, ensure_ascii=False)
 
@@ -104,7 +102,7 @@ async def decide(context):
         client = client.with_options(max_retries=0, timeout=15)
         args = dict(model=model, max_tokens=max_tokens, temperature=0,
                     messages=[{'role': 'user', 'content': prompt}])
-        # Bound each attempt, including calls made by the legacy pipeline.
+        # Bound each model attempt.
         if provider == 'openai':
             if model.lower().startswith('deepseek'):
                 args['extra_body'] = {'thinking': {'type': 'disabled'}}
@@ -112,7 +110,7 @@ async def decide(context):
             raw = response.choices[0].message.content
         else:
             response = await asyncio.to_thread(client.messages.create, **args, timeout=15)
-            raw = _anthropic_text(response)
+            raw = router_model.anthropic_text(response)
         result = json.loads(raw)
         if not isinstance(result, dict) or result.get('action') not in ('next', 'ask', 'wait', 'stop'):
             raise ValueError('invalid decision')
@@ -127,13 +125,13 @@ async def decide(context):
             except Exception:
                 # Separate client/credentials; never log prompts or provider errors.
                 logger.warning('Dedicated completion router unavailable or invalid; trying ROUTER_LLM backup')
-                if not _get_router_api_key():
+                if not router_model.get_router_api_key():
                     raise ValueError('Completion backup is not configured')
-                client, provider = _get_llm_client()
-                result = await call_model(client, provider, _get_router_model(), 700)
+                client, provider = router_model.get_llm_client()
+                result = await call_model(client, provider, router_model.get_router_model(), 700)
         else:
-            client, provider = _get_llm_client()
-            result = await call_model(client, provider, _get_router_model(), 700)
+            client, provider = router_model.get_llm_client()
+            result = await call_model(client, provider, router_model.get_router_model(), 700)
         # Human confirmation is not recipient ambiguity. Fail closed if the
         # model omits/mistypes readiness, or contradicts it with ask/next.
         if result.get('action') in ('next', 'ask') and result.get('human_input_required') is not False:
@@ -155,7 +153,7 @@ def latest_human(db, workspace_id, target):
     )), None)
 
 
-async def completion_targets(db, workspace, channel, event, *,
+async def completion_targets(db, workspace, channel, event, *, access: CompletionAccess,
                              prepare=False, committed=False, assignment_id=None,
                              decision_before_lock: CompletionDecision | None = None):
     """Called only for dynamic conversation channels when the flag is enabled."""
@@ -167,10 +165,9 @@ async def completion_targets(db, workspace, channel, event, *,
         return []
     if channel.response_mode == 'passive':
         return []
-    from app.mods.workspace_mod import _agent_chat_stopped
     if not prepare:
         db.execute(select(Channel).where(Channel.id == channel.id).with_for_update()).scalar_one()
-    stopped = _agent_chat_stopped(db, workspace, channel)
+    stopped = is_room_stopped(db, workspace, channel)
     if stopped and decision_before_lock is None:
         return []
     store = EventStore(db, workspace.id, Service())
@@ -229,7 +226,7 @@ async def completion_targets(db, workspace, channel, event, *,
     # Require already-approved access for automatic continuation. The router
     # cannot grant or broaden rights; thread-only permission stays independent.
     candidates = [m for m in members if m.agent_name != sender and not m.request_approver_email
-                  and request_access(db, workspace.id, channel, m, requester) == 'yes']
+                  and access(channel, m, requester) == 'yes']
     if decision_before_lock is not None:
         earlier = decision_before_lock.question.candidates
         current = {member.agent_name: member for member in candidates}
@@ -271,14 +268,14 @@ async def completion_targets(db, workspace, channel, event, *,
     # model call. Recheck before publishing a new assignment.
     current_root = latest_human(db, workspace.id, event.target)
     if (not current_root or current_root.id != root.id or (current_root.metadata_ or {}).get('recalled')
-            or _agent_chat_stopped(db, workspace, channel)):
+            or is_room_stopped(db, workspace, channel)):
         state['finished'] = True
         return finish('wait', 'The request was stopped or superseded.')
     for member in candidates:
         db.refresh(member)
     current_members = set(db.execute(select(ChannelMember.agent_name).where(ChannelMember.channel_id == channel.id)).scalars())
     names = [m.agent_name for m in candidates if m.agent_name in current_members and m.status != 'removed' and not m.request_approver_email
-             and request_access(db, workspace.id, channel, m, requester) == 'yes']
+             and access(channel, m, requester) == 'yes']
     if not names:
         state['finished'] = True
         return finish('wait', 'Access changed while choosing the next agent.')

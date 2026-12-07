@@ -17,7 +17,7 @@ workspace_post_reply and workspace_post_message take `files` (Pixel Team #66):
 files in Files, by file_id or path, that go with the message as a person's
 attachments do (attachments, below).
 
-What a bot may do in Files: as for the knowledge base (bot_knowledge._bot),
+What a bot may do in Files: as for the knowledge base,
 the access model's rights of the bot, which include its owner's unless other
 people may call the bot. It changes Files only while its owner is in the team
 (any role: the web asks no more of a person to upload, make folders or use
@@ -26,6 +26,8 @@ the web takes. It never deletes for good: the trash only, no purge.
 """
 
 from app.services.bot_paging import Document, InvalidCursor, Page, schemas
+from app.services.bot_resource_access import bot_file_access
+from app.services.bot_tool_io import string_arg, text_result
 from app.services.event_store import EventStore, ReceiptId, Service
 import base64
 import binascii
@@ -143,15 +145,6 @@ _IMAGE_SIDE = 1600             # longest side a photo is sent at
 _IMAGE_BYTES = 4 * 1024 * 1024  # a photo that cannot be made smaller than this is not sent
 
 
-def _text(t: str, error: bool = False) -> dict:
-    return {"content": [{"type": "text", "text": t}], "isError": error}
-
-
-def _given(args: dict, key: str) -> Optional[str]:
-    v = args.get(key)
-    return v if isinstance(v, str) else None
-
-
 # ---------------------------------------------------------------------------
 # The waking message's files
 # ---------------------------------------------------------------------------
@@ -165,7 +158,7 @@ def _trigger(db, workspace_id, fields: dict) -> Optional[dict]:
             "timestamp": row.timestamp}
 
 
-def _files(db, cfg, fields: dict) -> list:
+def message_files(db, cfg, fields: dict) -> list:
     from app.services.message_attachments import _readable
     event = _trigger(db, cfg.workspace_id, fields)
     return _readable(db, cfg.workspace_id, event) if event else []
@@ -173,7 +166,7 @@ def _files(db, cfg, fields: dict) -> list:
 
 def files_note(db, cfg, fields: dict) -> str:
     """The lines workspace_read_thread ends with when the message has files; "" when none."""
-    files = _files(db, cfg, fields)
+    files = message_files(db, cfg, fields)
     if not files:
         return ""
     from app.services.grokbot_agent import pass_back
@@ -203,7 +196,7 @@ def _image(data: bytes, mime: str) -> Optional[tuple]:
         return (data, mime) if len(data) <= _IMAGE_BYTES and mime in ("image/jpeg", "image/png", "image/webp", "image/gif") else None
 
 
-def _opened(record, filename: str, where: str, images: bool, args: dict, cfg) -> dict:
+def open_file(record, filename: str, where: str, images: bool, args: dict, cfg) -> dict:
     """The file as an MCP tool result: a photo as an image, a text file as text."""
     from app.services.message_attachments import _is_text
     from app.storage import get_file_store
@@ -211,37 +204,30 @@ def _opened(record, filename: str, where: str, images: bool, args: dict, cfg) ->
     try:
         page = Page.open(args, "file", cfg.workspace_id, cfg.agent_name, record.id, record.storage_key)
     except InvalidCursor as exc:
-        return _text(str(exc), error=True)
+        return text_result(str(exc), error=True)
     data = get_file_store().read(record.storage_key)
     mime = (record.content_type or "").split(";")[0].strip().lower()
     if mime.startswith("image/"):
         if not images:
-            return _text(f"{filename} is an image; this tool gives you text only.", error=True)
+            return text_result(f"{filename} is an image; this tool gives you text only.", error=True)
         image = _image(data, mime)
         if image is None:
-            return _text(f"{filename} is an image this tool cannot send (too large or not readable).", error=True)
+            return text_result(f"{filename} is an image this tool cannot send (too large or not readable).", error=True)
         return {"content": [
             {"type": "text", "text": f"{filename}, {where} (file_id {record.id}). Image complete."},
             {"type": "image", "data": base64.b64encode(image[0]).decode("ascii"), "mimeType": image[1]},
         ], "isError": False}
     if _is_text(record.content_type, record.filename) and b"\x00" not in data[:4096]:
         text = data.decode("utf-8", errors="replace")
-        return _text(page.render([Document(text)] if not page.offset else [],
+        return text_result(page.render([Document(text)] if not page.offset else [],
                                  header=f"--- {filename} ({record.content_type}, file_id {record.id}) ---",
                                  remaining="file text"))
-    return _text(f"{filename} ({record.content_type}) is neither an image nor text: it cannot be opened here.", error=True)
+    return text_result(f"{filename} ({record.content_type}) is neither an image nor text: it cannot be opened here.", error=True)
 
 
 # ---------------------------------------------------------------------------
 # The team's Files, with the bot's rights
 # ---------------------------------------------------------------------------
-
-def _access(db, cfg, owner_email: Optional[str]):
-    """(the bot as a principal, a check `record, right -> may it`), decided as for the knowledge base."""
-    from app.services.access_model import resource_for_file
-    from app.services.bot_knowledge import _bot
-    return _bot(db, str(cfg.workspace_id), cfg.agent_name, owner_email, resource_for=resource_for_file)
-
 
 def _readable_query(db, cfg, bot, status: str = "active"):
     """Records that may be readable to the bot: its own reach or its owner's (the exact check follows)."""
@@ -255,8 +241,8 @@ def _readable_query(db, cfg, bot, status: str = "active"):
     return select(FileRecord).where(FileRecord.workspace_id == wid, FileRecord.status == status, or_(*reach))
 
 
-def _record(db, cfg, may, file_id: Optional[str], path: Optional[str]):
-    """The active file in Files a file_id or path names, if the bot may read it."""
+def find_file(db, cfg, file_id: Optional[str], path: Optional[str]):
+    """The active file in Files a file_id or path names, excluding folder markers."""
     from app.models import FileRecord
     wid = str(cfg.workspace_id)
     record = None
@@ -269,7 +255,7 @@ def _record(db, cfg, may, file_id: Optional[str], path: Optional[str]):
             FileRecord.filename == path.strip().strip("/"), FileRecord.workspace_id == wid,
             FileRecord.status == "active",
         ).limit(1)).scalars().first()
-    if record is None or record.filename.rsplit("/", 1)[-1] == ".keep" or not may(record, "read"):
+    if record is None or record.filename.rsplit("/", 1)[-1] == ".keep":
         return None
     return record
 
@@ -283,10 +269,9 @@ def _size(n: Optional[int]) -> str:
     return f"{n / (1024 * 1024):.1f} MB"
 
 
-def list_files(db, cfg, owner_email: Optional[str], args: dict) -> dict:
+def list_files(db, cfg, owner_email: Optional[str], args: dict, *, bot, may) -> dict:
     from app.services import files_write as fw
     from app.models import FileRecord
-    bot, may = _access(db, cfg, owner_email)
     if args.get("trash") is True:
         page = Page.open(args, "file-trash", cfg.workspace_id, cfg.agent_name, owner_email)
         rows = db.scalars(_readable_query(db, cfg, bot, "deleted").order_by(FileRecord.id))
@@ -296,13 +281,13 @@ def list_files(db, cfg, owner_email: Optional[str], args: dict) -> dict:
             when = f", deleted {e['deleted_at'][:16].replace('T', ' ')}" if e["deleted_at"] else ""
             count = f", {e['file_count']} files" if e["kind"] == "folder" else ""
             lines.append(f"- {e['kind']} {e['path']}{count}{when} · trash_id {e['trash_id']}")
-        return _text(page.render(lines, header=f"In the trash ({len(entries)}), newest first:",
+        return text_result(page.render(lines, header=f"In the trash ({len(entries)}), newest first:",
                                  empty="The trash has nothing you may see."))
 
-    raw = _given(args, "folder") or ""
+    raw = string_arg(args, "folder") or ""
     folder = fw.normalize_folder_path(raw) if raw.strip("/ ") else ""
     if folder is None:
-        return _text("That is not a folder path.", error=True)
+        return text_result("That is not a folder path.", error=True)
     if folder:
         folder = fw.folder_named(db, str(cfg.workspace_id), folder) or folder
     recursive = args.get("recursive") is True
@@ -313,7 +298,7 @@ def list_files(db, cfg, owner_email: Optional[str], args: dict) -> dict:
     rows = db.scalars(query.order_by(FileRecord.filename, FileRecord.id))
     rows = [r for r in rows if may(r, "read")]
     if not rows:
-        return _text(f'Files has no folder "{folder}" with anything you may see.' if folder
+        return text_result(f'Files has no folder "{folder}" with anything you may see.' if folder
                      else "Files has nothing you may see.")
 
     prefix = f"{folder}/" if folder else ""
@@ -338,20 +323,7 @@ def list_files(db, cfg, owner_email: Optional[str], args: dict) -> dict:
         lines += [f"- Folder {prefix}{sub}/ ({n} files)" for sub, n in sorted(folders.items())]
     if files:
         lines += [f"- {r.filename} · {r.content_type} · {_size(r.size)} · file_id {r.id}" for r in files]
-    return _text(page.render(lines[page.offset:], header=heading, empty="(empty)"))
-
-
-def _writer(db, cfg, owner_email: Optional[str]) -> Optional[str]:
-    """Why the bot may not change Files, or None when it may."""
-    from app.models import Workspace
-    from app.services.access_model import role_for_email
-    owner = (owner_email or "").strip().lower()
-    if not owner:
-        return "You have no owner in this team, so you cannot change Files."
-    workspace = db.get(Workspace, str(cfg.workspace_id))
-    if workspace is None or role_for_email(db, workspace, owner) is None:
-        return "Your owner is no longer in this team, so you cannot change Files."
-    return None
+    return text_result(page.render(lines[page.offset:], header=heading, empty="(empty)"))
 
 
 def _destination(db, wid: str, value: str, create: bool) -> str:
@@ -373,17 +345,17 @@ async def upload(db, cfg, fields: dict, owner_email: Optional[str], args: dict) 
     from app.storage import get_file_store
 
     wid = str(cfg.workspace_id)
-    sources = [k for k in ("text", "base64", "url") if _given(args, k) is not None]
+    sources = [k for k in ("text", "base64", "url") if string_arg(args, k) is not None]
     if len(sources) != 1:
         raise fw.Refused(400, "Give exactly one of text, base64 or url.")
-    raw = _given(args, "folder") or ""
+    raw = string_arg(args, "folder") or ""
     folder = fw.normalize_folder_path(raw) if raw.strip("/ ") else ""
     if folder is None:
         raise fw.Refused(400, "That is not a folder path.")
     folder = _destination(db, wid, folder, args.get("create_folder") is True)
 
-    name = _given(args, "name")
-    content_type = (_given(args, "content_type") or "").strip() or None
+    name = string_arg(args, "name")
+    content_type = (string_arg(args, "content_type") or "").strip() or None
     if sources[0] == "text":
         data = args["text"].encode("utf-8")
     elif sources[0] == "base64":
@@ -403,7 +375,7 @@ async def upload(db, cfg, fields: dict, owner_email: Optional[str], args: dict) 
         guessed = mimetypes.guess_type(leaf)[0]
         content_type = guessed or ("text/plain" if sources[0] == "text" else "application/octet-stream")
 
-    vis = _given(args, "visibility")
+    vis = string_arg(args, "visibility")
     room = (fields.get("c") or "").removeprefix("channel/") if (fields.get("c") or "").startswith("channel/") else None
     from app.services import virtual_rooms
     from fastapi import HTTPException
@@ -444,17 +416,16 @@ async def upload(db, cfg, fields: dict, owner_email: Optional[str], args: dict) 
             [] if virtual else [event])
 
 
-def manage(db, cfg, owner_email: Optional[str], args: dict) -> tuple:
+def manage(db, cfg, args: dict, *, may) -> tuple:
     """(the answer, the events to emit) for workspace_manage_files."""
     from app.services import files_write as fw
 
     wid = str(cfg.workspace_id)
-    _, may = _access(db, cfg, owner_email)
     may_act = lambda r: may(r, "act")  # noqa: E731
     source = f"openagents:{cfg.agent_name}"
-    action = _given(args, "action")
-    raw = (_given(args, "path") or "").strip().strip("/")
-    file_id = _given(args, "file_id")
+    action = string_arg(args, "action")
+    raw = (string_arg(args, "path") or "").strip().strip("/")
+    file_id = string_arg(args, "file_id")
 
     if action == "create_folder":
         path = fw.normalize_folder_path(raw)
@@ -468,7 +439,7 @@ def manage(db, cfg, owner_email: Optional[str], args: dict) -> tuple:
         return f"Made the folder {path}.", [event]
 
     if action == "restore":
-        trash_id = (_given(args, "trash_id") or "").strip()
+        trash_id = (string_arg(args, "trash_id") or "").strip()
         if not trash_id:
             raise fw.Refused(400, "Give the trash_id workspace_list_files lists with trash true.")
         entry = [r for r in fw.trashed_records(db, wid) if fw.trash_key(r) == trash_id]
@@ -484,7 +455,9 @@ def manage(db, cfg, owner_email: Optional[str], args: dict) -> tuple:
     if action not in ("move", "trash"):
         raise fw.Refused(400, "action is one of create_folder, move, trash, restore.")
 
-    record = _record(db, cfg, may, file_id, None if file_id else raw)
+    record = find_file(db, cfg, file_id, None if file_id else raw)
+    if record is not None and not may(record, "read"):
+        record = None
     folder = None
     if record is None:
         if file_id or not raw:
@@ -504,7 +477,7 @@ def manage(db, cfg, owner_email: Optional[str], args: dict) -> tuple:
         what = f"the folder {e['path']} ({e['file_count']} files)" if e["kind"] == "folder" else e["path"]
         return f"Moved {what} to the trash: trash_id {e['trash_id']} brings it back.", events
 
-    to = (_given(args, "to") or "").strip()
+    to = (string_arg(args, "to") or "").strip()
     if not to.strip("/"):
         raise fw.Refused(400, "Give the new path in to.")
     create = args.get("create_folder") is True
@@ -597,10 +570,14 @@ def attachments(db, cfg, owner_email: Optional[str], channel, reader: Optional[s
         return []
     if not isinstance(wanted, list) or not all(isinstance(w, str) and w.strip() for w in wanted):
         raise fw.Refused(400, "files is a list of file_ids or paths in Files.")
-    _, may = _access(db, cfg, owner_email)
+    _, may = bot_file_access(db, cfg, owner_email)
     out = []
     for given in (w.strip() for w in wanted):
-        record = _record(db, cfg, may, given, None) or _record(db, cfg, may, None, given)
+        record = find_file(db, cfg, given, None)
+        if record is None or not may(record, "read"):
+            record = find_file(db, cfg, None, given)
+            if record is None or not may(record, "read"):
+                record = None
         if record is None:
             raise fw.Refused(404, f'No file "{given}" in Files that you may read.')
         if any(a["fileId"] == record.id for a in out):

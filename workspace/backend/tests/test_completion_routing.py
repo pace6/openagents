@@ -7,11 +7,12 @@ from uuid import uuid4
 import pytest
 from app.config import config
 from app.models import CloudAgentConfig, EventRecord
-from app.services import completion_routing as routing
+from app.services import room_completion as routing
+from app.services import thread_agent_requests
 
 decide_original = routing.decide
 from app.services.thread_collaboration import apply_instructions, save
-from openagents.core.onm_mods import PipelineContext
+from app.event_context import EventContext
 from tests.test_response_mode import multi_agent_workspace, router_workspace
 from tests.test_llm_router import _make_event, _mock_anthropic_response, prepare_room_post
 
@@ -41,10 +42,13 @@ def completion(ws, ch, sender='agent-master', parent='root', content='Implemente
 def route(db, setup, event):
     ws, ch, _, _ = setup
     db.flush()
-    ctx = PipelineContext(network_id=ws.id, agent_address=event.source, db=db, workspace=ws)
+    ctx = EventContext(network_id=ws.id, agent_address=event.source, db=db, workspace=ws)
     plan = asyncio.run(prepare_room_post(event, ctx))
     if plan.route_completion:
-        targets = asyncio.run(routing.completion_targets(db, ws, ch, event))
+        def access(room, agent, requester):
+            return thread_agent_requests.request_access(db, ws.id, room, agent, requester)
+
+        targets = asyncio.run(routing.completion_targets(db, ws, ch, event, access=access))
         event.metadata['target_agents'] = targets or ['__no_response__']
     apply_instructions(event, ctx)
     db.flush()
@@ -113,7 +117,7 @@ def test_only_current_completed_assignments_can_continue(db, setup, monkeypatch,
         db.add(EventRecord(id='new-root', network_id=ws.id, type=root.type, source=root.source,
             target=root.target, payload={'content': 'New task'}, metadata_={}, timestamp=200)); db.flush()
     if case == 'passive': ch.response_mode = 'passive'
-    if case == 'stopped': monkeypatch.setattr('app.mods.workspace_mod._agent_chat_stopped', lambda *args: True)
+    if case == 'stopped': monkeypatch.setattr('app.services.room_completion.is_room_stopped', lambda *args: True)
     if case == 'recalled': root.metadata_ = {**root.metadata_, 'recalled': True}
     assert route(db, setup, event) in (None, ['__no_response__'])
     model.assert_not_awaited()
@@ -143,7 +147,7 @@ def test_parallel_assignees_finish_before_followup_decision(db, setup):
 @pytest.mark.parametrize('permission', ['no', 'approval'])
 def test_automatic_followup_never_grants_permission(db, setup, monkeypatch, permission):
     ws, ch, _, model = setup
-    monkeypatch.setattr(routing, 'request_access', lambda *args: permission)
+    monkeypatch.setattr(thread_agent_requests, 'request_access', lambda *args: permission)
     assert route(db, setup, completion(ws, ch)) == ['__no_response__']
     model.assert_not_awaited()
 
@@ -201,11 +205,11 @@ def test_disabled_feature_preserves_existing_assignee_guard(db, setup, monkeypat
 ])
 def test_model_contract(monkeypatch, raw, action):
     monkeypatch.setattr(config, 'ROUTER_LLM_ENABLED', True)
-    monkeypatch.setattr('app.mods.workspace_mod._get_router_api_key', lambda: 'test')
+    monkeypatch.setattr('app.services.router_model.get_router_api_key', lambda: 'test')
     model = MagicMock()
     model.with_options.return_value = model
     model.messages.create.return_value = _mock_anthropic_response(raw)
-    monkeypatch.setattr('app.mods.workspace_mod._get_llm_client', lambda: (model, 'anthropic'))
+    monkeypatch.setattr('app.services.router_model.get_llm_client', lambda: (model, 'anthropic'))
     assert asyncio.run(routing.decide({'request': 'Review'}))['action'] == action
     assert model.messages.create.call_args.kwargs['timeout'] == 15
 
@@ -215,14 +219,14 @@ def test_completed_answer_awaiting_human_confirmation_has_no_agent_chooser(db, s
     root.payload = {'content': 'Close all browser tabs.'}
     monkeypatch.setattr(routing, 'decide', decide_original)
     monkeypatch.setattr(config, 'ROUTER_LLM_ENABLED', True)
-    monkeypatch.setattr('app.mods.workspace_mod._get_router_api_key', lambda: 'test')
+    monkeypatch.setattr('app.services.router_model.get_router_api_key', lambda: 'test')
     model = MagicMock()
     model.with_options.return_value = model
     model.messages.create.return_value = _mock_anthropic_response(
         '{"action":"ask","human_input_required":true,'
         '"task":"Should the remaining shared tabs be closed?",'
         '"reason":"The user must confirm closing other agents tabs."}')
-    monkeypatch.setattr('app.mods.workspace_mod._get_llm_client', lambda: (model, 'anthropic'))
+    monkeypatch.setattr('app.services.router_model.get_llm_client', lambda: (model, 'anthropic'))
     event = completion(ws, ch, content=(
         'I closed my four tabs. The other seven belong to other agents and may '
         'still be in use. Tell me if you want them closed too and I can do it.'))
@@ -242,7 +246,7 @@ def test_changes_during_model_call_cancel_dispatch(db, setup, monkeypatch, chang
                 source=root.source, target=root.target, payload={'action': 'stop', 'channel': ch.name},
                 metadata_={}, timestamp=200)); db.flush()
         elif change == 'permission':
-            monkeypatch.setattr(routing, 'request_access', lambda *args: 'no')
+            monkeypatch.setattr(thread_agent_requests, 'request_access', lambda *args: 'no')
         else:
             db.add(EventRecord(id='new-human', network_id=ws.id, type=root.type, source=root.source,
                 target=root.target, payload={'content': 'Changed my mind'}, metadata_={}, timestamp=200)); db.flush()
@@ -475,12 +479,12 @@ def test_service_approval_requirement_cannot_be_bypassed(db, setup):
 @pytest.mark.parametrize('model_name,thinking_disabled', [('DeepSeek-V4.1-flash', True), ('gpt-4o-mini', False)])
 def test_completion_model_settings_and_human_wait(monkeypatch, model_name, thinking_disabled):
     monkeypatch.setattr(config, 'ROUTER_LLM_ENABLED', True)
-    monkeypatch.setattr('app.mods.workspace_mod._get_router_api_key', lambda: 'test')
-    monkeypatch.setattr('app.mods.workspace_mod._get_router_model', lambda: model_name)
+    monkeypatch.setattr('app.services.router_model.get_router_api_key', lambda: 'test')
+    monkeypatch.setattr('app.services.router_model.get_router_model', lambda: model_name)
     client = MagicMock()
     client.with_options.return_value = client
     client.chat.completions.create.return_value.choices[0].message.content = '{"action":"wait","reason":"The human must log in and clarify the task."}'
-    monkeypatch.setattr('app.mods.workspace_mod._get_llm_client', lambda: (client, 'openai'))
+    monkeypatch.setattr('app.services.router_model.get_llm_client', lambda: (client, 'openai'))
     decision = asyncio.run(routing.decide({'request': 'Test Twitter', 'latest_result': 'Please log in and tell me what to test.'}))
     assert decision['action'] == 'wait'
     args = client.chat.completions.create.call_args.kwargs
@@ -491,11 +495,11 @@ def test_completion_model_settings_and_human_wait(monkeypatch, model_name, think
 def test_completion_provider_failure_pauses_without_a_fictional_handoff(db, setup, monkeypatch):
     ws, ch, root, _ = setup
     monkeypatch.setattr(config, 'ROUTER_LLM_ENABLED', True)
-    monkeypatch.setattr('app.mods.workspace_mod._get_router_api_key', lambda: 'test')
+    monkeypatch.setattr('app.services.router_model.get_router_api_key', lambda: 'test')
     client = MagicMock()
     client.with_options.return_value = client
     client.messages.create.side_effect = TimeoutError('provider timeout')
-    monkeypatch.setattr('app.mods.workspace_mod._get_llm_client', lambda: (client, 'anthropic'))
+    monkeypatch.setattr('app.services.router_model.get_llm_client', lambda: (client, 'anthropic'))
     monkeypatch.setattr(routing, 'decide', decide_original)
     event = completion(ws, ch, content='The page is open. Please log in and tell me what to test.')
     assert route(db, setup, event) == ['__no_response__']
@@ -517,9 +521,9 @@ def completion_clients(monkeypatch):
     factory = MagicMock(return_value=primary)
     monkeypatch.setattr(message_router, 'get_client', factory)
     general = MagicMock(return_value=(backup, 'openai'))
-    monkeypatch.setattr('app.mods.workspace_mod._get_llm_client', general)
-    monkeypatch.setattr('app.mods.workspace_mod._get_router_api_key', lambda: 'backup-key')
-    monkeypatch.setattr('app.mods.workspace_mod._get_router_model', lambda: 'DeepSeek-V4.1-flash')
+    monkeypatch.setattr('app.services.router_model.get_llm_client', general)
+    monkeypatch.setattr('app.services.router_model.get_router_api_key', lambda: 'backup-key')
+    monkeypatch.setattr('app.services.router_model.get_router_model', lambda: 'DeepSeek-V4.1-flash')
     return primary, backup, factory, general
 
 
@@ -580,7 +584,7 @@ def test_completion_both_models_fail_waits(completion_clients, monkeypatch, fail
     primary, backup, _, general = completion_clients
     primary.chat.completions.create.side_effect = TimeoutError()
     if failure == 'missing_key':
-        monkeypatch.setattr('app.mods.workspace_mod._get_router_api_key', lambda: '')
+        monkeypatch.setattr('app.services.router_model.get_router_api_key', lambda: '')
     elif failure == 'exception':
         backup.chat.completions.create.side_effect = TimeoutError()
     else:
@@ -598,6 +602,6 @@ def test_completion_disabled_calls_neither_model(completion_clients, monkeypatch
 
 
 def test_dedicated_completion_works_without_general_key(completion_clients, monkeypatch):
-    monkeypatch.setattr('app.mods.workspace_mod._get_router_api_key', lambda: '')
+    monkeypatch.setattr('app.services.router_model.get_router_api_key', lambda: '')
     assert asyncio.run(routing.decide({}))['action'] == 'next'
     completion_clients[3].assert_not_called()

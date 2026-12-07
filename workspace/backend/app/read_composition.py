@@ -31,19 +31,19 @@ from app.infrastructure.direct_message_effects import DirectPostEffects
 from app.infrastructure.postgres.agent_lifecycle import PostgresAgentLifecycle
 from app.infrastructure.postgres.conversations import _effects as _effects
 from app.infrastructure.postgres.conversations import (
-    PostgresAssistantNotes, PostgresInbox, PostgresMessages, PostgresUnitOfWork, open_read_scope,
+    PostgresAssistantNotes, PostgresInbox, PostgresMessages, PostgresUnitOfWork, _scope_state, open_read_scope,
     schedule_effects,
 )
 from app.infrastructure.postgres.direct_messages import PostgresDirectMessageContext
 from app.infrastructure.postgres.deferred_routing import PostgresDeferredRouting
-from app.infrastructure.postgres.network_events import PostgresAgentCommands, PostgresNetworkEvents
+from app.infrastructure.postgres.network_events import PostgresAgentCommands, PostgresNetworkEvents, PostgresPresence
 from app.infrastructure.postgres.owned_changes import PostgresBrowserTabs, PostgresEntries, PostgresFiles
 from app.infrastructure.postgres.room_completion import PostgresRoomCompletion
 from app.infrastructure.postgres.room_messages import PostgresRoomPosting, open_room_post_scope
 from app.infrastructure.postgres.rooms import PostgresRoomAccess, PostgresRooms
 from app.infrastructure.postgres.task_progress import PostgresTaskProgress
 from app.infrastructure.room_delivery import RoomDelivery
-from app.services import completion_routing
+from app.services import room_completion, thread_agent_requests
 from app.services.event_delivery import notify_hosted_reply, notify_posted_people, publish_event_snapshot
 from app.services.message_staging import bind_message_writes
 from app.boundary.owned_change_recording import bind_owned_change_recording
@@ -119,7 +119,7 @@ def bind_read_ports():
     bind_room_lifecycle(RoomLifecycle(work, rooms, room_access, room_access, room_access), open_read_scope)
     commands = PostgresAgentCommands(work)
     network_events.bind_network_events(
-        WorkspaceEvents(work, PostgresNetworkEvents(), commands),
+        WorkspaceEvents(work, PostgresNetworkEvents(), commands, PostgresPresence()),
         RoomAgentWork(work, commands),
         open_read_scope,
     )
@@ -141,7 +141,11 @@ def bind_read_ports():
     cloud_agent.bind_direct_reply(post_hosted_direct_reply)
     delivery = RoomDelivery(invoke_hosted)
     run_routing = partial(run_with_async_effects, _background_scope)
-    completion = RoomCompletion(work, PostgresRoomCompletion(messages), completion_routing, delivery)
+    def completion_access(room, agent, requester):
+        store = _scope_state.get().store
+        return thread_agent_requests.request_access(store.db, store.workspace_id, room, agent, requester)
+
+    completion = RoomCompletion(work, PostgresRoomCompletion(messages, completion_access), room_completion, delivery)
     tasks = PostgresTaskProgress(work)
     follow_ups = RoomFollowUpRunner(completion, TaskProgress(work, tasks, tasks), run_routing)
     bind_room_follow_ups(follow_ups)

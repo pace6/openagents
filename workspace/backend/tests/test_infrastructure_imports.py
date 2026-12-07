@@ -1,4 +1,5 @@
 import ast
+import re
 import sys
 from collections import defaultdict, deque
 from dis import get_instructions
@@ -24,8 +25,6 @@ STANDING_EDGES = {
 LEGACY_EDGES = {
     ("app.services.thread_agent_requests", "app.routers.issues"): "Issue participation reads, removed by the Issues slice.",
     ("app.services.guest_links", "app.boundary.conversations"): "Guest chat reads, removed by the Sharing/Access slice.",
-    ("app.services.guest_links", "app.routers.network"): "Guest workspace lookup and presence, removed by the Sharing/Access slice.",
-    ("app.services.room_agents", "app.routers.network"): "Scoped agent workspace lookup, removed by the Sharing/Access slice.",
     ("app.services.service_requests", "app.routers.issues"): "Issue participation on an approval release, removed by the Issues slice.",
     ("app.services.agent_sharing_requests", "app.routers.sharing"): "Agent sharing request membership, removed by the Sharing/Access slice.",
     ("app.services.public_shares", "app.routers.web_projects"): "Shared project archive reads, removed by the Sharing/Access slice.",
@@ -43,26 +42,19 @@ ROOM_ROUTING_EDGES = (
     ("app.services.bot_rooms", "app.boundary.conversations"),
     ("app.services.grokbot_agent", "app.boundary.conversations"),
     ("app.services.guest_links", "app.boundary.conversations"),
-    ("app.services.guest_links", "app.routers.network"),
     ("app.services.hermes_agent", "app.boundary.conversations"),
     ("app.services.hermes_agent", "app.routers.bot_mcp"),
     ("app.services.public_shares", "app.routers.web_projects"),
-    ("app.services.room_agents", "app.routers.network"),
     ("app.services.service_requests", "app.routers.issues"),
     ("app.services.thread_agent_requests", "app.routers.issues"),
     ("app.services.yumi", "app.main"),
 )
 ADAPTER_ENTRY_OWNERS = {
-    ("deferred_routing", "app.mods.workspace_mod"): "#148 push 5: Move _route_with_llm and _routing_choice from workspace_mod into Room.",
     ("deferred_routing", "app.services.service_requests"): "Approval/Sharing slice.",
-    ("room_completion", "app.services.completion_routing"): "#148 push 5: Move completion_targets and its Room routing helpers from completion_routing into Room.",
-    ("room_messages", "app.infrastructure.postgres.task_progress"): "Tasks slice.",
-    ("room_messages", "app.mods.workspace_mod"): "#148 push 5: Move room posting's failure-report, mention, routing, notice, membership and task-position helpers from workspace_mod to the modules that own those rules.",
     ("room_messages", "app.services.review_handoff"): "Workflow slice.",
     ("room_messages", "app.services.service_requests"): "Approval/Sharing slice.",
     ("room_messages", "app.services.thread_agent_requests"): "Issues slice.",
     ("room_messages", "app.services.workflow"): "Workflow slice.",
-    ("task_progress", "app.mods.workspace_mod"): "#148 push 5: Move task progress's approval check, prompt, classifier, position and transition notification helpers from workspace_mod into the Kanban task code.",
 }
 ADAPTER_EDGE_EXCEPTIONS = {
     (f"app.infrastructure.postgres.{root}", first_import, edge): owner
@@ -72,7 +64,6 @@ ADAPTER_EDGE_EXCEPTIONS = {
 LEGACY_ADAPTER_IMPORTS = {
     ("app.routers.workspaces", "app.infrastructure.postgres.network_events"): "W4/W5 model and skill commands.",
     ("app.services.guest_links", "app.infrastructure.postgres.network_events"): "Sharing relocation commands.",
-    ("app.mods.workspace_mod", "app.infrastructure.postgres.network_events"): "Room routing's legacy Stop reader.",
 }
 BRIDGE_RECEIVERS = ("app.services", "app.infrastructure", "app.business", "app.mods")
 MESSAGE_STAGING_OWNERS = {
@@ -289,6 +280,20 @@ def direct_boundary_imports():
 
 def test_direct_boundary_imports_are_listed():
     assert_listed(direct_boundary_imports(), {**LEGACY_EDGES, **STANDING_EDGES})
+
+
+def test_workspace_production_has_no_event_pipeline():
+    obsolete = re.compile(
+        r"\b(?:pipeline_factory|onm_pipeline|PipelineContext|Pipeline|AuthMod|WorkspaceMod|PersistenceMod|"
+        r"GuardMod|TransformMod|ObserveMod|_emit_event|_emit_event_blocking)\b|\bapp\.mods\b"
+    )
+    references = [
+        f"{path.relative_to(BACKEND)}:{line}"
+        for _, path in sources_in()
+        for line, text in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        if obsolete.search(text)
+    ]
+    assert not references, "Workspace event pipeline references: " + ", ".join(references)
 
 
 def test_direct_scan_checks_a_service_callback_with_a_local_boundary_import(tmp_path, monkeypatch):

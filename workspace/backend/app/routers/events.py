@@ -2,7 +2,7 @@
 """
 ONM Event endpoints — the core of the event-native API.
 
-POST /v1/events    Send any event into the mod pipeline
+POST /v1/events    Receive a Workspace event
 GET  /v1/events    Poll events (filter by after, target, channel, type)
 """
 
@@ -39,13 +39,12 @@ from app.business.direct_messages import (
     COMPLETED_STATUS_KINDS, FAILED_STATUS_KINDS, SESSION_REVOKED,
     DeliveryConflict, DirectMessageRejected, structured_status_kind,
 )
-from app.boundary.network_events import poll_network_events, post_control_event
+from app.boundary.network_events import poll_network_events, post_control_event, record_network_event
 from app.business.conversations import AppendedMessage, AssistantHistory, AssistantTimeline, Poll
 from app.business.network_events import CONTROL_EVENT, CommandSessionRevoked
 from app.business.room_messages import AppendedRoomMessage, RoomMessageRejected, RoutingAssignment
 from app.database import SessionLocal, get_db
 from app.models import Channel, ChannelMember, EventRecord, Node, Workspace
-from app.pipeline_factory import pipeline
 from app.response import ResponseCode, json_response, success_response
 from app.routers.network import _verify_workspace_access, _workspace_filter
 from app.services import link_previews
@@ -75,7 +74,8 @@ from app.services.unread_window import unread_cutoff_ms
 from app.services.read_state import stream_allows as read_state_stream_allows
 from app.services.poll_queries import dm_generation, poll_generation, resume_cursor, stream_head
 from openagents.core.onm_events import Event
-from openagents.core.onm_mods import EventRejected, PipelineContext
+from openagents.core.onm_mods import EventRejected
+from app.event_context import EventContext
 
 logger = logging.getLogger(__name__)
 
@@ -187,7 +187,7 @@ def _resolve_and_auth_cached(db, network, token, authorization):
 
 
 # ---------------------------------------------------------------------------
-# POST /v1/events — send an event through the pipeline
+# POST /v1/events — authorize and dispatch an event
 # ---------------------------------------------------------------------------
 
 def _extract_bearer(authorization: Optional[str]) -> Optional[str]:
@@ -246,12 +246,9 @@ def send_event(
     authorization: Optional[str] = Header(None),
 ):
     """
-    Send an event into the network pipeline.
+    Authorize and route the event to its Workspace operation.
 
-    The event flows through mod/auth → mod/workspace → mod/persistence
-    before delivery to the target.
-
-    Deliberately a `def` handler (threadpool): the pipeline's DB writes,
+    Deliberately a `def` handler (threadpool): the operations' DB writes,
     pool-checkout waits, and the sync LLM routing call must never run on
     the event loop.
     """
@@ -274,11 +271,11 @@ def send_event(
 
     from app.services import virtual_rooms
     if virtual_rooms.is_virtual_target(body.target):
-        from app.services.virtual_replies import post_from_connector
+        from app.boundary.virtual_replies import post_from_connector
         return post_from_connector(db, workspace, body, x_workspace_token, authorization, background_tasks)
 
     # v1.1 visibility: a person may not post into a private thread they are
-    # not a participant of (machines are exempt; the pipeline auth mod still
+    # not a participant of (machines are exempt; event authorization still
     # runs its own checks after this).
     _viewer = None
     if body.target and str(body.target).startswith("channel/"):
@@ -352,8 +349,8 @@ def send_event(
         network=str(workspace.id),
     )
 
-    # Build pipeline context — extra kwargs become context.extra dict
-    context = PipelineContext(
+    # Keep event authorization and the operation on the request session.
+    context = EventContext(
         network_id=str(workspace.id),
         agent_address=source,
         db=db,
@@ -462,7 +459,7 @@ def _process_event(event, context, background_tasks):
         elif room_lifecycle:
             result = asyncio.run(post_room_lifecycle(event, context))
         else:
-            result = asyncio.run(pipeline.process(event, context))
+            result = record_network_event(event, context)
     except (CommandSessionRevoked, AgentLifecycleRejected, RoomLifecycleRejected):
         return json_response(ResponseCode.UNAUTHORIZED, SESSION_REVOKED)
     except EventRejected as exc:
@@ -479,13 +476,6 @@ def _process_event(event, context, background_tasks):
         # Save the caller's user record if viewer resolution created or
         # refreshed it and the successful ping had no presence to save.
         db.commit()
-    elif not (control or lifecycle or room_lifecycle):
-        # The remaining pipeline handlers still leave the commit to the router.
-        if result.metadata.get("session_error") == "session_revoked":
-            db.rollback()
-            return json_response(ResponseCode.UNAUTHORIZED, SESSION_REVOKED)
-        db.commit()
-
     workspace_id = str(workspace.id)
     event_snapshot = {
         "id": result.id,
@@ -663,7 +653,7 @@ def resolve_routing_choice(
     """Only the original sender can assign/dismiss their pending message.
 
     Lock the original event so double-clicks and retries cannot start two runs.
-    The follow-up goes through the normal auth, sharing, and approval pipeline.
+    The follow-up uses the normal posting, sharing, and approval rules.
     """
     from copy import deepcopy
     from fastapi import HTTPException
@@ -721,10 +711,10 @@ def resolve_routing_choice(
         raise HTTPException(409, "A workflow is now running in this thread")
     payload = deepcopy(original.payload or {})
     if choice.get("continuation"):
-        from app.services.completion_routing import latest_human, bounded
-        from app.mods.workspace_mod import _agent_chat_stopped
+        from app.services.room_completion import bounded, latest_human
+        from app.services.room_stop_history import is_room_stopped
         root = latest_human(db, workspace.id, original.target)
-        if not root or root.id != choice.get('root_id') or _agent_chat_stopped(db, workspace, channel):
+        if not root or root.id != choice.get('root_id') or is_room_stopped(db, workspace, channel):
             raise HTTPException(409, "This request was stopped or superseded by a newer message")
         payload = {"content": "Continue this request: " + bounded((root.payload or {}).get('content'))
                    + "\nNext task: " + str(choice.get('task') or 'Determine and complete the remaining work.')

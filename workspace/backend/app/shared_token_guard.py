@@ -18,7 +18,7 @@ pairing code (nodes.token), which this does not touch, and cloud agents run
 inside the server, never over HTTP.
 
 One guard at the edge rather than a change at each place that compares the
-token (access.py, approvals, visibility, nodes, workspace_mod, workspaces),
+token (access.py, approvals, visibility, nodes and workspaces),
 so a route added upstream later cannot miss the rule.
 """
 

@@ -149,7 +149,7 @@ def _dispatch(snapshot: dict) -> None:
     """Hand the send to a daemon thread.
 
     A thread rather than FastAPI's BackgroundTasks because most callers are
-    pipeline mods and services with no request object to hang a task on. The
+    operations with no request object to hang a task on. The
     thread opens its own session (the caller's may be closed by now) and the
     FCM client is synchronous, so nothing here can block an event loop.
     """

@@ -407,17 +407,16 @@ def test_gated_dm_and_its_card_share_the_operation_commit(
 ):
     from app.infrastructure.postgres.conversations import PostgresUnitOfWork
     from app.models import ApprovalRequest
-    from app.pipeline_factory import pipeline
 
     recipient = "openagents:agent-alpha"
     member = db.get(WorkspaceMember, (workspace["id"], "agent-alpha"))
     member.request_approver_email = "test@example.com"
     db.commit()
 
-    async def unexpected_pipeline(*args):
-        pytest.fail("gated DM or its card reached the legacy pipeline")
+    def unexpected_opaque_event(*args):
+        pytest.fail("gated DM or its card reached the opaque-event operation")
 
-    monkeypatch.setattr(pipeline, "process", unexpected_pipeline)
+    monkeypatch.setattr("app.routers.events.record_network_event", unexpected_opaque_event)
     if not commit:
         def fail(_work):
             raise RuntimeError("cannot commit the DM")

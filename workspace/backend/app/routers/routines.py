@@ -210,16 +210,16 @@ def _generate_routine_context_sync(
     conversation_history: Optional[str] = None,
 ) -> str:
     """Call the LLM to expand a brief task description into comprehensive routine context."""
-    from app.mods.workspace_mod import (
-        _anthropic_text,
-        _get_llm_client,
-        _get_router_api_key,
-        _get_router_model,
+    from app.services.router_model import (
+        anthropic_text,
+        get_llm_client,
+        get_router_api_key,
+        get_router_model,
     )
 
     fallback = _fallback_context(name, message, schedule_desc)
 
-    if not _get_router_api_key():
+    if not get_router_api_key():
         logger.warning("No LLM API key for routine context generation, using fallback")
         return fallback
 
@@ -251,8 +251,8 @@ def _generate_routine_context_sync(
     )
 
     try:
-        client, provider = _get_llm_client()
-        model = _get_router_model()
+        client, provider = get_llm_client()
+        model = get_router_model()
 
         if provider == "openai":
             resp = client.chat.completions.create(
@@ -267,7 +267,7 @@ def _generate_routine_context_sync(
                 max_tokens=1024,
                 messages=[{"role": "user", "content": prompt}],
             )
-            return _anthropic_text(resp).strip()
+            return anthropic_text(resp).strip()
     except Exception as exc:
         logger.warning("LLM context generation failed (%s), using fallback", exc)
         return fallback

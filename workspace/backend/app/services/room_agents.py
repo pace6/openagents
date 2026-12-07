@@ -93,8 +93,8 @@ def scoped_node(db: Session, workspace_id, token: Optional[str]) -> Optional[Nod
 def scoped_node_for_network(db: Session, network: str, token: Optional[str]) -> Optional[Node]:
     if not token or not network:
         return None
-    from app.routers.network import _resolve_workspace
-    workspace = _resolve_workspace(db, network)
+    from app.services.workspace_directory import resolve_workspace
+    workspace = resolve_workspace(db, network)
     if workspace is None or workspace.status == "deleted":
         return None
     return scoped_node(db, workspace.id, token)
@@ -108,7 +108,7 @@ def scoped_poll_node(db: Session, network: str, token: Optional[str], authorizat
 
 
 def scoped_event_allowed(node: Node, event) -> bool:
-    """What a limited connection may send through the event pipeline."""
+    """What a limited connection may send as an event."""
     agent = node.scope_agent
     if event.source != f"openagents:{agent}":
         return False

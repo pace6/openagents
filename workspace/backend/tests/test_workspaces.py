@@ -283,9 +283,9 @@ class TestGenerateMemberDescription:
     def _url(self, workspace, name="agent-alpha"):
         return f"/v1/workspaces/{workspace['id']}/members/{name}/generate-description"
 
-    @patch("app.mods.workspace_mod._get_llm_client")
-    @patch("app.mods.workspace_mod._get_router_api_key", return_value="test-key")
-    @patch("app.mods.workspace_mod._get_router_model", return_value="claude-haiku-4-5-20251001")
+    @patch("app.services.router_model.get_llm_client")
+    @patch("app.services.router_model.get_router_api_key", return_value="test-key")
+    @patch("app.services.router_model.get_router_model", return_value="claude-haiku-4-5-20251001")
     def test_generate_returns_suggestion(self, _m, _k, mock_get_client, client, workspace):
         content = MagicMock()
         content.type = "text"
@@ -302,13 +302,13 @@ class TestGenerateMemberDescription:
         # Wrapping quotes and trailing period are stripped.
         assert desc == "Backend engineer that builds APIs and fixes bugs"
 
-    @patch("app.mods.workspace_mod._get_router_api_key", return_value="")
+    @patch("app.services.router_model.get_router_api_key", return_value="")
     def test_generate_without_key_returns_400(self, _k, client, workspace):
         r = client.post(self._url(workspace), headers={"X-Workspace-Token": workspace["token"]})
         assert r.status_code == 400
 
-    @patch("app.mods.workspace_mod._get_llm_client")
-    @patch("app.mods.workspace_mod._get_router_api_key", return_value="test-key")
+    @patch("app.services.router_model.get_llm_client")
+    @patch("app.services.router_model.get_router_api_key", return_value="test-key")
     def test_openai_description_allows_reasoning_before_answer(self, _key, get_client, client, workspace):
         model_client = MagicMock()
 
@@ -324,8 +324,8 @@ class TestGenerateMemberDescription:
         assert response.json()["data"]["description"] == "Reviews code and fixes backend bugs"
 
     @pytest.mark.parametrize("content", [None, "", "   ", '"".'])
-    @patch("app.mods.workspace_mod._get_llm_client")
-    @patch("app.mods.workspace_mod._get_router_api_key", return_value="test-key")
+    @patch("app.services.router_model.get_llm_client")
+    @patch("app.services.router_model.get_router_api_key", return_value="test-key")
     def test_empty_openai_description_is_not_success(self, _key, get_client, content, client, workspace):
         model_client = MagicMock()
         model_client.chat.completions.create.return_value = MagicMock(

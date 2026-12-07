@@ -93,7 +93,7 @@ def _post(client, ws, *, channel, by, content, source=None, email=True):
 def test_inline_routing_keeps_a_manual_room_rename_made_during_the_model_call(client, workspace, people, db, monkeypatch):
     from app.database import SessionLocal
     from app.models import Channel
-    from app.mods import workspace_mod
+    from app.services import room_routing
     from app.config import config
     from sqlalchemy import select
 
@@ -116,7 +116,7 @@ def test_inline_routing_keeps_a_manual_room_rename_made_during_the_model_call(cl
             session.commit()
         return ["agent-alpha"]
 
-    monkeypatch.setattr(workspace_mod, "_route_with_llm", route)
+    monkeypatch.setattr(room_routing, "_route_with_llm", route)
     metadata = _post(client, workspace, channel=room_name, by="ned", content="Find a reviewer")
 
     db.refresh(room)
@@ -200,7 +200,7 @@ class TestNonDirectorRouting:
     @pytest.fixture
     def router(self, monkeypatch):
         from app.config import config
-        from app.mods import workspace_mod
+        from app.services import room_routing
         monkeypatch.setattr(config, "ROUTER_LLM_ENABLED", True)
         calls = []
 
@@ -211,7 +211,7 @@ class TestNonDirectorRouting:
                 if decision:
                     event.metadata["routing_decision"] = decision
                 return list(result)
-            monkeypatch.setattr(workspace_mod, "_route_with_llm", fake)
+            monkeypatch.setattr(room_routing, "_route_with_llm", fake)
             return calls
         return install
 

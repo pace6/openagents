@@ -212,7 +212,7 @@ def test_retried_post_is_delivered_once(client, db, no_push):
 
 
 def test_guest_routing_precedes_the_charge_and_a_full_quota_never_routes(client, db, no_push, monkeypatch):
-    from app.mods import workspace_mod
+    from app.services import room_routing
     from app.services import guest_links
 
     token = _token(_published(client))
@@ -224,7 +224,7 @@ def test_guest_routing_precedes_the_charge_and_a_full_quota_never_routes(client,
         observed.append(session.get(ThreadGuest, guest_id).post_window_count)
         return []
 
-    monkeypatch.setattr(workspace_mod, "_conversation_targets", route)
+    monkeypatch.setattr(room_routing, "_conversation_targets", route)
     monkeypatch.setattr(guest_links, "GUEST_POSTS_PER_HOUR", 1)
     first = _post(client, token, guest["session"], "Please review", key="first")
     retry = _post(client, token, guest["session"], "Please review", key="first")

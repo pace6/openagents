@@ -32,7 +32,7 @@ from sqlalchemy import case, or_, select
 
 from app.models import KnowledgeBody, KnowledgeEntry, Workspace
 from app.services import knowledge_body, knowledge_write
-from app.services.access_model import Principal, agent_usable_by, explain, resource_for_knowledge
+from app.services.bot_resource_access import bot_resource_access
 from app.services.bot_paging import Document, Page, batches, schemas
 from app.services.event_store import substring_pattern
 
@@ -139,25 +139,9 @@ _SCANNED = 200
 _PREVIEW = 160
 
 
-def _bot(db, workspace_id: str, agent_name: str, owner_email: Optional[str], resource_for=resource_for_knowledge):
-    """(the bot as a principal, a check `entry, right -> may it`), with the narrowing above.
-
-    `resource_for` makes the check for another kind of thing (bot_files: a file in Files)."""
-    wid = str(workspace_id)
-    bot = Principal("agent", agent_name=agent_name, owner_email=(owner_email or "").strip().lower() or None, workspace_id=wid)
-    usable = agent_usable_by(db, wid, [agent_name]).get(agent_name) or {}
-    shared = bool(usable.get("everyone") or usable.get("groups") or usable.get("people") or usable.get("agents"))
-
-    def may(entry, right: str) -> bool:
-        why = explain(db, bot, resource_for(entry), right, wid)
-        return why.allowed and not (shared and why.reason == "inherited_from_owner")
-
-    return bot, may
-
-
 def _reader(db, workspace_id: str, agent_name: str, owner_email: Optional[str]):
     """A check `entry -> may this bot read it`, with the narrowing above."""
-    _, may = _bot(db, workspace_id, agent_name, owner_email)
+    _, may = bot_resource_access(db, workspace_id, agent_name, owner_email)
     return lambda entry: may(entry, "read")
 
 
@@ -172,8 +156,9 @@ def _find(db, workspace_id: str, entry_id) -> Optional[KnowledgeEntry]:
     ).limit(1)).scalars().first()
 
 
-def search(db, workspace_id: str, agent_name: str, owner_email: Optional[str], query, *, args=None) -> str:
-    may_read = _reader(db, workspace_id, agent_name, owner_email)
+def search(db, workspace_id: str, agent_name: str, owner_email: Optional[str], query, *, args=None, may_read=None) -> str:
+    if may_read is None:
+        may_read = _reader(db, workspace_id, agent_name, owner_email)
     words = (query if isinstance(query, str) else "").strip()
     page = Page.open(args or {}, "knowledge-search", workspace_id, agent_name, owner_email, words)
     base = select(KnowledgeEntry).where(KnowledgeEntry.workspace_id == str(workspace_id), KnowledgeEntry.status == "active")
@@ -207,10 +192,14 @@ def search(db, workspace_id: str, agent_name: str, owner_email: Optional[str], q
     return page.render(items(), remaining="knowledge entries", empty=empty)
 
 
-def read(db, workspace_id: str, agent_name: str, owner_email: Optional[str], entry_id, *, args=None) -> Optional[str]:
+def read(db, workspace_id: str, agent_name: str, owner_email: Optional[str], entry_id, *, args=None, may_read=None) -> Optional[str]:
     """The entry as text, or None when it is not there or not the bot's to read."""
     e = _find(db, workspace_id, entry_id)
-    if e is None or not _reader(db, workspace_id, agent_name, owner_email)(e):
+    if e is None:
+        return None
+    if may_read is None:
+        may_read = _reader(db, workspace_id, agent_name, owner_email)
+    if not may_read(e):
         return None
     page = Page.open(args or {}, "knowledge", workspace_id, agent_name, owner_email, e.id, e.updated_at)
     head = f"# {e.title} (id {e.id})" + (f"\nFolder: {e.folder_path}" if e.folder_path else "")
@@ -254,10 +243,9 @@ def _folder(db, workspace_id: str, owner_email: Optional[str], value: Optional[s
     return made
 
 
-def write(db, name: str, workspace_id: str, agent_name: str, owner_email: Optional[str], args: dict):
+def write(db, name: str, workspace_id: str, agent_name: str, owner_email: Optional[str], args: dict, *, bot, may):
     """Create, edit or delete as the bot: (the answer, the event to emit or None)."""
     wid = str(workspace_id)
-    bot, may = _bot(db, wid, agent_name, owner_email)
     source = f"openagents:{agent_name}"
     create_folder = args.get("create_folder") is True
     try:

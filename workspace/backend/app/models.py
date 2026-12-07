@@ -1449,7 +1449,7 @@ class IntegrationBinding(Base):
     user). Each external conversation the bot participates in is bridged to a
     dedicated workspace channel named ``ext-<platform>-<binding8>-<chat id>``
     (deterministic — no per-conversation mapping table). Inbound platform
-    messages flow through the normal event pipeline as ``human:`` sources, so
+    messages are posted as ``human:`` sources, so
     routing/leader/mention logic applies unchanged; outbound agent ``chat``
     replies are relayed back by ``services/integrations.relay_for_event``.
     """

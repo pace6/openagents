@@ -37,7 +37,7 @@ def room_approval_facts(event, db, workspace, targets, bearer):
 
 
 def post_denial_notices(event, db, workspace, denied):
-    from app.services.thread_agent_requests import blocked_notice
+    from app.services.room_notices import blocked_notice
 
     channel = db.execute(select(Channel).where(
         Channel.workspace_id == workspace.id, Channel.name == event.target.removeprefix("channel/"),

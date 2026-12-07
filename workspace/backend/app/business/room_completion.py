@@ -6,6 +6,7 @@ from functools import partial
 from typing import Protocol
 
 from app.business.conversations import AsyncEffect, Delivery, Message, UnitOfWork
+from app.business.rooms import Room, RoomAgent
 
 
 @dataclass(frozen=True)
@@ -40,6 +41,10 @@ class CompletionStore(Protocol):
     async def apply(self, answer: Message, decision: CompletionDecision | None) -> CompletionUpdate | ReprepareCompletion | None: ...
 
     def publish_effect(self, update: CompletionUpdate) -> Callable[[], None]: ...
+
+
+class CompletionAccess(Protocol):
+    def __call__(self, room: Room, agent: RoomAgent, requester: str) -> str: ...
 
 
 class CompletionModel(Protocol):

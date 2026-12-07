@@ -1,13 +1,16 @@
-"""Translate the agent network's control envelope and poll into driving-port calls."""
+"""Translate Workspace records, commands and polls into driving-port calls."""
 
 from openagents.core.onm_mods import EventRejected
 
-from app.business.network_events import AgentCommand, RoomAgentWorkPort, WorkspaceEventPort
-from app.mods.auth import AuthMod
+from app.boundary.event_access import authorize_event
+from app.business.network_events import (
+    AgentCommand, OpaqueEventEnvelope, PersonPresence, PersonPresenceKind, RoomAgentWorkPort, WorkspaceEventPort,
+)
 
 
 _workspace_events: WorkspaceEventPort
 _room_work: RoomAgentWorkPort
+PERSON_PRESENCE_EVENTS = frozenset(PersonPresenceKind)
 
 
 def bind_network_events(workspace_events: WorkspaceEventPort, room_work: RoomAgentWorkPort, open_scope):
@@ -22,8 +25,22 @@ def poll_network_events(db, workspace, viewer, request):
         return _workspace_events.poll_network_events(request)
 
 
+def record_network_event(event, context):
+    if authorize_event(event, context) is None:
+        raise EventRejected("auth", "rejected by guard")
+    visibility = getattr(event.visibility, "value", event.visibility)
+    with _open_scope(context.extra["db"], event.network):
+        if event.type in PERSON_PRESENCE_EVENTS:
+            presence = PersonPresence(event.id, event.network, PersonPresenceKind(event.type), event.source,
+                                      event.target, event.timestamp, event.payload, event.metadata, visibility)
+            return _workspace_events.record_person_presence(presence)
+        envelope = OpaqueEventEnvelope(event.id, event.network, event.type, event.target,
+                                       event.timestamp, event.payload, event.metadata, visibility)
+        return _workspace_events.record_network_event(event.source, envelope)
+
+
 async def post_control_event(event, context):
-    if await AuthMod().process(event, context) is None:
+    if authorize_event(event, context) is None:
         raise EventRejected("auth", "rejected by guard")
     visibility = getattr(event.visibility, "value", event.visibility)
     command = AgentCommand(

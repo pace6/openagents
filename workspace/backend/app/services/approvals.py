@@ -168,13 +168,13 @@ def _match_custom_rules(rules: list, action: str, details: Optional[str]) -> dic
     Missing, malformed, unavailable or uncertain results retain the safeguard.
     The caller validates the full response and computes the verdict itself.
     """
-    from app.mods.workspace_mod import (
-        _anthropic_text,
-        _get_llm_client,
-        _get_router_api_key,
-        _get_router_model,
+    from app.services.router_model import (
+        anthropic_text,
+        get_llm_client,
+        get_router_api_key,
+        get_router_model,
     )
-    if not _get_router_api_key():
+    if not get_router_api_key():
         return {}
     instruction = (
         "Classify whether each workspace policy condition applies to the proposed action. "
@@ -188,16 +188,16 @@ def _match_custom_rules(rules: list, action: str, details: Optional[str]) -> dic
     data = json.dumps({"conditions": [{"id": r["kind"], "condition": r["description"]} for r in rules],
                        "action": action, "details": details}, ensure_ascii=False)
     try:
-        client, provider = _get_llm_client()
+        client, provider = get_llm_client()
         client = client.with_options(timeout=15, max_retries=0)
         if provider == "openai":
-            response = client.chat.completions.create(model=_get_router_model(), max_tokens=1500,
+            response = client.chat.completions.create(model=get_router_model(), max_tokens=1500,
                 messages=[{"role": "system", "content": instruction}, {"role": "user", "content": data}])
             raw = response.choices[0].message.content
         else:
-            response = client.messages.create(model=_get_router_model(), max_tokens=1500,
+            response = client.messages.create(model=get_router_model(), max_tokens=1500,
                 system=instruction, messages=[{"role": "user", "content": data}])
-            raw = _anthropic_text(response)
+            raw = anthropic_text(response)
         parsed = json.loads(raw)
         return parsed if isinstance(parsed, dict) else {}
     except Exception:
@@ -453,7 +453,7 @@ def create_request(
     db.flush()
 
     # Post into the thread. `message_type: approval` keeps it out of routing
-    # (see workspace_mod) — the request is addressed to people, not agents.
+    # The request is addressed to people.
     payload = {
         "content": _request_text(a, requester_email),
         "message_type": "approval",

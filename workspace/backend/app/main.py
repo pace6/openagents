@@ -146,7 +146,7 @@ def _run_onboarding_reminders():
 
 
 async def _fire_due():
-    # Like send_event, the pipeline is async-shaped but performs synchronous
+    # Like send_event, message staging is async-shaped but performs synchronous
     # DB work. Give it a private thread/loop so pool waits cannot stop response
     # cleanup (which is what returns other requests' connections to the pool).
     await asyncio.to_thread(_fire_due_blocking)

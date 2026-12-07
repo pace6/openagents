@@ -1,6 +1,7 @@
-"""Workspace event reads and commands sent to agent runtimes."""
+"""Read and record Workspace events and commands sent to agent runtimes."""
 
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import ClassVar, Protocol
 
 from app.business.conversations import Poll, UnitOfWork
@@ -20,6 +21,29 @@ class NetworkEvent:
     payload: dict | None
     metadata: dict | None
     visibility: str | None
+
+
+@dataclass(frozen=True)
+class OpaqueEventEnvelope:
+    id: str
+    network_id: str
+    type: str
+    target: str
+    timestamp: int
+    payload: dict | None
+    metadata: dict
+    visibility: str
+
+
+class PersonPresenceKind(StrEnum):
+    JOINED = "workspace.user.joined"
+    HEARTBEAT = "workspace.user.heartbeat"
+    LEFT = "workspace.user.left"
+
+
+@dataclass(frozen=True)
+class PersonPresence(NetworkEvent):
+    type: PersonPresenceKind
 
 
 @dataclass(frozen=True)
@@ -54,6 +78,12 @@ class CommandSessionRevoked(Exception):
 class NetworkEvents(Protocol):
     def page(self, query: Poll) -> NetworkEventPage: ...
 
+    def append(self, event: NetworkEvent, *, room_activity: str | None = None) -> NetworkEvent: ...
+
+
+class Presence(Protocol):
+    def append(self, event: PersonPresence) -> PersonPresence: ...
+
 
 class AgentCommands(Protocol):
     def append(self, command: AgentCommand) -> AgentCommand: ...
@@ -69,6 +99,10 @@ class WorkspaceEventPort(Protocol):
     def poll_network_events(self, query: Poll) -> NetworkEventPage: ...
 
     def submit_agent_command(self, command: AgentCommand) -> AgentCommand: ...
+
+    def record_network_event(self, actor: str, envelope: OpaqueEventEnvelope) -> NetworkEvent: ...
+
+    def record_person_presence(self, presence: PersonPresence) -> PersonPresence: ...
 
 
 class RoomAgentWorkPort(Protocol):
@@ -89,10 +123,11 @@ def _commit_command(work: UnitOfWork, commands: AgentCommands, command: AgentCom
 
 
 class WorkspaceEvents:
-    def __init__(self, work: UnitOfWork, events: NetworkEvents, commands: AgentCommands):
+    def __init__(self, work: UnitOfWork, events: NetworkEvents, commands: AgentCommands, presence: Presence):
         self.work = work
         self.events = events
         self.commands = commands
+        self.presence = presence
 
     def poll_network_events(self, query: Poll) -> NetworkEventPage:
         self.work.open()
@@ -106,6 +141,30 @@ class WorkspaceEvents:
 
     def submit_agent_command(self, command: AgentCommand) -> AgentCommand:
         return _commit_command(self.work, self.commands, command)
+
+    def record_network_event(self, actor: str, envelope: OpaqueEventEnvelope) -> NetworkEvent:
+        event = NetworkEvent(envelope.id, envelope.network_id, envelope.type, actor, envelope.target,
+                             envelope.timestamp, envelope.payload, envelope.metadata, envelope.visibility)
+        room = None
+        if event.type.startswith("workspace.message") and event.target.startswith("channel/"):
+            room = event.target.removeprefix("channel/")
+        return self._record(event, lambda item: self.events.append(item, room_activity=room))
+
+    def record_person_presence(self, presence: PersonPresence) -> PersonPresence:
+        return self._record(presence, self.presence.append)
+
+    def _record(self, event, append):
+        self.work.open()
+        try:
+            saved = append(event)
+            self.work.write()
+            if (saved.metadata or {}).get("session_error") == "session_revoked":
+                raise CommandSessionRevoked()
+            self.work.commit()
+        except Exception:
+            self.work.rollback()
+            raise
+        return saved
 
 
 class RoomAgentWork:

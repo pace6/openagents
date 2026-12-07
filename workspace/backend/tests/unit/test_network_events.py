@@ -1,7 +1,8 @@
 import pytest
 
 from app.business.network_events import (
-    AgentCommand, CommandSessionRevoked, RoomAgentWork, WorkspaceEvents,
+    AgentCommand, CommandSessionRevoked, NetworkEvent, OpaqueEventEnvelope, PersonPresence,
+    PersonPresenceKind, RoomAgentWork, WorkspaceEvents,
 )
 from app.business.room_post_rules import agent_work_stopped
 
@@ -10,11 +11,17 @@ class MemoryWork:
     def __init__(self):
         self.pending = []
         self.saved = []
+        self.dirty = False
 
     def open(self):
         assert not self.pending
+        self.dirty = False
+
+    def write(self):
+        self.dirty = True
 
     def commit(self):
+        assert self.dirty
         self.saved.extend(self.pending)
         self.pending.clear()
 
@@ -28,7 +35,63 @@ class MemoryCommands:
 
     def append(self, command):
         self.work.pending.append(command)
+        self.work.write()
         return command
+
+
+class MemoryRecords:
+    def __init__(self, work):
+        self.work = work
+        self.activity = []
+
+    def append(self, record, *, room_activity=None):
+        self.work.pending.append(record)
+        self.activity.append(room_activity)
+        return record
+
+
+@pytest.mark.parametrize(('kind', 'target', 'room'), [
+    ('workspace.message.custom', 'channel/demo', 'demo'),
+    ('workspace.message.custom', 'core', None),
+    ('vendor.custom', 'channel/demo', None),
+])
+def test_opaque_record_keeps_envelope_and_updates_activity_for_legacy_prefix(ports, kind, target, room):
+    work, commands = ports
+    events, presence = MemoryRecords(work), MemoryRecords(work)
+    operation = WorkspaceEvents(work, events, commands, presence)
+    envelope = OpaqueEventEnvelope('event', 'team', kind, target, 20, {'version': 3}, {}, 'channel')
+
+    saved = operation.record_network_event('service:example', envelope)
+
+    assert saved == NetworkEvent('event', 'team', kind, 'service:example', target, 20, {'version': 3}, {}, 'channel')
+    assert work.saved == [saved]
+    assert events.activity == [room]
+    assert presence.activity == []
+
+
+@pytest.mark.parametrize('kind', list(PersonPresenceKind))
+def test_browser_presence_commits_a_presence_event_without_opaque_activity(ports, kind):
+    work, commands = ports
+    events, presence = MemoryRecords(work), MemoryRecords(work)
+    operation = WorkspaceEvents(work, events, commands, presence)
+    record = PersonPresence('event', 'team', kind, 'human:browser', 'core', 20, {'user_id': 'browser'}, {}, 'network')
+
+    assert operation.record_person_presence(record) == record
+    assert work.saved == [record]
+    assert events.activity == []
+    assert presence.activity == [None]
+
+
+def test_revoked_metadata_rolls_back_opaque_record_and_request_transaction(ports):
+    work, commands = ports
+    operation = WorkspaceEvents(work, MemoryRecords(work), commands, MemoryRecords(work))
+    envelope = OpaqueEventEnvelope('event', 'team', 'vendor.custom', 'core', 20, {},
+                                   {'session_error': 'session_revoked'}, 'channel')
+
+    with pytest.raises(CommandSessionRevoked):
+        operation.record_network_event('service:example', envelope)
+
+    assert work.saved == work.pending == []
 
 
 class MemoryStopHistory:
@@ -69,7 +132,7 @@ def test_legacy_session_revoked_metadata_prevents_a_raw_command_commit(ports):
     command = AgentCommand("command", "team", "human:member", "core", 20,
                            None, {"session_error": "session_revoked"}, "channel")
     with pytest.raises(CommandSessionRevoked):
-        WorkspaceEvents(work, None, commands).submit_agent_command(command)
+        WorkspaceEvents(work, None, commands, None).submit_agent_command(command)
     assert work.saved == [] and work.pending == []
 
 

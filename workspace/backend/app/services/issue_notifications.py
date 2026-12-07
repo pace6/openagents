@@ -13,7 +13,7 @@ from app.services.notify import notify
 def notify_issue_completion(db, workspace_id: str, event: dict, *, addressed: Collection[str] = ()) -> bool:
     """Handle issue completions before generic thread push fan-out.
 
-    The persisted reply's requester was resolved by workspace_mod from the
+    The persisted reply's requester was resolved by Room from the
     routed human request. Never substitute the issue owner or agent owner.
     Lock the event to serialize duplicate deliveries, without a schema change.
     Returns True for a linked issue completion even when no recipient remains.

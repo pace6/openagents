@@ -13,7 +13,7 @@ router schedules :func:`advance_workflow` (like ``invoke_cloud_agents``), which
   5. delivers the next step to its assignee (agent → a targeted message; human →
      an Inbox notification + Need Input), or completes the run.
 
-Routing to the current step's agent is handled in ``workspace_mod`` by keying
+Routing to the current step's agent is handled by Room by keying
 off the presence of a running ``WorkflowRun`` for the channel; this module owns
 the state machine and step delivery.
 """
@@ -49,7 +49,7 @@ WORKFLOW_SOURCE = "system:workflow"
 def _spawn(fn, *args) -> None:
     """Fire-and-forget a callable on a daemon thread.
 
-    Step messages are emitted through the pipeline directly (not the
+    Step messages are staged directly (not the
     POST /v1/events route), so the route's ``invoke_cloud_agents`` /
     ``advance_workflow`` hooks never see them. Daemon agents are unaffected
     (they poll for the step and reply through the route), but cloud/built-in
@@ -236,18 +236,18 @@ _JUDGE_MAX_TOKENS = 64
 
 def _judge(prompt: str) -> Optional[str]:
     """Run a one-word judgment; None if unavailable, failed, or empty."""
-    from app.mods.workspace_mod import (
-        _anthropic_text,
-        _get_llm_client,
-        _get_router_api_key,
-        _get_router_model,
+    from app.services.router_model import (
+        anthropic_text,
+        get_llm_client,
+        get_router_api_key,
+        get_router_model,
     )
 
-    if not _get_router_api_key():
+    if not get_router_api_key():
         return None
     try:
-        client, provider = _get_llm_client()
-        model = _get_router_model()
+        client, provider = get_llm_client()
+        model = get_router_model()
         if provider == "openai":
             resp = client.chat.completions.create(
                 model=model,
@@ -264,7 +264,7 @@ def _judge(prompt: str) -> Optional[str]:
                 max_tokens=_JUDGE_MAX_TOKENS,
                 messages=[{"role": "user", "content": prompt}],
             )
-            verdict = _anthropic_text(resp)
+            verdict = anthropic_text(resp)
         verdict = (verdict or "").strip().lower()
         if not verdict:
             logger.warning("workflow judge returned an empty verdict (model %s)", model)

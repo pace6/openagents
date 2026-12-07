@@ -211,6 +211,10 @@ class RoomLifecycle:
                     self.work.write()
             return self._append_and_commit(change)
 
+    def record_transfer(self, change: RoomLifecycleEvent) -> RoomLifecycleEvent:
+        with self._transaction():
+            return self._append_and_commit(change)
+
     def stage_transfer_room(self, room_id: str, previous_owner: str | None, new_owner: str,
                             audit: RoomLifecycleEvent | None) -> RoomTransferStatus:
         if not self.access.workspace_member(new_owner):

@@ -311,7 +311,7 @@ class TestProgressHook:
     def test_assigned_agent_post_classifies_after_its_commit(self, client, workspace, db, monkeypatch, correlated):
         from app.database import SessionLocal
         from app.models import EventRecord
-        from app.mods import workspace_mod
+        from app.services import kanban_progress
 
         task, _, channel = self._setup_assigned(client, workspace, db)
         target = f"channel/{channel.name}"
@@ -327,7 +327,7 @@ class TestProgressHook:
                 classifications.append((task_id, [row.payload["content"] for row in staged]))
             return "done"
 
-        monkeypatch.setattr(workspace_mod, "_classify_task_prompt", classify)
+        monkeypatch.setattr(kanban_progress, "_classify_task_prompt", classify)
         db.commit()
         metadata = {"status_kind": "completed", "in_reply_to": "the-task"} if correlated else {}
         response = client.post("/v1/events", json={

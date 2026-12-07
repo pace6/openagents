@@ -9,7 +9,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
 from openagents.core.onm_events import Event
-from openagents.core.onm_mods import PipelineContext
+from app.event_context import EventContext
 
 from app.boundary.conversations import post_room_event
 from app.infrastructure.postgres.room_messages import PostgresRoomPosting
@@ -64,7 +64,7 @@ def test_postgres_room_post_allows_a_concurrent_join_of_its_target(postgres_scra
                   network=workspace_id, payload={"content": "@worker check this"})
     with sessions() as db:
         workspace = db.get(Workspace, workspace_id)
-        context = PipelineContext(network_id=workspace_id, agent_address=event.source, db=db,
+        context = EventContext(network_id=workspace_id, agent_address=event.source, db=db,
                                   workspace=workspace, token=workspace.password_hash)
         effects = []
         result = asyncio.run(post_room_event(event, context, schedule=effects.append))

@@ -3,12 +3,13 @@
 import asyncio
 
 from fastapi import HTTPException
-from openagents.core.onm_mods import EventRejected, PipelineContext
+from openagents.core.onm_mods import EventRejected
+from app.event_context import EventContext
 
+from app.boundary.event_access import authorize_event
 from app.business.agent_lifecycle import (
     AgentLifecycleEvent, AgentLifecycleKind, AgentLifecyclePort, AgentLifecycleRejected,
 )
-from app.mods.auth import AuthMod
 
 
 _lifecycle: AgentLifecyclePort
@@ -21,7 +22,7 @@ def bind_agent_lifecycle(operations: AgentLifecyclePort, open_scope):
 
 
 async def post_agent_lifecycle(event, context, *, rollback_revoked=False):
-    if await AuthMod().process(event, context) is None:
+    if authorize_event(event, context) is None:
         raise EventRejected("auth", "rejected by guard")
     change = AgentLifecycleEvent(
         event.id, event.network, AgentLifecycleKind(event.type), event.source, event.target,
@@ -48,7 +49,7 @@ async def post_agent_lifecycle(event, context, *, rollback_revoked=False):
 
 
 def emit_agent_lifecycle(event, workspace, db, *, token):
-    context = PipelineContext(network_id=str(workspace.id), agent_address=event.source,
+    context = EventContext(network_id=str(workspace.id), agent_address=event.source,
                               db=db, workspace=workspace, token=token)
     try:
         return asyncio.run(post_agent_lifecycle(event, context))

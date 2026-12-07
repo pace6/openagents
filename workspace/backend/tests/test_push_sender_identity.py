@@ -89,15 +89,10 @@ def test_web_post_skips_own_device_and_agent_reply_reaches_it(
 def test_cloud_reply_marks_completion_for_default_phone_prefs(
     workspace, db, monkeypatch,
 ):
-    from app.pipeline_factory import pipeline
     from app.services import cloud_agent, integrations, workflow
 
     captured = []
 
-    async def accept_event(event, _context):
-        return event
-
-    monkeypatch.setattr(pipeline, "process", accept_event)
     monkeypatch.setattr(push, "fanout_for_event", lambda _workspace_id, event: captured.append(event))
     monkeypatch.setattr(workflow, "advance_workflow", lambda *_args: None)
     monkeypatch.setattr(integrations, "relay_for_event", lambda *_args: None)

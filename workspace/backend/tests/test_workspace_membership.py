@@ -15,7 +15,7 @@ from app.access import (
     reconcile_memberships,
     verify_workspace_access,
 )
-from app.mods.auth import AuthMod
+from app.boundary.event_access import authorize_event
 from app.models import User, Workspace, WorkspaceCollaborator, WorkspaceMembership
 
 from app.services.onboarding import provision_workspace
@@ -528,8 +528,8 @@ class TestInvites:
 # ---------------------------------------------------------------------------
 
 class TestViewerEnforcement:
-    """AuthMod (the event write path) enforces min_role=member, so viewers
-    can't post/interact. Exercised directly to avoid the DB-backed pipeline."""
+    """Event authorization enforces min_role=member, so viewers
+    can't post/interact. Exercise the shared Boundary check directly."""
 
     def _process(self, db, ws, token=None, bearer=None):
         event = SimpleNamespace(network=None)
@@ -537,7 +537,7 @@ class TestViewerEnforcement:
             extra={"workspace": ws, "token": token, "bearer_token": bearer},
             db=db,
         )
-        return asyncio.run(AuthMod().process(event, ctx))
+        return authorize_event(event, ctx)
 
     def _ws_with_member(self, db, slug, email, role):
         ws = Workspace(name="W", slug=slug, password_hash="tok", require_login=True)

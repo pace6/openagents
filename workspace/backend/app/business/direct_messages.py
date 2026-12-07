@@ -25,6 +25,12 @@ def structured_status_kind(payload, metadata):
     return ""
 
 
+def is_failure_report(event) -> bool:
+    payload = event.payload or {}
+    return (structured_status_kind(payload, event.metadata) in FAILED_STATUS_KINDS
+            or payload.get("message_type") == "error")
+
+
 def dm_session_id(source: str, target: str) -> str:
     return "dm:" + ",".join(sorted((source, target)))
 

@@ -76,16 +76,16 @@ def _model(role):
     from app.config import config
     if role == "message":
         return config.MESSAGE_ROUTER_MODEL or None
-    from app.mods.workspace_mod import _get_router_model
-    return _get_router_model()
+    from app.services.router_model import get_router_model
+    return get_router_model()
 
 
 def _configured(role):
     from app.config import config
     if role == "message":
         return bool(config.MESSAGE_ROUTER_MODEL and config.MESSAGE_ROUTER_BASE_URL and config.MESSAGE_ROUTER_API_KEY)
-    from app.mods.workspace_mod import _get_router_api_key
-    return bool(config.ROUTER_LLM_ENABLED and _get_router_api_key())
+    from app.services.router_model import get_router_api_key
+    return bool(config.ROUTER_LLM_ENABLED and get_router_api_key())
 
 
 def _probe(role):
@@ -104,8 +104,8 @@ def _probe(role):
                 timeout=PROBE_TIMEOUT_SECONDS, max_retries=0)
             call = lambda: client.chat.completions.create(model=model, max_tokens=5, temperature=0, messages=prompt)  # noqa: E731
     else:
-        from app.mods.workspace_mod import _get_llm_client
-        client, provider = _get_llm_client()
+        from app.services.router_model import get_llm_client
+        client, provider = get_llm_client()
         client = client.with_options(timeout=PROBE_TIMEOUT_SECONDS, max_retries=0)
         model = _model(role)
         if provider == "openai":

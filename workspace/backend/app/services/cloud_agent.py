@@ -132,7 +132,7 @@ def speaker_label(source: str, payload: Optional[dict] = None) -> str:
 
 
 def _coordinated_handoff(metadata):
-    # This metadata is server-authored; workspace_mod strips caller attempts.
+    # The posting entry strips any client-supplied copy of this metadata.
     handoff = metadata.get('orchestration') or {}
     if not isinstance(handoff, dict):
         return False
@@ -1033,7 +1033,8 @@ async def _post_response(
     from app.models import Workspace
     from app.business.conversations import AppendedMessage
     from openagents.core.onm_events import Event
-    from openagents.core.onm_mods import EventRejected, PipelineContext
+    from openagents.core.onm_mods import EventRejected
+    from app.event_context import EventContext
 
     from app.services.reply_rule import is_no_reply
     from app.services.virtual_rooms import is_virtual_target
@@ -1094,7 +1095,7 @@ async def _post_response(
         network=workspace_id,
     )
 
-    context = PipelineContext(
+    context = EventContext(
         network_id=workspace_id,
         agent_address=event.source,
         db=db,
@@ -1129,7 +1130,7 @@ async def _post_response(
 
 async def _follow_up_cloud_reply(workspace_id, snapshot, dispatch_room_mentions=False, explicit_targets=None):
     # If this reply lands in a workflow thread, advance the run. Cloud replies
-    # go through the pipeline directly (not the POST /v1/events route), so the
+    # use the bound posting operations directly, so the
     # route's advance hook never sees them. advance_workflow is a no-op when the
     # channel has no active run; run it off the event loop so we don't block.
     try:
@@ -1174,7 +1175,7 @@ async def _follow_up_cloud_reply(workspace_id, snapshot, dispatch_room_mentions=
 
     # Cloud replies do not pass through the HTTP endpoint's background
     # dispatch hook. Continue the server-authorized chain here as well.
-    # completion_routing owns its persisted per-request handoff limit.
+    # Room completion owns its persisted per-request handoff limit.
     if dispatch_room_mentions and explicit_targets and set(explicit_targets).intersection(
         snapshot["metadata"].get("target_agents") or []
     ):

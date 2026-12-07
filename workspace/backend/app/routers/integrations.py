@@ -14,7 +14,7 @@ authenticated by per-binding secrets, not workspace tokens):
     POST /v1/integrations/slack/events/{binding_id}
 
 Webhook handlers ACK fast (Slack requires < 3s; Telegram retries on non-200)
-and do the actual pipeline work in a background task. See
+and post the received messages in a background task. See
 ``services/integrations`` for the bridge logic itself.
 """
 

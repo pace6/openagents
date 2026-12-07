@@ -25,7 +25,7 @@ Otherwise: deny.
 
 With `require_login=False` (the default and every existing workspace) this
 reduces to exactly the legacy behaviour, so wiring it in is a no-op until a
-workspace opts in. The ONM pipeline guard (app/mods/auth.py) is intentionally
+workspace opts in. The event authorization check is intentionally
 left on its own path for now; enforcement there lands with Phase 3.
 """
 
@@ -436,7 +436,7 @@ def verify_workspace_access(
         if node is not None:
             # A limited connection (scope_channel set) is never workspace-wide
             # trust; the few things it may do are allowed explicitly
-            # (scoped_node / AuthMod / the event poll / heartbeat).
+            # (scoped connection checks, event authorization, polling and heartbeat).
             return not node.scope_channel
 
     # 2. Member identity (membership row or legacy email match).

@@ -444,7 +444,7 @@ def channel_agents(db: Session, workspace: Workspace, channel: Channel) -> List[
         WorkspaceMember.agent_name.in_(names),
         WorkspaceMember.status != "removed",
     )).scalars().all()
-    from app.routers.network import effective_agent_status
+    from app.services.workspace_directory import effective_agent_status
     from app.services.room_agents import brought_by
     brought = brought_by(db, members)
     now = _now()
@@ -912,8 +912,8 @@ def owner_room(db: Session, network: str, token: Optional[str], authorization: O
     The owner is whoever holds the private owner link (the workspace token) or,
     once they saved the jam to their account, the signed-in account itself.
     """
-    from app.routers.network import _resolve_workspace
-    workspace = _resolve_workspace(db, network) if network else None
+    from app.services.workspace_directory import resolve_workspace
+    workspace = resolve_workspace(db, network) if network else None
     share = (workspace.settings or {}).get("openagents_share") if workspace else None
     if workspace is None or not isinstance(share, dict):
         raise LinkError(404, "This owner link isn't valid")
@@ -981,11 +981,11 @@ def import_into(db: Session, source: Workspace, token: Optional[str], user, targ
     """
     from app.access import _role_for_email
     from app.models import ChannelHumanMember, Node
-    from app.routers.network import _resolve_workspace
+    from app.services.workspace_directory import resolve_workspace
     from app.infrastructure.postgres.network_events import stage_agent_command
 
     workspace, channel = owner_room(db, str(source.id), token, authorization)
-    target = _resolve_workspace(db, target_id) if target_id else None
+    target = resolve_workspace(db, target_id) if target_id else None
     if target is None or target.status == "deleted" or str(target.id) == str(workspace.id):
         raise LinkError(404, "Workspace not found")
     email = user.email.strip().lower()
@@ -1235,12 +1235,12 @@ def fork_for_guest(db: Session, token: str, user, target_id: Optional[str], auth
     from app.access import _role_for_email
     from app.services.onboarding import provision_workspace
     from app.models import ChannelHumanMember
-    from app.routers.network import _resolve_workspace
+    from app.services.workspace_directory import resolve_workspace
 
     link, workspace, channel = live_link(db, token, authorization)
     email = user.email.strip().lower()
     if target_id:
-        target = _resolve_workspace(db, target_id)
+        target = resolve_workspace(db, target_id)
         if target is None or target.status == "deleted":
             raise LinkError(404, "Workspace not found")
         if _role_for_email(db, target, email) not in ("member", "admin", "owner"):

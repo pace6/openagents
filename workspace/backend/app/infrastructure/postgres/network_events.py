@@ -7,28 +7,41 @@ from dataclasses import replace
 from typing import TypeVar
 from uuid import uuid4
 
+from sqlalchemy import update
+
 from app import cache
 from app.business.agent_lifecycle import AgentLifecycleEvent
 from app.business.rooms import RoomLifecycleEvent
-from app.business.network_events import CONTROL_EVENT, AgentCommand, NetworkEvent, NetworkEventPage
+from app.business.network_events import AgentCommand, NetworkEvent, NetworkEventPage, PersonPresence
 from app.business.owned_changes import BrowserChange, EntryChange, FileChange
 from app.infrastructure.postgres.conversations import (
     PostgresUnitOfWork, _scope_state, open_read_scope, schedule_effects,
 )
-from app.models import EventRecord
+from app.models import Channel as ChannelRecord, EventRecord
 from app.services.event_store import (
-    Channel, EventMatch, Like, Order, PollMatch, PollScope, PollWindow, Projection,
-    Since, WorkspaceEvents,
+    PollMatch, PollScope, PollWindow,
 )
 
 
 logger = logging.getLogger(__name__)
 EventToAppend = TypeVar(
     "EventToAppend", AgentCommand, AgentLifecycleEvent, RoomLifecycleEvent, FileChange, EntryChange, BrowserChange,
+    NetworkEvent, PersonPresence,
 )
 
 
 class PostgresNetworkEvents:
+    def append(self, event: NetworkEvent, *, room_activity: str | None = None) -> NetworkEvent:
+        saved = _append_event(event)
+        if room_activity is not None:
+            store = _scope_state.get().store
+            store.db.execute(update(ChannelRecord).where(
+                ChannelRecord.workspace_id == store.workspace_id,
+                ChannelRecord.name == room_activity,
+            ).values(last_event_at=saved.timestamp))
+            store.db.flush()
+        return saved
+
     def page(self, query):
         store = _scope_state.get().store
         result = store.read_events(
@@ -54,6 +67,11 @@ def _append_event(event: EventToAppend) -> EventToAppend:
     ))
     store.db.flush()
     return saved
+
+
+class PostgresPresence:
+    def append(self, event: PersonPresence) -> PersonPresence:
+        return _append_event(event)
 
 
 class PostgresAgentCommands:
@@ -94,19 +112,3 @@ def stage_agent_command(db, workspace, agent, action, payload):
         work = PostgresUnitOfWork(schedule_effects)
         saved = PostgresAgentCommands(work).append(command)
         work.after_caller_commit(_command_snapshot_effect(saved))
-
-
-class PostgresStopHistory:
-    def __init__(self, store):
-        self.store = store
-
-    def latest_human_post_at(self, room):
-        return self.store.latest_timestamp(
-            Channel(room), EventMatch(type="workspace.message.posted", source=Like("human:%")),
-        )
-
-    def commands_after(self, timestamp, limit):
-        return self.store.read_events(
-            WorkspaceEvents(), Since(timestamp, limit, Order.NEWEST_BY_TIME, inclusive=False),
-            EventMatch(type=CONTROL_EVENT), Projection.PAYLOAD,
-        )

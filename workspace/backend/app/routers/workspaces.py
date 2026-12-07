@@ -973,8 +973,8 @@ def generate_member_description(
     infer a specialty. Returns the suggestion WITHOUT saving — the client shows
     it for review and persists via PATCH /members/{name} if the user accepts.
     """
-    from app.mods.workspace_mod import (
-        _anthropic_text, _get_llm_client, _get_router_model, _get_router_api_key,
+    from app.services.router_model import (
+        anthropic_text, get_llm_client, get_router_model, get_router_api_key,
     )
 
     workspace = db.execute(
@@ -997,7 +997,7 @@ def generate_member_description(
     if denied is not None:
         return denied
 
-    if not _get_router_api_key():
+    if not get_router_api_key():
         return json_response(
             ResponseCode.BAD_REQUEST,
             "Description generation is unavailable (no router LLM key configured)",
@@ -1032,8 +1032,8 @@ def generate_member_description(
     )
 
     try:
-        client, provider = _get_llm_client()
-        model = _get_router_model()
+        client, provider = get_llm_client()
+        model = get_router_model()
         if provider == "openai":
             resp = client.chat.completions.create(
                 # Reasoning models share this budget with the visible answer;
@@ -1047,7 +1047,7 @@ def generate_member_description(
                 model=model, max_tokens=60,
                 messages=[{"role": "user", "content": prompt}],
             )
-            text = _anthropic_text(resp).strip()
+            text = anthropic_text(resp).strip()
     except Exception as e:
         logger.error("generate-description failed for %s: %s", agent_name, e)
         return json_response(ResponseCode.INTERNAL_ERROR, "Failed to generate description")
@@ -2220,8 +2220,8 @@ def record_presence(
     if not email or "@" not in email:
         return json_response(ResponseCode.BAD_REQUEST, "Invalid email address")
 
-    from app.mods.workspace_mod import _upsert_human_collaborator
-    _upsert_human_collaborator(
+    from app.services.workspace_people import upsert_human_collaborator
+    upsert_human_collaborator(
         workspace,
         {"sender_email": email, "sender_display_name": body.senderDisplayName},
         db,

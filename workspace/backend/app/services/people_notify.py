@@ -18,7 +18,7 @@ Two cases produce an inbox notification addressed to one person (and, through
     part, see `push._workspace_human_keys`). Only people who can view the
     thread are notified — a private thread never leaks to a non-participant.
     A standalone @all, @everyone or @ทุกคน adds the joined human participants,
-    excluding the sender. (@all also wakes the room's bots: workspace_mod.)
+    excluding the sender. (@all also wakes the room's bots.)
     @bots and @บอท tell no person: they call the room's bots alone.
 
 Best-effort: every failure is logged and swallowed; the event is already

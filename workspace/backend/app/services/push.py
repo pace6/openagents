@@ -471,7 +471,7 @@ def _channel_name_from_target(event: dict) -> str:
 def _channel_human_emails(db, workspace_id: str, channel_name: str) -> set[str]:
     """Return the lowercased emails of humans who have joined this channel.
 
-    The implicit-join hook in workspace_mod inserts a row the first time
+    Room posting inserts a row the first time
     someone with a `sender_email` posts in the channel, so a Slack-style
     "you've participated → you're a member" model holds.
     """

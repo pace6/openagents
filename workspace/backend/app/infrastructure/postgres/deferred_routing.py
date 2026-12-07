@@ -6,7 +6,8 @@ from dataclasses import replace
 from functools import partial
 
 from openagents.core.onm_events import Event
-from openagents.core.onm_mods import EventRejected, PipelineContext
+from openagents.core.onm_mods import EventRejected
+from app.event_context import EventContext
 from sqlalchemy import select
 
 from app.access import verify_workspace_access
@@ -14,7 +15,7 @@ from app.business.conversations import Message
 from app.business.deferred_routing import DeferredDecision, DeferredRouting, DeferredUpdate
 from app.infrastructure.postgres.conversations import _message, _scope_state
 from app.models import Channel, Workspace
-from app.mods import workspace_mod
+from app.services import room_routing
 from app.services.event_delivery import event_payload, publish_event_snapshot
 from app.services.event_store import MessageIds, RowConsistency
 from app.services.thread_collaboration import apply_instructions
@@ -52,11 +53,11 @@ class PostgresDeferredRouting:
         metadata.pop(PENDING, None)
         event = replace(message, payload=deepcopy(message.payload or {}), metadata=metadata)
         candidates = list(request.candidates)
-        targets = tuple(name for name in await workspace_mod._route_with_llm(
+        targets = tuple(name for name in await room_routing._route_with_llm(
             channel, event, db, workspace, allow_human_stop=True, allowed_agents=candidates,
         ) if name in candidates)
         if not targets and metadata.get("routing_decision") != "stop":
-            workspace_mod._routing_choice(event, candidates)
+            room_routing._routing_choice(event, candidates)
             metadata["routing_decision"] = "ask"
         return DeferredDecision(targets, metadata)
 
@@ -99,7 +100,7 @@ class PostgresDeferredRouting:
                 "automatic": True,
             }, "acting_for": record.source.removeprefix("human:").lower(), "target_agents": list(targets)},
         )
-        context = PipelineContext(network_id=store.workspace_id, agent_address=event.source, db=db,
+        context = EventContext(network_id=store.workspace_id, agent_address=event.source, db=db,
                                   workspace=workspace, token=workspace.password_hash)
 
         def append(card):

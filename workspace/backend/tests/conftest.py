@@ -172,22 +172,12 @@ def setup_database(tmp_path, monkeypatch, integration_app, sqlite_schema_templat
 @pytest.fixture(autouse=True)
 def drain_workspace_executors(setup_database, monkeypatch):
     """Wait for tracked work and raise any failures, including from follow-ups."""
-    from app.pipeline_factory import pipeline
     from app.read_composition import _effects
     from app.services import hosted_agents, notify, workflow
     from app.services.cloud_agent import _cloud_executor, _followup_executor
 
     submitted = {}
     lock = Lock()
-    invalid_pipeline_posts = []
-    process = pipeline.process
-
-    async def process_non_message(event, context):
-        if event.type == "workspace.message.posted":
-            invalid_pipeline_posts.append((event.source, event.target))
-        return await process(event, context)
-
-    monkeypatch.setattr(pipeline, "process", process_non_message)
 
     def remember(future, label, fn):
         name = getattr(fn, "__qualname__", type(fn).__qualname__)
@@ -267,7 +257,6 @@ def drain_workspace_executors(setup_database, monkeypatch):
 
     yield drain
     drain()
-    assert not invalid_pipeline_posts, f"Messages submitted to lifecycle pipeline: {invalid_pipeline_posts}"
 
 
 @pytest.fixture(autouse=True)

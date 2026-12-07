@@ -9,7 +9,7 @@ DELETE /v1/tasks/{id}         Delete a task (and archive its thread)
 
 Distinct from `todos.py` (agent-private in-thread checklists). Assigning a task
 creates a dedicated hidden `task:<id>` channel where the assigned agent does the
-long-running work; a fast-model classifier in `workspace_mod` moves the card
+long-running work; a fast-model classifier in Room moves the card
 between columns as the agent reports progress.
 """
 
@@ -343,7 +343,7 @@ def _kickoff_message(task: KanbanTask, agent: str, context: str = "") -> str:
 
     Frames the work as a long-running task and tells the agent the board's
     column semantics so its replies classify cleanly (the fast-model
-    classifier in workspace_mod reads these replies to move the card).
+    classifier in Room reads these replies to move the card).
     """
     desc = task.description.strip()
     body = f"\n\n{desc}" if desc else ""

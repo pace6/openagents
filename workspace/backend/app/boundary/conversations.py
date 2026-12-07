@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from inspect import iscoroutinefunction
 
+from app.boundary.event_access import authorize_event
 from app.business.conversations import ApprovedTarget, ConversationReadPort, Message
 from app.business.deferred_routing import DeferredRoutingPort
 from app.business.direct_messages import DirectMessagePort, DirectMessageStaging
@@ -51,15 +52,15 @@ def _room_post(event) -> RoomPostMessage:
 
 async def stage_produced_message(event, workspace, db, *, token=None, bearer=None, pinned=None, item=None,
                                  notices=None, stage_parent=None):
-    from openagents.core.onm_mods import EventRejected, PipelineContext
-    from app.mods.auth import AuthMod
+    from openagents.core.onm_mods import EventRejected
+    from app.event_context import EventContext
 
-    context = PipelineContext(network_id=str(workspace.id), agent_address=event.source,
+    context = EventContext(network_id=str(workspace.id), agent_address=event.source,
                               db=db, workspace=workspace, token=token, bearer_token=bearer)
     if isinstance(pinned, RecordedNotice):
         # The guest decision already authorized this server-authored line.
         event.network = str(workspace.id)
-    elif await AuthMod().process(event, context) is None:
+    elif authorize_event(event, context) is None:
         raise EventRejected("auth", "rejected by guard")
     rooms, direct, direct_scope, schedule = _staging
     if event.target.startswith(("human:", "openagents:")):
@@ -121,9 +122,8 @@ async def _invoke_direct_post(operations: DirectMessagePort, open_scope, event, 
                               key=None, item=None, **scope):
     """Authorize the event and translate it to the direct-message driving port."""
     from openagents.core.onm_mods import EventRejected
-    from app.mods.auth import AuthMod
 
-    if await AuthMod().process(event, context) is None:
+    if authorize_event(event, context) is None:
         raise EventRejected("auth", "rejected by guard")
     message = Message(event.id, event.network, event.type, event.source, event.target,
                       event.timestamp, event.payload, event.metadata, event.visibility)
@@ -136,9 +136,8 @@ async def _invoke_direct_post(operations: DirectMessagePort, open_scope, event, 
 
 async def post_room_event(event, context, *, key=None, item=None, schedule, runtime_sender=None):
     from openagents.core.onm_mods import EventRejected
-    from app.mods.auth import AuthMod
 
-    if await AuthMod().process(event, context) is None:
+    if authorize_event(event, context) is None:
         raise EventRejected("auth", "rejected by guard")
     operations, open_scope = _room_posts
     message = _room_post(event)

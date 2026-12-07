@@ -253,7 +253,6 @@ def test_a_mention_is_an_event_the_dot_answers_through_its_tools(client, workspa
 
 
 def test_signed_dot_reply_in_a_dm_saves_a_correlated_answer(client, workspace, chatgpt, db, monkeypatch):
-    from app.pipeline_factory import pipeline
 
     _add_dot(client, workspace)
     key = _key(_setup(client, workspace))
@@ -263,11 +262,11 @@ def test_signed_dot_reply_in_a_dm_saves_a_correlated_answer(client, workspace, c
     async def acknowledged(*args):
         return True
 
-    async def unexpected_pipeline(*args):
-        pytest.fail("signed DM reply reached the legacy pipeline")
+    def unexpected_opaque_event(*args):
+        pytest.fail("signed DM reply reached the opaque-event operation")
 
     monkeypatch.setattr(grok, "_wait_for_wake", acknowledged)
-    monkeypatch.setattr(pipeline, "process", unexpected_pipeline)
+    monkeypatch.setattr("app.routers.events.record_network_event", unexpected_opaque_event)
     asyncio.run(dots.invoke_dots_agent(db, workspace["id"], event, _cfg(db), 0))
     reference = chatgpt.events[-1]["data"]["reference"]
 

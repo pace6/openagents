@@ -7,20 +7,27 @@ from functools import partial
 
 from sqlalchemy import select
 
-from openagents.core.onm_mods import EventRejected, PipelineContext
+from openagents.core.onm_mods import EventRejected
+
+from app.event_context import EventContext
 
 from app.business.conversations import AsyncEffect, Message
-from app.business.direct_messages import NO_RESPONSE
+from app.business.direct_messages import NO_RESPONSE, is_failure_report
 from app.business.room_messages import RoomFollowUps, RoomNotice, RoomWriteState
 from app.business.room_post_rules import (
     ActiveRoomWorkflow, PostingRoom, RoomAgent, RoomPostingIdentity, agent_work_stopped,
 )
+from app.business.room_routing import extract_mentions
 from app.config import config
 from app.infrastructure.postgres.conversations import _scope_state, open_read_scope
-from app.infrastructure.postgres.network_events import PostgresStopHistory
 from app.infrastructure.postgres.task_progress import read_task_progress
 from app.models import AgentService, Channel, ChannelMember, KanbanTask, User, Workspace, WorkspaceMember
-from app.mods import workspace_mod as routing
+from app.services import room_routing as routing, router_model
+from app.services.kanban_progress import _next_task_position
+from app.services.room_membership import join_channel_as_human
+from app.services.room_notices import blocked_notice_text, stage_system_notice
+from app.services.room_stop_history import PostgresStopHistory
+from app.services.workspace_people import upsert_human_collaborator
 from app.services.access_model import can_use_service, resolve_principal
 from app.services.agent_sessions import validate_session
 from app.services.event_delivery import deliver_posted_snapshot, event_payload, notify_hosted_reply, publish_event_snapshot, publish_notices
@@ -106,7 +113,7 @@ class PostgresRoomPosting:
         return is_guest_source(source)
 
     def failure_report(self, message):
-        return routing._is_failure_report(message)
+        return is_failure_report(message)
 
     def identity(self, message):
         entry = _entry.get()
@@ -168,12 +175,11 @@ class PostgresRoomPosting:
             return [agent.agent_name for agent in agents if agent.agent_name not in hidden], []
         channel = _room_row(room.name)
         access = {member.agent_name: request_access(db, workspace.id, channel, member, email) for member in members}
-        mentions = routing._extract_mentions(message.payload.get("content", ""), list({p.agent_name for p in room.participants}))
+        mentions = extract_mentions(message.payload.get("content", ""), list({p.agent_name for p in room.participants}))
         denied = [name for name in mentions if access.get(name) == "no"]
         return [agent.agent_name for agent in agents if access.get(agent.agent_name) in ("yes", "approval")], denied
 
     def blocked_notice(self, room, agent):
-        from app.services.thread_agent_requests import blocked_notice_text
 
         db, workspace = _database()
         member = db.get(WorkspaceMember, (str(workspace.id), agent))
@@ -210,7 +216,7 @@ class PostgresRoomPosting:
         return config.COMPLETION_ROUTING_ENABLED
 
     def legacy_router_enabled(self):
-        return bool(config.ROUTER_LLM_ENABLED and routing._get_router_api_key())
+        return bool(config.ROUTER_LLM_ENABLED and router_model.get_router_api_key())
 
     def addresses_people(self, message):
         return routing._addresses_people_only(message)
@@ -245,12 +251,12 @@ class PostgresRoomPosting:
             if changes.unarchive:
                 room.status = "active"
             for notice in changes.notices:
-                routing._post_system_notice(db, workspace, room.name, notice.text, notice.kind, message_id=message.id)
+                stage_system_notice(db, workspace, room.name, notice.text, notice.kind, message_id=message.id)
             if changes.title is not None:
                 room.title = changes.title
             if changes.posting_person:
-                routing._upsert_human_collaborator(workspace, message.payload, db, message.metadata)
-                routing._join_channel_as_human(room, message.payload, db, message.metadata)
+                upsert_human_collaborator(workspace, message.payload, db, message.metadata)
+                join_channel_as_human(room, message.payload, db, message.metadata)
             members = {row.agent_name for row in room.participants or ()}
             if changes.drop_no_response_member and NO_RESPONSE in members:
                 old = db.get(ChannelMember, (room.id, NO_RESPONSE))
@@ -269,7 +275,7 @@ class PostgresRoomPosting:
         db, workspace = _database()
         row = db.get(KanbanTask, task.id)
         row.status = "in_progress"
-        row.position = routing._next_task_position(db, workspace, "in_progress")
+        row.position = _next_task_position(db, workspace, "in_progress")
 
     def approval_facts(self, message, targets):
         from app.services.service_requests import room_approval_facts
@@ -299,7 +305,7 @@ class PostgresRoomPosting:
         from app.services.thread_collaboration import apply_instructions
 
         db, workspace = _database()
-        context = PipelineContext(network_id=str(workspace.id), agent_address=message.source, db=db, workspace=workspace)
+        context = EventContext(network_id=str(workspace.id), agent_address=message.source, db=db, workspace=workspace)
         apply_instructions(message, context)
 
     def after_save(self, posted, plan):

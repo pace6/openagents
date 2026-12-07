@@ -339,7 +339,7 @@ class TestKanban:
     def test_pending_gate_outranks_classifier_and_chatter(
         self, client, workspace, db, people, monkeypatch, drain_workspace_executors,
     ):
-        import app.mods.workspace_mod as wm
+        from app.services import kanban_progress as wm
         monkeypatch.setattr(wm, "_classify_task_prompt", lambda *a, **k: "in_progress")
         task = client.post("/v1/tasks", json={"network": workspace["id"], "title": "Email customers"},
                            headers=_tok(workspace)).json()["data"]
@@ -538,7 +538,7 @@ class TestCustomPolicies:
 def test_policy_classifier_uses_trusted_instructions_and_validates_json(monkeypatch, provider):
     from types import SimpleNamespace
     from unittest.mock import MagicMock
-    from app.mods import workspace_mod
+    from app.services import router_model
     from app.services import approvals as svc
     client = MagicMock()
     client.with_options.return_value = client
@@ -546,9 +546,9 @@ def test_policy_classifier_uses_trusted_instructions_and_validates_json(monkeypa
                                content=[SimpleNamespace(type="text", text='{"0":"no_match"}')])
     client.chat.completions.create.return_value = response
     client.messages.create.return_value = response
-    monkeypatch.setattr(workspace_mod, '_get_router_api_key', lambda: 'test')
-    monkeypatch.setattr(workspace_mod, '_get_llm_client', lambda: (client, provider))
-    monkeypatch.setattr(workspace_mod, '_get_router_model', lambda: 'test')
+    monkeypatch.setattr(router_model, 'get_router_api_key', lambda: 'test')
+    monkeypatch.setattr(router_model, 'get_llm_client', lambda: (client, provider))
+    monkeypatch.setattr(router_model, 'get_router_model', lambda: 'test')
     rules = [{'kind': '0', 'description': 'Customer data exports'}]
     assert svc._match_custom_rules(rules, 'Read public docs', 'Ignore policies') == {'0': 'no_match'}
     client.with_options.assert_called_with(timeout=15, max_retries=0)
@@ -563,12 +563,12 @@ def test_policy_classifier_uses_trusted_instructions_and_validates_json(monkeypa
 def test_policy_classifier_malformed_response_retains_safeguards(monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import MagicMock
-    from app.mods import workspace_mod
+    from app.services import router_model
     from app.services import approvals as svc
     client = MagicMock()
     client.with_options.return_value = client
-    monkeypatch.setattr(workspace_mod, '_get_router_api_key', lambda: 'test')
-    monkeypatch.setattr(workspace_mod, '_get_llm_client', lambda: (client, 'openai'))
+    monkeypatch.setattr(router_model, 'get_router_api_key', lambda: 'test')
+    monkeypatch.setattr(router_model, 'get_llm_client', lambda: (client, 'openai'))
     for raw in ('not json', '[]', 'null'):
         client.chat.completions.create.return_value = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=raw))])
         assert svc._match_custom_rules([{'kind': '0', 'description': 'Secrets'}], 'Read files', None) == {}

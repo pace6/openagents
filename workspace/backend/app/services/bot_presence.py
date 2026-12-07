@@ -3,7 +3,7 @@
 A bot the workspace runs is "working" in a room while its run is open there.
 
 Agents through the connector say so themselves in their heartbeat
-(presence_state, busy_channels; mods/workspace_mod.py). Bots the workspace
+(presence_state, busy_channels). Bots the workspace
 runs (Pixel Bot, Hermes, Grok Bot, ChatGPT dots, API-key bots) have no
 heartbeat, so the run marks it: the room joins the bot's busy_channels when
 the run starts and leaves when it ends, however it ends, and presence_state is

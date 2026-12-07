@@ -1,14 +1,4 @@
-# -*- coding: utf-8 -*-
-"""
-mod/workspace — session routing, presence tracking, delegation.
-
-Transform mod (priority 50). Passes generic network events through.
-The routing helpers below are used by the room-posting adapters.
-
-Expects context.extra to contain:
-  - db: SQLAlchemy Session
-  - workspace: Workspace ORM object
-"""
+"""Room recipient selection and model preparation before a post is written."""
 
 import logging
 import re
@@ -18,17 +8,14 @@ from typing import List, Optional
 from sqlalchemy import select
 
 from app.business.room_routing import (
-    TASK_CHANNEL_PREFIX,
-    director_rule as _director_rule,
-    explicit_agent_targets as _explicit_agent_targets,
     explicit_human_mentions as _explicit_human_mentions,
     extract_leading_mention as _extract_leading_mention,
-    extract_mentions as _extract_mentions,
     fallback_targets as _fallback_targets,
     has_response_mode as _has_response_mode,
     named_agent_recipient as _named_agent_recipient,
 )
 from app.config import config
+from app.services import router_model
 from app.services.event_store import (
     BeforeTime,
     Channel as EventChannel,
@@ -44,36 +31,8 @@ from app.services.event_store import (
 )
 
 from openagents.core.onm_events import Event, WorkspaceEventTypes
-from openagents.core.onm_mods import EventRejected, PipelineContext, TransformMod
 
 logger = logging.getLogger(__name__)
-
-# Lazy-initialized LLM client for the router
-_llm_client = None
-_llm_provider = None
-
-
-class WorkspaceMod(TransformMod):
-    """Workspace-specific event processing."""
-    name = "workspace"
-    intercepts: List[str] = []  # Match all events — we dispatch internally
-    priority = 50
-
-    async def process(self, event: Event, context: PipelineContext) -> Optional[Event]:
-        from app.services.thread_collaboration import EVENT_TYPE
-        if event.type == EVENT_TYPE:
-            return None  # Written only by the authorized settings endpoint.
-        if event.type == WorkspaceEventTypes.MESSAGE_POSTED:
-            raise EventRejected("workspace_mod", "Messages must use the posting operations")
-        return event
-
-
-def _is_failure_report(event: Event) -> bool:
-    """Whether an agent message reports a failed turn (status_kind or type)."""
-    from app.services.push import _FAILED_STATUS_KINDS, _structured_status_kind
-    payload = event.payload or {}
-    kind = _structured_status_kind({"payload": payload, "metadata": event.metadata})
-    return kind in _FAILED_STATUS_KINDS or payload.get("message_type") == "error"
 
 
 def _member_is_online(m) -> bool:
@@ -123,29 +82,6 @@ def _online_participant_names(db, workspace, channel) -> set:
         return set()
 
 
-def _agent_chat_stopped(db, workspace, channel) -> bool:
-    """True when a user pressed Stop in this channel more recently than the
-    last human message in it.
-
-    Killing the agents' processes stops the work in flight but not the
-    thread. In a multi-agent channel the router hands one agent's message to
-    another, so an agent that was still finishing its post when the stop
-    landed wakes the stopped one straight back up — which is what "Stop only
-    works on the second press" looked like from the outside. By the second
-    press the other agent is dead too and there is nobody left to do the
-    waking.
-
-    So a stop rests the thread's agent-to-agent turn-taking until a human
-    speaks again. A human message is the only thing that lifts it, which is
-    what the button means to the person pressing it.
-    """
-    from app.business.room_post_rules import agent_work_stopped
-    from app.infrastructure.postgres.network_events import PostgresStopHistory
-    from app.services.event_store import EventStore, Service
-
-    return agent_work_stopped(PostgresStopHistory(EventStore(db, str(workspace.id), Service())), channel.name)
-
-
 def _human_request_has_assignee(db, workspace, channel) -> bool:
     """An ordinary reply must not widen a human's single-agent assignment.
 
@@ -163,37 +99,6 @@ def _human_request_has_assignee(db, workspace, channel) -> bool:
     return bool(latest.get("routing_assignment")) or (
         len(targets) == 1 and targets[0] != "__no_response__"
     )
-
-
-def _post_system_notice(db, workspace, channel_name: str, content: str, notice: str, *, message_id: str) -> None:
-    """Stage a quiet system message in the transaction of the triggering post."""
-    import time as _time
-    import uuid as _uuid
-
-    from app.models import EventRecord
-
-    ev_id = str(_uuid.uuid4())
-    ts = int(_time.time() * 1000)
-    target = f"channel/{channel_name}"
-    payload = {
-        "content": content,
-        "message_type": "chat",
-        "sender_type": "system",
-        "sender_name": "System",
-    }
-    metadata = {"target_agents": ["__no_response__"], "system_notice": notice}
-    try:
-        record = EventRecord(
-            id=ev_id, network_id=workspace.id, type="workspace.message.posted",
-            source="system:workspace", target=target, payload=payload,
-            metadata_=metadata, timestamp=ts, visibility="channel",
-        )
-        db.add(record)
-        db.flush()
-        # The append orders this notice after the triggering message before publication.
-        db.info.setdefault("message_notices", {}).setdefault(message_id, []).append(record)
-    except Exception:
-        logger.exception("workspace_mod: failed to persist system notice")
 
 
 def _prompt_inline(text: str) -> str:
@@ -463,7 +368,7 @@ async def _conversation_targets(event, channel, db, workspace, known_agents, def
     if sender:
         people.add(sender.lower())
     if not candidates:
-        from app.services.thread_agent_requests import blocked_notice
+        from app.services.room_notices import blocked_notice
         for member in members:
             if on_blocked is None:
                 blocked_notice(db, workspace, channel, member, message_id=event.id)
@@ -492,7 +397,7 @@ async def _conversation_targets(event, channel, db, workspace, known_agents, def
         event.metadata["router_unavailable"] = True
         return _routing_choice(event, candidates)
     # Only a real model call is worth deferring; without a key the router answers at once.
-    has_model = bool((config.MESSAGE_ROUTER_MODEL and config.MESSAGE_ROUTER_API_KEY) or _get_router_api_key())
+    has_model = bool((config.MESSAGE_ROUTER_MODEL and config.MESSAGE_ROUTER_API_KEY) or router_model.get_router_api_key())
     if defer and has_model and channel.orchestration_mode != "workflow":
         event.metadata["routing_deferred"] = {"candidates": list(dict.fromkeys(candidates))}
         return []
@@ -508,60 +413,6 @@ async def _conversation_targets(event, channel, db, workspace, known_agents, def
     if event.metadata.get("routing_decision") != "stop":
         return _routing_choice(event, candidates)
     return []
-
-
-def _get_router_api_key() -> str:
-    """Resolve the API key: ROUTER_LLM_API_KEY takes priority, then ANTHROPIC_API_KEY."""
-    from app.config import config
-    return config.ROUTER_LLM_API_KEY or config.ANTHROPIC_API_KEY
-
-
-def _get_router_model() -> str:
-    """Resolve the model: explicit config or provider default."""
-    from app.config import config
-    if config.ROUTER_LLM_MODEL:
-        return config.ROUTER_LLM_MODEL
-    if config.ROUTER_LLM_PROVIDER == "openai":
-        return "gpt-4o-mini"
-    return "claude-haiku-4-5-20251001"
-
-
-def _get_llm_client():
-    """Lazy-init the LLM client based on provider config."""
-    global _llm_client, _llm_provider
-    from app.config import config
-
-    provider = config.ROUTER_LLM_PROVIDER
-    if _llm_client is not None and _llm_provider == provider:
-        return _llm_client, provider
-
-    api_key = _get_router_api_key()
-
-    if provider == "openai":
-        from openai import OpenAI
-        kwargs = {"api_key": api_key}
-        if config.ROUTER_LLM_BASE_URL:
-            kwargs["base_url"] = config.ROUTER_LLM_BASE_URL
-        _llm_client = OpenAI(**kwargs)
-    else:
-        import anthropic
-        _llm_client = anthropic.Anthropic(api_key=api_key)
-
-    _llm_provider = provider
-    return _llm_client, provider
-
-
-def _anthropic_text(resp) -> str:
-    """Join the text blocks of an Anthropic response.
-
-    Models that think by default put a ``thinking`` block first, so
-    ``content[0]`` is not guaranteed to carry ``.text``.
-    """
-    return "".join(
-        getattr(b, "text", "") or ""
-        for b in (resp.content or [])
-        if getattr(b, "type", None) == "text"
-    )
 
 
 async def _off_loop(role, call):
@@ -599,7 +450,7 @@ async def _route_with_llm(
 
     if allow_human_stop:
         new_event.metadata["routing_decision"] = "ask"
-    if not ((dedicated_classifier and config.MESSAGE_ROUTER_API_KEY) or _get_router_api_key()):
+    if not ((dedicated_classifier and config.MESSAGE_ROUTER_API_KEY) or router_model.get_router_api_key()):
         if allow_human_stop:
             new_event.metadata["router_unavailable"] = True
         logger.warning("LLM router: no API key set for the selected routing client, defaulting to stop")
@@ -770,7 +621,7 @@ async def _route_with_llm(
             **({"temperature": 0} if allow_human_stop else {}),
             messages=[{"role": "user", "content": prompt}],
         )
-        return _anthropic_text(response).strip()
+        return router_model.anthropic_text(response).strip()
 
     try:
         if dedicated_classifier:
@@ -794,18 +645,18 @@ async def _route_with_llm(
                     "Dedicated classifier failed (%s); trying ROUTER_LLM backup",
                     type(primary_error).__name__,
                 )
-                if not _get_router_api_key():
+                if not router_model.get_router_api_key():
                     raise RuntimeError("Router backup has no configured API key") from primary_error
-                client, provider = _get_llm_client()
-                model = _get_router_model()
+                client, provider = router_model.get_llm_client()
+                model = router_model.get_router_model()
                 client = client.with_options(timeout=15, max_retries=0)
                 raw_result = await _off_loop("general", lambda: classify(client, provider, model, 256))
                 valid_targets = {f"next:{name.lower()}" for name in candidate_names}
                 if raw_result.lower() not in {"stop", "ask"} | valid_targets:
                     raise ValueError("Router backup returned an invalid routing decision")
         else:
-            client, provider = _get_llm_client()
-            model = _get_router_model()
+            client, provider = router_model.get_llm_client()
+            model = router_model.get_router_model()
             raw_result = await _off_loop("general", lambda: classify(client, provider, model, 256))
 
         # Case-insensitive keyword detection but preserve original case
@@ -888,232 +739,6 @@ async def _route_with_llm(
             except Exception:
                 pass
         return []
-
-
-# ---------------------------------------------------------------------------
-# Kanban task progress classification
-#
-# A task's working thread is a `task:<id>` channel. When the assigned agent
-# posts a chat message there, we run the same fast model used for routing to
-# decide whether the card should move to Need Input, Done, or stay In Progress.
-# ---------------------------------------------------------------------------
-
-
-_TASK_CLASSIFIER_PROMPT = """\
-You are tracking a long-running task on a Kanban board. An agent is working on \
-the task in a thread. From the task and the agent's LATEST message, decide the \
-task's current column.
-
-Task title: {title}
-Task description:
-{description}
-
-Recent thread (oldest → newest):
-{history}
-
-Agent's LATEST message:
-{content}
-
-Choose EXACTLY ONE status:
-- done         → the task is fully complete; the agent delivered the final \
-result and nothing remains to do.
-- need_input   → the agent is blocked and needs a human to decide, clarify, \
-approve, or provide something (credentials, a choice, missing info) before it \
-can continue.
-- in_progress  → the agent is still actively working or reporting intermediate \
-progress.
-
-Be conservative: pick "done" only when the work is clearly finished, and \
-"need_input" only when the agent explicitly needs a human to act. When unsure, \
-pick "in_progress".
-
-Output EXACTLY one line, lowercase, no punctuation or explanation:
-status:done
-status:need_input
-status:in_progress"""
-
-
-def _next_task_position(db, workspace, status: str) -> int:
-    """Append a card to the bottom of the target Kanban column."""
-    from app.models import KanbanTask
-    rows = db.execute(
-        select(KanbanTask.position).where(
-            KanbanTask.workspace_id == str(workspace.id),
-            KanbanTask.status == status,
-        )
-    ).scalars().all()
-    return (max(rows) + 1) if rows else 0
-
-
-def _task_progress_prompt(task, latest_content, db, workspace, *, exclude_id=None):
-    channel_target = f"channel/{task.channel_name}"
-    recent = EventStore(db, workspace.id, Service()).read_messages(
-        ExactTarget(channel_target), Latest(6, Order.NEWEST_BY_TIME), EventMatch(exclude_id=exclude_id),
-    )
-    recent.reverse()
-
-    history_lines = []
-    for evt in recent:
-        payload = evt.payload or {}
-        if payload.get("message_type", "chat") in ("thinking", "status", "todos", "approval", "artifact"):
-            continue
-        source = evt.source or ""
-        if source.startswith("human:"):
-            label = "human"
-        elif source.startswith("openagents:"):
-            label = source[len("openagents:"):]
-        else:
-            label = source
-        text = (payload.get("content") or "")[:500]
-        history_lines.append(f"[{label}] {text}")
-    history = "\n".join(history_lines) if history_lines else "(no prior messages)"
-
-    return _TASK_CLASSIFIER_PROMPT.format(
-        title=task.title,
-        description=(task.description or "(none)")[:1000],
-        history=history,
-        content=(latest_content or "")[:1000],
-    )
-
-
-def _classify_task_prompt(prompt, task_id) -> str:
-    if not (config.ROUTER_LLM_ENABLED and _get_router_api_key()):
-        return "in_progress"
-    try:
-        client, provider = _get_llm_client()
-        model = _get_router_model()
-        if provider == "openai":
-            resp = client.chat.completions.create(
-                model=model, max_tokens=15,
-                messages=[{"role": "user", "content": prompt}],
-            )
-            raw = resp.choices[0].message.content.strip()
-        else:
-            resp = client.messages.create(
-                model=model, max_tokens=15,
-                messages=[{"role": "user", "content": prompt}],
-            )
-            raw = _anthropic_text(resp).strip()
-        result = raw.lower()
-        logger.info("Task classifier: %s (task=%s)", raw, task_id)
-        if "need_input" in result:
-            return "need_input"
-        if "done" in result:
-            return "done"
-        return "in_progress"
-    except Exception as e:
-        logger.error("Task classifier failed, staying in_progress: %s", e)
-        return "in_progress"
-
-
-def _notify_task_transition(task, new_status: str, db, workspace, *, after_commit=None) -> None:
-    """Notify when a card lands in Need Input or Done.
-
-    Both states are things a person is waiting on away from the app — a card
-    that cannot proceed without them, and work they asked for finishing — so
-    both reach the phone as well as the inbox. Need Input travels under
-    `approval`: it is the state that literally blocks on a human.
-    """
-    from app.services.notify import REASON_APPROVAL, REASON_TASK_COMPLETED, notify
-
-    if new_status == "need_input":
-        title = "Task needs your input"
-        message = f"“{task.title}” is blocked and needs your input."
-        priority = "high"
-        reason = REASON_APPROVAL
-    elif new_status == "done":
-        title = "Task completed"
-        who = task.assignee or "an agent"
-        message = f"“{task.title}” was completed by {who}."
-        priority = "normal"
-        reason = REASON_TASK_COMPLETED
-    else:
-        return
-
-    notify(
-        db,
-        str(workspace.id),
-        source=(f"openagents:{task.assignee}" if task.assignee else "system:kanban"),
-        title=title,
-        message=message,
-        priority=priority,
-        channel_name=task.channel_name,
-        reason=reason,
-        after_commit=after_commit,
-    )
-
-
-def _task_has_pending_approval(db, workspace, task) -> bool:
-    from app.models import ApprovalRequest
-    if not task.channel_name:
-        return False
-    return db.execute(
-        select(ApprovalRequest.id).where(
-            ApprovalRequest.workspace_id == str(workspace.id),
-            ApprovalRequest.channel_name == task.channel_name,
-            ApprovalRequest.status == "pending",
-        )
-    ).first() is not None
-
-
-def _upsert_human_collaborator(workspace, payload: dict, db, metadata: dict | None = None) -> None:
-    """First-write registration of a signed-in human into the workspace
-    roster, used downstream by the push fan-out to resolve `@bary` →
-    bary's device tokens. The sender email may be in the event payload or
-    metadata, depending on the client. Anonymous posts add no collaborator.
-    """
-    from app.services.message_identity import human_sender_email
-
-    email = human_sender_email(payload, metadata)
-    if not email:
-        return
-    display_name = (payload.get("sender_display_name") or "").strip() or None
-    from app.models import WorkspaceCollaborator
-    existing = db.execute(
-        select(WorkspaceCollaborator).where(
-            WorkspaceCollaborator.workspace_id == str(workspace.id),
-            WorkspaceCollaborator.email == email,
-        )
-    ).scalar_one_or_none()
-    if existing:
-        # Keep display_name fresh in case the user renamed their Google
-        # profile since last post.
-        if display_name and existing.display_name != display_name:
-            existing.display_name = display_name
-        return
-    db.add(WorkspaceCollaborator(
-        workspace_id=str(workspace.id),
-        email=email,
-        display_name=display_name,
-        role="editor",
-        added_by=email,
-    ))
-    db.flush()
-
-
-def _join_channel_as_human(channel, payload: dict, db, metadata: dict | None = None) -> None:
-    """Slack-style implicit join: the first time a human posts in a
-    channel, add them to `channel_human_members` so future chat in this
-    channel pushes to their devices. Idempotent — no-op when the row
-    already exists. Anonymous token-only visitors leave no membership trail
-    and so don't get pushed for non-mention chat.
-    """
-    from app.services.message_identity import human_sender_email
-
-    email = human_sender_email(payload, metadata)
-    if not email or channel is None:
-        return
-    from app.models import ChannelHumanMember
-    existing = db.execute(
-        select(ChannelHumanMember).where(
-            ChannelHumanMember.channel_id == channel.id,
-            ChannelHumanMember.user_email == email,
-        )
-    ).scalar_one_or_none()
-    if existing:
-        return
-    db.add(ChannelHumanMember(channel_id=channel.id, user_email=email))
-    db.flush()
 
 
 async def _non_director_targets(event, channel, db, workspace, known_agents, *, projected_person=None) -> List[str]:

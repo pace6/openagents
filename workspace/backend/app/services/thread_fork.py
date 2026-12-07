@@ -2,7 +2,7 @@
 """Fork a thread: a new thread with the same settings, agents and history.
 
 The copy is a snapshot. Messages are inserted directly as event rows rather
-than posted through the pipeline, so nothing is routed and no agent wakes up;
+than sent as a new post, so nothing is routed and no agent wakes up;
 agents in the fork read the copied history the same way they read any thread
 they join. Later activity in either thread never reaches the other.
 """

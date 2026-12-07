@@ -12,8 +12,7 @@ GET  /v1/profile      Network profile metadata
 """
 
 import logging
-import re
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, Header, Query
@@ -26,13 +25,14 @@ from app.config import config
 from app.database import get_db
 from app.models import Channel, CloudAgentConfig, Workspace, WorkspaceMember
 from app.response import ResponseCode, json_response, success_response
+from app.services.workspace_directory import (
+    AGENT_TIMEOUT, effective_agent_status, resolve_workspace as _resolve_workspace, workspace_filter as _workspace_filter,
+)
 from openagents.core.onm_events import Event
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/v1", tags=["Network"])
-
-AGENT_TIMEOUT = timedelta(seconds=config.AGENT_TIMEOUT_SECONDS)
 
 
 # ---------------------------------------------------------------------------
@@ -80,27 +80,6 @@ class TokenResolveRequest(BaseModel):
 # Helpers
 # ---------------------------------------------------------------------------
 
-_UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', re.I)
-
-
-def _workspace_filter(identifier: str):
-    """Build a SQLAlchemy filter for Workspace by ID (UUID) or slug.
-
-    Non-UUID strings are only matched against slug to avoid PostgreSQL
-    cast errors on the UUID id column.
-    """
-    if _UUID_RE.match(identifier):
-        return (Workspace.id == identifier) | (Workspace.slug == identifier)
-    return Workspace.slug == identifier
-
-
-def _resolve_workspace(db: Session, network: str) -> Optional[Workspace]:
-    """Resolve workspace by ID or slug."""
-    return db.execute(
-        select(Workspace).where(_workspace_filter(network))
-    ).scalar_one_or_none()
-
-
 def _extract_bearer(authorization: Optional[str]) -> Optional[str]:
     """Extract bearer token from Authorization header."""
     if authorization and authorization.lower().startswith("bearer "):
@@ -129,8 +108,8 @@ def _check_lifecycle_auth(
 ):
     """Credential check for /v1/leave and /v1/heartbeat.
 
-    Both endpoints historically self-supplied the workspace token to the
-    pipeline, so any caller who knew the slug could drive them. Our clients
+    Both endpoints historically supplied the workspace token themselves, so any
+    caller who knew the slug could drive them. Our clients
     have always sent X-Workspace-Token; this starts holding them to it.
     Returns an error response to hand back, or None to proceed. Unless
     ENFORCE_AGENT_LIFECYCLE_AUTH is on, invalid callers are only logged so
@@ -175,21 +154,6 @@ def runtime_status_by_node(db: Session, workspace, now: Optional[datetime] = Non
         alive = alive or n.device_type == HOSTED_DEVICE_TYPE
         runtime_by_id[str(n.id)] = {"status": "online" if alive else "offline", "name": n.name or n.hostname}
     return runtime_by_id
-
-
-def effective_agent_status(member: WorkspaceMember, now: Optional[datetime] = None) -> str:
-    """online/offline for an agent row: a stale heartbeat means offline even
-    when the row still says online (cloud agents have no heartbeat)."""
-    now = now or datetime.now(timezone.utc)
-    status = member.status
-    is_cloud = (member.agent_type or "").startswith("cloud:")
-    if not is_cloud and member.last_heartbeat:
-        heartbeat = member.last_heartbeat
-        if heartbeat.tzinfo is None:
-            heartbeat = heartbeat.replace(tzinfo=timezone.utc)
-        if (now - heartbeat) > AGENT_TIMEOUT:
-            status = "offline"
-    return status
 
 
 def live_presence(member: WorkspaceMember, status: str) -> dict:
@@ -482,7 +446,7 @@ def resolve_token(
 
 
 # ---------------------------------------------------------------------------
-# GET /v1/discover — discovery doesn't go through the pipeline
+# GET /v1/discover
 # ---------------------------------------------------------------------------
 
 @router.get("/discover")

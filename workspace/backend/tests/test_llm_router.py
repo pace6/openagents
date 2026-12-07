@@ -11,7 +11,8 @@ from types import SimpleNamespace
 from unittest.mock import patch, MagicMock, AsyncMock
 
 from app.models import Channel, ChannelMember, EventRecord, WorkspaceMember, Workspace
-from app.mods.workspace_mod import _anthropic_text, _route_with_llm
+from app.services.room_routing import _route_with_llm
+from app.services.router_model import anthropic_text
 
 
 async def prepare_room_post(event, context):
@@ -34,7 +35,7 @@ async def route_room_post(event, context):
     await prepare_room_post(event, context)
     return event
 from openagents.core.onm_events import Event
-from openagents.core.onm_mods import PipelineContext
+from app.event_context import EventContext
 
 
 def _make_event(source: str, target: str, content: str, message_type: str = "chat") -> Event:
@@ -106,16 +107,16 @@ def _thinking_then_text(text: str):
 
 
 def test_anthropic_text_skips_thinking_blocks():
-    assert _anthropic_text(_thinking_then_text("next:agent-worker")) == "next:agent-worker"
-    assert _anthropic_text(SimpleNamespace(content=[SimpleNamespace(type="thinking", thinking="")])) == ""
+    assert anthropic_text(_thinking_then_text("next:agent-worker")) == "next:agent-worker"
+    assert anthropic_text(SimpleNamespace(content=[SimpleNamespace(type="thinking", thinking="")])) == ""
 
 
 class TestRouteWithLLM:
     """Tests for _route_with_llm with Anthropic provider."""
 
-    @patch("app.mods.workspace_mod._get_llm_client")
-    @patch("app.mods.workspace_mod._get_router_api_key", return_value="test-key")
-    @patch("app.mods.workspace_mod._get_router_model", return_value="claude-sonnet-5-5")
+    @patch("app.services.router_model.get_llm_client")
+    @patch("app.services.router_model.get_router_api_key", return_value="test-key")
+    @patch("app.services.router_model.get_router_model", return_value="claude-sonnet-5-5")
     def test_router_skips_leading_thinking_block(self, _mock_model, _mock_key, mock_get_client, db, multi_agent_workspace):
         mock_client = MagicMock()
         mock_client.messages.create.return_value = _thinking_then_text("next:agent-worker")
@@ -127,9 +128,9 @@ class TestRouteWithLLM:
 
         assert _run(_route_with_llm(ch, event, db, ws)) == ["agent-worker"]
 
-    @patch("app.mods.workspace_mod._get_llm_client")
-    @patch("app.mods.workspace_mod._get_router_api_key", return_value="test-key")
-    @patch("app.mods.workspace_mod._get_router_model", return_value="claude-haiku-4-5-20251001")
+    @patch("app.services.router_model.get_llm_client")
+    @patch("app.services.router_model.get_router_api_key", return_value="test-key")
+    @patch("app.services.router_model.get_router_model", return_value="claude-haiku-4-5-20251001")
     def test_router_next_agent(self, _mock_model, _mock_key, mock_get_client, db, multi_agent_workspace):
         mock_client = MagicMock()
         mock_client.messages.create.return_value = _mock_anthropic_response("next:agent-worker")
@@ -142,9 +143,9 @@ class TestRouteWithLLM:
         result = _run(_route_with_llm(ch, event, db, ws))
         assert result == ["agent-worker"]
 
-    @patch("app.mods.workspace_mod._get_llm_client")
-    @patch("app.mods.workspace_mod._get_router_api_key", return_value="test-key")
-    @patch("app.mods.workspace_mod._get_router_model", return_value="claude-haiku-4-5-20251001")
+    @patch("app.services.router_model.get_llm_client")
+    @patch("app.services.router_model.get_router_api_key", return_value="test-key")
+    @patch("app.services.router_model.get_router_model", return_value="claude-haiku-4-5-20251001")
     def test_router_stop(self, _mock_model, _mock_key, mock_get_client, db, multi_agent_workspace):
         mock_client = MagicMock()
         mock_client.messages.create.return_value = _mock_anthropic_response("stop")
@@ -158,9 +159,9 @@ class TestRouteWithLLM:
         result = _run(_route_with_llm(ch, event, db, ws))
         assert result == []
 
-    @patch("app.mods.workspace_mod._get_llm_client")
-    @patch("app.mods.workspace_mod._get_router_api_key", return_value="test-key")
-    @patch("app.mods.workspace_mod._get_router_model", return_value="claude-haiku-4-5-20251001")
+    @patch("app.services.router_model.get_llm_client")
+    @patch("app.services.router_model.get_router_api_key", return_value="test-key")
+    @patch("app.services.router_model.get_router_model", return_value="claude-haiku-4-5-20251001")
     def test_router_multiple_agents_picks_first(self, _mock_model, _mock_key, mock_get_client, db, multi_agent_workspace):
         """When the LLM returns comma-separated agents, only the first is used."""
         mock_client = MagicMock()
@@ -175,9 +176,9 @@ class TestRouteWithLLM:
         result = _run(_route_with_llm(ch, event, db, ws))
         assert result == ["agent-master"]
 
-    @patch("app.mods.workspace_mod._get_llm_client")
-    @patch("app.mods.workspace_mod._get_router_api_key", return_value="test-key")
-    @patch("app.mods.workspace_mod._get_router_model", return_value="claude-haiku-4-5-20251001")
+    @patch("app.services.router_model.get_llm_client")
+    @patch("app.services.router_model.get_router_api_key", return_value="test-key")
+    @patch("app.services.router_model.get_router_model", return_value="claude-haiku-4-5-20251001")
     def test_router_unknown_agent_filtered(self, _mock_model, _mock_key, mock_get_client, db, multi_agent_workspace):
         mock_client = MagicMock()
         mock_client.messages.create.return_value = _mock_anthropic_response("next:agent-unknown")
@@ -190,9 +191,9 @@ class TestRouteWithLLM:
         result = _run(_route_with_llm(ch, event, db, ws))
         assert result == []
 
-    @patch("app.mods.workspace_mod._get_llm_client")
-    @patch("app.mods.workspace_mod._get_router_api_key", return_value="test-key")
-    @patch("app.mods.workspace_mod._get_router_model", return_value="claude-haiku-4-5-20251001")
+    @patch("app.services.router_model.get_llm_client")
+    @patch("app.services.router_model.get_router_api_key", return_value="test-key")
+    @patch("app.services.router_model.get_router_model", return_value="claude-haiku-4-5-20251001")
     def test_router_api_failure_returns_stop(self, _mock_model, _mock_key, mock_get_client, db, multi_agent_workspace):
         mock_client = MagicMock()
         mock_client.messages.create.side_effect = Exception("API down")
@@ -205,7 +206,7 @@ class TestRouteWithLLM:
         result = _run(_route_with_llm(ch, event, db, ws))
         assert result == []
 
-    @patch("app.mods.workspace_mod._get_router_api_key", return_value="")
+    @patch("app.services.router_model.get_router_api_key", return_value="")
     def test_router_no_api_key_returns_stop(self, _mock_key, db, multi_agent_workspace):
         ws = multi_agent_workspace["workspace"]
         ch = multi_agent_workspace["channel"]
@@ -214,9 +215,9 @@ class TestRouteWithLLM:
         result = _run(_route_with_llm(ch, event, db, ws))
         assert result == []
 
-    @patch("app.mods.workspace_mod._get_llm_client")
-    @patch("app.mods.workspace_mod._get_router_api_key", return_value="test-key")
-    @patch("app.mods.workspace_mod._get_router_model", return_value="claude-haiku-4-5-20251001")
+    @patch("app.services.router_model.get_llm_client")
+    @patch("app.services.router_model.get_router_api_key", return_value="test-key")
+    @patch("app.services.router_model.get_router_model", return_value="claude-haiku-4-5-20251001")
     def test_router_agent_name_case_insensitive_match(self, _mock_model, _mock_key, mock_get_client, db):
         """Model may return next:julia-robot but the stored agent name is Julia-Robot.
         We must match case-insensitively and return the original-case name."""
@@ -243,9 +244,9 @@ class TestRouteWithLLM:
         # Must canonicalize back to the stored case
         assert result == ["Julia-Robot"]
 
-    @patch("app.mods.workspace_mod._get_llm_client")
-    @patch("app.mods.workspace_mod._get_router_api_key", return_value="test-key")
-    @patch("app.mods.workspace_mod._get_router_model", return_value="claude-haiku-4-5-20251001")
+    @patch("app.services.router_model.get_llm_client")
+    @patch("app.services.router_model.get_router_api_key", return_value="test-key")
+    @patch("app.services.router_model.get_router_model", return_value="claude-haiku-4-5-20251001")
     def test_router_rejects_self_loop(self, _mock_model, _mock_key, mock_get_client, db, multi_agent_workspace):
         """Router must not return the same agent that just spoke; otherwise
         the agent ends up listed as a target for its own message which
@@ -286,43 +287,43 @@ class TestHumanMentionDeterministicRouting:
         db.refresh(ch)
         return ws, ch
 
-    @patch("app.mods.workspace_mod._route_with_llm", new_callable=AsyncMock)
-    @patch("app.mods.workspace_mod._get_router_api_key", return_value="test-key")
+    @patch("app.services.room_routing._route_with_llm", new_callable=AsyncMock)
+    @patch("app.services.router_model.get_router_api_key", return_value="test-key")
     def test_human_mention_bypasses_llm_router(self, _key, mock_router, db, multi_agent_workspace):
         ws, _ch = self._dynamic_thread(db, multi_agent_workspace)
         mock_router.return_value = ["agent-bystander"]
         event = _make_event("human:user", "channel/session-test", "@agent-worker can you check the logs?")
-        ctx = PipelineContext(network_id=str(ws.id), agent_address="human:user", db=db, workspace=ws)
+        ctx = EventContext(network_id=str(ws.id), agent_address="human:user", db=db, workspace=ws)
         out = _run(route_room_post(event, ctx))
         assert out.metadata.get("target_agents") == ["agent-worker"]
         mock_router.assert_not_called()
 
-    @patch("app.mods.workspace_mod._route_with_llm", new_callable=AsyncMock)
-    @patch("app.mods.workspace_mod._get_router_api_key", return_value="test-key")
+    @patch("app.services.room_routing._route_with_llm", new_callable=AsyncMock)
+    @patch("app.services.router_model.get_router_api_key", return_value="test-key")
     def test_human_multiple_mentions_target_all(self, _key, mock_router, db, multi_agent_workspace):
         ws, _ch = self._dynamic_thread(db, multi_agent_workspace)
         mock_router.return_value = ["agent-bystander"]
         event = _make_event("human:user", "channel/session-test", "@agent-master and @agent-worker please pair on this")
-        ctx = PipelineContext(network_id=str(ws.id), agent_address="human:user", db=db, workspace=ws)
+        ctx = EventContext(network_id=str(ws.id), agent_address="human:user", db=db, workspace=ws)
         out = _run(route_room_post(event, ctx))
         assert out.metadata.get("target_agents") == ["agent-master", "agent-worker"]
         mock_router.assert_not_called()
 
-    @patch("app.mods.workspace_mod._route_with_llm", new_callable=AsyncMock)
-    @patch("app.mods.workspace_mod._get_router_api_key", return_value="test-key")
+    @patch("app.services.room_routing._route_with_llm", new_callable=AsyncMock)
+    @patch("app.services.router_model.get_router_api_key", return_value="test-key")
     def test_human_mention_ignores_unknown_agent_names(self, _key, mock_router, db, multi_agent_workspace):
         """A @token that isn't a workspace member isn't a mention — the
         router still decides."""
         ws, _ch = self._dynamic_thread(db, multi_agent_workspace)
         mock_router.return_value = ["agent-worker"]
         event = _make_event("human:user", "channel/session-test", "@nonexistent-style points, who takes this?")
-        ctx = PipelineContext(network_id=str(ws.id), agent_address="human:user", db=db, workspace=ws)
+        ctx = EventContext(network_id=str(ws.id), agent_address="human:user", db=db, workspace=ws)
         out = _run(route_room_post(event, ctx))
         assert out.metadata.get("target_agents") == ["agent-worker"]
         mock_router.assert_called_once()
 
-    @patch("app.mods.workspace_mod._route_with_llm", new_callable=AsyncMock)
-    @patch("app.mods.workspace_mod._get_router_api_key", return_value="test-key")
+    @patch("app.services.room_routing._route_with_llm", new_callable=AsyncMock)
+    @patch("app.services.router_model.get_router_api_key", return_value="test-key")
     def test_agent_mention_still_uses_llm_router(self, _key, mock_router, db, multi_agent_workspace):
         """Only human-authored mentions are deterministic; an agent @mentioning
         a peer mid-message is still a routing decision. (A LEADING @mention
@@ -331,7 +332,7 @@ class TestHumanMentionDeterministicRouting:
         ws, _ch = self._dynamic_thread(db, multi_agent_workspace)
         mock_router.return_value = ["agent-master"]
         event = _make_event("openagents:agent-worker", "channel/session-test", "finished the scan, @agent-master can take the handoff")
-        ctx = PipelineContext(network_id=str(ws.id), agent_address="openagents:agent-worker", db=db, workspace=ws)
+        ctx = EventContext(network_id=str(ws.id), agent_address="openagents:agent-worker", db=db, workspace=ws)
         out = _run(route_room_post(event, ctx))
         assert out.metadata.get("target_agents") == ["agent-master"]
         mock_router.assert_called_once()
@@ -343,7 +344,7 @@ class TestHumanMentionDeterministicRouting:
         ch.orchestration_mode = "master"
         db.flush()
         event = _make_event("human:user", "channel/session-test", "@agent-worker can you check the logs?")
-        ctx = PipelineContext(network_id=str(ws.id), agent_address="human:user", db=db, workspace=ws)
+        ctx = EventContext(network_id=str(ws.id), agent_address="human:user", db=db, workspace=ws)
         out = _run(route_room_post(event, ctx))
         assert out.metadata.get("target_agents") == ["agent-worker"]
 
@@ -352,9 +353,9 @@ class TestWorkflowMode:
     """'workflow' mode reuses the LLM router but injects a user-authored
     natural-language collaboration plan into the prompt."""
 
-    @patch("app.mods.workspace_mod._get_llm_client")
-    @patch("app.mods.workspace_mod._get_router_api_key", return_value="test-key")
-    @patch("app.mods.workspace_mod._get_router_model", return_value="claude-haiku-4-5-20251001")
+    @patch("app.services.router_model.get_llm_client")
+    @patch("app.services.router_model.get_router_api_key", return_value="test-key")
+    @patch("app.services.router_model.get_router_model", return_value="claude-haiku-4-5-20251001")
     def test_plan_injected_into_prompt(self, _m, _k, mock_get_client, db, multi_agent_workspace):
         mock_client = MagicMock()
         mock_client.messages.create.return_value = _mock_anthropic_response("next:agent-worker")
@@ -372,9 +373,9 @@ class TestWorkflowMode:
         assert plan in sent_prompt
         assert "COLLABORATION PLAN" in sent_prompt
 
-    @patch("app.mods.workspace_mod._get_llm_client")
-    @patch("app.mods.workspace_mod._get_router_api_key", return_value="test-key")
-    @patch("app.mods.workspace_mod._get_router_model", return_value="claude-haiku-4-5-20251001")
+    @patch("app.services.router_model.get_llm_client")
+    @patch("app.services.router_model.get_router_api_key", return_value="test-key")
+    @patch("app.services.router_model.get_router_model", return_value="claude-haiku-4-5-20251001")
     def test_dynamic_mode_has_no_plan_block(self, _m, _k, mock_get_client, db, multi_agent_workspace):
         mock_client = MagicMock()
         mock_client.messages.create.return_value = _mock_anthropic_response("stop")
@@ -388,9 +389,9 @@ class TestWorkflowMode:
         sent_prompt = mock_client.messages.create.call_args.kwargs["messages"][0]["content"]
         assert "COLLABORATION PLAN" not in sent_prompt
 
-    @patch("app.mods.workspace_mod._get_llm_client")
-    @patch("app.mods.workspace_mod._get_router_api_key", return_value="test-key")
-    @patch("app.mods.workspace_mod._get_router_model", return_value="claude-haiku-4-5-20251001")
+    @patch("app.services.router_model.get_llm_client")
+    @patch("app.services.router_model.get_router_api_key", return_value="test-key")
+    @patch("app.services.router_model.get_router_model", return_value="claude-haiku-4-5-20251001")
     def test_handle_message_posted_workflow_passes_instruction(self, _m, _k, mock_get_client, db, multi_agent_workspace):
         """mode='workflow' → the channel's stored instruction reaches the prompt."""
         mock_client = MagicMock()
@@ -403,7 +404,7 @@ class TestWorkflowMode:
         ch.orchestration_instruction = "Have @agent-worker do the coding first."
         db.flush()
         event = _make_event("human:user", "channel/session-test", "go")
-        ctx = PipelineContext(network_id=str(ws.id), agent_address="human:user", db=db, workspace=ws)
+        ctx = EventContext(network_id=str(ws.id), agent_address="human:user", db=db, workspace=ws)
         out = _run(route_room_post(event, ctx))
         assert out.metadata.get("target_agents") == ["agent-worker"]
         sent_prompt = mock_client.messages.create.call_args.kwargs["messages"][0]["content"]
@@ -413,9 +414,9 @@ class TestWorkflowMode:
 class TestRouteWithOpenAI:
     """Tests for _route_with_llm with OpenAI provider."""
 
-    @patch("app.mods.workspace_mod._get_llm_client")
-    @patch("app.mods.workspace_mod._get_router_api_key", return_value="test-key")
-    @patch("app.mods.workspace_mod._get_router_model", return_value="gpt-4o-mini")
+    @patch("app.services.router_model.get_llm_client")
+    @patch("app.services.router_model.get_router_api_key", return_value="test-key")
+    @patch("app.services.router_model.get_router_model", return_value="gpt-4o-mini")
     def test_openai_router_next_agent(self, _mock_model, _mock_key, mock_get_client, db, multi_agent_workspace):
         mock_client = MagicMock()
         mock_client.chat.completions.create.return_value = _mock_openai_response("next:agent-worker")
@@ -428,9 +429,9 @@ class TestRouteWithOpenAI:
         result = _run(_route_with_llm(ch, event, db, ws))
         assert result == ["agent-worker"]
 
-    @patch("app.mods.workspace_mod._get_llm_client")
-    @patch("app.mods.workspace_mod._get_router_api_key", return_value="test-key")
-    @patch("app.mods.workspace_mod._get_router_model", return_value="gpt-4o-mini")
+    @patch("app.services.router_model.get_llm_client")
+    @patch("app.services.router_model.get_router_api_key", return_value="test-key")
+    @patch("app.services.router_model.get_router_model", return_value="gpt-4o-mini")
     def test_openai_router_stop(self, _mock_model, _mock_key, mock_get_client, db, multi_agent_workspace):
         mock_client = MagicMock()
         mock_client.chat.completions.create.return_value = _mock_openai_response("stop")
@@ -451,14 +452,14 @@ class TestMessagePostedTargetAgents:
     agent in the channel replies at once.
     """
 
-    @patch("app.mods.workspace_mod._get_llm_client")
-    @patch("app.mods.workspace_mod._get_router_api_key", return_value="test-key")
-    @patch("app.mods.workspace_mod._get_router_model", return_value="claude-haiku-4-5-20251001")
+    @patch("app.services.router_model.get_llm_client")
+    @patch("app.services.router_model.get_router_api_key", return_value="test-key")
+    @patch("app.services.router_model.get_router_model", return_value="claude-haiku-4-5-20251001")
     def test_proactive_human_message_stays_silent_when_router_says_stop(
         self, _mock_model, _mock_key, mock_get_client, db, multi_agent_workspace,
     ):
         """The router can identify human conversation and choose no agent."""
-        from openagents.core.onm_mods import PipelineContext
+        from app.event_context import EventContext
 
         mock_client = MagicMock()
         mock_client.messages.create.return_value = _mock_anthropic_response("stop")
@@ -466,19 +467,19 @@ class TestMessagePostedTargetAgents:
 
         ws = multi_agent_workspace["workspace"]
         event = _make_event("human:user", "channel/session-test", "how about Julia?")
-        ctx = PipelineContext(network_id=str(ws.id), agent_address="human:user", db=db, workspace=ws)
+        ctx = EventContext(network_id=str(ws.id), agent_address="human:user", db=db, workspace=ws)
 
         out = _run(route_room_post(event, ctx))
         assert out.metadata.get("target_agents") == ["__no_response__"]
 
-    @patch("app.mods.workspace_mod._get_llm_client")
-    @patch("app.mods.workspace_mod._get_router_api_key", return_value="test-key")
-    @patch("app.mods.workspace_mod._get_router_model", return_value="claude-haiku-4-5-20251001")
+    @patch("app.services.router_model.get_llm_client")
+    @patch("app.services.router_model.get_router_api_key", return_value="test-key")
+    @patch("app.services.router_model.get_router_model", return_value="claude-haiku-4-5-20251001")
     def test_agent_message_gets_sentinel_on_stop(
         self, _mock_model, _mock_key, mock_get_client, db, multi_agent_workspace,
     ):
         """Agent-sourced 'stop' still produces the sentinel (no human to satisfy)."""
-        from openagents.core.onm_mods import PipelineContext
+        from app.event_context import EventContext
 
         mock_client = MagicMock()
         mock_client.messages.create.return_value = _mock_anthropic_response("stop")
@@ -486,18 +487,18 @@ class TestMessagePostedTargetAgents:
 
         ws = multi_agent_workspace["workspace"]
         event = _make_event("openagents:agent-master", "channel/session-test", "done — here is the final answer.")
-        ctx = PipelineContext(network_id=str(ws.id), agent_address="openagents:agent-master", db=db, workspace=ws)
+        ctx = EventContext(network_id=str(ws.id), agent_address="openagents:agent-master", db=db, workspace=ws)
 
         out = _run(route_room_post(event, ctx))
         assert out.metadata.get("target_agents") == ["__no_response__"]
 
-    @patch("app.mods.workspace_mod._get_llm_client")
-    @patch("app.mods.workspace_mod._get_router_api_key", return_value="test-key")
-    @patch("app.mods.workspace_mod._get_router_model", return_value="claude-haiku-4-5-20251001")
+    @patch("app.services.router_model.get_llm_client")
+    @patch("app.services.router_model.get_router_api_key", return_value="test-key")
+    @patch("app.services.router_model.get_router_model", return_value="claude-haiku-4-5-20251001")
     def test_target_agents_set_on_next(
         self, _mock_model, _mock_key, mock_get_client, db, multi_agent_workspace,
     ):
-        from openagents.core.onm_mods import PipelineContext
+        from app.event_context import EventContext
 
         mock_client = MagicMock()
         mock_client.messages.create.return_value = _mock_anthropic_response("next:agent-worker")
@@ -505,19 +506,19 @@ class TestMessagePostedTargetAgents:
 
         ws = multi_agent_workspace["workspace"]
         event = _make_event("human:user", "channel/session-test", "agent-worker please help")
-        ctx = PipelineContext(network_id=str(ws.id), agent_address="human:user", db=db, workspace=ws)
+        ctx = EventContext(network_id=str(ws.id), agent_address="human:user", db=db, workspace=ws)
 
         out = _run(route_room_post(event, ctx))
         assert out.metadata["target_agents"] == ["agent-worker"]
 
-    @patch("app.mods.workspace_mod._get_llm_client")
-    @patch("app.mods.workspace_mod._get_router_api_key", return_value="test-key")
-    @patch("app.mods.workspace_mod._get_router_model", return_value="claude-haiku-4-5-20251001")
+    @patch("app.services.router_model.get_llm_client")
+    @patch("app.services.router_model.get_router_api_key", return_value="test-key")
+    @patch("app.services.router_model.get_router_model", return_value="claude-haiku-4-5-20251001")
     def test_proactive_human_message_stays_silent_on_llm_failure(
         self, _mock_model, _mock_key, mock_get_client, db, multi_agent_workspace,
     ):
         """A failed classifier must not arbitrarily interrupt a human conversation."""
-        from openagents.core.onm_mods import PipelineContext
+        from app.event_context import EventContext
 
         mock_client = MagicMock()
         mock_client.messages.create.side_effect = Exception("router transient failure")
@@ -525,7 +526,7 @@ class TestMessagePostedTargetAgents:
 
         ws = multi_agent_workspace["workspace"]
         event = _make_event("human:user", "channel/session-test", "some message")
-        ctx = PipelineContext(network_id=str(ws.id), agent_address="human:user", db=db, workspace=ws)
+        ctx = EventContext(network_id=str(ws.id), agent_address="human:user", db=db, workspace=ws)
 
         out = _run(route_room_post(event, ctx))
         assert out.metadata.get("target_agents") == ["__no_response__"]
@@ -584,7 +585,7 @@ class TestStopRestsTheThread:
 
         event = _make_event("openagents:agent-worker", "channel/session-test",
                             "I'll read the channel context first.")
-        ctx = PipelineContext(network_id=str(ws.id), agent_address="openagents:agent-worker", db=db, workspace=ws)
+        ctx = EventContext(network_id=str(ws.id), agent_address="openagents:agent-worker", db=db, workspace=ws)
         out = _run(route_room_post(event, ctx))
 
         assert out.metadata.get("target_agents") == ["__no_response__"]
@@ -601,7 +602,7 @@ class TestStopRestsTheThread:
 
         event = _make_event("openagents:agent-worker", "channel/session-test",
                             "@agent-master here is what I found")
-        ctx = PipelineContext(network_id=str(ws.id), agent_address="openagents:agent-worker", db=db, workspace=ws)
+        ctx = EventContext(network_id=str(ws.id), agent_address="openagents:agent-worker", db=db, workspace=ws)
         out = _run(route_room_post(event, ctx))
 
         assert out.metadata.get("target_agents") == ["agent-master"]
@@ -613,7 +614,7 @@ class TestStopRestsTheThread:
         self._stop(db, ws, 2_000, channel=None)
 
         event = _make_event("openagents:agent-worker", "channel/session-test", "carrying on")
-        ctx = PipelineContext(network_id=str(ws.id), agent_address="openagents:agent-worker", db=db, workspace=ws)
+        ctx = EventContext(network_id=str(ws.id), agent_address="openagents:agent-worker", db=db, workspace=ws)
         out = _run(route_room_post(event, ctx))
 
         assert out.metadata.get("target_agents") == ["__no_response__"]
@@ -628,7 +629,7 @@ class TestStopRestsTheThread:
 
         event = _make_event("openagents:agent-worker", "channel/session-test",
                             "@agent-master here is what I found")
-        ctx = PipelineContext(network_id=str(ws.id), agent_address="openagents:agent-worker", db=db, workspace=ws)
+        ctx = EventContext(network_id=str(ws.id), agent_address="openagents:agent-worker", db=db, workspace=ws)
         out = _run(route_room_post(event, ctx))
 
         assert out.metadata.get("target_agents") == ["agent-master"]
@@ -642,7 +643,7 @@ class TestStopRestsTheThread:
         self._stop(db, ws, 2_000)
 
         event = _make_event("human:user", "channel/session-test", "@agent-master kick things off")
-        ctx = PipelineContext(network_id=str(ws.id), agent_address="human:user", db=db, workspace=ws)
+        ctx = EventContext(network_id=str(ws.id), agent_address="human:user", db=db, workspace=ws)
         out = _run(route_room_post(event, ctx))
 
         assert out.metadata.get("target_agents") == ["agent-master"]
@@ -665,7 +666,7 @@ class TestStopRestsTheThread:
 
         event = _make_event("openagents:agent-worker", "channel/session-test",
                             "@agent-master here is what I found")
-        ctx = PipelineContext(network_id=str(ws.id), agent_address="openagents:agent-worker", db=db, workspace=ws)
+        ctx = EventContext(network_id=str(ws.id), agent_address="openagents:agent-worker", db=db, workspace=ws)
         out = _run(route_room_post(event, ctx))
 
         assert out.metadata.get("target_agents") == ["agent-master"]
@@ -681,13 +682,13 @@ def test_routing_budget_and_provider_specific_thinking(
     db, multi_agent_workspace, monkeypatch, provider, model, human_request,
 ):
     """Both human classification and agent handoffs use the corrected request."""
-    from app.mods import workspace_mod
+    from app.services import router_model
     client = MagicMock()
     client.chat.completions.create.return_value = _mock_openai_response('next:agent-worker')
     client.messages.create.return_value = _mock_anthropic_response('next:agent-worker')
-    monkeypatch.setattr(workspace_mod, '_get_llm_client', lambda: (client, provider))
-    monkeypatch.setattr(workspace_mod, '_get_router_api_key', lambda: 'test-key')
-    monkeypatch.setattr(workspace_mod, '_get_router_model', lambda: model)
+    monkeypatch.setattr(router_model, 'get_llm_client', lambda: (client, provider))
+    monkeypatch.setattr(router_model, 'get_router_api_key', lambda: 'test-key')
+    monkeypatch.setattr(router_model, 'get_router_model', lambda: model)
     event = _make_event('human:user' if human_request else 'openagents:agent-master',
                         'channel/session-test', 'Did you open the page?')
     result = _run(_route_with_llm(multi_agent_workspace['channel'], event, db,
@@ -706,8 +707,8 @@ class TestRoutingConversationEvidence:
     def _capture(self, db, fixture, event, **kwargs):
         client = MagicMock()
         client.messages.create.return_value = _mock_anthropic_response('stop')
-        with patch('app.mods.workspace_mod._get_router_api_key', return_value='test'), \
-             patch('app.mods.workspace_mod._get_llm_client', return_value=(client, 'anthropic')):
+        with patch('app.services.router_model.get_router_api_key', return_value='test'), \
+             patch('app.services.router_model.get_llm_client', return_value=(client, 'anthropic')):
             _run(_route_with_llm(fixture['channel'], event, db, fixture['workspace'], **kwargs))
         return client.messages.create.call_args.kwargs['messages'][0]['content']
 
@@ -768,7 +769,7 @@ class TestRoutingConversationEvidence:
 @pytest.mark.parametrize('human_request', [True, False])
 def test_dedicated_classifier_does_not_change_other_routing(db, multi_agent_workspace, monkeypatch, human_request):
     from app.config import config
-    from app.mods import workspace_mod
+    from app.services import router_model
     from app.services import message_router
     monkeypatch.setattr(config, 'MESSAGE_ROUTER_MODEL', 'openagents-routing-qwen3.5-2b')
     monkeypatch.setattr(config, 'MESSAGE_ROUTER_BASE_URL', 'https://router.example/v1')
@@ -778,9 +779,9 @@ def test_dedicated_classifier_does_not_change_other_routing(db, multi_agent_work
         client.chat.completions.create.return_value = _mock_openai_response('next:agent-worker')
     factory = MagicMock(return_value=dedicated)
     monkeypatch.setattr(message_router, 'get_client', factory)
-    monkeypatch.setattr(workspace_mod, '_get_llm_client', lambda: (general, 'openai'))
-    monkeypatch.setattr(workspace_mod, '_get_router_api_key', lambda: 'general-test-key')
-    monkeypatch.setattr(workspace_mod, '_get_router_model', lambda: 'general-model')
+    monkeypatch.setattr(router_model, 'get_llm_client', lambda: (general, 'openai'))
+    monkeypatch.setattr(router_model, 'get_router_api_key', lambda: 'general-test-key')
+    monkeypatch.setattr(router_model, 'get_router_model', lambda: 'general-model')
     event = _make_event('human:user' if human_request else 'openagents:agent-master',
                         'channel/session-test', 'Please open the page')
     assert _run(_route_with_llm(multi_agent_workspace['channel'], event, db,
@@ -801,7 +802,7 @@ def test_dedicated_classifier_does_not_change_other_routing(db, multi_agent_work
 @pytest.fixture
 def classifier_clients(monkeypatch):
     from app.config import config
-    from app.mods import workspace_mod
+    from app.services import router_model
     from app.services import message_router
     monkeypatch.setattr(config, 'MESSAGE_ROUTER_MODEL', 'dedicated-model')
     monkeypatch.setattr(config, 'MESSAGE_ROUTER_BASE_URL', 'https://router.example/v1')
@@ -812,9 +813,9 @@ def classifier_clients(monkeypatch):
     factory = MagicMock(return_value=primary)
     monkeypatch.setattr(message_router, 'get_client', factory)
     general_factory = MagicMock(return_value=(backup, 'openai'))
-    monkeypatch.setattr(workspace_mod, '_get_llm_client', general_factory)
-    monkeypatch.setattr(workspace_mod, '_get_router_api_key', lambda: 'backup-key')
-    monkeypatch.setattr(workspace_mod, '_get_router_model', lambda: 'DeepSeek-V4.1-flash')
+    monkeypatch.setattr(router_model, 'get_llm_client', general_factory)
+    monkeypatch.setattr(router_model, 'get_router_api_key', lambda: 'backup-key')
+    monkeypatch.setattr(router_model, 'get_router_model', lambda: 'DeepSeek-V4.1-flash')
     return primary, backup, factory, general_factory
 
 
@@ -871,13 +872,13 @@ def test_valid_classifier_decision_never_uses_backup(db, multi_agent_workspace, 
 
 @pytest.mark.parametrize('backup_failure', ['exception', 'empty', 'forbidden_agent', 'missing_key'])
 def test_both_routers_fail_safely(db, multi_agent_workspace, monkeypatch, classifier_clients, backup_failure):
-    from app.mods import workspace_mod
+    from app.services import router_model
     primary, backup, _, general_factory = classifier_clients
     primary.chat.completions.create.side_effect = RuntimeError('unavailable')
     if backup_failure == 'exception':
         backup.chat.completions.create.side_effect = RuntimeError('unavailable')
     elif backup_failure == 'missing_key':
-        monkeypatch.setattr(workspace_mod, '_get_router_api_key', lambda: '')
+        monkeypatch.setattr(router_model, 'get_router_api_key', lambda: '')
     else:
         backup.chat.completions.create.return_value = _mock_openai_response(
             '' if backup_failure == 'empty' else 'next:agent-master')
@@ -890,11 +891,11 @@ def test_both_routers_fail_safely(db, multi_agent_workspace, monkeypatch, classi
 
 
 def test_anthropic_backup(db, multi_agent_workspace, classifier_clients, monkeypatch):
-    from app.mods import workspace_mod
+    from app.services import router_model
     primary, backup, _, _ = classifier_clients
     primary.chat.completions.create.side_effect = RuntimeError('unavailable')
-    monkeypatch.setattr(workspace_mod, '_get_llm_client', lambda: (backup, 'anthropic'))
-    monkeypatch.setattr(workspace_mod, '_get_router_model', lambda: 'claude-haiku')
+    monkeypatch.setattr(router_model, 'get_llm_client', lambda: (backup, 'anthropic'))
+    monkeypatch.setattr(router_model, 'get_router_model', lambda: 'claude-haiku')
     backup.messages.create.return_value = _mock_anthropic_response('next:agent-worker')
     result, _ = classify_human(db, multi_agent_workspace)
     assert result == ['agent-worker']

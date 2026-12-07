@@ -309,9 +309,9 @@ class TestJudgeRequest:
     def judge_client(self, monkeypatch):
         client = Mock()
         monkeypatch.setattr("app.services.workflow._judge", real_judge)
-        monkeypatch.setattr("app.mods.workspace_mod._get_router_api_key", lambda: "test-key")
-        monkeypatch.setattr("app.mods.workspace_mod._get_llm_client", lambda: (client, "openai"))
-        monkeypatch.setattr("app.mods.workspace_mod._get_router_model", lambda: "deepseek-chat")
+        monkeypatch.setattr("app.services.router_model.get_router_api_key", lambda: "test-key")
+        monkeypatch.setattr("app.services.router_model.get_llm_client", lambda: (client, "openai"))
+        monkeypatch.setattr("app.services.router_model.get_router_model", lambda: "deepseek-chat")
         return client
 
     @staticmethod
@@ -329,8 +329,8 @@ class TestJudgeRequest:
         ],
     )
     def test_request_policy(self, monkeypatch, judge_client, provider, model, purpose):
-        monkeypatch.setattr("app.mods.workspace_mod._get_llm_client", lambda: (judge_client, provider))
-        monkeypatch.setattr("app.mods.workspace_mod._get_router_model", lambda: model)
+        monkeypatch.setattr("app.services.router_model.get_llm_client", lambda: (judge_client, provider))
+        monkeypatch.setattr("app.services.router_model.get_router_model", lambda: model)
         from app.services.workflow import _gate_met, _step_complete
 
         answer = " Done " if purpose == "completion" else " Yes "
@@ -356,7 +356,7 @@ class TestJudgeRequest:
     @pytest.mark.parametrize("provider", ["openai", "anthropic"])
     @pytest.mark.parametrize("answer", [None, "", "  "])
     def test_empty_verdict_is_logged_failure(self, monkeypatch, judge_client, caplog, provider, answer):
-        monkeypatch.setattr("app.mods.workspace_mod._get_llm_client", lambda: (judge_client, provider))
+        monkeypatch.setattr("app.services.router_model.get_llm_client", lambda: (judge_client, provider))
         judge_client.chat.completions.create.return_value = self.response(answer)
         judge_client.messages.create.return_value = Mock(content=[Mock(type="text", text=answer)])
         assert real_judge("judge this") is None
@@ -368,7 +368,7 @@ class TestJudgeRequest:
         assert "workflow judge failed" in caplog.text
 
     def test_missing_key(self, monkeypatch, judge_client):
-        monkeypatch.setattr("app.mods.workspace_mod._get_router_api_key", lambda: "")
+        monkeypatch.setattr("app.services.router_model.get_router_api_key", lambda: "")
         assert real_judge("judge this") is None
         judge_client.chat.completions.create.assert_not_called()
 
@@ -401,7 +401,7 @@ class TestJudgeRequest:
 
     @pytest.mark.parametrize("provider", ["openai", "anthropic"])
     def test_missing_response_blocks(self, monkeypatch, judge_client, caplog, provider):
-        monkeypatch.setattr("app.mods.workspace_mod._get_llm_client", lambda: (judge_client, provider))
+        monkeypatch.setattr("app.services.router_model.get_llm_client", lambda: (judge_client, provider))
         judge_client.chat.completions.create.return_value = Mock(choices=[])
         judge_client.messages.create.return_value = Mock(content=[])
         assert real_judge("judge this") is None
@@ -420,8 +420,8 @@ class TestJudgeRequest:
     def test_empty_verdict_cannot_authorize(self, monkeypatch, judge_client, provider, model, purpose, answer):
         from app.services.workflow import _gate_met, _step_complete
 
-        monkeypatch.setattr("app.mods.workspace_mod._get_llm_client", lambda: (judge_client, provider))
-        monkeypatch.setattr("app.mods.workspace_mod._get_router_model", lambda: model)
+        monkeypatch.setattr("app.services.router_model.get_llm_client", lambda: (judge_client, provider))
+        monkeypatch.setattr("app.services.router_model.get_router_model", lambda: model)
         judge_client.chat.completions.create.return_value = self.response(answer)
         judge_client.messages.create.return_value = Mock(content=[Mock(type="text", text=answer)])
         if purpose == "completion":

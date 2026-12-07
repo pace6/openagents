@@ -4,8 +4,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from app.config import config
 from app.models import Channel, ChannelHumanMember, ChannelMember, WorkspaceCollaborator
-from app.mods.workspace_mod import _conversation_targets, _route_with_llm
-from openagents.core.onm_mods import PipelineContext
+from app.services.room_routing import _conversation_targets, _route_with_llm
+from app.event_context import EventContext
 from tests.test_llm_router import multi_agent_workspace as router_workspace, _make_event, _mock_anthropic_response, _run, route_room_post
 
 
@@ -25,7 +25,7 @@ def multi_agent_workspace(router_workspace, db):
 def isolated_router(monkeypatch):
     # Tests never call a live model or title generator.
     monkeypatch.setattr(config, 'ROUTER_LLM_ENABLED', True)
-    monkeypatch.setattr('app.mods.workspace_mod._get_router_api_key', lambda: 'test-key')
+    monkeypatch.setattr('app.services.router_model.get_router_api_key', lambda: 'test-key')
 
 
 def route(db, setup, content, source='human:user'):
@@ -33,7 +33,7 @@ def route(db, setup, content, source='human:user'):
     event = _make_event(source, f'channel/{ch.name}', content)
     if source.startswith('human:'):
         event.payload['sender_email'] = ws.creator_email
-    ctx = PipelineContext(network_id=str(ws.id), agent_address=source, db=db, workspace=ws)
+    ctx = EventContext(network_id=str(ws.id), agent_address=source, db=db, workspace=ws)
     return _run(route_room_post(event, ctx)).metadata['target_agents']
 
 
@@ -51,7 +51,7 @@ def route(db, setup, content, source='human:user'):
 ])
 def test_passive_requires_an_agent_mention(db, multi_agent_workspace, content, expected):
     multi_agent_workspace['channel'].response_mode = 'passive'
-    with patch('app.mods.workspace_mod._route_with_llm', new_callable=AsyncMock) as router:
+    with patch('app.services.room_routing._route_with_llm', new_callable=AsyncMock) as router:
         assert route(db, multi_agent_workspace, content) == expected
         router.assert_not_called()
 
@@ -80,8 +80,8 @@ def test_agent_failure_report_wakes_no_agent(db, multi_agent_workspace, marker):
     event = _make_event('openagents:agent-worker', f'channel/{ch.name}', "@agent-master Codex couldn't run — 429 Too Many Requests")
     event.metadata.update(marker.get('metadata', {}))
     event.payload.update(marker.get('payload', {}))
-    ctx = PipelineContext(network_id=str(ws.id), agent_address=event.source, db=db, workspace=ws)
-    with patch('app.mods.workspace_mod._route_with_llm', new_callable=AsyncMock) as router:
+    ctx = EventContext(network_id=str(ws.id), agent_address=event.source, db=db, workspace=ws)
+    with patch('app.services.room_routing._route_with_llm', new_callable=AsyncMock) as router:
         assert _run(route_room_post(event, ctx)).metadata['target_agents'] == ['__no_response__']
         router.assert_not_called()
 
@@ -95,7 +95,7 @@ def test_proactive_model_decision_is_respected(db, multi_agent_workspace, decisi
     model = MagicMock()
     model.messages.create.return_value = _mock_anthropic_response(decision)
     event = _make_event('human:user', f'channel/{ch.name}', 'Sam, are you still there?')
-    with patch('app.mods.workspace_mod._get_llm_client', return_value=(model, 'anthropic')):
+    with patch('app.services.router_model.get_llm_client', return_value=(model, 'anthropic')):
         assert _run(_route_with_llm(ch, event, db, ws, allow_human_stop=True)) == expected
     prompt = model.messages.create.call_args.kwargs['messages'][0]['content']
     assert 'Sam Weber (sam@example.com)' in prompt
@@ -105,7 +105,7 @@ def test_proactive_model_decision_is_respected(db, multi_agent_workspace, decisi
 def test_proactive_router_error_does_not_wake_fallback(db, multi_agent_workspace):
     model = MagicMock()
     model.messages.create.side_effect = TimeoutError('router unavailable')
-    with patch('app.mods.workspace_mod._get_llm_client', return_value=(model, 'anthropic')):
+    with patch('app.services.router_model.get_llm_client', return_value=(model, 'anthropic')):
         assert route(db, multi_agent_workspace, 'Sam, are you still there?') == ['__no_response__']
 
 
@@ -117,10 +117,10 @@ def test_proactive_classifies_single_and_multi_agent_threads(db, multi_agent_wor
     if single:
         db.query(ChannelMember).filter_by(channel_id=ch.id, agent_name='agent-worker').delete()
         db.expire(ch, ['participants'])
-    with patch('app.mods.workspace_mod._route_with_llm', new_callable=AsyncMock, return_value=[]) as router:
+    with patch('app.services.room_routing._route_with_llm', new_callable=AsyncMock, return_value=[]) as router:
         assert route(db, multi_agent_workspace, 'Sam, are you there?') == ['__no_response__']
         assert router.call_args.kwargs['allow_human_stop'] is True
-    with patch('app.mods.workspace_mod._route_with_llm', new_callable=AsyncMock, return_value=['agent-master']):
+    with patch('app.services.room_routing._route_with_llm', new_callable=AsyncMock, return_value=['agent-master']):
         assert route(db, multi_agent_workspace, 'Can you investigate the drop?') == ['agent-master']
 
 
@@ -171,7 +171,7 @@ def test_passive_overrides_master_for_explicit_recipient(db, multi_agent_workspa
 
 
 def test_proactive_nonleading_mention_routes_directly(db, multi_agent_workspace):
-    with patch('app.mods.workspace_mod._route_with_llm', new_callable=AsyncMock, return_value=[]) as router:
+    with patch('app.services.room_routing._route_with_llm', new_callable=AsyncMock, return_value=[]) as router:
         assert route(db, multi_agent_workspace, 'Please ask @agent-worker to review this') == ['agent-worker']
         router.assert_not_called()
 
@@ -191,7 +191,7 @@ def test_stale_workflow_cannot_override_selected_conversation_mode(db, multi_age
                       current_step='review', status='running')
     db.add(run)
     db.flush()
-    with patch('app.mods.workspace_mod._route_with_llm', new_callable=AsyncMock, return_value=[]) as router:
+    with patch('app.services.room_routing._route_with_llm', new_callable=AsyncMock, return_value=[]) as router:
         assert route(db, multi_agent_workspace, 'Maya can you take this up') == ['__no_response__']
         if response_mode == 'proactive':
             router.assert_awaited_once()
@@ -247,7 +247,7 @@ def test_all_never_invokes_agent_router(db, multi_agent_workspace, mode):
     # the router; @everyone and @ทุกคน are its people only.
     multi_agent_workspace['channel'].response_mode = mode
     in_room = sorted(p.agent_name for p in multi_agent_workspace['channel'].participants)
-    with patch('app.mods.workspace_mod._route_with_llm', new_callable=AsyncMock) as router:
+    with patch('app.services.room_routing._route_with_llm', new_callable=AsyncMock) as router:
         assert sorted(route(db, multi_agent_workspace, '@All please review')) == in_room
         assert route(db, multi_agent_workspace, '@everyone please review') == ['__no_response__']
         assert route(db, multi_agent_workspace, '@ทุกคนช่วยดู') == ['__no_response__']
@@ -258,7 +258,7 @@ def test_one_human_one_agent_bypasses_router_even_when_offline(db, multi_agent_w
     ch = multi_agent_workspace['channel']
     db.query(ChannelMember).filter_by(channel_id=ch.id, agent_name='agent-worker').delete()
     db.expire(ch, ['participants'])
-    with patch('app.mods.workspace_mod._route_with_llm', new_callable=AsyncMock) as router:
+    with patch('app.services.room_routing._route_with_llm', new_callable=AsyncMock) as router:
         assert route(db, multi_agent_workspace, 'Please help me') == ['agent-master']
         router.assert_not_called()
 
@@ -267,7 +267,7 @@ def test_no_agents_bypasses_router(db, multi_agent_workspace):
     ch = multi_agent_workspace['channel']
     db.query(ChannelMember).filter_by(channel_id=ch.id).delete()
     db.expire(ch, ['participants'])
-    with patch('app.mods.workspace_mod._route_with_llm', new_callable=AsyncMock) as router:
+    with patch('app.services.room_routing._route_with_llm', new_callable=AsyncMock) as router:
         assert route(db, multi_agent_workspace, 'Hello team') == ['__no_response__']
         router.assert_not_called()
 
@@ -283,8 +283,8 @@ def test_uncertainty_prompts_sender_but_clear_group_conversation_does_not(db, mu
     event.payload['sender_email'] = ws.creator_email
     model = MagicMock()
     model.messages.create.return_value = _mock_anthropic_response(decision)
-    ctx = PipelineContext(network_id=str(ws.id), agent_address=event.source, db=db, workspace=ws)
-    with patch('app.mods.workspace_mod._get_llm_client', return_value=(model, 'anthropic')):
+    ctx = EventContext(network_id=str(ws.id), agent_address=event.source, db=db, workspace=ws)
+    with patch('app.services.router_model.get_llm_client', return_value=(model, 'anthropic')):
         result = _run(route_room_post(event, ctx))
     assert result.metadata['target_agents'] == ['__no_response__']
     if decision == 'stop':
@@ -301,7 +301,7 @@ def test_router_unavailable_produces_a_choice(db, multi_agent_workspace, monkeyp
     monkeypatch.setattr(config, 'ROUTER_LLM_ENABLED', False)
     event = _make_event('human:user', f'channel/{ch.name}', 'Need help')
     event.payload['sender_email'] = ws.creator_email
-    ctx = PipelineContext(network_id=str(ws.id), agent_address=event.source, db=db, workspace=ws)
+    ctx = EventContext(network_id=str(ws.id), agent_address=event.source, db=db, workspace=ws)
     assert _run(route_room_post(event, ctx)).metadata['routing_choice']['status'] == 'pending'
 
 
@@ -318,7 +318,7 @@ def test_assigned_agent_reply_does_not_wake_a_bystander(db, multi_agent_workspac
         metadata_=metadata, timestamp=100))
     db.flush()
     monkeypatch.setattr(config, 'ROUTER_LLM_ENABLED', router_enabled)
-    with patch('app.mods.workspace_mod._route_with_llm', new_callable=AsyncMock, return_value=['agent-worker']) as router:
+    with patch('app.services.room_routing._route_with_llm', new_callable=AsyncMock, return_value=['agent-worker']) as router:
         assert route(db, multi_agent_workspace, 'Hi. What would you like to work on?', 'openagents:agent-master') == ['__no_response__']
         router.assert_not_called()
         assert route(db, multi_agent_workspace, '@agent-worker please review this', 'openagents:agent-master') == ['agent-worker']
@@ -328,21 +328,21 @@ def test_assigned_agent_reply_does_not_wake_a_bystander(db, multi_agent_workspac
         source='human:user', target=f'channel/{ch.name}', payload={'content': 'Collaborate'},
         metadata_={'target_agents': ['agent-master', 'agent-worker']}, timestamp=200))
     db.flush()
-    from app.mods.workspace_mod import _human_request_has_assignee
+    from app.services.room_routing import _human_request_has_assignee
     assert not _human_request_has_assignee(db, ws, ch)
 
 
 @pytest.mark.parametrize('content', ['hey agent worker', 'Hi AGENT-WORKER', 'hello agent_worker!', 'agent worker, can you help?', 'agent-worker'])
 def test_plain_name_address_bypasses_router(db, multi_agent_workspace, monkeypatch, content):
     monkeypatch.setattr(config, 'ROUTER_LLM_ENABLED', False)
-    with patch('app.mods.workspace_mod._route_with_llm', new_callable=AsyncMock) as router:
+    with patch('app.services.room_routing._route_with_llm', new_callable=AsyncMock) as router:
         assert route(db, multi_agent_workspace, content) == ['agent-worker']
         router.assert_not_called()
 
 
 def test_name_matching_requires_full_unique_direct_address():
     from types import SimpleNamespace
-    from app.mods.workspace_mod import _named_agent_recipient
+    from app.business.room_routing import named_agent_recipient as _named_agent_recipient
     agents = [SimpleNamespace(agent_name='claude-dev', display_name='Code Helper')]
     assert _named_agent_recipient('hey claude dev', agents) == 'claude-dev'
     assert _named_agent_recipient('Code Helper, review this', agents) == 'claude-dev'
@@ -361,12 +361,12 @@ def test_name_matching_requires_full_unique_direct_address():
     ('@agent-worker-extra and @agent-master.com', []),
 ])
 def test_cjk_agent_mentions(content, expected):
-    from app.mods.workspace_mod import _explicit_human_mentions
+    from app.business.room_routing import explicit_human_mentions as _explicit_human_mentions
     assert _explicit_human_mentions(content, ['agent-master', 'agent-worker']) == expected
 
 
 def test_cjk_mentions_route_to_both_agents_without_model(db, multi_agent_workspace):
-    with patch('app.mods.workspace_mod._route_with_llm', new_callable=AsyncMock) as router:
+    with patch('app.services.room_routing._route_with_llm', new_callable=AsyncMock) as router:
         assert route(db, multi_agent_workspace, '帮我整理合作机会@agent-master @agent-worker') == ['agent-master', 'agent-worker']
         router.assert_not_called()
 
@@ -381,7 +381,7 @@ def test_router_distinguishes_attachment_labels_from_requests(db, multi_agent_wo
     event.payload['attachments'] = [{'filename': filename, 'url': 'https://private.example/secret'}]
     model = MagicMock()
     model.messages.create.return_value = _mock_anthropic_response('stop')
-    with patch('app.mods.workspace_mod._get_llm_client', return_value=(model, 'anthropic')):
+    with patch('app.services.router_model.get_llm_client', return_value=(model, 'anthropic')):
         assert _run(_route_with_llm(ch, event, db, ws, allow_human_stop=True)) == []
     call = model.messages.create.call_args.kwargs
     prompt = call['messages'][0]['content']

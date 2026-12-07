@@ -5,14 +5,14 @@ from unittest.mock import Mock
 import pytest
 from sqlalchemy import select
 
-from app.business.network_events import NetworkEventPage
+from app.business.network_events import NetworkEvent, NetworkEventPage, OpaqueEventEnvelope, PersonPresence
 from app.business.room_messages import RoomFollowUps
 from app.database import SessionLocal
 from app.infrastructure.postgres.conversations import _scope_state, open_read_scope
 from app.infrastructure.postgres.network_events import stage_agent_command
 from app.infrastructure.postgres.room_messages import PostgresRoomPosting
 from app.models import EventRecord, Workspace
-from app.mods.workspace_mod import _agent_chat_stopped
+from app.services.room_stop_history import is_room_stopped
 
 
 CONTROL = "workspace.agent.control"
@@ -134,6 +134,48 @@ def test_generic_poll_boundary_translates_to_the_workspace_port(client, workspac
     )
 
 
+@pytest.mark.parametrize("kind", ["workspace.user.joined", "workspace.user.heartbeat", "workspace.user.left"])
+def test_raw_presence_boundary_passes_the_browser_wire_to_the_presence_operation(client, workspace, monkeypatch, kind):
+    seen = []
+
+    def record(presence):
+        seen.append(presence)
+        return presence
+
+    monkeypatch.setattr("app.boundary.network_events._workspace_events", SimpleNamespace(record_person_presence=record))
+    payload = {"user_id": "browser", "user_name": "Browser guest"}
+    response = post(client, workspace, kind, target="core", visibility="network", payload=payload)
+
+    assert response.status_code == 200
+    saved, = seen
+    assert isinstance(saved, PersonPresence)
+    assert (saved.type, saved.source, saved.target, saved.visibility, saved.payload) == (
+        kind, "human:someone", "core", "network", payload,
+    )
+    assert response.json()["data"]["id"] == saved.id
+
+
+def test_raw_opaque_boundary_keeps_sender_separate_from_the_opaque_envelope(client, workspace, monkeypatch):
+    seen = []
+
+    def record(sender, envelope):
+        seen.append((sender, envelope))
+        return NetworkEvent(envelope.id, envelope.network_id, envelope.type, sender, envelope.target,
+                            123, envelope.payload, envelope.metadata, envelope.visibility)
+
+    monkeypatch.setattr("app.boundary.network_events._workspace_events", SimpleNamespace(record_network_event=record))
+    response = post(client, workspace, "vendor.custom", target="core", payload={"value": 7}, metadata={"extra": 8})
+
+    assert response.status_code == 200
+    (sender, envelope), = seen
+    assert sender == "human:someone"
+    assert isinstance(envelope, OpaqueEventEnvelope)
+    assert (envelope.type, envelope.target, envelope.payload, envelope.metadata) == (
+        "vendor.custom", "core", {"value": 7}, {"extra": 8},
+    )
+    assert response.json()["data"]["timestamp"] == 123
+
+
 @pytest.mark.parametrize("commit", [True, False])
 @pytest.mark.parametrize(("action", "payload"), [
     ("model.set", {"model": "next"}),
@@ -192,7 +234,7 @@ def test_stop_uses_a_strictly_newer_room_or_workspace_command(
     ])
     db.commit()
 
-    assert _agent_chat_stopped(db, SimpleNamespace(id=workspace["id"]), SimpleNamespace(name="room")) is stopped
+    assert is_room_stopped(db, SimpleNamespace(id=workspace["id"]), SimpleNamespace(name="room")) is stopped
 
 
 def test_room_routing_reads_stop_history_from_its_current_store(
