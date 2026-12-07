@@ -163,9 +163,13 @@ def test_a_batch_commits_its_files_then_records_each_event_on_its_own(http, db, 
     # Only the second file's event is refused.
     refuse_writes(db, "events", "INSERT", when="NEW.type = 'workspace.file.uploaded' "
                                                 "AND json_extract(NEW.payload, '$.filename') = 'Plans/b.md'")
-    failed = http.post("/v1/files/upload", headers=mia, data={"network": ws, "path": "Plans"},
-                       files=[("files", ("a.md", b"a", "text/markdown")), ("files", ("b.md", b"b", "text/markdown"))])
+    with at_each_write({"events"}, lambda table: sorted(r.filename for r in committed_files())) as at_event:
+        failed = http.post("/v1/files/upload", headers=mia, data={"network": ws, "path": "Plans"},
+                           files=[("files", ("a.md", b"a", "text/markdown")),
+                                  ("files", ("b.md", b"b", "text/markdown"))])
     assert failed.status_code == 500
+    # When the first event is written, both files are already committed.
+    assert at_event == [["Plans/.keep", "Plans/a.md", "Plans/b.md"]]
     # Read from another connection: both files, and the first file's own event, were committed.
     assert sorted(r.filename for r in committed_files()) == ["Plans/.keep", "Plans/a.md", "Plans/b.md"]
     assert [(kind, payload.get("filename")) for kind, payload in committed_file_events(workspace)] == [
