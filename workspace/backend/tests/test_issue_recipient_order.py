@@ -12,6 +12,18 @@ from tests.test_visibility import no_push  # noqa: F401
 
 
 REVERSE_ORDER = "@agent-beta @agent-alpha please review"
+LAZY_QUOTE_CODE = "@agent-alpha review\n\n> Example `foo\n@agent-beta`"
+QUOTED_MENTION_AND_CODE = "@agent-alpha review\n\n> @agent-beta shared `an example`"
+
+
+def link_newer_competing_room(db, workspace, issue_id, *agents):
+    newer = Channel(workspace_id=workspace["id"], name="newer-issue-room", status="active",
+                    visibility="public", last_event_at=10**13)
+    db.add(newer)
+    db.flush()
+    db.add(IssueThread(issue_id=issue_id, channel_id=newer.id))
+    db.add_all([ChannelMember(channel_id=newer.id, agent_name=agent) for agent in agents])
+    db.commit()
 
 
 @pytest.mark.parametrize(("kind", "content", "targets"), [
@@ -25,6 +37,10 @@ REVERSE_ORDER = "@agent-beta @agent-alpha please review"
     pytest.param("continuation", "> @agent-beta old request\n\n@agent-alpha @agent-beta please review",
                  ["agent-beta", "agent-alpha"], id="order-includes-quoted-mention"),
     pytest.param("reply", "Please ask @agent-alpha and @agent-beta+ops", ["agent-alpha"], id="reply-room-matcher"),
+    pytest.param("reply", LAZY_QUOTE_CODE, ["agent-alpha"], id="reply-lazy-quote-code"),
+    pytest.param("continuation", LAZY_QUOTE_CODE, ["agent-alpha"], id="continuation-lazy-quote-code"),
+    pytest.param("reply", QUOTED_MENTION_AND_CODE, ["agent-alpha"], id="reply-quote-marker"),
+    pytest.param("continuation", QUOTED_MENTION_AND_CODE, ["agent-alpha"], id="continuation-quote-marker"),
 ])
 def test_issue_dispatch_recipient_order(client, db, workspace, sign_in, monkeypatch, kind, content, targets):
     member = sign_in(workspace, "reviewer")
@@ -44,21 +60,12 @@ def test_issue_dispatch_recipient_order(client, db, workspace, sign_in, monkeypa
     if kind != "kickoff":
         room = saved(comment(client, workspace, iid, member, "@agent-alpha @agent-beta start"))["channel_name"]
         if kind == "reply":
-            newer = Channel(workspace_id=workspace["id"], name="newer-issue-room", status="active",
-                            visibility="public", last_event_at=10**13)
-            db.add(newer)
-            db.flush()
-            db.add_all([
-                IssueThread(issue_id=iid, channel_id=newer.id),
-                ChannelMember(channel_id=newer.id, agent_name="agent-alpha"),
-                ChannelMember(channel_id=newer.id, agent_name="agent-beta"),
-                EventRecord(
-                    id="issue-order-answer", network_id=workspace["id"], type="workspace.message.posted",
-                    source="openagents:agent-alpha", target=f"channel/{room}", timestamp=100,
-                    payload={"content": "The work is ready", "message_type": "chat"},
-                ),
-            ])
-            db.commit()
+            db.add(EventRecord(
+                id="issue-order-answer", network_id=workspace["id"], type="workspace.message.posted",
+                source="openagents:agent-alpha", target=f"channel/{room}", timestamp=100,
+                payload={"content": "The work is ready", "message_type": "chat"},
+            ))
+            link_newer_competing_room(db, workspace, iid, "agent-alpha", "agent-beta")
             reply["reply_to_event_id"] = "issue-order-answer"
 
     data = saved(comment(client, workspace, iid, member, content, **reply))
@@ -71,6 +78,74 @@ def test_issue_dispatch_recipient_order(client, db, workspace, sign_in, monkeypa
     else:
         assert post.payload["content"] == content
     assert post.metadata_["target_agents"] == targets
+
+
+@pytest.mark.parametrize(("mode", "content", "http_status", "targets"), [
+    pytest.param(None, "Please ask @agent-beta+ops", 409, None, id="closed-suffixed-handle"),
+    pytest.param(None, "請@agent-beta", 200, None, id="closed-cjk-prefix"),
+    pytest.param("proactive", "Please ask @agent-beta+ops", 200, ["agent-beta"], id="proactive-reply-suffix"),
+    pytest.param("passive", "Please ask @agent-beta+ops", 200, ["__no_response__"], id="passive-reply-suffix"),
+])
+def test_issue_comment_preserves_mention_acceptance(client, db, workspace, sign_in, monkeypatch,
+                                                    mode, content, http_status, targets):
+    member = sign_in(workspace, "reviewer")
+    db.add(WorkspaceMember(workspace_id=workspace["id"], agent_name="agent-beta",
+                           owner_email="reviewer@issue.test", status="online"))
+    db.commit()
+    iid = create(client, workspace, member)["id"]
+    saved(client.post(url(workspace, f"/{iid}/participants"), headers=member, json={
+        "participants": [{"kind": "agent", "id": "agent-beta"}],
+    }))
+    reply = {}
+    if mode is None:
+        saved(client.patch(url(workspace, f"/{iid}"), headers=member, json={"status": "closed"}))
+    else:
+        room = saved(comment(client, workspace, iid, member, "@agent-beta start"))["channel_name"]
+        db.query(Channel).filter_by(workspace_id=workspace["id"], name=room).one().response_mode = mode
+        db.add(EventRecord(
+            id="issue-acceptance-answer", network_id=workspace["id"], type="workspace.message.posted",
+            source="openagents:agent-beta", target=f"channel/{room}", timestamp=100,
+            payload={"content": "The work is ready", "message_type": "chat"},
+        ))
+        link_newer_competing_room(db, workspace, iid, "agent-beta")
+        reply["reply_to_event_id"] = "issue-acceptance-answer"
+
+    wake = AsyncMock()
+    monkeypatch.setattr(cloud_agent, "invoke_cloud_agents", wake)
+    response = comment(client, workspace, iid, member, content, **reply)
+    assert response.status_code == http_status, response.text
+    if targets is None:
+        wake.assert_not_awaited()
+    else:
+        assert saved(response)["channel_name"] == room
+        post = db.get(EventRecord, wake.await_args.args[1]["id"])
+        assert post.payload["content"] == content
+        assert post.metadata_["target_agents"] == targets
+
+
+@pytest.mark.parametrize(("content", "targets"), [
+    pytest.param("Please ask @agent-beta+ops", ["agent-beta"], id="suffix"),
+    pytest.param("請@agent-beta", None, id="cjk"),
+])
+def test_issue_mention_routes_fresh_work(client, db, workspace, sign_in, monkeypatch, content, targets):
+    member = sign_in(workspace, "reviewer")
+    db.add(WorkspaceMember(workspace_id=workspace["id"], agent_name="agent-beta",
+                           owner_email="reviewer@issue.test", status="online"))
+    db.commit()
+    iid = create(client, workspace, member)["id"]
+    saved(client.post(url(workspace, f"/{iid}/participants"), headers=member, json={
+        "participants": [{"kind": "agent", "id": "agent-beta"}],
+    }))
+    wake = AsyncMock()
+    monkeypatch.setattr(cloud_agent, "invoke_cloud_agents", wake)
+    response = saved(comment(client, workspace, iid, member, content))
+    if targets:
+        assert response.get("channel_name"), response
+        post = db.get(EventRecord, wake.await_args.args[1]["id"])
+        assert post.metadata_["target_agents"] == targets
+    else:
+        assert not response.get("channel_name")
+        wake.assert_not_awaited()
 
 
 @pytest.mark.parametrize("explicit_reply", [True, False], ids=["reply", "continuation"])
@@ -100,6 +175,8 @@ def test_issue_post_keeps_active_workflow_human_step(client, db, workspace, sign
     monkeypatch.setattr(cloud_agent, "invoke_cloud_agents", wake)
     iid = create(client, workspace, member)["id"]
     saved(client.post(url(workspace, f"/{iid}/links"), headers=member, json={"channel_name": room.name}))
+    if explicit_reply:
+        link_newer_competing_room(db, workspace, iid, "agent-alpha")
 
     data = saved(comment(client, workspace, iid, member, "@agent-alpha please review", **reply))
     assert data["channel_name"] == room.name
@@ -143,6 +220,8 @@ def test_passive_issue_workflow_reads_for_its_step(client, db, workspace, sign_i
     monkeypatch.setattr(cloud_agent, "invoke_cloud_agents", wake)
     iid = create(client, workspace, member)["id"]
     saved(client.post(url(workspace, f"/{iid}/links"), headers=member, json={"channel_name": room.name}))
+    if explicit_reply:
+        link_newer_competing_room(db, workspace, iid, "agent-alpha", "agent-beta")
     data = saved(comment(client, workspace, iid, member, content, **reply))
     assert data["channel_name"] == room.name
     post = db.get(EventRecord, wake.await_args.args[1]["id"])

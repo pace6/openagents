@@ -273,4 +273,5 @@ class PostgresIssueWorkRooms:
                                   event.timestamp, event.payload, event.metadata, event.visibility)
         with self.post_scope(store.db, store.workspace_id, parent_owns_commit=True, schedule=self.schedule,
                              token=workspace.password_hash, collect_notices=False):
-            return asyncio.run(self.posts.stage_message(message, SelectedRecipients(request.agents))).message
+            selected = SelectedRecipients(request.agents) if request.agents else None
+            return asyncio.run(self.posts.stage_message(message, selected)).message

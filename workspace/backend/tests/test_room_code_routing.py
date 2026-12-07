@@ -153,6 +153,26 @@ def test_room_preserves_distinct_denial_notices(client, workspace, thread, ann, 
     assert len({notice.payload["content"] for notice in notices}) == 2
 
 
+@pytest.mark.parametrize(("content", "blocked", "notified"), [
+    pytest.param("Please explain", [], ["agent-private", "agent-other-private"], id="no-handle"),
+    pytest.param("Please explain `@bots @agent-private`", ["agent-private"],
+                 ["agent-private", "agent-other-private"], id="code-only-denial"),
+])
+def test_unaddressed_message_with_no_eligible_room_bot(client, workspace, thread, ann, db, content, blocked, notified):
+    thread.response_mode = "proactive"
+    db.execute(delete(ChannelMember).where(ChannelMember.channel_id == thread.id))
+    add_denied_agent(db, workspace, thread)
+    add_denied_agent(db, workspace, thread, "agent-other-private")
+    db.commit()
+    message = post_room_message(client, workspace, thread, content, headers=ann)
+    assert message["metadata"]["blocked_agents"] == blocked
+    assert message["metadata"]["target_agents"] == ["__no_response__"]
+    notices = denial_notices(db, message["target"])
+    assert len(notices) == len(notified)
+    for name in notified:
+        assert sum(name in notice.payload["content"] for notice in notices) == 1
+
+
 @pytest.mark.parametrize(("source", "kind", "content", "denial", "targets"), [
     ("human:alice", "chat", "@agent-alpha please review", ["agent-alpha"], ["agent-alpha"]),
     ("human:alice", "chat", "@agent-alpha please review", True, ["agent-alpha"]),
