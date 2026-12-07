@@ -1017,6 +1017,41 @@ def test_guest_and_ordinary_notification_pushes_keep_their_own_links(
     assert detail["link_url"] == ("/reports/current" if producer == "ordinary-high" else None)
 
 
+def test_knowledge_link_approval_and_delete_keep_the_parent_commit(
+    integration_app, client, pg, workspace, sign_in,
+):
+    owner = sign_in(workspace, "knowledge-owner")
+    report = "| Result |\n| --- |\n| Ready |"
+    entry = saved(client.post("/v1/knowledge", headers=owner, json={
+        "network": workspace["id"], "title": "Release notes", "content": report, "visibility": "private",
+    }))
+    approval = saved(ask_public(client, workspace, entry["id"], headers=owner, kind="knowledge"))
+    assert saved(decide(client, workspace, approval["id"], owner))["status"] == "approved"
+    with Session(pg) as reader:
+        link = reader.scalar(select(PublicShare).where(PublicShare.approval_id == approval["id"]))
+        assert (link.resource_kind, link.resource_id, link.title) == ("knowledge", entry["id"], "Release notes")
+        decision = reader.get(ApprovalRequest, approval["id"])
+        assert reader.get(EventRecord, decision.resolution_event_id).metadata_["target_agents"] == ["agent-alpha"]
+        token = link.token
+    content = f"/v1/public/shares/{token}/content"
+    assert client.get(content).text == report
+
+    path = route(workspace, f"knowledge/{entry['id']}")
+    with TestClient(integration_app, raise_server_exceptions=False) as http:
+        with reject_write(pg, "public_shares", "OLD.revoked_at IS NULL", operation="UPDATE"):
+            assert http.delete(path, headers=owner).status_code == 500
+    with Session(pg) as reader:
+        assert reader.get(KnowledgeEntry, entry["id"]).status == "active"
+        assert reader.scalar(select(PublicShare).where(PublicShare.token == token)).revoked_at is None
+    assert client.get(content).text == report
+
+    assert saved(client.delete(path, headers=owner))["status"] == "deleted"
+    with Session(pg) as reader:
+        assert reader.get(KnowledgeEntry, entry["id"]).status == "deleted"
+        assert reader.scalar(select(PublicShare).where(PublicShare.token == token)).revoked_at is not None
+    assert client.get(content).status_code == 404
+
+
 @pytest.mark.parametrize("file_change", ["trash", "replace"])
 def test_file_change_and_public_link_transition_share_the_parent_commit(
     integration_app, client, pg, workspace, sign_in, file_change,
