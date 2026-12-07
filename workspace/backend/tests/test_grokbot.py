@@ -658,15 +658,20 @@ def _issue_setup(client, ws, db, monkeypatch):
 
 
 def test_a_bot_opens_an_issue_on_the_team_board_linked_to_the_thread(client, workspace, db, monkeypatch):
-    from app.models import Issue, IssueThread
+    from app.models import Channel, Issue, IssueThread
     wake, key = _issue_setup(client, workspace, db, monkeypatch)
-    got = _call(client, key, "workspace_create_issue", {"reference": wake["reference"], "title": "ยอดขายตก", "description": "ดูช่อง Shopee"})
+    db.add(Channel(workspace_id=workspace["id"], name="owner-only", visibility="private"))
+    db.commit()
+    got = _call(client, key, "workspace_create_issue", {
+        "reference": wake["reference"], "title": "ยอดขายตก", "description": "ดูช่อง Shopee",
+        "room": "owner-only", "channel_name": "owner-only",
+    })
     assert got["isError"] is False and "#1" in got["content"][0]["text"]
     db.expire_all()
     issue = db.execute(select(Issue).where(Issue.workspace_id == workspace["id"])).scalar_one()
     assert issue.board_id is None and issue.created_by == "openagents:grok" and issue.number == 1
     assert issue.participants == [{"source": "openagents:grok", "name": "grok"}] or issue.participants[0]["source"] == "openagents:grok"
-    assert db.execute(select(IssueThread).where(IssueThread.issue_id == issue.id)).scalar_one_or_none() is not None
+    assert db.scalars(select(Channel.name).join(IssueThread).where(IssueThread.issue_id == issue.id)).all() == ["general"]
 
 
 def test_a_board_is_named_and_made_only_when_asked(client, workspace, db, monkeypatch):

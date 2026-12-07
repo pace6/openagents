@@ -685,12 +685,18 @@ def test_a_dot_has_the_file_tool_and_it_holds_to_the_reference(client, workspace
 
 
 def test_issue_tools_use_a_dots_wake_and_save_a_comment_on_the_issue(client, workspace, db):
-    from app.models import Issue, IssueComment
+    from app.models import Channel, Issue, IssueComment, IssueThread
 
     _add_dot(client, workspace)
     key = _key(_setup(client, workspace))
+    if db.scalar(select(Channel).where(Channel.workspace_id == workspace["id"], Channel.name == "general")) is None:
+        db.add(Channel(workspace_id=workspace["id"], name="general", visibility="public"))
+    db.add(Channel(workspace_id=workspace["id"], name="owner-only", visibility="private"))
+    db.commit()
     reference = dots._sign("dots-wake", {"a": _cfg(db).id, "c": CHANNEL, "s": HUMAN, "t": int(time.time())})
-    made = _call(client, key, "workspace_create_issue", {"reference": reference, "title": "Check counts"})
+    made = _call(client, key, "workspace_create_issue", {
+        "reference": reference, "title": "Check counts", "room": "owner-only", "channel_name": "owner-only",
+    })
     assert made["isError"] is False
     assert _call(client, key, "workspace_comment_issue",
                  {"reference": reference, "number": 1, "text": "One left."})["isError"] is False
@@ -700,3 +706,4 @@ def test_issue_tools_use_a_dots_wake_and_save_a_comment_on_the_issue(client, wor
     issue = db.scalar(select(Issue).where(Issue.workspace_id == workspace["id"]))
     note = db.scalar(select(IssueComment).where(IssueComment.issue_id == issue.id))
     assert (issue.status, note.author, note.content) == ("open", "openagents:dot", "One left.")
+    assert db.scalars(select(Channel.name).join(IssueThread).where(IssueThread.issue_id == issue.id)).all() == ["general"]

@@ -51,7 +51,8 @@ def test_issue_numbers_are_allocated_after_the_workspace_lock(client, db, pg, wo
     assert set(rows) == {(1, "Already filed"), *((result["number"], result["title"]) for result in results)}
 
 
-def test_two_http_result_copies_share_one_receipt_and_one_stored_row(client, db, pg, workspace, sign_in):
+def test_two_http_result_copies_serialize_on_the_issue_and_share_a_receipt(client, db, pg, workspace, sign_in):
+    """The second request finds the stored copy under the row lock, before attempting an insert."""
     author = sign_in(workspace, "author")
     issue = create(client, workspace, author)
     room = Channel(workspace_id=workspace["id"], name="historical-work", visibility="public")
