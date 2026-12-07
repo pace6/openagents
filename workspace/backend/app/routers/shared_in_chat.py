@@ -15,6 +15,12 @@ from app.services.access_model import can_view_channel
 router = APIRouter(prefix="/v1/shared-in-chat", tags=["Shared in chat"])
 
 
+def _peer(person: Optional[str]) -> str:
+    """A person by their address in lower case; a bot (openagents:<name>) as it is named."""
+    p = (person or "").strip()
+    return p if p.startswith("openagents:") else p.lower()
+
+
 @router.get("")
 def get_shared(
     request: Request,
@@ -41,6 +47,6 @@ def get_shared(
         if room is None or not can_view_channel(db, ctx.wid, ctx.viewer, room):
             return json_response(ResponseCode.NOT_FOUND, "Thread not found")
     return success_response(shared_in_chat.list_shared(
-        db, str(ctx.wid), kind, room=channel, me=ctx.viewer.email, person=(person or "").strip().lower(),
+        db, str(ctx.wid), kind, room=channel, me=ctx.viewer.email, person=_peer(person),
         before=(int(before.split(":", 1)[0]), before.split(":", 1)[1]) if before else None, limit=limit,
         viewer=ctx.viewer, host=request.url.netloc))

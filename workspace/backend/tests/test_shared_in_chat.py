@@ -56,6 +56,16 @@ def test_only_what_the_caller_may_read(client, workspace, people, db):
     assert r.status_code == 403
 
 
+def test_a_chat_with_a_bot(client, workspace, people, db):
+    # Pixel Team #152: the phone's ในแชทนี้ in a chat with a bot asks for person=openagents:<name>.
+    _say(db, workspace, 1, "openagents:nok", "https://mine-to-nok.com", source="human:mia@acme.test")
+    _say(db, workspace, 2, "human:mia@acme.test", "https://from-nok.com", source="openagents:nok")
+    _say(db, workspace, 3, "openagents:nok", "https://adams-to-nok.com", source="human:adam@acme.test")
+    got = _get(client, workspace, kind="web", person="openagents:nok").json()["data"]["items"]
+    assert [i["url"] for i in got] == ["https://from-nok.com", "https://mine-to-nok.com"]
+    assert _get(client, workspace, kind="web", person="human:nok").json()["data"]["items"] == []
+
+
 def test_pages_do_not_lose_or_repeat(client, workspace, people, db, monkeypatch):
     monkeypatch.setattr(shared_in_chat, "BATCH", 3)
     _create_thread(client, workspace, name="sales", by="adam", visibility="public")

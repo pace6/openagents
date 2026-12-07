@@ -3,7 +3,8 @@
 Pictures and web pages sent in one chat, newest first, each with the message
 it came in (Pixel Team #101: the phone app's ในห้องนี้).
 
-A room the caller may read, or their own chat with one person. Only chat
+A room the caller may read, or their own chat with one person or one bot
+(person=openagents:<name>). Only chat
 messages that were not taken back. A page is an http(s) link written in the
 text; the preview the server made for a message's first link
 (services/link_previews.py) gives that link its title and picture. Files are
@@ -119,7 +120,9 @@ def list_shared(db, workspace_id: str, kind: str, *, room=None, me=None, person=
     """{"items": [...], "next": cursor or None}. `before`: the `next` of the page above."""
     from app.services.cloud_agent import speaker_label
 
-    scope = EventChannel(room) if room else AddressPair(f"human:{me}", f"human:{person}")
+    # The other side of a chat between two: a person's address, or a bot's as it is (openagents:<name>, Pixel Team #152).
+    peer = person if (person or "").startswith("openagents:") else f"human:{person}"
+    scope = EventChannel(room) if room else AddressPair(f"human:{me}", peer)
     artifact_kind = {"media": ArtifactCandidate.MEDIA, "picture": ArtifactCandidate.PICTURE}
     where = EventMatch(artifact=artifact_kind.get(kind, ArtifactCandidate.WEB))
     store = EventStore(db, workspace_id, Service())

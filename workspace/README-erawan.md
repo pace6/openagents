@@ -129,7 +129,8 @@ The preview is stored on the original message and sent via the live stream.
 ## Pictures and pages of a chat
 
 `GET /v1/shared-in-chat?network=&kind=picture|media|web` with `channel=` (a room the
-caller may read) or `person=` (their own chat with one person)
+caller may read) or `person=` (their own chat with one person, or with a bot as
+`openagents:<name>`, Pixel Team #152)
 (`app/services/shared_in_chat.py`, Pixel Team #101): what was sent there,
 newest first, each with the message it came in, for the phone app's ในห้องนี้.
 `web` is the http(s) links written in messages, outside code, with the link
