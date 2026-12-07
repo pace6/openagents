@@ -62,6 +62,11 @@ LEGACY_ADAPTER_IMPORTS = {
     ("app.routers.workspaces", "app.infrastructure.postgres.network_events"): "W4/W5 model and skill commands.",
     ("app.services.guest_links", "app.infrastructure.postgres.network_events"): "Sharing relocation commands.",
 }
+# These imports are permitted by the tier rules and tracked until their owners move them.
+TEMPORARY_IMPORTS = {
+    ("app.infrastructure.postgres.scheduled_messages", "app.access", "verify_workspace_access"):
+        "Sharing/Workspace push 2: the Access fact for scheduled event writes.",
+}
 BRIDGE_RECEIVERS = ("app.services", "app.infrastructure", "app.business", "app.mods")
 MESSAGE_STAGING_OWNERS = {
     "app.services.approvals": "Approval/Sharing",
@@ -354,6 +359,17 @@ def test_legacy_adapter_imports_are_listed():
         if imported == "app.infrastructure" or imported.startswith("app.infrastructure.")
     }
     assert_listed(edges, LEGACY_ADAPTER_IMPORTS)
+
+
+def test_temporary_import_inventory_has_no_stale_entries():
+    for source, module, name in TEMPORARY_IMPORTS:
+        path = module_file(source)
+        assert path is not None, f"Remove stale temporary import: {source}"
+        imports = ast.walk(ast.parse(path.read_text(encoding="utf-8-sig")))
+        assert any(isinstance(node, ast.ImportFrom) and node.module == module and node.level == 0
+                   and any(alias.name == name for alias in node.names) for node in imports), (
+            f"Remove stale temporary import: {source} -> {module}.{name}"
+        )
 
 
 def _is_receiver(module):
