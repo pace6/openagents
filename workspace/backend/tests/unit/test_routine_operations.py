@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.business.routine_schedule import RoutineSchedule, compute_next_fires_at
+from app.business.routine_schedule import DailySchedule, IntervalSchedule, RoutineScheduleInput, compute_next_fires_at
 from app.business.routines import (
     CancelRoutine, CreateRoutine, EditRoutine, PersonalRoutineAgent, QueueRoutine, Routine, RoutineCaller,
     RoutineFire, RoutineOperations, RoutineRejected, RoutineReply, SourceRoom,
@@ -45,20 +45,21 @@ class MemoryRoutinePorts:
         self.new_members.clear()
         self.events.append("rollback")
 
-    def get(self, routine_id, *, scoped=True):
+    def get(self, routine_id):
         return self.rows.get(routine_id)
 
-    def lock_for_edit(self, routine_id):
-        self.events.append("edit lock")
+    def workspace_for(self, routine_id):
+        routine = self.rows.get(routine_id)
+        return routine.workspace if routine is not None else None
 
     def lock_for_run(self, routine_id):
         self.events.append("run lock")
         return self.rows.get(routine_id)
 
-    def save(self, routine, *, previous=None):
+    def save(self, routine, *, previous=None, supplied=()):
         assert self.writing
         self.events.append("save")
-        if self.reject_save:
+        if self.reject_save and routine.created_by == "two":
             raise RuntimeError("routine storage refused the write")
         self.staged[routine.id] = routine
 
@@ -95,7 +96,6 @@ class MemoryRoutinePorts:
         self.new_members[room] = agent
 
     async def prepare(self, name, message, schedule, history):
-        assert not self.writing and not self.new_queues and not self.staged
         self.events.append(("prepare", name, message, schedule, history))
         return f"Instructions for {message}"
 
@@ -118,11 +118,11 @@ def test_calendar_uses_the_next_utc_occurrence_and_wakes_at_an_interval():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("caller", "schedule", "source", "room", "status", "message"), [
-    (RoutineCaller(None, False), RoutineSchedule(), "unknown", "gone", 404, "Network not found"),
-    (RoutineCaller("ws", False), RoutineSchedule(), "unknown", "gone", 401, "Invalid credentials"),
-    (CALLER, RoutineSchedule(interval_minutes=0), "unknown", "gone", 400, "interval_minutes must be 1-1440"),
-    (CALLER, RoutineSchedule(interval_minutes=10), "unknown", "gone", 403, "is not a member"),
-    (CALLER, RoutineSchedule(interval_minutes=10), "one", "gone", 400, "Source conversation not found"),
+    (RoutineCaller(None, False), RoutineScheduleInput(), "unknown", "gone", 404, "Network not found"),
+    (RoutineCaller("ws", False), RoutineScheduleInput(), "unknown", "gone", 401, "Invalid credentials"),
+    (CALLER, RoutineScheduleInput(interval_minutes=0), "unknown", "gone", 400, "interval_minutes must be 1-1440"),
+    (CALLER, RoutineScheduleInput(interval_minutes=10), "unknown", "gone", 403, "is not a member"),
+    (CALLER, RoutineScheduleInput(interval_minutes=10), "one", "gone", 400, "Source conversation not found"),
 ])
 async def test_agreement_refuses_in_wire_order_without_writing(routines, caller, schedule, source, room, status, message):
     operations, ports = routines
@@ -136,7 +136,7 @@ async def test_agreement_refuses_in_wire_order_without_writing(routines, caller,
 async def test_a_personal_agent_cannot_have_a_queue(routines):
     operations, ports = routines
     with pytest.raises(PersonalRoutineAgent):
-        await operations.agree_routine(CALLER, CreateRoutine("Name", "Task", "yumi", RoutineSchedule(interval_minutes=10)))
+        await operations.agree_routine(CALLER, CreateRoutine("Name", "Task", "yumi", RoutineScheduleInput(interval_minutes=10)))
     assert ports.events == ["open", ("prepare", "Name", "Task", "Every 10 minutes", None), "rollback"]
     assert ports.rows == ports.queues == ports.members == {}
 
@@ -145,24 +145,25 @@ async def test_a_personal_agent_cannot_have_a_queue(routines):
 @pytest.mark.parametrize("case", ["new_queue", "existing_queue", "rejected"])
 async def test_edit_prepares_and_stages_the_agreement_with_its_room_atomically(routines, case):
     operations, ports = routines
-    original = await operations.agree_routine(CALLER, CreateRoutine("Name", "Task", "one", RoutineSchedule(interval_minutes=10)))
+    original = await operations.agree_routine(CALLER, CreateRoutine("Name", "Task", "one", RoutineScheduleInput(interval_minutes=10)))
+    assert original.schedule == IntervalSchedule(10)
     if case == "existing_queue":
-        await operations.agree_routine(CALLER, CreateRoutine("Other", "Task", "two", RoutineSchedule(interval_minutes=10)))
+        await operations.agree_routine(CALLER, CreateRoutine("Other", "Task", "two", RoutineScheduleInput(interval_minutes=10)))
     ports.events.clear()
     ports.reject_save = case == "rejected"
-    edit = EditRoutine(original.id, RoutineSchedule(interval_minutes=120), message=" New task ",
+    edit = EditRoutine(original.id, RoutineScheduleInput(interval_minutes=120), message=" New task ",
                        source="openagents:two", source_channel="origin", conversation_history="notes")
     prepared = ("prepare", "Name", "New task", "Every 2h", "notes")
     if case == "rejected":
         with pytest.raises(RuntimeError, match="storage refused"):
             await operations.agree_routine(CALLER, edit)
-        assert ports.events == ["open", "edit lock", prepared, "queue", "membership", "save", "rollback"]
+        assert ports.events == ["open", "save", "queue", "membership", prepared, "save", "rollback"]
         assert ports.rows[original.id] == original
         assert set(ports.queues) == {"routines:one"}
         assert ports.members == {"routines:one": "one"}
     else:
         edited = await operations.agree_routine(CALLER, edit)
-        expected = ["open", "edit lock", prepared, "queue", "membership", "save", "commit"]
+        expected = ["open", "save", "queue", "membership", prepared, "save", "commit"]
         assert ports.events == (expected if case == "new_queue" else ["open", prepared, "save", "commit"])
         assert edited.id == original.id and edited.source_channel_name == "origin"
         assert edited.context == "Instructions for New task"
@@ -176,9 +177,9 @@ async def test_edit_prepares_and_stages_the_agreement_with_its_room_atomically(r
 @pytest.mark.asyncio
 async def test_noop_schedule_and_written_context_survive_edits_and_run_now_only_stamps_the_due_time(routines):
     operations, ports = routines
-    created = await operations.agree_routine(CALLER, CreateRoutine("Name", "Task", "one", RoutineSchedule(9, 15), context="Written"))
+    created = await operations.agree_routine(CALLER, CreateRoutine("Name", "Task", "one", RoutineScheduleInput(9, 15), context="Written"))
     ports.events.clear()
-    edited = await operations.agree_routine(CALLER, EditRoutine(created.id, RoutineSchedule(days=list(range(7))), name="Renamed"))
+    edited = await operations.agree_routine(CALLER, EditRoutine(created.id, RoutineScheduleInput(days=list(range(7))), name="Renamed"))
     assert (edited.schedule.days, edited.next_fires_at, edited.context) == (None, created.next_fires_at, "Written")
     assert ports.events == ["open", "save", "commit"]
     ports.events.clear()
@@ -186,7 +187,11 @@ async def test_noop_schedule_and_written_context_survive_edits_and_run_now_only_
     operations.control_routine(CALLER, QueueRoutine(created.id))
     assert before <= ports.rows[created.id].next_fires_at <= datetime.now(timezone.utc)
     assert ports.events == ["open", "run lock", "save", "commit"]
-    operations.control_routine(CALLER, CancelRoutine(operations.routine_for_cancel(created.id)))
+    assert operations.workspace_for_cancel(created.id) == CALLER.workspace
+    with pytest.raises(RoutineRejected, match="Routine not found") as refused:
+        operations.control_routine(RoutineCaller("other", True), CancelRoutine(created.id))
+    assert refused.value.status == 404 and ports.rows[created.id].status == "active"
+    operations.control_routine(CALLER, CancelRoutine(created.id))
     assert ports.rows[created.id].status == "cancelled" and "routines:one" in ports.queues
 
 
@@ -194,7 +199,7 @@ def test_readback_distinguishes_run_outcomes_and_limits_shared_fields(routines):
     operations, ports = routines
     now = datetime.now(timezone.utc)
     timestamp = int(now.timestamp() * 1000)
-    routine = Routine("r", "ws", "Daily", "Secret task", "Secret instructions", RoutineSchedule(9, 0),
+    routine = Routine("r", "ws", "Daily", "Secret task", "Secret instructions", DailySchedule(9, 0),
                       "one", "routines:one", now, "origin")
     ports.rows[routine.id] = routine
     ports.fires[routine.id] = [

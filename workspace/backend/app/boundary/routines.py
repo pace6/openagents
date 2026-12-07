@@ -9,7 +9,7 @@ from fastapi import HTTPException
 from app.access import verify_workspace_access
 from app.business.routines import CancelRoutine, PersonalRoutineAgent, Routine, RoutineCaller, RoutinePort
 from app.response import json_response
-from app.services.workspace_directory import resolve_workspace, workspace_by_id
+from app.services.workspace_directory import resolve_workspace
 
 
 _operations: RoutinePort
@@ -34,11 +34,11 @@ def routine_request(db, network, token, authorization):
 
 
 def cancel_routine_request(db, routine_id, token, authorization) -> None:
-    with _open_scope(db, None):
-        routine = _operations.routine_for_cancel(routine_id)
-    caller = _caller(workspace_by_id(db, routine.workspace), token, authorization)
+    with _open_scope(db, None) as scope:
+        workspace = scope.workspace(_operations.workspace_for_cancel(routine_id))
+    caller = _caller(workspace, token, authorization)
     with _open_scope(db, caller.workspace):
-        _operations.control_routine(caller, CancelRoutine(routine))
+        _operations.control_routine(caller, CancelRoutine(routine_id))
 
 
 def routine_refusal(exc):

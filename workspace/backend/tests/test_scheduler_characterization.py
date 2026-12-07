@@ -487,6 +487,34 @@ def test_routine_provider_failure_stores_the_fallback_in_the_agreement(client, d
         assert reader.get(RoutineRecord, routine["id"]).context == expected
 
 
+@pytest.mark.parametrize("fields", [{"status": "active"}, {"context": "Use the saved instructions."},
+                                    {"source_channel": "origin"}, {}],
+                         ids=["status", "context", "source-room", "empty"])
+def test_routine_patch_repeating_a_supplied_field_publishes_the_refresh_hint(client, db, workspace, delivery, fields):
+    room(db, workspace, "origin")
+    routine = saved(new_routine(client, workspace, channel="origin"))
+    delivery.events.clear()
+
+    updated = saved(client.patch(f"/v1/routines/{routine['id']}", headers=machine(workspace),
+                                 json={"network": workspace["id"], **fields}))
+
+    assert updated == routine
+    hints = [payload for channel, payload in delivery.events if channel == agent_stream.ui_wake_channel(workspace["id"])]
+    assert hints == ([{"topics": ["routines"]}] if fields else [])
+
+
+def test_empty_routine_source_room_uses_the_create_hint_and_is_refused_on_patch(client, db, workspace):
+    room(db, workspace, "origin")
+    routine = saved(new_routine(client, workspace, source_channel="", channel="origin"))
+    assert routine["source_channel_name"] == "origin"
+
+    refusal(client.patch(f"/v1/routines/{routine['id']}", headers=machine(workspace),
+                         json={"network": workspace["id"], "source_channel": ""}),
+            400, "Source conversation not found")
+    with Session(db.get_bind()) as reader:
+        assert reader.get(RoutineRecord, routine["id"]).source_channel_name == "origin"
+
+
 @pytest.mark.parametrize("source", ["routine:legacy-queue", "routines:agent-alpha", "deleted-source"])
 def test_routine_create_and_edit_refuse_queue_and_deleted_source_rooms(client, db, workspace, source):
     room(db, workspace, "routine:legacy-queue")

@@ -5,7 +5,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.boundary.routines import cancel_routine_request, routine_payload, routine_refusal, routine_request, run_payload
-from app.business.routine_schedule import RoutineSchedule
+from app.business.routine_schedule import RoutineScheduleInput
 from app.business.routines import CreateRoutine, EditRoutine, QueueRoutine, RoutineRejected
 from app.database import get_db
 from app.response import success_response
@@ -53,8 +53,8 @@ class UpdateRoutineRequest(BaseModel):
     status: str | None = None
 
 
-def _schedule(body: CreateRoutineRequest | UpdateRoutineRequest) -> RoutineSchedule:
-    return RoutineSchedule(body.hour, body.minute, body.days, body.interval_minutes)
+def _schedule(body: CreateRoutineRequest | UpdateRoutineRequest) -> RoutineScheduleInput:
+    return RoutineScheduleInput(body.hour, body.minute, body.days, body.interval_minutes)
 
 
 @router.post("/routines")

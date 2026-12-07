@@ -2,21 +2,41 @@
 
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from typing import ClassVar
 
 
 @dataclass(frozen=True)
-class RoutineSchedule:
+class RoutineScheduleInput:
     hour: int | None = None
     minute: int | None = None
     days: list[int] | None = None
     interval_minutes: int | None = None
 
 
+@dataclass(frozen=True)
+class DailySchedule:
+    hour: int
+    minute: int
+    days: list[int] | None = None
+    interval_minutes: ClassVar[None] = None
+
+
+@dataclass(frozen=True)
+class IntervalSchedule:
+    interval_minutes: int
+    hour: ClassVar[None] = None
+    minute: ClassVar[None] = None
+    days: ClassVar[None] = None
+
+
+RoutineSchedule = DailySchedule | IntervalSchedule
+
+
 class ScheduleRejected(ValueError):
     pass
 
 
-def _validate_daily(schedule: RoutineSchedule) -> None:
+def _validate_daily(schedule: RoutineScheduleInput) -> None:
     if schedule.hour is None or schedule.minute is None:
         raise ScheduleRejected("hour and minute are both required in daily mode")
     if not 0 <= schedule.hour <= 23:
@@ -32,30 +52,30 @@ def _validate_interval(interval: int) -> None:
         raise ScheduleRejected("interval_minutes must be 1-1440")
 
 
-def validate_schedule(schedule: RoutineSchedule) -> RoutineSchedule:
+def validate_schedule(schedule: RoutineScheduleInput) -> RoutineSchedule:
     daily = schedule.hour is not None or schedule.minute is not None
     interval = schedule.interval_minutes is not None
     if interval and daily:
         raise ScheduleRejected("Specify either interval_minutes OR hour/minute, not both")
     if not interval and not daily:
         raise ScheduleRejected("Specify either interval_minutes OR hour/minute")
-    if interval:
+    if schedule.interval_minutes is not None:
         _validate_interval(schedule.interval_minutes)
         if schedule.days is not None:
             raise ScheduleRejected("days is not allowed in interval mode")
-    else:
-        _validate_daily(schedule)
-    return schedule
+        return IntervalSchedule(schedule.interval_minutes)
+    _validate_daily(schedule)
+    return DailySchedule(schedule.hour, schedule.minute, schedule.days)
 
 
-def revise_schedule(current: RoutineSchedule, requested: RoutineSchedule) -> RoutineSchedule:
+def revise_schedule(current: RoutineSchedule, requested: RoutineScheduleInput) -> RoutineSchedule:
     interval = requested.interval_minutes
     daily = any(value is not None for value in (requested.hour, requested.minute, requested.days))
     if interval is not None:
         if daily:
             raise ScheduleRejected("Specify either interval_minutes OR hour/minute, not both")
         _validate_interval(interval)
-        return current if interval == current.interval_minutes else RoutineSchedule(interval_minutes=interval)
+        return current if interval == current.interval_minutes else IntervalSchedule(interval)
     if not daily:
         return current
     schedule = replace(
@@ -68,7 +88,7 @@ def revise_schedule(current: RoutineSchedule, requested: RoutineSchedule) -> Rou
     if (current.interval_minutes is None and current.hour == schedule.hour and current.minute == schedule.minute
             and _weekdays(current.days) == _weekdays(schedule.days)):
         return current
-    return schedule
+    return DailySchedule(schedule.hour, schedule.minute, schedule.days)
 
 
 def _weekdays(days: list[int] | None) -> set[int]:

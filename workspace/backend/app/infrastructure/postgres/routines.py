@@ -1,11 +1,13 @@
 """Routine storage and event readback in the caller's shared session."""
 
+from contextlib import contextmanager
+
 from sqlalchemy import or_, select
 
-from app.business.routine_schedule import RoutineSchedule
+from app.business.routine_schedule import RoutineScheduleInput, validate_schedule
 from app.business.routines import Routine, RoutineFire, RoutineReply, SourceRoom
-from app.infrastructure.postgres.conversations import _scope_state
-from app.models import Channel, RoutineRecord, WorkspaceMember
+from app.infrastructure.postgres.conversations import _scope_state, open_read_scope
+from app.models import Channel, RoutineRecord, Workspace, WorkspaceMember
 from app.services.event_store import (
     BetweenTimes, EventMatch, ExactTarget, Latest, Order, Projection, RoutineFire as FireRelation, Since, WorkspaceEvents,
 )
@@ -16,10 +18,26 @@ def _store():
     return _scope_state.get().store
 
 
+class RoutineRequestScope:
+    def __init__(self, db):
+        self.db = db
+
+    def workspace(self, workspace_id):
+        return self.db.get(Workspace, workspace_id)
+
+
+@contextmanager
+def open_routine_scope(db, workspace_id):
+    with open_read_scope(db, workspace_id):
+        yield RoutineRequestScope(db)
+
+
 def _routine(row):
+    schedule = validate_schedule(RoutineScheduleInput(
+        row.schedule_hour, row.schedule_minute, row.schedule_days, row.schedule_interval_minutes,
+    ))
     return Routine(row.id, str(row.workspace_id), row.name, row.message, row.context,
-                   RoutineSchedule(row.schedule_hour, row.schedule_minute, row.schedule_days, row.schedule_interval_minutes),
-                   row.created_by, row.channel_name, row.next_fires_at, row.source_channel_name,
+                    schedule, row.created_by, row.channel_name, row.next_fires_at, row.source_channel_name,
                    row.thread_id, row.status, row.timezone, row.last_fired_at, row.created_at)
 
 
@@ -35,20 +53,17 @@ def _fields(routine):
 
 
 class PostgresRoutines:
-    def get(self, routine_id, *, scoped=True):
+    def get(self, routine_id):
         store = _store()
-        query = select(RoutineRecord).where(RoutineRecord.id == routine_id)
-        if scoped:
-            query = query.where(RoutineRecord.workspace_id == store.workspace_id)
-        row = store.db.execute(query).scalar_one_or_none()
+        row = store.db.execute(select(RoutineRecord).where(
+            RoutineRecord.workspace_id == store.workspace_id, RoutineRecord.id == routine_id,
+        )).scalar_one_or_none()
         return _routine(row) if row is not None else None
 
-    def lock_for_edit(self, routine_id):
+    def workspace_for(self, routine_id):
         store = _store()
-        # UPDATE of the agreement's non-key columns takes this same lock.
-        store.db.execute(select(RoutineRecord.id).where(
-            RoutineRecord.id == routine_id, RoutineRecord.workspace_id == store.workspace_id,
-        ).with_for_update(key_share=True)).scalar_one_or_none()
+        workspace_id = store.db.scalar(select(RoutineRecord.workspace_id).where(RoutineRecord.id == routine_id))
+        return str(workspace_id) if workspace_id is not None else None
 
     def lock_for_run(self, routine_id):
         store = _store()
@@ -57,15 +72,19 @@ class PostgresRoutines:
         ).with_for_update()).scalar_one_or_none()
         return _routine(row) if row is not None else None
 
-    def save(self, routine, *, previous=None):
-        db = _store().db
+    def save(self, routine, *, previous=None, supplied=()):
+        store = _store()
+        db = store.db
+        assert routine.workspace == store.workspace_id
         fields = _fields(routine)
         if previous is None:
             db.add(RoutineRecord(id=routine.id, workspace_id=routine.workspace, **fields))
             return
-        row = db.get(RoutineRecord, routine.id)
+        row = db.execute(select(RoutineRecord).where(
+            RoutineRecord.workspace_id == store.workspace_id, RoutineRecord.id == routine.id,
+        )).scalar_one()
         for name, old in _fields(previous).items():
-            if fields[name] != old:
+            if fields[name] != old or name in supplied:
                 setattr(row, name, fields[name])
 
     def list(self, status, channel):

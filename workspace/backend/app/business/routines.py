@@ -11,7 +11,8 @@ from app.business.conversations import UnitOfWork
 from app.business.room_names import PERSONAL_ONLY
 from app.business.rooms import RoomDraft, Rooms
 from app.business.routine_schedule import (
-    RoutineSchedule, ScheduleRejected, compute_next_fires_at, describe_schedule, revise_schedule, validate_schedule,
+    RoutineSchedule, RoutineScheduleInput, ScheduleRejected, compute_next_fires_at, describe_schedule,
+    revise_schedule, validate_schedule,
 )
 
 
@@ -42,7 +43,7 @@ class CreateRoutine:
     name: str
     message: str
     source: str
-    schedule: RoutineSchedule
+    schedule: RoutineScheduleInput
     context: str | None = None
     conversation_history: str | None = None
     source_channel: str | None = None
@@ -53,7 +54,7 @@ class CreateRoutine:
 @dataclass(frozen=True)
 class EditRoutine:
     routine_id: str
-    schedule: RoutineSchedule
+    schedule: RoutineScheduleInput
     name: str | None = None
     message: str | None = None
     context: str | None = None
@@ -84,7 +85,7 @@ class Routine:
 
 @dataclass(frozen=True)
 class CancelRoutine:
-    routine: Routine
+    routine_id: str
 
 
 @dataclass(frozen=True)
@@ -148,10 +149,11 @@ class RoutineSummary:
 
 
 class Routines(Protocol):
-    def get(self, routine_id: str, *, scoped: bool = True) -> Routine | None: ...
-    def lock_for_edit(self, routine_id: str) -> None: ...
+    def get(self, routine_id: str) -> Routine | None: ...
+    def workspace_for(self, routine_id: str) -> str | None: ...
     def lock_for_run(self, routine_id: str) -> Routine | None: ...
-    def save(self, routine: Routine, *, previous: Routine | None = None) -> None: ...
+    def save(self, routine: Routine, *, previous: Routine | None = None,
+             supplied: tuple[str, ...] = ()) -> None: ...
     def list(self, status: str | None, channel: str | None) -> list[Routine]: ...
     def for_source_room(self, channel: str) -> list[Routine]: ...
     def runs(self, routine: Routine, limit: int) -> list[RoutineFire]: ...
@@ -169,7 +171,7 @@ class RoutineContext(Protocol):
 
 class RoutinePort(Protocol):
     async def agree_routine(self, caller: RoutineCaller, agreement: CreateRoutine | EditRoutine) -> Routine: ...
-    def routine_for_cancel(self, routine_id: str) -> Routine: ...
+    def workspace_for_cancel(self, routine_id: str) -> str: ...
     def control_routine(self, caller: RoutineCaller, control: CancelRoutine | QueueRoutine) -> None: ...
     def list_routines(self, caller: RoutineCaller, status: str | None, channel: str | None) -> list[ListedRoutine]: ...
     def list_runs(self, caller: RoutineCaller, routine_id: str, limit: int) -> list[RoutineRun]: ...
@@ -208,8 +210,8 @@ class RoutineOperations:
             raise RoutineRejected(401, "Invalid credentials")
         return caller.workspace
 
-    def _require(self, routine_id: str, *, scoped: bool = True) -> Routine:
-        routine = self.routines.get(routine_id, scoped=scoped)
+    def _require(self, routine_id: str) -> Routine:
+        routine = self.routines.get(routine_id)
         if routine is None:
             raise RoutineRejected(404, "Routine not found")
         return routine
@@ -290,18 +292,24 @@ class RoutineOperations:
         queue_name, queue = self._find_queue(agent) if agent != current.created_by else (current.channel_name, None)
         schedule_changed = schedule is not current.schedule
         regenerate = request.context is None and message != current.message
-        if regenerate and queue is not None:
-            # The early queue flush used to lock this routine's changed task before preparation.
-            self.routines.lock_for_edit(current.id)
+        edited_task = replace(current, name=name, message=message, source_channel_name=source_room)
+        assigned_source = ("source_channel_name",) if request.source_channel is not None else ()
+        previous = current
+        if queue is not None:
+            self.work.write()
+            self.routines.save(edited_task, previous=current, supplied=assigned_source)
+            # Creating the queue flushes the new room and the routine's task/source edits.
+            self._stage_queue(queue, agent)
+            previous = edited_task
+            assigned_source = ()
         context = await self._edit_context(current, request, name, message, schedule, previous_fallback, regenerate)
         resumed = request.status == "active" and current.status != "active"
         self.work.write()
-        self._stage_queue(queue, agent)
-        edited = replace(current, name=name, message=message, context=context, schedule=schedule,
-                         source_channel_name=source_room, created_by=agent, channel_name=queue_name,
+        edited = replace(edited_task, context=context, schedule=schedule, created_by=agent, channel_name=queue_name,
                          status=request.status or current.status,
                          next_fires_at=_next_fire(schedule) if schedule_changed or resumed else current.next_fires_at)
-        self.routines.save(edited, previous=current)
+        supplied = assigned_source + tuple(field for field in ("context", "status") if getattr(request, field) is not None)
+        self.routines.save(edited, previous=previous, supplied=supplied)
         return edited
 
     async def _edit_context(self, current: Routine, request: EditRoutine, name: str, message: str,
@@ -315,16 +323,21 @@ class RoutineOperations:
             return fallback_context(name, message, schedule_text)
         return current.context
 
-    def routine_for_cancel(self, routine_id: str) -> Routine:
-        return self._require(routine_id, scoped=False)
+    def workspace_for_cancel(self, routine_id: str) -> str:
+        workspace = self.routines.workspace_for(routine_id)
+        if workspace is None:
+            raise RoutineRejected(404, "Routine not found")
+        return workspace
 
     def control_routine(self, caller: RoutineCaller, control: CancelRoutine | QueueRoutine) -> None:
         cancel = isinstance(control, CancelRoutine)
-        self._authorized(caller, missing="Workspace not found" if cancel else None)
+        workspace = self._authorized(caller, missing="Workspace not found" if cancel else None)
         self.work.open()
         try:
             if cancel:
-                current = control.routine
+                current = self._require(control.routine_id)
+                if current.workspace != workspace:
+                    raise RoutineRejected(404, "Routine not found")
                 if current.status == "cancelled":
                     raise RoutineRejected(400, "Routine is already cancelled")
                 changed = replace(current, status="cancelled")
