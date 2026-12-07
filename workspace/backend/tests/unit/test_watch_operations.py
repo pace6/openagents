@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
@@ -7,6 +8,15 @@ from app.business.watches import (
     AgentUse, MonitorRequest, OriginReaders, RoomRead, SavedWake, SubjectTask, WakeRefused,
     WatchCaller, WatchEnrollment, WatchItem, WatchOperations, WatchRecord, WatchRejected, WatchSubject,
 )
+
+
+class MemoryRelaySource:
+    def __init__(self, ports, name):
+        self.ports = ports
+        self.name = name
+
+    def readable_by(self, email):
+        return self.ports.room_read(self.name, reader=email, anonymous=email is None).readable
 
 
 class MemoryWatchPorts:
@@ -19,10 +29,12 @@ class MemoryWatchPorts:
             "other": RoomRead(True, True),
         }
         self.views = {}
+        self.source_reads = []
         self.audience = {}
         self.agents = {"agent-alpha": AgentUse(True, True)}
         self.guest = False
-        self.deleted = False
+        self.workspace_status = "available"
+        self.guard = True
         self.tasks = {}
         self.errors = {}
         self.pending = []
@@ -47,15 +59,12 @@ class MemoryWatchPorts:
             key=lambda row: row.enrollment.expires_at,
         )
 
-    def save(self, enrollment, watch_id=None):
+    def save(self, enrollment, fires, watch_id=None):
         if watch_id is None:
             watch_id = str(len(self.rows) + 1)
-            self.rows[watch_id] = WatchRecord(watch_id, enrollment, 0, "active")
+            self.rows[watch_id] = WatchRecord(watch_id, enrollment, fires, "active")
         else:
-            old = self.rows[watch_id]
-            self.rows[watch_id] = replace(old, enrollment=replace(
-                enrollment, note=enrollment.note or old.enrollment.note,
-            ), fires=0)
+            self.rows[watch_id] = replace(self.rows[watch_id], enrollment=enrollment, fires=fires)
         self.steps.append("save")
         return watch_id
 
@@ -76,6 +85,15 @@ class MemoryWatchPorts:
         self.rows[watch_id] = replace(self.rows[watch_id], status=status)
         self.steps.append(status)
 
+    @contextmanager
+    def begin(self):
+        self.steps.append("begin")
+        try:
+            yield
+        except Exception:
+            self.rollback()
+            raise
+
     def commit(self):
         self.persisted = dict(self.rows)
         self.messages.extend(self.pending)
@@ -87,8 +105,15 @@ class MemoryWatchPorts:
         self.pending.clear()
         self.steps.append("rollback")
 
-    def room(self, workspace, name, *, reader=None, anonymous=False):
+    def room_read(self, name, *, reader=None, anonymous=False):
         return self.views.get((name, reader, anonymous), self.rooms.get(name, RoomRead(False)))
+
+    def room(self, workspace, name, *, anonymous=False):
+        return self.room_read(name, anonymous=anonymous)
+
+    def relay_source(self, workspace, name):
+        self.source_reads.append(name)
+        return MemoryRelaySource(self, name) if self.room_read(name).exists else None
 
     def agent(self, workspace, name):
         return self.agents.get(name, AgentUse(False))
@@ -100,12 +125,15 @@ class MemoryWatchPorts:
         audience = self.readers(workspace, name)
         return audience.owner if audience.personal else None
 
+    def event_write_allowed(self, workspace):
+        return self.guard
+
     def exists(self, workspace, subject):
         return (self.room(workspace, subject.name).exists if subject.kind == "thread"
                 else self.agent(workspace, subject.name).exists)
 
-    def workspace(self, workspace):
-        return not self.deleted
+    def workspace_state(self, workspace):
+        return self.workspace_status
 
     def sender_is_guest(self, workspace, sender):
         return self.guest
@@ -194,7 +222,7 @@ def test_monitor_clamps_rearms_overdue_and_checks_active_cap(watch):
     assert started + timedelta(minutes=1) <= result.enrollment.expires_at <= finished + timedelta(minutes=1)
     with pytest.raises(WatchRejected, match="Too many active watches"):
         operations.monitor(caller, monitor_request(channel="unknown-origin"))
-    assert ports.steps == ["save", "commit"]
+    assert ports.steps == ["begin", "save", "commit"]
 
 
 def test_list_and_stop_follow_origin_access_and_ignore_the_watcher_identity(watch):
@@ -207,7 +235,22 @@ def test_list_and_stop_follow_origin_access_and_ignore_the_watcher_identity(watc
         operations.stop_watch(caller, hidden.id)
     operations.stop_watch(caller, overdue.id)
     assert ports.persisted[overdue.id].status == "stopped"
-    assert ports.steps == ["stopped", "commit"]
+    assert ports.steps == ["begin", "stopped", "commit"]
+
+
+def test_stop_locator_reads_watch_before_workspace_and_leaves_deleted_to_authorization(watch):
+    operations, ports = watch
+    add(ports, "watch")
+    ports.workspace_status = "missing"
+    with pytest.raises(WatchRejected, match="Watch not found"):
+        operations.workspace_for_watch("missing")
+    with pytest.raises(WatchRejected, match="Workspace not found"):
+        operations.workspace_for_watch("watch")
+    ports.workspace_status = "deleted"
+    assert operations.workspace_for_watch("watch") == "ws"
+    with pytest.raises(WatchRejected, match="Invalid credentials"):
+        operations.stop_watch(WatchCaller("ws"), "watch")
+    assert ports.steps == []
 
 
 def test_wake_groups_matches_and_records_each_fire_before_delivery(watch):
@@ -228,7 +271,9 @@ def test_wake_groups_matches_and_records_each_fire_before_delivery(watch):
     assert (second.origin, second.watcher) == ("other", "another")
     assert ports.persisted["thread"].fires == 2 and ports.persisted["thread"].status == "exhausted"
     assert ports.persisted["agent"].fires == 1
-    assert ports.steps[:5] == ["counts", "stage", "commit", "publish", "await hosted"]
+    committed_group = ["begin", "counts", "stage", "commit", "publish", "await hosted"]
+    assert ports.steps == committed_group * 2 + ["commit"]
+    assert ports.source_reads == ["task:abc", "task:abc"]
 
 
 @pytest.mark.parametrize("changes", [
@@ -256,6 +301,44 @@ def test_only_readable_private_audiences_get_the_excerpt(watch):
     ports.views["work", "new@example.test", False] = RoomRead(True, True)
     operations.wake_watchers("ws", reply())
     assert [item.origin for item in ports.messages] == ["origin"]
+    assert ports.source_reads == ["work"] * 3
+
+
+def test_personal_origin_can_relay_to_an_empty_audience(watch):
+    """The real personal-room predicate requires an owner. This case pins Watch's rule with in-memory facts."""
+    operations, ports = watch
+    add(ports, "watch")
+    ports.rooms["work"] = ports.rooms["origin"] = RoomRead(True, False)
+    ports.audience["origin"] = OriginReaders(frozenset(), None, True)
+    operations.wake_watchers("ws", reply())
+    assert [item.origin for item in ports.messages] == ["origin"]
+
+
+def test_watch_event_uses_payload_status_before_metadata():
+    snapshot = {"payload": {"status_kind": " Completed "}, "metadata": {"status_kind": "FAILED"}}
+    assert WatchItem.from_event(snapshot).status_kind == "completed"
+    assert WatchItem.from_event({"metadata": snapshot["metadata"]}).status_kind == "failed"
+
+
+def test_refused_wake_credential_rolls_back_group_before_staging(watch):
+    operations, ports = watch
+    original = add(ports, "watch")
+    ports.guard = False
+    operations.wake_watchers("ws", reply())
+    assert ports.persisted[original.id] == original
+    assert not ports.messages
+    assert ports.steps == ["begin", "counts", "rollback", "commit"]
+
+
+@pytest.mark.asyncio
+async def test_refused_expiry_credential_rolls_back_shared_transaction(watch):
+    operations, ports = watch
+    original = add(ports, "watch", overdue=True)
+    ports.guard = False
+    await operations.expire_watch(original.id)
+    assert ports.persisted[original.id] == original
+    assert not ports.messages
+    assert ports.steps == ["expired", "rollback", "commit"]
 
 
 @pytest.mark.parametrize("error", [WakeRefused("guard"), RuntimeError("stage failed")])
@@ -269,7 +352,8 @@ def test_failed_stage_rolls_back_while_hosted_failure_keeps_a_later_wake(watch, 
     assert ports.persisted["bad"].fires == 0
     assert ports.persisted["good"].fires == 1
     assert len(ports.messages) == 1 and ports.messages[0].watch["kind"] == "error"
-    assert ports.steps == ["counts", "stage", "rollback", "counts", "stage", "commit", "publish", "await hosted", "commit"]
+    assert ports.steps == ["begin", "counts", "stage", "rollback", "begin", "counts", "stage",
+                           "commit", "publish", "await hosted", "commit"]
 
 
 @pytest.mark.asyncio

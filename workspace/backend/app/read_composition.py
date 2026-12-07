@@ -56,7 +56,7 @@ from app.infrastructure.postgres.stop_history import PostgresStopHistory
 from app.infrastructure.postgres.task_progress import PostgresTaskProgress
 from app.infrastructure.postgres.watches import (
     PostgresWatchAccess, PostgresWatchMessages, PostgresWatchSubjects, PostgresWatches,
-    open_watch_request, open_watch_scope,
+    open_watch_scope,
 )
 from app.infrastructure.room_delivery import RoomDelivery
 from app.infrastructure.watch_delivery import WatchWakeDelivery
@@ -189,7 +189,7 @@ def bind_read_ports():
     watches = WatchOperations(watch_store, watch_store, PostgresWatchAccess(), PostgresWatchSubjects(),
                               PostgresWatchMessages(posts, open_room_post_scope, schedule_parent_post),
                               WatchWakeDelivery(invoke_hosted))
-    bind_watches(watches, WatchFollowUpRunner(watches), open_watch_request, open_watch_scope)
+    bind_watches(watches, WatchFollowUpRunner(watches), open_watch_scope)
     bind_room_messages(posts, open_room_post_scope)
     bind_message_staging(posts, direct, open_read_scope, schedule_parent_post)
     issue_access = PostgresIssueDiscussionAccess()

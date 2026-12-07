@@ -66,9 +66,9 @@ def stop_watch(
     x_workspace_token: str | None = Header(None),
     authorization: str | None = Header(None),
 ):
-    with watch_request(db, watch_id, x_workspace_token, authorization, stop=True) as (operations, caller):
-        try:
+    try:
+        with watch_request(db, watch_id, x_workspace_token, authorization, stop=True) as (operations, caller):
             operations.stop_watch(caller, watch_id)
-        except WatchRejected as exc:
-            return json_response(exc.status, str(exc))
+    except WatchRejected as exc:
+        return json_response(exc.status, str(exc))
     return success_response({"id": watch_id, "status": "stopped"})

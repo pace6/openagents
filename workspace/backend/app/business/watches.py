@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Literal, Protocol
@@ -168,6 +169,7 @@ class SavedWake:
 
 
 class WatchWork(Protocol):
+    def begin(self) -> AbstractContextManager[None]: ...
     def commit(self) -> None: ...
     def rollback(self) -> None: ...
 
@@ -177,24 +179,29 @@ class Watches(Protocol):
     def find_active(self, enrollment: WatchEnrollment) -> WatchRecord | None: ...
     def active_for(self, workspace: str, watcher: str) -> list[str]: ...
     def list_active(self, workspace: str, watcher: str | None, origin: str | None) -> list[WatchRecord]: ...
-    def save(self, enrollment: WatchEnrollment, watch_id: str | None = None) -> str: ...
+    def save(self, enrollment: WatchEnrollment, fires: int, watch_id: str | None = None) -> str: ...
     def matching(self, workspace: str, origin: str, sender: str) -> list[WatchRecord]: ...
     def record_fire(self, watches: list[WatchRecord]) -> None: ...
     def expired(self, now: datetime, limit: int) -> list[str]: ...
     def set_status(self, watch_id: str, status: str) -> None: ...
 
 
+class RelaySource(Protocol):
+    def readable_by(self, email: str | None) -> bool: ...
+
+
 class WatchAccess(Protocol):
-    def room(self, workspace: str, name: str, *,
-             reader: str | None = None, anonymous: bool = False) -> RoomRead: ...
+    def room(self, workspace: str, name: str, *, anonymous: bool = False) -> RoomRead: ...
+    def relay_source(self, workspace: str, name: str) -> RelaySource | None: ...
     def agent(self, workspace: str, name: str) -> AgentUse: ...
     def readers(self, workspace: str, name: str) -> OriginReaders: ...
     def acting_person(self, workspace: str, name: str) -> str | None: ...
+    def event_write_allowed(self, workspace: str) -> bool: ...
 
 
 class WatchSubjects(Protocol):
     def exists(self, workspace: str, subject: WatchSubject) -> bool: ...
-    def workspace(self, workspace: str) -> bool: ...
+    def workspace_state(self, workspace: str) -> Literal["missing", "deleted", "available"]: ...
     def sender_is_guest(self, workspace: str, sender: str) -> bool: ...
     def task(self, workspace: str, room: str) -> SubjectTask | None: ...
     def title(self, workspace: str, room: str) -> str | None: ...
@@ -216,6 +223,7 @@ class WatchFollowUp(Protocol):
 class WatchPort(WatchFollowUp, Protocol):
     def monitor(self, caller: WatchCaller, request: MonitorRequest) -> tuple[WatchRecord, bool]: ...
     def list_watches(self, caller: WatchCaller, source: str | None, channel: str | None) -> list[WatchRecord]: ...
+    def workspace_for_watch(self, watch_id: str) -> str: ...
     def stop_watch(self, caller: WatchCaller, watch_id: str) -> None: ...
     def expired_watches(self, now: datetime, limit: int) -> list[str]: ...
     async def expire_watch(self, watch_id: str) -> None: ...
@@ -248,12 +256,11 @@ class WatchOperations:
         existing = self.watches.find_active(enrollment)
         if existing is None and len(self.watches.active_for(workspace, watcher)) >= MAX_ACTIVE_PER_WATCHER:
             raise WatchRejected(400, f"Too many active watches ({MAX_ACTIVE_PER_WATCHER}); stop one first")
-        try:
-            watch_id = self.watches.save(enrollment, existing.id if existing else None)
+        if existing is not None and note is None:
+            enrollment = replace(enrollment, note=existing.enrollment.note)
+        with self.work.begin():
+            watch_id = self.watches.save(enrollment, fires=0, watch_id=existing.id if existing else None)
             self.work.commit()
-        except Exception:
-            self.work.rollback()
-            raise
         return self.watches.get(watch_id), existing is not None
 
     def list_watches(self, caller: WatchCaller, source: str | None, channel: str | None) -> list[WatchRecord]:
@@ -264,21 +271,28 @@ class WatchOperations:
             watch for watch in rows if self.access.room(workspace, watch.enrollment.origin).readable
         ]
 
-    def stop_watch(self, caller: WatchCaller, watch_id: str) -> None:
+    def workspace_for_watch(self, watch_id: str) -> str:
+        workspace = self._require_watch(watch_id).enrollment.workspace
+        if self.subjects.workspace_state(workspace) == "missing":
+            raise WatchRejected(404, "Workspace not found")
+        return workspace
+
+    def _require_watch(self, watch_id: str) -> WatchRecord:
         watch = self.watches.get(watch_id)
         if watch is None:
             raise WatchRejected(404, "Watch not found")
+        return watch
+
+    def stop_watch(self, caller: WatchCaller, watch_id: str) -> None:
+        watch = self._require_watch(watch_id)
         workspace = self._authorized(caller, "Workspace not found")
         if not caller.machine and not self.access.room(workspace, watch.enrollment.origin).readable:
             raise WatchRejected(403, "No access to this watch")
         if watch.status != "active":
             raise WatchRejected(400, f"Watch is already {watch.status}")
-        try:
+        with self.work.begin():
             self.watches.set_status(watch_id, "stopped")
             self.work.commit()
-        except Exception:
-            self.work.rollback()
-            raise
 
     @staticmethod
     def _authorized(caller: WatchCaller, missing: str) -> str:
@@ -318,7 +332,8 @@ class WatchOperations:
         watches = [watch for watch in self.watches.matching(workspace, source, sender)
                    if watch.enrollment.watcher != sender and watch.enrollment.origin != source
                    and watch.enrollment.expires_at > now]
-        if not watches or self.subjects.sender_is_guest(workspace, sender) or not self.subjects.workspace(workspace):
+        if (not watches or self.subjects.sender_is_guest(workspace, sender)
+                or self.subjects.workspace_state(workspace) != "available"):
             return
         kind = self._kind(workspace, source, item)
         title = self.subjects.title(workspace, source) or source
@@ -330,17 +345,18 @@ class WatchOperations:
             if not may_relay(self.access, workspace, source, origin):
                 logger.info("watches: not relaying %s into %s (its readers may not see it)", source, origin)
                 continue
-            group = [self.watches.get(watch_id) for watch_id in ids]
-            text = wake_text(sender, source, title, kind, item.content,
-                             [watch.enrollment.note for watch in group if watch.enrollment.note])
-            meta = {"ids": ids, "subject_thread": source, "subject_agent": sender,
-                    "kind": kind, "source_event_id": item.id}
-            self.watches.record_fire([self._fired(watch, now) for watch in group])
-            try:
-                asyncio.run(self._emit(workspace, watcher, origin, text, meta, depth, wait=True))
-            except Exception:
-                logger.exception("watches: wake-up failed for %s in %s", watcher, origin)
-                self.work.rollback()
+            with self.work.begin():
+                group = [self.watches.get(watch_id) for watch_id in ids]
+                text = wake_text(sender, source, title, kind, item.content,
+                                 [watch.enrollment.note for watch in group if watch.enrollment.note])
+                meta = {"ids": ids, "subject_thread": source, "subject_agent": sender,
+                        "kind": kind, "source_event_id": item.id}
+                self.watches.record_fire([self._fired(watch, now) for watch in group])
+                try:
+                    asyncio.run(self._emit(workspace, watcher, origin, text, meta, depth, wait=True))
+                except Exception:
+                    logger.exception("watches: wake-up failed for %s in %s", watcher, origin)
+                    self.work.rollback()
         self.work.commit()
 
     def expired_watches(self, now: datetime, limit: int) -> list[str]:
@@ -350,7 +366,7 @@ class WatchOperations:
         watch = self.watches.get(watch_id)
         self.watches.set_status(watch_id, "expired")
         entry = watch.enrollment
-        if (watch.fires or 0) > 0 or not self.subjects.workspace(entry.workspace):
+        if (watch.fires or 0) > 0 or self.subjects.workspace_state(entry.workspace) != "available":
             self.work.commit()
             return
         text = f"⌛ Watch expired — no reply, error or task change from {entry.subject.kind} {entry.subject.name} before the watch ran out."
@@ -391,6 +407,8 @@ class WatchOperations:
                     meta: dict, depth: int, *, wait: bool) -> None:
         wake = Wake(workspace, watcher, origin, content, meta, depth, self.access.acting_person(workspace, origin))
         try:
+            if not self.access.event_write_allowed(workspace):
+                raise WakeRefused("rejected by guard")
             saved = await self.messages.stage(wake)
         except WakeRefused as exc:
             logger.warning("watches: wake-up rejected: %s", exc)
@@ -405,10 +423,10 @@ class WatchOperations:
 
 
 def may_relay(access: WatchAccess, workspace: str, source: str, origin: str) -> bool:
-    subject = access.room(workspace, source, anonymous=True)
-    if not subject.exists:
+    subject = access.relay_source(workspace, source)
+    if subject is None:
         return False
-    if subject.readable:
+    if subject.readable_by(None):
         return True
     destination = access.room(workspace, origin, anonymous=True)
     if not destination.exists or destination.readable:
@@ -417,7 +435,7 @@ def may_relay(access: WatchAccess, workspace: str, source: str, origin: str) -> 
     people = readers.people | {readers.owner} if readers.owner is not None else readers.people
     if not people and not readers.personal:
         return False
-    return all(access.room(workspace, source, reader=reader).readable for reader in people)
+    return all(subject.readable_by(reader) for reader in people)
 
 
 def wake_text(sender: str, source: str, title: str, kind: str, content: str, notes: list[str]) -> str:

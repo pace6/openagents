@@ -4,23 +4,37 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime, timezone
 
+from app.access import verify_workspace_access
 from app.business.watches import DEFAULT_EXPIRY_BATCH, WatchCaller, WatchFollowUp, WatchItem, WatchPort, WatchRecord
+from app.models import Workspace
+from app.services.visibility import resolve_viewer
+from app.services.workspace_directory import resolve_workspace
 
 
 _operations: WatchPort
 _follow_up: WatchFollowUp
-_open_request: Callable[..., AbstractContextManager[WatchCaller]]
 _open_scope: Callable[..., AbstractContextManager]
 
 
-def bind_watches(operations: WatchPort, follow_up: WatchFollowUp, open_request, open_scope) -> None:
-    global _operations, _follow_up, _open_request, _open_scope
-    _operations, _follow_up, _open_request, _open_scope = operations, follow_up, open_request, open_scope
+def bind_watches(operations: WatchPort, follow_up: WatchFollowUp, open_scope) -> None:
+    global _operations, _follow_up, _open_scope
+    _operations, _follow_up, _open_scope = operations, follow_up, open_scope
 
 
 @contextmanager
-def watch_request(db, ref, token, authorization, **options):
-    with _open_request(db, ref, token, authorization, **options) as caller:
+def watch_request(db, ref, token, authorization, *, stop=False, agent=None, identify=True):
+    with _open_scope(db) as scope:
+        if stop:
+            workspace = db.get(Workspace, _operations.workspace_for_watch(ref))
+        else:
+            workspace = resolve_workspace(db, ref)
+        if workspace is None:
+            yield _operations, WatchCaller(None)
+            return
+        allowed = verify_workspace_access(workspace, token, authorization)
+        if allowed and identify:
+            scope.viewer = resolve_viewer(db, workspace, token, authorization, agent_name=agent)
+        caller = WatchCaller(str(workspace.id), allowed, scope.viewer.machine if scope.viewer else False)
         yield _operations, caller
 
 

@@ -12,15 +12,13 @@ from sqlalchemy.orm import Session
 from app.access import verify_workspace_access
 from app.business.room_messages import RoomAddress, RoomMessageStaging, RoomPostMessage
 from app.business.watches import (
-    AgentUse, OriginReaders, RoomRead, SavedWake, SubjectTask, Wake, WakeRefused, WatchCaller,
+    AgentUse, OriginReaders, RoomRead, SavedWake, SubjectTask, Wake, WakeRefused,
     WatchEnrollment, WatchRecord, WatchSubject, WATCH_SOURCE,
 )
 from app.models import AgentWatch, Channel, KanbanTask, Workspace, WorkspaceMember
 from app.services.access_model import Principal, can_use_agent, can_view_channel, channel_participant_emails
 from app.services.guest_identity import is_guest_agent
 from app.services.personal_assistant import ACTING_FOR, is_personal_channel
-from app.services.visibility import resolve_viewer
-from app.services.workspace_directory import resolve_workspace
 from openagents.core.onm_events import Event
 from openagents.core.onm_mods import EventRejected
 
@@ -44,28 +42,6 @@ def open_watch_scope(db: Session):
         yield scope
     finally:
         _scope.reset(token)
-
-
-@contextmanager
-def open_watch_request(db: Session, ref: str, token: str | None, authorization: str | None, *,
-                       stop: bool = False, agent: str | None = None, identify: bool = True):
-    with open_watch_scope(db) as scope:
-        if stop:
-            watch = db.get(AgentWatch, ref)
-            workspace = db.get(Workspace, watch.workspace_id) if watch is not None else None
-            if watch is not None:
-                scope.rows[watch.id] = watch
-        else:
-            workspace = resolve_workspace(db, ref)
-        if workspace is None:
-            yield WatchCaller(None)
-            return
-        workspace_id = str(workspace.id)
-        scope.workspaces[workspace_id] = workspace
-        allowed = verify_workspace_access(workspace, token, authorization)
-        if allowed and identify:
-            scope.viewer = resolve_viewer(db, workspace, token, authorization, agent_name=agent)
-        yield WatchCaller(workspace_id, allowed, scope.viewer.machine if scope.viewer else False)
 
 
 def _aware(value: datetime | None) -> datetime | None:
@@ -129,20 +105,19 @@ class PostgresWatches:
             query = query.where(AgentWatch.origin_channel == origin)
         return [_record(row) for row in _remember(query.order_by(AgentWatch.expires_at.asc()))]
 
-    def save(self, enrollment, watch_id=None):
+    def save(self, enrollment, fires, watch_id=None):
         scope = _scope.get()
         if watch_id is not None:
             row = _watch_row(watch_id)
             row.expires_at = enrollment.expires_at
             row.max_fires = enrollment.max_fires
-            row.fires = 0
-            if enrollment.note:
-                row.note = enrollment.note
+            row.fires = fires
+            row.note = enrollment.note
             return row.id
         row = AgentWatch(
             workspace_id=enrollment.workspace, watcher_agent=enrollment.watcher, origin_channel=enrollment.origin,
             subject_kind=enrollment.subject.kind, subject=enrollment.subject.name, note=enrollment.note,
-            expires_at=enrollment.expires_at, max_fires=enrollment.max_fires, fires=0, status="active",
+            expires_at=enrollment.expires_at, max_fires=enrollment.max_fires, fires=fires, status="active",
         )
         scope.db.add(row)
         scope.db.flush()
@@ -172,6 +147,18 @@ class PostgresWatches:
         _watch_row(watch_id).status = status
         _scope.get().db.flush()
 
+    @contextmanager
+    def begin(self):
+        db = _scope.get().db
+        # The reads that selected this write may already have opened its transaction.
+        if not db.in_transaction():
+            db.begin()
+        try:
+            yield
+        except Exception:
+            db.rollback()
+            raise
+
     def commit(self):
         _scope.get().db.commit()
 
@@ -185,14 +172,30 @@ def _room(db, workspace, name):
     )).scalar_one_or_none()
 
 
+@dataclass(frozen=True)
+class PostgresRelaySource:
+    db: Session
+    workspace: str
+    room: Channel
+
+    def readable_by(self, email):
+        viewer = Principal("human", email=email, workspace_id=self.workspace)
+        return can_view_channel(self.db, self.workspace, viewer, self.room)
+
+
 class PostgresWatchAccess:
-    def room(self, workspace, name, *, reader=None, anonymous=False):
+    def room(self, workspace, name, *, anonymous=False):
         scope = _scope.get()
         room = _room(scope.db, workspace, name)
         if room is None:
             return RoomRead(False)
-        viewer = Principal("human", email=reader, workspace_id=workspace) if anonymous or reader is not None else scope.viewer
+        viewer = Principal("human", workspace_id=workspace) if anonymous else scope.viewer
         return RoomRead(True, can_view_channel(scope.db, workspace, viewer, room))
+
+    def relay_source(self, workspace, name):
+        db = _scope.get().db
+        room = _room(db, workspace, name)
+        return PostgresRelaySource(db, workspace, room) if room is not None else None
 
     def agent(self, workspace, name):
         scope = _scope.get()
@@ -213,6 +216,11 @@ class PostgresWatchAccess:
             return room.owner_email.strip().lower()
         return None
 
+    def event_write_allowed(self, workspace):
+        scope = _scope.get()
+        row = scope.workspaces[workspace]
+        return verify_workspace_access(row, row.password_hash, None, db=scope.db, min_role="member")
+
 
 class PostgresWatchSubjects:
     def exists(self, workspace, subject):
@@ -225,13 +233,13 @@ class PostgresWatchSubjects:
             WorkspaceMember.workspace_id == workspace, WorkspaceMember.agent_name == subject.name,
         )).scalar_one_or_none() is not None
 
-    def workspace(self, workspace):
+    def workspace_state(self, workspace):
         scope = _scope.get()
         row = scope.db.get(Workspace, workspace)
-        if row is None or row.status == "deleted":
-            return False
+        if row is None:
+            return "missing"
         scope.workspaces[workspace] = row
-        return True
+        return "deleted" if row.status == "deleted" else "available"
 
     def sender_is_guest(self, workspace, sender):
         return is_guest_agent(_scope.get().db.get(WorkspaceMember, (workspace, sender)))
@@ -263,8 +271,6 @@ class PostgresWatchMessages:
         event = Event(type="workspace.message.posted", source=WATCH_SOURCE, target=f"channel/{wake.origin}",
                       payload={"content": wake.content, "message_type": "chat"}, metadata=metadata,
                       visibility="channel", network=wake.workspace)
-        if not verify_workspace_access(workspace, token, None, db=scope.db, min_role="member"):
-            raise WakeRefused("rejected by guard")
         message = RoomPostMessage(event.id, event.network, event.type, event.source, RoomAddress(event.target),
                                   event.timestamp, event.payload, event.metadata, event.visibility)
         try:

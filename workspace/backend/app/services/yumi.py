@@ -1528,7 +1528,7 @@ async def _tool_post_to_thread(
 
 
 # ---------------------------------------------------------------------------
-# Watches — bounded subscriptions (see services/watches)
+# Watches — bounded subscriptions (see app.business.watches).
 # ---------------------------------------------------------------------------
 
 async def _tool_watch(

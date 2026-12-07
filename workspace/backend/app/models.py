@@ -1281,7 +1281,7 @@ class AgentWatch(Base):
     final ``chat`` replies / errors (and on task-column changes when the
     subject is a Kanban task thread); never on status/thinking chatter. Every
     watch has an expiry and a fire cap, so nothing is monitored forever.
-    See ``services/watches``.
+    See ``app.business.watches``.
     """
     __tablename__ = "agent_watches"
 

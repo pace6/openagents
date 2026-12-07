@@ -86,6 +86,11 @@ LEGACY_STARTUP_BRIDGES = {
     ("app.services.cloud_agent", "_classify_task_post",
      "app.boundary.conversations.classify_task_post"): ("bind_room_reply", "classify_task", "Agent runtimes"),
 }
+# The hosted post callbacks also hand a composed dependency back at request time.
+LEGACY_HOSTED_POST_BRIDGES = {
+    ("app.services.cloud_agent.HostedPost", "watches",
+     "app.read_composition.WatchFollowUpRunner"): "Agent runtimes",
+}
 # Ordinary imports also appear in the post-startup object graph.
 LEGACY_IMPORTED_GLOBALS = {
     ("app.services.bot_rooms", "conversation_reads",
@@ -553,6 +558,24 @@ def test_startup_boundary_bridges_are_listed(integration_app):
     }
     assert_listed(profile_startup_bindings(bind_read_ports), expected_calls)
     assert_listed(startup_bridges(tuple(sys.modules.values())), {**LEGACY_STARTUP_BRIDGES, **LEGACY_IMPORTED_GLOBALS})
+
+
+def test_hosted_post_request_bridges_are_listed(integration_app):
+    """Inspect dependencies handed to the runtime by the bound hosted post callbacks."""
+    from app.boundary.conversations import _hosted_post
+    from app.business.conversations import AppendedMessage, Message
+
+    message = Message("reply", "workspace", "workspace.message.posted", "openagents:bot", "channel/room",
+                      1, {"content": "reply"}, {}, "channel")
+    result = _hosted_post(AppendedMessage(message, ()))
+    receiver = f"{type(result).__module__}.{type(result).__qualname__}"
+    bridges = set()
+    for field, value in vars(result).items():
+        owner = type(value).__module__
+        if owner == COMPOSITION or is_forbidden(owner):
+            bridges.add((receiver, field, f"{owner}.{type(value).__qualname__}"))
+        bridges.update((receiver, field, target) for target in _boundary_arguments(value))
+    assert_listed(bridges, LEGACY_HOSTED_POST_BRIDGES)
 
 
 def test_startup_audits_detect_a_boundary_callback_given_to_the_composed_adapter(integration_app, monkeypatch):
