@@ -115,7 +115,7 @@ def after_first(engine, matches, change):
     fired = []
 
     def hook(conn, cursor, statement, parameters, context, executemany):
-        if not fired and matches(statement):
+        if not fired and matches(statement, parameters):
             fired.append(statement)
             with engine.begin() as other:
                 other.execute(change)
@@ -142,9 +142,6 @@ def test_a_bots_list_keeps_a_file_its_group_granted_when_it_leaves_the_group_mid
     def listed():
         return _said(_call(client, key, "workspace_list_files", {"reference": ref, "recursive": True}))
 
-    def files_query(statement):
-        return statement.lstrip().upper().startswith("SELECT") and "FROM files" in statement
-
     leave = text("DELETE FROM security_group_members WHERE principal_kind = 'agent' AND principal_id = 'grok'")
     with after_first(pg, files_query, leave) as fired:
         seen = listed()
@@ -156,54 +153,128 @@ def test_a_bots_list_keeps_a_file_its_group_granted_when_it_leaves_the_group_mid
     assert "Reports/board.md" not in listed()
 
 
-def test_info_and_download_decide_on_the_record_found_before_the_credential_check(
-        client, pg, db, workspace, store, sign_in, monkeypatch):
-    from app.routers import files as files_router
+def files_query(statement, parameters=None):
+    return statement.lstrip().upper().startswith("SELECT") and "FROM files" in statement
 
+
+def test_a_shared_bot_listing_a_folder_decides_its_sharing_before_the_folder_is_looked_up(
+        client, pg, workspace, db, monkeypatch, store):
+    # Reports holds q3 (public), salary (the owner's private) and board (someone else's private).
+    _, ref, key = _setup_files(client, workspace, db, monkeypatch)
+    _grant(db, workspace, "agent", "grok", "human", "teammate@pace6.tech")
+
+    def listed():
+        return _said(_call(client, key, "workspace_list_files", {"reference": ref, "folder": "reports"}))
+
+    revoke = text("UPDATE resource_grants SET revoked_at = now() "
+                  "WHERE resource_kind = 'agent' AND resource_id = 'grok' AND revoked_at IS NULL")
+    # The bot's last sharing grant is revoked right after the folder's own query on files.
+    with after_first(pg, files_query, revoke) as fired:
+        seen = listed()
+    assert fired, "the list ran no query on files"
+    # The bot was shared when its call began, so it does not reach its owner's private file.
+    assert "- Reports/q3.md ·" in seen and "Reports/salary.md" not in seen and "Reports/board.md" not in seen
+    # Its next call begins unshared and reaches it.
+    assert "- Reports/salary.md ·" in listed()
+
+
+def _group_reads(db, workspace, email, *file_ids):
+    group = SecurityGroup(workspace_id=workspace["id"], name="Readers", slug="readers", kind="custom")
+    db.add(group)
+    db.flush()
+    db.add(SecurityGroupMember(group_id=group.id, principal_kind="human", principal_id=email))
+    for file_id in file_ids:
+        create_grant(db, workspace["id"], resource_kind="file", resource_id=file_id, grantee_kind="group",
+                     grantee_id=group.id, rights=["read"], granted_by="mia@issue.test")
+    db.commit()
+    return group.id
+
+
+def test_an_issue_checks_all_its_files_with_the_groups_its_reader_had_at_the_first(
+        client, pg, db, workspace, store, sign_in):
+    from app.models import Issue
+
+    mia = sign_in(workspace, "mia")
+    ben = sign_in(workspace, "ben")
+    first = add_file(db, workspace, store, "a.md", "human:mia@issue.test", "private")
+    second = add_file(db, workspace, store, "b.md", "human:mia@issue.test", "private")
+    group = _group_reads(db, workspace, "ben@issue.test", first, second)
+    leave = text("DELETE FROM security_group_members WHERE principal_id = 'ben@issue.test'")
+
+    def first_checked(statement, parameters):
+        return "FROM resource_grants" in statement and first in str(parameters)
+
+    def rejoin():
+        with pg.begin() as other:
+            other.execute(text("INSERT INTO security_group_members (group_id, principal_kind, principal_id) "
+                               "VALUES (:group, 'human', 'ben@issue.test')"), {"group": group})
+
+    # Ben leaves the group right after his first file is checked. Both files stay readable to the
+    # request, so it reaches the share refusal rather than "unavailable".
+    url = f"/v1/issues?network={workspace['id']}"
+    with after_first(pg, first_checked, leave) as fired:
+        refused = client.post(url, headers=ben, json={"title": "Both", "file_ids": [first, second]})
+    assert fired, "the first file's check ran no grant query"
+    assert (refused.status_code, refused.json()["detail"]) == (403, "You cannot share this attachment with the issue")
+    rejoin()
+
+    # The discussion lists both attachments the same way.
+    issue = saved(client.post(url, headers=mia, json={"title": "Read"}))
+    db.get(Issue, issue["id"]).file_ids = [first, second]
+    db.commit()
+    with after_first(pg, first_checked, leave) as fired:
+        read = saved(client.get(f"/v1/issues/{issue['id']}?network={workspace['id']}", headers=ben))
+    assert fired, "the first attachment's check ran no grant query"
+    assert [a["file_id"] for a in read["attachments"]] == [first, second]
+    with Session(pg) as other:
+        assert other.query(SecurityGroupMember).filter_by(group_id=group).count() == 0
+
+
+def test_info_poster_and_download_decide_on_the_record_their_first_file_query_found(
+        client, pg, db, workspace, store, sign_in):
     mia = sign_in(workspace, "mia") | machine(workspace)
     ben = sign_in(workspace, "ben") | machine(workspace)
     fid = add_file(db, workspace, store, "Shared/plan.md", "human:mia@issue.test", "public", data=b"plan")
-    verify = files_router._verify_workspace_access
 
-    def during_the_credential_check(change):
-        def changed_then_verified(*args, **kwargs):
-            with pg.begin() as other:
-                other.execute(text(change), {"id": fid})
-            return verify(*args, **kwargs)
-        monkeypatch.setattr(files_router, "_verify_workspace_access", changed_then_verified)
-
-    def reset():
+    def set_file(change):
         with pg.begin() as other:
-            other.execute(text("UPDATE files SET status = 'active', visibility = 'public' WHERE id = :id"), {"id": fid})
+            other.execute(text(f"UPDATE files SET {change} WHERE id = :id"), {"id": fid})
+
+    def read_while(change, url, headers):
+        """The answer to `url`; another connection commits `change` right after the request's first file query."""
+        with after_first(pg, files_query, text(f"UPDATE files SET {change} WHERE id = '{fid}'")) as fired:
+            answer = client.get(url, headers=headers)
+        assert fired, f"{url} ran no query on files"
+        return answer
 
     def committed():
         with Session(pg) as other:
             found = other.get(FileRecord, fid)
             return found.status, found.visibility
 
-    # Made private while Ben's credentials are checked: he still reads the public record found first.
-    during_the_credential_check("UPDATE files SET visibility = 'private' WHERE id = :id")
-    info = client.get(f"/v1/files/{fid}/info", headers=ben)
+    # Made private after the record is found: Ben still reads the public record.
+    info = read_while("visibility = 'private'", f"/v1/files/{fid}/info", ben)
     assert (info.status_code, info.json()["data"]["effective_visibility"]) == (200, "public")
     assert committed() == ("active", "private")
-    reset()
-    download = client.get(f"/v1/files/{fid}", headers=ben)
+    set_file("visibility = 'public'")
+    download = read_while("visibility = 'private'", f"/v1/files/{fid}", ben)
     assert (download.status_code, download.content) == (200, b"plan")
     assert committed() == ("active", "private")
-    reset()
+    set_file("visibility = 'public'")
 
-    # Trashed while Mia's credentials are checked: the info of the active record found first.
-    during_the_credential_check("UPDATE files SET status = 'deleted' WHERE id = :id")
-    info = client.get(f"/v1/files/{fid}/info", headers=mia)
+    # Trashed after the record is found: the info and the poster of the active record.
+    info = read_while("status = 'deleted'", f"/v1/files/{fid}/info", mia)
     assert (info.status_code, info.json()["data"]["id"]) == (200, fid)
     assert committed() == ("deleted", "public")
-    reset()
+    set_file("status = 'active'")
+    poster = read_while("status = 'deleted'", f"/v1/files/{fid}/poster", mia)
+    assert (poster.status_code, poster.json()["data"]) == (200, {"image": None})
+    assert committed() == ("deleted", "public")
+    set_file("status = 'active'")
 
     # Ben's refusal is decided on the private record found first, though it is made public meanwhile.
-    with pg.begin() as other:
-        other.execute(text("UPDATE files SET visibility = 'private' WHERE id = :id"), {"id": fid})
-    during_the_credential_check("UPDATE files SET visibility = 'public' WHERE id = :id")
-    refused = client.get(f"/v1/files/{fid}", headers=ben)
+    set_file("visibility = 'private'")
+    refused = read_while("visibility = 'public'", f"/v1/files/{fid}", ben)
     assert (refused.status_code, refused.json()["message"]) == (403, "No access to this file")
     assert committed() == ("active", "public")
 

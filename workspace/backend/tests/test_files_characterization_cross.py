@@ -23,7 +23,7 @@ from tests.characterization_helpers import (  # noqa: F401
     join_share_guest, machine, published_share, saved, share_token, sign_in,
 )
 from tests.files_helpers import (  # noqa: F401
-    add_file, event_types, file_events, observed, outside_world, refuse_writes, row, store,
+    add_file, at_each_write, event_types, file_events, observed, outside_world, refuse_writes, row, store,
 )
 from tests.test_web_projects import body as project_body
 
@@ -148,22 +148,19 @@ def _title(workspace):
                                                          Channel.name == "r1")).one()
 
 
-def test_a_room_rename_moves_its_folder_in_the_same_commit(http, db, workspace, store, sign_in, monkeypatch):
-    from app.services import chat_folders
-
+def test_a_room_rename_moves_its_folder_in_the_same_commit(http, db, workspace, store, sign_in):
     fid, url = _room_file(http, db, workspace, sign_in)
-    follow = chat_folders.follow_room_title
-    seen = []
 
-    def watched(session, workspace_id, room):
-        follow(session, workspace_id, room)
-        # Moved in the request's session, committed by nobody yet.
-        seen.append((_title(workspace), observed(FileRecord, fid).filename))
+    def committed(table):
+        return table, _title(workspace), observed(FileRecord, fid).filename
 
-    monkeypatch.setattr(chat_folders, "follow_room_title", watched)
-    renamed = http.patch(url, headers=machine(workspace), json={"title": "งาน/ลูกค้า"})
+    with at_each_write({"channels", "files"}, committed) as seen:
+        renamed = http.patch(url, headers=machine(workspace), json={"title": "งาน/ลูกค้า"})
     assert renamed.status_code == 200, renamed.text
-    assert seen == [("ห้องใหม่", f"chat/ห้องใหม่/{day()}/a.txt")]
+    # At each write of the room and of its file, neither change is committed yet.
+    before = ("ห้องใหม่", f"chat/ห้องใหม่/{day()}/a.txt")
+    assert sorted({table for table, *_ in seen}) == ["channels", "files"]
+    assert {tuple(state) for _, *state in seen} == {before}
     assert (_title(workspace), observed(FileRecord, fid).filename) == (
         "งาน/ลูกค้า", f"chat/งาน-ลูกค้า/{day()}/a.txt")
 

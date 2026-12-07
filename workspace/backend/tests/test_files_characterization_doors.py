@@ -13,11 +13,23 @@ import pytest
 from sqlalchemy import select
 
 from app.models import CloudAgentConfig, EventRecord, FileRecord, WorkspaceMember
-from app.services import cloud_agent, hermes_agent
+from app.services import cloud_agent, hermes_agent, push
 from app.services.changbot_agent import CHANGBOT_PROVIDER
 from tests.characterization_helpers import sign_in  # noqa: F401
 from tests.files_helpers import add_file, file_events, outside_world, row, store  # noqa: F401
-from tests.test_assistant_notes import _agent, _assignment, _note, scene  # noqa: F401
+from tests.test_assistant_notes import _agent, _inbox, _note, scene  # noqa: F401
+
+# The hosted wake and the device push decide live in the assistant-note case;
+# scene replaces them, so the real ones are put back (outside_world replaces the push transport).
+_INVOKE_CLOUD_AGENTS = cloud_agent.invoke_cloud_agents
+_FANOUT_FOR_EVENT = push.fanout_for_event
+
+
+@pytest.fixture
+def live_scene(scene, monkeypatch):
+    monkeypatch.setattr(cloud_agent, "invoke_cloud_agents", _INVOKE_CLOUD_AGENTS)
+    monkeypatch.setattr(push, "fanout_for_event", _FANOUT_FOR_EVENT)
+    return scene
 from tests.test_bot_files import _said
 from tests.test_bot_mcp import _run_token, _tool
 from tests.test_dots import _add_dot, _call as _dot_call, _key as _dot_key, _setup as _dot_setup
@@ -230,9 +242,10 @@ def test_a_bots_thread_lists_only_the_attached_files_the_sender_may_read(client,
 # An assistant note's reply: its owner must open every attachment
 # ---------------------------------------------------------------------------
 
-def test_an_assistant_note_reply_needs_attachments_its_owner_may_open(scene, client, db, store):
+def test_an_assistant_note_reply_needs_attachments_its_owner_may_open(live_scene, client, db, store):
+    scene = live_scene
     assert _note(client, scene).status_code == 200
-    note = _assignment(scene)
+    (note,) = _inbox(client, scene)
     theirs = add_file(db, {"id": scene.wid}, store, "theirs.md", "human:viewer@demo.test", "private")
     trashed = add_file(db, {"id": scene.wid}, store, "old.md", "human:owner@demo.test", "public", status="deleted")
     mine = add_file(db, {"id": scene.wid}, store, "mine.md", "human:owner@demo.test", "private")

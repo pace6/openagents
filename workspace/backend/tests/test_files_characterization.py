@@ -17,9 +17,19 @@ from app.services.access_model import create_grant
 from app.services.chat_files import day
 from tests.characterization_helpers import machine, saved, sign_in  # noqa: F401
 from tests.files_helpers import (
-    add_file, event_types, fake_download, file_events, link_revoked, observed, outside_world, public_link,  # noqa: F401
-    refuse_writes, row, store,  # noqa: F401
+    add_file, at_each_write, committed_file_events, event_types, fake_download, file_events, link_revoked,  # noqa: F401
+    observed, outside_world, public_link, refuse_writes, row, store,  # noqa: F401
 )
+
+
+def committed_files():
+    """Every file record another connection sees."""
+    from app.database import SessionLocal
+
+    with SessionLocal() as other:
+        found = other.scalars(select(FileRecord)).all()
+        other.expunge_all()
+        return found
 
 
 @pytest.fixture
@@ -108,22 +118,18 @@ def test_a_base64_upload_posted_to_the_room_commits_the_file_then_the_message(cl
                                                "content_type": "image/png", "size": 4}]
 
 
-def test_a_single_upload_and_its_event_are_one_commit(http, db, workspace, store, sign_in, monkeypatch):
-    from app.routers import files as files_router
-
+def test_a_single_upload_and_its_event_are_one_commit(http, db, workspace, store, sign_in):
     mia = sign_in(workspace, "mia") | machine(workspace)
-    stage = files_router.stage_file_change
-    seen = []
 
-    def watched(session, ws, change, *, token):
-        staged = stage(session, ws, change, token=token)
-        seen.append(observed(FileRecord, change.payload["file_id"]))
-        return staged
+    def committed(table):
+        return table, len(committed_files()), len(committed_file_events(workspace))
 
-    monkeypatch.setattr(files_router, "stage_file_change", watched)
-    made = saved(upload(http, workspace, mia))
-    # When the event is staged, nothing of the upload is committed; after, both are.
-    assert seen == [None] and observed(FileRecord, made["id"]) is not None
+    with at_each_write({"files", "events"}, committed) as seen:
+        made = saved(upload(http, workspace, mia))
+    # At each write of the file and of its event, nothing of the upload is committed; after, both are.
+    assert sorted(seen) == [("events", 0, 0), ("files", 0, 0)]
+    assert observed(FileRecord, made["id"]) is not None
+    assert [kind for kind, _ in committed_file_events(workspace)] == ["workspace.file.uploaded"]
     refuse_writes(db, "events", "INSERT", when="NEW.type = 'workspace.file.uploaded'")
     failed = upload(http, workspace, mia, name="second.md", data=b"second")
     assert failed.status_code == 500
@@ -154,13 +160,16 @@ def test_a_batch_commits_its_files_then_records_each_event_on_its_own(http, db, 
     mia = sign_in(workspace, "mia") | machine(workspace)
     ws = workspace["id"]
     saved(http.post("/v1/files/folders", headers=mia, json={"network": ws, "path": "Plans"}))
-    refuse_writes(db, "events", "INSERT", when="NEW.type = 'workspace.file.uploaded'")
+    # Only the second file's event is refused.
+    refuse_writes(db, "events", "INSERT", when="NEW.type = 'workspace.file.uploaded' "
+                                                "AND json_extract(NEW.payload, '$.filename') = 'Plans/b.md'")
     failed = http.post("/v1/files/upload", headers=mia, data={"network": ws, "path": "Plans"},
                        files=[("files", ("a.md", b"a", "text/markdown")), ("files", ("b.md", b"b", "text/markdown"))])
     assert failed.status_code == 500
-    names = sorted(r.filename for r in db.scalars(select(FileRecord)).all())
-    assert names == ["Plans/.keep", "Plans/a.md", "Plans/b.md"]
-    assert event_types(db, workspace) == ["workspace.folder.created"]
+    # Read from another connection: both files, and the first file's own event, were committed.
+    assert sorted(r.filename for r in committed_files()) == ["Plans/.keep", "Plans/a.md", "Plans/b.md"]
+    assert [(kind, payload.get("filename")) for kind, payload in committed_file_events(workspace)] == [
+        ("workspace.folder.created", None), ("workspace.file.uploaded", "Plans/a.md")]
 
 
 def test_a_url_upload_records_its_source_and_refuses_a_web_page(client, db, workspace, store, monkeypatch):
