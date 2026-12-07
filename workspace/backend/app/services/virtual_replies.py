@@ -11,16 +11,10 @@ from app.services.reply_rule import is_no_reply
 
 
 def _check_files(db, workspace, owner, attachments):
-    from app.models import FileRecord
-    from app.services.access_model import Principal, can_read_file, role_for_email
+    from app.boundary.files import recipient_reads
 
-    principal = Principal("human", email=owner, role=role_for_email(db, workspace, owner), workspace_id=str(workspace.id))
-    for attachment in attachments:
-        file_id = (attachment.get("fileId") or attachment.get("file_id")) if isinstance(attachment, dict) else None
-        record = db.get(FileRecord, file_id) if file_id else None
-        if (record is None or str(record.workspace_id) != str(workspace.id) or record.status != "active"
-                or not can_read_file(db, str(workspace.id), principal, record)):
-            raise HTTPException(403, "The recipient cannot open an attachment")
+    if not recipient_reads(db, str(workspace.id), owner, attachments):
+        raise HTTPException(403, "The recipient cannot open an attachment")
 
 
 async def deliver(db, workspace, event, *, only_if_unanswered=False):

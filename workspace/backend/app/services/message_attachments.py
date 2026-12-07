@@ -13,28 +13,28 @@ This goes with the run instead: a text file whole (capped), anything else by
 name, so the bot can say it cannot open it rather than guess. A run server
 that says it takes files (the Pixel Bot gateway's capabilities) gets photos and
 other files themselves with the run (run_files), and looks at them itself.
-A file is opened only when it is in this workspace and the sender may read it,
-so naming a file id in a message never reads somebody else's file to a bot.
-
-A message with no files of its own that follows the sender's own message with
-files a little before, in the same thread, takes those: a person sends a photo,
-then "@pixa what is in it?".
+Which files go with a message is Files' decision (business/files.py, through
+app.boundary.files): a file is opened only when it is in this workspace and
+the sender may read it, so naming a file id in a message never reads somebody
+else's file to a bot; and a message with no files of its own that follows the
+sender's own message with files a little before, in the same thread, takes
+those: a person sends a photo, then "@pixa what is in it?". This module reads
+the message and the thread for it, and shapes what the run is given.
 """
 
 from app.services.event_store import BetweenTimes, EventMatch, EventStore, ExactTarget, Order, Service
 import base64
 import logging
-from typing import Optional
 
 from sqlalchemy import select
 
+from app.business.files import MAX_ATTACHED_FILES
+
 logger = logging.getLogger(__name__)
 
-_MAX_FILES = 5
+_MAX_FILES = MAX_ATTACHED_FILES
 _PER_FILE = 20_000   # characters of one text file
 _TOTAL = 40_000      # characters of all of them
-# How far back the sender's own earlier message with files still counts.
-_EARLIER_MS = 15 * 60 * 1000
 _TEXT_TYPES = ("application/json", "application/xml", "application/x-yaml", "application/yaml",
                "application/csv", "application/javascript", "application/x-sh", "application/sql")
 _TEXT_SUFFIXES = (".txt", ".md", ".csv", ".tsv", ".json", ".yaml", ".yml", ".xml", ".html", ".htm",
@@ -70,59 +70,48 @@ def _items(payload) -> list:
     return [a for a in (payload.get("attachments") or []) if isinstance(a, dict) and a.get("fileId")]
 
 
-def _attached(db, workspace_id: str, event_data: dict) -> list:
-    """The message's attachment entries, or those of the sender's own message with
-    files just before it in the same thread (see the module's note)."""
-    items = _items(event_data.get("payload"))
-    if items:
-        return items
+def _earlier(db, workspace_id: str, event_data: dict):
+    """The thread read Files asks for: `earlier(window_ms)` gives the attachment
+    entries of the sender's messages in the window before this one, newest first.
+    None when the message cannot be placed in a thread."""
     source, target, ts = event_data.get("source") or "", event_data.get("target") or "", event_data.get("timestamp")
     if not source or not target or not isinstance(ts, (int, float)):
-        return []
-    rows = EventStore(db, str(workspace_id), Service()).read_messages(
-        ExactTarget(target), BetweenTimes(int(ts) - _EARLIER_MS, int(ts), 5, Order.NEWEST_BY_TIME, include_after=True),
-        EventMatch(source=source),
-    )
-    for row in rows:
-        items = _items(row.payload)
-        if items:
-            return items
-    return []
+        return None
+
+    def earlier(window_ms: int):
+        rows = EventStore(db, str(workspace_id), Service()).read_messages(
+            ExactTarget(target),
+            BetweenTimes(int(ts) - window_ms, int(ts), 5, Order.NEWEST_BY_TIME, include_after=True),
+            EventMatch(source=source),
+        )
+        return (_items(row.payload) for row in rows)
+
+    return earlier
+
+
+def _attached(db, workspace_id: str, event_data: dict, reader_address: str | None) -> list:
+    """The attachment entries that go with the message, as Files decides them.
+    A named reader takes the message's own only."""
+    from app.boundary.files import attached_items
+    items = _items(event_data.get("payload"))
+    return attached_items(db, str(workspace_id), items, None if reader_address else _earlier(db, workspace_id, event_data))
 
 
 def has_files(db, workspace_id: str, event_data: dict, *, reader_address: str | None = None) -> bool:
     """Whether the message (or the sender's message just before it) has files."""
     try:
         return bool(readable_attachments(db, workspace_id, event_data, reader_address=reader_address)
-                    if reader_address else _attached(db, workspace_id, event_data))
+                    if reader_address else _attached(db, workspace_id, event_data, None))
     except Exception:
         return False
 
 
 def readable_attachments(db, workspace_id: str, event_data: dict, *, reader_address: str | None = None) -> list:
-    """(FileRecord, the name it was sent as) for each attached file the sender may
-    read, at most _MAX_FILES. The name is the message's own, without folders."""
-    from app.models import FileRecord
-    from app.services.access_model import can_read_file
-    items = _items(event_data.get("payload")) if reader_address else _attached(db, workspace_id, event_data)
-    if not items:
-        return []
-    sender = resolve_sender(db, workspace_id, event_data.get("source") or "")
-    reader = resolve_sender(db, workspace_id, reader_address) if reader_address else sender
-    if sender is None or reader is None:
-        return []
-    records = []
-    for a in items[:_MAX_FILES]:
-        record = db.execute(select(FileRecord).where(
-            FileRecord.id == str(a["fileId"]),
-            FileRecord.workspace_id == str(workspace_id),
-            FileRecord.status == "active",
-        )).scalar_one_or_none()
-        if (record is not None and can_read_file(db, str(workspace_id), sender, record)
-                and (reader is sender or can_read_file(db, str(workspace_id), reader, record))):
-            given = a.get("filename") if isinstance(a.get("filename"), str) else ""
-            records.append((record, (given or record.filename).rsplit("/", 1)[-1][:255]))
-    return records
+    """(FileRecord, the name it was sent as) for each attached file that goes with
+    the message, as Files decides them (app.boundary.files.attached_files)."""
+    from app.boundary.files import attached_files
+    items = _attached(db, workspace_id, event_data, reader_address)
+    return attached_files(db, str(workspace_id), event_data.get("source") or "", reader_address, items)
 
 
 def attachments_note(db, workspace_id: str, event_data: dict, sent=(), *, reader_address: str | None = None) -> str:
@@ -132,15 +121,14 @@ def attachments_note(db, workspace_id: str, event_data: dict, sent=(), *, reader
     far side names those, so they are left out here.
     """
     try:
-        from app.storage import get_file_store
+        from app.boundary.files import file_content
         records = readable_attachments(db, workspace_id, event_data, reader_address=reader_address)
         if not records:
             return ""
-        store = get_file_store()
         parts, named, budget = [], [], _TOTAL
         for record, name in records:
             if budget > 0 and is_text_file(record.content_type, record.filename):
-                data = store.read(record.storage_key)
+                data = file_content(db, str(workspace_id), record)
                 if b"\x00" not in data[:4096]:
                     text = data.decode("utf-8", errors="replace")
                     cut = min(_PER_FILE, budget)
@@ -168,15 +156,14 @@ def run_files(db, workspace_id: str, event_data: dict, max_bytes: int, max_count
     takes them: {file id: {"name", "mime", "data" (base64)}}. A file over
     ``max_bytes`` stays out, and attachments_note names it as one not opened."""
     try:
-        from app.storage import get_file_store
-        store = get_file_store()
+        from app.boundary.files import file_content
         out = {}
         for record, name in readable_attachments(db, workspace_id, event_data, reader_address=reader_address):
             if len(out) >= max_count:
                 break
             if is_text_file(record.content_type, record.filename) or record.size > max_bytes:
                 continue
-            data = store.read(record.storage_key)
+            data = file_content(db, str(workspace_id), record)
             if len(data) > max_bytes:
                 continue
             out[record.id] = {"name": name, "mime": record.content_type,

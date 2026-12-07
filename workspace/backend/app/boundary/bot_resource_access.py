@@ -4,7 +4,7 @@ from typing import Optional
 
 from sqlalchemy import select
 
-from app.services.access_model import Principal, agent_usable_by, explain, resource_for_file, resource_for_knowledge
+from app.services.access_model import Principal, agent_usable_by, explain, resource_for_knowledge
 from app.services.event_store import EventStore, ReceiptId, Service
 
 
@@ -26,7 +26,9 @@ def bot_resource_access(db, workspace_id: str, agent_name: str, owner_email: Opt
 
 
 def bot_file_access(db, cfg, owner_email: Optional[str]):
-    return bot_resource_access(db, str(cfg.workspace_id), cfg.agent_name, owner_email, resource_for=resource_for_file)
+    """The bot and `may(record, right)` on Files, as Files decides them (business/files.py)."""
+    from app.boundary.files import bot_file_rights
+    return bot_file_rights(db, str(cfg.workspace_id), cfg.agent_name, owner_email)
 
 
 def _wake_message(db, workspace_id, fields: dict) -> Optional[dict]:
@@ -44,84 +46,15 @@ def message_files(db, cfg, fields: dict) -> list:
     return readable_attachments(db, cfg.workspace_id, event) if event else []
 
 
-def _unseen(db, cfg, channel, reader: Optional[str], record) -> Optional[str]:
-    """Why some who read the post could not open the file, or None.
-
-    The web attaches only a file it uploads at that moment into the room,
-    which therefore has the room's own readers; it has no rule for an older
-    file seen by fewer people, so such a file is refused rather than shown to
-    some readers as a broken attachment. `channel` is the room, or None for a
-    direct message, whose one reader is `reader` (the source it answers).
-    """
-    from app.models import Workspace
-    from app.services.access_model import (
-        Principal, can_read_file, channel_participant_emails, file_metadata_many, resource_for_channel,
-        role_for_email,
-    )
-    from app.services.message_attachments import resolve_sender
-    wid = str(cfg.workspace_id)
-    name = record.filename.rsplit("/", 1)[-1]
-    bot = Principal("agent", agent_name=cfg.agent_name, workspace_id=wid)
-    if file_metadata_many(db, wid, bot, [record])[record.id]["effective_visibility"] == "public":
-        return None
-    if channel is None:
-        person = resolve_sender(db, wid, reader or "")
-        if person is not None and can_read_file(db, wid, person, record):
-            return None
-        return f"{name} is not shared with the person you answer, so they could not open it."
-    if resource_for_channel(channel).visibility == "public":
-        return (f"{name} is not public, and everyone in the team reads this room. Save it into this room "
-                "(workspace_upload_file in this room, visibility left out) or as public, and attach that.")
-    workspace = db.get(Workspace, wid)
-    emails = set(channel_participant_emails(db, channel)) | ({channel.owner_email.strip().lower()}
-                                                             if (channel.owner_email or "").strip() else set())
-    unseen = [e for e in emails
-              if not can_read_file(db, wid, Principal("human", email=e, role=role_for_email(db, workspace, e),
-                                                      workspace_id=wid), record)]
-    if not unseen:
-        return None
-    return (f"{name} is seen by fewer people than this room: {len(unseen)} of its people could not open it. "
-            "Save it into this room (workspace_upload_file in this room, visibility left out) and attach that.")
-
-
 def attachments_for_post(db, cfg, owner_email: Optional[str], channel, reader: Optional[str], wanted) -> list:
     """The `files` of a post, as a person's message carries them (the web's
     use-chat-send.ts: fileId, filename, contentType, url), or files_write.Refused.
 
-    Each is found in Files by file_id or path with the bot's rights, as
-    workspace_read_file finds it: one it may not read is answered as one that
-    is not there. The web's size limit holds, and every reader of the post
-    (`channel` and `reader` as for _unseen) must be able to open it.
+    `channel` is the room, or None for a direct message, whose one reader is
+    `reader` (the source it answers). Files decides (business/files.py).
     """
-    from app.config import config
-    from app.services import files_write as fw
-    from app.services.bot_files import find_file
-
-    if wanted is None:
-        return []
-    if not isinstance(wanted, list) or not all(isinstance(w, str) and w.strip() for w in wanted):
-        raise fw.Refused(400, "files is a list of file_ids or paths in Files.")
-    _, may = bot_file_access(db, cfg, owner_email)
-    out = []
-    for given in (w.strip() for w in wanted):
-        record = find_file(db, cfg, given, None)
-        if record is None or not may(record, "read"):
-            record = find_file(db, cfg, None, given)
-            if record is None or not may(record, "read"):
-                record = None
-        if record is None:
-            raise fw.Refused(404, f'No file "{given}" in Files that you may read.')
-        if any(a["fileId"] == record.id for a in out):
-            continue
-        if (record.size or 0) > config.MAX_FILE_SIZE:
-            raise fw.Refused(400, f"{record.filename}: {fw.too_large_message()}")
-        problem = _unseen(db, cfg, channel, reader, record)
-        if problem:
-            raise fw.Refused(403, problem)
-        out.append({"fileId": record.id, "filename": record.filename,
-                    "contentType": record.content_type or "application/octet-stream",
-                    "url": f"/v1/files/{record.id}"})
-    return out
+    from app.boundary.files import bot_post_attachments
+    return bot_post_attachments(db, str(cfg.workspace_id), cfg.agent_name, owner_email, channel, reader, wanted)
 
 
 def _owner_of(db, workspace_id: str, agent_name: str) -> Optional[str]:

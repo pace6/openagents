@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from app.file_types import group_for, kind_for
+from app.business.file_types import group_for, kind_for
 from app.models import FileRecord
 
 BASE_TIME = datetime(2026, 1, 1, tzinfo=timezone.utc)

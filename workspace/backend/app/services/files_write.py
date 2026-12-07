@@ -30,14 +30,15 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.config import config
-from app.file_types import kind_for
 from app.models import FileRecord
 from app.net_security import OUTBOUND_USER_AGENT, UnsafeURLError, safe_fetch
 from app.services.public_shares import move_file_links, revoke_file_links
 from app.storage import get_file_store
+from app.business.files import (  # noqa: F401 - the names callers take from here
+    KEEP_FILE, TRASH_PREVIEW_FILES, basename, dirname, normalize_folder_path, trash_entries, trash_key,
+)
 from app.business.owned_changes import FileChange, FileChangeKind
 
-KEEP_FILE = ".keep"
 CONFLICT_MODES = ("rename", "replace", "error")
 DOWNLOAD_TIMEOUT_SECONDS = 30.0
 
@@ -57,27 +58,6 @@ class Refused(Exception):
 # ---------------------------------------------------------------------------
 # Names and folders
 # ---------------------------------------------------------------------------
-
-def basename(path: str) -> str:
-    return path.rsplit("/", 1)[-1]
-
-
-def dirname(path: str) -> str:
-    """The folder a path lives in — '' for a file at the root."""
-    return path.rsplit("/", 1)[0] if "/" in path else ""
-
-
-def normalize_folder_path(path: str) -> Optional[str]:
-    """Strip stray slashes and reject anything that could escape the workspace."""
-    cleaned = (path or "").strip().strip("/")
-    if not cleaned:
-        return None
-    segments = cleaned.split("/")
-    for segment in segments:
-        if not segment or segment in (".", "..") or "\\" in segment:
-            return None
-    return "/".join(segments)
-
 
 def sanitize_upload_name(raw: str) -> Optional[str]:
     """
@@ -374,11 +354,6 @@ def move_file(db: Session, workspace_id: str, record: FileRecord, new_path: str,
 # Only purging (the web's, never a bot's) destroys anything.
 # ---------------------------------------------------------------------------
 
-def trash_key(record: FileRecord) -> str:
-    """The entry a deleted record belongs to — its own id if it predates trash."""
-    return record.trash_id or record.id
-
-
 def trashed_records(db: Session, workspace_id: str) -> list:
     return list(db.execute(
         select(FileRecord)
@@ -386,52 +361,6 @@ def trashed_records(db: Session, workspace_id: str) -> list:
         .where(FileRecord.status == "deleted")
     ).scalars().all())
 
-
-#: Files listed inline on a trash entry before it just reports a count.
-TRASH_PREVIEW_FILES = 10
-
-
-def trash_entries(records: list) -> list:
-    """Group deleted records into the entries a user recognises, newest first."""
-    grouped: dict = {}
-    for record in records:
-        grouped.setdefault(trash_key(record), []).append(record)
-
-    entries = []
-    for trash_id, group in grouped.items():
-        first = group[0]
-        # A folder delete tags every record with the folder it came from; a
-        # file delete tags it with the file itself. Untagged (pre-trash)
-        # records are single files by construction.
-        path = first.trash_path or first.filename
-        is_folder = len(group) > 1 or path != first.filename
-        files = [f for f in group if basename(f.filename) != KEEP_FILE]
-        deleted_at = max((r.deleted_at for r in group if r.deleted_at), default=None)
-
-        entries.append({
-            "trash_id": trash_id,
-            "kind": "folder" if is_folder else "file",
-            "path": path,
-            "name": basename(path),
-            "deleted_at": deleted_at.isoformat() if deleted_at else None,
-            "file_count": len(files),
-            "size": sum(f.size or 0 for f in files),
-            "files": [
-                {
-                    "id": f.id,
-                    "filename": f.filename,
-                    "name": basename(f.filename),
-                    "size": f.size,
-                    "content_type": f.content_type,
-                    "kind": kind_for(f.filename, f.content_type),
-                }
-                for f in sorted(files, key=lambda f: f.filename)[:TRASH_PREVIEW_FILES]
-            ],
-        })
-
-    # Newest first; entries with no timestamp (pre-trash deletes) sort last.
-    entries.sort(key=lambda e: (e["deleted_at"] is not None, e["deleted_at"] or ""), reverse=True)
-    return entries
 
 
 def trash(db: Session, workspace_id: str, *, file_ids: Iterable[str] = (), paths: Iterable[str] = (),

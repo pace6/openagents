@@ -12,6 +12,7 @@ from app.access import verify_workspace_access
 from app.business.issue_discussion import (
     FileView, IssueCopyCollision, KnowledgeView, ParticipantFact, RequestRight,
 )
+from app.business.files import FileReader
 from app.business.issues import IssueAuthor
 from app.business.room_messages import RoomAddress, RoomMessageStaging, RoomPostMessage
 from app.business.rooms import RoomLifecycleEvent, RoomLifecycleKind, RoomLifecyclePort
@@ -23,7 +24,7 @@ from app.models import (
     KnowledgeEntry, User, Workspace, WorkspaceMember, WorkspaceMembership,
 )
 from app.services.access_model import (
-    Principal, can_read_file, can_read_knowledge, explain, resource_for_agent, resource_for_channel,
+    Principal, can_read_knowledge, explain, resource_for_agent, resource_for_channel,
 )
 from app.services.event_store import (
     Channels, ChatKind, EventMatch, LatestMessage, ReceiptId, StartsWith,
@@ -179,6 +180,9 @@ class PostgresIssueDiscussionStore:
 
 
 class PostgresIssueDiscussionAccess:
+    def __init__(self, file_access):
+        self.file_access = file_access
+
     def participant(self, kind, key):
         store = _store()
         if kind == "human":
@@ -214,10 +218,10 @@ class PostgresIssueDiscussionAccess:
         return None
 
     def file_facts(self, ids, reader):
-        store = _store()
-        principal = _principal(reader, store.workspace_id)
-        return [(_file(row), can_read_file(store.db, store.workspace_id, principal, row))
-                for row in _active_resources(store, FileRecord, ids)]
+        # Files answers who reads a file.
+        file_reader = FileReader(reader.kind, reader.email, reader.role, reader.agent_name, reader.owner_email)
+        return [(_file(row), self.file_access.readable(file_reader, row))
+                for row in _active_resources(_store(), FileRecord, ids)]
 
     def knowledge_facts(self, ids, reader):
         store = _store()

@@ -10,6 +10,7 @@ from sqlalchemy import BigInteger, bindparam, cast, func, or_, select, update
 from app.business.issues import (
     ACTIVE_STATUSES, CARD_GAP, IssueAuthor, IssueFileFact, IssueKnowledgeFact, IssueLaneQuery, IssuePage,
 )
+from app.business.files import FileReader
 from app.infrastructure.issue_discussion import link_issue_room, linked_issue_rooms
 from app.infrastructure.issue_signals import (
     append_issue_comment, issue_followers, issue_signal_channel, issue_snippet,
@@ -20,7 +21,7 @@ from app.models import (
     ApprovalRequest, Channel, FileRecord, Issue, IssueBoard, IssueComment, IssueThread, KnowledgeEntry, NotificationRecord,
     User, WorkflowRun, Workspace, WorkspaceMember, WorkspaceMembership,
 )
-from app.services.access_model import Principal, can_manage, can_read_file, can_read_knowledge, resource_for_file
+from app.services.access_model import Principal, can_manage, can_read_knowledge, resource_for_file
 
 logger = logging.getLogger("app.routers.issues")
 
@@ -268,26 +269,34 @@ def _reader_principal(reader, workspace):
 
 
 class PostgresIssueAttachments:
-    def _facts(self, model, ids, reader, can_read):
+    def __init__(self, file_access):
+        self.file_access = file_access
+
+    def _facts(self, model, ids, can_read):
         db, workspace = _db()
         rows = db.scalars(select(model).where(model.workspace_id == workspace, model.id.in_(ids))).all()
         # The previous check skipped access reads when any selection was unavailable
         # and stopped reading after the first refusal.
         check_readability = len(rows) == len(ids) and all(row.status == "active" for row in rows)
-        principal = _reader_principal(reader, workspace)
         for row in rows:
-            readable = can_read(db, workspace, principal, row) if check_readability else None
+            readable = can_read(row) if check_readability else None
             yield row, row.status == "active", readable
             if readable is False:
                 check_readability = False
 
     def knowledge(self, ids, reader):
+        db, workspace = _db()
+        principal = _reader_principal(reader, workspace)
         return [IssueKnowledgeFact(row.id, active, readable)
-                for row, active, readable in self._facts(KnowledgeEntry, ids, reader, can_read_knowledge)]
+                for row, active, readable in self._facts(
+                    KnowledgeEntry, ids, lambda row: can_read_knowledge(db, workspace, principal, row))]
 
     def files(self, ids, reader):
+        # Files answers who reads a file.
+        file_reader = FileReader(reader.kind, reader.email, reader.role, reader.agent_name, reader.owner_email)
         return [IssueFileFact(row, active, readable)
-                for row, active, readable in self._facts(FileRecord, ids, reader, can_read_file)]
+                for row, active, readable in self._facts(
+                    FileRecord, ids, lambda row: self.file_access.readable(file_reader, row))]
 
     def may_share_file(self, file, reader):
         db, workspace = _db()

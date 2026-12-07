@@ -1,0 +1,611 @@
+"""Files reads: listing, browsing, the trash, opening a file and the files a message carries.
+
+The read decisions are made here: who sees which record, a bot's rights, which
+attached files go with a message, and whether every reader of a bot's post can
+open what it attaches. The adapters answer the access facts (FileAccess) and
+the records (Files) unchanged from the access model; the stored bytes come
+through FileContent.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Literal, Protocol
+
+from app.business.file_types import FILTER_GROUPS, KIND_GROUPS, kind_for
+
+KEEP_FILE = ".keep"
+#: Files listed inline on a trash entry before it just reports a count.
+TRASH_PREVIEW_FILES = 10
+#: Attached files that go with one message, in the message's order.
+MAX_ATTACHED_FILES = 5
+#: How far back the sender's own earlier message with files still counts.
+EARLIER_ATTACHMENTS_MS = 15 * 60 * 1000
+
+FileError = Literal["missing", "forbidden", "invalid"]
+
+
+class FileRejected(ValueError):
+    def __init__(self, reason: FileError, message: str):
+        self.reason = reason
+        self.message = message
+        super().__init__(message)
+
+
+@dataclass(frozen=True)
+class FileReader:
+    """The caller a read decision is made for: a person, an agent, or a machine credential."""
+
+    kind: Literal["human", "agent", "machine"]
+    email: str | None = None
+    role: str | None = None
+    agent_name: str | None = None
+    owner_email: str | None = None
+
+    @property
+    def machine(self) -> bool:
+        return self.kind == "machine"
+
+
+@dataclass(frozen=True)
+class BotReader:
+    """A bot reading Files: its own rights and its owner's, unless other people may call it."""
+
+    reader: FileReader
+    shared: bool
+
+
+class StoredFile(Protocol):
+    id: str
+    filename: str
+    content_type: str | None
+    size: int | None
+    storage_key: str
+    uploaded_by: str | None
+    owner: str | None
+    visibility: str | None
+    channel_name: str | None
+    status: str
+    created_at: datetime | None
+    trash_id: str | None
+    trash_path: str | None
+    deleted_at: datetime | None
+
+
+@dataclass(frozen=True)
+class RightFact:
+    allowed: bool
+    inherited_from_owner: bool
+
+
+@dataclass(frozen=True)
+class RoomAudience:
+    """Who reads a room: everyone in the team when it is public, else these people."""
+
+    public: bool
+    readers: tuple[FileReader, ...] = ()
+
+
+@dataclass(frozen=True)
+class StorageUsage:
+    active_bytes: int
+    trash_bytes: int
+
+
+@dataclass(frozen=True)
+class FileQuery:
+    status: str = "active"
+    channel_name: str | None = None
+    uploaded_by: str | None = None
+    offset: int = 0
+    limit: int = 50
+
+
+@dataclass(frozen=True)
+class FilePage:
+    files: list[StoredFile]
+    total: int
+    metadata: dict[str, dict]
+    storage: StorageUsage | None
+
+
+@dataclass(frozen=True)
+class BrowseQuery:
+    path: str = ""
+    recursive: bool = False
+    include: str = "both"
+    q: str | None = None
+    type_group: str | None = None
+    sort: str = "name"
+    order: str | None = None
+    offset: int = 0
+    limit: int = 100
+
+
+@dataclass(frozen=True)
+class BrowsedFile:
+    file: StoredFile
+    relative: str
+    kind: str
+    group: str
+
+
+@dataclass(frozen=True)
+class BrowsedFolder:
+    name: str
+    path: str
+    relative_path: str
+    depth: int
+    file_count: int
+    folder_count: int
+    total_count: int
+
+
+@dataclass(frozen=True)
+class Browse:
+    path: str
+    recursive: bool
+    folders: list[BrowsedFolder]
+    files: list[BrowsedFile]
+    metadata: dict[str, dict]
+    total: int
+    type_counts: dict[str, int]
+
+
+@dataclass(frozen=True)
+class AttachedFile:
+    file: StoredFile
+    name: str
+
+
+# ---------------------------------------------------------------------------
+# Names, folders and the trash
+# ---------------------------------------------------------------------------
+
+def basename(path: str) -> str:
+    return path.rsplit("/", 1)[-1]
+
+
+def dirname(path: str) -> str:
+    """The folder a path lives in — '' for a file at the root."""
+    return path.rsplit("/", 1)[0] if "/" in path else ""
+
+
+def normalize_folder_path(path: str) -> str | None:
+    """Strip stray slashes and reject anything that could escape the workspace."""
+    cleaned = (path or "").strip().strip("/")
+    if not cleaned:
+        return None
+    segments = cleaned.split("/")
+    for segment in segments:
+        if not segment or segment in (".", "..") or "\\" in segment:
+            return None
+    return "/".join(segments)
+
+
+def trash_key(record) -> str:
+    """The entry a deleted record belongs to — its own id if it predates trash."""
+    return record.trash_id or record.id
+
+
+def trash_entries(records: list) -> list:
+    """Group deleted records into the entries a user recognises, newest first."""
+    grouped: dict = {}
+    for record in records:
+        grouped.setdefault(trash_key(record), []).append(record)
+
+    entries = []
+    for trash_id, group in grouped.items():
+        first = group[0]
+        # A folder delete tags every record with the folder it came from; a
+        # file delete tags it with the file itself. Untagged (pre-trash)
+        # records are single files by construction.
+        path = first.trash_path or first.filename
+        is_folder = len(group) > 1 or path != first.filename
+        files = [f for f in group if basename(f.filename) != KEEP_FILE]
+        deleted_at = max((r.deleted_at for r in group if r.deleted_at), default=None)
+
+        entries.append({
+            "trash_id": trash_id,
+            "kind": "folder" if is_folder else "file",
+            "path": path,
+            "name": basename(path),
+            "deleted_at": deleted_at.isoformat() if deleted_at else None,
+            "file_count": len(files),
+            "size": sum(f.size or 0 for f in files),
+            "files": [
+                {
+                    "id": f.id,
+                    "filename": f.filename,
+                    "name": basename(f.filename),
+                    "size": f.size,
+                    "content_type": f.content_type,
+                    "kind": kind_for(f.filename, f.content_type),
+                }
+                for f in sorted(files, key=lambda f: f.filename)[:TRASH_PREVIEW_FILES]
+            ],
+        })
+
+    # Newest first; entries with no timestamp (pre-trash deletes) sort last.
+    entries.sort(key=lambda e: (e["deleted_at"] is not None, e["deleted_at"] or ""), reverse=True)
+    return entries
+
+
+def readable_statuses(trashed: bool) -> tuple[str, ...]:
+    """The record states a read opens: the download also opens a trashed file."""
+    return ("active", "deleted") if trashed else ("active",)
+
+
+def too_large_message(limit: int) -> str:
+    return f"File too large. Maximum size: {limit // (1024 * 1024)}MB"
+
+
+# ---------------------------------------------------------------------------
+# Driven ports
+# ---------------------------------------------------------------------------
+
+class Files(Protocol):
+    """The Workspace's file records, in the scope's Workspace."""
+
+    def get(self, file_id: str) -> StoredFile | None: ...
+
+    def active(self, file_id: str) -> StoredFile | None: ...
+
+    def at_path(self, path: str) -> StoredFile | None:
+        """The first active record at exactly `path`, in no set order."""
+
+    def page(self, reader: FileReader, query: FileQuery) -> tuple[list[StoredFile], int]:
+        """One page of the records `reader` may read, newest first, and their total."""
+
+    def under(self, reader: FileReader, folder: str | None) -> list[StoredFile]:
+        """Every active record `reader` may read, inside `folder` at any depth or in the whole Workspace."""
+
+    def trashed(self) -> list[StoredFile]: ...
+
+    def bot_reach(self, bot: FileReader, status: str, folder: str | None, by_name: bool) -> list[StoredFile]:
+        """Records the bot or its owner may read: a superset the exact check narrows."""
+
+    def usage(self) -> StorageUsage: ...
+
+
+class FileContent(Protocol):
+    def load(self, file: StoredFile) -> bytes: ...
+
+    def open(self, file: StoredFile, span: tuple[int, int] | None):
+        """A readable handle on the stored bytes, `span` inclusive, or all of them."""
+
+
+class FileAccess(Protocol):
+    def readable(self, reader: FileReader, file: StoredFile) -> bool: ...
+
+    def visible(self, reader: FileReader, files: Sequence[StoredFile]) -> list[StoredFile]: ...
+
+    def right(self, reader: FileReader, file: StoredFile, right: str) -> RightFact: ...
+
+    def metadata(self, reader: FileReader, files: Sequence[StoredFile]) -> dict[str, dict]: ...
+
+    def file_metadata(self, reader: FileReader, file: StoredFile) -> dict: ...
+
+    def bot_shared(self, agent_name: str) -> bool:
+        """Whether anyone other than the bot's owner may call it."""
+
+    def participant(self, address: str) -> FileReader | None:
+        """The person (human:<email>) or member agent (openagents:<name>) an address names."""
+
+    def person(self, email: str) -> FileReader: ...
+
+    def room_audience(self, room) -> RoomAudience: ...
+
+
+# ---------------------------------------------------------------------------
+# Driving port
+# ---------------------------------------------------------------------------
+
+class FilesPort(Protocol):
+    def list_files(self, reader: FileReader, query: FileQuery) -> FilePage: ...
+
+    def browse(self, reader: FileReader, query: BrowseQuery) -> Browse: ...
+
+    def list_trash(self, reader: FileReader) -> list[dict]: ...
+
+    def read_file(self, reader: FileReader, file_id: str, *, trashed: bool = False) -> StoredFile: ...
+
+    def file_metadata(self, reader: FileReader, file: StoredFile) -> dict: ...
+
+    def content(self, file: StoredFile) -> bytes: ...
+
+    def open_content(self, file: StoredFile, span: tuple[int, int] | None): ...
+
+    def bot_reader(self, agent_name: str, owner_email: str | None) -> BotReader: ...
+
+    def bot_may(self, bot: BotReader, file: StoredFile, right: str) -> bool: ...
+
+    def bot_read(self, bot: BotReader, file_id: str | None, path: str | None) -> StoredFile | None: ...
+
+    def bot_files(self, bot: BotReader, folder: str) -> list[StoredFile]: ...
+
+    def bot_trash(self, bot: BotReader) -> list[dict]: ...
+
+    def post_attachments(self, bot: BotReader, wanted, room, reader_address: str | None) -> list[dict]: ...
+
+    def attached_items(self, items: list[dict], earlier: Callable[[int], Iterable[list[dict]]] | None) -> list[dict]: ...
+
+    def attached_files(self, sender: str, reader: str | None, items: list[dict]) -> list[AttachedFile]: ...
+
+    def recipient_reads(self, email: str, items: Iterable) -> bool: ...
+
+
+class FileReads:
+    def __init__(self, files: Files, content: FileContent, access: FileAccess, max_size: Callable[[], int]):
+        self.files = files
+        self.stored = content
+        self.access = access
+        self.max_size = max_size
+
+    # -- people and agents ----------------------------------------------------
+
+    def list_files(self, reader, query):
+        rows, total = self.files.page(reader, query)
+        return FilePage(rows, total, self.access.metadata(reader, rows),
+                        self.files.usage() if query.offset == 0 else None)
+
+    def browse(self, reader, query):
+        if query.include not in ("both", "files", "folders"):
+            raise FileRejected("invalid", "include must be both, files or folders")
+        if query.sort not in ("name", "recent", "size"):
+            raise FileRejected("invalid", "sort must be name, recent or size")
+        if query.order not in (None, "asc", "desc"):
+            raise FileRejected("invalid", "order must be asc or desc")
+        if query.type_group and query.type_group not in FILTER_GROUPS:
+            raise FileRejected("invalid", f"type must be one of: {', '.join(FILTER_GROUPS)}")
+        folder = normalize_folder_path(query.path) if query.path else None
+        if query.path and folder is None:
+            raise FileRejected("invalid", "Invalid path")
+        records = self.files.under(reader, folder)
+        return _browse(records, folder, query, lambda page: self.access.metadata(reader, page))
+
+    def list_trash(self, reader):
+        records = self.files.trashed()
+        return trash_entries(records if reader.machine else self.access.visible(reader, records))
+
+    def read_file(self, reader, file_id, *, trashed=False):
+        file = self.files.get(file_id)
+        if file is None or file.status not in readable_statuses(trashed):
+            raise FileRejected("missing", "File not found")
+        if not self.access.readable(reader, file):
+            raise FileRejected("forbidden", "No access to this file")
+        return file
+
+    def file_metadata(self, reader, file):
+        return self.access.file_metadata(reader, file)
+
+    def content(self, file):
+        return self.stored.load(file)
+
+    def open_content(self, file, span):
+        return self.stored.open(file, span)
+
+    # -- bots -----------------------------------------------------------------
+
+    def bot_reader(self, agent_name, owner_email):
+        owner = (owner_email or "").strip().lower() or None
+        return BotReader(FileReader("agent", agent_name=agent_name, owner_email=owner), self.access.bot_shared(agent_name))
+
+    def bot_may(self, bot, file, right):
+        # A shared bot cannot use the access it inherits from its owner.
+        fact = self.access.right(bot.reader, file, right)
+        return fact.allowed and not (bot.shared and fact.inherited_from_owner)
+
+    def _find(self, file_id, path):
+        """The active file a file_id or path names, folder markers excluded."""
+        record = None
+        if file_id and file_id.strip():
+            record = self.files.active(file_id.strip())
+        elif path and path.strip("/ "):
+            record = self.files.at_path(path.strip().strip("/"))
+        if record is None or basename(record.filename) == KEEP_FILE:
+            return None
+        return record
+
+    def bot_read(self, bot, file_id, path):
+        record = self._find(file_id, path)
+        return record if record is not None and self.bot_may(bot, record, "read") else None
+
+    def bot_files(self, bot, folder):
+        rows = self.files.bot_reach(bot.reader, "active", folder or None, True)
+        return [r for r in rows if self.bot_may(bot, r, "read")]
+
+    def bot_trash(self, bot):
+        rows = self.files.bot_reach(bot.reader, "deleted", None, False)
+        return trash_entries([r for r in rows if self.bot_may(bot, r, "read")])
+
+    def post_attachments(self, bot, wanted, room, reader_address):
+        """The `files` of a bot's post, as a person's message carries them.
+
+        Each is found by file_id or path with the bot's rights, as the bot reads
+        a file: one it may not read is answered as one that is not there. The
+        size limit holds, and every reader of the post must be able to open it.
+        """
+        if wanted is None:
+            return []
+        if not isinstance(wanted, list) or not all(isinstance(w, str) and w.strip() for w in wanted):
+            raise FileRejected("invalid", "files is a list of file_ids or paths in Files.")
+        out = []
+        for given in (w.strip() for w in wanted):
+            record = self.bot_read(bot, given, None) or self.bot_read(bot, None, given)
+            if record is None:
+                raise FileRejected("missing", f'No file "{given}" in Files that you may read.')
+            if any(a["fileId"] == record.id for a in out):
+                continue
+            limit = self.max_size()
+            if (record.size or 0) > limit:
+                raise FileRejected("invalid", f"{record.filename}: {too_large_message(limit)}")
+            problem = self._unseen(bot, room, reader_address, record)
+            if problem:
+                raise FileRejected("forbidden", problem)
+            out.append({"fileId": record.id, "filename": record.filename,
+                        "contentType": record.content_type or "application/octet-stream",
+                        "url": f"/v1/files/{record.id}"})
+        return out
+
+    def _unseen(self, bot, room, reader_address, record):
+        """Why some who read the post could not open the file, or None.
+
+        The web attaches only a file it uploads at that moment into the room,
+        which therefore has the room's own readers; it has no rule for an older
+        file seen by fewer people, so such a file is refused rather than shown to
+        some readers as a broken attachment. `room` is None for a direct
+        message, whose one reader is `reader_address` (the source it answers).
+        """
+        name = basename(record.filename)
+        # The bot's own view of the file, without its owner's reach.
+        alone = FileReader("agent", agent_name=bot.reader.agent_name)
+        if self.access.metadata(alone, [record])[record.id]["effective_visibility"] == "public":
+            return None
+        if room is None:
+            person = self.access.participant(reader_address or "")
+            if person is not None and self.access.readable(person, record):
+                return None
+            return f"{name} is not shared with the person you answer, so they could not open it."
+        audience = self.access.room_audience(room)
+        if audience.public:
+            return (f"{name} is not public, and everyone in the team reads this room. Save it into this room "
+                    "(workspace_upload_file in this room, visibility left out) or as public, and attach that.")
+        unseen = [p for p in audience.readers if not self.access.readable(p, record)]
+        if not unseen:
+            return None
+        return (f"{name} is seen by fewer people than this room: {len(unseen)} of its people could not open it. "
+                "Save it into this room (workspace_upload_file in this room, visibility left out) and attach that.")
+
+    # -- files a message carries ----------------------------------------------
+
+    def attached_items(self, items, earlier):
+        """The message's attachment entries, or those of the sender's own message
+        with files just before it in the same thread.
+
+        `earlier(window_ms)` gives the attachment entries of the sender's messages
+        in that window, newest first; None when the message cannot be placed.
+        A person sends a photo, then "@pixa what is in it?".
+        """
+        if items or earlier is None:
+            return items
+        return next((found for found in earlier(EARLIER_ATTACHMENTS_MS) if found), [])
+
+    def attached_files(self, sender, reader, items):
+        """Each attached file both the sender and the reader may read, at most
+        MAX_ATTACHED_FILES, under the name it was sent as, without folders.
+
+        `reader` None: the sender reads them itself.
+        """
+        if not items:
+            return []
+        source = self.access.participant(sender or "")
+        target = self.access.participant(reader) if reader else source
+        if source is None or target is None:
+            return []
+        found = []
+        for item in items[:MAX_ATTACHED_FILES]:
+            record = self.files.active(str(item["fileId"]))
+            if (record is not None and self.access.readable(source, record)
+                    and (target is source or self.access.readable(target, record))):
+                given = item.get("filename") if isinstance(item.get("filename"), str) else ""
+                found.append(AttachedFile(record, basename(given or record.filename)[:255]))
+        return found
+
+    def recipient_reads(self, email, items):
+        """Whether the person may open every attachment of a message sent to them."""
+        person = self.access.person(email)
+        for item in items:
+            file_id = (item.get("fileId") or item.get("file_id")) if isinstance(item, dict) else None
+            record = self.files.get(file_id) if file_id else None
+            if record is None or record.status != "active" or not self.access.readable(person, record):
+                return False
+        return True
+
+
+def _browse(records, folder, query, metadata_for) -> Browse:
+    """What is inside one folder: its subfolders and its files, with their counts.
+
+    The subtree is fetched whole and walked here. Folder counts need every
+    descendant record anyway, and type classification can't be expressed in
+    SQL. `.keep` placeholders keep empty folders alive and never count as files.
+    Paging applies to files only; folders come back whole.
+    """
+    prefix = f"{folder}/" if folder else ""
+    needle = query.q.lower() if query.q else None
+    want_files = query.include in ("both", "files")
+    want_folders = query.include in ("both", "folders")
+
+    direct_counts: dict[str, int] = {}    # relative folder -> files sitting in it
+    total_counts: dict[str, int] = {}     # relative folder -> files in its subtree
+    child_folders: dict[str, set[str]] = {}
+    type_counts: dict[str, int] = {}
+    matched: list[BrowsedFile] = []
+
+    for record in records:
+        relative = record.filename[len(prefix):] if prefix else record.filename
+        is_keep = basename(relative) == KEEP_FILE
+        rel_folder = dirname(relative)
+
+        if want_folders and rel_folder:
+            segments = rel_folder.split("/")
+            for i in range(len(segments)):
+                ancestor = "/".join(segments[: i + 1])
+                direct_counts.setdefault(ancestor, 0)
+                total_counts.setdefault(ancestor, 0)
+                child_folders.setdefault(ancestor, set())
+                if i > 0:
+                    child_folders["/".join(segments[:i])].add(ancestor)
+                if not is_keep:
+                    total_counts[ancestor] += 1
+            if not is_keep:
+                direct_counts[rel_folder] += 1
+
+        if not want_files or is_keep:
+            continue
+        if not query.recursive and rel_folder:
+            continue
+        if needle and needle not in relative.lower():
+            continue
+
+        kind = kind_for(record.filename, record.content_type)
+        group = KIND_GROUPS[kind]
+        type_counts[group] = type_counts.get(group, 0) + 1
+
+        if query.type_group and group != query.type_group:
+            continue
+        matched.append(BrowsedFile(record, relative, kind, group))
+
+    descending = (query.order == "desc") if query.order else query.sort in ("recent", "size")
+    if query.sort == "size":
+        matched.sort(key=lambda m: m.file.size or 0, reverse=descending)
+    elif query.sort == "recent":
+        matched.sort(key=lambda m: m.file.created_at.timestamp() if m.file.created_at else 0.0, reverse=descending)
+    else:
+        matched.sort(key=lambda m: m.relative.lower(), reverse=descending)
+
+    page = matched[query.offset:query.offset + query.limit]
+
+    # Folders are matched by their own name, not by what's inside them: a
+    # search for "report" should surface a folder called reports, not every
+    # folder that happens to hold a report.
+    folders = []
+    for relative_path in sorted(direct_counts):
+        if not query.recursive and "/" in relative_path:
+            continue
+        if needle and needle not in basename(relative_path).lower():
+            continue
+        folders.append(BrowsedFolder(
+            name=basename(relative_path),
+            path=f"{folder}/{relative_path}" if folder else relative_path,
+            relative_path=relative_path,
+            depth=relative_path.count("/"),
+            file_count=direct_counts[relative_path],
+            folder_count=len(child_folders.get(relative_path, ())),
+            total_count=total_counts[relative_path],
+        ))
+
+    return Browse(folder or "", query.recursive, folders, page, metadata_for([m.file for m in page]),
+                  len(matched), type_counts)

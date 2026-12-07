@@ -21,6 +21,7 @@ import hashlib
 import logging
 import re
 import uuid
+from dataclasses import asdict
 from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import quote
@@ -28,14 +29,16 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, File, Form, Header, Query, UploadFile
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy import case, func, select, update
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
+from app.business.files import BrowseQuery, FileQuery, FileRejected
 from app.business.owned_changes import FileChange, FileChangeKind
+from app.boundary.files import file_reader, file_reads, file_workspace, rejection_status
 from app.boundary.owned_change_recording import record_file_change, stage_file_change
 from app.config import config
 from app.database import get_db
-from app.file_types import FILTER_GROUPS, KIND_GROUPS, kind_for, video_type
+from app.business.file_types import FILTER_GROUPS, KIND_GROUPS, kind_for, video_type
 from app.net_security import OUTBOUND_USER_AGENT
 from app.models import FileRecord, Node, User, Workspace
 from app.response import ResponseCode, json_response, success_response
@@ -49,9 +52,6 @@ from app.services.access_model import (
     allowed,
     can_manage,
     can_read_file,
-    filter_files,
-    file_read_clause,
-    file_metadata_many,
     normalize_visibility,
     resource_for_file,
     resource_meta,
@@ -62,10 +62,8 @@ from app.services.files_write import (
     KEEP_FILE,
     Refused,
     basename as _basename,
-    dirname as _dirname,
     normalize_folder_path as _normalize_folder_path,
     trash_key as _trash_key,
-    trashed_records as _trashed_records,
 )
 from app.services.visibility import resolve_viewer
 from app.services.personal_files import default_file_folder
@@ -114,10 +112,6 @@ def _visibility_for(viewer, channel_name: Optional[str], requested: Optional[str
 
 def _access_meta(db, workspace_id, viewer, record: FileRecord) -> dict:
     return resource_meta(db, str(workspace_id), viewer, resource_for_file(record))
-
-
-def _visible(db, workspace_id, viewer, records):
-    return records if viewer.machine else filter_files(db, str(workspace_id), viewer, records)
 
 
 def _rights(db, workspace, viewer) -> tuple:
@@ -868,9 +862,6 @@ class TrashActionRequest(BaseModel):
     source: Optional[str] = "human:user"
 
 
-_trash_entries = files_write.trash_entries
-
-
 @router.post("/files/trash")
 async def move_to_trash(
     request: TrashRequest,
@@ -941,7 +932,8 @@ def list_trash(
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
 
     _viewer = _viewer_for(db, workspace, x_workspace_token, authorization)
-    entries = _trash_entries(_visible(db, workspace.id, _viewer, _trashed_records(db, str(workspace.id))))
+    with file_reads(db, workspace.id) as files:
+        entries = files.list_trash(file_reader(_viewer))
     page = entries[offset:offset + limit]
 
     return success_response({
@@ -1098,24 +1090,11 @@ def list_files(
     if not _verify_workspace_access(workspace, x_workspace_token, authorization):
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
 
-    query = (
-        select(FileRecord)
-        .where(FileRecord.workspace_id == str(workspace.id))
-        .where(FileRecord.status == status)
-    )
-    if channel_name:
-        query = query.where(FileRecord.channel_name == channel_name)
-    if uploaded_by:
-        query = query.where(FileRecord.uploaded_by == uploaded_by)
-    query = query.order_by(FileRecord.created_at.desc())
-
     # Permission model: a person / identified agent sees owner ∪ grants ∪
     # public ∪ files inheriting from a thread they can read. Machines see all.
     _viewer = _viewer_for(db, workspace, x_workspace_token, authorization)
-    query = query.where(file_read_clause(db, workspace.id, _viewer))
-    total = db.execute(select(func.count()).select_from(query.order_by(None).subquery())).scalar()
-    rows = db.execute(query.offset(offset).limit(limit)).scalars().all()
-    metadata = file_metadata_many(db, workspace.id, _viewer, rows)
+    with file_reads(db, workspace.id) as files:
+        page = files.list_files(file_reader(_viewer), FileQuery(status, channel_name, uploaded_by, offset, limit))
 
     return success_response({
         "files": [
@@ -1128,28 +1107,22 @@ def list_files(
                 "channel_name": f.channel_name,
                 "status": f.status,
                 "created_at": f.created_at.isoformat() if f.created_at else None,
-                **metadata[f.id],
+                **page.metadata[f.id],
             }
-            for f in rows
+            for f in page.files
         ],
-        "total": total,
+        "total": page.total,
         # Aggregate bytes across the workspace, including private files and
         # recoverable trash. Never derive storage from a viewer-filtered page.
-        **({"storage": _workspace_storage_usage(db, str(workspace.id))} if offset == 0 else {}),
+        **({"storage": _storage_payload(page.storage)} if page.storage is not None else {}),
     })
 
 
-def _workspace_storage_usage(db: Session, workspace_id: str) -> dict:
-    active, trash = db.execute(
-        select(
-            func.coalesce(func.sum(case((FileRecord.status == "active", FileRecord.size), else_=0)), 0),
-            func.coalesce(func.sum(case((FileRecord.status == "deleted", FileRecord.size), else_=0)), 0),
-        ).where(FileRecord.workspace_id == workspace_id)
-    ).one()
+def _storage_payload(usage) -> dict:
     return {
-        "used_bytes": int(active + trash),
-        "active_bytes": int(active),
-        "trash_bytes": int(trash),
+        "used_bytes": usage.active_bytes + usage.trash_bytes,
+        "active_bytes": usage.active_bytes,
+        "trash_bytes": usage.trash_bytes,
         # There is currently no workspace quota in the storage configuration.
         # Only report a capacity here when the backend implements one.
         "limit_bytes": None,
@@ -1239,125 +1212,24 @@ def browse_files(
     if not _verify_workspace_access(workspace, x_workspace_token, authorization):
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
 
-    if include not in ("both", "files", "folders"):
-        return json_response(ResponseCode.BAD_REQUEST, "include must be both, files or folders")
-    if sort not in ("name", "recent", "size"):
-        return json_response(ResponseCode.BAD_REQUEST, "sort must be name, recent or size")
-    if order not in (None, "asc", "desc"):
-        return json_response(ResponseCode.BAD_REQUEST, "order must be asc or desc")
-    if type_group and type_group not in FILTER_GROUPS:
-        return json_response(
-            ResponseCode.BAD_REQUEST, f"type must be one of: {', '.join(FILTER_GROUPS)}"
-        )
-
-    folder = _normalize_folder_path(path) if path else None
-    if path and folder is None:
-        return json_response(ResponseCode.BAD_REQUEST, "Invalid path")
-
-    query = (
-        select(FileRecord)
-        .where(FileRecord.workspace_id == str(workspace.id))
-        .where(FileRecord.status == "active")
-    )
-    if folder:
-        # autoescape: `startswith` compiles to LIKE, where `_` matches any
-        # single character — and "uploaded_files/" is a real folder here.
-        query = query.where(FileRecord.filename.startswith(f"{folder}/", autoescape=True))
-
     _viewer = _viewer_for(db, workspace, x_workspace_token, authorization)
-    records = db.execute(query.where(file_read_clause(db, workspace.id, _viewer))).scalars().all()
+    query = BrowseQuery(path, recursive, include, q, type_group, sort, order, offset, limit)
+    try:
+        with file_reads(db, workspace.id) as files:
+            found = files.browse(file_reader(_viewer), query)
+    except FileRejected as exc:
+        return json_response(ResponseCode(rejection_status(exc)), exc.message)
 
-    # The subtree is fetched whole and walked here. Folder counts need every
-    # descendant record anyway, and type classification can't be expressed in
-    # SQL — the alternative, a `kind` column, would have to be backfilled and
-    # kept in step with the frontend's mapping by hand.
-    prefix = f"{folder}/" if folder else ""
-    needle = q.lower() if q else None
-    want_files = include in ("both", "files")
-    want_folders = include in ("both", "folders")
-
-    direct_counts: dict[str, int] = {}    # relative folder -> files sitting in it
-    total_counts: dict[str, int] = {}     # relative folder -> files in its subtree
-    child_folders: dict[str, set[str]] = {}
-    type_counts: dict[str, int] = {}
-    matched: list[tuple[FileRecord, str, str, str]] = []  # record, relative, kind, group
-
-    for record in records:
-        relative = record.filename[len(prefix):] if prefix else record.filename
-        is_keep = _basename(relative) == KEEP_FILE
-        rel_folder = _dirname(relative)
-
-        if want_folders and rel_folder:
-            segments = rel_folder.split("/")
-            for i in range(len(segments)):
-                ancestor = "/".join(segments[: i + 1])
-                direct_counts.setdefault(ancestor, 0)
-                total_counts.setdefault(ancestor, 0)
-                child_folders.setdefault(ancestor, set())
-                if i > 0:
-                    child_folders["/".join(segments[:i])].add(ancestor)
-                if not is_keep:
-                    total_counts[ancestor] += 1
-            if not is_keep:
-                direct_counts[rel_folder] += 1
-
-        if not want_files or is_keep:
-            continue
-        if not recursive and rel_folder:
-            continue
-        if needle and needle not in relative.lower():
-            continue
-
-        kind = kind_for(record.filename, record.content_type)
-        group = KIND_GROUPS[kind]
-        type_counts[group] = type_counts.get(group, 0) + 1
-
-        if type_group and group != type_group:
-            continue
-        matched.append((record, relative, kind, group))
-
-    descending = (order == "desc") if order else sort in ("recent", "size")
-    if sort == "size":
-        matched.sort(key=lambda m: m[0].size or 0, reverse=descending)
-    elif sort == "recent":
-        matched.sort(
-            key=lambda m: m[0].created_at.timestamp() if m[0].created_at else 0.0,
-            reverse=descending,
-        )
-    else:
-        matched.sort(key=lambda m: m[1].lower(), reverse=descending)
-
-    page = matched[offset:offset + limit]
-    metadata = file_metadata_many(db, workspace.id, _viewer, [entry[0] for entry in page])
-
-    # Folders are matched by their own name, not by what's inside them: a
-    # search for "report" should surface a folder called reports, not every
-    # folder that happens to hold a report.
-    folders = []
-    for relative_path in sorted(direct_counts):
-        if not recursive and "/" in relative_path:
-            continue
-        if needle and needle not in _basename(relative_path).lower():
-            continue
-        folders.append({
-            "name": _basename(relative_path),
-            "path": f"{folder}/{relative_path}" if folder else relative_path,
-            "relative_path": relative_path,
-            "depth": relative_path.count("/"),
-            "file_count": direct_counts[relative_path],
-            "folder_count": len(child_folders.get(relative_path, ())),
-            "total_count": total_counts[relative_path],
-        })
-
+    folders = [asdict(f) for f in found.folders]
     return success_response({
-        "path": folder or "",
-        "recursive": recursive,
+        "path": found.path,
+        "recursive": found.recursive,
         "folders": folders,
         "folder_total": len(folders),
-        "files": [_file_payload(*entry, metadata[entry[0].id]) for entry in page],
-        "total": len(matched),
-        "scope_total": sum(type_counts.values()),
-        "type_counts": type_counts,
+        "files": [_file_payload(f.file, f.relative, f.kind, f.group, found.metadata[f.file.id]) for f in found.files],
+        "total": found.total,
+        "scope_total": sum(found.type_counts.values()),
+        "type_counts": found.type_counts,
         "limit": limit,
         "offset": offset,
     })
@@ -1615,26 +1487,35 @@ async def update_file_content(
     })
 
 
-def _readable_active_file(file_id, x_workspace_token, authorization, db):
-    record = db.execute(
-        select(FileRecord).where(FileRecord.id == file_id)
-    ).scalar_one_or_none()
+def _readable_file(file_id, token, authorization, db, *, trashed=False):
+    """(record, workspace, viewer) of a file the caller may read, or the refusal.
 
-    if not record or record.status != "active":
+    The record's Workspace is found first, since the caller's credentials are
+    checked against it; Files then decides whether the caller reads the file.
+    """
+    workspace_id = file_workspace(db, file_id, trashed=trashed)
+    if workspace_id is None:
         return json_response(ResponseCode.NOT_FOUND, "File not found")
 
-    workspace = _resolve_workspace(db, str(record.workspace_id))
+    workspace = _resolve_workspace(db, workspace_id)
     if not workspace:
         return json_response(ResponseCode.NOT_FOUND, "Network not found")
 
-    if not _verify_workspace_access(workspace, x_workspace_token, authorization):
+    if not _verify_workspace_access(workspace, token, authorization):
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
 
-    _viewer = _viewer_for(db, workspace, x_workspace_token, authorization)
-    if not can_read_file(db, str(workspace.id), _viewer, record):
-        return json_response(ResponseCode.FORBIDDEN, "No access to this file")
+    _viewer = _viewer_for(db, workspace, token, authorization)
+    try:
+        with file_reads(db, workspace.id) as files:
+            record = files.read_file(file_reader(_viewer), file_id, trashed=trashed)
+    except FileRejected as exc:
+        return json_response(ResponseCode(rejection_status(exc)), exc.message)
 
     return record, workspace, _viewer
+
+
+def _readable_active_file(file_id, x_workspace_token, authorization, db):
+    return _readable_file(file_id, x_workspace_token, authorization, db)
 
 
 @router.get("/files/{file_id}/poster")
@@ -1682,8 +1563,13 @@ def file_info(file_id: str, x_workspace_token: Optional[str] = Header(None),
         "uploaded_by": record.uploaded_by,
         "channel_name": record.channel_name,
         "created_at": record.created_at.isoformat() if record.created_at else None,
-        **_access_meta(db, workspace.id, _viewer, record),
+        **_file_metadata(db, workspace.id, _viewer, record),
     })
+
+
+def _file_metadata(db, workspace_id, viewer, record) -> dict:
+    with file_reads(db, workspace_id) as files:
+        return files.file_metadata(file_reader(viewer), record)
 
 
 # ---------------------------------------------------------------------------
@@ -1750,28 +1636,15 @@ def download_file(
     purge, and purge deletes the record too — so a purged file 404s here on the
     record being missing, with no status check needed.
     """
-    record = db.execute(
-        select(FileRecord).where(FileRecord.id == file_id)
-    ).scalar_one_or_none()
-
-    if not record or record.status not in ("active", "deleted"):
-        return json_response(ResponseCode.NOT_FOUND, "File not found")
-
-    workspace = _resolve_workspace(db, str(record.workspace_id))
-    if not workspace:
-        return json_response(ResponseCode.NOT_FOUND, "Network not found")
-
     effective_token = x_workspace_token or token
     # Same as the event stream: a browser element cannot send headers, so the
     # signed-in person rides in the query.
     if not authorization and access_token:
         authorization = f"Bearer {access_token}"
-    if not _verify_workspace_access(workspace, effective_token, authorization):
-        return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
-
-    _viewer = _viewer_for(db, workspace, effective_token, authorization)
-    if not can_read_file(db, str(workspace.id), _viewer, record):
-        return json_response(ResponseCode.FORBIDDEN, "No access to this file")
+    result = _readable_file(file_id, effective_token, authorization, db, trashed=True)
+    if isinstance(result, Response):
+        return result
+    record, workspace, _viewer = result
 
     # Only render a narrow allowlist of raster image types inline. SVG (which
     # can carry <script>) and HTML are served as downloads, not inline, so a
@@ -1802,18 +1675,19 @@ def download_file(
         span = _byte_span(range_header if not if_range else None, record.size)
     except ValueError:
         return Response(status_code=416, headers={**headers, "Content-Range": f"bytes */{record.size}"})
-    store = get_file_store()
     try:
         video = video_type(filename, ct)
-        if range_header or video:
-            length = record.size
-            if span:
-                length = span[1] - span[0] + 1
-                headers["Content-Range"] = f"bytes {span[0]}-{span[1]}/{record.size}"
-            headers["Content-Length"] = str(length)
-            return _FileStream(store.open_stream(record.storage_key, span, record.size), length,
-                               status_code=206 if span else 200, media_type=video or record.content_type, headers=headers)
-        return Response(content=store.read(record.storage_key), media_type=record.content_type, headers=headers)
+        with file_reads(db, workspace.id) as files:
+            if range_header or video:
+                length = record.size
+                if span:
+                    length = span[1] - span[0] + 1
+                    headers["Content-Range"] = f"bytes {span[0]}-{span[1]}/{record.size}"
+                headers["Content-Length"] = str(length)
+                return _FileStream(files.open_content(record, span), length, status_code=206 if span else 200,
+                                   media_type=video or record.content_type, headers=headers)
+            content = files.content(record)
+        return Response(content=content, media_type=record.content_type, headers=headers)
     except StoredSizeMismatch:
         return json_response(ResponseCode.INTERNAL_ERROR, "Stored file size does not match its record")
     except FileNotFoundError:

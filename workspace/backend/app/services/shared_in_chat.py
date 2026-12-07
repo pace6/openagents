@@ -16,7 +16,7 @@ import re
 from urllib.parse import urlsplit
 
 from sqlalchemy import select
-from app.file_types import video_type
+from app.business.file_types import video_type
 from app.services.event_store import (
     AddressPair,
     ArtifactCandidate,

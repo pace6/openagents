@@ -3,6 +3,7 @@
 from typing import Optional
 
 from app.boundary.bot_resource_access import bot_file_access, bot_resource_access, knowledge_reader, message_files
+from app.boundary.files import BotListing, bot_read, file_content
 from app.boundary.owned_change_recording import record_entry_change, record_file_change
 from app.models import Workspace
 from app.services import bot_files, bot_knowledge, knowledge_write
@@ -29,24 +30,27 @@ async def call_file_tool(db, name: str, cfg, fields: dict, args: dict, owner_ema
 
     `images`: whether the caller can take an MCP image (Pixel Bot's tool returns text only).
     """
+    wid = str(cfg.workspace_id)
     if name == "workspace_read_file":
         wanted = (string_arg(args, "file_id") or "").strip()
         if wanted:
             match = next(((r, n) for r, n in message_files(db, cfg, fields) if r.id == wanted), None)
             if match is not None:
-                return bot_files.open_file(match[0], match[1], "attached to the message addressed to you", images, args, cfg)
-        _, may = bot_file_access(db, cfg, owner_email)
-        record = bot_files.find_file(db, cfg, wanted or None, None if wanted else string_arg(args, "path"))
-        if record is None or not may(record, "read"):
+                return bot_files.open_file(match[0], match[1], "attached to the message addressed to you", images,
+                                           args, cfg, content=lambda: file_content(db, wid, match[0]))
+        record = bot_read(db, wid, cfg.agent_name, owner_email, wanted or None,
+                          None if wanted else string_arg(args, "path"))
+        if record is None:
             return text_result(
                 "No file with that file_id or path, attached to the message addressed to you "
                 "or in Files, that you may read.", error=True,
             )
-        return bot_files.open_file(record, record.filename, "in Files", images, args, cfg)
+        return bot_files.open_file(record, record.filename, "in Files", images, args, cfg,
+                                   content=lambda: file_content(db, wid, record))
     if name == "workspace_list_files":
         try:
-            bot, may = bot_file_access(db, cfg, owner_email)
-            return bot_files.list_files(db, cfg, owner_email, args, bot=bot, may=may)
+            return bot_files.list_files(db, cfg, owner_email, args,
+                                        listing=BotListing(db, wid, cfg.agent_name, owner_email))
         except InvalidCursor as exc:
             return text_result(str(exc), error=True)
 

@@ -32,6 +32,8 @@ LEGACY_EDGES = {
     ("app.services.grokbot_agent", "app.boundary.conversations"): "Grok thread-history reads through conversation_reads; removed with the agent runtimes slice.",
     ("app.services.hermes_agent", "app.boundary.conversations"): "Hermes context reads and read receipts; removed with the hosted-agent runtime slice.",
     ("app.services.hermes_agent", "app.routers.bot_mcp"): "Hermes MCP endpoint lookup, removed by the agent runtimes slice.",
+    ("app.services.message_attachments", "app.boundary.files"): "Attached-file reads for hosted runs, removed by the hosted-agent runtime slice.",
+    ("app.services.virtual_replies", "app.boundary.files"): "The assistant-note reply's recipient file check, removed by the DM assistant notes work.",
 }
 # These entry imports converge on the same legacy routing and agent services.
 # Each allowance applies only to the named first import and terminal edge.
@@ -43,7 +45,9 @@ ROOM_ROUTING_EDGES = (
     ("app.services.guest_links", "app.boundary.conversations"),
     ("app.services.hermes_agent", "app.boundary.conversations"),
     ("app.services.hermes_agent", "app.routers.bot_mcp"),
+    ("app.services.message_attachments", "app.boundary.files"),
     ("app.services.public_shares", "app.routers.web_projects"),
+    ("app.services.virtual_replies", "app.boundary.files"),
     ("app.services.yumi", "app.main"),
 )
 ADAPTER_ENTRY_OWNERS = {

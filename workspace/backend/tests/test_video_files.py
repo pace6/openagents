@@ -6,6 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from app import storage
 from app.models import FileRecord
 from app.routers import files
 from app.storage import FallbackFileStore, LocalFileStore, S3FileStore
@@ -24,6 +25,8 @@ def clip(db, workspace, people, tmp_path, monkeypatch):
     row.storage_key = store.save(workspace["id"], fid, "clip.mp4", data)
     db.commit()
     monkeypatch.setattr(files, "get_file_store", lambda: store)
+    # The download reads its bytes through Files (infrastructure/file_storage.py).
+    monkeypatch.setattr(storage, "get_file_store", lambda: store)
     monkeypatch.setattr(store, "read", lambda *a: pytest.fail("video downloaded into memory before playback"))
     return fid, data, store
 
@@ -137,7 +140,7 @@ def test_s3_download_disconnect_closes_upstream_body(client, clip, monkeypatch):
     s3 = object.__new__(S3FileStore)
     s3.s3, s3.bucket = Mock(), "video"
     s3.s3.get_object.return_value = {"Body": body, "ContentRange": f"bytes 0-{len(data)-1}/{len(data)}"}
-    monkeypatch.setattr(files, "get_file_store", lambda: s3)
+    monkeypatch.setattr(storage, "get_file_store", lambda: s3)
     async def run():
         delivered = asyncio.Event()
         async def receive():

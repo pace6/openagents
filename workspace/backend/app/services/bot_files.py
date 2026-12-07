@@ -35,7 +35,7 @@ import mimetypes
 import uuid
 from typing import Optional
 
-from sqlalchemy import or_, select
+from sqlalchemy import select
 
 logger = logging.getLogger(__name__)
 
@@ -180,16 +180,18 @@ def _image(data: bytes, mime: str) -> Optional[tuple]:
         return (data, mime) if len(data) <= _IMAGE_BYTES and mime in ("image/jpeg", "image/png", "image/webp", "image/gif") else None
 
 
-def open_file(record, filename: str, where: str, images: bool, args: dict, cfg) -> dict:
-    """The file as an MCP tool result: a photo as an image, a text file as text."""
+def open_file(record, filename: str, where: str, images: bool, args: dict, cfg, *, content) -> dict:
+    """The file as an MCP tool result: a photo as an image, a text file as text.
+
+    `content()` reads the file's stored bytes through Files.
+    """
     from app.services.message_attachments import is_text_file
-    from app.storage import get_file_store
 
     try:
         page = Page.open(args, "file", cfg.workspace_id, cfg.agent_name, record.id, record.storage_key)
     except InvalidCursor as exc:
         return text_result(str(exc), error=True)
-    data = get_file_store().read(record.storage_key)
+    data = content()
     mime = (record.content_type or "").split(";")[0].strip().lower()
     if mime.startswith("image/"):
         if not images:
@@ -213,20 +215,11 @@ def open_file(record, filename: str, where: str, images: bool, args: dict, cfg) 
 # The team's Files, with the bot's rights
 # ---------------------------------------------------------------------------
 
-def _readable_query(db, cfg, bot, status: str = "active"):
-    """Records that may be readable to the bot: its own reach or its owner's (the exact check follows)."""
-    from app.models import FileRecord
-    from app.services.access_model import _owner_principal, file_read_clause
-    wid = str(cfg.workspace_id)
-    reach = [file_read_clause(db, wid, bot)]
-    owner = _owner_principal(db, wid, bot)
-    if owner is not None:
-        reach.append(file_read_clause(db, wid, owner))
-    return select(FileRecord).where(FileRecord.workspace_id == wid, FileRecord.status == status, or_(*reach))
-
-
 def find_file(db, cfg, file_id: Optional[str], path: Optional[str]):
-    """The active file in Files a file_id or path names, excluding folder markers."""
+    """The active file in Files a file_id or path names, excluding folder markers.
+
+    workspace_manage_files finds what it changes here; the reads go through Files (business/files.py).
+    """
     from app.models import FileRecord
     wid = str(cfg.workspace_id)
     record = None
@@ -253,13 +246,12 @@ def _size(n: Optional[int]) -> str:
     return f"{n / (1024 * 1024):.1f} MB"
 
 
-def list_files(db, cfg, owner_email: Optional[str], args: dict, *, bot, may) -> dict:
+def list_files(db, cfg, owner_email: Optional[str], args: dict, *, listing) -> dict:
+    """workspace_list_files. `listing` reads what the bot may see: `files(folder)` and `trash()`."""
     from app.services import files_write as fw
-    from app.models import FileRecord
     if args.get("trash") is True:
         page = Page.open(args, "file-trash", cfg.workspace_id, cfg.agent_name, owner_email)
-        rows = db.scalars(_readable_query(db, cfg, bot, "deleted").order_by(FileRecord.id))
-        entries = fw.trash_entries([r for r in rows if may(r, "read")])
+        entries = listing.trash()
         lines = []
         for e in entries[page.offset:]:
             when = f", deleted {e['deleted_at'][:16].replace('T', ' ')}" if e["deleted_at"] else ""
@@ -276,11 +268,7 @@ def list_files(db, cfg, owner_email: Optional[str], args: dict, *, bot, may) -> 
         folder = fw.folder_named(db, str(cfg.workspace_id), folder) or folder
     recursive = args.get("recursive") is True
     page = Page.open(args, "files", cfg.workspace_id, cfg.agent_name, owner_email, folder, recursive)
-    query = _readable_query(db, cfg, bot)
-    if folder:
-        query = query.where(FileRecord.filename.startswith(f"{folder}/", autoescape=True))
-    rows = db.scalars(query.order_by(FileRecord.filename, FileRecord.id))
-    rows = [r for r in rows if may(r, "read")]
+    rows = listing.files(folder)
     if not rows:
         return text_result(f'Files has no folder "{folder}" with anything you may see.' if folder
                      else "Files has nothing you may see.")

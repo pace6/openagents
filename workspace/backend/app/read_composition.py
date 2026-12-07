@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from functools import partial
 from inspect import iscoroutinefunction
 
+from app.boundary.files import bind_files
 from app.boundary.issues import bind_issues
 from app.boundary.jobs import bind_due_jobs
 from app.boundary.agent_lifecycle import bind_agent_lifecycle
@@ -23,6 +24,7 @@ from app.business.agent_lifecycle import AgentLifecycle
 from app.business.conversations import ConversationReads, Message
 from app.business.deferred_routing import RouteDeferred
 from app.business.direct_messages import DirectMessages
+from app.business.files import FileReads
 from app.business.issues import IssueOperations
 from app.business.issue_discussion import IssueDiscussions
 from app.business.network_events import RoomAgentWork, WorkspaceEvents
@@ -35,8 +37,10 @@ from app.business.routines import RoutineOperations
 from app.business.scheduling import DueJobs, RoutineScheduling, TimerOperations
 from app.business.task_progress import TaskProgress, TaskProgressPort
 from app.business.watches import WatchFollowUp, WatchItem, WatchOperations
+from app.config import config
 from app.database import SessionLocal
 from app.infrastructure.direct_message_effects import DirectPostEffects
+from app.infrastructure.file_storage import StoredFileContent
 from app.infrastructure.postgres.agent_lifecycle import PostgresAgentLifecycle
 from app.infrastructure.postgres.conversations import _effects as _effects
 from app.infrastructure.postgres.conversations import (
@@ -44,6 +48,7 @@ from app.infrastructure.postgres.conversations import (
     schedule_effects,
 )
 from app.infrastructure.postgres.direct_messages import PostgresDirectMessageContext
+from app.infrastructure.postgres.files import PostgresFileAccess, PostgresFileRecords
 from app.infrastructure.postgres.deferred_routing import PostgresDeferredRouting
 from app.infrastructure.postgres.issues import (
     PostgresIssueAttachments, PostgresIssueBoards, PostgresIssueBridges, PostgresIssueSignals, PostgresIssues,
@@ -154,8 +159,11 @@ def bind_read_ports():
 
     work = PostgresUnitOfWork(schedule_effects)
     rooms, room_access = PostgresRooms(), PostgresRoomAccess()
+    file_access = PostgresFileAccess()
+    bind_files(FileReads(PostgresFileRecords(), StoredFileContent(), file_access, lambda: config.MAX_FILE_SIZE),
+               open_read_scope)
     issues, issue_signals = PostgresIssues(), PostgresIssueSignals()
-    issue_attachments, issue_bridges = PostgresIssueAttachments(), PostgresIssueBridges()
+    issue_attachments, issue_bridges = PostgresIssueAttachments(file_access), PostgresIssueBridges()
     bind_owned_change_recording(
         FileChanges(work, PostgresFiles()),
         EntryChanges(work, PostgresEntries()),
@@ -215,7 +223,7 @@ def bind_read_ports():
                           watches, _expire_approvals))
     bind_room_messages(posts, open_room_post_scope)
     bind_message_staging(posts, direct, open_read_scope, schedule_parent_post)
-    issue_access = PostgresIssueDiscussionAccess()
+    issue_access = PostgresIssueDiscussionAccess(file_access)
     discussion = IssueDiscussions(PostgresIssueDiscussionWork(schedule_effects), issues,
                                   PostgresIssueDiscussionStore(), issue_access,
                                   issue_attachments, issue_signals, issue_bridges,
