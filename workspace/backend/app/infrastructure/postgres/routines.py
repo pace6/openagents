@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from sqlalchemy import or_, select
 from sqlalchemy.orm.attributes import flag_dirty, flag_modified
 
-from app.business.routine_schedule import StoredSchedule
+from app.business.routine_schedule import DailySchedule, IntervalSchedule, StoredSchedule
 from app.business.routines import Routine, RoutineFire, RoutineReply, SourceRoom
 from app.infrastructure.postgres.conversations import _scope_state, open_read_scope
 from app.models import Channel, RoutineRecord, Workspace, WorkspaceMember
@@ -34,17 +34,23 @@ def open_routine_scope(db, workspace_id):
 
 
 def _routine(row):
-    schedule = StoredSchedule(row.schedule_hour, row.schedule_minute, row.schedule_days, row.schedule_interval_minutes)
+    stored = StoredSchedule(row.schedule_hour, row.schedule_minute, row.schedule_days, row.schedule_interval_minutes)
+    schedule = None
+    if stored.interval_minutes is not None:
+        schedule = IntervalSchedule(stored.interval_minutes)
+    elif stored.hour is not None and stored.minute is not None:
+        schedule = DailySchedule(stored.hour, stored.minute, stored.days)
     return Routine(row.id, str(row.workspace_id), row.name, row.message, row.context,
-                    schedule, row.created_by, row.channel_name, row.next_fires_at, row.source_channel_name,
-                   row.thread_id, row.status, row.timezone, row.last_fired_at, row.created_at)
+                   schedule, row.created_by, row.channel_name, row.next_fires_at, row.source_channel_name,
+                   row.thread_id, row.status, row.timezone, row.last_fired_at, row.created_at, stored_schedule=stored)
 
 
 def _fields(routine):
+    schedule = routine.schedule_fields
     return {
         "name": routine.name, "message": routine.message, "context": routine.context,
-        "schedule_hour": routine.schedule.hour, "schedule_minute": routine.schedule.minute,
-        "schedule_days": routine.schedule.days, "schedule_interval_minutes": routine.schedule.interval_minutes,
+        "schedule_hour": schedule.hour, "schedule_minute": schedule.minute,
+        "schedule_days": schedule.days, "schedule_interval_minutes": schedule.interval_minutes,
         "created_by": routine.created_by, "channel_name": routine.channel_name,
         "source_channel_name": routine.source_channel_name, "thread_id": routine.thread_id,
         "status": routine.status, "next_fires_at": routine.next_fires_at,

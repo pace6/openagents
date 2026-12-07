@@ -40,16 +40,6 @@ class StoredSchedule:
     interval_minutes: int | None
 
 
-def effective_schedule(schedule: RoutineSchedule | StoredSchedule) -> RoutineSchedule:
-    if not isinstance(schedule, StoredSchedule):
-        return schedule
-    if schedule.interval_minutes is not None:
-        return IntervalSchedule(schedule.interval_minutes)
-    if schedule.hour is None or schedule.minute is None:
-        raise TypeError("A daily schedule requires an hour and minute")
-    return DailySchedule(schedule.hour, schedule.minute, schedule.days)
-
-
 class ScheduleRejected(ValueError):
     pass
 
@@ -86,25 +76,25 @@ def validate_schedule(schedule: RoutineScheduleInput) -> RoutineSchedule:
     return DailySchedule(schedule.hour, schedule.minute, schedule.days)
 
 
-def revise_schedule(current: RoutineSchedule | StoredSchedule,
-                    requested: RoutineScheduleInput) -> RoutineSchedule | StoredSchedule:
+def revise_schedule(current: RoutineSchedule | None, requested: RoutineScheduleInput,
+                    stored: RoutineSchedule | StoredSchedule) -> RoutineSchedule | None:
     interval = requested.interval_minutes
     daily = any(value is not None for value in (requested.hour, requested.minute, requested.days))
     if interval is not None:
         if daily:
             raise ScheduleRejected("Specify either interval_minutes OR hour/minute, not both")
         _validate_interval(interval)
-        return current if interval == current.interval_minutes else IntervalSchedule(interval)
+        return current if isinstance(current, IntervalSchedule) and interval == current.interval_minutes else IntervalSchedule(interval)
     if not daily:
         return current
     schedule = replace(
         requested,
-        hour=requested.hour if requested.hour is not None else current.hour,
-        minute=requested.minute if requested.minute is not None else current.minute,
-        days=current.days if requested.days is None and current.interval_minutes is None else requested.days,
+        hour=requested.hour if requested.hour is not None else stored.hour,
+        minute=requested.minute if requested.minute is not None else stored.minute,
+        days=stored.days if requested.days is None and stored.interval_minutes is None else requested.days,
     )
     _validate_daily(replace(schedule, days=requested.days))
-    if (current.interval_minutes is None and current.hour == schedule.hour and current.minute == schedule.minute
+    if (isinstance(current, DailySchedule) and current.hour == schedule.hour and current.minute == schedule.minute
             and _weekdays(current.days) == _weekdays(schedule.days)):
         return current
     return DailySchedule(schedule.hour, schedule.minute, schedule.days)
@@ -129,8 +119,7 @@ def compute_next_fires_at(hour: int | None, minute: int | None, days: list[int] 
     return today + timedelta(days=1)
 
 
-def describe_schedule(schedule: RoutineSchedule | StoredSchedule) -> str:
-    schedule = effective_schedule(schedule)
+def describe_schedule(schedule: RoutineSchedule) -> str:
     interval = schedule.interval_minutes
     if interval is not None:
         if interval >= 60:

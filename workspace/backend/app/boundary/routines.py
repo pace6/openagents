@@ -53,10 +53,11 @@ def _iso(value):
 
 
 def routine_payload(routine: Routine) -> dict:
+    schedule = routine.schedule_fields
     return {
         "id": routine.id, "name": routine.name, "message": routine.message, "context": routine.context,
-        "schedule_hour": routine.schedule.hour, "schedule_minute": routine.schedule.minute,
-        "schedule_days": routine.schedule.days, "schedule_interval_minutes": routine.schedule.interval_minutes,
+        "schedule_hour": schedule.hour, "schedule_minute": schedule.minute,
+        "schedule_days": schedule.days, "schedule_interval_minutes": schedule.interval_minutes,
         "timezone": routine.timezone, "next_fires_at": _iso(routine.next_fires_at),
         "last_fired_at": _iso(routine.last_fired_at), "status": routine.status, "created_by": routine.created_by,
         "channel_name": routine.channel_name, "thread_id": routine.thread_id,

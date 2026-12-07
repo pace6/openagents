@@ -12,7 +12,7 @@ from app.business.room_names import PERSONAL_ONLY
 from app.business.rooms import RoomDraft, Rooms
 from app.business.routine_schedule import (
     RoutineSchedule, RoutineScheduleInput, ScheduleRejected, StoredSchedule, compute_next_fires_at, describe_schedule,
-    effective_schedule, revise_schedule, validate_schedule,
+    revise_schedule, validate_schedule,
 )
 
 
@@ -71,7 +71,7 @@ class Routine:
     name: str
     message: str
     context: str | None
-    schedule: RoutineSchedule | StoredSchedule
+    schedule: RoutineSchedule | None
     created_by: str
     channel_name: str
     next_fires_at: datetime
@@ -81,6 +81,14 @@ class Routine:
     timezone: str | None = "UTC"
     last_fired_at: datetime | None = None
     created_at: datetime | None = None
+    stored_schedule: StoredSchedule | None = None
+
+    @property
+    def schedule_fields(self) -> RoutineSchedule | StoredSchedule:
+        if self.stored_schedule is not None:
+            return self.stored_schedule
+        assert self.schedule is not None
+        return self.schedule
 
 
 @dataclass(frozen=True)
@@ -189,8 +197,7 @@ def run_outcome(replies: list[RoutineReply]) -> str | None:
     return "failed" if all(reply.message_type == "error" or reply.status in _FAILED for reply in answers) else "ok"
 
 
-def _next_fire(schedule: RoutineSchedule | StoredSchedule) -> datetime:
-    schedule = effective_schedule(schedule)
+def _next_fire(schedule: RoutineSchedule) -> datetime:
     return compute_next_fires_at(schedule.hour, schedule.minute, schedule.days, schedule.interval_minutes)
 
 
@@ -281,12 +288,14 @@ class RoutineOperations:
         current = self._require(request.routine_id)
         if current.status == "cancelled":
             raise RoutineRejected(400, "Routine is cancelled")
-        schedule = revise_schedule(current.schedule, request.schedule)
+        schedule = revise_schedule(current.schedule, request.schedule, current.schedule_fields)
         if request.status is not None and request.status not in ("active", "paused"):
             raise RoutineRejected(400, "status must be 'active' or 'paused' (use DELETE to cancel)")
         agent = self._require_agent(request.source) if request.source is not None else current.created_by
         source_room = (self._source_room(request.source_channel, required=True)
                        if request.source_channel is not None else current.source_channel_name)
+        if current.schedule is None or schedule is None:
+            raise TypeError("A daily schedule requires an hour and minute")
         previous_fallback = fallback_context(current.name, current.message, describe_schedule(current.schedule))
         name = (request.name or "").strip() or current.name
         message = (request.message or "").strip() or current.message
@@ -306,7 +315,9 @@ class RoutineOperations:
         context = await self._edit_context(current, request, name, message, schedule, previous_fallback, regenerate)
         resumed = request.status == "active" and current.status != "active"
         self.work.write()
-        edited = replace(edited_task, context=context, schedule=schedule, created_by=agent, channel_name=queue_name,
+        edited = replace(edited_task, context=context, schedule=schedule,
+                         stored_schedule=None if schedule_changed else current.stored_schedule,
+                         created_by=agent, channel_name=queue_name,
                          status=request.status or current.status,
                          next_fires_at=_next_fire(schedule) if schedule_changed or resumed else current.next_fires_at)
         supplied = assigned_source + tuple(field for field in ("context", "status") if getattr(request, field) is not None)
@@ -314,7 +325,7 @@ class RoutineOperations:
         return edited
 
     async def _edit_context(self, current: Routine, request: EditRoutine, name: str, message: str,
-                            schedule: RoutineSchedule | StoredSchedule, previous_fallback: str, regenerate: bool) -> str | None:
+                            schedule: RoutineSchedule, previous_fallback: str, regenerate: bool) -> str | None:
         schedule_text = describe_schedule(schedule)
         if request.context is not None:
             return request.context
@@ -379,6 +390,6 @@ class RoutineOperations:
         return runs
 
     def source_room_summary(self, channel: str) -> list[RoutineSummary]:
-        return [RoutineSummary(row.id, row.name, row.status, row.schedule, row.timezone,
+        return [RoutineSummary(row.id, row.name, row.status, row.schedule_fields, row.timezone,
                                row.next_fires_at, row.last_fired_at)
                 for row in self.routines.for_source_room(channel)]

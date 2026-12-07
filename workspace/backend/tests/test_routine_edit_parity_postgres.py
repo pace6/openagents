@@ -1,6 +1,7 @@
 """Concurrent Routine edits and cancellations through the production routes."""
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from threading import Event
 from types import SimpleNamespace
 
@@ -76,8 +77,16 @@ def test_daily_minute_edit_racing_interval_edit_preserves_the_stored_mixed_sched
             interval = saved(edit(client, workspace, routine_id, interval_minutes=15))
             assert (interval["schedule_interval_minutes"], interval["schedule_minute"]) == (15, None)
         finally:
+            before_daily = datetime.now(timezone.utc)
             release.set()
         answer = saved(changed.result(timeout=10))
+        after_daily = datetime.now(timezone.utc)
+
+    def following_0930(at):
+        today = at.replace(hour=9, minute=30, second=0, microsecond=0)
+        return today if today > at else today + timedelta(days=1)
+
+    assert datetime.fromisoformat(answer["next_fires_at"]) in {following_0930(before_daily), following_0930(after_daily)}
 
     with Session(pg) as reader:
         row = reader.get(RoutineRecord, routine_id)
@@ -94,6 +103,16 @@ def test_daily_minute_edit_racing_interval_edit_preserves_the_stored_mixed_sched
             projected["scheduleIntervalMinutes"]) == (None, 30, None, 15)
     assert saved(client.get(route(workspace, f"routines/{routine_id}/runs"), headers=machine(workspace))) == {"runs": []}
     assert saved(client.post(route(workspace, f"routines/{routine_id}/run"), headers=machine(workspace))) == {"status": "queued"}
+
+    assert saved(edit(client, workspace, routine_id, status="paused"))["status"] == "paused"
+    before_resume = datetime.now(timezone.utc)
+    resumed = saved(edit(client, workspace, routine_id, status="active"))
+    after_resume = datetime.now(timezone.utc)
+    next_interval = datetime.fromisoformat(resumed["next_fires_at"])
+    assert before_resume + timedelta(minutes=15) <= next_interval <= after_resume + timedelta(minutes=15)
+    assert tuple(resumed[key] for key in fields) == (None, 30, None, 15)
+    with Session(pg) as reader:
+        assert reader.get(RoutineRecord, routine_id).next_fires_at == next_interval
 
     unchanged = saved(edit(client, workspace, routine_id, interval_minutes=15))
     assert unchanged["schedule_minute"] == 30
