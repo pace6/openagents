@@ -601,6 +601,23 @@ def test_routine_scheduler_post_history_and_targeted_poll(client, db, workspace,
     assert [row.id for row in committed_messages(db, workspace, "system:routine")] == [fired.id]
 
 
+def test_http_run_now_is_claimed_by_the_real_tick_and_delivered_to_the_agent_inbox(client, db, workspace, delivery):
+    db.add(Node(workspace_id=workspace["id"], node_key="run-now-device", token="run-now-token"))
+    db.commit()
+    routine = saved(new_routine(client, workspace))
+    assert saved(client.post(route(workspace, f"routines/{routine['id']}/run"), headers=machine(workspace))) == {
+        "status": "queued",
+    }
+    assert poll_agent(client, workspace, "agent-alpha", "run-now-token") == []
+
+    run_due_pass()
+
+    fire, = poll_agent(client, workspace, "agent-alpha", "run-now-token")
+    assert (fire["source"], fire["target"], fire["payload"]["routine_id"]) == (
+        "system:routine", "channel/routines:agent-alpha", routine["id"],
+    )
+
+
 def test_scheduler_observes_hosted_delivery_only_for_the_silent_watch(client, db, workspace, delivery,
                                                                    drain_workspace_executors):
     for name in ("origin", "work"):

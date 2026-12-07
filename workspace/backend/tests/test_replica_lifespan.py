@@ -26,7 +26,7 @@ def test_replica_lifespan(monkeypatch, enabled):
         finally:
             cancelled.append(name)
 
-    monkeypatch.setattr(main, '_timer_loop', lambda: job('timer'))
+    monkeypatch.setattr(main.jobs, 'run_scheduler', lambda maintenance, onboarding: job('timer'))
     monkeypatch.setattr(maintenance, 'sweep_browser_tabs', lambda: job('browser'))
     manager = MagicMock(shutdown=AsyncMock())
     monkeypatch.setattr(browser.BrowserManager, 'get', lambda: manager)

@@ -2,7 +2,7 @@
 """The scheduler must survive a database that stores datetimes without a zone.
 
 SQLite has no timestamptz, so a dev database used to hand back naive values
-while `_fire_due` compared them against an aware `datetime.now(timezone.utc)`.
+while the scheduler compared them against an aware `datetime.now(timezone.utc)`.
 The routines' atomic claim raised TypeError every cycle and the timer loop
 swallowed it, so no routine ever fired locally. (Timers survived — they fire
 earlier in the same pass and set status on the loaded row instead of running a
@@ -46,10 +46,10 @@ def _due_routine(db, workspace, minutes_overdue=1):
 def _run_fire_due(monkeypatch, session_factory):
     """Run the scheduler's firing pass against the test database."""
     import app.database as database
-    from app.main import _fire_due
+    from app.boundary.jobs import run_due_pass
 
     monkeypatch.setattr(database, "SessionLocal", session_factory)
-    asyncio.run(_fire_due())
+    asyncio.run(run_due_pass())
 
 
 class TestStoredDatetimesKeepTheirZone:

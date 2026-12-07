@@ -162,8 +162,8 @@ def test_losing_first_routine_claim_commits_the_carried_timer(client, db, pg, wo
 
 
 @pytest.mark.parametrize("expiry", ["none", "quiet", "silent", "refused", "failed-flush"])
-def test_timer_commits_with_watch_expiry_or_at_the_end_and_rolls_back_with_a_rejected_wake(
-    client, db, pg, workspace, delivery, expiry,
+def test_timer_commits_with_watch_expiry_or_at_the_end_even_if_the_wake_rolls_back(
+    client, db, pg, workspace, delivery, expiry, caplog,
 ):
     room(db, workspace, "origin")
     room(db, workspace, "work")
@@ -208,11 +208,8 @@ def test_timer_commits_with_watch_expiry_or_at_the_end_and_rolls_back_with_a_rej
     try:
         if expiry == "failed-flush":
             with reject_write(pg, "events", "INSERT", "NEW.source = 'system:watch'"):
-                try:
+                with pytest.raises(PendingRollbackError):
                     run_due_pass()
-                except PendingRollbackError:
-                    # The v79 trigger's exception is pinned in its own test.
-                    pass
         else:
             run_due_pass()
     finally:
@@ -221,8 +218,8 @@ def test_timer_commits_with_watch_expiry_or_at_the_end_and_rolls_back_with_a_rej
         "none": ("fired", None, only_timer),
         "quiet": ("fired", "expired", only_timer),
         "silent": ("fired", "expired", both),
-        "refused": before,
-        "failed-flush": before,
+        "refused": ("fired", "active", only_timer),
+        "failed-flush": ("fired", "active", only_timer),
     }[expiry]
     assert state() == expected
     assert snapshots == ([before, expected] if expected != before else [before])
@@ -230,6 +227,12 @@ def test_timer_commits_with_watch_expiry_or_at_the_end_and_rolls_back_with_a_rej
         # Approval expiry commits its own session while the timer is pending.
         # The final due-pass commit makes the timer and its post visible.
         assert commits == [before, expected]
+    elif expiry in ("refused", "failed-flush"):
+        assert any(data.get("m") == ["system:timer"] for _, data in delivery.events)
+        assert not any("system:watch" in (data.get("m") or []) for _, data in delivery.events)
+        expected_log = ("watches: wake-up rejected: rejected by guard" if expiry == "refused"
+                        else "Watch expiry failed")
+        assert any(record.getMessage() == expected_log for record in caplog.records)
 
 
 def test_v79_due_trigger_logs_and_raises_after_a_watch_insert_fails(client, db, pg, workspace, delivery, caplog):

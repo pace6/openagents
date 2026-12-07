@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
 """Smoke + behaviour tests for the refactored background timer loop.
 
-`_timer_loop` was split (commit on branch fix/timer-loop-pool-exhaustion)
-into `_fire_due` (every cycle, short-lived session) and `_run_maintenance`
+The scheduler has `run_due_pass` (every cycle, short-lived session) and `_run_maintenance`
 (every ~5 min, off the event loop via asyncio.to_thread). These tests run
 both functions against an isolated SQLite DB to guard against import/session
 regressions and verify the auto-archive sweep still works.
@@ -45,7 +44,7 @@ def session_factory(monkeypatch):
 
     Base.metadata.create_all(bind=eng)
     sl = sessionmaker(autocommit=False, autoflush=False, bind=eng)
-    # _run_maintenance/_fire_due do `from app.database import SessionLocal`
+    # Maintenance and the due pass load SessionLocal when they run.
     # at call time, which reads this attribute — so patching it is enough.
     monkeypatch.setattr(database, "SessionLocal", sl)
     yield sl
@@ -59,7 +58,7 @@ def test_run_maintenance_empty_db_ok(session_factory):
 
 def test_fire_due_empty_db_ok(session_factory):
     # No due timers/routines: runs the SELECTs, commits, closes — no pipeline.
-    asyncio.run(main._fire_due())
+    asyncio.run(main.jobs.run_due_pass())
 
 
 def test_run_maintenance_archives_stale_thread(session_factory):

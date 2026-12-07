@@ -8,16 +8,23 @@ from fastapi import HTTPException
 
 from app.access import verify_workspace_access
 from app.business.routines import CancelRoutine, PersonalRoutineAgent, Routine, RoutineCaller, RoutinePort
+from app.business.scheduling import Timer, TimerPort
 from app.response import json_response
 from app.services.workspace_directory import resolve_workspace
 
 
 _operations: RoutinePort
+_timers: TimerPort
 
 
 def bind_routines(operations: RoutinePort, open_scope):
     global _operations, _open_scope
     _operations, _open_scope = operations, open_scope
+
+
+def bind_timers(timers: TimerPort) -> None:
+    global _timers
+    _timers = timers
 
 
 def _caller(workspace, token, authorization) -> RoutineCaller:
@@ -42,6 +49,22 @@ def cancel_routine_request(db, routine_id, token, authorization) -> None:
         _operations.control_routine(caller, CancelRoutine(routine))
 
 
+@contextmanager
+def timer_request(db, network, token, authorization):
+    caller = _caller(resolve_workspace(db, network), token, authorization)
+    with _open_scope(db, caller.workspace):
+        yield _timers, caller
+
+
+def cancel_timer_request(db, timer_id, token, authorization) -> None:
+    with _open_scope(db, None) as scope:
+        target = _timers.timer_for_cancel(timer_id)
+        workspace = scope.workspace(target.workspace)
+    caller = _caller(workspace, token, authorization)
+    with _open_scope(db, caller.workspace):
+        _timers.cancel_timer(caller, target)
+
+
 def routine_refusal(exc):
     if isinstance(exc, PersonalRoutineAgent):
         raise HTTPException(exc.status, str(exc)) from exc
@@ -62,6 +85,14 @@ def routine_payload(routine: Routine) -> dict:
         "last_fired_at": _iso(routine.last_fired_at), "status": routine.status, "created_by": routine.created_by,
         "channel_name": routine.channel_name, "thread_id": routine.thread_id,
         "source_channel_name": routine.source_channel_name, "created_at": _iso(routine.created_at),
+    }
+
+
+def timer_payload(timer: Timer) -> dict:
+    return {
+        "id": timer.id, "message": timer.message, "delay_seconds": timer.delay, "fires_at": _iso(timer.fires_at),
+        "status": timer.status, "created_by": timer.creator, "channel_name": timer.channel, "thread_id": timer.thread_id,
+        "created_at": _iso(timer.created_at),
     }
 
 

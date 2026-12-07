@@ -72,7 +72,6 @@ MESSAGE_STAGING_OWNERS = {
     "app.services.workflow": "Workflow",
     "app.services.integrations": "Service integrations",
     "app.services.virtual_replies": "DM assistant notes",
-    "app.main": "Routine (timer and routine loop)",
 }
 LEGACY_STARTUP_BRIDGES = {
     ("app.services.message_staging", "stage_message",

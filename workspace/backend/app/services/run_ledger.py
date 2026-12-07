@@ -10,7 +10,7 @@ dropping requests, so this was the one thing a deploy still lost.
 
 So a run is written down while it is followed: its trigger, the run id, and
 a heartbeat the follower moves every HEARTBEAT seconds. The timer loop
-(main._timer_loop) claims runs whose heartbeat has gone stale (their
+(`app.boundary.jobs.run_scheduler`) claims runs whose heartbeat has gone stale (their
 follower is gone), polls each to its end on the bot's side, and posts the
 answer as the first follower would have, once. A run the bot's side no
 longer knows, or one past the run timeout, gets a short line in the room

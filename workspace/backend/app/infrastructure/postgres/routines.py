@@ -2,15 +2,16 @@
 
 from contextlib import contextmanager
 
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
 from sqlalchemy.orm.attributes import flag_dirty, flag_modified
 
 from app.business.routine_schedule import StoredSchedule
-from app.business.routines import Routine, RoutineFire, RoutineReply, SourceRoom
+from app.business.routines import QueueHistory, Routine, RoutineFire, RoutineReply, SourceRoom, TimedReply
 from app.infrastructure.postgres.conversations import _scope_state, open_read_scope
 from app.models import Channel, RoutineRecord, Workspace, WorkspaceMember
 from app.services.event_store import (
-    BetweenTimes, EventMatch, ExactTarget, Latest, Order, Projection, RoutineFire as FireRelation, Since, WorkspaceEvents,
+    BetweenTimes, Channel as EventChannel, ChatKind, EventMatch, EventStore, ExactTarget, Latest, Order, POSTED,
+    Projection, RoutineFire as FireRelation, Service, Since, WorkspaceEvents,
 )
 from app.services.personal_assistant import is_yumi
 
@@ -127,6 +128,45 @@ class PostgresRoutines:
             result.append(RoutineFire(fire.id, fire.timestamp, fire.target.removeprefix("channel/"), next_fire,
                                       [RoutineReply.from_message(reply.payload, reply.metadata_) for reply in replies]))
         return result
+
+    def due(self, now):
+        db = _store().db
+        return [_routine(row) for row in db.scalars(select(RoutineRecord).where(
+            RoutineRecord.status == "active", RoutineRecord.next_fires_at <= now,
+        ).limit(50))]
+
+    def claim_due(self, routine_id, now, next_fire):
+        result = _store().db.execute(update(RoutineRecord).where(
+            RoutineRecord.id == routine_id, RoutineRecord.status == "active", RoutineRecord.next_fires_at <= now,
+        ).values(next_fires_at=next_fire).execution_options(synchronize_session=False))
+        return result.rowcount != 0
+
+    def latest_fire(self, workspace, room):
+        store = EventStore(_store().db, workspace, Service())
+        fire = next(iter(store.read_messages(EventChannel(room), Latest(1, Order.NEWEST_BY_TIME),
+                                             EventMatch(source="system:routine"))), None)
+        return int(fire.timestamp or 0) if fire is not None else None
+
+    def answered(self, workspace, room, agent, after):
+        store = EventStore(_store().db, workspace, Service())
+        return store.read_events(EventChannel(room), Since(after, inclusive=False),
+                                 EventMatch(type=POSTED, source=f"openagents:{agent}", chat=ChatKind.EXACT),
+                                 Projection.EXISTS)
+
+    def recent_runs(self, workspace, room, agent):
+        store = EventStore(_store().db, workspace, Service())
+        target = ExactTarget(f"channel/{room}")
+        fires = tuple(store.read_events(target, Latest(8, Order.NEWEST_BY_TIME),
+                                        EventMatch(type=POSTED, source="system:routine"), Projection.TIMESTAMP))
+        if not fires:
+            return QueueHistory((), ())
+        replies = store.read_messages(target, Since(fires[-1], order=Order.OLDEST_BY_TIME, inclusive=False),
+                                      EventMatch(source=f"openagents:{agent}"))
+        return QueueHistory(fires, tuple(TimedReply(row.timestamp, RoutineReply.from_message(row.payload, row.metadata_))
+                                         for row in replies))
+
+    def stamp_fire(self, routine_id, when):
+        _store().db.execute(update(RoutineRecord).where(RoutineRecord.id == routine_id).values(last_fired_at=when))
 
 
 class PostgresRoutineAccess:

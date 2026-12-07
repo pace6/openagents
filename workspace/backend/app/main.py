@@ -20,8 +20,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import OperationalError, SQLAlchemyError, TimeoutError as PoolTimeoutError
 
 from app.config import config
-from app.business.routine_schedule import compute_next_fires_at
-from app.services.routine_backoff import ROUTINE_STUCK_MS
+from app.boundary import jobs
 # Registers the commit hooks that invalidate cached permission results; it must
 # load before any request can write permission rows.
 import app.services.permission_cache  # noqa: E402,F401
@@ -50,12 +49,6 @@ class _StreamShutdownFilter(logging.Filter):
 
 logging.getLogger("uvicorn.error").addFilter(_StreamShutdownFilter())
 
-
-# Background timer-loop cadence. Time-sensitive firing (timers/routines)
-# runs every cycle; the heavy maintenance scans run far less often so they
-# never hold a pooled DB connection — or block the event loop — every 10s.
-TIMER_LOOP_INTERVAL_SECONDS = 10
-MAINTENANCE_EVERY_N_CYCLES = 30  # ~5 minutes
 
 
 def _run_maintenance():
@@ -146,286 +139,6 @@ def _run_onboarding_reminders():
         db.close()
 
 
-async def _fire_due():
-    # Like send_event, message staging is async-shaped but performs synchronous
-    # DB work. Give it a private thread/loop so pool waits cannot stop response
-    # cleanup (which is what returns other requests' connections to the pool).
-    await asyncio.to_thread(_fire_due_blocking)
-
-
-def _fire_due_blocking():
-    asyncio.run(_fire_due_in_thread())
-
-
-async def _fire_due_in_thread():
-    """Fire due timers and routines.
-
-    Runs every loop cycle. Opens one short-lived session that is committed
-    and closed within the cycle, so it never holds a pooled connection across
-    the sleep interval. The coroutine runs on a private worker-thread loop,
-    including when no timer is due: even checking out a connection can block.
-    """
-    from sqlalchemy import select, update
-    from app.database import SessionLocal
-    from app.models import RoutineRecord, TimerRecord, Workspace
-    from app.services.message_staging import stage_message
-    from app.services.routine_backoff import backoff_wait_ms, consecutive_failed_runs
-    from openagents.core.onm_events import Event
-
-    db = SessionLocal()
-    try:
-        now = datetime.now(timezone.utc)
-
-        # ── Fire due timers ──
-        due = db.execute(
-            select(TimerRecord).where(
-                TimerRecord.status == "active",
-                TimerRecord.fires_at <= now,
-            ).limit(50)
-        ).scalars().all()
-
-        for timer in due:
-            timer.status = "fired"
-            workspace = db.execute(
-                select(Workspace).where(Workspace.id == timer.workspace_id)
-            ).scalar_one_or_none()
-            if not workspace:
-                continue
-            agent_name = timer.created_by.replace("openagents:", "")
-            event = Event(
-                type="workspace.message.posted",
-                source="system:timer",
-                target=f"channel/{timer.channel_name}",
-                payload={
-                    "content": f"⏰ Timer fired (set by @{agent_name}): {timer.message}",
-                    "message_type": "chat",
-                },
-                metadata={"target_agents": [agent_name]},
-            )
-            try:
-                await stage_message(event, workspace, db, token=workspace.password_hash)
-            except Exception:
-                logger.exception("Timer fire failed for %s", timer.id)
-
-        # ── Fire due routines ──
-        due_routines = db.execute(
-            select(RoutineRecord).where(
-                RoutineRecord.status == "active",
-                RoutineRecord.next_fires_at <= now,
-            ).limit(50)
-        ).scalars().all()
-
-        # Materialize fields now — the per-routine commit below would otherwise
-        # expire these ORM rows and force a re-query on every iteration.
-        pending_routines = [
-            {
-                "id": r.id,
-                "channel_name": r.channel_name,
-                "name": r.name,
-                "message": r.message,
-                "context": r.context,
-                "source_channel": r.source_channel_name,
-                "created_by": r.created_by,
-                "workspace_id": r.workspace_id,
-                "next_fire": compute_next_fires_at(
-                    r.schedule_hour,
-                    r.schedule_minute,
-                    r.schedule_days,
-                    r.schedule_interval_minutes,
-                ),
-            }
-            for r in due_routines
-        ]
-
-        now_ms = int(now.timestamp() * 1000)
-        for rt in pending_routines:
-            routine_id = rt["id"]
-            channel_name = rt["channel_name"]
-            r_name = rt["name"]
-            r_message = rt["message"]
-            r_context = rt["context"]
-            created_by = rt["created_by"]
-            workspace_id = rt["workspace_id"]
-            next_fire = rt["next_fire"]
-
-            # ── Atomically claim this tick so only one replica fires it ──
-            #
-            # The backend runs multiple replicas, each with its own scheduler
-            # loop. Without a claim, every replica sees the same due routine
-            # (next_fires_at <= now) and fires it, double-posting the routine
-            # context into the channel. This conditional UPDATE advances
-            # next_fires_at only while the row is still due, so under Postgres
-            # READ COMMITTED exactly one replica's UPDATE matches a row — the
-            # losers block on the row lock, then re-check the predicate after
-            # the winner commits, see a future time, and match nothing. We fire
-            # only if we claimed a row; committing straight away releases the
-            # lock so a losing replica isn't stalled for the whole cycle.
-            #
-            # synchronize_session=False: the default re-evaluates this WHERE in
-            # Python against the rows loaded above, which is wasted work (the
-            # commit below expires them anyway) and makes the claim depend on
-            # how the driver hands datetimes back — on a database that returns
-            # them naive, `next_fires_at <= now` raised TypeError and no
-            # routine ever fired.
-            claimed = db.execute(
-                update(RoutineRecord)
-                .where(
-                    RoutineRecord.id == routine_id,
-                    RoutineRecord.status == "active",
-                    RoutineRecord.next_fires_at <= now,
-                )
-                .values(next_fires_at=next_fire)
-                .execution_options(synchronize_session=False)
-            )
-            db.commit()
-            if claimed.rowcount == 0:
-                continue  # another replica already claimed this tick
-
-            workspace = db.execute(
-                select(Workspace).where(Workspace.id == workspace_id)
-            ).scalar_one_or_none()
-            if not workspace:
-                continue
-            agent_name = created_by.replace("openagents:", "")
-
-            # Skip if the previous run of this routine is still in progress.
-            #
-            # A routine fires into the agent's dedicated routine channel and the
-            # agent works the task as a single turn, ending with a final `chat`
-            # answer. Firing again before that answer lands makes the adapter
-            # queue the new fire behind the running one, and on a short interval
-            # a long-running task snowballs into a backlog of duplicate runs.
-            #
-            # So: find the most recent fire in this channel and, if the agent
-            # hasn't posted a `chat` reply since, skip this tick — the claim
-            # above already advanced the schedule, so the next due tick
-            # re-checks. A run that produces no answer within ROUTINE_STUCK_MS
-            # (crashed adapter, etc.) is allowed to re-fire so it can recover.
-            store = EventStore(db, workspace.id, Service())
-            room = EventChannel(channel_name)
-            last_fire = next(iter(store.read_messages(room, Latest(1, Order.NEWEST_BY_TIME), EventMatch(source="system:routine"))), None)
-            if last_fire is not None:
-                answered = store.read_events(
-                    room, Since(last_fire.timestamp, inclusive=False),
-                    EventMatch(type=POSTED, source=f"openagents:{agent_name}", chat=ChatKind.EXACT), Projection.EXISTS,
-                )
-                run_age_ms = now_ms - int(last_fire.timestamp or 0)
-                if not answered and run_age_ms < ROUTINE_STUCK_MS:
-                    # Previous run still working — skip (schedule already advanced).
-                    continue
-
-                # The agent keeps failing (usage limit, broken CLI): fire less
-                # often until a run succeeds, instead of posting the same
-                # error on every tick. See services/routine_backoff.py.
-                failures, last_fire_ms = consecutive_failed_runs(
-                    db, workspace.id, channel_name, agent_name,
-                )
-                wait_ms = backoff_wait_ms(failures)
-                if wait_ms and last_fire_ms and now_ms - last_fire_ms < wait_ms:
-                    logger.info(
-                        "Routine %s backing off: %d failed runs in a row, next try in %ds",
-                        routine_id, failures, (wait_ms - (now_ms - last_fire_ms)) // 1000,
-                    )
-                    continue
-
-            try:
-                content = f"Routine \"{r_name}\" fired: {r_message}"
-                if r_context:
-                    content = f"**Routine Context for \"{r_name}\"**\n\n{r_context}\n\n---\n\n{content}"
-
-                if rt["source_channel"]:
-                    content += (
-                        f"\n\nSource conversation: {rt['source_channel']}. "
-                        "Read recent messages there with workspace_get_history (or the workspace history API) "
-                        "before starting, and incorporate relevant team corrections to this task. "
-                        "Save agreed corrections with workspace_update_routine so future runs retain them. "
-                        "Keep ordinary check results in this background run. "
-                        "If a meaningful result, approval, or login is needed, send one concise "
-                        "message to the source conversation using workspace messaging. "
-                        "Use workspace_list_routines and workspace_update_routine when the team changes the instructions."
-                    )
-                fire_event = Event(
-                    type="workspace.message.posted",
-                    source="system:routine",
-                    target=f"channel/{channel_name}",
-                    payload={
-                        "content": content,
-                        "message_type": "chat",
-                        "routine_id": routine_id,
-                        "routine_agent": agent_name,
-                        "source_channel": rt["source_channel"],
-                    },
-                    metadata={"target_agents": [agent_name]},
-                )
-                await stage_message(fire_event, workspace, db, token=workspace.password_hash)
-            except Exception:
-                logger.exception("Routine fire failed for %s", routine_id)
-
-            # Record the actual fire time (schedule already advanced by the claim).
-            db.execute(
-                update(RoutineRecord)
-                .where(RoutineRecord.id == routine_id)
-                .values(last_fired_at=now)
-            )
-            db.commit()
-
-        # ── Expire due agent watches (one final wake-up for silent ones) ──
-        try:
-            from app.boundary.watches import expire_due_watches
-            await expire_due_watches(db, now)
-        except Exception:
-            logger.exception("Watch expiry failed")
-
-        # ── Expire approval requests nobody decided; tell their agents ──
-        try:
-            from app.services.approvals import expire_and_tell
-            await asyncio.to_thread(expire_and_tell)
-        except Exception:
-            logger.exception("Approval expiry failed")
-
-        db.commit()
-    finally:
-        db.close()
-
-
-async def _timer_loop():
-    """Background loop: fire due timers/routines each cycle; run heavy
-    maintenance (expiry/archival) every few minutes.
-
-    Previously this did all of the above in one session held open for the
-    whole run, every 10s — including unindexed table scans that grew with the
-    data. On the event loop that froze the worker (even /health) and starved
-    the 24-slot DB pool. Now the firing path uses a short-lived session and
-    the heavy scans run off-loop via ``asyncio.to_thread``, far less often.
-    """
-    from app.boundary.browser_maintenance import sweep_browser_tabs
-
-    cycle = 0
-    browser_sweep_task = None
-    while True:
-        try:
-            await _fire_due()
-            cycle += 1
-            if cycle % 3 == 0:
-                # Bot runs whose follower stopped (a deploy): pick them up (services/run_ledger.py).
-                from app.services import run_ledger
-                from app.services.cloud_agent import _cloud_executor
-                for claimed in await asyncio.to_thread(run_ledger.claim_stale):
-                    _cloud_executor.submit(run_ledger.resume_in_worker, claimed)
-            if cycle % MAINTENANCE_EVERY_N_CYCLES == 0:
-                await asyncio.to_thread(_run_maintenance)
-                await asyncio.to_thread(_run_onboarding_reminders)
-                # Browser sweep is async (BF HTTP calls) and self-contained;
-                # run it as its own task so slow BF responses never delay
-                # timer firing. Overlap guard: skip if the last one is
-                # still running.
-                if browser_sweep_task is None or browser_sweep_task.done():
-                    browser_sweep_task = asyncio.create_task(sweep_browser_tabs())
-        except Exception:
-            logger.exception("Timer loop error")
-        await asyncio.sleep(TIMER_LOOP_INTERVAL_SECONDS)
-
-
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("LIFESPAN: starting")
@@ -481,7 +194,7 @@ async def lifespan(app: FastAPI):
     # schedulers. At least one deployment must retain background jobs.
     if os.environ.get("BACKGROUND_JOBS_ENABLED", "true").strip().lower() in ("1", "true", "yes"):
         logger.info("LIFESPAN: creating background tasks")
-        background_tasks.append(asyncio.create_task(_timer_loop()))
+        background_tasks.append(asyncio.create_task(jobs.run_scheduler(_run_maintenance, _run_onboarding_reminders)))
         from app.boundary.browser_maintenance import sweep_browser_tabs
         background_tasks.append(asyncio.create_task(sweep_browser_tabs()))
     else:
@@ -653,18 +366,6 @@ class AgentIdentityMiddleware:
 app.add_middleware(AgentIdentityMiddleware)
 
 from app.request_auth import RequestAuthMiddleware
-from app.services.event_store import (
-    Channel as EventChannel,
-    ChatKind,
-    EventMatch,
-    EventStore,
-    Latest,
-    Order,
-    POSTED,
-    Projection,
-    Service,
-    Since,
-)
 
 app.add_middleware(RequestAuthMiddleware)
 

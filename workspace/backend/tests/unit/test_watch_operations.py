@@ -94,6 +94,10 @@ class MemoryWatchPorts:
             self.rollback()
             raise
 
+    @contextmanager
+    def expiry(self):
+        yield
+
     def commit(self):
         self.persisted = dict(self.rows)
         self.messages.extend(self.pending)

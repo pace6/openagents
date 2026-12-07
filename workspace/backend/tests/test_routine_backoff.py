@@ -13,11 +13,13 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import select
 
 from app.models import Channel, EventRecord, RoutineRecord
-from app.services.routine_backoff import (
+from app.business.scheduling import (
     BACKOFF_MAX_MS,
     backoff_wait_ms,
     consecutive_failed_runs,
 )
+from app.infrastructure.postgres.conversations import open_read_scope
+from app.infrastructure.postgres.routines import PostgresRoutines
 
 CHANNEL = "routines:agent-alpha"
 MIN = 60 * 1000
@@ -74,11 +76,17 @@ def _fires(db):
 
 def _run_fire_due(monkeypatch):
     import app.database as database
-    from app.main import _fire_due
+    from app.boundary.jobs import run_due_pass
     from tests.conftest import TestingSessionLocal
 
     monkeypatch.setattr(database, "SessionLocal", TestingSessionLocal)
-    asyncio.run(_fire_due())
+    asyncio.run(run_due_pass())
+
+
+def _queue_failures(db, workspace):
+    with open_read_scope(db, workspace["id"]):
+        history = PostgresRoutines().recent_runs(workspace["id"], CHANNEL, "agent-alpha")
+    return consecutive_failed_runs(history)
 
 
 class TestBackoffWait:
@@ -95,12 +103,12 @@ class TestBackoffWait:
 class TestConsecutiveFailedRuns:
     def test_counts_back_to_the_last_good_run(self, workspace, db):
         _runs(db, workspace, ["failed", "ok", "failed", "failed", "failed"])
-        failures, _ = consecutive_failed_runs(db, workspace["id"], CHANNEL, "agent-alpha")
+        failures, _ = _queue_failures(db, workspace)
         assert failures == 3
 
     def test_an_unanswered_run_is_not_a_failure(self, workspace, db):
         _runs(db, workspace, ["failed", "failed", None])
-        failures, _ = consecutive_failed_runs(db, workspace["id"], CHANNEL, "agent-alpha")
+        failures, _ = _queue_failures(db, workspace)
         assert failures == 0
 
     def test_an_error_beside_a_real_answer_is_a_success(self, workspace, db):
@@ -108,7 +116,7 @@ class TestConsecutiveFailedRuns:
         now = int(time.time() * 1000)
         _event(db, workspace, "openagents:agent-alpha", now - 5 * MIN)  # plain chat answer
         db.commit()
-        failures, _ = consecutive_failed_runs(db, workspace["id"], CHANNEL, "agent-alpha")
+        failures, _ = _queue_failures(db, workspace)
         assert failures == 0
 
 

@@ -10,6 +10,7 @@ from sqlalchemy.exc import OperationalError, TimeoutError as PoolTimeoutError
 from sqlalchemy.pool import QueuePool
 
 from app import database, main
+from app.boundary.jobs import run_due_pass
 from app.database import get_db
 from app.models import CloudAgentConfig, ModelAccess
 from app.services import model_probe
@@ -108,13 +109,16 @@ def test_timer_pool_wait_does_not_block_event_loop(monkeypatch):
     waiting = threading.Event()
     class EmptySession:
         connection = None
+        def __enter__(self): return self
+        def __exit__(self, *args): self.close()
         def execute(self, *args, **kwargs):
             waiting.set()
             if self.connection is None:
                 self.connection = pool.connect()
             return self
-        def scalars(self): return self
+        def scalars(self, *args): return self.execute(*args)
         def all(self): return []
+        def __iter__(self): return iter(())
         def commit(self): pass
         def close(self):
             if self.connection is not None: self.connection.close()
@@ -122,7 +126,7 @@ def test_timer_pool_wait_does_not_block_event_loop(monkeypatch):
 
     async def exercise():
         held = pool.connect()
-        pending = asyncio.create_task(main._fire_due())
+        pending = asyncio.create_task(run_due_pass())
         try:
             while not waiting.is_set():
                 await asyncio.sleep(0.001)

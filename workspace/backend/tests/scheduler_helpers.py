@@ -9,14 +9,14 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app import main
+from app.boundary.jobs import run_due_pass as run_scheduler_pass
 from app.models import Channel, EventRecord
 from app.services import agent_stream, cloud_agent
 from tests.characterization_helpers import machine, saved
 
 
 def run_due_pass():
-    asyncio.run(main._fire_due())
+    asyncio.run(run_scheduler_pass())
 
 
 def route(workspace, path):

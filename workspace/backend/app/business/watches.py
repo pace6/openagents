@@ -170,6 +170,7 @@ class SavedWake:
 
 class WatchWork(Protocol):
     def begin(self) -> AbstractContextManager[None]: ...
+    def expiry(self) -> AbstractContextManager[None]: ...
     def commit(self) -> None: ...
     def rollback(self) -> None: ...
 
@@ -363,6 +364,10 @@ class WatchOperations:
         return self.watches.expired(now, limit)
 
     async def expire_watch(self, watch_id: str) -> None:
+        with self.work.expiry():
+            await self._expire(watch_id)
+
+    async def _expire(self, watch_id: str) -> None:
         watch = self.watches.get(watch_id)
         self.watches.set_status(watch_id, "expired")
         entry = watch.enrollment
@@ -378,8 +383,8 @@ class WatchOperations:
         try:
             await self._emit(entry.workspace, entry.watcher, entry.origin, text, meta, 1, wait=False)
         except Exception:
-            # The due pass shares this session until push 4. A failed flush
-            # can prevent reading the expiry's identity and leave rollback to the pass.
+            # A failed flush can prevent rereading the expiry in this transaction.
+            # The expiry scope then restores any carried timer transaction.
             stored = self.watches.get(watch_id)
             logger.exception("watches: expiry wake-up failed for %s", stored.id if stored else watch_id)
             self.work.rollback()

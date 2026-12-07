@@ -2,12 +2,13 @@
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import copy, deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import cast
 
 from sqlalchemy import or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, SessionTransaction
 
 from app.access import verify_workspace_access
 from app.business.room_messages import RoomAddress, RoomMessageStaging, RoomPostMessage
@@ -29,14 +30,17 @@ class WatchScope:
     viewer: Principal | None = None
     rows: dict[str, AgentWatch] = field(default_factory=dict)
     workspaces: dict[str, Workspace] = field(default_factory=dict)
+    protect_timer_writes: bool = False
+    expiry_savepoint: SessionTransaction | None = None
+    carried_effects: dict = field(default_factory=dict)
 
 
 _scope: ContextVar[WatchScope] = ContextVar("watch_scope")
 
 
 @contextmanager
-def open_watch_scope(db: Session):
-    scope = WatchScope(db)
+def open_watch_scope(db: Session, *, protect_timer_writes: bool = False):
+    scope = WatchScope(db, protect_timer_writes=protect_timer_writes)
     token = _scope.set(scope)
     try:
         yield scope
@@ -159,11 +163,54 @@ class PostgresWatches:
             db.rollback()
             raise
 
+    @contextmanager
+    def expiry(self):
+        scope = _scope.get()
+        if not scope.protect_timer_writes:
+            yield
+            return
+        db = scope.db
+        scope.expiry_savepoint = db.begin_nested()
+        # The SAVEPOINT starts after the timer flush. Keep those commit hints
+        # and callbacks if the nested Watch flush adds effects and then fails.
+        scope.carried_effects = {
+            key: deepcopy(db.info.get(key)) if key in ("agent_wakes", "ui_wakes") else copy(db.info.get(key))
+            for key in ("agent_wakes", "ui_wakes", "conversation_caller_effects", "permission_scopes", "message_notices")
+        }
+        try:
+            yield
+        except Exception:
+            if scope.expiry_savepoint is not None:
+                try:
+                    if not db.is_active:
+                        # Preserve the failed-transaction exception the tick
+                        # would get at commit, even though we can save its timers.
+                        db.connection()
+                finally:
+                    self.rollback()
+            raise
+
     def commit(self):
-        _scope.get().db.commit()
+        scope = _scope.get()
+        if scope.expiry_savepoint is not None:
+            scope.expiry_savepoint.commit()
+            scope.expiry_savepoint = None
+        scope.db.commit()
+        scope.protect_timer_writes = False
+        scope.carried_effects.clear()
 
     def rollback(self):
-        _scope.get().db.rollback()
+        scope = _scope.get()
+        if scope.expiry_savepoint is None:
+            scope.db.rollback()
+            return
+        scope.expiry_savepoint.rollback()
+        scope.expiry_savepoint = None
+        for key, carried in scope.carried_effects.items():
+            if carried is None:
+                scope.db.info.pop(key, None)
+            else:
+                scope.db.info[key] = carried
 
 
 def _room(db, workspace, name):

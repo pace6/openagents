@@ -50,7 +50,7 @@ def install_sqlite_compat() -> None:
     # holds — so `next_fires_at <= now` compared a naive loaded value with an
     # aware `now` and raised "can't compare offset-naive and offset-aware
     # datetimes" every cycle. (The claim now skips that synchronization too,
-    # see `_fire_due_in_thread` in app/main.py.)
+    # see `run_due_pass` in app/boundary/jobs.py.)
     from datetime import datetime as _datetime, timezone as _timezone
 
     from sqlalchemy.dialects.sqlite.base import DATETIME as SQLiteDATETIME

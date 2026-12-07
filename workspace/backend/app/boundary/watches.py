@@ -45,9 +45,9 @@ def wake_watchers(workspace: str, snapshot: dict) -> None:
     watch_follow_up().wake_watchers(workspace, WatchItem.from_event(snapshot))
 
 
-async def expire_due_watches(db, now: datetime | None = None, limit: int = DEFAULT_EXPIRY_BATCH) -> int:
-    # The due pass owns the session, including any uncommitted timer fires.
-    with _open_scope(db):
+async def expire_due_watches(db, now: datetime | None = None, limit: int = DEFAULT_EXPIRY_BATCH, *,
+                             protect_timer_writes: bool = False) -> int:
+    with _open_scope(db, protect_timer_writes=protect_timer_writes):
         due = _operations.expired_watches(now or datetime.now(timezone.utc), limit)
         for watch_id in due:
             await _operations.expire_watch(watch_id)
