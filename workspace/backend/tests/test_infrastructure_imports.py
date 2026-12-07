@@ -462,8 +462,9 @@ def _object_references(value, *, follow_receiver_globals=False):
         yield vars(value)
     elif isinstance(value, (dict, tuple, list, set, frozenset)):
         if isinstance(value, dict):
-            yield from value.keys()
-            yield from value.values()
+            snapshot = dict.copy(value)
+            yield from snapshot.keys()
+            yield from snapshot.values()
         else:
             yield from value
         if type(value) not in (dict, tuple, list, set, frozenset):
@@ -474,7 +475,7 @@ def _object_references(value, *, follow_receiver_globals=False):
         yield value.__func__
     elif isinstance(value, type):
         if value.__module__.startswith(("app.", "tests.")):
-            yield from (item for name, item in vars(value).items()
+            yield from (item for name, item in vars(value).copy().items()
                         if not name.startswith("__") or isinstance(item, (FunctionType, staticmethod, classmethod)))
             yield from value.__bases__
     elif not isinstance(value, (str, bytes, int, float, complex, type(None))):
@@ -492,9 +493,20 @@ def _stored_references(value):
     yield from (field for _, field in _slot_fields(value))
 
 
+def test_object_references_snapshots_dictionary_before_yielding_children():
+    bindings = {"existing": object()}
+    existing = bindings["existing"]
+    references = _object_references(bindings)
+
+    assert next(references) == "existing"
+    bindings["imported_during_walk"] = object()
+
+    assert list(references) == [existing]
+
+
 def _slot_fields(value):
     for owner in type(value).__mro__:
-        for name, descriptor in vars(owner).items():
+        for name, descriptor in vars(owner).copy().items():
             if isinstance(descriptor, MemberDescriptorType):
                 try:
                     yield name, descriptor.__get__(value)
