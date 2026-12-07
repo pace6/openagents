@@ -41,12 +41,23 @@ def test_double_backtick_code_alone_does_not_wake_the_named_bot(client, workspac
                  '[a]: https://example.test/a "`@agent-beta"\n\n'
                  '[b]: https://example.test/b "example`"',
                  ["__no_response__"], id="cross-reference-definitions"),
+    pytest.param("Please review note`example`@agent-beta", ["__no_response__"], id="joined-prefix"),
+    pytest.param("Please review @agent-beta`example`+ops", ["__no_response__"], id="joined-suffix"),
+    pytest.param("Please see this.\n\n[^@agent-beta]: ~~~\n    example\n    ~~~",
+                 ["agent-beta"], id="footnote-fence-label"),
 ])
 def test_legacy_code_spans_keep_v81_recipients(client, workspace, thread, ann, db, content, targets):
     thread.response_mode = "passive"
     db.commit()
     message = post_room_message(client, workspace, thread, content, headers=ann)
     assert message["metadata"]["target_agents"] == targets
+
+
+def test_tilde_fence_between_html_tags_masks_the_bot_handle(client, workspace, thread, ann, db):
+    thread.response_mode = "passive"
+    db.commit()
+    message = post_room_message(client, workspace, thread, "<div>\n~~~\n@agent-beta\n~~~\n</div>", headers=ann)
+    assert message["metadata"]["target_agents"] == ["__no_response__"]
 
 
 @pytest.mark.parametrize("content", [

@@ -112,7 +112,8 @@ def explicit_agent_targets(
 
 
 def explicit_human_mentions(content, known_agents):
-    return _known_agent_mentions(mask_markdown_code(content), known_agents)
+    text, _ = _mention_texts(content)
+    return _known_agent_mentions(text, known_agents)
 
 
 def _locate_inline_code(state: StateInline, silent: bool) -> bool:
@@ -151,6 +152,8 @@ def _parse_footnote_body(state: StateBlock, start_line: int, end_line: int, sile
     state.md.block.tokenize(body, 0, body.lineMax)
     for token in state.tokens[first_token:]:
         if token.map is not None:
+            if token.map[0] == 0 and token.type in ("fence", "code_block"):
+                token.meta.setdefault("footnote_body_width", len(first_line))
             token.map = [line + start_line for line in token.map]
     state.line = stop
     return True
@@ -161,10 +164,6 @@ _CODE_MARKDOWN.enable("table").enable("strikethrough")
 _CODE_MARKDOWN.inline.ruler.at("backticks", _locate_inline_code)
 _CODE_MARKDOWN.block.ruler.before("reference", "footnote_body", _parse_footnote_body,
                                 {"alt": ["paragraph", "reference"]})
-
-
-def _blank_code(text: str) -> str:
-    return re.sub(r"[^\r\n]+", lambda line: " " * len(line[0]), text)
 
 
 def _table_source(line: str) -> tuple[str, list[int]]:
@@ -215,29 +214,46 @@ def _mask_inline_code(
         offset = end + 1
 
 
-def mask_markdown_code(content: str) -> str:
+def _mention_texts(content: str) -> tuple[str, str]:
+    """Return text for the named matcher and for literal group or denied addresses."""
     if not any(marker in content for marker in ("`", "~~~", "    ", "\t")):
-        return content
+        return content, content
 
-    # Match both kinds of code against the original text. Blanking one first can
-    # remove delimiters the other needs, including across Markdown blocks.
-    raw = content.replace("\r\n", "\n").replace("\r", "\n")
-    source = raw.replace("\x00", "\ufffd").split("\n")
-    legacy_masked = _LEGACY_CODE_SPANS.sub(lambda span: _blank_code(span[0]), content)
-    masked = [list(line) for line in legacy_masked.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    # Keep offsets in the original text while collecting both kinds of code spans.
+    parts = re.split(r"(\r\n?|\n)", content)
+    source = [line.replace("\x00", "\ufffd") for line in parts[::2]]
+    masked = [list(line) for line in parts[::2]]
     table_rows: dict[int, tuple[str, list[int], int]] = {}
-    tokens = _CODE_MARKDOWN.parse(raw)
+    tokens = _CODE_MARKDOWN.parse(content)
     for index, token in enumerate(tokens):
         if token.map is None:
             continue
         start, stop = token.map
         if token.type in ("fence", "code_block"):
+            width = token.meta.get("footnote_body_width", len(source[start]))
+            column = len(source[start]) - width
             for row in range(start, stop):
-                masked[row][:] = " " * len(source[row])
+                masked[row][column:] = " " * (len(source[row]) - column)
+                column = 0
         elif token.type == "inline":
             in_cell = tokens[index - 1].type in ("th_open", "td_open")
             _mask_inline_code(token, source, masked, table_rows, in_cell=in_cell)
-    return "\n".join("".join(line) for line in masked)
+    parts[::2] = ["".join(line) for line in masked]
+    rendered = "".join(parts)
+
+    # v81 deletes its spans before matching names. Literal addresses keep the
+    # opening delimiter as a boundary, so @bo`x`ts cannot become @bots.
+    names, literals, end = [], [], 0
+    for match in _LEGACY_CODE_SPANS.finditer(content):
+        start, stop = match.span()
+        prose = rendered[end:start]
+        names.append(prose)
+        literals.extend((prose, content[start]))
+        end = stop
+    tail = rendered[end:]
+    names.append(tail)
+    literals.append(tail)
+    return "".join(names), "".join(literals)
 
 
 def _known_agent_mentions(text: str, known_agents: list[str]) -> list[str]:
@@ -280,16 +296,15 @@ def human_mention_targets(
         if blocked_agents:
             return []
         text = _LEGACY_CODE_SPANS.sub("", content)
-        group_text = content
+        literal_text = content
     else:
-        text = mask_markdown_code(content)
-        group_text = text
+        text, literal_text = _mention_texts(content)
 
     allowed_agents = [name for name in known_agents if name not in blocked_agents]
     mentions = _known_agent_mentions(text, allowed_agents)
-    if not guest and (has_bots_all_mention(group_text) or has_bots_only_mention(group_text)):
+    if not guest and (has_bots_all_mention(literal_text) or has_bots_only_mention(literal_text)):
         mentions = list(dict.fromkeys(mentions + [name for name in allowed_agents if name in room_bot_names]))
-    if not mentions and extract_mentions(text, list(blocked_agents)):
+    if not mentions and extract_mentions(literal_text, list(blocked_agents)):
         return []  # Never redirect a denied explicit request to someone else.
 
     if mentions or response_mode == "passive":
