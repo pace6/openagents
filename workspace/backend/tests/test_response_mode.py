@@ -61,8 +61,9 @@ def test_allowed_mention_routes_alongside_denied_mention(db, multi_agent_workspa
     ws, ch = multi_agent_workspace['workspace'], multi_agent_workspace['channel']
     ch.response_mode = mode
     event = _make_event('human:user', f'channel/{ch.name}', 'hey @agent-master, cc @agent-worker')
-    event.metadata['blocked_agents'] = ['agent-master']
-    assert _run(conversation_targets(event, ch, db, ws, ['agent-worker'])) == ['agent-worker']
+    assert _run(conversation_targets(
+        event, ch, db, ws, ['agent-worker'], blocked_agents=('agent-master',),
+    )) == ['agent-worker']
 
 
 def test_passive_agent_reply_does_not_start_a_loop(db, multi_agent_workspace):

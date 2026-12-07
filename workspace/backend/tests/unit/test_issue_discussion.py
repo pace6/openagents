@@ -266,7 +266,7 @@ class MemoryRooms:
         self.work.stage("room creation")
         return "issue-work-new"
 
-    def stage_post(self, room, request, text, files, *, kickoff=False):
+    def stage_post(self, room, request, text, files):
         self.work.stage("kickoff")
         if self.failure:
             raise IssueRejected("invalid", "Could not save kickoff")

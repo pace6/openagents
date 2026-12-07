@@ -360,6 +360,7 @@ def test_new_work_saves_comment_room_link_kickoff_and_progress_separately(
     stored_post = db.get(EventRecord, delivery["id"])
     assert stored_post.target == f"channel/{linked.name}"
     assert stored_post.metadata_["target_agents"] == ["agent-alpha"]
+    assert stored_post.metadata_["blocked_agents"] == []
     assert "Requested work: @agent-alpha Check the receipt" in stored_post.payload["content"]
     assert "Diagnostic context" in stored_post.payload["content"]
     assert db.get(Issue, iid).status == "in_progress"

@@ -279,7 +279,7 @@ def _decide_recipient(candidate_names, participant_lines, people, plan, history,
 
 
 async def conversation_targets(event, channel, db, workspace, known_agents, defer=False, *,
-                                projected_person=None, on_blocked=None):
+                                projected_person=None, on_blocked=None, blocked_agents: tuple[str, ...] = ()):
     """None defers agent coordination; [] explicitly means no agent response.
 
     ``defer``: a person's send answers before the routing model is asked;
@@ -303,7 +303,7 @@ async def conversation_targets(event, channel, db, workspace, known_agents, defe
         {p.agent_name for p in channel.participants or [] if p.agent_name != "__no_response__"},
         response_mode=channel.response_mode,
         guest=is_guest_source(event.source),
-        blocked_agents=event.metadata.get("blocked_agents") or (),
+        blocked_agents=blocked_agents,
         people_only=addresses_people_only(event),
     )
     if targets is not None:

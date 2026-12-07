@@ -93,7 +93,7 @@ class MemoryRoomFacts:
         self.trace.append(("director", room.title))
         return []
 
-    async def conversation_targets(self, message, room, candidates, identity, notices):
+    async def conversation_targets(self, message, room, candidates, identity, notices, *, blocked_agents):
         self.trace.append(("conversation", room.status, room.title))
         self.conversation_candidates = candidates
         self.conversation_deferred = identity.defer_routing

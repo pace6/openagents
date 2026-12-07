@@ -1034,6 +1034,7 @@ def test_direct_mentions_continue_latest_thread_and_reply_targets_exact_thread(c
     first = request_work(client, workspace, issue).json()['data']['channel_name']
     other = Channel(workspace_id=workspace['id'], name='newer-work', last_event_at=10**13)
     db.add(other)
+    db.add(WorkspaceMember(workspace_id=workspace["id"], agent_name="agent-beta"))
     db.flush()
     db.add_all([ChannelMember(channel_id=other.id, agent_name='agent-alpha'),
                 IssueThread(issue_id=issue['id'], channel_id=other.id),
@@ -1042,19 +1043,41 @@ def test_direct_mentions_continue_latest_thread_and_reply_targets_exact_thread(c
                     payload={'content': 'Original answer', 'message_type': 'chat'}, timestamp=10)])
     db.commit()
     before = db.scalar(select(func.count()).select_from(Channel))
-    result = request_work(client, workspace, issue, instruction='Follow up').json()['data']
+    quote = "\n> @agent-beta old request"
+    result = request_work(client, workspace, issue, instruction='Follow up' + quote).json()['data']
     assert result['channel_name'] == 'newer-work'
-    assert cloud_dispatch.call_args.args[1]['payload']['content'] == '@agent-alpha Follow up'
+    assert cloud_dispatch.call_args.args[1]['payload']['content'] == '@agent-alpha Follow up' + quote
     assert cloud_dispatch.call_args.args[1]['metadata']['target_agents'] == ['agent-alpha']
     answer = next(c for c in detail(client, workspace, issue)['comments'] if c['id'] == 'original-answer')
     assert answer['reply_channel_name'] == first
     response = client.post(path(workspace, f"/{issue['id']}/comments"), headers=headers(workspace),
-        json={'content': '@agent-alpha Fix this one', 'source': 'human:alice', 'reply_to_event_id': 'original-answer'})
+        json={'content': '@agent-alpha Fix this one' + quote, 'source': 'human:alice', 'reply_to_event_id': 'original-answer'})
     assert response.status_code == 200, response.text
     assert response.json()['data']['channel_name'] == first
     assert cloud_dispatch.call_args.args[1]['target'] == f'channel/{first}'
-    assert cloud_dispatch.call_args.args[1]['payload']['content'] == '@agent-alpha Fix this one'
+    assert cloud_dispatch.call_args.args[1]['payload']['content'] == '@agent-alpha Fix this one' + quote
+    assert cloud_dispatch.call_args.args[1]['metadata']['target_agents'] == ['agent-alpha']
+    assert all(member.agent_name == 'agent-alpha' for member in db.scalars(
+        select(ChannelMember).join(Channel).where(Channel.name.in_([first, 'newer-work']))
+    ))
     assert db.scalar(select(func.count()).select_from(Channel)) == before
+
+
+def test_issue_kickoff_keeps_builtin_assistant_notice(client, workspace, db, cloud_dispatch):
+    db.add(WorkspaceMember(workspace_id=workspace["id"], agent_name="yumi", agent_type="cloud:openagents"))
+    db.commit()
+    issue = create(client, workspace, description="The earlier note from @yumi is context.")
+    response = request_work(client, workspace, issue)
+    assert response.status_code == 200, response.text
+    room = response.json()["data"]["channel_name"]
+    assert cloud_dispatch.call_args.args[1]["metadata"]["target_agents"] == ["agent-alpha"]
+    notice = db.scalars(select(EventRecord).where(
+        EventRecord.target == f"channel/{room}",
+        EventRecord.source == "system:workspace",
+        EventRecord.metadata_["system_notice"].as_string() == "builtin_not_in_thread",
+    )).one()
+    assert "yumi" in notice.payload["content"]
+    assert notice.metadata_["target_agents"] == ["__no_response__"]
 
 
 @pytest.mark.parametrize(("invalid", "status", "explanation"), [

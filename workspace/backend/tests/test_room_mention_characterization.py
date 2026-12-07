@@ -1,11 +1,12 @@
 """Room mention routing outcomes at the message posting entry points."""
 
 import pytest
+from sqlalchemy import select
 
 from app.config import config
-from app.models import Channel, ChannelHumanMember, ChannelMember, WorkspaceMember
+from app.models import Channel, ChannelHumanMember, ChannelMember, EventRecord, WorkspaceMember
 from app.services.guest_identity import GUEST_CAPABILITY
-from tests.characterization_helpers import join_share_guest, published_share, saved, share_token, sign_in  # noqa: F401
+from tests.characterization_helpers import join_share_guest, machine, published_share, saved, share_token, sign_in  # noqa: F401
 from tests.test_visibility import no_push  # noqa: F401
 
 
@@ -32,13 +33,14 @@ def thread(db, workspace, ann, sign_in, monkeypatch):
     return room
 
 
-def post_room_message(client, workspace, room, content, *, headers, source="human:ann@issue.test"):
+def post_room_message(client, workspace, room, content, *, headers, source="human:ann@issue.test", metadata=None):
     return saved(client.post("/v1/events", headers=headers, json={
         "network": workspace["id"],
         "type": "workspace.message.posted",
         "source": source,
         "target": f"channel/{room.name}",
         "payload": {"content": content, "message_type": "chat"},
+        "metadata": metadata or {},
     }))
 
 
@@ -59,6 +61,9 @@ def test_room_post_routes_human_mentions(client, workspace, thread, ann, content
 @pytest.mark.parametrize(("content", "targets"), [
     pytest.param("@agent-alpha review with @agent-private", ["agent-alpha"], id="leading-allowed"),
     pytest.param("Hi @agent-alpha @agent-private", ["agent-alpha"], id="later-allowed"),
+    pytest.param("@agent-private please ask @bots", ["agent-alpha", "agent-beta"], id="denied-with-bots"),
+    pytest.param("@agent-private please ask @all", ["agent-alpha", "agent-beta"], id="denied-with-all"),
+    pytest.param("Please ask @agent-private", ["__no_response__"], id="denied-only"),
 ])
 def test_room_post_routes_allowed_mentions_with_a_denied_bot(client, workspace, thread, ann, db, content, targets):
     db.add(WorkspaceMember(workspace_id=workspace["id"], agent_name="agent-private",
@@ -69,6 +74,42 @@ def test_room_post_routes_allowed_mentions_with_a_denied_bot(client, workspace, 
     message = post_room_message(client, workspace, thread, content, headers=ann)
     assert message["metadata"]["blocked_agents"] == ["agent-private"]
     assert message["metadata"]["target_agents"] == targets
+    notice = db.scalars(select(EventRecord).where(
+        EventRecord.target == message["target"],
+        EventRecord.source == "system:workspace",
+        EventRecord.metadata_["system_notice"].as_string() == "agent_access_required",
+    )).one()
+    assert "agent-private" in notice.payload["content"]
+    assert notice.metadata_["target_agents"] == ["__no_response__"]
+
+
+@pytest.mark.parametrize("group", ["@all", "@bots"])
+@pytest.mark.parametrize("example", [
+    pytest.param("`{}`", id="inline"),
+    pytest.param("\n```text\n{}\n```", id="fenced"),
+])
+@pytest.mark.parametrize(("prefix", "targets"), [
+    pytest.param("@agent-alpha explain", ["agent-alpha"], id="leading-address"),
+    pytest.param("Please explain", ["__no_response__"], id="code-only"),
+])
+def test_passive_room_ignores_group_examples_in_code(client, workspace, thread, ann, db, group, example, prefix, targets):
+    thread.response_mode = "passive"
+    db.commit()
+    message = post_room_message(client, workspace, thread, f"{prefix} {example.format(group)}", headers=ann)
+    assert message["metadata"]["target_agents"] == targets
+
+
+@pytest.mark.parametrize("supplied", [["agent-alpha"], True], ids=["list", "boolean"])
+def test_workspace_token_post_uses_only_server_denials(client, workspace, thread, db, supplied):
+    thread.visibility = "public"
+    db.commit()
+    message = post_room_message(
+        client, workspace, thread, "@agent-alpha please review", headers=machine(workspace),
+        source="human:alice", metadata={"blocked_agents": supplied},
+    )
+    assert message["source"] == "human:alice"
+    assert "sender_email" not in message["payload"]
+    assert message["metadata"]["target_agents"] == ["agent-alpha"]
 
 
 def test_passive_room_still_routes_a_persons_later_mention(client, workspace, thread, ann, db):
@@ -88,9 +129,14 @@ def test_passive_room_bot_does_not_wake_a_bot_mentioned_after_text(client, works
     assert message["metadata"]["target_agents"] == ["__no_response__"]
 
 
-def test_guest_later_mention_wakes_the_named_bot_without_group_expansion(client, db):
+@pytest.mark.parametrize(("content", "wakes_reviewer"), [
+    ("Please ask @pr-reviewer to review with @bots", True),
+    ("Please ask @bots to review", False),
+])
+def test_guest_later_mention_wakes_the_named_bot_without_group_expansion(client, db, content, wakes_reviewer):
     share = published_share(client)
     room = db.query(Channel).filter_by(workspace_id=share["workspaceId"], name=share["channel"]["name"]).one()
+    room.response_mode = "passive"
     db.add(WorkspaceMember(workspace_id=share["workspaceId"], agent_name="proofreader",
                            status="online", capabilities=[GUEST_CAPABILITY]))
     db.add(ChannelMember(channel_id=room.id, agent_name="proofreader"))
@@ -99,11 +145,11 @@ def test_guest_later_mention_wakes_the_named_bot_without_group_expansion(client,
     guest = join_share_guest(client, token)
     message = saved(client.post(
         f"/v1/guest-links/public/{token}/messages",
-        json={"content": "Please ask @pr-reviewer to review with @bots"},
+        json={"content": content},
         headers={"X-Guest-Session": guest["session"]},
     ))
 
-    for name, addressed in (("pr-reviewer", True), ("proofreader", False)):
+    for name, addressed in (("pr-reviewer", wakes_reviewer), ("proofreader", False)):
         polled = saved(client.get("/v1/events", params={
             "network": share["workspaceId"], "channel": room.name,
             "type": "workspace.message.posted", "target_agents": name,

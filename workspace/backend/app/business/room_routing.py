@@ -105,8 +105,14 @@ def explicit_agent_targets(
 
 
 def explicit_human_mentions(content, known_agents):
-    # Code examples and email addresses are not agent mention tags.
-    text = re.sub(r"```[\s\S]*?```|`[^`]*`", "", content)
+    return _known_agent_mentions(_without_code(content), known_agents)
+
+
+def _without_code(content: str) -> str:
+    return re.sub(r"```[\s\S]*?```|`[^`]*`", "", content)
+
+
+def _known_agent_mentions(text: str, known_agents: list[str]) -> list[str]:
     if not known_agents:
         return []
     # CJK text need not put spaces around mentions. Match known handles while
@@ -128,12 +134,13 @@ def human_mention_targets(
 ) -> list[str] | None:
     """Return targets for a person's post, or None to continue recipient selection."""
     allowed_agents = [name for name in known_agents if name not in blocked_agents]
-    mentions = explicit_human_mentions(content, allowed_agents)
+    text = _without_code(content)
+    mentions = _known_agent_mentions(text, allowed_agents)
+    if not guest and (has_bots_all_mention(text) or has_bots_only_mention(text)):
+        mentions = list(dict.fromkeys(mentions + [name for name in allowed_agents if name in room_bot_names]))
     if blocked_agents and not mentions:
         return []  # Never redirect a denied explicit request to someone else.
 
-    if not guest and (has_bots_all_mention(content) or has_bots_only_mention(content)):
-        mentions = list(dict.fromkeys(mentions + [name for name in allowed_agents if name in room_bot_names]))
     if mentions or response_mode == "passive":
         return mentions
     if people_only:
