@@ -27,6 +27,7 @@ from app.models import (
     NotificationRecord,
     ResourceGrant,
     User,
+    Workspace,
     WorkspaceMember,
     WorkspaceMembership,
 )
@@ -279,6 +280,40 @@ DISPATCH_FAILED = (
     "Your comment was saved, but the agent request could not be delivered. "
     "Check the linked work before trying again."
 )
+
+
+@pytest.mark.parametrize("deleted_after", [
+    WorkState("open", 1, 0, 0, 0),
+    WorkState("open", 1, 1, 1, 0),
+], ids=["comment-commit", "link-commit"])
+def test_issue_work_rechecks_workspace_access_after_each_commit(
+    client, db, workspace, sign_in, monkeypatch, deleted_after
+):
+    member = sign_in(workspace, "member")
+    issue_id = create(client, workspace, member)["id"]
+    add_agent(client, workspace, issue_id, member)
+    wake = AsyncMock()
+    monkeypatch.setattr(cloud_agent, "invoke_cloud_agents", wake)
+    changes = []
+
+    def delete_workspace(state):
+        if state == deleted_after:
+            response = client.patch(f"/v1/workspaces/{workspace['id']}", headers=machine(workspace),
+                                    json={"status": "deleted"})
+            changes.append(response.status_code)
+
+    content = "@agent-alpha Check the receipt"
+    with committed_work(db, workspace, issue_id, delete_workspace) as states:
+        data = saved(comment(client, workspace, issue_id, member, content))
+
+    db.expire_all()
+    assert changes == [200]
+    assert db.get(Workspace, workspace["id"]).status == "deleted"
+    assert states[-1] == deleted_after
+    assert db.get(IssueComment, data["id"]).content == content
+    assert data["dispatch_error"] == DISPATCH_FAILED
+    assert "channel_name" not in data
+    wake.assert_not_awaited()
 
 
 def reject_issue_work_post(db):

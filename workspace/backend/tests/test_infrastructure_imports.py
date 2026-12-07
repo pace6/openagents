@@ -24,6 +24,7 @@ STANDING_EDGES = {
     ("app.services.agent_hub", "app.routers.network"): IN_PROCESS_CLIENT,
 }
 LEGACY_EDGES = {
+    ("app.services.thread_agent_requests", "app.boundary.issues"): "Issue sharing reads for agent request rights, removed by the Approval/Sharing slice.",
     ("app.services.guest_links", "app.boundary.conversations"): "Guest chat reads, removed by the Sharing/Access slice.",
     ("app.services.agent_sharing_requests", "app.routers.sharing"): "Agent sharing request membership, removed by the Sharing/Access slice.",
     ("app.services.public_shares", "app.routers.web_projects"): "Shared project archive reads, removed by the Sharing/Access slice.",
@@ -35,6 +36,7 @@ LEGACY_EDGES = {
 # These entry imports converge on the same legacy routing and agent services.
 # Each allowance applies only to the named first import and terminal edge.
 ROOM_ROUTING_EDGES = (
+    ("app.services.thread_agent_requests", "app.boundary.issues"),
     ("app.services.agent_sharing_requests", "app.routers.sharing"),
     ("app.services.bot_rooms", "app.boundary.conversations"),
     ("app.services.grokbot_agent", "app.boundary.conversations"),
@@ -48,7 +50,7 @@ ADAPTER_ENTRY_OWNERS = {
     ("deferred_routing", "app.services.service_requests"): "Approval/Sharing slice.",
     ("room_messages", "app.services.review_handoff"): "Workflow slice.",
     ("room_messages", "app.services.service_requests"): "Approval/Sharing slice.",
-    ("room_messages", "app.services.thread_agent_requests"): "Room slice: move room request rights behind a Room port.",
+    ("room_messages", "app.services.thread_agent_requests"): "Approval/Sharing slice: agent request rights in rooms, including Issues' rule for issue-work and task rooms.",
     ("room_messages", "app.services.workflow"): "Workflow slice.",
 }
 ADAPTER_EDGE_EXCEPTIONS = {

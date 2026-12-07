@@ -166,13 +166,13 @@ def bind_read_ports():
     posts = RoomMessages(work, messages, RoomPostRules(room), room, room)
     bind_room_messages(posts, open_room_post_scope)
     bind_message_staging(posts, direct, open_read_scope, schedule_parent_post)
+    issue_access = PostgresIssueDiscussionAccess()
     discussion = IssueDiscussions(PostgresIssueDiscussionWork(schedule_effects), issues,
-                                  PostgresIssueDiscussionStore(), PostgresIssueDiscussionAccess(),
+                                  PostgresIssueDiscussionStore(), issue_access,
                                   issue_attachments, issue_signals, issue_bridges,
                                   PostgresIssueWorkRooms(room_lifecycle, posts, open_room_post_scope, schedule_parent_post))
     bind_issues(IssueOperations(work, issues, PostgresIssueBoards(), issue_signals,
-                               issue_attachments, rooms, issue_bridges), discussion, open_read_scope)
-    thread_agent_requests.bind_issue_sharing(discussion, open_read_scope)
+                               issue_attachments, rooms, issue_bridges, issue_access), discussion, open_read_scope)
 
     def append_history(db, message):
         with open_read_scope(db, message.network_id):

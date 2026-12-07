@@ -184,11 +184,12 @@ def test_request_parent_preserves_its_earlier_room_after_rejected_kickoff(
         db.add(Issue(id="issue-probe", workspace_id=network, title="Probe", created_by=f"human:{email}",
                      participants=[{"source": "openagents:agent-alpha", "name": "agent-alpha"}]))
     db.commit()
-    failure_point = (
-        "app.infrastructure.postgres.issue_discussion.PostgresIssueWorkRooms.stage_post"
-        if parent == "issues" else f"app.routers.{parent}.try_stage_message_blocking"
-    )
-    monkeypatch.setattr(failure_point, lambda *args, **kwargs: None)
+    if parent == "issues":
+        authorization = iter((True, False))
+        monkeypatch.setattr("app.infrastructure.postgres.issue_discussion.PostgresIssueWorkRooms.event_write_allowed",
+                            lambda self: next(authorization))
+    else:
+        monkeypatch.setattr(f"app.routers.{parent}.try_stage_message_blocking", lambda *args, **kwargs: None)
 
     if parent == "sharing":
         path = "/v1/agents/agent-alpha/requests"
@@ -202,7 +203,10 @@ def test_request_parent_preserves_its_earlier_room_after_rejected_kickoff(
     response = client.post(path, headers=headers, json=body)
     assert response.status_code == status, response.text
     if parent == "issues":
-        assert "could not be delivered" in response.json()["data"]["dispatch_error"]
+        from tests.test_issue_characterization import DISPATCH_FAILED
+        data = response.json()["data"]
+        assert data["dispatch_error"] == DISPATCH_FAILED
+        assert "channel_name" not in data
     room = created_room_after_failure(network, prefix, title=body.get("title"))
     with SessionLocal() as reader:
         if parent == "agent_services":
@@ -210,6 +214,7 @@ def test_request_parent_preserves_its_earlier_room_after_rejected_kickoff(
         if parent == "issues":
             linked = reader.scalar(select(IssueThread).where(IssueThread.issue_id == "issue-probe"))
             assert linked.channel_id == room.id
+            assert reader.get(Issue, "issue-probe").status == "open"
 
 
 @pytest.mark.parametrize("workflow", [False, True])

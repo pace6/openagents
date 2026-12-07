@@ -111,7 +111,7 @@ class IssueDraft:
     assignee: str | None = None
     knowledge_ids: tuple[str, ...] = ()
     file_ids: tuple[str, ...] = ()
-    room: str | None = None
+    room_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -208,6 +208,10 @@ class Issues(Protocol):
     def room_is_shared(self, issue, room) -> bool: ...
     def touch(self, issue) -> None: ...
     def delete(self, issue: IssueRecord, retired_rooms: list[Room], email: str | None) -> None: ...
+
+
+class IssueRoomAccess(Protocol):
+    def can_view_room(self, reader: IssueAttachmentReader, name: str) -> bool: ...
 
 
 class IssueAttachments(Protocol):
@@ -348,7 +352,7 @@ def issue_rank(left: int | None, right: int | None) -> int:
 
 class IssueOperations:
     def __init__(self, work: UnitOfWork, issues: Issues, boards: Boards, signals: IssueSignals,
-                 attachments: IssueAttachments, rooms: Rooms, bridges: IssueBridges):
+                 attachments: IssueAttachments, rooms: Rooms, bridges: IssueBridges, room_access: IssueRoomAccess):
         self.work = work
         self.issues = issues
         self.boards = boards
@@ -356,6 +360,7 @@ class IssueOperations:
         self.attachments = attachments
         self.rooms = rooms
         self.bridges = bridges
+        self.room_access = room_access
 
     @contextmanager
     def _transaction(self):
@@ -476,16 +481,21 @@ class IssueOperations:
 
     def open_issue(self, author, draft, reader):
         with self._transaction():
+            room = None
+            if draft.room_name:
+                room = self.rooms.room(draft.room_name)
+                if room is None or room.status in (None, "deleted") or not self.room_access.can_view_room(reader, room.name):
+                    raise IssueRejected("missing", "Thread not found")
             assignee, name = self._assignee(draft.assignee)
             knowledge, files = select_issue_attachments(self.attachments, draft.knowledge_ids, draft.file_ids, reader)
             number = (self.issues.highest_number() or 0) + 1
             issue = self.issues.create(
                 number, author, IssueDraft(draft.title, draft.description.strip(), self._board_id(draft.board), assignee,
-                                           tuple(knowledge), tuple(files), draft.room),
+                                           tuple(knowledge), tuple(files)),
                 name, [{"source": assignee, "name": name}] if assignee else [],
             )
-            if draft.room:
-                self.issues.link_room(issue, draft.room)
+            if room:
+                self.issues.link_room(issue, str(room.id))
             if author.source.startswith("human:"):
                 self.signals.mentioned(issue, author)
             if assignee:

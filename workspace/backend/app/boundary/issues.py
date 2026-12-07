@@ -3,10 +3,11 @@
 from contextlib import contextmanager
 
 from fastapi import HTTPException
+from sqlalchemy.orm import Session
 
 from app.access import resolve_current_user, role_at_least, verify_workspace_access
-from app.business.issue_discussion import IssueDiscussionPort
-from app.business.issues import IssueAttachmentReader, IssueAuthor, IssueRejected, IssuesPort, IssueViewer
+from app.business.issue_discussion import IssueDiscussionPort, LinkedIssueRoom, RequestAgent, SharingMode
+from app.business.issues import IssueAttachmentReader, IssueAuthor, IssueRecord, IssueRejected, IssuesPort, IssueViewer
 from app.services.visibility import resolve_viewer
 from app.services.workspace_directory import resolve_workspace
 
@@ -48,6 +49,27 @@ def http_issue_discussions(db, workspace_id):
             yield operations
     except IssueRejected as exc:
         raise HTTPException(_STATUS[exc.reason], str(exc)) from exc
+
+
+def issue_for_room(db: Session, workspace_id: str, room: LinkedIssueRoom) -> IssueRecord | None:
+    with issue_discussions(db, workspace_id) as issues:
+        return issues.issue_for_room(room)
+
+
+def issue_request_access(db: Session, workspace_id: str, issue: IssueRecord, agent: RequestAgent | None,
+                         email: str | None) -> SharingMode:
+    with issue_discussions(db, workspace_id) as issues:
+        return issues.request_access(issue, agent, email)
+
+
+def issue_shared_agents(db: Session, workspace_id: str) -> set[str]:
+    with issue_discussions(db, workspace_id) as issues:
+        return issues.shared_agents()
+
+
+def issue_people(db: Session, workspace_id: str, issue: IssueRecord) -> set[str]:
+    with issue_discussions(db, workspace_id) as issues:
+        return issues.people(issue)
 
 
 def issue_access(network, db, token, authorization, write=False):

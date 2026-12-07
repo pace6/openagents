@@ -3,20 +3,11 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 from sqlalchemy import select
-from app.business.issue_discussion import IssueSharingReads
 from app.models import ChannelAgentSharing, ChannelMember
 from app.services.access_model import (
     Principal, active_grants, channel_participant_emails, explicit_agent_access,
     explain, grants_for_pairs, resource_for_agent,
 )
-
-
-_issues: IssueSharingReads
-
-
-def bind_issue_sharing(issues: IssueSharingReads, open_scope):
-    global _issues, _open_scope
-    _issues, _open_scope = issues, open_scope
 
 
 def sharing_mode(setting):
@@ -126,23 +117,27 @@ def shared_agent_names(db, workspace_id):
                or_(ChannelAgentSharing.enabled.is_(True), ChannelAgentSharing.mode == "approval"))
     ).scalars().all())
 
-    with _open_scope(db, workspace_id):
-        shared.update(_issues.shared_agents())
+    from app.boundary.issues import issue_shared_agents
+
+    shared.update(issue_shared_agents(db, workspace_id))
     return shared
 
 
 def issue_for_work(db, channel):
     if channel is None:
         return None
-    with _open_scope(db, channel.workspace_id):
-        return _issues.issue_for_room(channel)
+    from app.boundary.issues import issue_for_room
+
+    return issue_for_room(db, channel.workspace_id, channel)
 
 
 def issue_request_access(db, workspace_id, issue, member, email):
-    with _open_scope(db, workspace_id):
-        return _issues.request_access(issue, member, email)
+    from app.boundary.issues import issue_request_access as read_issue_request_access
+
+    return read_issue_request_access(db, workspace_id, issue, member, email)
 
 
 def issue_people(db, workspace_id, issue):
-    with _open_scope(db, workspace_id):
-        return _issues.people(issue)
+    from app.boundary.issues import issue_people as read_issue_people
+
+    return read_issue_people(db, workspace_id, issue)

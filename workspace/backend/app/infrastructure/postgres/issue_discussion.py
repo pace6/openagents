@@ -8,6 +8,7 @@ from openagents.core.onm_events import Event
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
+from app.access import verify_workspace_access
 from app.business.issue_discussion import (
     FileView, IssueCopyCollision, KnowledgeView, ParticipantFact, RequestRight,
 )
@@ -235,10 +236,10 @@ class PostgresIssueWorkRooms:
     def workspace_id(self):
         return _store().workspace_id
 
-    def workspace_credential_facts(self):
+    def event_write_allowed(self):
         store = _store()
         workspace = store.db.get(Workspace, store.workspace_id)
-        return workspace.status == "deleted", bool(workspace.password_hash), workspace.require_login
+        return verify_workspace_access(workspace, workspace.password_hash, None, db=store.db, min_role="member")
 
     def stage_room(self, request):
         name = f"issue-work-{uuid4().hex[:12]}"

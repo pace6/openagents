@@ -1,6 +1,7 @@
 """Exercise issue and board rules through the driving operations with memory ports."""
 
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import pytest
 
@@ -184,6 +185,13 @@ class Room:
 class MemoryRooms:
     def __init__(self, calls):
         self.calls = calls
+        self.by_name = {}
+
+    def room(self, name):
+        return self.by_name.get(name)
+
+    def can_view_room(self, reader, name):
+        return self.by_name[name].readable
 
     def retire(self, room):
         self.calls.append(("retire", room.name))
@@ -207,7 +215,22 @@ class MemoryBridges:
 @pytest.fixture
 def ports():
     calls = []
-    return Work(), MemoryIssues(calls), MemoryBoards(calls), MemorySignals(), MemoryAttachments(), MemoryRooms(calls), MemoryBridges(calls)
+    rooms = MemoryRooms(calls)
+    return Work(), MemoryIssues(calls), MemoryBoards(calls), MemorySignals(), MemoryAttachments(), rooms, MemoryBridges(calls), rooms
+
+
+@pytest.mark.parametrize("scenario", ["missing", "deleted", "unreadable"])
+def test_open_issue_checks_its_room_before_assignee_and_attachments(ports, scenario):
+    work, _, _, _, _, rooms, *_ = ports
+    if scenario != "missing":
+        rooms.by_name["origin"] = SimpleNamespace(id="origin-id", name="origin", readable=False,
+                                                  status="deleted" if scenario == "deleted" else "active")
+    operations = IssueOperations(*ports)
+    draft = IssueDraft("Issue", assignee="invalid", knowledge_ids=("missing",), room_name="origin")
+    with pytest.raises(IssueRejected, match="Thread not found") as error:
+        operations.open_issue(IssueAuthor("human:author@test", "Author"), draft, IssueAttachmentReader("machine"))
+    assert error.value.reason == "missing"
+    assert (work.opened, work.committed, work.rolled_back) == (1, 0, 1)
 
 
 def test_numbering_uses_the_highest_issue_across_boards(ports):

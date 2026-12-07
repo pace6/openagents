@@ -234,14 +234,10 @@ def create_issue(
     actor, actor_name = _actor(db, authorization, body.source, body.source_name)
     viewer = _viewer(db, workspace, x_workspace_token, authorization)
     reader = issue_attachment_reader(viewer)
-    channel_id = None
-    if body.channel_name:
-        with http_issue_discussions(db, workspace.id) as operations:
-            channel_id = str(operations.require_visible_room(reader, body.channel_name).id)
     draft = IssueDraft(body.title, body.description, body.board_id, body.assignee,
-                       tuple(body.knowledge_ids), tuple(body.file_ids), channel_id)
+                       tuple(body.knowledge_ids), tuple(body.file_ids), body.channel_name)
     with http_issues(db, workspace.id) as operations:
-        issue = operations.open_issue(IssueAuthor(actor, actor_name), draft, issue_attachment_reader(viewer))
+        issue = operations.open_issue(IssueAuthor(actor, actor_name), draft, reader)
     return success_response(_serialize(issue))
 
 

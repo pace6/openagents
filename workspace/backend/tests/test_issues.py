@@ -8,6 +8,8 @@ from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 
 from app.models import Channel, EventRecord, WorkspaceMember
+from app.business.room_lifecycle import RoomLifecycleRejected
+from tests.test_issue_characterization import DISPATCH_FAILED
 
 
 @pytest.fixture(autouse=True)
@@ -390,11 +392,17 @@ def test_issue_task_feature_is_removed_without_removing_workspace_tasks(client, 
 
 def test_failed_thread_creation_leaves_issue_open(client, workspace):
     issue = create(client, workspace)
-    with patch("app.infrastructure.postgres.issue_discussion.PostgresIssueWorkRooms.stage_room", return_value=None):
+    with patch("app.infrastructure.postgres.issue_discussion.PostgresIssueWorkRooms.stage_room",
+               side_effect=RoomLifecycleRejected("reserved_channel_forbidden")):
         response = request_work(client, workspace, issue)
     assert response.status_code == 200
-    assert response.json()["data"]["dispatch_error"]
-    assert detail(client, workspace, issue)["status"] == "open"
+    data = response.json()["data"]
+    assert data["dispatch_error"] == DISPATCH_FAILED
+    assert "channel_name" not in data
+    result = detail(client, workspace, issue)
+    assert result["status"] == "open"
+    assert result["threads"] == []
+    assert [row["id"] for row in result["comments"]] == [data["id"]]
 
 
 def test_display_names_are_preserved(client, workspace):
@@ -426,12 +434,17 @@ def test_an_empty_source_event_id_fails_the_comment_write(client, workspace):
 def test_failed_kickoff_keeps_thread_link_for_recovery(client, workspace):
     issue = create(client, workspace)
 
-    with patch("app.infrastructure.postgres.issue_discussion.PostgresIssueWorkRooms.stage_post", return_value=None):
+    with patch("app.infrastructure.postgres.issue_discussion.PostgresIssueWorkRooms.event_write_allowed",
+               side_effect=[True, False]):
         response = request_work(client, workspace, issue)
     assert response.status_code == 200
-    assert response.json()["data"]["dispatch_error"]
+    data = response.json()["data"]
+    assert data["dispatch_error"] == DISPATCH_FAILED
+    assert "channel_name" not in data
     result = detail(client, workspace, issue)
     assert len(result["threads"]) == 1
+    assert result["threads"][0]["channel_name"].startswith("issue-work-")
+    assert [row["id"] for row in result["comments"]] == [data["id"]]
     assert result["status"] == "open"
 
 
