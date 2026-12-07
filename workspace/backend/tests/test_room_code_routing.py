@@ -28,6 +28,18 @@ def test_double_backtick_code_alone_does_not_wake_the_named_bot(client, workspac
     assert message["metadata"]["target_agents"] == ["__no_response__"]
 
 
+@pytest.mark.parametrize(("title", "targets"), [
+    pytest.param("`@agent-beta`", ["__no_response__"], id="code"),
+    pytest.param("@agent-beta", ["agent-beta"], id="bare"),
+])
+def test_link_reference_title_keeps_v81_recipients(client, workspace, thread, ann, db, title, targets):
+    thread.response_mode = "passive"
+    db.commit()
+    content = f'Please review [the docs][doc].\n\n[doc]: https://example.test "{title}"'
+    message = post_room_message(client, workspace, thread, content, headers=ann)
+    assert message["metadata"]["target_agents"] == targets
+
+
 @pytest.mark.parametrize(("footnote", "targets"), [
     pytest.param("`@bots`", ["agent-alpha"], id="group-in-code"),
     pytest.param("`example` then ask @agent-beta", ["agent-alpha", "agent-beta"], id="named-outside-code"),

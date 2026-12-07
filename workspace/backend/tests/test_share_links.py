@@ -688,11 +688,23 @@ def test_owner_can_require_approval_before_a_guest_request_runs(client, db, no_p
     g = _guest(client, token)
     comment = _post(client, token, g["session"], "just a comment")
     assert "share_request" not in comment.json()["data"]["metadata"], "comments need no approval"
+    cursor = comment.json()["data"]["id"]
+
+    def inbox(agent):
+        response = client.get("/v1/events", headers={**owner, "X-Agent-Name": agent}, params={
+            "network": data["workspaceId"], "channel": channel.name, "type": "workspace.message.posted",
+            "target_agents": agent, "after": cursor,
+        })
+        assert response.status_code == 200, response.text
+        return [message["id"] for message in response.json()["data"]["events"]]
+
     content = "@pr-reviewer review with @proofreader"
     asked = _post(client, token, g["session"], content).json()["data"]
     assert asked["metadata"]["share_request"]["status"] == "pending"
     held = db.get(EventRecord, asked["id"])
     assert held.metadata_.get("target_agents") == ["__no_response__"], "held from the agent"
+    agents = ("pr-reviewer", "proofreader")
+    assert {agent: inbox(agent) for agent in agents} == {agent: [] for agent in agents}
 
     pending = client.get(f"/v1/guest-links/jam/requests?network={data['slug']}", headers=owner).json()["data"]["requests"]
     assert [p["guest"]["name"] for p in pending] == ["Maya"]
@@ -708,9 +720,13 @@ def test_owner_can_require_approval_before_a_guest_request_runs(client, db, no_p
     req = db.get(ThreadGuestRequest, rid)
     db.refresh(req)
     released = db.get(EventRecord, req.released_event_id)
-    assert released.metadata_.get("target_agents") == ["pr-reviewer", "proofreader"]
+    recipients = ["pr-reviewer", "proofreader"]
+    assert released.metadata_.get("target_agents") == recipients
     assert released.payload["content"] == content
     assert released.source == held.source and released.metadata_["share_released_from"] == held.id
+    assert {agent: inbox(agent) for agent in agents} == {
+        agent: [released.id] if agent in recipients else [] for agent in agents
+    }
     msgs = _messages(client, token)
     note = [m for m in msgs if m["metadata"].get("share_request_update")]
     assert note and note[-1]["payload"]["content"] == "Alex approved Maya's request."

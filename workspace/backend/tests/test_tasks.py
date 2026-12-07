@@ -11,6 +11,8 @@ in the workspace-mod progress hook.
 import pytest
 from sqlalchemy import select
 
+from app.business.room_routing import HumanMentionRule
+from app.routers import tasks
 from app.services.message_staging import try_stage_message_blocking
 from app.models import Channel, EventRecord, KanbanTask, Workspace, WorkspaceMember
 from openagents.core.onm_events import Event
@@ -188,17 +190,26 @@ class TestFileAttachments:
 
 
 class TestAssign:
-    def test_assign_creates_thread_and_moves_in_progress(self, client, workspace, db):
+    def test_assign_creates_thread_and_moves_in_progress(self, client, workspace, db, monkeypatch):
         db.add(WorkspaceMember(workspace_id=workspace["id"], agent_name="agent-beta", status="online"))
         db.commit()
         title = "Review the report from @agent-beta"
         task = _create(client, workspace, title=title).json()["data"]
+        rules = []
+        stage = tasks.try_stage_message_blocking
+
+        def record_rule(*args, **kwargs):
+            rules.append(kwargs.get("mention_rule"))
+            return stage(*args, **kwargs)
+
+        monkeypatch.setattr(tasks, "try_stage_message_blocking", record_rule)
         resp = client.post(
             f"/v1/tasks/{task['id']}/assign",
             json={"network": workspace["id"], "agent": "agent-alpha"},
             headers=_headers(workspace),
         )
         assert resp.status_code == 200, resp.text
+        assert rules == [HumanMentionRule.LEADING_FIRST]
         data = resp.json()["data"]
         assert data["assignee"] == "agent-alpha"
         assert data["status"] == "in_progress"

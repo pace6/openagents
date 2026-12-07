@@ -124,6 +124,7 @@ def _locate_inline_code(state: StateInline, silent: bool) -> bool:
 
 
 _FOOTNOTE_DEFINITION = re.compile(r"\[\^[^\]\r\n]+\]:")
+_LEGACY_CODE_SPANS = re.compile(r"```[\s\S]*?```|`[^`]*`")
 
 
 def _parse_footnote_body(state: StateBlock, start_line: int, end_line: int, silent: bool) -> bool:
@@ -155,7 +156,8 @@ def _parse_footnote_body(state: StateBlock, start_line: int, end_line: int, sile
     return True
 
 
-_CODE_MARKDOWN = MarkdownIt("commonmark", {"html": False}).enable("table").enable("strikethrough")
+_CODE_MARKDOWN = MarkdownIt("commonmark", {"html": False, "inline_definitions": True})
+_CODE_MARKDOWN.enable("table").enable("strikethrough")
 _CODE_MARKDOWN.inline.ruler.at("backticks", _locate_inline_code)
 _CODE_MARKDOWN.block.ruler.before("reference", "footnote_body", _parse_footnote_body,
                                 {"alt": ["paragraph", "reference"]})
@@ -174,8 +176,8 @@ def mask_markdown_code(content: str) -> str:
     if not any(marker in content for marker in ("`", "~~~", "    ", "\t")):
         return content
 
-    # Leave source lines alone unless Markdown renders code there. Table cells
-    # share a line range, so keep the other cells when masking code in one.
+    # Table cells share a line range, so keep the other cells when masking code in one.
+    source = content.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     inline_blocks: dict[tuple[int, int], list[str]] = defaultdict(list)
     replacements: dict[tuple[int, int], list[str]] = {}
     for token in _CODE_MARKDOWN.parse(content):
@@ -185,6 +187,12 @@ def mask_markdown_code(content: str) -> str:
         lines = (start, stop)
         if token.type in ("fence", "code_block"):
             replacements[lines] = [" "]
+        elif token.type == "definition":
+            # Definitions have no inline tokens. Keep v81's reading of their text outside code.
+            definition = "\n".join(source[start:stop])
+            masked = _LEGACY_CODE_SPANS.sub("", definition)
+            if masked != definition:
+                replacements[lines] = [masked]
         elif token.type == "inline":
             spans = [child.meta["source_span"] for child in token.children or () if child.type == "code_inline"]
             inline_blocks[lines].append(_inline_without_code(token.content, spans) if spans else token.content)
@@ -193,7 +201,6 @@ def mask_markdown_code(content: str) -> str:
     if not replacements:
         return content
 
-    source = content.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     prose, end = [], 0
     for (start, stop), parts in sorted(replacements.items()):
         prose.extend(source[end:start])
@@ -241,7 +248,7 @@ def human_mention_targets(
             return targets
         if blocked_agents:
             return []
-        text = re.sub(r"```[\s\S]*?```|`[^`]*`", "", content)
+        text = _LEGACY_CODE_SPANS.sub("", content)
         group_text = content
     else:
         text = mask_markdown_code(content)
