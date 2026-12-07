@@ -38,6 +38,10 @@ from sqlalchemy.orm import Session
 from app.business.room_lifecycle import can_manage_room
 from app.business.room_names import VISIBILITY_ALIASES as _VISIBILITY_ALIASES
 from app.business.room_names import normalize_visibility as normalize_visibility
+from app.business.sharing import (
+    Explanation, acts_as_agent, agent_owned_by, agent_service_right, directory_hidden_agents, grants_right,
+    service_agent_available,
+)
 from app.models import (
     AgentService,
     Channel,
@@ -87,10 +91,7 @@ def normalize_rights(rights: Optional[Iterable[str]]) -> List[str]:
 
 
 def _has_right(rights, right: str) -> bool:
-    rights = rights or []
-    if right in rights:
-        return True
-    return right == "read" and "act" in rights
+    return grants_right(rights, right)
 
 
 # ---------------------------------------------------------------------------
@@ -598,7 +599,7 @@ def service_resource(service):
 
 def can_use_service(db, wid, viewer, service):
     member = db.get(WorkspaceMember, (str(wid), service.agent_name))
-    return bool(member and member.status != "removed" and member.owner_email == service.owner_email
+    return bool(service_agent_available(member, service.owner_email)
                 and allowed(db, viewer, service_resource(service), "act", str(wid)))
 
 
@@ -785,18 +786,6 @@ def revoke_grants(db: Session, workspace_id: str, *, resource_kind: str, resourc
 # The rule
 # ---------------------------------------------------------------------------
 
-class Explanation:
-    __slots__ = ("allowed", "reason", "text")
-
-    def __init__(self, allowed: bool, reason: str, text: str):
-        self.allowed = allowed
-        self.reason = reason
-        self.text = text
-
-    def as_dict(self) -> dict:
-        return {"allowed": self.allowed, "reason": self.reason, "text": self.text}
-
-
 def _owner_matches(db: Session, workspace_id: str, principal: Principal, owner: Optional[str]) -> bool:
     if not owner:
         return False
@@ -890,14 +879,59 @@ def thread_shared_agent_names(db: Session, workspace_id: str, principal: Princip
     ).scalars().all())
 
 
+class _AgentServiceFacts:
+    def __init__(self, db, workspace, principal, resource, right, include_thread_sharing):
+        self.db = db
+        self.workspace = workspace
+        self.principal = principal
+        self.resource = resource
+        self.right = right
+        self.include_thread_sharing = include_thread_sharing
+
+    def assistant(self):
+        from app.services.personal_assistant import is_yumi
+
+        if not is_yumi(self.db, self.workspace, self.resource.id):
+            return None
+        return self.principal.kind == "human" and self.resource.id in _builtin_assistant_names(
+            self.db, self.workspace, self.principal,
+        )
+
+    def owns_resource(self):
+        return _owner_matches(self.db, self.workspace, self.principal, self.resource.owner)
+
+    def grants(self):
+        return grants_for_pairs(self.db, self.workspace, _identity_pairs(self.db, self.workspace, self.principal),
+                                self.resource.kind, [self.resource.id])
+
+    def group_label(self, group):
+        row = self.db.execute(select(SecurityGroup).where(SecurityGroup.id == group)).scalar_one_or_none()
+        return row.name if row else "a group"
+
+    def shared_in_room(self):
+        return self.resource.id in thread_shared_agent_names(self.db, self.workspace, self.principal)
+
+    def owner_access(self):
+        owner = _owner_principal(self.db, self.workspace, self.principal)
+        if owner is not None:
+            return owner.email, explain(self.db, owner, self.resource, self.right, self.workspace, _depth=1,
+                                        include_thread_sharing=self.include_thread_sharing)
+
+
 def explain(db: Session, principal: Principal, resource: Resource, right: str = "read",
             workspace_id: Optional[str] = None, _depth: int = 0, include_thread_sharing: bool = True) -> Explanation:
     """Why may (or may not) the principal exercise `right` on `resource`."""
     wid = str(workspace_id or principal.workspace_id or "")
+    if resource.kind in ("agent", "service"):
+        return agent_service_right(
+            _AgentServiceFacts(db, wid, principal, resource, right, include_thread_sharing),
+            kind=resource.kind, principal=principal.kind, admin=principal.is_admin, visibility=resource.visibility,
+            right=right, workspace=bool(wid), inherit=_depth == 0, include_thread_sharing=include_thread_sharing,
+        )
     if principal.machine:
         return Explanation(True, "machine", "Machine credential without agent identity (legacy full access).")
 
-    from app.services.personal_assistant import is_personal_channel, is_yumi
+    from app.services.personal_assistant import is_personal_channel
     if resource.kind == "channel" and resource.obj is not None and is_personal_channel(db, resource.obj):
         own = principal.kind == "human" and principal.email == _norm(resource.obj.owner_email)
         # The assistant reads its conversations server-side; a token caller
@@ -905,10 +939,6 @@ def explain(db: Session, principal: Principal, resource: Resource, right: str = 
         assistant = (principal.kind == "agent" and principal.agent_name == "yumi"
                      and bool(principal.owner_email) and principal.owner_email == _norm(resource.obj.owner_email))
         return Explanation(bool((own or assistant) and right in ("read", "act")), "personal", "This is a personal Yumi conversation.")
-    if resource.kind == "agent" and is_yumi(db, wid, resource.id):
-        usable = principal.kind == "human" and resource.id in _builtin_assistant_names(db, wid, principal)
-        return Explanation(bool(usable and right in ("read", "act")), "personal", "Yumi is a personal assistant and cannot be shared.")
-
     if _owner_matches(db, wid, principal, resource.owner):
         return Explanation(True, "owner", "You own this.")
 
@@ -936,10 +966,6 @@ def explain(db: Session, principal: Principal, resource: Resource, right: str = 
             grp = db.execute(select(SecurityGroup).where(SecurityGroup.id == g.grantee_id)).scalar_one_or_none()
             name = grp.name if grp else "a group"
             return Explanation(True, f"group:{name}", f"Granted to the group “{name}”, which includes you.")
-
-    if include_thread_sharing and resource.kind == "agent" and right in ("read", "act") and wid:
-        if resource.id in thread_shared_agent_names(db, wid, principal):
-            return Explanation(True, "thread_sharing", "The owner shared this agent with the people in your thread.")
 
     if principal.kind == "agent" and _depth == 0:
         owner = _owner_principal(db, wid, principal)
@@ -1075,9 +1101,7 @@ def explicit_agent_access(db, workspace_id, principal, members):
 
 def can_use_agent(db: Session, workspace_id: str, principal: Principal, member: WorkspaceMember) -> bool:
     """May this principal see/mention/start requests with the agent?"""
-    if principal.machine:
-        return True
-    if principal.kind == "agent" and principal.agent_name == member.agent_name:
+    if acts_as_agent(principal.kind, principal.agent_name, member.agent_name):
         return True
     return allowed(db, principal, resource_for_agent(member), "act", workspace_id)
 
@@ -1110,16 +1134,7 @@ def hidden_agent_names(db: Session, workspace_id: str, principal: Principal,
     for g in grants_for_pairs(db, wid, pairs, "agent", [m.agent_name for m in members]):
         if _has_right(g.rights, "read"):
             granted.add(g.resource_id)
-    hidden = set()
-    for m in members:
-        if m.agent_name in granted:
-            continue
-        if _norm(m.owner_email) and _norm(m.owner_email) in emails:
-            continue
-        if principal.kind == "agent" and principal.agent_name == m.agent_name:
-            continue
-        hidden.add(m.agent_name)
-    return hidden
+    return directory_hidden_agents(members, granted, emails, principal.kind, principal.agent_name)
 
 
 def can_read_file(db: Session, workspace_id: str, principal: Principal, record: FileRecord) -> bool:
@@ -1383,12 +1398,7 @@ def granted_agent_names(db: Session, workspace_id: str, email: Optional[str]) ->
 
 
 def is_agent_owner(principal: Principal, member: WorkspaceMember) -> bool:
-    owner = _norm(member.owner_email)
-    if not owner:
-        return False
-    if principal.kind == "agent":
-        return principal.owner_email == owner
-    return bool(principal.email) and principal.email == owner
+    return agent_owned_by(principal.kind, principal.email, principal.owner_email, member.owner_email)
 
 
 # ---------------------------------------------------------------------------

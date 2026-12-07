@@ -117,7 +117,7 @@ than relying on an old constant in these notes.
 
 Sources: [routing](../../../workspace/backend/app/services/room_routing.py),
 [completion routing](../../../workspace/backend/app/services/room_completion.py),
-[thread agent permissions](../../../workspace/backend/app/services/thread_agent_requests.py),
+[thread agent permissions](../../../workspace/backend/app/business/sharing.py),
 [connector API client](../../../packages/agent-connector/src/workspace-client.js).
 
 ## Streaming and database safeguards

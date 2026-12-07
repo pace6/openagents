@@ -10,7 +10,7 @@ from app.infrastructure.postgres.stop_history import PostgresStopHistory
 from app.services.event_store import EventStore, Service
 from app.models import CloudAgentConfig, EventRecord
 from app.services import room_completion as routing
-from app.services import thread_agent_requests
+from app.infrastructure.postgres import request_rights
 
 decide_original = routing.decide
 from app.services.thread_collaboration import apply_instructions, save
@@ -48,7 +48,7 @@ def route(db, setup, event):
     plan = asyncio.run(prepare_room_post(event, ctx))
     if plan.route_completion:
         def access(room, agent, requester):
-            return thread_agent_requests.request_access(db, ws.id, room, agent, requester)
+            return request_rights.room_request_access(db, ws.id, room, agent, requester)
 
         history = PostgresStopHistory(EventStore(db, ws.id, Service()))
         targets = asyncio.run(routing.completion_targets(db, ws, ch, event, access=access, history=history))
@@ -150,7 +150,7 @@ def test_parallel_assignees_finish_before_followup_decision(db, setup):
 @pytest.mark.parametrize('permission', ['no', 'approval'])
 def test_automatic_followup_never_grants_permission(db, setup, monkeypatch, permission):
     ws, ch, _, model = setup
-    monkeypatch.setattr(thread_agent_requests, 'request_access', lambda *args: permission)
+    monkeypatch.setattr(request_rights, 'room_request_access', lambda *args: permission)
     assert route(db, setup, completion(ws, ch)) == ['__no_response__']
     model.assert_not_awaited()
 
@@ -249,7 +249,7 @@ def test_changes_during_model_call_cancel_dispatch(db, setup, monkeypatch, chang
                 source=root.source, target=root.target, payload={'action': 'stop', 'channel': ch.name},
                 metadata_={}, timestamp=200)); db.flush()
         elif change == 'permission':
-            monkeypatch.setattr(thread_agent_requests, 'request_access', lambda *args: 'no')
+            monkeypatch.setattr(request_rights, 'room_request_access', lambda *args: 'no')
         else:
             db.add(EventRecord(id='new-human', network_id=ws.id, type=root.type, source=root.source,
                 target=root.target, payload={'content': 'Changed my mind'}, metadata_={}, timestamp=200)); db.flush()

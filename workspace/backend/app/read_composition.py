@@ -23,11 +23,15 @@ from app.boundary.conversations import (
 )
 from app.boundary import network_events
 from app.business.agent_lifecycle import AgentLifecycle
+from app.business.agent_consent import AgentConsent
+from app.business.agent_sharing import AgentSharing
 from app.business.access import DecisionActor
 from app.business.approvals import (
     ApprovalExpiryPort, ApprovalOperations, ApprovalRecord, ApprovalWorkspace, IssueApprovalRecords,
 )
 from app.business.conversations import ConversationReads, Message
+from app.business.sharing import HeldWork, StarterAccess
+from app.business.services import ServiceAgreements
 from app.business.deferred_routing import RouteDeferred
 from app.business.direct_messages import DirectMessages
 from app.business.file_writes import FileWrites
@@ -48,7 +52,7 @@ from app.business.watches import WatchFollowUp, WatchItem, WatchOperations
 from app.config import config
 from app.database import SessionLocal
 from app.infrastructure.approval_applicability import ModelApprovalApplicability
-from app.infrastructure.postgres.access import PostgresWorkspaceAccess
+from app.infrastructure.postgres.access import PostgresWorkspaceAccess, PostgresWorkspaceRequestAccess
 from app.infrastructure.direct_message_effects import DirectPostEffects
 from app.infrastructure.file_storage import StoredFileContent
 from app.infrastructure.postgres.agent_lifecycle import PostgresAgentLifecycle
@@ -94,7 +98,14 @@ from app.infrastructure.postgres.watches import (
 from app.infrastructure.room_delivery import RoomDelivery
 from app.infrastructure.routine_context import RoutineContextPreparation
 from app.infrastructure.watch_delivery import WatchWakeDelivery
-from app.services import room_completion, thread_agent_requests
+from app.boundary.sharing import bind_agent_consent, bind_agent_sharing, bind_service_agreements, bind_sharing_reads, bind_starter_access
+from app.infrastructure.postgres.agent_consent import PostgresConsentAccess, PostgresConsentGrants, PostgresConsentRequests
+from app.infrastructure.postgres.agent_sharing import PostgresSharingGrants, PostgresSharingInvites, PostgresSharingMemberships
+from app.infrastructure.postgres.request_rights import (
+    PostgresServiceAgreements, PostgresStarterFacts, open_room_request_scope, open_sharing_projections, room_request_access,
+)
+from app.infrastructure.postgres.held_work import PostgresHeldReleaseFacts, PostgresHeldTasks, PostgresSharingMessages
+from app.services import room_completion
 from app.services.event_delivery import notify_hosted_reply, notify_posted_people, publish_event_snapshot
 from app.services.message_staging import bind_message_writes
 from app.boundary.owned_change_recording import bind_owned_change_recording
@@ -124,6 +135,10 @@ class ApprovalExpiryRunner:
 class ApprovalDecisionStaging:
     """Keep each special decision in the session and order of the Approval operation."""
 
+    def __init__(self, held_work, consent):
+        self._held_work = held_work
+        self._consent = consent
+
     def artifact(self, workspace: ApprovalWorkspace, approval: ApprovalRecord, actor: DecisionActor) -> None:
         from app.services.public_shares import resolve_request
 
@@ -132,14 +147,10 @@ class ApprovalDecisionStaging:
             resolve_request(db, workspace, approval, actor.id, actor.label)
 
     def consent(self, workspace: ApprovalWorkspace, approval: ApprovalRecord, actor: DecisionActor) -> None:
-        from app.services.agent_sharing_requests import resolve_request
-
-        resolve_request(_scope_state.get().store.db, workspace, approval, actor.id, actor.label)
+        self._consent.stage_consent_decision(workspace, approval, actor)
 
     def held_work(self, workspace: ApprovalWorkspace, approval: ApprovalRecord, actor: DecisionActor) -> None:
-        from app.services.service_requests import release_request
-
-        release_request(_scope_state.get().store.db, workspace, approval, actor.label)
+        self._held_work.stage_held_decision(workspace, approval, actor.label)
 
 
 async def run_with_async_effects(open_scope, operation, workspace_id, request):
@@ -229,7 +240,7 @@ def bind_read_ports():
     bind_room_lifecycle(room_lifecycle, open_read_scope)
     routines = PostgresRoutines()
     bind_routines(RoutineOperations(work, routines, PostgresRoutineAccess(), rooms,
-                                    RoutineContextPreparation()), open_routine_scope)
+                                    RoutineContextPreparation()), open_routine_scope, PostgresWorkspaceRequestAccess())
     commands = PostgresAgentCommands(work)
     network_events.bind_network_events(
         WorkspaceEvents(work, PostgresNetworkEvents(), commands, PostgresPresence()),
@@ -256,9 +267,13 @@ def bind_read_ports():
     cloud_agent.bind_direct_reply(post_hosted_direct_reply)
     delivery = RoomDelivery(invoke_hosted)
     run_routing = partial(run_with_async_effects, _background_scope)
+    bind_sharing_reads(open_room_request_scope, open_sharing_projections)
+    bind_starter_access(StarterAccess(PostgresStarterFacts()), open_read_scope)
+    bind_service_agreements(ServiceAgreements(work, PostgresServiceAgreements()), open_read_scope)
+
     def completion_access(room, agent, requester):
         store = _scope_state.get().store
-        return thread_agent_requests.request_access(store.db, store.workspace_id, room, agent, requester)
+        return room_request_access(store.db, store.workspace_id, room, agent, requester)
 
     completion = RoomCompletion(work, PostgresRoomCompletion(messages, completion_access), room_completion, delivery)
     tasks = PostgresTaskProgress(work)
@@ -268,10 +283,17 @@ def bind_read_ports():
     posts = RoomMessages(work, messages, RoomPostRules(room), room, room)
     workspace_access = PostgresWorkspaceAccess()
     approval_access = PostgresApprovalAccess()
+    sharing_messages = PostgresSharingMessages(posts, direct, open_room_post_scope, schedule_parent_post)
+    held_work = HeldWork(PostgresHeldReleaseFacts(), sharing_messages, PostgresHeldTasks(), approvals)
+    consent = AgentConsent(work, PostgresConsentAccess(), PostgresConsentRequests(), PostgresConsentGrants(),
+                           sharing_messages, notification_staging)
+    bind_agent_consent(consent, open_read_scope)
+    bind_agent_sharing(AgentSharing(work, PostgresSharingMemberships(), PostgresSharingGrants(), PostgresSharingInvites(),
+                                   notification_staging), open_read_scope)
     approval_operations = ApprovalOperations(
         work, approvals, PostgresApprovalPolicies(), approval_access, ModelApprovalApplicability(),
         PostgresApprovalSubjects(), approvals, PostgresApprovalMessages(posts, open_room_post_scope, schedule_parent_post),
-        notification_staging, ApprovalDecisionStaging(), config.APPROVAL_TTL_HOURS, workspace_access=workspace_access,
+        notification_staging, ApprovalDecisionStaging(held_work, consent), config.APPROVAL_TTL_HOURS, workspace_access=workspace_access,
     )
     bind_approvals(approval_operations, open_read_scope)
     bind_notifications(NotificationOperations(work, notifications, PostgresNotificationAccess(), approvals,

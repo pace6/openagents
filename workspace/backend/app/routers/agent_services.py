@@ -4,15 +4,17 @@ from typing import Optional
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException
 from pydantic_core import PydanticCustomError
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import select, func
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app.database import get_db
-from app.models import AgentService, Channel, WorkspaceMember, WorkspaceMembership, User
-from app.response import success_response
-from app.routers.sharing import _load, _person_only, _after_message_hooks
+from app.models import Channel
+from app.response import json_response, success_response
+from app.routers.sharing import _load, _after_message_hooks
 from app.services.message_staging import try_stage_message_blocking
 from app.boundary.room_lifecycle import stage_trusted_room
-from app.services.access_model import can_use_service, service_resource
+from app.boundary.sharing import service_agreements, starter_access
+from app.business.services import ServiceAgreement
+from app.business.sharing import StartRefused
 from openagents.core.onm_events import Event
 
 router = APIRouter(prefix="/v1/services", tags=["Services"])
@@ -37,33 +39,13 @@ class RequestInput(BaseModel):
     content: str = Field(min_length=1, max_length=30000)
 
 
-def _get(db, wid, sid):
-    service = db.execute(select(AgentService).where(AgentService.workspace_id == wid, AgentService.id == sid)).scalar_one_or_none()
-    if service is None:
-        raise HTTPException(404, "Service not found")
-    return service
-
-
-def _save(db, ctx, body, service=None):
-    agent = db.get(WorkspaceMember, (ctx.wid, body.agent_name))
-    if not agent or agent.status == "removed" or not ctx.viewer.email or agent.owner_email != ctx.viewer.email:
-        raise HTTPException(403, "Create services only from your own agents")
-    if service and service.owner_email != ctx.viewer.email:
-        raise HTTPException(403, "Only the service owner can change it")
-    if service and service.agent_name != body.agent_name:
-        raise HTTPException(422, "Create a new service to use a different agent")
-    values = body.model_dump()
-    reviewer = (body.request_approver_email or "").strip().lower() or None
-    if reviewer and not db.execute(select(User.id).join(WorkspaceMembership).where(WorkspaceMembership.workspace_id == ctx.wid, WorkspaceMembership.role.in_(["owner", "admin", "member"]), func.lower(User.email) == reviewer)).first():
-        raise HTTPException(422, "Choose a workspace member to approve requests")
-    values['request_approver_email'] = reviewer
-    if service is None:
-        service = AgentService(workspace_id=ctx.wid, owner_email=ctx.viewer.email)
-        db.add(service)
-    for key, value in values.items():
-        setattr(service, key, value)
-    db.commit()
-    return service
+def _agree(db, ctx, body, key=None):
+    with service_agreements(db, ctx.wid, ctx.viewer) as services:
+        try:
+            service = services.agree_service(ctx.wid, ctx.viewer.email, ServiceAgreement(**body.model_dump()), key)
+        except StartRefused as exc:
+            raise HTTPException(exc.status, str(exc)) from exc
+    return success_response(serialize(service, ctx.viewer.email))
 
 
 def serialize(service, email):
@@ -77,33 +59,32 @@ def serialize(service, email):
 def list_services(network: str, db: Session = Depends(get_db), x_workspace_token: Optional[str] = Header(None), authorization: Optional[str] = Header(None)):
     ctx, err = _load(db, network, x_workspace_token, authorization)
     if err: return err
-    services = db.execute(select(AgentService).where(AgentService.workspace_id == ctx.wid).order_by(AgentService.created_at)).scalars()
-    return success_response([serialize(s, ctx.viewer.email) for s in services if can_use_service(db, ctx.wid, ctx.viewer, s)])
+    with service_agreements(db, ctx.wid, ctx.viewer) as services:
+        return success_response([serialize(service, ctx.viewer.email) for service in services.list_services(ctx.wid)])
 
 @router.post("")
 def create_service(body: ServiceInput, network: str, db: Session = Depends(get_db), x_workspace_token: Optional[str] = Header(None), authorization: Optional[str] = Header(None)):
     ctx, err = _load(db, network, x_workspace_token, authorization)
     if err: return err
-    return success_response(serialize(_save(db, ctx, body), ctx.viewer.email))
+    return _agree(db, ctx, body)
 
 @router.patch("/{sid}")
 def update_service(sid: str, body: ServiceInput, network: str, db: Session = Depends(get_db), x_workspace_token: Optional[str] = Header(None), authorization: Optional[str] = Header(None)):
     ctx, err = _load(db, network, x_workspace_token, authorization)
     if err: return err
-    return success_response(serialize(_save(db, ctx, body, _get(db, ctx.wid, sid)), ctx.viewer.email))
+    return _agree(db, ctx, body, sid)
 
 @router.post("/{sid}/requests")
 def start_service_request(sid: str, body: RequestInput, network: str, background_tasks: BackgroundTasks, db: Session = Depends(get_db, scope="function"), x_workspace_token: Optional[str] = Header(None), authorization: Optional[str] = Header(None)):
     ctx, err = _load(db, network, x_workspace_token, authorization)
     if err: return err
-    err = _person_only(ctx)
-    if err: return err
-    service = _get(db, ctx.wid, sid)
-    if not can_use_service(db, ctx.wid, ctx.viewer, service):
-        raise HTTPException(403, "You do not have access to this service")
-    content = body.content.strip()
-    if not content:
-        raise HTTPException(422, "Request is required")
+    with starter_access(db, ctx.wid, ctx.viewer) as access:
+        try:
+            service, content = access.authorize_service_start(ctx.wid, ctx.viewer.email, sid, body.content)
+        except StartRefused as exc:
+            if exc.detail:
+                raise HTTPException(exc.status, str(exc)) from exc
+            return json_response(exc.status, str(exc))
     name, email = f"service-{uuid.uuid4().hex[:12]}", ctx.viewer.email
     source = f"human:{email}"
     created = stage_trusted_room(db, ctx.workspace, token=ctx.workspace.password_hash, source=source, creation={

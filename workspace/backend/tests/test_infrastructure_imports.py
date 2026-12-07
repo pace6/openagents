@@ -24,9 +24,7 @@ STANDING_EDGES = {
     ("app.services.agent_hub", "app.routers.network"): IN_PROCESS_CLIENT,
 }
 LEGACY_EDGES = {
-    ("app.services.thread_agent_requests", "app.boundary.issues"): "Issue sharing reads for agent request rights, removed by the Approval/Sharing slice.",
     ("app.services.guest_links", "app.boundary.conversations"): "Guest chat reads, removed by the Sharing/Access slice.",
-    ("app.services.agent_sharing_requests", "app.routers.sharing"): "Agent sharing request membership, removed by the Sharing/Access slice.",
     ("app.services.public_shares", "app.routers.web_projects"): "Shared project archive reads, removed by the Sharing/Access slice.",
     ("app.services.bot_rooms", "app.boundary.conversations"): "Bot room reads, removed by the bot tools boundary slice.",
     ("app.services.grokbot_agent", "app.boundary.conversations"): "Grok thread-history reads through conversation_reads; removed with the agent runtimes slice.",
@@ -38,7 +36,6 @@ LEGACY_EDGES = {
 # These entry imports converge on the same legacy routing and agent services.
 # Each allowance applies only to the named first import and terminal edge.
 ROOM_ROUTING_EDGES = (
-    ("app.services.thread_agent_requests", "app.boundary.issues"),
     ("app.services.bot_rooms", "app.boundary.conversations"),
     ("app.services.grokbot_agent", "app.boundary.conversations"),
     ("app.services.guest_links", "app.boundary.conversations"),
@@ -51,13 +48,9 @@ ROOM_ROUTING_EDGES = (
 )
 WORKFLOW_ROOM_ROUTING_EDGES = tuple(
     edge for edge in ROOM_ROUTING_EDGES
-    if edge[0] not in {"app.services.thread_agent_requests", "app.services.guest_links"}
+    if edge[0] != "app.services.guest_links"
 )
 ADAPTER_ENTRY_OWNERS = {
-    ("deferred_routing", "app.services.service_requests"): "Approval/Sharing slice.",
-    ("room_messages", "app.services.review_handoff"): "Workflow slice.",
-    ("room_messages", "app.services.service_requests"): "Approval/Sharing slice.",
-    ("room_messages", "app.services.thread_agent_requests"): "Approval/Sharing slice: agent request rights in rooms, including Issues' rule for issue-work and task rooms.",
     ("room_messages", "app.services.workflow"): "Workflow slice.",
 }
 ADAPTER_EDGE_EXCEPTIONS = {
@@ -75,6 +68,8 @@ LEGACY_ADAPTER_IMPORTS = {
 }
 # These imports are permitted by the tier rules and tracked until their owners move them.
 TEMPORARY_IMPORTS = {
+    ("app.infrastructure.postgres.room_messages", "app.services.review_handoff", "reviewer_targets"):
+        "Workflow slice: review handoff reads the owned request right.",
     ("app.infrastructure.postgres.scheduled_messages", "app.access", "verify_workspace_access"):
         "Sharing/Workspace push 2: the Access fact for scheduled event writes.",
     ("app.infrastructure.postgres.access", "app.access", "approval_decision_actor"):
@@ -83,35 +78,27 @@ TEMPORARY_IMPORTS = {
         "Sharing/Workspace push 2: Workspace access for policy replacement and notification id operations.",
     ("app.infrastructure.postgres.approvals", "app.access", "resolve_current_user"):
         "Sharing/Workspace push 2: the profile read for the policy editor.",
-    ("app.infrastructure.postgres.approvals", "app.access", "verify_workspace_access"):
-        "Approval/Sharing push 3: the current shared event credential for approval writes.",
     ("app.infrastructure.postgres.approvals", "app.services.approval_cards", "linked_task"):
         "Tasks slice: the linked task read before approval parking or restoration.",
     ("app.infrastructure.postgres.approvals", "app.services.approvals", "agent_owner_email"):
         "Approval/Sharing push 3: the current agent owner fact for requests and approval readback.",
-    ("app.infrastructure.postgres.approvals", "app.services.room_agent_event_access", "scoped_node"):
-        "Approval/Sharing push 3: the scoped connection lookup for an event write.",
-    ("app.infrastructure.postgres.approvals", "app.services.room_agent_event_access", "scoped_event_allowed"):
-        "Approval/Sharing push 3: the scoped connection's right to post the event.",
-    ("app.infrastructure.postgres.approvals", "app.services.room_agent_event_access", "sanitize_scoped_post"):
-        "Approval/Sharing push 3: the payload and target limits on a scoped post.",
+    ("app.infrastructure.postgres.access", "app.services.room_agent_event_access", "scoped_node"):
+        "Sharing/Workspace: the scoped connection lookup for an event write.",
+    ("app.infrastructure.postgres.access", "app.services.room_agent_event_access", "scoped_event_allowed"):
+        "Sharing/Workspace: the scoped connection's right to post the event.",
+    ("app.infrastructure.postgres.access", "app.services.room_agent_event_access", "sanitize_scoped_post"):
+        "Sharing/Workspace: the payload and target limits on a scoped post.",
     ("app.infrastructure.postgres.notifications", "app.services.visibility", "hidden_channel_names"):
         "Sharing/Workspace push 2: the room visibility fact for the notification inbox.",
     ("app.read_composition", "app.services.public_shares", "resolve_request"):
         "Approval/Sharing push 4: the artifact-publication decision bridge.",
-    ("app.read_composition", "app.services.agent_sharing_requests", "resolve_request"):
-        "Approval/Sharing push 3: the agent-consent decision bridge.",
-    ("app.read_composition", "app.services.service_requests", "release_request"):
-        "Approval/Sharing push 3: the held Room, Issue and service work decision bridge.",
     ("app.infrastructure.postgres.files", "app.access", "verify_workspace_access"):
         "Sharing/Workspace push 2: the Access facts for a file event's credential (FileEvents) "
         "and a file move's member check (FileAccess.credential_holds).",
 }
 BRIDGE_RECEIVERS = ("app.services", "app.infrastructure", "app.business", "app.mods")
 MESSAGE_STAGING_OWNERS = {
-    "app.services.service_requests": "Approval/Sharing",
     "app.services.public_shares": "Approval/Sharing",
-    "app.services.agent_sharing_requests": "Approval/Sharing",
     "app.services.guest_links": "Sharing/Access",
     "app.services.workflow": "Workflow",
     "app.services.integrations": "Service integrations",

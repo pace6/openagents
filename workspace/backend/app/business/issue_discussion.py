@@ -161,10 +161,13 @@ class IssueDiscussionStore(Protocol):
     def ordered_files(self, ids: Sequence[str]) -> list[FileView]: ...
 
 
-class IssueDiscussionAccess(IssueRoomAccess, Protocol):
+class IssueRequestRight(Protocol):
+    def can_request(self, agent: RequestAgent, email: str | None) -> RequestRight: ...
+
+
+class IssueDiscussionAccess(IssueRoomAccess, IssueRequestRight, Protocol):
     def participant(self, kind: str, key: str) -> ParticipantFact | None: ...
     def public_room(self, room: LinkedIssueRoom) -> bool: ...
-    def can_request(self, agent: RequestAgent, email: str | None) -> RequestRight: ...
     def owner_name(self, email: str | None) -> str | None: ...
     def file_facts(self, ids: Sequence[str], reader: IssueAttachmentReader) -> list[tuple[FileView, bool]]: ...
     def knowledge_facts(self, ids: Sequence[str], reader: IssueAttachmentReader) -> list[tuple[KnowledgeView, bool]]: ...
@@ -244,37 +247,11 @@ def request_access_from_facts(agent: RequestAgent | None, email: str | None, rig
     return "no"
 
 
-class IssueDiscussions:
-    def __init__(self, work: IssueDiscussionWork, issues: Issues, discussion: IssueDiscussionStore,
-                 access: IssueDiscussionAccess, attachments: IssueAttachments, signals: IssueDiscussionSignals,
-                 approvals: IssueApprovalStaging, rooms: IssueWorkRooms):
-        self.work = work
+class IssueSharingReads:
+    def __init__(self, issues: Issues, discussion: IssueDiscussionStore, access: IssueRequestRight):
         self.issues = issues
         self.discussion = discussion
         self.access = access
-        self.attachments = attachments
-        self.signals = signals
-        self.approvals = approvals
-        self.rooms = rooms
-
-    @contextmanager
-    def _transaction(self):
-        self.work.open()
-        try:
-            yield
-        except Exception:
-            self.work.rollback()
-            raise
-
-    def _commit(self):
-        self.work.write()
-        self.work.commit()
-
-    def _issue(self, key, *, lock=False):
-        issue = self.issues.get(key, lock=lock)
-        if issue is None:
-            raise IssueRejected("missing", "Issue not found")
-        return issue
 
     def _roster(self, issue, rooms):
         return effective_roster(IssueAuthor(issue.created_by, issue.created_by_name or ""),
@@ -313,6 +290,36 @@ class IssueDiscussions:
                 names.update(member.agent_name for member in members if (member.owner_email or "").lower() == email
                              and f"openagents:{member.agent_name}" in sources)
         return names
+
+class IssueDiscussions(IssueSharingReads):
+    def __init__(self, work: IssueDiscussionWork, issues: Issues, discussion: IssueDiscussionStore,
+                 access: IssueDiscussionAccess, attachments: IssueAttachments, signals: IssueDiscussionSignals,
+                 approvals: IssueApprovalStaging, rooms: IssueWorkRooms):
+        super().__init__(issues, discussion, access)
+        self.work = work
+        self.attachments = attachments
+        self.signals = signals
+        self.approvals = approvals
+        self.rooms = rooms
+
+    @contextmanager
+    def _transaction(self):
+        self.work.open()
+        try:
+            yield
+        except Exception:
+            self.work.rollback()
+            raise
+
+    def _commit(self):
+        self.work.write()
+        self.work.commit()
+
+    def _issue(self, key, *, lock=False):
+        issue = self.issues.get(key, lock=lock)
+        if issue is None:
+            raise IssueRejected("missing", "Issue not found")
+        return issue
 
     def _visible_rooms(self, issue, reader):
         return [room for room in self.issues.linked_rooms(issue) if self.access.can_view_room(reader, room.name)]

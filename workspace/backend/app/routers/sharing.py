@@ -34,12 +34,12 @@ Registered in app/main.py up front so milestone branches never touch main.py.
 
 import logging
 import re
-import secrets
 import uuid
-from datetime import datetime, timedelta, timezone
+from dataclasses import asdict
+from datetime import datetime, timezone
 from typing import Dict, Iterable, List, Optional
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -47,8 +47,10 @@ from sqlalchemy.orm import Session
 from app.access import resolve_user_role, role_at_least, verify_workspace_access
 from app.config import config
 from app.boundary.room_lifecycle import stage_trusted_room
+from app.boundary.sharing import agent_sharing_operations
+from app.business.agent_sharing import AgentInvitation, SharingRefused, valid_email as _valid_email
 from app.database import get_db
-from app.models import AgentPin, Channel, ChannelHumanMember, ChannelMember, FileRecord, User, Workspace, WorkspaceInvite, WorkspaceMember
+from app.models import AgentPin, Channel, ChannelHumanMember, ChannelMember, FileRecord, User, Workspace, WorkspaceMember
 from app.response import ResponseCode, json_response, success_response
 from app.services.access_model import is_workspace_member as _is_workspace_member
 from app.services.message_staging import try_stage_message_blocking
@@ -62,13 +64,10 @@ from app.routers.network import (
 from app.services.notify import notify
 from app.services.access_model import (
     agent_usable_by,
-    create_grant,
     legacy_agent_visibility,
     normalize_visibility,
     resource_for_channel,
-    revoke_grants,
 )
-from app.services.access_model import active_grants as _active_resource_grants
 from app.services.access_model import can_manage as _can_manage_resource
 from app.services.event_store import (
     Channel as EventChannel,
@@ -123,13 +122,6 @@ class AgentRequestCreate(BaseModel):
 def _norm(email: Optional[str]) -> Optional[str]:
     e = (email or "").strip().lower()
     return e or None
-
-
-def _valid_email(email: Optional[str]) -> bool:
-    if not email:
-        return False
-    parts = email.split("@")
-    return len(parts) == 2 and all(parts) and not any(c.isspace() for c in email)
 
 
 class _Ctx:
@@ -203,54 +195,14 @@ def _actor_source(ctx: _Ctx) -> str:
     return f"human:{ctx.viewer.email}" if ctx.viewer.email else "system:sharing"
 
 
-def _invite_url(token: str) -> str:
-    return f"{config.FRONTEND_BASE_URL}/invite/{token}"
-
-
-def _create_target_invite(db: Session, ctx: _Ctx, *, email: str, target_kind: str,
-                          target_id: str, note: Optional[str]) -> WorkspaceInvite:
-    """A member-role invite that lands on the thread/agent being shared."""
-    invite = WorkspaceInvite(
-        workspace_id=ctx.workspace.id,
-        token=secrets.token_urlsafe(32),
-        email=email,
-        role="member",
-        created_by=ctx.viewer.email,
-        expires_at=datetime.now(timezone.utc) + timedelta(days=config.INVITE_TTL_DAYS),
-        target_kind=target_kind,
-        target_id=target_id,
-        note=(note or "").strip() or None,
-    )
-    db.add(invite)
-    db.flush()
-    return invite
-
-
-def _send_invite_mail(db: Session, ctx: _Ctx, invite: WorkspaceInvite) -> bool:
-    """Best-effort: same email the workspace-level invite sends (no-op without
-    a provider). The link is always returned to the caller regardless."""
-    try:
-        from app.services.email import send_invite_email
-        return send_invite_email(
-            to=invite.email,
-            workspace_name=ctx.workspace.name,
-            role=invite.role,
-            invite_url=_invite_url(invite.token),
-            invited_by=_actor_name(db, ctx) if ctx.viewer.email else None,
-        )
-    except Exception:
-        logger.warning("sharing: invite email failed for %s", invite.email, exc_info=True)
-        return False
-
-
-def _invited_response(db: Session, ctx: _Ctx, invite: WorkspaceInvite, flag: str) -> dict:
+def _invited_response(invite: AgentInvitation, flag: str) -> dict:
     return success_response({
         flag: False,
         "invited": True,
         "email": invite.email,
         "invite_token": invite.token,
-        "invite_url": _invite_url(invite.token),
-        "email_sent": _send_invite_mail(db, ctx, invite),
+        "invite_url": invite.url,
+        "email_sent": invite.email_sent,
     })
 
 
@@ -279,10 +231,6 @@ def _can_manage_agent(ctx: _Ctx, member: WorkspaceMember) -> bool:
 
 def _channel_title(channel: Channel) -> str:
     return channel.title or channel.name
-
-
-def _agent_label(member: WorkspaceMember) -> str:
-    return f"@{member.agent_name}"
 
 
 def _channel_messages(db: Session, ctx: _Ctx, channel: Channel) -> List[dict]:
@@ -343,11 +291,11 @@ def list_participants(
             ).scalars().all()
         }
     usable = agent_usable_by(db, ctx.wid, agent_names)
-    from app.services.thread_agent_requests import request_access_for_room
-    from app.services.agent_sharing_requests import pending_requests_for_agents
+    from app.boundary.sharing import consent_operations, room_request_access_for_agents
     people = {h.user_email for h in human_rows}
-    request_access = request_access_for_room(db, ctx.wid, ch, list(members.values()), ctx.viewer.email, people)
-    direct_requests, thread_requests = pending_requests_for_agents(db, ctx.wid, ch.name, agent_names, ctx.viewer.email)
+    request_access = room_request_access_for_agents(db, ctx.wid, ch, list(members.values()), ctx.viewer.email, people)
+    with consent_operations(db, ctx.wid, ctx.viewer) as sharing:
+        direct_requests, thread_requests = sharing.pending_agent_access(ctx.wid, ch.name, agent_names, ctx.viewer.email)
     owner_names = _display_names(db, [m.owner_email for m in members.values() if m.owner_email])
     agents = []
     for name in agent_names:
@@ -375,7 +323,7 @@ def list_participants(
     participant = bool(ctx.viewer.email and ctx.viewer.email in people)
     manage = can_manage_thread_settings(db, ctx.viewer, ch, people=people)
     own_agents = [a for a in agents if ctx.viewer.email and _norm(a["owner_email"]) == ctx.viewer.email]
-    from app.services.thread_agent_requests import sharing_mode
+    from app.business.sharing import sharing_mode
     from app.config import config
     sharing = db.get(ChannelAgentSharing, (ch.id, ctx.viewer.email)) if ctx.viewer.email else None
     from app.services.thread_collaboration import settings as collaboration_settings
@@ -423,10 +371,9 @@ def add_participant(
         return json_response(ResponseCode.BAD_REQUEST, "A valid email is required")
 
     if not _is_workspace_member(db, ctx.workspace, email):
-        invite = _create_target_invite(db, ctx, email=email, target_kind="channel", target_id=ch.name, note=body.note)
-        db.commit()
-        logger.info("sharing: %s invited %s to thread %s (invite %s)", ctx.viewer.email or "machine", email, ch.name, invite.id)
-        return _invited_response(db, ctx, invite, "added")
+        with agent_sharing_operations(db, ctx.wid, ctx.viewer) as (sharing, actor):
+            invite = sharing.invite_room_participant(ctx.workspace, actor, ch.name, email, body.note)
+        return _invited_response(invite, "added")
 
     added = add_channel_participant(db, ch, email)
     if added:
@@ -639,13 +586,6 @@ def agent_directory(
 # Agent grants
 # ---------------------------------------------------------------------------
 
-def _active_grants(db: Session, ctx: _Ctx, agent: str, email: Optional[str] = None) -> list:
-    """Shim: the person-grants of an agent, now rows of resource_grants
-    (resource_kind agent, grantee_kind human)."""
-    grantee = ("human", email) if email else None
-    return [g for g in _active_resource_grants(db, ctx.wid, "agent", agent, grantee) if g.grantee_kind == "human"]
-
-
 @router.get("/agents/{agent}/grants")
 def list_grants(
     agent: str,
@@ -657,23 +597,16 @@ def list_grants(
     ctx, err = _load(db, network, x_workspace_token, authorization)
     if err:
         return err
-    member = _get_agent(db, ctx, agent)
-    if member is None:
-        return json_response(ResponseCode.NOT_FOUND, "Agent not found")
-    if not _can_manage_agent(ctx, member):
-        return json_response(ResponseCode.FORBIDDEN, "Only the agent's owner or an admin can see who it is shared with")
-    grants = _active_grants(db, ctx, member.agent_name)
-    names = _display_names(db, [g.grantee_id for g in grants])
-    return success_response({"grants": [{
-        "id": g.id,
-        "email": g.grantee_id,
-        "display_name": names.get(g.grantee_id),
-        "granted_by": g.granted_by,
-        "note": g.note,
-        "rights": list(g.rights or []),
-        "expires_at": g.expires_at.isoformat() if g.expires_at else None,
-        "created_at": g.created_at.isoformat() if g.created_at else None,
-    } for g in grants]})
+    with agent_sharing_operations(db, ctx.wid, ctx.viewer) as (sharing, actor):
+        try:
+            grants = sharing.list_agent_grants(ctx.wid, actor, agent)
+        except SharingRefused as exc:
+            return json_response(exc.status, str(exc))
+    return success_response({"grants": [
+        {**asdict(grant), "expires_at": grant.expires_at.isoformat() if grant.expires_at else None,
+         "created_at": grant.created_at.isoformat() if grant.created_at else None}
+        for grant in grants
+    ]})
 
 
 @router.post("/agents/{agent}/grants")
@@ -689,42 +622,17 @@ def add_grant(
     ctx, err = _load(db, body.network, x_workspace_token, authorization)
     if err:
         return err
-    member = _get_agent(db, ctx, agent)
-    if member is None:
-        return json_response(ResponseCode.NOT_FOUND, "Agent not found")
-    from app.services.personal_assistant import require_group_agent
-    require_group_agent(db, ctx.wid, agent)
-    if not _can_manage_agent(ctx, member):
-        return json_response(ResponseCode.FORBIDDEN, "Only the agent's owner or an admin can share it")
-    email = _norm(body.email)
-    if not _valid_email(email):
-        return json_response(ResponseCode.BAD_REQUEST, "A valid email is required")
-
-    if not _is_workspace_member(db, ctx.workspace, email):
-        invite = _create_target_invite(db, ctx, email=email, target_kind="agent", target_id=member.agent_name, note=body.note)
-        db.commit()
-        logger.info("sharing: %s invited %s to agent %s (invite %s)", ctx.viewer.email or "machine", email, member.agent_name, invite.id)
-        return _invited_response(db, ctx, invite, "granted")
-
-    note = (body.note or "").strip() or None
-    if _active_grants(db, ctx, member.agent_name, email):
-        return success_response({"granted": True, "email": email, "already_granted": True})
-
-    create_grant(
-        db, ctx.wid, resource_kind="agent", resource_id=member.agent_name, grantee_kind="human",
-        grantee_id=email, rights=["read", "act"], granted_by=ctx.viewer.email, note=note,
-    )
-    notify(
-        db, ctx.wid,
-        source=_actor_source(ctx),
-        title=f"{_actor_name(db, ctx)} shared {_agent_label(member)} with you",
-        message=note or member.purpose or f"You can now start requests with {_agent_label(member)}.",
-        recipient_email=email,
-        kind="share",
-        action_ref=f"agent:{member.agent_name}",
-    )
-    db.commit()
-    return success_response({"granted": True, "email": email})
+    with agent_sharing_operations(db, ctx.wid, ctx.viewer) as (sharing, actor):
+        try:
+            receipt = sharing.grant_agent(ctx.workspace, actor, agent, body.email, body.note)
+        except SharingRefused as exc:
+            if exc.detail:
+                raise HTTPException(exc.status, str(exc)) from exc
+            return json_response(exc.status, str(exc))
+    if isinstance(receipt, AgentInvitation):
+        return _invited_response(receipt, "granted")
+    return success_response({"granted": True, "email": receipt.email,
+                             **({"already_granted": True} if receipt.already_granted else {})})
 
 
 @router.delete("/agents/{agent}/grants/{email}")
@@ -740,15 +648,11 @@ def revoke_grant(
     ctx, err = _load(db, network, x_workspace_token, authorization)
     if err:
         return err
-    member = _get_agent(db, ctx, agent)
-    if member is None:
-        return json_response(ResponseCode.NOT_FOUND, "Agent not found")
-    if not _can_manage_agent(ctx, member):
-        return json_response(ResponseCode.FORBIDDEN, "Only the agent's owner or an admin can revoke access")
-    email = _norm(email)
-    revoke_grants(db, ctx.wid, resource_kind="agent", resource_id=member.agent_name, grantee_kind="human",
-                  grantee_id=email, by=ctx.viewer.email)
-    db.commit()
+    with agent_sharing_operations(db, ctx.wid, ctx.viewer) as (sharing, actor):
+        try:
+            email = sharing.revoke_agent(ctx.wid, actor, agent, email)
+        except SharingRefused as exc:
+            return json_response(exc.status, str(exc))
     return success_response({"revoked": True, "email": email})
 
 
@@ -903,21 +807,16 @@ def start_request(
     ctx, err = _load(db, body.network, x_workspace_token, authorization)
     if err:
         return err
-    err = _person_only(ctx)
-    if err:
-        return err
-    content = (body.content or "").strip()
-    if not content:
-        return json_response(ResponseCode.BAD_REQUEST, "content is required")
-    member = _get_agent(db, ctx, agent)
-    if member is None:
-        return json_response(ResponseCode.NOT_FOUND, "Agent not found")
-    from app.services.access_model import can_start_agent_thread
-    if not can_start_agent_thread(db, ctx.wid, ctx.viewer, member):
-        return json_response(ResponseCode.FORBIDDEN, "You do not have access to this agent")
+    from app.boundary.sharing import starter_access
+    from app.business.sharing import StartRefused
 
-    from app.services.personal_assistant import require_group_agent
-    require_group_agent(db, ctx.wid, agent)
+    with starter_access(db, ctx.wid, ctx.viewer) as access:
+        try:
+            member, content = access.authorize_agent_start(ctx.wid, ctx.viewer.email, agent, body.content)
+        except StartRefused as exc:
+            if exc.detail:
+                raise HTTPException(exc.status, str(exc)) from exc
+            return json_response(exc.status, str(exc))
 
     email = ctx.viewer.email
     source = f"human:{_actor_name(db, ctx)}"

@@ -62,7 +62,7 @@ def test_thread_access_never_grants_direct_or_other_thread_access(client, worksp
     from app.config import config
     monkeypatch.setattr(config, "THREAD_AGENT_ACCESS_ENABLED", True)
     from app.models import ChannelMember
-    from app.services.thread_agent_requests import request_access
+    from app.infrastructure.postgres.request_rights import room_request_access as request_access
     from app.services.access_model import Principal, explain, resource_for_agent
     endpoint = '/v1/channels/settings-test/agents/agent-alpha/thread-access-requests'
     first = client.post(endpoint, headers=_bearer('vic', workspace), json={'network': workspace['id']})

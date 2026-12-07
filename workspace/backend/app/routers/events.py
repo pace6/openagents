@@ -659,7 +659,7 @@ def resolve_routing_choice(
     from fastapi import HTTPException
     from app.models import WorkspaceMember
     from app.services.visibility import resolve_viewer, can_view_channel
-    from app.services.thread_agent_requests import request_access
+    from app.boundary.sharing import room_request_access
     from app.services.workflow import get_active_run
     workspace = db.execute(select(Workspace).where(_workspace_filter(network))).scalar_one_or_none()
     if not workspace or not _verify_workspace_access(workspace, x_workspace_token, authorization):
@@ -705,7 +705,7 @@ def resolve_routing_choice(
     if (body.agent not in choice.get("candidates", []) or not member or member.status == "removed"
             or (body.reclassify and member.status != "online")
             or not db.get(ChannelMember, (channel.id, body.agent))
-            or request_access(db, str(workspace.id), channel, member, viewer.email.lower()) == "no"):
+            or room_request_access(db, str(workspace.id), channel, member, viewer.email.lower()) == "no"):
         raise HTTPException(403, "This agent is no longer available to you in this thread")
     if get_active_run(db, str(workspace.id), channel.name):
         raise HTTPException(409, "A workflow is now running in this thread")

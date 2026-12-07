@@ -368,8 +368,8 @@ class TestIssueWork:
         assert response.status_code == 200, response.text
         channel = db.execute(select(Channel).where(Channel.name == f"task:{task['id']}")).scalar_one()
         assert db.get(IssueThread, (issue['id'], channel.id)) is not None
-        from app.services.thread_agent_requests import issue_for_work
-        assert issue_for_work(db, channel).id == issue['id']
+        from app.boundary.issues import issue_for_room
+        assert issue_for_room(db, channel.workspace_id, channel).id == issue['id']
         events = db.execute(select(EventRecord).where(EventRecord.target == f'channel/{channel.name}')).scalars().all()
         assert any('Find the root cause' in (event.payload or {}).get('content', '') for event in events)
         client.patch(f"/v1/tasks/{task['id']}", json={'network':workspace['id'], 'status':'done'}, headers=_headers(workspace))

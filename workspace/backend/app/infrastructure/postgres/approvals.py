@@ -1,20 +1,19 @@
 """Approval reads and writes on the session selected by the entry."""
 
 import logging
-from dataclasses import replace
 from datetime import datetime, timezone
-from types import SimpleNamespace
 
 from openagents.core.onm_events import Event
 from openagents.core.onm_mods import EventRejected
 from sqlalchemy import func, select
 
-from app.access import resolve_current_user, verify_workspace_access
+from app.access import resolve_current_user
 from app.business.approval_cards import STATUS_PENDING
 from app.business.approval_policy import RISKS, normalize_email
 from app.business.approvals import HeldApprovalKind
 from app.business.conversations import ApprovedTarget, Message
 from app.business.room_messages import RoomAddress, RoomMessageStaging, RoomPostMessage
+from app.infrastructure.postgres.access import PostgresSharedEventAccess
 from app.infrastructure.postgres.conversations import _scope_state
 from app.models import (
     ApprovalPolicy, ApprovalRequest, CloudAgentConfig, NotificationRecord, User, Workspace, WorkspaceMember,
@@ -23,7 +22,6 @@ from app.models import (
 from app.services.approval_cards import linked_task
 from app.services.approvals import agent_owner_email
 from app.services.event_store import EventStore, ReceiptId, Service
-from app.services.room_agent_event_access import sanitize_scoped_post, scoped_event_allowed, scoped_node
 
 logger = logging.getLogger("app.boundary.event_access")
 
@@ -177,15 +175,7 @@ class PostgresApprovalAccess:
         return user.email if user else "token"
 
     def event_write_allowed(self, workspace, message):
-        db = _db()
-        credential = workspace.password_hash
-        if verify_workspace_access(workspace, credential, None, db=db, min_role="member"):
-            return message
-        if credential and (node := scoped_node(db, workspace.id, credential)) and scoped_event_allowed(node, message):
-            event = SimpleNamespace(type=message.type, payload=message.payload, metadata=message.metadata)
-            sanitize_scoped_post(event)
-            return replace(message, payload=event.payload, metadata=event.metadata)
-        return None
+        return PostgresSharedEventAccess(_db()).message_credential(workspace, message)
 
 
 class PostgresApprovalSubjects:

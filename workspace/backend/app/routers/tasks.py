@@ -558,7 +558,7 @@ def assign_task(
         return json_response(ResponseCode.NOT_FOUND, "Task not found")
 
     if task.issue_id:
-        from app.services.thread_agent_requests import issue_request_access
+        from app.boundary.issues import issue_request_access
         issue_access(body.network, db, x_workspace_token, authorization, write=True)
         with http_issues(db, workspace.id) as issues:
             issue = issues.read_issue_record(task.issue_id)

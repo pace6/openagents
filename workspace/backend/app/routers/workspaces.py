@@ -798,20 +798,17 @@ def update_member(
 
     if body.request_approver_email is not None:
         from app.access import resolve_user_role, role_at_least
+        from app.boundary.sharing import agent_sharing_operations
+        from app.business.agent_sharing import SharingRefused
         from app.services.visibility import resolve_viewer
         viewer = resolve_viewer(db, workspace, x_workspace_token, authorization)
         role = resolve_user_role(db, workspace, authorization) if viewer.is_human else None
-        is_owner = bool(viewer.email) and (member.owner_email or "").lower() == viewer.email
-        if not viewer.is_human or not (is_owner or role_at_least(role, "admin")):
-            return json_response(ResponseCode.FORBIDDEN, "Only the agent's owner or an admin may set request approval")
-        reviewer = body.request_approver_email.strip().lower()
-        if reviewer:
-            eligible = db.execute(select(User.email).join(WorkspaceMembership, WorkspaceMembership.user_id == User.id).where(
-                WorkspaceMembership.workspace_id == workspace.id, func.lower(User.email) == reviewer,
-                WorkspaceMembership.role.in_(["member", "admin", "owner"]))).scalar_one_or_none()
-            if not eligible:
-                return json_response(ResponseCode.BAD_REQUEST, "Choose a current workspace member, admin or owner")
-        member.request_approver_email = reviewer or None
+        with agent_sharing_operations(db, workspace.id, viewer) as (sharing, actor):
+            try:
+                sharing.stage_request_reviewer(str(workspace.id), actor.email, viewer.is_human,
+                                               role_at_least(role, "admin"), member, body.request_approver_email)
+            except SharingRefused as exc:
+                return json_response(exc.status, str(exc))
 
     # v1.1: ownership and the shared profile may only be edited by a machine,
     # an admin/owner, or the agent's own owner. A member may *claim* an

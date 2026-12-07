@@ -1,5 +1,6 @@
 import pytest
 from sqlalchemy import select
+from app.infrastructure.postgres.request_rights import room_request_access
 from app.models import EventRecord, WorkspaceMember
 from app.services.review_handoff import reviewer_targets, reviews_agent
 from tests.test_response_mode import multi_agent_workspace, router_workspace
@@ -35,24 +36,30 @@ def setup_review(db, setup):
     return ws, ch, reviewer, root, event
 
 
+def review(db, workspace, room, event, *, override=None):
+    def access(channel, agent, email):
+        return room_request_access(db, workspace.id, channel, agent, email) if override is None else override
+
+    return reviewer_targets(db, workspace, room, event, request_right=access)
+
+
 def test_dispatch_once_and_no_review_loop(db, multi_agent_workspace):
     ws, ch, reviewer, root, event = setup_review(db, multi_agent_workspace)
-    assert reviewer_targets(db, ws, ch, event) == ['agent-worker']
+    assert review(db, ws, ch, event) == ['agent-worker']
     assert event.metadata['review_handoff']['request_id'] == root.id
-    assert reviewer_targets(db, ws, ch, event) == []
+    assert review(db, ws, ch, event) == []
     event.source = 'openagents:agent-worker'
-    assert reviewer_targets(db, ws, ch, event) == []
+    assert review(db, ws, ch, event) == []
 
 
 @pytest.mark.parametrize('case', ['passive', 'status', 'old-reply', 'greeting', 'permission'])
-def test_no_unauthorized_or_unrelated_review(db, multi_agent_workspace, monkeypatch, case):
+def test_no_unauthorized_or_unrelated_review(db, multi_agent_workspace, case):
     ws, ch, reviewer, root, event = setup_review(db, multi_agent_workspace)
     if case == 'passive': ch.response_mode = 'passive'
     if case == 'status': event.payload['message_type'] = 'status'
     if case == 'old-reply': event.metadata['in_reply_to'] = 'old-human-request'
     if case == 'greeting': root.payload = {'content': 'Hi!'}
-    if case == 'permission': monkeypatch.setattr('app.services.review_handoff.request_access', lambda *args: 'approval')
-    assert reviewer_targets(db, ws, ch, event) == []
+    assert review(db, ws, ch, event, override='approval' if case == 'permission' else None) == []
     if case == 'permission': assert event.metadata['review_handoff']['blocked'] == ['agent-worker']
 
 
@@ -63,7 +70,7 @@ def test_thread_review_role_overrides_global_description(db, multi_agent_workspa
     ws, ch, reviewer, root, event = setup_review(db, multi_agent_workspace)
     save(db, ws.id, ch.name, reviewer.agent_name, 'Research only in this thread', None, ws.creator_email)
     db.flush()
-    assert reviewer_targets(db, ws, ch, event) == []
+    assert review(db, ws, ch, event) == []
     save(db, ws.id, ch.name, reviewer.agent_name, 'Review citations', 'agent-master', ws.creator_email)
     db.flush()
-    assert reviewer_targets(db, ws, ch, event) == ['agent-worker']
+    assert review(db, ws, ch, event) == ['agent-worker']

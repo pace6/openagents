@@ -10,7 +10,7 @@ from typing import cast
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session, SessionTransaction
 
-from app.access import verify_workspace_access
+from app.infrastructure.postgres.access import PostgresSharedEventAccess
 from app.business.room_messages import RoomAddress, RoomMessageStaging, RoomPostMessage
 from app.business.watches import (
     AgentUse, OriginReaders, RoomRead, SavedWake, SubjectTask, Wake, WakeRefused,
@@ -277,7 +277,7 @@ class PostgresWatchAccess:
     def event_write_allowed(self, workspace):
         scope = _scope.get()
         row = scope.workspaces[workspace]
-        return verify_workspace_access(row, row.password_hash, None, db=scope.db, min_role="member")
+        return PostgresSharedEventAccess(scope.db).event_write_allowed(row)
 
 
 class PostgresWatchSubjects:

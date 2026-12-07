@@ -465,28 +465,6 @@ def channel_agents(db: Session, workspace: Workspace, channel: Channel) -> List[
     return out
 
 
-def guest_may_run(db: Session, workspace_id, channel: Optional[Channel], member, email: str) -> bool:
-    """A guest may run an agent of the thread their live link opens — no other."""
-    local = email.strip().lower().split("@", 1)[0]
-    if not local.startswith("guest-") or channel is None:
-        return False
-    guest = db.get(ThreadGuest, local[len("guest-"):])
-    if guest is None or guest.revoked_at is not None:
-        return False
-    link = db.get(ThreadGuestLink, guest.link_id)
-    if (link is None or link.revoked_at is not None or not link.can_post
-            or str(link.workspace_id) != str(workspace_id) or link.channel_name != channel.name
-            or (link.expires_at is not None and _aware(link.expires_at) <= _now())):
-        return False
-    if (link.approval_mode or "none") == "off":
-        return False   # the owner doesn't let guests use the agent
-    if GUEST_CAPABILITY not in (getattr(member, "capabilities", None) or []):
-        # The connected client can't run a guest's turn read-only (an older
-        # launcher): it would run with the owner's full rights. Never route.
-        return False
-    return any(p.agent_name == member.agent_name for p in (channel.participants or []))
-
-
 def guest_for_user(db: Session, link: ThreadGuestLink, email: str, name: Optional[str] = None,
                    create: bool = False) -> Optional[ThreadGuest]:
     """In an invite-only jam the account is the identity: one guest per email, on any device."""

@@ -17,7 +17,7 @@ from app.services.agent_sessions import validate_session
 from app.services.dm_loop_guard import should_quiet
 from app.services.guest_identity import is_guest_agent, is_guest_source
 from app.services.message_identity import human_sender_email
-from app.services.service_request_gate import gate_direct_requests
+from app.infrastructure.postgres.held_work import gate_direct_requests
 
 
 class PostgresDirectMessageContext:

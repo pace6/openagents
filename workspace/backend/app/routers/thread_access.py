@@ -25,6 +25,9 @@ from app.database import get_db
 from app.models import Channel, ChannelHumanMember
 from app.response import ResponseCode, json_response, success_response
 from app.boundary.room_lifecycle import stage_transfer_room
+from app.boundary.sharing import agent_sharing_operations, consent_operations
+from app.business.agent_consent import ConsentRefused, ConsentRequest, ConsentScope
+from app.business.agent_sharing import SharingRefused
 from app.business.room_lifecycle import RoomLifecycleRejected
 from app.business.rooms import RoomTransferStatus
 from app.routers.sharing import (
@@ -340,27 +343,15 @@ def update_my_agent_sharing(
     x_workspace_token: Optional[str] = Header(None),
     authorization: Optional[str] = Header(None),
 ):
-    from app.models import ChannelAgentSharing
     ctx, err = _load(db, body.network, x_workspace_token, authorization)
     if err:
         return err
-    ch = _get_channel(db, ctx, channel)
-    if ch is None:
-        return json_response(ResponseCode.NOT_FOUND, "Thread not found")
-    if ctx.viewer.kind != "human" or not ctx.viewer.email:
-        return json_response(ResponseCode.FORBIDDEN, "Sign in to manage sharing of your agents")
-    if ctx.viewer.email not in channel_participant_emails(db, ch):
-        return json_response(ResponseCode.FORBIDDEN, "Join this thread before sharing your agents")
-    setting = db.get(ChannelAgentSharing, (ch.id, ctx.viewer.email))
-    if setting is None:
-        setting = ChannelAgentSharing(channel_id=ch.id, owner_email=ctx.viewer.email)
-        db.add(setting)
-    if body.mode is None and body.enabled is None:
-        return json_response(ResponseCode.BAD_REQUEST, "Choose no, yes, or approval")
-    setting.mode = body.mode or ("yes" if body.enabled else "no")
-    setting.enabled = setting.mode == "yes"
-    db.commit()
-    return success_response({"enabled": setting.enabled, "mode": setting.mode})
+    with agent_sharing_operations(db, ctx.wid, ctx.viewer) as (sharing, actor):
+        try:
+            mode = sharing.set_room_sharing(ctx.wid, actor, channel, body.mode, body.enabled)
+        except SharingRefused as exc:
+            return json_response(exc.status, str(exc))
+    return success_response({"enabled": mode == "yes", "mode": mode})
 
 
 class AgentSharingRequest(BaseModel):
@@ -374,45 +365,27 @@ def request_thread_agent_access(channel: str, agent: str, body: AgentSharingRequ
     from app.config import config
     if not config.THREAD_AGENT_ACCESS_ENABLED:
         return json_response(ResponseCode.FORBIDDEN, "Thread access requests are not enabled yet")
-    return _request_agent_sharing(channel, agent, body, db, x_workspace_token, authorization, thread_only=True)
+    return _request_agent_sharing(channel, agent, body, db, x_workspace_token, authorization, ConsentScope.ROOM)
 
 
 @router.post("/channels/{channel}/agents/{agent}/sharing-requests")
 def request_agent_sharing(channel: str, agent: str, body: AgentSharingRequest,
     db: Session = Depends(get_db), x_workspace_token: Optional[str] = Header(None),
     authorization: Optional[str] = Header(None)):
-    return _request_agent_sharing(channel, agent, body, db, x_workspace_token, authorization)
+    return _request_agent_sharing(channel, agent, body, db, x_workspace_token, authorization, ConsentScope.DIRECT)
 
 
-def _request_agent_sharing(channel, agent, body, db, x_workspace_token, authorization, *, thread_only=False):
-    from app.models import WorkspaceMember, ChannelMember
-    from app.services import agent_sharing_requests, approvals
-    from app.services.thread_agent_requests import request_access
+def _request_agent_sharing(channel, agent, body, db, x_workspace_token, authorization, scope):
     ctx, err = _load(db, body.network, x_workspace_token, authorization)
     if err:
         return err
-    if ctx.viewer.kind != "human" or not ctx.viewer.email:
-        return json_response(ResponseCode.FORBIDDEN, "Sign in to request agent sharing")
-    ch = _get_channel(db, ctx, channel)
-    if ch is None or not can_view_channel(db, ctx.wid, ctx.viewer, ch):
-        return json_response(ResponseCode.NOT_FOUND, "Thread not found")
-    # Serialize requests for this agent, including concurrent double clicks.
-    member = db.execute(select(WorkspaceMember).where(WorkspaceMember.workspace_id == ctx.wid,
-        WorkspaceMember.agent_name == agent).with_for_update()).scalar_one_or_none()
-    people = channel_participant_emails(db, ch)
-    owner = _norm(member.owner_email) if member else None
-    if (not member or member.status == "removed" or not owner or ch.service_id
-            or ctx.viewer.email not in people or owner not in people
-            or not is_workspace_member(db, ctx.workspace, ctx.viewer.email)
-            or not db.get(ChannelMember, (ch.id, agent))):
-        return json_response(ResponseCode.FORBIDDEN, "Join a thread with this agent and its owner to request sharing")
-    if request_access(db, ctx.wid, ch, member, ctx.viewer.email) != "no":
-        return json_response(ResponseCode.BAD_REQUEST, "You already have access to this agent in this thread")
-    names = _display_names(db, [ctx.viewer.email])
-    request = agent_sharing_requests.create_request(db, ctx.workspace, ch, member,
-        ctx.viewer.email, names.get(ctx.viewer.email) or ctx.viewer.email, thread_only=thread_only)
-    db.commit()
-    return success_response(approvals.serialize_with_owner(db, request))
+    requester = ctx.viewer.email if ctx.viewer.kind == "human" else None
+    with consent_operations(db, ctx.wid, ctx.viewer) as sharing:
+        try:
+            receipt = sharing.request_agent_access(ctx.workspace, ConsentRequest(channel, agent, requester, scope))
+        except ConsentRefused as exc:
+            return json_response(exc.status, str(exc))
+    return success_response(receipt)
 
 
 class ArtifactReference(BaseModel):
@@ -639,19 +612,12 @@ def save_thread_agent_instructions(channel: str, agent: str, body: ThreadAgentIn
 def revoke_thread_agent_access(channel: str, agent: str, email: str, network: str = Query(...),
     db: Session = Depends(get_db), x_workspace_token: Optional[str] = Header(None),
     authorization: Optional[str] = Header(None)):
-    from app.models import WorkspaceMember
-    from app.services.access_model import revoke_grants
     ctx, err = _load(db, network, x_workspace_token, authorization)
     if err:
         return err
-    ch = _get_channel(db, ctx, channel)
-    member = db.execute(select(WorkspaceMember).where(WorkspaceMember.workspace_id == ctx.wid,
-        WorkspaceMember.agent_name == agent)).scalar_one_or_none()
-    if not ch or not member or not can_view_channel(db, ctx.wid, ctx.viewer, ch):
-        return json_response(ResponseCode.NOT_FOUND, 'Thread or agent not found')
-    if not ctx.viewer.is_human or _norm(member.owner_email) != ctx.viewer.email:
-        return json_response(ResponseCode.FORBIDDEN, 'Only the agent owner can revoke this access')
-    revoke_grants(db, ctx.wid, resource_kind='thread_agent', resource_id=f'{ch.id}:{agent}',
-        grantee_kind='human', grantee_id=_norm(email), by=ctx.viewer.email)
-    db.commit()
+    with agent_sharing_operations(db, ctx.wid, ctx.viewer) as (sharing, actor):
+        try:
+            sharing.revoke_room_agent(ctx.wid, actor, channel, agent, email)
+        except SharingRefused as exc:
+            return json_response(exc.status, str(exc))
     return success_response({'revoked': True})

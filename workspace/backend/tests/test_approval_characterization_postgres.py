@@ -477,6 +477,39 @@ def test_request_and_card_commit_before_the_task_and_notification(
         assert reader.get(KanbanTask, task.id).status == "in_progress"
 
 
+def test_agent_consent_and_its_card_survive_a_notice_insert_failure(integration_app, db, pg, workspace, sign_in):
+    sign_in(workspace, "consent-owner")
+    requester = sign_in(workspace, "consent-requester")
+    wid = workspace["id"]
+    name = room(db, workspace, "consent-commit-order")
+    db.get(WorkspaceMember, (wid, "agent-alpha")).owner_email = "consent-owner@issue.test"
+    db.execute(delete(ResourceGrant).where(ResourceGrant.workspace_id == wid, ResourceGrant.resource_kind == "agent",
+                                           ResourceGrant.resource_id == "agent-alpha"))
+    channel = db.scalar(select(Channel).where(Channel.workspace_id == wid, Channel.name == name))
+    db.add_all([
+        ChannelMember(channel_id=channel.id, agent_name="agent-alpha"),
+        ChannelHumanMember(channel_id=channel.id, user_email="consent-owner@issue.test"),
+        ChannelHumanMember(channel_id=channel.id, user_email="consent-requester@issue.test"),
+    ])
+    db.commit()
+
+    with TestClient(integration_app, raise_server_exceptions=False) as http:
+        with reject_write(pg, "notifications", "NEW.recipient_email = 'consent-owner@issue.test'"):
+            response = http.post(f"/v1/channels/{name}/agents/agent-alpha/sharing-requests",
+                                 headers=requester, json={"network": wid})
+
+    assert response.status_code == 500
+    with Session(pg) as reader:
+        request, = reader.scalars(select(ApprovalRequest).where(ApprovalRequest.workspace_id == wid)).all()
+        assert (request.kind, request.status, request.assignee_email) == (
+            "agent_sharing_request", "pending", "consent-owner@issue.test",
+        )
+        card = reader.get(EventRecord, request.request_event_id)
+        assert card.payload["approval"]["id"] == request.id
+        assert card.metadata_["target_agents"] == ["__no_response__"]
+        assert reader.scalar(select(NotificationRecord.id).where(NotificationRecord.action_ref == request.id)) is None
+
+
 def test_pinned_decision_append_failure_rolls_back_the_decision_and_the_link(
     integration_app, client, pg, workspace, expired_artifact, monkeypatch,
 ):

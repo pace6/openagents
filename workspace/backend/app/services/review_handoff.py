@@ -4,7 +4,6 @@ from sqlalchemy import select
 from app.models import Channel, WorkspaceMember
 from app.services.event_store import Channel as EventChannel, EventMatch, EventStore, Latest, Like, Order, Service
 from app.services.thread_activity import sender_email
-from app.services.thread_agent_requests import request_access
 
 
 def reviews_agent(description, agent_name):
@@ -14,7 +13,7 @@ def reviews_agent(description, agent_name):
         re.match(rf'^(?:请|帮我|请帮我|负责|你负责|主要负责)?\s*(?:审核|审查|复核|检查)\s*@?{re.escape(agent_name)}(?=这|的|所|\s|$)', text))
 
 
-def reviewer_targets(db, workspace, channel, event):
+def reviewer_targets(db, workspace, channel, event, *, request_right):
     from app.config import config
     if not config.AUTOMATIC_REVIEW_HANDOFF_ENABLED:
         return []
@@ -55,7 +54,7 @@ def reviewer_targets(db, workspace, channel, event):
         if not should_review:
             continue
         # Never bypass per-request owner approval during an automatic follow-up.
-        if request_access(db, workspace.id, channel, member, requester) != 'yes':
+        if request_right(channel, member, requester) != 'yes':
             blocked.append(member.agent_name)
         else:
             targets.append(member.agent_name)

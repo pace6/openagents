@@ -39,17 +39,16 @@ from sqlalchemy.orm import Session
 from app.models import Channel, ChannelMember, Node, ThreadGuest, ThreadGuestLink, Workspace, WorkspaceMember
 from app.services.guest_identity import is_guest_agent, is_guest_email
 from app.services.guest_links import (
-    AGENT_NAME_RE, GUEST_CAPABILITY, LinkError, guest_address, guest_for_session,
+    AGENT_NAME_RE, LinkError, guest_address, guest_for_session,
     guest_for_user, live_link, viewer_email,
 )
 
 from app.services.room_agent_event_access import (
-    guest_agent_id as _guest_id, guest_agent_live, sanitize_scoped_post, scoped_event_allowed, scoped_node,
+    guest_agent_id as _guest_id, sanitize_scoped_post, scoped_event_allowed, scoped_node,
 )
 
 logger = logging.getLogger(__name__)
 
-SCOPED_CAPABILITY = "scoped_turns"
 MAX_AGENTS_PER_GUEST = 3
 MAX_AGENTS_PER_ROOM = 12
 AGENT_TYPES = ("claude", "codex", "opencode", "openclaw", "hermes", "gemini", "cursor", "aider", "goose")
@@ -111,20 +110,6 @@ def join_extras(db: Session, workspace, token: Optional[str], agent_name: str) -
     # The launcher runs only this person's turns with full rights; everyone
     # else in the jam gets read-only guest turns.
     return {"scoped": {"channel": node.scope_channel, "owner_address": (member.owner_email or "").lower()}}
-
-
-# ---------------------------------------------------------------------------
-# Who may ask a guest's agent
-# ---------------------------------------------------------------------------
-
-def guest_agent_may_run(db: Session, workspace_id, channel: Optional[Channel], member, email: str) -> bool:
-    if channel is None or not guest_agent_live(db, workspace_id, channel.name, member):
-        return False
-    caps = getattr(member, "capabilities", None) or []
-    if (email or "").strip().lower() == (member.owner_email or "").lower():
-        return True   # the guest who brought it: their own agent, on their own computer
-    # Anyone else in the jam: only if the launcher holds their turns read-only.
-    return GUEST_CAPABILITY in caps and SCOPED_CAPABILITY in caps
 
 
 # ---------------------------------------------------------------------------

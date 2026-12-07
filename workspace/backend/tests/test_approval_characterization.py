@@ -677,6 +677,50 @@ def test_issue_only_sharing_marks_discovery_but_does_not_grant_direct_use(client
         )
 
 
+def test_direct_grant_is_owner_managed_and_revocation_stops_new_starts(client, db, workspace, sign_in):
+    owner = sign_in(workspace, "agent-owner")
+    requester = sign_in(workspace, "requester")
+    admin = sign_in(workspace, "other-admin", "admin")
+    attach_private_agent(db, workspace, room(db, workspace, "direct-agent-access"))
+    ws_id = workspace["id"]
+    grants = "agents/agent-alpha/grants"
+    email = "requester@issue.test"
+
+    assert_error(client.get(route(workspace, grants), headers=admin), 403,
+                 "Only the agent's owner or an admin can see who it is shared with")
+    assert saved(client.post(f"/v1/{grants}", headers=owner,
+                             json={"network": ws_id, "email": email})) == {"granted": True, "email": email}
+    grant, = saved(client.get(route(workspace, grants), headers=owner))["grants"]
+    assert grant["email"] == email
+    assert grant["rights"] == ["read", "act"]
+
+    def start():
+        return client.post("/v1/agents/agent-alpha/requests", headers=requester,
+                           json={"network": ws_id, "content": "Review the report"})
+
+    started = saved(start())
+    revoke = route(workspace, f"{grants}/{email}")
+    assert_error(client.delete(revoke, headers=admin), 403,
+                 "Only the agent's owner or an admin can revoke access")
+    assert saved(client.delete(revoke, headers=owner)) == {"revoked": True, "email": email}
+    assert saved(client.get(route(workspace, grants), headers=owner))["grants"] == []
+    rooms = select(Channel.name).where(Channel.workspace_id == ws_id)
+    with Session(db.get_bind()) as reader:
+        rooms_before_refusal = set(reader.scalars(rooms))
+    assert_error(start(), 403, "You do not have access to this agent")
+
+    with Session(db.get_bind()) as reader:
+        assert reader.get(ResourceGrant, grant["id"]).revoked_at is not None
+        assert set(reader.scalars(rooms)) == rooms_before_refusal
+        channel = reader.scalars(select(Channel).where(
+            Channel.workspace_id == ws_id, Channel.name == started["channel"],
+        )).one()
+        assert (channel.visibility, channel.owner_email) == ("private", email)
+        kickoff = reader.get(EventRecord, started["message_id"])
+        assert kickoff.payload["content"] == "@agent-alpha Review the report"
+        assert kickoff.metadata_["target_agents"] == ["agent-alpha"]
+
+
 @pytest.mark.parametrize("enabled, request_access", [(True, "yes"), (False, "no")])
 def test_legacy_room_sharing_boolean_grants_room_access_and_generic_act(
     client, db, workspace, sign_in, enabled, request_access,
@@ -881,6 +925,36 @@ def test_service_refuses_an_agent_grantee_and_rechecks_service_access_on_release
         assert (row.status, row.resolution_event_id) == ("pending", None)
         original = reader.get(EventRecord, row.policy_requirements["trigger_event_id"])
         assert original.metadata_["target_agents"] == ["__no_response__"]
+
+
+def test_service_grant_controls_service_listing_without_revealing_backing_agent(client, db, workspace, sign_in):
+    owner = sign_in(workspace, "service-owner")
+    requester = sign_in(workspace, "requester")
+    ws_id = workspace["id"]
+    db.get(WorkspaceMember, (ws_id, "agent-alpha")).owner_email = "service-owner@issue.test"
+    db.execute(delete(ResourceGrant).where(ResourceGrant.workspace_id == ws_id,
+                                          ResourceGrant.resource_kind == "agent",
+                                          ResourceGrant.resource_id == "agent-alpha"))
+    db.commit()
+    path = route(workspace, "services")
+    service = saved(client.post(path, headers=owner, json={
+        "agent_name": "agent-alpha", "name": "Review reports", "instructions": "Check the sources",
+    }))
+    assert saved(client.get(path, headers=requester)) == []
+    grant = saved(client.post("/v1/grants", headers=owner, json={
+        "network": ws_id, "resource_kind": "service", "resource_id": service["id"],
+        "grantee_kind": "human", "grantee_id": "requester@issue.test", "rights": ["act"],
+    }))
+    visible, = saved(client.get(path, headers=requester))
+    assert visible["id"] == service["id"]
+    assert "instructions" not in visible
+    directory = saved(client.get(route(workspace, "agents/directory"), headers=requester))["agents"]
+    assert "agent-alpha" not in {agent["agent_name"] for agent in directory}
+
+    assert client.delete(route(workspace, f"grants/{grant['id']}"), headers=owner).status_code == 200
+    assert saved(client.get(path, headers=requester)) == []
+    with Session(db.get_bind()) as reader:
+        assert reader.get(ResourceGrant, grant["id"]).revoked_at is not None
 
 
 def test_routing_choice_rechecks_sender_and_current_agent_rights(client, db, workspace, sign_in, monkeypatch):

@@ -2,11 +2,12 @@
 
 from typing import cast
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, Path, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Path, Query
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.boundary.approvals import approval_caller, approval_operations
+from app.business.sharing import SharingDecisionRefused
 from app.business.access import WorkspaceCredentials
 from app.business.approvals import ActionApproval, ApprovalDecision, ApprovalQuery, DecisionKind
 from app.business.approval_policy import KINDS, WORKSPACE_SCOPE, ActionKind, ApprovalRefused, PolicyRule as ApprovalPolicyRule
@@ -134,6 +135,8 @@ def _resolve(approval_id, body, kind, db, token, authorization, background_tasks
     with approval_operations(db, workspace.id) as operations:
         try:
             receipt = operations.decide_approval(workspace, approval_id, caller, ApprovalDecision(kind, body.note))
+        except SharingDecisionRefused as exc:
+            raise HTTPException(exc.status, str(exc)) from exc
         except ApprovalRefused as exc:
             return json_response(exc.status, str(exc))
     if background_tasks is not None and (event := receipt.wake) is not None:

@@ -33,5 +33,13 @@ class WorkspaceAccess(Protocol):
                 minimum_role: str | None = None) -> bool: ...
 
 
+class WorkspaceRequestAccess(Protocol):
+    def request_allowed(self, workspace: WorkspaceRef, caller: WorkspaceCredentials) -> bool: ...
+
+
+class SharedEventAccess(Protocol):
+    def event_write_allowed(self, workspace: WorkspaceRef) -> bool: ...
+
+
 class LockedDecisionAccess(WorkspaceAccess, Protocol):
     def decision_actor(self, workspace: WorkspaceRef, caller: ApprovalCaller) -> DecisionActor | None: ...

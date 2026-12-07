@@ -505,7 +505,7 @@ def discover(
     runtime_by_id = runtime_status_by_node(db, workspace, now)
     from app.services.access_model import agent_usable_by, legacy_agent_visibility, normalize_visibility, can_start_agent_thread
     usable = agent_usable_by(db, str(workspace.id), [m.agent_name for m in members])
-    from app.services.thread_agent_requests import shared_agent_names
+    from app.boundary.sharing import shared_agent_names
     thread_shared = shared_agent_names(db, workspace.id)
 
     agents = []

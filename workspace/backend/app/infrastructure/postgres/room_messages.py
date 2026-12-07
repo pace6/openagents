@@ -24,6 +24,10 @@ from app.business.room_routing import addresses_people_only, extract_mentions
 from app.config import config
 from app.infrastructure.postgres.conversations import _scope_state, open_read_scope
 from app.infrastructure.postgres.task_progress import read_task_progress
+from app.infrastructure.postgres.request_rights import room_request_access
+from app.infrastructure.postgres.access import PostgresSharedEventAccess
+from app.infrastructure.postgres.held_work import PostgresHeldTasks, post_denial_notices, prepare_sharing_message, room_approval_facts
+from app.business.sharing import stage_held_work
 from app.models import AgentService, Channel, ChannelMember, KanbanTask, User, Workspace, WorkspaceMember
 from app.services import room_routing as routing, router_model
 from app.services.kanban_progress import next_task_position
@@ -171,15 +175,13 @@ class PostgresRoomPosting:
         return service.agent_name
 
     def allowed_agents(self, message, room, email, agents):
-        from app.services.thread_agent_requests import request_access
-
         db, workspace = _database()
         members = _members()
         if not room:
             hidden = hidden_agent_names(db, str(workspace.id), Viewer(False, email), members)
             return [agent.agent_name for agent in agents if agent.agent_name not in hidden], []
         channel = _room_row(room.name)
-        access = {member.agent_name: request_access(db, workspace.id, channel, member, email) for member in members}
+        access = {member.agent_name: room_request_access(db, workspace.id, channel, member, email) for member in members}
         mentions = extract_mentions(message.payload.get("content", ""), list({p.agent_name for p in room.participants}))
         denied = [name for name in mentions if access.get(name) == "no"]
         return [agent.agent_name for agent in agents if access.get(agent.agent_name) in ("yes", "approval")], denied
@@ -215,7 +217,9 @@ class PostgresRoomPosting:
 
         db, workspace = _database()
         if routing.human_request_has_assignee(db, workspace, room):
-            return reviewer_targets(db, workspace, _room_row(room.name), message)
+            return reviewer_targets(db, workspace, _room_row(room.name), message,
+                                    request_right=lambda channel, agent, email:
+                                    room_request_access(db, workspace.id, channel, agent, email))
 
     def completion_enabled(self):
         return config.COMPLETION_ROUTING_ENABLED
@@ -287,28 +291,22 @@ class PostgresRoomPosting:
         row.position = next_task_position(db, workspace, "in_progress")
 
     def approval_facts(self, message, targets):
-        from app.services.service_requests import room_approval_facts
-
         db, workspace = _database()
         return room_approval_facts(message, db, workspace, targets, _entry.get().bearer)
 
     async def stage_approval(self, message, approval, append, after_commit):
-        from app.access import verify_workspace_access
-        from app.services.service_request_gate import stage_requests
-        from app.services.service_requests import post_denial_notices
-
         db, workspace = _database()
 
         async def stage_card(card):
-            if not verify_workspace_access(workspace, workspace.password_hash, None, db=db, min_role="member"):
+            if not PostgresSharedEventAccess(db).event_write_allowed(workspace):
                 raise EventRejected("auth", "rejected by guard")
-            append(Message(card.id, str(workspace.id), card.type, card.source, card.target, card.timestamp,
-                           card.payload, card.metadata, card.visibility))
+            append(card)
 
         if approval.denied:
             post_denial_notices(message, db, workspace, approval.denied)
-        await stage_requests(message, db, workspace, list(approval.targets), approval.reviewers, stage_card,
-                             approvals=self.approvals, notifications=self.notifications, after_commit=after_commit)
+        await stage_held_work(message, workspace, list(approval.targets), approval.reviewers, stage_card,
+                              messages=prepare_sharing_message, tasks=PostgresHeldTasks(db),
+                              approvals=self.approvals, notifications=self.notifications, after_commit=after_commit)
 
     def stamp_instructions(self, message):
         from app.services.thread_collaboration import apply_instructions

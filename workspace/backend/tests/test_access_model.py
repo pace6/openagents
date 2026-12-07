@@ -459,7 +459,7 @@ class TestFileQueryBatching:
 
 def test_builtin_yumi_is_usable_without_private_agent_grants(db, world, monkeypatch):
     from app.config import config
-    from app.services.thread_agent_requests import request_access
+    from app.infrastructure.postgres.request_rights import room_request_access as request_access
     from app.services.yumi import provision_yumi
     monkeypatch.setattr(config, 'YUMI_ENABLED', True)
     monkeypatch.setattr(config, 'YUMI_API_KEY', 'test-key')

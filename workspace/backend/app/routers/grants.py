@@ -24,6 +24,8 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.boundary.sharing import agent_sharing_operations
+from app.business.agent_sharing import ResourceGrantDraft
 from app.database import get_db
 from app.models import ResourceGrant, SecurityGroup, WorkspaceMember
 from app.response import ResponseCode, json_response, success_response
@@ -261,6 +263,14 @@ def add_grant(
     note = (body.note or "").strip() or None
     by = ctx.viewer.email or ctx.viewer.label
 
+    if res.kind in ("agent", "service"):
+        with agent_sharing_operations(db, ctx.wid, ctx.viewer) as (sharing, actor):
+            grant, created = sharing.grant_resource(ctx.wid, actor, ResourceGrantDraft(
+                res.kind, res.id, kind, gid, rights, body.scope, expires_at, budget, by, note,
+            ), _resource_title(res))
+        logger.info("grants: %s granted %s on %s/%s to %s:%s", by, rights, res.kind, res.id, kind, gid)
+        return success_response({**serialize_grant(db, ctx.wid, grant), "created": created})
+
     grant, created = create_grant(
         db, ctx.wid, resource_kind=res.kind, resource_id=res.id, grantee_kind=kind, grantee_id=gid,
         rights=rights, scope=body.scope, expires_at=expires_at, budget=budget, granted_by=by, note=note,
@@ -306,9 +316,14 @@ def delete_grant(
             return err
     elif not ctx.is_admin:
         return json_response(ResponseCode.FORBIDDEN, "Only an admin can revoke a grant on a deleted resource")
-    already = g.revoked_at is not None
-    revoke_grant(db, g, ctx.viewer.email or ctx.viewer.label)
-    db.commit()
+    by = ctx.viewer.email or ctx.viewer.label
+    if g.resource_kind in ("agent", "service"):
+        with agent_sharing_operations(db, ctx.wid, ctx.viewer) as (sharing, _):
+            already = sharing.revoke_resource_grant(g, by)
+    else:
+        already = g.revoked_at is not None
+        revoke_grant(db, g, by)
+        db.commit()
     return success_response({"revoked": True, "id": g.id, "already_revoked": already})
 
 

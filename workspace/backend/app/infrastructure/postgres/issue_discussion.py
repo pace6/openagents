@@ -8,7 +8,7 @@ from openagents.core.onm_events import Event
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
-from app.access import verify_workspace_access
+from app.infrastructure.postgres.access import PostgresSharedEventAccess
 from app.business.issue_discussion import (
     FileView, IssueCopyCollision, KnowledgeView, ParticipantFact, RequestRight,
 )
@@ -179,7 +179,18 @@ class PostgresIssueDiscussionStore:
         return [rows[id_] for id_ in ids if id_ in rows]
 
 
-class PostgresIssueDiscussionAccess:
+class PostgresIssueRequestAccess:
+    def can_request(self, agent, email):
+        store = _store()
+        personal = is_yumi(store.db, store.workspace_id, agent.agent_name)
+        grant = bool(not personal and agent.status != "removed" and email and explain(
+            store.db, Principal("human", email=email, workspace_id=store.workspace_id), resource_for_agent(agent),
+            "act", store.workspace_id, include_thread_sharing=False,
+        ).allowed)
+        return RequestRight(personal, grant)
+
+
+class PostgresIssueDiscussionAccess(PostgresIssueRequestAccess):
     def __init__(self, file_access):
         self.file_access = file_access
 
@@ -201,15 +212,6 @@ class PostgresIssueDiscussionAccess:
 
     def public_room(self, room):
         return resource_for_channel(room).visibility == "public"
-
-    def can_request(self, agent, email):
-        store = _store()
-        personal = is_yumi(store.db, store.workspace_id, agent.agent_name)
-        grant = bool(not personal and agent.status != "removed" and email and explain(
-            store.db, Principal("human", email=email, workspace_id=store.workspace_id), resource_for_agent(agent),
-            "act", store.workspace_id, include_thread_sharing=False,
-        ).allowed)
-        return RequestRight(personal, grant)
 
     def owner_name(self, email):
         if email:
@@ -244,7 +246,7 @@ class PostgresIssueWorkRooms:
     def event_write_allowed(self):
         store = _store()
         workspace = store.db.get(Workspace, store.workspace_id)
-        return verify_workspace_access(workspace, workspace.password_hash, None, db=store.db, min_role="member")
+        return PostgresSharedEventAccess(store.db).event_write_allowed(workspace)
 
     def stage_room(self, request):
         name = f"issue-work-{uuid4().hex[:12]}"

@@ -10,13 +10,14 @@ from openagents.core.onm_mods import EventRejected
 from app.event_context import EventContext
 from sqlalchemy import select
 
-from app.access import verify_workspace_access
+from app.infrastructure.postgres.access import PostgresSharedEventAccess
 from app.business.approvals import HeldApprovalStaging
 from app.business.conversations import Message
 from app.business.deferred_routing import DeferredDecision, DeferredRouting, DeferredUpdate
 from app.business.room_routing import routing_choice
 from app.business.notifications import NotificationStaging
 from app.infrastructure.postgres.conversations import _message, _scope_state
+from app.infrastructure.postgres.held_work import gate_requests
 from app.models import Channel, Workspace
 from app.services import room_routing
 from app.services.event_delivery import event_payload, publish_event_snapshot
@@ -90,11 +91,9 @@ class PostgresDeferredRouting:
         return DeferredUpdate(_message(record), assignment)
 
     async def _assignment(self, store, record, channel_id, targets, after_commit):
-        from app.services.service_requests import gate_requests
-
         db = store.db
         workspace = db.get(Workspace, store.workspace_id)
-        if not verify_workspace_access(workspace, workspace.password_hash, None, db=db, min_role="member"):
+        if not PostgresSharedEventAccess(db).event_write_allowed(workspace):
             logger.warning("deferred_routing: %s not delivered: rejected by guard", record.id)
             return None
         event = Event(
