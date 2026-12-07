@@ -287,7 +287,11 @@ def test_unadded_agent_mentions_stay_passive_and_closed_issues_reject_work(clien
         emit.assert_not_called()
     add_agents(client, workspace, issue)
     client.patch(path(workspace, f"/{issue['id']}"), headers=headers(workspace), json={"status": "closed"})
-    assert request_work(client, workspace, issue).status_code == 409
+    rejected = request_work(client, workspace, issue)
+    assert (rejected.status_code, rejected.json()["detail"]) == (
+        409, "Reopen the issue before asking an agent to work"
+    )
+    assert [c["kind"] for c in detail(client, workspace, issue)["comments"]] == ["comment", "status"]
     assert client.post(path(workspace, f"/{issue['id']}/threads"), headers=headers(workspace),
                        json={"agents": ["agent-alpha"], "instruction": "Legacy"}).status_code == 404
 
@@ -1030,8 +1034,17 @@ def test_direct_mentions_continue_latest_thread_and_reply_targets_exact_thread(c
     assert db.scalar(select(func.count()).select_from(Channel)) == before
 
 
-@pytest.mark.parametrize('invalid', ['missing', 'unlinked', 'thinking', 'archived', 'other-agent'])
-def test_invalid_reply_does_not_save_comment_or_dispatch(client, workspace, db, cloud_dispatch, invalid):
+@pytest.mark.parametrize(("invalid", "status", "explanation"), [
+    ("missing", 404, "Agent reply not found in this issue's linked work"),
+    ("unlinked", 404, "Agent reply not found in this issue's linked work"),
+    ("thinking", 404, "Agent reply not found in this issue's linked work"),
+    ("archived", 409, "This thread cannot receive replies"),
+    ("other-agent", 422, "Mention an agent in the thread you are replying to"),
+    ("bot-author", 422, "Only human comments can reply to agent work"),
+])
+def test_invalid_reply_does_not_save_comment_or_dispatch(
+    client, workspace, db, cloud_dispatch, invalid, status, explanation
+):
     issue = create(client, workspace, channel_name=workspace['channel']['name'])
     seed_reply(db, workspace, 'answer', message_type='thinking' if invalid == 'thinking' else 'chat')
     if invalid == 'unlinked':
@@ -1048,8 +1061,9 @@ def test_invalid_reply_does_not_save_comment_or_dispatch(client, workspace, db, 
     cloud_dispatch.reset_mock()
     response = client.post(path(workspace, f"/{issue['id']}/comments"), headers=headers(workspace),
         json={'content': '@agent-beta hi' if invalid == 'other-agent' else '@agent-alpha hi',
-              'reply_to_event_id': 'missing' if invalid == 'missing' else 'answer'})
-    assert response.status_code in (404, 409, 422), response.text
+              'reply_to_event_id': 'missing' if invalid == 'missing' else 'answer',
+              **({'source': 'openagents:agent-alpha'} if invalid == 'bot-author' else {})})
+    assert (response.status_code, response.json()["detail"]) == (status, explanation)
     assert len(detail(client, workspace, issue)['comments']) == before
     cloud_dispatch.assert_not_called()
 

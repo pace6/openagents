@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import re
+import time
 import uuid
 
 import httpx
@@ -681,3 +682,21 @@ def test_a_dot_has_the_file_tool_and_it_holds_to_the_reference(client, workspace
     key = _key(_setup(client, workspace))
     got = _call(client, key, "workspace_read_file", {"reference": "forged", "file_id": "x"})
     assert got["isError"] is True and "Unknown tool" not in str(got)
+
+
+def test_issue_tools_use_a_dots_wake_and_save_a_comment_on_the_issue(client, workspace, db):
+    from app.models import Issue, IssueComment
+
+    _add_dot(client, workspace)
+    key = _key(_setup(client, workspace))
+    reference = dots._sign("dots-wake", {"a": _cfg(db).id, "c": CHANNEL, "s": HUMAN, "t": int(time.time())})
+    made = _call(client, key, "workspace_create_issue", {"reference": reference, "title": "Check counts"})
+    assert made["isError"] is False
+    assert _call(client, key, "workspace_comment_issue",
+                 {"reference": reference, "number": 1, "text": "One left."})["isError"] is False
+    parsed = _call(client, key, "workspace_read_issue", {"reference": reference, "number": 1})
+    assert parsed["isError"] is False and "One left." in parsed["content"][0]["text"]
+    assert _call(client, key, "workspace_read_issue", {"reference": "invalid", "number": 1})["isError"] is True
+    issue = db.scalar(select(Issue).where(Issue.workspace_id == workspace["id"]))
+    note = db.scalar(select(IssueComment).where(IssueComment.issue_id == issue.id))
+    assert (issue.status, note.author, note.content) == ("open", "openagents:dot", "One left.")
