@@ -311,10 +311,11 @@ def reassignment(client, db, workspace, monkeypatch, delivery):
     monkeypatch.setattr(router_model, "get_llm_client",
                         lambda: (SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=generate))), "openai"))
 
-    def edit():
+    def edit(**changes):
         request = TestClient(client.app, raise_server_exceptions=False)
         return request.patch(f"/v1/routines/{routine['id']}", headers=machine(workspace), json={
             "network": workspace["id"], "source": "alternate", "message": "Check the report again",
+            **changes,
         })
 
     return routine["id"], edit, context
@@ -390,22 +391,81 @@ def test_reassignment_persists_the_new_agreement_atomically(client, pg, workspac
             assert row.next_fires_at < old_next
 
 
-def test_v79_reassignment_flushes_and_blocks_run_now_while_awaiting_context(client, pg, workspace, reassignment):
-    """Push 3 remaps v79's provider-wait timing. The separate outcome pin stays."""
+@pytest.mark.parametrize("changes", [{"status": "active"}, {"interval_minutes": 120}], ids=["resume", "reschedule"])
+def test_mixed_reassignment_keeps_the_concurrent_run_now_receipt_and_due_time(client, pg, workspace, reassignment, changes):
+    routine_id, edit, context = reassignment
+    if "status" in changes:
+        paused = client.patch(f"/v1/routines/{routine_id}", headers=machine(workspace), json={
+            "network": workspace["id"], "status": "paused",
+        })
+        assert saved(paused)["status"] == "paused"
+    context.release.clear()
+    holder = []
+    saving_run, release_run = Event(), Event()
+
+    def observe_lock(conn, _cursor, statement, _params, _context, _many):
+        if not context.called.is_set() and (
+            statement.startswith("UPDATE routines ")
+            or "FROM routines" in statement and "FOR NO KEY UPDATE" in statement
+        ):
+            holder.append(conn.scalar(text("SELECT pg_backend_pid()")))
+
+    def hold_run_write(_conn, _cursor, statement, _params, _context, _many):
+        assignments = statement.partition(" WHERE ")[0]
+        if assignments.startswith("UPDATE routines SET next_fires_at=") and "," not in assignments:
+            saving_run.set()
+            assert release_run.wait(5)
+
+    event.listen(pg, "after_cursor_execute", observe_lock)
+    event.listen(pg, "before_cursor_execute", hold_run_write)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            patch = workers.submit(edit, **changes)
+            try:
+                assert context.called.wait(5)
+                run_started = datetime.now(timezone.utc)
+                run = workers.submit(client.post, route(workspace, f"routines/{routine_id}/run"),
+                                     headers=machine(workspace))
+                assert len(holder) == 1
+                wait_for_blocked_writer(pg, holder[0], "%FROM routines%FOR UPDATE%", run)
+                context.release.set()
+                assert saving_run.wait(5)
+                with Session(pg) as reader:
+                    committed_edit = reader.get(RoutineRecord, routine_id)
+                    edit_due = committed_edit.next_fires_at
+                    assert (committed_edit.status, committed_edit.created_by, committed_edit.message) == (
+                        "active", "alternate", "Check the report again",
+                    )
+                assert edit_due > datetime.now(timezone.utc)
+                if "interval_minutes" in changes:
+                    assert edit_due > run_started + timedelta(minutes=119)
+                assert saved(patch.result(timeout=10))["id"] == routine_id
+            finally:
+                context.release.set()
+                release_run.set()
+            assert saved(run.result(timeout=10)) == {"status": "queued"}
+            run_finished = datetime.now(timezone.utc)
+    finally:
+        event.remove(pg, "after_cursor_execute", observe_lock)
+        event.remove(pg, "before_cursor_execute", hold_run_write)
+
+    with Session(pg) as reader:
+        queued_due = reader.get(RoutineRecord, routine_id).next_fires_at
+    assert run_started <= queued_due <= run_finished < edit_due
+
+
+def test_reassignment_locks_before_preparation_and_blocks_run_now_without_staging(client, pg, workspace, reassignment):
+    """Hold the v80 row lock while preparing, with the queue and agreement staged afterwards."""
     routine_id, edit, context = reassignment
     context.release.clear()
     writes = []
-    staged_routine = []
     writer_pid = []
 
     def record_write(conn, _cursor, statement, _params, _context, _many):
         for prefix in ("INSERT INTO channels ", "INSERT INTO channel_members ", "UPDATE routines "):
             if statement.startswith(prefix):
                 writes.append(prefix.strip())
-        if statement.startswith("UPDATE routines "):
-            staged_routine.append(conn.execute(select(RoutineRecord.created_by, RoutineRecord.channel_name,
-                                                      RoutineRecord.message, RoutineRecord.context)
-                                               .where(RoutineRecord.id == routine_id)).one())
+        if "FROM routines" in statement and "FOR NO KEY UPDATE" in statement:
             writer_pid.append(conn.scalar(text("SELECT pg_backend_pid()")))
 
     event.listen(pg, "after_cursor_execute", record_write)
@@ -414,10 +474,8 @@ def test_v79_reassignment_flushes_and_blocks_run_now_while_awaiting_context(clie
             request = worker.submit(edit)
             try:
                 assert context.called.wait(5)
-                assert writes == ["INSERT INTO channels", "UPDATE routines"]
-                assert staged_routine == [
-                    ("agent-alpha", "routines:agent-alpha", "Check the report again", "Use the saved instructions.")
-                ]
+                assert writes == []
+                assert len(writer_pid) == 1
                 with Session(pg) as reader:
                     assert reader.scalar(select(Channel.id).where(Channel.name == "routines:alternate")) is None
                     row = reader.get(RoutineRecord, routine_id)
@@ -429,5 +487,6 @@ def test_v79_reassignment_flushes_and_blocks_run_now_while_awaiting_context(clie
                 context.release.set()
             assert saved(request.result(timeout=10))["id"] == routine_id
             assert saved(run_now.result(timeout=10)) == {"status": "queued"}
+            assert "INSERT INTO channels" in writes and "UPDATE routines" in writes
     finally:
         event.remove(pg, "after_cursor_execute", record_write)

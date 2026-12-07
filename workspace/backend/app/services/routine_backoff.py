@@ -21,7 +21,7 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 
-from app.models import EventRecord
+from app.business.routines import ROUTINE_STUCK_MS as ROUTINE_STUCK_MS, RoutineReply, run_outcome
 from app.services.event_store import (
     EventMatch,
     EventStore,
@@ -34,39 +34,11 @@ from app.services.event_store import (
     Since,
 )
 
-# Shared by the scheduler and activity UI: unanswered runs can recover after this window.
-ROUTINE_STUCK_MS = 30 * 60 * 1000
-
 BACKOFF_AFTER = 2
 BACKOFF_BASE_MS = 30 * 60 * 1000
 BACKOFF_MAX_MS = 6 * 60 * 60 * 1000
 # Enough history to reach the cap: 2 failures → 30 min, … 6 → 6 h.
 LOOKBACK_FIRES = 8
-
-_FAILED_STATUS_KINDS = frozenset({"failed", "error", "errored"})
-
-
-def _status_kind(event: EventRecord) -> str:
-    for container in (event.payload, event.metadata_):
-        if isinstance(container, dict) and container.get("status_kind"):
-            return str(container["status_kind"]).strip().lower()
-    return ""
-
-
-def _run_outcome(replies: list[EventRecord]) -> Optional[str]:
-    """'ok', 'failed', or None for a run with no answer yet."""
-    answers = []
-    for r in replies:
-        payload = r.payload if isinstance(r.payload, dict) else {}
-        msg_type = payload.get("message_type") or "chat"
-        if msg_type in ("chat", "error"):
-            answers.append((msg_type, _status_kind(r)))
-    if not answers:
-        return None
-    if all(t == "error" or kind in _FAILED_STATUS_KINDS for t, kind in answers):
-        return "failed"
-    return "ok"
-
 
 def consecutive_failed_runs(
     db: Session, workspace_id: str, channel_name: str, agent_name: str,
@@ -96,7 +68,7 @@ def consecutive_failed_runs(
             r for r in replies
             if r.timestamp > fired_at and (until is None or r.timestamp <= until)
         ]
-        if _run_outcome(window) != "failed":
+        if run_outcome([RoutineReply.from_message(reply.payload, reply.metadata_) for reply in window]) != "failed":
             break
         failures += 1
     return failures, fires[0]

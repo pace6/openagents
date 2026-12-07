@@ -10,6 +10,7 @@ from inspect import iscoroutinefunction
 from app.boundary.issues import bind_issues
 from app.boundary.agent_lifecycle import bind_agent_lifecycle
 from app.boundary.room_lifecycle import bind_room_lifecycle
+from app.boundary.routines import bind_routines
 from app.boundary.watches import bind_watches
 from app.boundary.conversations import (
     bind_conversation_reads, bind_deferred_routing, bind_direct_messages,
@@ -29,6 +30,7 @@ from app.business.room_completion import RoomCompletion, RoomCompletionPort
 from app.business.room_lifecycle import RoomLifecycle
 from app.business.room_messages import RoomMessages
 from app.business.room_post_rules import RoomPostRules
+from app.business.routines import RoutineOperations
 from app.business.task_progress import TaskProgress, TaskProgressPort
 from app.business.watches import WatchFollowUp, WatchItem, WatchOperations
 from app.database import SessionLocal
@@ -52,6 +54,7 @@ from app.infrastructure.postgres.owned_changes import PostgresBrowserTabs, Postg
 from app.infrastructure.postgres.room_completion import PostgresRoomCompletion
 from app.infrastructure.postgres.room_messages import PostgresRoomPosting, open_room_post_scope
 from app.infrastructure.postgres.rooms import PostgresRoomAccess, PostgresRooms
+from app.infrastructure.postgres.routines import PostgresRoutineAccess, PostgresRoutines
 from app.infrastructure.postgres.stop_history import PostgresStopHistory
 from app.infrastructure.postgres.task_progress import PostgresTaskProgress
 from app.infrastructure.postgres.watches import (
@@ -59,6 +62,7 @@ from app.infrastructure.postgres.watches import (
     open_watch_scope,
 )
 from app.infrastructure.room_delivery import RoomDelivery
+from app.infrastructure.routine_context import RoutineContextPreparation
 from app.infrastructure.watch_delivery import WatchWakeDelivery
 from app.services import room_completion, thread_agent_requests
 from app.services.event_delivery import notify_hosted_reply, notify_posted_people, publish_event_snapshot
@@ -151,6 +155,8 @@ def bind_read_ports():
     bind_agent_lifecycle(AgentLifecycle(work, lifecycle, rooms), open_read_scope)
     room_lifecycle = RoomLifecycle(work, rooms, room_access, room_access, room_access)
     bind_room_lifecycle(room_lifecycle, open_read_scope)
+    bind_routines(RoutineOperations(work, PostgresRoutines(), PostgresRoutineAccess(), rooms,
+                                    RoutineContextPreparation()), open_read_scope)
     commands = PostgresAgentCommands(work)
     network_events.bind_network_events(
         WorkspaceEvents(work, PostgresNetworkEvents(), commands, PostgresPresence()),

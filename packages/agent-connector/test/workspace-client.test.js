@@ -339,6 +339,31 @@ describe('WorkspaceClient.updateRoutine', () => {
     await client.updateRoutine('ws-1', 'tok', 'r1', { status: 'paused' });
     assert.deepEqual(seen.body, { network: 'ws-1', status: 'paused' });
   });
+
+  it('returns the updated routine receipt from the connector MCP tool', async () => {
+    const { McpServer } = require('../src/mcp-server');
+    const client = new WorkspaceClient('http://127.0.0.1:19999');
+    const next = '2026-12-07T12:00:00+00:00';
+    client._patch = async (path, body, headers) => {
+      assert.equal(path, '/v1/routines/r1');
+      assert.deepEqual(body, {
+        network: 'ws-1', message: 'Check the report again', interval_minutes: 120, status: 'active',
+      });
+      assert.equal(headers['X-Workspace-Token'], 'tok');
+      return { code: 0, message: 'ok', data: {
+        id: 'r1', name: 'Report', schedule_interval_minutes: 120, status: 'active', next_fires_at: next,
+      } };
+    };
+    const server = new McpServer({
+      wsClient: client, workspaceId: 'ws-1', channelName: 'room', token: 'tok', agentName: 'reviewer',
+    });
+    const receipt = await server._dispatch('workspace_update_routine', {
+      routine_id: 'r1', message: 'Check the report again', interval_minutes: 120, status: 'active',
+    });
+    assert.deepEqual(receipt.content, [{
+      type: 'text', text: `Routine updated: "Report" every 120 min — status active, next: ${next} (id: r1)`,
+    }]);
+  });
 });
 
 describe('reliable message delivery', () => {

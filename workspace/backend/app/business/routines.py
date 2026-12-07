@@ -1,0 +1,370 @@
+"""Routine agreement, control and readback through module-owned ports."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+from typing import Protocol
+from uuid import uuid4
+
+from app.business.conversations import UnitOfWork
+from app.business.room_names import PERSONAL_ONLY
+from app.business.rooms import RoomDraft, Rooms
+from app.business.routine_schedule import (
+    RoutineSchedule, ScheduleRejected, compute_next_fires_at, describe_schedule, revise_schedule, validate_schedule,
+)
+
+
+ROUTINE_STUCK_MS = 30 * 60 * 1000
+_ANSWERS = ("chat", "error")
+_FAILED = frozenset({"failed", "error", "errored"})
+
+
+class RoutineRejected(ValueError):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+
+class PersonalRoutineAgent(RoutineRejected):
+    def __init__(self):
+        super().__init__(403, PERSONAL_ONLY)
+
+
+@dataclass(frozen=True)
+class RoutineCaller:
+    workspace: str | None
+    allowed: bool
+
+
+@dataclass(frozen=True)
+class CreateRoutine:
+    name: str
+    message: str
+    source: str
+    schedule: RoutineSchedule
+    context: str | None = None
+    conversation_history: str | None = None
+    source_channel: str | None = None
+    channel: str | None = None
+    thread_id: str | None = None
+
+
+@dataclass(frozen=True)
+class EditRoutine:
+    routine_id: str
+    schedule: RoutineSchedule
+    name: str | None = None
+    message: str | None = None
+    context: str | None = None
+    conversation_history: str | None = None
+    source: str | None = None
+    source_channel: str | None = None
+    status: str | None = None
+
+
+@dataclass(frozen=True)
+class Routine:
+    id: str
+    workspace: str
+    name: str
+    message: str
+    context: str | None
+    schedule: RoutineSchedule
+    created_by: str
+    channel_name: str
+    next_fires_at: datetime
+    source_channel_name: str | None = None
+    thread_id: str | None = None
+    status: str = "active"
+    timezone: str | None = "UTC"
+    last_fired_at: datetime | None = None
+    created_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class CancelRoutine:
+    routine: Routine
+
+
+@dataclass(frozen=True)
+class QueueRoutine:
+    routine_id: str
+
+
+@dataclass(frozen=True)
+class SourceRoom:
+    name: str
+    status: str | None
+
+
+@dataclass(frozen=True)
+class RoutineReply:
+    message_type: str | None
+    status: str
+    content: str
+
+    @classmethod
+    def from_message(cls, payload: dict | None, metadata: dict | None) -> "RoutineReply":
+        body = payload if isinstance(payload, dict) else {}
+        status = next((str(fields["status_kind"]).strip().lower()
+                       for fields in (body, metadata) if isinstance(fields, dict) and fields.get("status_kind")), "")
+        return cls(body.get("message_type", "chat"), status, str(body.get("content") or ""))
+
+
+@dataclass(frozen=True)
+class RoutineFire:
+    id: str
+    timestamp: int
+    channel_name: str
+    next_fire: int | None
+    replies: list[RoutineReply]
+
+
+@dataclass(frozen=True)
+class RoutineRun:
+    id: str
+    started_at: int
+    status: str
+    summary: str | None
+    channel_name: str
+
+
+@dataclass(frozen=True)
+class ListedRoutine:
+    routine: Routine
+    latest_run: RoutineRun | None
+
+
+@dataclass(frozen=True)
+class RoutineSummary:
+    id: str
+    name: str
+    status: str
+    schedule: RoutineSchedule
+    timezone: str | None
+    next_fires_at: datetime
+    last_fired_at: datetime | None
+
+
+class Routines(Protocol):
+    def get(self, routine_id: str, *, scoped: bool = True) -> Routine | None: ...
+    def lock_for_edit(self, routine_id: str) -> None: ...
+    def lock_for_run(self, routine_id: str) -> Routine | None: ...
+    def save(self, routine: Routine, *, previous: Routine | None = None) -> None: ...
+    def list(self, status: str | None, channel: str | None) -> list[Routine]: ...
+    def for_source_room(self, channel: str) -> list[Routine]: ...
+    def runs(self, routine: Routine, limit: int) -> list[RoutineFire]: ...
+
+
+class RoutineAccess(Protocol):
+    def agent(self, name: str) -> bool: ...
+    def personal_agent(self, name: str) -> bool: ...
+    def source_room(self, name: str) -> SourceRoom | None: ...
+
+
+class RoutineContext(Protocol):
+    async def prepare(self, name: str, message: str, schedule: str, history: str | None) -> str: ...
+
+
+class RoutinePort(Protocol):
+    async def agree_routine(self, caller: RoutineCaller, agreement: CreateRoutine | EditRoutine) -> Routine: ...
+    def routine_for_cancel(self, routine_id: str) -> Routine: ...
+    def control_routine(self, caller: RoutineCaller, control: CancelRoutine | QueueRoutine) -> None: ...
+    def list_routines(self, caller: RoutineCaller, status: str | None, channel: str | None) -> list[ListedRoutine]: ...
+    def list_runs(self, caller: RoutineCaller, routine_id: str, limit: int) -> list[RoutineRun]: ...
+    def source_room_summary(self, channel: str) -> list[RoutineSummary]: ...
+
+
+def fallback_context(name: str, message: str, schedule: str) -> str:
+    return f"Routine: {name}\n\nTask: {message}\nSchedule: {schedule}"
+
+
+def run_outcome(replies: list[RoutineReply]) -> str | None:
+    answers = [reply for reply in replies if (reply.message_type or "chat") in _ANSWERS]
+    if not answers:
+        return None
+    return "failed" if all(reply.message_type == "error" or reply.status in _FAILED for reply in answers) else "ok"
+
+
+def _next_fire(schedule: RoutineSchedule) -> datetime:
+    return compute_next_fires_at(schedule.hour, schedule.minute, schedule.days, schedule.interval_minutes)
+
+
+class RoutineOperations:
+    def __init__(self, work: UnitOfWork, routines: Routines, access: RoutineAccess,
+                 rooms: Rooms, context: RoutineContext):
+        self.work = work
+        self.routines = routines
+        self.access = access
+        self.rooms = rooms
+        self.context = context
+
+    @staticmethod
+    def _authorized(caller: RoutineCaller, *, missing: str | None = "Network not found") -> str:
+        if caller.workspace is None and missing is not None:
+            raise RoutineRejected(404, missing)
+        if caller.workspace is None or not caller.allowed:
+            raise RoutineRejected(401, "Invalid credentials")
+        return caller.workspace
+
+    def _require(self, routine_id: str, *, scoped: bool = True) -> Routine:
+        routine = self.routines.get(routine_id, scoped=scoped)
+        if routine is None:
+            raise RoutineRejected(404, "Routine not found")
+        return routine
+
+    def _require_agent(self, source: str) -> str:
+        agent = source.removeprefix("openagents:")
+        if not agent:
+            raise RoutineRejected(400, "source is required")
+        if not self.access.agent(agent):
+            raise RoutineRejected(403, f"source '{source}' is not a member of this workspace")
+        return agent
+
+    def _source_room(self, name: str | None, *, required: bool) -> str | None:
+        room = self.access.source_room(name) if name or required else None
+        valid = room is not None and room.status not in (None, "deleted") and not room.name.startswith(("routine:", "routines:"))
+        if required and not valid:
+            raise RoutineRejected(400, "Source conversation not found")
+        return room.name if valid else None
+
+    def _find_queue(self, agent: str) -> tuple[str, RoomDraft | None]:
+        if self.access.personal_agent(agent):
+            raise PersonalRoutineAgent()
+        name = f"routines:{agent}"
+        if self.rooms.room(name) is not None:
+            return name, None
+        return name, RoomDraft(name, agent, False, "system:routine", agent, None, "public", None, False, None)
+
+    def _stage_queue(self, queue: RoomDraft | None, agent: str) -> None:
+        if queue is not None:
+            room = self.rooms.create(queue)
+            self.rooms.add_agent(room.id, agent)
+
+    async def agree_routine(self, caller: RoutineCaller, agreement: CreateRoutine | EditRoutine) -> Routine:
+        workspace = self._authorized(caller)
+        self.work.open()
+        try:
+            if isinstance(agreement, CreateRoutine):
+                routine = await self._create(workspace, agreement)
+            else:
+                routine = await self._edit(agreement)
+            self.work.commit()
+        except ScheduleRejected as exc:
+            self.work.rollback()
+            raise RoutineRejected(400, str(exc)) from exc
+        except Exception:
+            self.work.rollback()
+            raise
+        return self._require(routine.id)
+
+    async def _create(self, workspace: str, request: CreateRoutine) -> Routine:
+        schedule = validate_schedule(request.schedule)
+        agent = self._require_agent(request.source)
+        source_room = self._source_room(request.source_channel or request.channel, required=bool(request.source_channel))
+        context = request.context or await self.context.prepare(
+            request.name, request.message, describe_schedule(schedule), request.conversation_history,
+        )
+        queue_name, queue = self._find_queue(agent)
+        self.work.write()
+        self._stage_queue(queue, agent)
+        routine = Routine(str(uuid4()), workspace, request.name, request.message, context, schedule, agent,
+                          queue_name, _next_fire(schedule), source_room, request.thread_id)
+        self.routines.save(routine)
+        return routine
+
+    async def _edit(self, request: EditRoutine) -> Routine:
+        current = self._require(request.routine_id)
+        if current.status == "cancelled":
+            raise RoutineRejected(400, "Routine is cancelled")
+        schedule = revise_schedule(current.schedule, request.schedule)
+        if request.status is not None and request.status not in ("active", "paused"):
+            raise RoutineRejected(400, "status must be 'active' or 'paused' (use DELETE to cancel)")
+        agent = self._require_agent(request.source) if request.source is not None else current.created_by
+        source_room = (self._source_room(request.source_channel, required=True)
+                       if request.source_channel is not None else current.source_channel_name)
+        previous_fallback = fallback_context(current.name, current.message, describe_schedule(current.schedule))
+        name = (request.name or "").strip() or current.name
+        message = (request.message or "").strip() or current.message
+        queue_name, queue = self._find_queue(agent) if agent != current.created_by else (current.channel_name, None)
+        schedule_changed = schedule is not current.schedule
+        regenerate = request.context is None and message != current.message
+        if regenerate and queue is not None:
+            # The early queue flush used to lock this routine's changed task before preparation.
+            self.routines.lock_for_edit(current.id)
+        context = await self._edit_context(current, request, name, message, schedule, previous_fallback, regenerate)
+        resumed = request.status == "active" and current.status != "active"
+        self.work.write()
+        self._stage_queue(queue, agent)
+        edited = replace(current, name=name, message=message, context=context, schedule=schedule,
+                         source_channel_name=source_room, created_by=agent, channel_name=queue_name,
+                         status=request.status or current.status,
+                         next_fires_at=_next_fire(schedule) if schedule_changed or resumed else current.next_fires_at)
+        self.routines.save(edited, previous=current)
+        return edited
+
+    async def _edit_context(self, current: Routine, request: EditRoutine, name: str, message: str,
+                            schedule: RoutineSchedule, previous_fallback: str, regenerate: bool) -> str | None:
+        schedule_text = describe_schedule(schedule)
+        if request.context is not None:
+            return request.context
+        if regenerate:
+            return await self.context.prepare(name, message, schedule_text, request.conversation_history)
+        if (name != current.name or schedule is not current.schedule) and current.context == previous_fallback:
+            return fallback_context(name, message, schedule_text)
+        return current.context
+
+    def routine_for_cancel(self, routine_id: str) -> Routine:
+        return self._require(routine_id, scoped=False)
+
+    def control_routine(self, caller: RoutineCaller, control: CancelRoutine | QueueRoutine) -> None:
+        cancel = isinstance(control, CancelRoutine)
+        self._authorized(caller, missing="Workspace not found" if cancel else None)
+        self.work.open()
+        try:
+            if cancel:
+                current = control.routine
+                if current.status == "cancelled":
+                    raise RoutineRejected(400, "Routine is already cancelled")
+                changed = replace(current, status="cancelled")
+            else:
+                current = self.routines.lock_for_run(control.routine_id)
+                if current is None:
+                    raise RoutineRejected(404, "Routine not found")
+                if current.status != "active":
+                    raise RoutineRejected(400, "Resume the routine before running it")
+                changed = replace(current, next_fires_at=datetime.now(timezone.utc))
+            self.work.write()
+            self.routines.save(changed, previous=current)
+            self.work.commit()
+        except Exception:
+            self.work.rollback()
+            raise
+
+    def list_routines(self, caller: RoutineCaller, status: str | None, channel: str | None) -> list[ListedRoutine]:
+        self._authorized(caller)
+        return [ListedRoutine(routine, next(iter(self._runs(routine, 1)), None))
+                for routine in self.routines.list(status, channel)]
+
+    def list_runs(self, caller: RoutineCaller, routine_id: str, limit: int) -> list[RoutineRun]:
+        self._authorized(caller, missing=None)
+        return self._runs(self._require(routine_id), limit)
+
+    def _runs(self, routine: Routine, limit: int) -> list[RoutineRun]:
+        runs = []
+        for fire in self.routines.runs(routine, limit):
+            outcome = run_outcome(fire.replies)
+            if outcome is not None:
+                status = "failed" if outcome == "failed" else "responded"
+            else:
+                stale = int(datetime.now(timezone.utc).timestamp() * 1000) - fire.timestamp >= ROUTINE_STUCK_MS
+                status = "unanswered" if fire.next_fire or stale else "waiting"
+            summary = next((reply.content[:2000] for reply in fire.replies if reply.message_type in _ANSWERS), None)
+            runs.append(RoutineRun(fire.id, fire.timestamp, status, summary, fire.channel_name))
+        return runs
+
+    def source_room_summary(self, channel: str) -> list[RoutineSummary]:
+        return [RoutineSummary(row.id, row.name, row.status, row.schedule, row.timezone,
+                               row.next_fires_at, row.last_fired_at)
+                for row in self.routines.for_source_room(channel)]

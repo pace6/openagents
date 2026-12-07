@@ -1,0 +1,85 @@
+"""Resolve Routine callers and translate agreement and run data for the wire."""
+
+from contextlib import contextmanager
+from dataclasses import asdict
+from datetime import timezone
+
+from fastapi import HTTPException
+
+from app.access import verify_workspace_access
+from app.business.routines import CancelRoutine, PersonalRoutineAgent, Routine, RoutineCaller, RoutinePort
+from app.response import json_response
+from app.services.workspace_directory import resolve_workspace, workspace_by_id
+
+
+_operations: RoutinePort
+
+
+def bind_routines(operations: RoutinePort, open_scope):
+    global _operations, _open_scope
+    _operations, _open_scope = operations, open_scope
+
+
+def _caller(workspace, token, authorization) -> RoutineCaller:
+    if workspace is None:
+        return RoutineCaller(None, False)
+    return RoutineCaller(str(workspace.id), verify_workspace_access(workspace, token, authorization))
+
+
+@contextmanager
+def routine_request(db, network, token, authorization):
+    caller = _caller(resolve_workspace(db, network), token, authorization)
+    with _open_scope(db, caller.workspace):
+        yield _operations, caller
+
+
+def cancel_routine_request(db, routine_id, token, authorization) -> None:
+    with _open_scope(db, None):
+        routine = _operations.routine_for_cancel(routine_id)
+    caller = _caller(workspace_by_id(db, routine.workspace), token, authorization)
+    with _open_scope(db, caller.workspace):
+        _operations.control_routine(caller, CancelRoutine(routine))
+
+
+def routine_refusal(exc):
+    if isinstance(exc, PersonalRoutineAgent):
+        raise HTTPException(exc.status, str(exc)) from exc
+    return json_response(exc.status, str(exc))
+
+
+def _iso(value):
+    return value.isoformat() if value is not None else None
+
+
+def routine_payload(routine: Routine) -> dict:
+    return {
+        "id": routine.id, "name": routine.name, "message": routine.message, "context": routine.context,
+        "schedule_hour": routine.schedule.hour, "schedule_minute": routine.schedule.minute,
+        "schedule_days": routine.schedule.days, "schedule_interval_minutes": routine.schedule.interval_minutes,
+        "timezone": routine.timezone, "next_fires_at": _iso(routine.next_fires_at),
+        "last_fired_at": _iso(routine.last_fired_at), "status": routine.status, "created_by": routine.created_by,
+        "channel_name": routine.channel_name, "thread_id": routine.thread_id,
+        "source_channel_name": routine.source_channel_name, "created_at": _iso(routine.created_at),
+    }
+
+
+def run_payload(run):
+    return asdict(run) if run is not None else None
+
+
+def _share_iso(value):
+    if value is not None and value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return _iso(value)
+
+
+def shared_routine_summaries(db, workspace_id, channel) -> list[dict]:
+    with _open_scope(db, workspace_id):
+        rows = _operations.source_room_summary(channel)
+    return [{
+        "id": row.id, "name": row.name, "status": row.status,
+        "scheduleHour": row.schedule.hour, "scheduleMinute": row.schedule.minute,
+        "scheduleDays": row.schedule.days, "scheduleIntervalMinutes": row.schedule.interval_minutes,
+        "timezone": row.timezone, "nextFiresAt": _share_iso(row.next_fires_at),
+        "lastFiredAt": _share_iso(row.last_fired_at),
+    } for row in rows]

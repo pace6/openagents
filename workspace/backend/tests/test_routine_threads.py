@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from uuid import uuid4
 import time
 from app.models import Channel, EventRecord, RoutineRecord
+from tests.characterization_helpers import saved, sign_in  # noqa: F401
 from tests.test_routines import _headers, _create_payload, _other_workspace
 
 
@@ -20,6 +21,25 @@ def test_source_link_and_source_listing_preserve_background_queue(client, worksp
     for channel in (r['source_channel_name'], r['channel_name']):
         response = client.get('/v1/routines', params={'network': workspace['id'], 'channel': channel}, headers=_headers(workspace))
         assert [item['id'] for item in response.json()['data']['routines']] == [r['id']]
+
+
+def test_phone_creation_and_web_edit_share_a_routine_and_its_queue(client, workspace, sign_in):
+    headers = sign_in(workspace, "routine-member")
+    origin = workspace['channel']['name']
+    routine = saved(client.post('/v1/routines', params={'network': workspace['id']}, headers=headers, json={
+        'network': workspace['id'], 'name': 'Weekday report', 'message': 'Read the overnight report',
+        'source': 'openagents:agent-alpha', 'channel': origin, 'hour': 9, 'minute': 15, 'days': [0, 1, 2, 3, 4],
+    }))
+    edited = saved(client.patch(f"/v1/routines/{routine['id']}", headers=headers, json={
+        'network': workspace['id'], 'name': 'Report', 'message': 'Read the overnight report',
+        'source': 'agent-alpha', 'source_channel': origin, 'hour': 9, 'minute': 15, 'days': [0, 1, 2, 3, 4],
+        'context': 'Report only new items',
+    }))
+    listed, = saved(client.get('/v1/routines', params={'network': workspace['id']}, headers=headers))['routines']
+    assert listed == {**edited, 'latest_run': None}
+    assert (listed['id'], listed['channel_name'], listed['source_channel_name'], listed['next_fires_at']) == (
+        routine['id'], 'routines:agent-alpha', origin, routine['next_fires_at'],
+    )
 
 
 def test_legacy_channel_hint_stays_unlinked(client, workspace):

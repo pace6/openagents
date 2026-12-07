@@ -1319,14 +1319,8 @@ def _thread_browsers(db: Session, workspace: Workspace, channel: Channel) -> lis
     return [t for t in rows if channel.name in (t.artifact_channels or [])]
 
 
-def thread_resources(db: Session, workspace: Workspace, channel: Channel) -> dict:
-    """The thread's artifacts (files, browser sessions) and routines, for its share pages.
-
-    Only what the Workspace thread itself shows. Routine instructions stay out:
-    their runs are visible as messages, their setup is the owner's business.
-    """
-    from app.models import RoutineRecord
-
+def thread_artifacts(db: Session, workspace: Workspace, channel: Channel) -> dict:
+    """The files and browser sessions shown on a thread's share pages."""
     def _iso(dt):
         return _aware(dt).isoformat() if dt else None
 
@@ -1343,16 +1337,7 @@ def thread_resources(db: Session, workspace: Workspace, channel: Channel) -> dic
     browsers = [{
         "id": t.id, "title": t.title or t.url, "url": t.url,
     } for t in _thread_browsers(db, workspace, channel)]
-    routines = [{
-        "id": r.id, "name": r.name, "status": r.status,
-        "scheduleHour": r.schedule_hour, "scheduleMinute": r.schedule_minute,
-        "scheduleDays": r.schedule_days, "scheduleIntervalMinutes": r.schedule_interval_minutes,
-        "timezone": r.timezone, "nextFiresAt": _iso(r.next_fires_at), "lastFiredAt": _iso(r.last_fired_at),
-    } for r in db.execute(select(RoutineRecord).where(
-        RoutineRecord.workspace_id == str(workspace.id), RoutineRecord.status != "cancelled",
-        RoutineRecord.source_channel_name == channel.name,
-    ).order_by(RoutineRecord.created_at)).scalars().all()]
-    return {"files": files, "browsers": browsers, "routines": routines}
+    return {"files": files, "browsers": browsers}
 
 
 def thread_file(db: Session, workspace: Workspace, channel: Channel, file_id: str):

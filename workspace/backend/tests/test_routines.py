@@ -5,7 +5,7 @@ Tests for routine schedule modes (daily + interval).
 
 from datetime import datetime, timezone
 
-from app.routers.routines import _compute_next_fires_at
+from app.business.routine_schedule import compute_next_fires_at
 
 
 def _headers(workspace):
@@ -39,7 +39,7 @@ def _other_workspace(client):
 class TestComputeNextFires:
     def test_interval_mode_uses_now_plus_n(self):
         before = datetime.now(timezone.utc)
-        result = _compute_next_fires_at(None, None, None, 5)
+        result = compute_next_fires_at(None, None, None, 5)
         after = datetime.now(timezone.utc)
         delta = (result - before).total_seconds()
         upper = (after - before).total_seconds() + 5 * 60
@@ -49,7 +49,7 @@ class TestComputeNextFires:
         # Future time today should be picked.
         now = datetime.now(timezone.utc)
         future_hour = (now.hour + 1) % 24
-        result = _compute_next_fires_at(future_hour, 0, None, None)
+        result = compute_next_fires_at(future_hour, 0, None, None)
         assert result.hour == future_hour
         assert result.minute == 0
 
@@ -318,10 +318,10 @@ class TestUpdateRoutine:
     def test_task_edit_refreshes_the_generated_context(self, client, workspace, monkeypatch):
         """The context is what the agent reads when it fires — it can't keep
         describing the task the routine used to have."""
-        from app.routers import routines as routines_module
+        from app.infrastructure import routine_context
 
         monkeypatch.setattr(
-            routines_module, "_generate_routine_context_sync",
+            routine_context, "generate_routine_context",
             lambda name, message, schedule_desc, history=None: f"generated for: {message}",
         )
         created = self._create(client, workspace, interval_minutes=30)
@@ -329,10 +329,10 @@ class TestUpdateRoutine:
         assert data["context"] == "generated for: new task"
 
     def test_explicit_context_is_not_regenerated(self, client, workspace, monkeypatch):
-        from app.routers import routines as routines_module
+        from app.infrastructure import routine_context
 
         monkeypatch.setattr(
-            routines_module, "_generate_routine_context_sync",
+            routine_context, "generate_routine_context",
             lambda *a, **k: "should not be used",
         )
         created = self._create(client, workspace, interval_minutes=30)
@@ -392,7 +392,7 @@ class TestUpdateRoutine:
     def test_rename_and_reschedule_keep_a_written_context(self, client, workspace, monkeypatch):
         """Neither changes the task, so neither is a reason to replace what
         the routine's author wrote with something generated from its name."""
-        from app.routers import routines as routines_module
+        from app.infrastructure import routine_context
 
         def _unexpected(*args, **kwargs):
             raise AssertionError("context must not be regenerated")
@@ -400,7 +400,7 @@ class TestUpdateRoutine:
         created = self._create(
             client, workspace, interval_minutes=30, context="hand written",
         )
-        monkeypatch.setattr(routines_module, "_generate_routine_context_sync", _unexpected)
+        monkeypatch.setattr(routine_context, "generate_routine_context", _unexpected)
         data = self._patch(
             client, workspace, created["id"], name="Renamed", interval_minutes=120,
         ).json()["data"]

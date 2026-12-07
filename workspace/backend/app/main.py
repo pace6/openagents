@@ -20,6 +20,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import OperationalError, SQLAlchemyError, TimeoutError as PoolTimeoutError
 
 from app.config import config
+from app.business.routine_schedule import compute_next_fires_at
 from app.services.routine_backoff import ROUTINE_STUCK_MS
 # Registers the commit hooks that invalidate cached permission results; it must
 # load before any request can write permission rows.
@@ -167,7 +168,6 @@ async def _fire_due_in_thread():
     from sqlalchemy import select, update
     from app.database import SessionLocal
     from app.models import RoutineRecord, TimerRecord, Workspace
-    from app.routers.routines import _compute_next_fires_at
     from app.services.message_staging import stage_message
     from app.services.routine_backoff import backoff_wait_ms, consecutive_failed_runs
     from openagents.core.onm_events import Event
@@ -227,7 +227,7 @@ async def _fire_due_in_thread():
                 "source_channel": r.source_channel_name,
                 "created_by": r.created_by,
                 "workspace_id": r.workspace_id,
-                "next_fire": _compute_next_fires_at(
+                "next_fire": compute_next_fires_at(
                     r.schedule_hour,
                     r.schedule_minute,
                     r.schedule_days,

@@ -50,6 +50,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.access import resolve_current_user, verify_workspace_access
+from app.boundary.routines import shared_routine_summaries
 from app.database import get_db
 from app.response import ResponseCode, json_response, success_response
 from app.services.message_staging import try_stage_message_blocking
@@ -695,7 +696,7 @@ async def _screenshot(db: Session, workspace, tab):
 def guest_resources(token: str, db: Session = Depends(get_db), authorization: Optional[str] = Header(None)):
     try:
         _link, workspace, channel = svc.live_link(db, token, authorization)
-        return _ok(svc.thread_resources(db, workspace, channel))
+        return _ok(_share_resources(db, workspace, channel))
     except svc.LinkError as e:
         return _fail(e)
 
@@ -724,9 +725,15 @@ def room_resources(network: str, db: Session = Depends(get_db), x_workspace_toke
         authorization: Optional[str] = Header(None)):
     try:
         workspace, channel = svc.owner_room(db, network, x_workspace_token, authorization)
-        return _ok(svc.thread_resources(db, workspace, channel))
+        return _ok(_share_resources(db, workspace, channel))
     except svc.LinkError as e:
         return _fail(e)
+
+
+def _share_resources(db, workspace, channel) -> dict:
+    resources = svc.thread_artifacts(db, workspace, channel)
+    resources["routines"] = shared_routine_summaries(db, str(workspace.id), channel.name)
+    return resources
 
 
 @router.get("/guest-links/jam/files/{file_id}")

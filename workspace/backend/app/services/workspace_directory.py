@@ -34,6 +34,10 @@ def resolve_workspace(db: Session, network: str) -> Optional[Workspace]:
     ).scalar_one_or_none()
 
 
+def workspace_by_id(db: Session, workspace_id: str) -> Optional[Workspace]:
+    return db.get(Workspace, workspace_id)
+
+
 def effective_agent_status(member: WorkspaceMember, now: Optional[datetime] = None) -> str:
     """online/offline for an agent row: a stale heartbeat means offline even
     when the row still says online (cloud agents have no heartbeat)."""
