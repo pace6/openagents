@@ -378,6 +378,15 @@ class FileContent(Protocol):
         """A video file's poster image, made in the slot of `requester`."""
 
 
+@dataclass(frozen=True)
+class RequestCredential:
+    """The credentials a request presented: its Workspace token (X-Workspace-Token) and its
+    Authorization header, each None when the request sent none."""
+
+    token: str | None
+    authorization: str | None
+
+
 class FileAccess(Protocol):
     def hold(self, reader: Reader) -> HeldReader:
         """`reader` kept for one operation: the facts asked with the result share its group memberships."""
@@ -412,9 +421,9 @@ class FileAccess(Protocol):
     def connection(self, credential: str) -> str | None:
         """The unscoped connection a credential names, never the shared Workspace credential."""
 
-    def credential_holds(self, credential, role: str) -> bool:
-        """Whether the request's credential (Boundary's opaque value) holds at least `role` in
-        the Workspace, by the existing Access rule."""
+    def credential_holds(self, credential: RequestCredential, role: str) -> bool:
+        """Whether the request's credentials hold at least `role` in the Workspace, by the
+        existing Access rule. A request that sent neither holds what that rule gives no credential."""
 
 
 # ---------------------------------------------------------------------------

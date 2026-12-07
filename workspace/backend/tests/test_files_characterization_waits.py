@@ -1,15 +1,16 @@
-"""Characterizations of Files writes around their waits (#139 track B, push 3, fix round 1).
+"""Characterizations of Files writes around their waits (#139 track B, push 3, fix rounds 1 and 2).
 
-Each pin runs production requests through the app on one event loop, each with its
-own database session, and pins what the base does while one request waits:
+Each pin runs production requests through the app and pins what the base does while one
+request waits:
 
-- a save that holds the event loop, so a second request for the same name runs only
-  after the first has written its record (REST folder creation, the bot's
-  create_folder and the bot's upload, through the async context tool);
+- a save that holds the event loop: request A enters its save, and only then is request B
+  sent for the same name, on the same loop, with its own database session. The base runs B
+  only after A's save returned and A wrote its record (REST folder creation, the bot's
+  create_folder and the bot's upload, through the Grok MCP door and the async context tool);
 - the shared Workspace credential read again for each event of a bearer-only batch,
   trash or restore, when it is rotated after an earlier event's commit;
-- a single upload's reply carrying the upload's own name and size, when the file is
-  moved while the reply waits for its assistant-note post.
+- a single upload's reply carrying the upload's own name and size, when the file is moved
+  at the push transport of the upload's assistant-note post, after the post committed.
 """
 
 import asyncio
@@ -17,6 +18,7 @@ import base64
 import threading
 import uuid
 from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
@@ -25,37 +27,46 @@ from sqlalchemy import event, func, select, update
 from sqlalchemy.orm import Session
 
 from app import storage
-from app.models import EventRecord, FileRecord, Workspace
+from app.models import DeviceToken, EventRecord, FileRecord, Workspace
 from app.services import grokbot_agent as grok
+from app.services import notify, push
 from tests.characterization_helpers import saved, sign_in  # noqa: F401
-from tests.files_helpers import FILE_EVENTS, add_file, outside_world, store  # noqa: F401
-from tests.test_assistant_notes import _agent, _assignment, _note, local_files, scene  # noqa: F401
-from tests.test_bot_files import _setup_files
+from tests.files_helpers import FILE_EVENTS, outside_world, store  # noqa: F401
+from tests.test_assistant_notes import _agent, _inbox, _note, local_files, scene  # noqa: F401
+from tests.test_files_characterization_doors import live_scene  # noqa: F401
+from tests.test_files_characterization_postgres import _setup_files
 from tests.test_grokbot import quiet_side_effects, session_secret  # noqa: F401
 
 
-# -- one loop, two requests ------------------------------------------------------------
+# -- A in its save, then B -------------------------------------------------------------
 
 class HeldStore:
-    """The Workspace's file store, whose first save waits until an independent thread
-    releases it, half a second after the save began."""
+    """The Workspace's file store, whose first save (request A's) waits in the store until an
+    independent thread releases it: as soon as B has its reply, else after two seconds."""
 
     def __init__(self, store):
         self.store = store
         self.saves = 0
+        self.entered = threading.Event()
         self.released = threading.Event()
+        self.b_done = threading.Event()
         self._lock = threading.Lock()
 
     def __getattr__(self, name):
         return getattr(self.store, name)
+
+    def _release(self):
+        self.b_done.wait(2)
+        self.released.set()
 
     def save(self, *args, **kwargs):
         with self._lock:
             self.saves += 1
             first = self.saves == 1
         if first:
-            threading.Timer(0.5, self.released.set).start()
-            if not self.released.wait(5):
+            self.entered.set()
+            threading.Thread(target=self._release, name="release-held-save", daemon=True).start()
+            if not self.released.wait(10):
                 raise RuntimeError("the held save was never released")
         return self.store.save(*args, **kwargs)
 
@@ -70,19 +81,33 @@ def hold(monkeypatch):
     return held
 
 
-def at_once(app, first, second):
-    """Both requests on one event loop: `first` sent, then `second`, both in flight together."""
+def a_then_b(app, held, first, second):
+    """(A's reply, B's reply, whether B was sent while A's save was still held). A is sent
+    first; B is sent once A has entered its save, on the same event loop."""
     async def run():
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
-            return await asyncio.gather(first(http), second(http))
+            a = asyncio.create_task(first(http))
+
+            async def a_in_its_save():
+                while not held.entered.is_set():
+                    await asyncio.sleep(0.005)
+
+            await asyncio.wait_for(a_in_its_save(), 10)
+            # A save that holds the loop lets this line run only after A's save returned.
+            b_sent_while_a_held = not held.released.is_set()
+            try:
+                b = await second(http)
+            finally:
+                held.b_done.set()
+            return await a, b, b_sent_while_a_held
     return asyncio.run(run())
 
 
 def active(db, ws, filename):
     db.expire_all()
-    return db.scalar(select(func.count()).select_from(FileRecord).where(
-        FileRecord.workspace_id == ws["id"], FileRecord.filename == filename, FileRecord.status == "active"))
+    return db.scalars(select(FileRecord).where(
+        FileRecord.workspace_id == ws["id"], FileRecord.filename == filename, FileRecord.status == "active")).all()
 
 
 def events_of(db, ws, kind):
@@ -97,14 +122,15 @@ def test_two_requests_for_one_new_folder_make_it_once(integration_app, db, works
     def make(http):
         return http.post("/v1/files/folders", headers=mia, json={"network": workspace["id"], "path": "Race"})
 
-    replies = at_once(integration_app, make, make)
-    # The held save keeps the loop: the other request checks the name after the record is written.
-    assert sorted(r.status_code for r in replies) == [200, 400]
-    refused = next(r for r in replies if r.status_code == 400)
-    assert refused.json()["message"] == 'Folder "Race" already exists'
+    a, b, b_sent_while_a_held = a_then_b(integration_app, held, make, make)
+    assert (a.status_code, b.status_code) == (200, 400), (a.text, b.text)
+    assert b.json()["message"] == 'Folder "Race" already exists'
     assert held.saves == 1
-    assert active(db, workspace, "Race/.keep") == 1
+    (keep,) = active(db, workspace, "Race/.keep")
+    assert keep.owner == "human:mia@issue.test"
     assert [e.payload["path"] for e in events_of(db, workspace, "workspace.folder.created")] == ["Race"]
+    # The held save keeps the loop: B is sent only after A's save, and checks the name after A's record.
+    assert b_sent_while_a_held is False
 
 
 def _tool(key, name, arguments):
@@ -116,31 +142,50 @@ def _tool(key, name, arguments):
     return call
 
 
+def _said(result):
+    return result["content"][0]["text"]
+
+
 def test_two_bot_calls_for_one_new_folder_make_it_once(integration_app, client, db, workspace, monkeypatch, hold):
+    # Woken through the real wake check: the webhook reads the thread through the MCP door.
     _, ref, key = _setup_files(client, workspace, db, monkeypatch)
     held = hold()
     make = _tool(key, "workspace_manage_files", {"reference": ref, "action": "create_folder", "path": "Plans"})
 
-    results = at_once(integration_app, make, make)
-    assert sorted(r["isError"] for r in results) == [False, True]
-    refused = next(r for r in results if r["isError"])
-    assert refused["content"][0]["text"] == 'Refused: Folder "Plans" already exists'
+    a, b, b_sent_while_a_held = a_then_b(integration_app, held, make, make)
+    assert (a["isError"], _said(a)) == (False, "Made the folder Plans.")
+    assert (b["isError"], _said(b)) == (True, 'Refused: Folder "Plans" already exists')
     assert held.saves == 1
-    assert active(db, workspace, "Plans/.keep") == 1
-    assert len(events_of(db, workspace, "workspace.folder.created")) == 1
+    assert len(active(db, workspace, "Plans/.keep")) == 1
+    assert [e.payload["path"] for e in events_of(db, workspace, "workspace.folder.created")] == ["Plans"]
+    assert b_sent_while_a_held is False
+
+
+def _file_id(answer):
+    return _said(answer).split("file_id ", 1)[1].split(".", 1)[0]
 
 
 def test_two_bot_uploads_of_one_name_take_two_free_names(integration_app, client, db, workspace, monkeypatch, hold):
     _, ref, key = _setup_files(client, workspace, db, monkeypatch)
     held = hold()
-    upload = _tool(key, "workspace_upload_file", {"reference": ref, "folder": "Reports", "name": "race.md", "text": "x"})
 
-    results = at_once(integration_app, upload, upload)
-    assert [r["isError"] for r in results] == [False, False], results
+    def upload(text):
+        return _tool(key, "workspace_upload_file", {"reference": ref, "folder": "Reports", "name": "race.md",
+                                                     "text": text})
+
+    a, b, b_sent_while_a_held = a_then_b(integration_app, held, upload("from A"), upload("from B!"))
+    assert (a["isError"], b["isError"]) == (False, False), (a, b)
+    assert _said(a).startswith("Saved Reports/race.md, 6 B, text/markdown: file_id ")
+    assert _said(b).startswith('Saved Reports/race (2).md ("race.md" was taken), 7 B, text/markdown: file_id ')
     assert held.saves == 2
-    assert (active(db, workspace, "Reports/race.md"), active(db, workspace, "Reports/race (2).md")) == (1, 1)
-    assert sorted(e.payload["filename"] for e in events_of(db, workspace, "workspace.file.uploaded")) == [
-        "Reports/race (2).md", "Reports/race.md"]
+    a_id, b_id = _file_id(a), _file_id(b)
+    # Each reply names its own row, holding its own bytes, and its own event.
+    for file_id, path, data in ((a_id, "Reports/race.md", b"from A"), (b_id, "Reports/race (2).md", b"from B!")):
+        (row,) = active(db, workspace, path)
+        assert (row.id, storage.get_file_store().read(row.storage_key)) == (file_id, data)
+    uploaded = {e.payload["file_id"]: e.payload["filename"] for e in events_of(db, workspace, "workspace.file.uploaded")}
+    assert uploaded == {a_id: "Reports/race.md", b_id: "Reports/race (2).md"}
+    assert b_sent_while_a_held is False
 
 
 # -- the shared Workspace credential, rotated between events --------------------------
@@ -222,25 +267,49 @@ def _download_answers(monkeypatch, answer):
             patched += 1
     assert patched == 1
 
+
+class _InlineThread:
+    """A thread whose target runs when it is started, on the starting thread."""
+
+    def __init__(self, *, target, args=(), kwargs=None, **_options):
+        self._run = lambda: target(*args, **(kwargs or {}))
+
+    def start(self):
+        self._run()
+
+
 @pytest.mark.parametrize("transport", ["base64", "from_url"])
 def test_a_single_uploads_reply_keeps_its_own_name_and_size_when_the_file_moves_during_the_post(
-        scene, client, db, local_files, monkeypatch, transport):
+        live_scene, client, db, local_files, monkeypatch, transport):
     from app.database import SessionLocal
 
+    scene = live_scene
+    db.add(DeviceToken(workspace_id=scene.wid, user_email="owner@demo.test", device_type="android",
+                       fcm_token="owner-test-device"))
+    db.commit()
     assert _note(client, scene).status_code == 200
-    room = _assignment(scene)["target"][8:]
-    moved = []
+    (note,) = _inbox(client, scene)
+    room = note["target"][8:]
+    # The real follow-ups run: the post's fanout files the owner's DM notification, whose push
+    # runs on the fanout's own thread here, so the push transport is reached while the upload
+    # waits for the fanout.
+    monkeypatch.setattr(notify, "threading", SimpleNamespace(Thread=_InlineThread))
+    at_the_push = []
 
-    def move_while_the_post_waits(*_args, **_kwargs):
-        # Another request renames the file after the note's delivery committed (virtual_replies),
-        # while the upload waits for the push.
+    def push_transport(devices, alert, data, db=None):
         with SessionLocal() as other:
+            posts = other.scalars(select(EventRecord).where(
+                EventRecord.network_id == scene.wid, EventRecord.type == "workspace.message.posted")).all()
+            attached = [a.get("file_id") for p in posts for a in ((p.payload or {}).get("attachments") or [])]
             record = other.scalars(select(FileRecord).where(FileRecord.workspace_id == scene.wid)).one()
-            moved.append((record.filename, record.size))
-            record.filename, record.size = "Elsewhere/moved.txt", 1
-            other.commit()
+            at_the_push.append((attached, record.id, record.filename, record.size))
+        # Another request moves the file while the upload still waits.
+        moved = client.post(f"/v1/files/{record.id}/move", headers=_agent(scene),
+                            json={"network": scene.wid, "path": "moved.txt"})
+        assert moved.status_code == 200, moved.text
+        return []
 
-    scene.push.side_effect = move_while_the_post_waits
+    monkeypatch.setattr(push, "send_to_devices", push_transport)
     fields = {"network": scene.wid, "source": "openagents:connector", "channel_name": room, "post_to_channel": True}
     if transport == "from_url":
         _download_answers(monkeypatch, (b"Private file", "text/plain", "note.txt"))
@@ -251,9 +320,10 @@ def test_a_single_uploads_reply_keeps_its_own_name_and_size_when_the_file_moves_
             **fields, "filename": "note.txt", "content_type": "text/plain",
             "content_base64": base64.b64encode(b"Private file").decode()})
     data = saved(reply)
-    assert data["posted_to_channel"] is True and scene.push.call_count == 1
-    ((name, size),) = moved
+    ((attached, file_id, name, size),) = at_the_push
+    # The post that carries the file had committed when its push was sent.
+    assert data["posted_to_channel"] is True and file_id == data["id"] and file_id in attached
+    assert name.endswith("/note.txt") and size == len(b"Private file")
     assert (data["filename"], data["size"], data["content_type"]) == (name, len(b"Private file"), "text/plain")
-    assert size == len(b"Private file") and name.endswith("/note.txt")
     db.expire_all()
-    assert db.get(FileRecord, data["id"]).filename == "Elsewhere/moved.txt"
+    assert db.get(FileRecord, data["id"]).filename == "moved.txt"

@@ -8,10 +8,10 @@ and drop content (FileContent), move or revoke public links (FileLinks, the
 Files to Sharing bridge), place a bare name (FilePlacement), commit an
 assistant note's upload (UploadNotes) and download a URL (FileDownloads).
 
-Boundary checks the event credential: an operation that stages its file event
-asks FileEvents, and commits only when the event was staged. Every other
-operation commits its state and returns its events; Boundary records each
-after that commit.
+An operation that stages its file event asks FileEvents with the request's
+credential, which the FileWriter carries, and commits only when the event was
+staged. Every other operation commits its state and returns its events;
+Boundary records each after that commit.
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ from app.business.conversations import UnitOfWork
 from app.business.file_types import kind_for
 from app.business.files import (
     KEEP_FILE, AgentReader, BotReader, FileAccess, FileContent, FileReader, FileRejected, Files, HeldReader,
-    MachineReader, PersonReader, StoredFile, basename, dirname, normalize_folder_path, too_large_message, trash_key,
+    MachineReader, PersonReader, RequestCredential, StoredFile, basename, dirname, normalize_folder_path, too_large_message, trash_key,
 )
 from app.business.owned_changes import FileChange, FileChangeKind
 from app.business.room_names import normalize_visibility
@@ -141,12 +141,13 @@ def _change(kind: FileChangeKind, source: str, payload: dict, target: str = "cor
 
 @dataclass(frozen=True)
 class FileWriter:
-    """The caller of a write: its reader, the `source` the request names (None when it names
-    none) and the request's credential, an opaque value only FileAccess.credential_holds reads."""
+    """The caller of a write: its reader, the credentials its request presented (FileEvents
+    and FileAccess.credential_holds read them) and the `source` the request names (None when
+    it names none)."""
 
     reader: FileReader
+    credential: RequestCredential
     source: str | None = None
-    credential: object = None
 
     @property
     def label(self) -> str:
@@ -462,9 +463,10 @@ class FileDownloads(Protocol):
 
 
 class FileEvents(Protocol):
-    def stage(self, change: FileChange) -> bool:
-        """Stage the change's event in the operation's unit of work when the request's event
-        credential allows it: whether it did."""
+    def stage(self, credential: RequestCredential, change: FileChange) -> bool:
+        """Stage the change's event in the operation's unit of work when the event credential
+        allows it: whether it did. The event credential is the request's Workspace token, else
+        the shared Workspace credential as the Workspace holds it now."""
 
 
 # ---------------------------------------------------------------------------
@@ -472,7 +474,7 @@ class FileEvents(Protocol):
 # ---------------------------------------------------------------------------
 
 class FileWritesPort(Protocol):
-    async def upload_file(self, writer: FileWriter, upload: SingleUpload, events: FileEvents) -> Uploaded: ...
+    async def upload_file(self, writer: FileWriter, upload: SingleUpload) -> Uploaded: ...
 
     async def upload_files(self, writer: FileWriter, folder: str | None, incoming: Sequence[IncomingFile],
                            on_conflict: str, room: str | None, visibility: str | None) -> BatchUpload: ...
@@ -491,7 +493,7 @@ class FileWritesPort(Protocol):
 
     async def purge(self, writer: FileWriter, trash_ids: Sequence[str] | None) -> Purged: ...
 
-    def delete_file(self, writer: FileWriter, file: StoredFile, events: FileEvents) -> None: ...
+    def delete_file(self, writer: FileWriter, file: StoredFile) -> None: ...
 
     async def replace_file(self, writer: FileWriter, file: StoredFile, text: str, base_sha256: str | None) -> Replaced: ...
 
@@ -507,7 +509,7 @@ class FileWritesPort(Protocol):
 class FileWrites:
     def __init__(self, work: UnitOfWork, files: FileRecords, content: FileContent, access: FileAccess,
                  links: FileLinks, placement: FilePlacement, notes: UploadNotes, downloads: FileDownloads,
-                 max_size: Callable[[], int], bot_reader: Callable[[str, str | None], BotReader]):
+                 events: FileEvents, max_size: Callable[[], int], bot_reader: Callable[[str, str | None], BotReader]):
         self.work = work
         self.files = files
         self.content = content
@@ -516,6 +518,7 @@ class FileWrites:
         self.placement = placement
         self.notes = notes
         self.downloads = downloads
+        self.events = events
         self.max_size = max_size
         self.bot_reader = bot_reader
 
@@ -621,7 +624,7 @@ class FileWrites:
         return record, _change(FileChangeKind.UPLOADED, uploaded_by, payload,
                                f"channel/{room}" if room else "core")
 
-    async def upload_file(self, writer, upload, events):
+    async def upload_file(self, writer, upload):
         """One file over HTTP (multipart, base64 or a URL), into the folder its name or the chat gives.
 
         An assistant note's room keeps the upload private to the note, owned by the note's bot,
@@ -661,7 +664,7 @@ class FileWrites:
         change = _change(FileChangeKind.UPLOADED, uploaded_by, payload, f"channel/{room}" if room else "core")
         if note is not None:
             await self.notes.commit(note, storage_key)
-        elif events.stage(change):
+        elif self.events.stage(writer.credential, change):
             self._commit()
         return Uploaded(record, held, uploaded_by, room, note, filename, content_type, len(data))
 
@@ -829,7 +832,7 @@ class FileWrites:
             self._commit()
         return Moved(file, before, held, change)
 
-    def delete_file(self, writer, file, events):
+    def delete_file(self, writer, file):
         """The legacy one-file delete: no trash metadata, public links revoked, its event
         staged with the source "human:user". Commits only when the event was staged."""
         held = self.access.hold(writer.reader)
@@ -840,7 +843,7 @@ class FileWrites:
         file.status = "deleted"
         self.files.save(file)
         self.links.revoke([file.id])
-        if events.stage(_change(FileChangeKind.DELETED, "human:user", {"file_id": file.id, "filename": file.filename})):
+        if self.events.stage(writer.credential, _change(FileChangeKind.DELETED, "human:user", {"file_id": file.id, "filename": file.filename})):
             self._commit()
 
     def set_file_visibility(self, writer, file, visibility):

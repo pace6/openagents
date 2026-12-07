@@ -3,7 +3,7 @@
 from typing import Optional
 
 from app.boundary.bot_resource_access import bot_resource_access, knowledge_reader, opened_message_files
-from app.boundary.files import BotListing, EventCredential, bot_read, file_writes
+from app.boundary.files import BotListing, EventRecorder, bot_read, file_writes
 from app.boundary.owned_change_recording import record_entry_change
 from app.business.file_writes import BotChange, BotUpload, BotWake, NoFileWrites
 from app.business.files import FileRejected
@@ -77,7 +77,7 @@ async def call_file_tool(db, name: str, cfg, fields: dict, args: dict, owner_ema
     workspace = db.get(Workspace, wid)
     if workspace is not None:
         # The shared Workspace credential, read again for each event.
-        EventCredential(db, workspace, None).record(changes)
+        EventRecorder(db, workspace, None).record(changes)
     return text_result(answer)
 
 

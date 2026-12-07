@@ -30,10 +30,10 @@ from sqlalchemy.orm import Session
 from app.business.file_writes import (
     CONFLICT_MODES, UPLOADER, FileWriter, SentBytes, SentUrl, SingleUpload, folder_rename_changes_nothing,
 )
-from app.business.files import BrowseQuery, FileQuery, FileRejected, basename as _basename
+from app.business.files import BrowseQuery, FileQuery, FileRejected, RequestCredential, basename as _basename
 from app.business.files import normalize_folder_path as _normalize_folder_path
 from app.boundary.files import (
-    EventCredential, file_details, file_reader, poster_image, file_reads, file_writes, located_file, rejection_status,
+    EventRecorder, file_details, file_reader, poster_image, file_reads, file_writes, located_file, rejection_status,
 )
 from app.config import config
 from app.database import get_db
@@ -84,18 +84,18 @@ def _owner_for(viewer, source: Optional[str]) -> Optional[str]:
 def _writer(db, workspace, token, authorization, source=None) -> FileWriter:
     """The caller of a write, and the `source` it names (the agent a machine credential claims,
     the owner of a machine's new record and the event source)."""
-    return FileWriter(file_reader(_viewer_for(db, workspace, token, authorization, source)), source,
-                      (token, authorization))
+    return FileWriter(file_reader(_viewer_for(db, workspace, token, authorization, source)),
+                      RequestCredential(token, authorization), source)
 
 
 def _refused(exc: FileRejected):
     return json_response(ResponseCode(rejection_status(exc)), exc.message, data=exc.data)
 
 
-def _events(db, workspace, token) -> EventCredential:
-    """The request's event credential: its own token, else the shared Workspace credential
-    read again for each event."""
-    return EventCredential(db, workspace, token)
+def _events(db, workspace, token) -> EventRecorder:
+    """Records committed changes with the request's Workspace token, else the shared Workspace
+    credential read again for each event."""
+    return EventRecorder(db, workspace, token)
 
 # Content types safe to render inline in the workspace origin. Raster images
 # only — NOT image/svg+xml (scriptable) and NOT text/html.
@@ -326,7 +326,7 @@ async def upload_file(
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
 
     writer = _writer(db, workspace, x_workspace_token, authorization, source)
-    result = await _upload(db, workspace, writer, x_workspace_token, SingleUpload(
+    result = await _upload(db, workspace, writer,SingleUpload(
         SentBytes(filename, data, content_type), channel_name, dm_with, visibility, uploaded_by, UPLOADER))
     if isinstance(result, Response):
         return result
@@ -344,12 +344,12 @@ async def upload_file(
     })
 
 
-async def _upload(db, workspace, writer: FileWriter, token, upload: SingleUpload):
+async def _upload(db, workspace, writer: FileWriter, upload: SingleUpload):
     """One uploaded file, or the refusal's response. An assistant note that is gone (410), or
     whose room store cannot be reached (503), is raised as an HTTP error, as it always was."""
     try:
         with file_writes(db, workspace.id) as writes:
-            return await writes.upload_file(writer, upload, _events(db, workspace, token))
+            return await writes.upload_file(writer, upload)
     except FileRejected as exc:
         if exc.reason in ("gone", "unavailable"):
             raise HTTPException(rejection_status(exc), exc.message) from exc
@@ -431,7 +431,7 @@ async def upload_file_base64(
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
 
     writer = _writer(db, workspace, x_workspace_token, authorization, body.source)
-    result = await _upload(db, workspace, writer, x_workspace_token, SingleUpload(
+    result = await _upload(db, workspace, writer,SingleUpload(
         SentBytes(body.filename, data, body.content_type), body.channel_name, body.dm_with, body.visibility,
         body.source or "human:user", body.source))
     if isinstance(result, Response):
@@ -482,7 +482,7 @@ async def upload_file_from_url(
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
 
     writer = _writer(db, workspace, x_workspace_token, authorization, body.source)
-    result = await _upload(db, workspace, writer, x_workspace_token, SingleUpload(
+    result = await _upload(db, workspace, writer,SingleUpload(
         SentUrl(body.url, body.filename), body.channel_name, body.dm_with, body.visibility,
         body.source or "human:user", body.source))
     if isinstance(result, Response):
@@ -1335,7 +1335,7 @@ async def delete_file(
     writer = _writer(db, workspace, x_workspace_token, authorization, None)
     try:
         with file_writes(db, workspace.id) as writes:
-            writes.delete_file(writer, record, _events(db, workspace, x_workspace_token))
+            writes.delete_file(writer, record)
     except FileRejected as exc:
         return _refused(exc)
 

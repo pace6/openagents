@@ -2,7 +2,7 @@
 
 from contextlib import contextmanager
 
-from app.boundary.owned_change_recording import record_file_change, stage_file_change
+from app.boundary.owned_change_recording import record_file_change
 from app.business.file_writes import FileWritesPort
 from app.business.files import FileReader, FileRejected, FilesPort, reader_of
 
@@ -69,10 +69,10 @@ def poster_image(db, workspace_id, opened, viewer, credential):
 # Event recording
 # ---------------------------------------------------------------------------
 
-class EventCredential:
-    """FileEvents for one request: its event credential decides whether a change's event is staged.
+class EventRecorder:
+    """Records the events of changes a request already committed.
 
-    `token` is the credential the request presented, or None. Without one, each event presents
+    `token` is the Workspace token the request presented, or None. Without one, each event presents
     the shared Workspace credential as the Workspace holds it when that event is recorded: a
     credential rotated after an earlier event's commit is read again.
     """
@@ -80,21 +80,16 @@ class EventCredential:
     def __init__(self, db, workspace, token):
         self.db, self.workspace, self.token = db, workspace, token
 
-    def _token(self):
-        return self.token or self.workspace.password_hash
-
-    def stage(self, change) -> bool:
-        return stage_file_change(self.db, self.workspace, change, token=self._token())
-
     def record(self, changes) -> None:
         """Record each committed change's event, in order, each in its own commit."""
         for change in changes:
-            record_file_change(self.db, self.workspace, change, token=self._token())
+            record_file_change(self.db, self.workspace, change, token=self.token or self.workspace.password_hash)
 
 
 def room_folder_follows(db, workspace_id, room: str) -> None:
     """The Room to Files bridge for the channel PATCH: the renamed room's folder takes its title,
-    in the caller's transaction, never failing the rename."""
+    in the caller's transaction. The bridge swallows an exception the follow raises, but a failed
+    write leaves the transaction unusable, so the rename then fails with it."""
     _room_folder(db, workspace_id, room)
 
 

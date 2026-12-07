@@ -99,6 +99,9 @@ TEMPORARY_IMPORTS = {
         "Approval/Sharing push 3: the agent-consent decision bridge.",
     ("app.read_composition", "app.services.service_requests", "release_request"):
         "Approval/Sharing push 3: the held Room, Issue and service work decision bridge.",
+    ("app.infrastructure.postgres.files", "app.access", "verify_workspace_access"):
+        "Sharing/Workspace push 2: the Access facts for a file event's credential (FileEvents) "
+        "and a file move's member check (FileAccess.credential_holds).",
 }
 BRIDGE_RECEIVERS = ("app.services", "app.infrastructure", "app.business", "app.mods")
 MESSAGE_STAGING_OWNERS = {

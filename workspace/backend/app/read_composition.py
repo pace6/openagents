@@ -64,7 +64,7 @@ from app.infrastructure.postgres.direct_messages import PostgresDirectMessageCon
 from app.infrastructure.file_download import UrlFileDownloads
 from app.infrastructure.postgres.file_bridges import PostgresFileLinks, follow_room_folder
 from app.infrastructure.postgres.files import (
-    AssistantNoteUploads, PostgresFileAccess, PostgresFilePlacement, PostgresFileRecords,
+    AssistantNoteUploads, PostgresFileAccess, PostgresFileEvents, PostgresFilePlacement, PostgresFileRecords,
 )
 from app.infrastructure.postgres.deferred_routing import PostgresDeferredRouting
 from app.infrastructure.postgres.issues import (
@@ -209,15 +209,16 @@ def bind_read_ports():
     file_records, file_content, file_access = PostgresFileRecords(), StoredFileContent(), PostgresFileAccess()
     max_file_size = lambda: config.MAX_FILE_SIZE  # noqa: E731
     file_reads = FileReads(file_records, file_content, file_access, max_file_size)
+    file_changes = FileChanges(work, PostgresFiles())
     file_writes = FileWrites(work, file_records, file_content, file_access, PostgresFileLinks(),
-                             PostgresFilePlacement(), AssistantNoteUploads(), UrlFileDownloads(), max_file_size,
-                             file_reads.bot_reader)
+                             PostgresFilePlacement(), AssistantNoteUploads(), UrlFileDownloads(),
+                             PostgresFileEvents(file_changes), max_file_size, file_reads.bot_reader)
     bind_files(file_reads, file_writes, open_read_scope, follow_room_folder)
     issues, issue_signals = PostgresIssues(), PostgresIssueSignals()
     issue_attachments = PostgresIssueAttachments(file_records, file_access)
     issue_bridges = PostgresIssueBridges()
     bind_owned_change_recording(
-        FileChanges(work, PostgresFiles()),
+        file_changes,
         EntryChanges(work, PostgresEntries()),
         BrowserChanges(work, PostgresBrowserTabs()),
         open_read_scope,

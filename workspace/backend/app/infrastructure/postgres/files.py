@@ -1,7 +1,10 @@
 """PostgreSQL file records and the access model's file facts, in the request's scope."""
 
+import logging
+
 from sqlalchemy import case, func, or_, select, update
 
+from app.access import verify_workspace_access
 from app.business.files import (
     AgentReader, FileReader, FileRejected, MachineReader, PersonReader, RightFact, RoomAudience, StorageUsage,
     reader_of,
@@ -13,6 +16,8 @@ from app.services.access_model import (
     file_metadata_many, file_read_clause, filter_files, resource_for_channel, resource_for_file, resource_meta,
     role_for_email,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _db():
@@ -240,6 +245,27 @@ class AssistantNoteUploads:
             raise _note_rejected(exc) from exc
 
 
+class PostgresFileEvents:
+    """FileEvents: a file event staged in the operation's unit of work when the event credential
+    passes the existing Access rule (app.access, until Sharing/Workspace push 2 moves it), the
+    check owned_change_recording makes for every recorded change."""
+
+    def __init__(self, recording):
+        # Business Logic's FileChangeRecording (owned_changes.FileChanges).
+        self.recording = recording
+
+    def stage(self, credential, change):
+        db, workspace_id = _db()
+        workspace = db.get(Workspace, workspace_id)
+        # The request's Workspace token, else the shared Workspace credential as it is now.
+        token = credential.token or workspace.password_hash
+        if not verify_workspace_access(workspace, token, None, db=db, min_role="member"):
+            logger.warning("Rejected change record for workspace %s", workspace.id)
+            return False
+        self.recording.stage_file_change(change)
+        return True
+
+
 class PostgresFileAccess:
     def hold(self, reader):
         _, workspace = _db()
@@ -267,12 +293,11 @@ class PostgresFileAccess:
         return db.scalars(select(User.id).where(User.email == email)).one()
 
     def credential_holds(self, credential, role):
-        """The existing Access rule on the request's (token, authorization), for the Workspace
-        the request resolved (the session keeps that loaded row)."""
-        from app.access import verify_workspace_access
+        """The existing Access rule on the request's credentials, for the Workspace the request
+        resolved (the session keeps that loaded row)."""
         db, workspace = _db()
-        token, authorization = credential
-        return verify_workspace_access(db.get(Workspace, workspace), token, authorization, db, min_role=role)
+        return verify_workspace_access(db.get(Workspace, workspace), credential.token, credential.authorization,
+                                       db, min_role=role)
 
     def connection(self, token):
         """The unscoped connection a credential other than the shared Workspace credential names."""
