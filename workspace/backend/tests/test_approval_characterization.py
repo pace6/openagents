@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import delete, select
+from sqlalchemy import delete, event, select
 from sqlalchemy.orm import Session
 
 from app.models import (
@@ -274,6 +274,60 @@ def test_public_share_dedupe_uses_artifact_and_room_but_ignores_agent_reason_and
     assert saved(decide(client, workspace, first["id"], reviewer, "reject"))["status"] == "rejected"
     with Session(db.get_bind()) as reader:
         assert reader.scalar(select(PublicShare.id).where(PublicShare.resource_id == file_id)) is None
+
+
+@pytest.mark.parametrize("replace_expired", [False, True])
+def test_approval_prepares_storage_before_flushing_its_rows(
+    client, db, workspace, sign_in, monkeypatch, replace_expired,
+):
+    owner = sign_in(workspace, "mia")
+    file_id = upload_public_file(client, workspace, owner, b"# done", "report.md", "text/markdown")
+    engine = db.get_bind()
+    expired_token = None
+    if replace_expired:
+        expired_token = saved(publish_file(client, workspace, file_id, owner))["link"]["token"]
+        with Session(engine) as writer:
+            old = writer.scalars(select(PublicShare).where(PublicShare.token == expired_token)).one()
+            old.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+            writer.commit()
+    approval_id = saved(ask_public(client, workspace, file_id))["id"]
+    order = []
+    store = get_file_store()
+    save = store.save
+
+    def observe_save(workspace_id, folder, filename, data):
+        key = save(workspace_id, folder, filename, data)
+        if folder.startswith("public-shares/"):
+            order.append("storage completed")
+        return key
+
+    def observe_write(conn, cursor, statement, parameters, context, executemany):
+        sql = statement.lower().lstrip()
+        if sql.startswith("update approvals "):
+            order.append("approval updated")
+        elif sql.startswith("update public_shares "):
+            order.append("old link revoked")
+        elif sql.startswith("insert into public_shares "):
+            order.append("link inserted")
+
+    monkeypatch.setattr(store, "save", observe_save)
+    event.listen(engine, "before_cursor_execute", observe_write)
+    try:
+        saved(decide(client, workspace, approval_id, owner))
+    finally:
+        event.remove(engine, "before_cursor_execute", observe_write)
+    completed, *writes = order
+    assert completed == "storage completed"
+    assert {"approval updated", "link inserted"} <= set(writes)
+    assert ("old link revoked" in writes) is replace_expired
+    with Session(engine) as reader:
+        if expired_token is not None:
+            old = reader.scalars(select(PublicShare).where(PublicShare.token == expired_token)).one()
+            assert old.revoked_at is not None
+        link = reader.scalars(select(PublicShare).where(
+            PublicShare.resource_id == file_id, PublicShare.revoked_at.is_(None),
+        )).one()
+        assert link.approval_id == approval_id
 
 
 def test_approval_checks_knowledge_body_but_copies_the_current_embedded_image(client, db, workspace, sign_in):

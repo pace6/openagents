@@ -7,13 +7,11 @@ import base64
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import delete, event
+from sqlalchemy import delete
 
 import app.routers.public_shares as public_routes
 from app.config import config
 from app.models import ApprovalRequest, PublicShare, User, WorkspaceMembership
-from app.storage import get_file_store
-from tests.characterization_helpers import sign_in  # noqa: F401
 from tests.test_visibility import _bearer, _claims, _tok, no_push, people  # noqa: F401
 
 
@@ -337,58 +335,6 @@ def test_an_agent_request_publishes_only_once_a_person_approves(client, db, work
     assert link.approval_id == approval["id"]
     assert link.token in done.json()["data"]["note"], "the agent is told the link"
     assert client.get(f"/v1/public/shares/{link.token}/content").content == b"# done"
-
-
-@pytest.mark.parametrize("replace_expired", [False, True])
-def test_approval_prepares_storage_before_flushing_its_rows(client, db, workspace, sign_in, monkeypatch, replace_expired):
-    mia = sign_in(workspace, "mia")
-    fid = _upload(client, workspace, mia, "report.md", b"# done", "text/markdown")
-    assert client.patch(f"/v1/files/{fid}", json={"network": workspace["id"], "visibility": "public"}, headers=mia).status_code == 200
-    old = None
-    if replace_expired:
-        token = _token(_create(client, workspace, fid, mia))
-        old = db.query(PublicShare).filter_by(token=token).one()
-        old.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
-        db.commit()
-    request = _agent_request(client, workspace, fid)
-    assert request.status_code == 200, request.text
-    approval = request.json()["data"]
-    order = []
-    store = get_file_store()
-    save = store.save
-
-    def observe_save(workspace_id, folder, filename, data):
-        key = save(workspace_id, folder, filename, data)
-        if folder.startswith("public-shares/"):
-            order.append("storage completed")
-        return key
-
-    def observe_write(conn, cursor, statement, parameters, context, executemany):
-        sql = statement.lower().lstrip()
-        if sql.startswith("update approvals "):
-            order.append("approval updated")
-        elif sql.startswith("update public_shares "):
-            order.append("old link revoked")
-        elif sql.startswith("insert into public_shares "):
-            order.append("link inserted")
-
-    monkeypatch.setattr(store, "save", observe_save)
-    engine = db.get_bind()
-    event.listen(engine, "before_cursor_execute", observe_write)
-    try:
-        done = client.post(f"/v1/approvals/{approval['id']}/approve", json={"network": workspace["id"]}, headers=mia)
-    finally:
-        event.remove(engine, "before_cursor_execute", observe_write)
-    assert done.status_code == 200, done.text
-    completed, *writes = order
-    assert completed == "storage completed"
-    assert {"approval updated", "link inserted"} <= set(writes)
-    assert ("old link revoked" in writes) is replace_expired
-    if old is not None:
-        db.refresh(old)
-        assert old.revoked_at is not None
-    link = db.query(PublicShare).filter_by(resource_id=fid, revoked_at=None).one()
-    assert link.approval_id == approval["id"]
 
 
 def test_an_approver_must_be_able_to_manage_the_artifact(client, db, workspace, people):
