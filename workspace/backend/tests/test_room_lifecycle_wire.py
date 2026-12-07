@@ -120,14 +120,33 @@ def test_transfer_commits_before_notification_failure(client, workspace, room_id
     monkeypatch.setattr("app.routers.thread_access.notify", fail_to_notify)
     with pytest.raises(RuntimeError, match="notification unavailable"):
         client.patch("/v1/channels/transfer-room", headers=headers, json={
-            "network": workspace["id"], "owner_email": member,
+            "network": workspace["id"], "owner_email": member, "visibility": "public",
         })
     with SessionLocal() as reader:
-        assert reader.get(Channel, room_id).owner_email == member
+        channel = reader.get(Channel, room_id)
+        assert (channel.owner_email, channel.visibility) == (member, "public")
         saved = reader.scalar(select(EventRecord).where(
             EventRecord.network_id == workspace["id"], EventRecord.type == "network.channel.transfer",
         ))
         assert saved.payload == {"channel": "transfer-room", "from": owner, "to": member, "by": owner, "forced": False}
+
+
+def test_rejected_transfer_rolls_back_the_other_settings(client, workspace, room_identities):
+    owner, _, headers, _ = room_identities
+    made = post_room_event(client, workspace, headers, "create", {"name": "rejected-transfer"})
+    assert made.status_code == 200, made.text
+    room_id = made.json()["data"]["metadata"]["channel_id"]
+    response = client.patch("/v1/channels/rejected-transfer", headers=headers, json={
+        "network": workspace["id"], "owner_email": "outsider@example.test", "visibility": "public",
+    })
+    assert response.status_code == 400, response.text
+    assert "The new owner must be a member of this workspace" in response.text
+    with SessionLocal() as reader:
+        channel = reader.get(Channel, room_id)
+        assert (channel.owner_email, channel.visibility) == (owner, "private")
+        assert reader.scalar(select(EventRecord.id).where(
+            EventRecord.network_id == workspace["id"], EventRecord.type == "network.channel.transfer",
+        )) is None
 
 
 def created_room_after_failure(network, prefix, *, title=None):

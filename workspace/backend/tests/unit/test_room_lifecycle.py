@@ -5,8 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.business.room_lifecycle import RoomLifecycle, RoomLifecycleRejected
-from app.business.rooms import RoomLifecycleEvent, RoomLifecycleKind
+from app.business.room_lifecycle import RoomLifecycle, RoomLifecycleRejected, can_manage_room
+from app.business.rooms import RoomLifecycleEvent, RoomLifecycleKind, RoomTransferStatus
 
 
 class MemoryWork:
@@ -217,16 +217,16 @@ def test_removing_the_master_uses_the_first_remaining_member_in_port_order(ports
     assert len(rooms.events) == 1 and work.commits == 1
 
 
-def test_transfer_adds_the_new_owner_and_records_the_audit_in_one_commit(ports):
+def test_transfer_stages_the_owner_and_audit_without_committing_the_parent_transaction(ports):
     operation, work, rooms, access = ports
     rooms.rooms["room"] = room()
     access.workspace_people.add("next@example.test")
     event = change(RoomLifecycleKind.TRANSFER, {"to": "next@example.test"})
-    assert operation.transfer_room("room", "owner@example.test", "next@example.test", event) is True
+    assert operation.stage_transfer_room("room", "owner@example.test", "next@example.test", event) is RoomTransferStatus.AUDITED
     assert rooms.rooms["room"].owner_email == "next@example.test"
     assert rooms.people["room"] == {"next@example.test"}
     assert [audit.payload for audit in rooms.events] == [{"to": "next@example.test"}]
-    assert work.commits == 1
+    assert work.marked and work.commits == 0
 
 
 def test_transfer_to_someone_outside_the_workspace_stages_nothing(ports):
@@ -234,9 +234,21 @@ def test_transfer_to_someone_outside_the_workspace_stages_nothing(ports):
     rooms.rooms["room"] = room()
     event = change(RoomLifecycleKind.TRANSFER, {"to": "outsider@example.test"})
     with pytest.raises(RoomLifecycleRejected, match="The new owner must be a member"):
-        operation.transfer_room("room", "owner@example.test", "outsider@example.test", event)
+        operation.stage_transfer_room("room", "owner@example.test", "outsider@example.test", event)
     assert rooms.rooms["room"].owner_email == "owner@example.test"
     assert work.commits == 0 and not rooms.events
+
+
+@pytest.mark.parametrize(("email", "admin", "joined", "allowed"), [
+    ("owner@example.test", False, False, True),
+    ("other@example.test", True, True, True),
+    ("other@example.test", True, False, False),
+    ("other@example.test", False, True, False),
+    (None, True, False, False),
+])
+def test_room_management_requires_the_owner_or_a_joined_admin(email, admin, joined, allowed):
+    people = {"other@example.test"} if joined else set()
+    assert can_manage_room(email, "owner@example.test", is_admin=admin, people=people) is allowed
 
 
 def actor(*, email=None, owner_email=None, admin=False, agent=False):

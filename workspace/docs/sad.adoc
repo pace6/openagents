@@ -56,7 +56,7 @@ package "Business Logic" as BL #D6EAF8 {
   package "Room" as KRoom #D6EAF8 {
     component ORoom [
     create_room, add_member, remove_member
-    join_room, leave_room, transfer_room
+    join_room, leave_room, stage_transfer_room
     stop_agent_work
     post_message, react
     read_room, mark_read
@@ -307,12 +307,12 @@ A main use case is an actor's goal and why it matters. Its sub use cases are the
 
 *Room*
 
-*R1. Person: open a room for a topic.* Why: the people and agents on a topic talk in one place.
+*R1. Participant, Service or System: open a room for a topic.* Why: the people and agents on a topic talk in one place.
 
 [cols=",,",options="header",]
 |===
 |Sub use case |Driving port |Driven ports
-|Person: create a room with its members |`create++_++room(person, title, visibility, members)` |`Rooms.room`, `Rooms.builtin++_++assistant`, `Rooms.agent++_++names`, `Rooms.human++_++emails`, `Rooms.create`, `Rooms.add++_++person`, `Rooms.add++_++agent`, `Rooms.append++_++lifecycle++_++event`, `WorkspaceCollaborators.ensure++_++collaborator`, `Grants.available++_++groups`, `Grants.grant++_++room`
+|Participant, Service or System: create a room with its members. If visibility is unspecified, a Person with an identified creator email gets a private room. An unidentified Person, an Agent, a Service or the System gets a public room. |`create++_++room(participant++_++or++_++service++_++or++_++system, title, visibility, members)` |`Rooms.room`, `Rooms.builtin++_++assistant`, `Rooms.agent++_++names`, `Rooms.human++_++emails`, `Rooms.create`, `Rooms.add++_++person`, `Rooms.add++_++agent`, `Rooms.append++_++lifecycle++_++event`, `WorkspaceCollaborators.ensure++_++collaborator`, `Grants.available++_++groups`, `Grants.grant++_++room`
 |===
 
 Issue, task, sharing and service entries stage room creation through `stage++_++create++_++room`. Each parent commits the room and its event at its room-creation step. Linking the room or starting work follows in the parent's later transaction or transactions.
@@ -326,10 +326,10 @@ Issue, task, sharing and service entries stage room creation through `stage++_++
 |Participant: remove an agent from a room, including an agent leaving as itself |`remove++_++member(participant, room, agent)` |`Rooms.room`, `Rooms.builtin++_++assistant`, `Rooms.agent++_++names`, `Rooms.human++_++emails`, `Rooms.agent++_++membership`, `Rooms.remove++_++agent`, `Rooms.save++_++master`, `Rooms.append++_++lifecycle++_++event`, `RoomAccess.identify`, `RoomAccess.agent`, `RoomAccess.can++_++view++_++room`
 |Person: join an open room |`join++_++room(person, room)` |`Rooms.add++_++person`
 |Person: leave an open room |`leave++_++room(person, room)` |`Rooms.remove++_++person`
-|Sharer (room owner) or Admin: transfer ownership of a room |`transfer++_++room(sharer++_++or++_++admin, room, new++_++owner)` |`RoomAccess.workspace++_++member`, `Rooms.human++_++emails`, `Rooms.save++_++owner`, `Rooms.append++_++lifecycle++_++event`, `Notifications.notify`
+|Sharer (room owner) or Admin: transfer ownership of a room |`stage++_++transfer++_++room(sharer++_++or++_++admin, room, new++_++owner)` |`RoomAccess.workspace++_++member`, `Rooms.human++_++emails`, `Rooms.save++_++owner`, `Rooms.append++_++lifecycle++_++event`
 |===
 
-A room with no master promotes a newly added agent to master. When the master leaves, the first remaining agent by name becomes master, or the room has no master. A repeated add, a remove that changes no membership, and a raw membership event missing its room or agent name still record an event. The raw transfer event by itself records an event without changing ownership. A transfer through room settings adds the new owner to the room. When an audit record is authorized, it commits with the owner change before the notification is saved. If the audit is refused, the owner change and notification are saved together.
+A room with no master promotes a newly added agent to master. When the master leaves, the first remaining agent by name becomes master, or the room has no master. A repeated add, a remove that changes no membership, and a raw membership event missing its room or agent name still record an event. The raw transfer event by itself records an event without changing ownership. A transfer through room settings adds the new owner to the room. The operation stages the owner change and its audit in the caller's transaction; the caller commits them with its own changes. The room settings entry notifies the new owner after that commit when an audit is authorized. If the audit is refused, the entry saves the owner change and notification together.
 
 *R3. Person: talk in a room.* Why: discuss with the team and agents.
 

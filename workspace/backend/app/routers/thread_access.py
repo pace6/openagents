@@ -24,8 +24,9 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models import Channel, ChannelHumanMember
 from app.response import ResponseCode, json_response, success_response
-from app.boundary.room_lifecycle import transfer_room
+from app.boundary.room_lifecycle import stage_transfer_room
 from app.business.room_lifecycle import RoomLifecycleRejected
+from app.business.rooms import RoomTransferStatus
 from app.routers.sharing import (
     _Ctx,
     _actor_name,
@@ -180,11 +181,16 @@ def update_thread_access(
             metadata={"sender_email": ctx.viewer.email} if ctx.viewer.email else {},
         )
         try:
-            transferred = transfer_room(db, ctx.workspace, ch, previous, new_owner, evt)
+            transfer = stage_transfer_room(db, ctx.workspace, ch, previous, new_owner, evt)
         except RoomLifecycleRejected as exc:
             return json_response(ResponseCode.BAD_REQUEST, str(exc))
-        if transferred:
+        if transfer is not RoomTransferStatus.UNCHANGED:
             changed["owner_email"] = new_owner
+            if transfer is RoomTransferStatus.AUDITED:
+                try:
+                    db.commit()
+                except Exception:
+                    logger.warning("thread_access: transfer event failed for %s", ch.name, exc_info=True)
             if new_owner != ctx.viewer.email:
                 notify(
                     db, ctx.wid,

@@ -35,6 +35,7 @@ from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 from sqlalchemy import and_, event, func, or_, select, true
 from sqlalchemy.orm import Session
 
+from app.business.room_lifecycle import can_manage_room
 from app.business.room_names import VISIBILITY_ALIASES as _VISIBILITY_ALIASES
 from app.business.room_names import normalize_visibility as normalize_visibility
 from app.models import (
@@ -286,11 +287,10 @@ def can_manage_thread_settings(db, principal, channel, *, people=None):
     if principal.machine:
         return True
     email = principal.owner_email if principal.is_agent else principal.email
-    if not email:
-        return False
-    if email == _norm(channel.owner_email):
-        return True
-    return principal.is_admin and email in (channel_participant_emails(db, channel) if people is None else people)
+    owner = _norm(channel.owner_email)
+    if people is None:
+        people = channel_participant_emails(db, channel) if email and email != owner and principal.is_admin else ()
+    return can_manage_room(email, owner, is_admin=principal.is_admin, people=people)
 
 
 def resolve_principal(db: Session, workspace: Union[Workspace, str, None], token: Optional[str],

@@ -7,7 +7,7 @@ from openagents.core.onm_events import Event
 from openagents.core.onm_mods import EventRejected, PipelineContext
 
 from app.business.room_lifecycle import RoomLifecycleRejected, RoomTransferAuditFailed
-from app.business.rooms import RoomCreation, RoomLifecycleEvent, RoomLifecycleKind, RoomLifecyclePort
+from app.business.rooms import RoomCreation, RoomLifecycleEvent, RoomLifecycleKind, RoomLifecyclePort, RoomTransferStatus
 from app.mods.auth import AuthMod
 
 
@@ -65,11 +65,13 @@ def stage_trusted_room(db, workspace, *, token, source: str, creation: RoomCreat
             return None
 
 
-def transfer_room(db, workspace, room, previous_owner, new_owner, event):
-    with _open_scope(db, str(workspace.id)):
+def stage_transfer_room(db, workspace, room, previous_owner, new_owner, event):
+    with _open_scope(db, str(workspace.id), parent_owns_commit=True):
         audit = asyncio.run(AuthMod().process(event, _context(event, workspace, db, workspace.password_hash)))
         try:
-            return _rooms.transfer_room(room.id, previous_owner, new_owner, _change(audit) if audit is not None else None)
+            return _rooms.stage_transfer_room(
+                room.id, previous_owner, new_owner, _change(audit) if audit is not None else None,
+            )
         except RoomTransferAuditFailed:
             logger.warning("thread_access: transfer event failed for %s", room.name, exc_info=True)
-            return True
+            return RoomTransferStatus.STAGED

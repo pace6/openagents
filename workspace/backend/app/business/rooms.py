@@ -12,6 +12,12 @@ class RoomLifecycleKind(StrEnum):
     TRANSFER = "network.channel.transfer"
 
 
+class RoomTransferStatus(StrEnum):
+    UNCHANGED = "unchanged"
+    STAGED = "staged"
+    AUDITED = "audited"
+
+
 RAW_ROOM_LIFECYCLE_EVENTS = frozenset({RoomLifecycleKind.CREATE, RoomLifecycleKind.ADD, RoomLifecycleKind.REMOVE})
 
 
@@ -128,5 +134,5 @@ class RoomLifecyclePort(Protocol):
     def stage_create_room(self, change: RoomLifecycleEvent) -> RoomLifecycleEvent: ...
     def add_member(self, change: RoomLifecycleEvent, token: str | None, bearer: str | None) -> RoomLifecycleEvent: ...
     def remove_member(self, change: RoomLifecycleEvent, token: str | None, bearer: str | None) -> RoomLifecycleEvent: ...
-    def transfer_room(self, room_id: str, previous_owner: str | None, new_owner: str,
-                      audit: RoomLifecycleEvent | None) -> bool: ...
+    def stage_transfer_room(self, room_id: str, previous_owner: str | None, new_owner: str,
+                            audit: RoomLifecycleEvent | None) -> RoomTransferStatus: ...

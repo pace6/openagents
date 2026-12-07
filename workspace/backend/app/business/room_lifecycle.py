@@ -1,12 +1,15 @@
 """Create rooms and change their owners and agent memberships."""
 
+from collections.abc import Collection
 from contextlib import contextmanager
 from dataclasses import replace
 
 from app.business.conversations import UnitOfWork
 from app.business.message_identity import human_sender_email
 from app.business.room_names import PERSONAL_ONLY, is_assistant_room, normalize_visibility
-from app.business.rooms import Grants, RoomAccess, RoomDraft, RoomLifecycleEvent, Rooms, WorkspaceCollaborators
+from app.business.rooms import (
+    Grants, RoomAccess, RoomDraft, RoomLifecycleEvent, Rooms, RoomTransferStatus, WorkspaceCollaborators,
+)
 
 NO_AGENT = "__no_response__"
 ROUTINE_LOCKED = "routine_channel_locked: membership of routines:* is managed by the system"
@@ -18,6 +21,11 @@ class RoomLifecycleRejected(Exception):
 
 class RoomTransferAuditFailed(Exception):
     """The ownership change was staged before attempting its audit event."""
+
+
+def can_manage_room(email: str | None, owner_email: str | None, *, is_admin: bool,
+                    people: Collection[str]) -> bool:
+    return bool(email and (email == owner_email or (is_admin and email in people)))
 
 
 class RoomLifecycle:
@@ -158,7 +166,8 @@ class RoomLifecycle:
             return legacy
         email = actor.owner_email if actor.is_agent else actor.email
         owner = (room.owner_email or "").strip().lower()
-        if email and (email == owner or (actor.is_admin and email in self.rooms.human_emails(room.id))):
+        people = self.rooms.human_emails(room.id) if email and email != owner and actor.is_admin else ()
+        if can_manage_room(email, owner, is_admin=actor.is_admin, people=people):
             return True
         if not self.access.can_view_room(actor, room):
             return False
@@ -202,23 +211,22 @@ class RoomLifecycle:
                     self.work.write()
             return self._append_and_commit(change)
 
-    def transfer_room(self, room_id: str, previous_owner: str | None, new_owner: str,
-                      audit: RoomLifecycleEvent | None) -> bool:
+    def stage_transfer_room(self, room_id: str, previous_owner: str | None, new_owner: str,
+                            audit: RoomLifecycleEvent | None) -> RoomTransferStatus:
         if not self.access.workspace_member(new_owner):
             raise RoomLifecycleRejected("The new owner must be a member of this workspace")
         if previous_owner == new_owner:
-            return False
-        self.work.open()
+            return RoomTransferStatus.UNCHANGED
         self.rooms.save_owner(room_id, new_owner, add_to_roster=new_owner not in self.rooms.human_emails(room_id))
         self.work.write()
-        if audit is not None:
-            try:
-                self._record(audit)
-                self.work.commit()
-            except Exception as exc:
-                # The caller still owns the settings transaction if the audit fails.
-                raise RoomTransferAuditFailed(room_id) from exc
-        return True
+        if audit is None:
+            return RoomTransferStatus.STAGED
+        try:
+            self._record(audit)
+        except Exception as exc:
+            # The caller still owns the settings transaction if staging the audit fails.
+            raise RoomTransferAuditFailed(room_id) from exc
+        return RoomTransferStatus.AUDITED
 
     def _record(self, change):
         saved = self.rooms.append_lifecycle_event(change)
