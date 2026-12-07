@@ -3,11 +3,20 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 from sqlalchemy import select
+from app.business.issue_discussion import IssueSharingReads
 from app.models import ChannelAgentSharing, ChannelMember
 from app.services.access_model import (
     Principal, active_grants, channel_participant_emails, explicit_agent_access,
     explain, grants_for_pairs, resource_for_agent,
 )
+
+
+_issues: IssueSharingReads
+
+
+def bind_issue_sharing(issues: IssueSharingReads, open_scope):
+    global _issues, _open_scope
+    _issues, _open_scope = issues, open_scope
 
 
 def sharing_mode(setting):
@@ -117,49 +126,23 @@ def shared_agent_names(db, workspace_id):
                or_(ChannelAgentSharing.enabled.is_(True), ChannelAgentSharing.mode == "approval"))
     ).scalars().all())
 
-    from app.models import Issue, IssueAgentSharing
-    from app.routers.issues import _participants, _linked_channels
-    settings = db.execute(select(IssueAgentSharing, Issue).join(Issue, Issue.id == IssueAgentSharing.issue_id)
-        .where(Issue.workspace_id == str(workspace_id), IssueAgentSharing.mode.in_(["yes", "approval"]))).all()
-    members = db.execute(select(WorkspaceMember).where(WorkspaceMember.workspace_id == str(workspace_id), WorkspaceMember.status != "removed")).scalars().all()
-    for setting, issue in settings:
-        roster = {person["source"] for person in _participants(db, issue, _linked_channels(db, issue))}
-        if f"human:{setting.owner_email}" not in roster:
-            continue
-        shared.update(member.agent_name for member in members
-            if (member.owner_email or "").lower() == setting.owner_email and f"openagents:{member.agent_name}" in roster)
+    with _open_scope(db, workspace_id):
+        shared.update(_issues.shared_agents())
     return shared
 
 
 def issue_for_work(db, channel):
-    from app.models import Issue, IssueThread
-    if not channel:
+    if channel is None:
         return None
-    if channel.name.startswith("task:"):
-        from app.models import KanbanTask
-        return db.execute(select(Issue).join(KanbanTask, KanbanTask.issue_id == Issue.id)
-            .where(KanbanTask.channel_name == channel.name,
-                   KanbanTask.workspace_id == channel.workspace_id,
-                   Issue.workspace_id == channel.workspace_id)).scalars().first()
-    if not channel.name.startswith("issue-work-"):
-        return None
-    return db.execute(select(Issue).join(IssueThread, IssueThread.issue_id == Issue.id)
-        .where(IssueThread.channel_id == channel.id, Issue.workspace_id == channel.workspace_id)).scalars().first()
+    with _open_scope(db, channel.workspace_id):
+        return _issues.issue_for_room(channel)
 
 
 def issue_request_access(db, workspace_id, issue, member, email):
-    from app.models import IssueAgentSharing
-    from app.routers.issues import _participants, _linked_channels
-    from app.services.personal_assistant import is_yumi
-    if member and is_yumi(db, workspace_id, member.agent_name):
-        return "no"
-    if not member or member.status == "removed" or not email:
-        return "no"
-    if explain(db, Principal("human", email=email, workspace_id=str(workspace_id)),
-               resource_for_agent(member), "act", str(workspace_id), include_thread_sharing=False).allowed:
-        return "yes"
-    roster = {p["source"] for p in _participants(db, issue, _linked_channels(db, issue))}
-    owner = (member.owner_email or "").strip().lower()
-    if not {f"human:{owner}", f"human:{email}", f"openagents:{member.agent_name}"}.issubset(roster):
-        return "no"
-    return sharing_mode(db.get(IssueAgentSharing, (issue.id, owner)))
+    with _open_scope(db, workspace_id):
+        return _issues.request_access(issue, member, email)
+
+
+def issue_people(db, workspace_id, issue):
+    with _open_scope(db, workspace_id):
+        return _issues.people(issue)

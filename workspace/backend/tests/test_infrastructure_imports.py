@@ -24,12 +24,9 @@ STANDING_EDGES = {
     ("app.services.agent_hub", "app.routers.network"): IN_PROCESS_CLIENT,
 }
 LEGACY_EDGES = {
-    ("app.services.thread_agent_requests", "app.routers.issues"): "Issue participation reads, removed by the Issues slice.",
     ("app.services.guest_links", "app.boundary.conversations"): "Guest chat reads, removed by the Sharing/Access slice.",
-    ("app.services.service_requests", "app.routers.issues"): "Issue participation on an approval release, removed by the Issues slice.",
     ("app.services.agent_sharing_requests", "app.routers.sharing"): "Agent sharing request membership, removed by the Sharing/Access slice.",
     ("app.services.public_shares", "app.routers.web_projects"): "Shared project archive reads, removed by the Sharing/Access slice.",
-    ("app.services.bot_issues", "app.routers.issues"): "Bot issue operations, removed by the Issues slice.",
     ("app.services.bot_rooms", "app.boundary.conversations"): "Bot room reads, removed by the bot tools boundary slice.",
     ("app.services.grokbot_agent", "app.boundary.conversations"): "Grok thread-history reads through conversation_reads; removed with the agent runtimes slice.",
     ("app.services.hermes_agent", "app.boundary.conversations"): "Hermes context reads and read receipts; removed with the hosted-agent runtime slice.",
@@ -39,22 +36,19 @@ LEGACY_EDGES = {
 # Each allowance applies only to the named first import and terminal edge.
 ROOM_ROUTING_EDGES = (
     ("app.services.agent_sharing_requests", "app.routers.sharing"),
-    ("app.services.bot_issues", "app.routers.issues"),
     ("app.services.bot_rooms", "app.boundary.conversations"),
     ("app.services.grokbot_agent", "app.boundary.conversations"),
     ("app.services.guest_links", "app.boundary.conversations"),
     ("app.services.hermes_agent", "app.boundary.conversations"),
     ("app.services.hermes_agent", "app.routers.bot_mcp"),
     ("app.services.public_shares", "app.routers.web_projects"),
-    ("app.services.service_requests", "app.routers.issues"),
-    ("app.services.thread_agent_requests", "app.routers.issues"),
     ("app.services.yumi", "app.main"),
 )
 ADAPTER_ENTRY_OWNERS = {
     ("deferred_routing", "app.services.service_requests"): "Approval/Sharing slice.",
     ("room_messages", "app.services.review_handoff"): "Workflow slice.",
     ("room_messages", "app.services.service_requests"): "Approval/Sharing slice.",
-    ("room_messages", "app.services.thread_agent_requests"): "Issues slice.",
+    ("room_messages", "app.services.thread_agent_requests"): "Room slice: move room request rights behind a Room port.",
     ("room_messages", "app.services.workflow"): "Workflow slice.",
 }
 ADAPTER_EDGE_EXCEPTIONS = {
@@ -63,8 +57,6 @@ ADAPTER_EDGE_EXCEPTIONS = {
     for edge in ROOM_ROUTING_EDGES
 }
 LEGACY_ADAPTER_IMPORTS = {
-    ("app.routers.issues", "app.infrastructure.issue_discussion"): "Legacy issue comment, link, work-start and participant paths, removed by slice 4 push 3.",
-    ("app.routers.issues", "app.infrastructure.issue_signals"): "Legacy issue comment, link, work-start and participant paths, removed by slice 4 push 3.",
     ("app.routers.workspaces", "app.infrastructure.postgres.network_events"): "W4/W5 model and skill commands.",
     ("app.services.guest_links", "app.infrastructure.postgres.network_events"): "Sharing relocation commands.",
 }

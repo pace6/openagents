@@ -21,6 +21,7 @@ from app.business.conversations import ConversationReads, Message
 from app.business.deferred_routing import RouteDeferred
 from app.business.direct_messages import DirectMessages
 from app.business.issues import IssueOperations
+from app.business.issue_discussion import IssueDiscussions
 from app.business.network_events import RoomAgentWork, WorkspaceEvents
 from app.business.owned_changes import BrowserChanges, EntryChanges, FileChanges
 from app.business.room_completion import RoomCompletion, RoomCompletionPort
@@ -40,6 +41,9 @@ from app.infrastructure.postgres.direct_messages import PostgresDirectMessageCon
 from app.infrastructure.postgres.deferred_routing import PostgresDeferredRouting
 from app.infrastructure.postgres.issues import (
     PostgresIssueAttachments, PostgresIssueBoards, PostgresIssueBridges, PostgresIssueSignals, PostgresIssues,
+)
+from app.infrastructure.postgres.issue_discussion import (
+    PostgresIssueDiscussionAccess, PostgresIssueDiscussionStore, PostgresIssueDiscussionWork, PostgresIssueWorkRooms,
 )
 from app.infrastructure.postgres.network_events import PostgresAgentCommands, PostgresNetworkEvents, PostgresPresence
 from app.infrastructure.postgres.owned_changes import PostgresBrowserTabs, PostgresEntries, PostgresFiles
@@ -114,8 +118,8 @@ def bind_read_ports():
 
     work = PostgresUnitOfWork(schedule_effects)
     rooms, room_access = PostgresRooms(), PostgresRoomAccess()
-    bind_issues(IssueOperations(work, PostgresIssues(), PostgresIssueBoards(), PostgresIssueSignals(),
-                                PostgresIssueAttachments(), rooms, PostgresIssueBridges()), open_read_scope)
+    issues, issue_signals = PostgresIssues(), PostgresIssueSignals()
+    issue_attachments, issue_bridges = PostgresIssueAttachments(), PostgresIssueBridges()
     bind_owned_change_recording(
         FileChanges(work, PostgresFiles()),
         EntryChanges(work, PostgresEntries()),
@@ -124,7 +128,8 @@ def bind_read_ports():
     )
     lifecycle = PostgresAgentLifecycle()
     bind_agent_lifecycle(AgentLifecycle(work, lifecycle, rooms), open_read_scope)
-    bind_room_lifecycle(RoomLifecycle(work, rooms, room_access, room_access, room_access), open_read_scope)
+    room_lifecycle = RoomLifecycle(work, rooms, room_access, room_access, room_access)
+    bind_room_lifecycle(room_lifecycle, open_read_scope)
     commands = PostgresAgentCommands(work)
     network_events.bind_network_events(
         WorkspaceEvents(work, PostgresNetworkEvents(), commands, PostgresPresence()),
@@ -161,6 +166,13 @@ def bind_read_ports():
     posts = RoomMessages(work, messages, RoomPostRules(room), room, room)
     bind_room_messages(posts, open_room_post_scope)
     bind_message_staging(posts, direct, open_read_scope, schedule_parent_post)
+    discussion = IssueDiscussions(PostgresIssueDiscussionWork(schedule_effects), issues,
+                                  PostgresIssueDiscussionStore(), PostgresIssueDiscussionAccess(),
+                                  issue_attachments, issue_signals, issue_bridges,
+                                  PostgresIssueWorkRooms(room_lifecycle, posts, open_room_post_scope, schedule_parent_post))
+    bind_issues(IssueOperations(work, issues, PostgresIssueBoards(), issue_signals,
+                               issue_attachments, rooms, issue_bridges), discussion, open_read_scope)
+    thread_agent_requests.bind_issue_sharing(discussion, open_read_scope)
 
     def append_history(db, message):
         with open_read_scope(db, message.network_id):

@@ -27,11 +27,6 @@ Founder, 2026-11-27: "ทำ 1", every kind of bot opens issues.
 import time
 from typing import Optional
 
-from sqlalchemy import select
-
-from app.models import CloudAgentConfig, Issue, Workspace, WorkspaceMember
-
-
 TOOLS = [
     {
         "name": "workspace_list_boards",
@@ -149,47 +144,6 @@ NAMES = {t["name"] for t in TOOLS}
 
 def tool_text(t: str, error: bool = False) -> dict:
     return {"content": [{"type": "text", "text": t}], "isError": error}
-
-
-def _numbered(db, workspace_id: str, args: dict, lock: bool = False):
-    """The issue `args["number"]` names (12, "12" or "#12"), or the error to answer with."""
-    number = args.get("number")
-    if isinstance(number, str) and number.strip().lstrip("#").isdigit():
-        number = int(number.strip().lstrip("#"))
-    if not isinstance(number, int) or isinstance(number, bool):
-        return None, tool_text("Name the issue by its number (12 for #12).", error=True)
-    query = select(Issue).where(Issue.workspace_id == str(workspace_id), Issue.number == number)
-    issue = db.execute(query.with_for_update() if lock else query).scalar_one_or_none()
-    if issue is None:
-        return None, tool_text(f"There is no issue #{number}. List the issues to find its number.", error=True)
-    return issue, None
-
-
-def _shown(db, workspace_id: str, agent_name: str) -> str:
-    member = db.get(WorkspaceMember, (str(workspace_id), agent_name))
-    return member.display_name if member and member.display_name else agent_name
-
-
-def comment_issue(db, workspace_id: str, agent_name: str, args: dict) -> dict:
-    """A comment on an issue, as a person writes one on the Issues page (routers/issues.add_comment).
-
-    Its people and those @mentioned are told as of a person's comment. An
-    @bot in it hands that bot no work: only a person's comment does.
-    """
-    from app.routers.issues import _add_comment, _notify_issue_activity
-
-    wid = str(workspace_id)
-    text = args.get("text").strip() if isinstance(args.get("text"), str) else ""
-    if not text:
-        return tool_text("A comment needs text.", error=True)
-    issue, error = _numbered(db, wid, args, lock=True)
-    if issue is None:
-        return error
-    actor, shown = f"openagents:{agent_name}", _shown(db, wid, agent_name)
-    _add_comment(db, issue, actor, text[:50000], "comment", author_name=shown)
-    _notify_issue_activity(db, db.get(Workspace, wid), issue, actor, shown, text, "commented on")
-    db.commit()
-    return tool_text(f"Commented on #{issue.number} \"{issue.title}\". Say #{issue.number} in your reply.")
 
 
 # ---------------------------------------------------------------------------

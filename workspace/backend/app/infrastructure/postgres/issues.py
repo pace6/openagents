@@ -10,7 +10,7 @@ from sqlalchemy import BigInteger, bindparam, cast, func, or_, select, update
 from app.business.issues import (
     ACTIVE_STATUSES, CARD_GAP, IssueAuthor, IssueFileFact, IssueKnowledgeFact, IssueLaneQuery, IssuePage,
 )
-from app.infrastructure.issue_discussion import discussion_entries, issue_participants, link_issue_room, linked_issue_rooms
+from app.infrastructure.issue_discussion import link_issue_room, linked_issue_rooms
 from app.infrastructure.issue_signals import (
     append_issue_comment, issue_followers, issue_signal_channel, issue_snippet,
     notify_issue_activity, signal_issue_people,
@@ -21,9 +21,6 @@ from app.models import (
     User, WorkflowRun, Workspace, WorkspaceMember, WorkspaceMembership,
 )
 from app.services.access_model import Principal, can_manage, can_read_file, can_read_knowledge, resource_for_file
-from app.services.event_store import (
-    Channels, ChatKind, EventMatch, EventStore, LatestMessage, Service, StartsWith,
-)
 
 logger = logging.getLogger("app.routers.issues")
 
@@ -173,25 +170,6 @@ class PostgresIssues:
     def linked_rooms(self, issue):
         db, _ = _db()
         return linked_issue_rooms(db, issue)
-
-    def discussion(self, issue, rooms):
-        db, workspace = _db()
-        names = {c.name for c in rooms}
-        latest = {}
-        if names:
-            rows = EventStore(db, workspace, Service()).read_latest_by_room(
-                Channels(tuple(names)), LatestMessage(EventMatch(source=StartsWith("openagents:"),
-                                                                 chat=ChatKind.INCLUDING_MISSING)),
-            )
-            for event in rows:
-                latest[event.target.removeprefix("channel/")] = {
-                    "id": event.id, "author": event.source, "content": (event.payload or {}).get("content", ""),
-                }
-        return latest, discussion_entries(db, issue, rooms)
-
-    def participants(self, issue, rooms):
-        db, _ = _db()
-        return issue_participants(db, issue, rooms)
 
     def stored_comments(self, issue, offset, limit):
         db, _ = _db()
@@ -362,6 +340,16 @@ class PostgresIssueBridges:
 
 
 class PostgresIssueSignals:
+    def result_shared(self, issue, sharer, result_author, content):
+        db, workspace = _db()
+        signal_issue_people(db, db.get(Workspace, workspace), issue, sharer.source, issue_followers(issue), "issue",
+                            f"{result_author.name} shared a result in {issue.title}", issue_snippet(content))
+
+    def participants_added(self, issue, author, recipients):
+        db, workspace = _db()
+        signal_issue_people(db, db.get(Workspace, workspace), issue, author.source, recipients, "issue",
+                            f"{author.name} added you to {issue.title}", issue_snippet(issue.description))
+
     def status_changed(self, issue, author, status):
         db, workspace = _db()
         signal_issue_people(db, db.get(Workspace, workspace), issue, author.source, issue_followers(issue),

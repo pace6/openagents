@@ -195,8 +195,6 @@ class Issues(Protocol):
     def labels(self): ...
     def list_details(self, issue_ids): ...
     def linked_rooms(self, issue): ...
-    def discussion(self, issue, rooms): ...
-    def participants(self, issue, rooms): ...
     def stored_comments(self, issue, offset, limit): ...
     def board_cards(self, board_id: str): ...
     def lane_ranks(self, issue, status: str): ...
@@ -219,6 +217,24 @@ class IssueAttachments(Protocol):
     def make_public(self, file: IssueFile) -> None: ...
 
 
+def select_issue_attachments(attachments: IssueAttachments, knowledge_ids, file_ids, reader: IssueAttachmentReader):
+    knowledge_ids, file_ids = list(dict.fromkeys(knowledge_ids)), list(dict.fromkeys(file_ids))
+    if knowledge_ids:
+        knowledge = attachments.knowledge(knowledge_ids, reader)
+        if len(knowledge) != len(knowledge_ids) or any(not fact.active or not fact.readable for fact in knowledge):
+            raise IssueRejected("missing", "Selected knowledge is unavailable")
+    if file_ids:
+        files = attachments.files(file_ids, reader)
+        if len(files) != len(file_ids) or any(not fact.active or not fact.readable for fact in files):
+            raise IssueRejected("missing", "Selected file is unavailable")
+        for fact in files:
+            if fact.file.visibility not in ("public", "workspace", "team"):
+                if not attachments.may_share_file(fact.file, reader):
+                    raise IssueRejected("forbidden", "You cannot share this attachment with the issue")
+                attachments.make_public(fact.file)
+    return knowledge_ids, file_ids
+
+
 class IssueBridges(Protocol):
     def discussion_approvals(self, rooms: list[Room]): ...
     def cancel_workflow(self, room: Room) -> None: ...
@@ -237,9 +253,7 @@ class IssuesPort(Protocol):
     def search_issues(self, query: IssueListQuery | IssueLaneQuery, *, sign_in_required: bool = False) -> IssuePage: ...
     def count_issues(self, filters: IssueFilter) -> int: ...
     def list_details(self, issue_ids): ...
-    def read_issue(self, key: str | int): ...
-    def read_issue_record(self, key: int): ...
-    def discussion(self, issue, rooms): ...
+    def read_issue_record(self, key: str | int): ...
     def stored_comments(self, issue, offset: int, limit: int): ...
     def list_boards(self): ...
     def board_catalog(self): ...
@@ -253,10 +267,6 @@ class IssuesPort(Protocol):
                      reader: IssueAttachmentReader | None): ...
     def move_card(self, key: str, author: IssueAuthor | None, move: CardMove): ...
     def delete_issue(self, key: str, viewer: IssueViewer) -> None: ...
-    def stage_attachments(self, knowledge_ids: list[str], file_ids: list[str],
-                          reader: IssueAttachmentReader) -> tuple[list[str], list[str]]: ...
-    def stage_activity(self, issue: IssueRecord, author: IssueAuthor, content: str,
-                       activity: str | None = None) -> None: ...
     def bot_open_issue(self, agent: str, asker: str, draft: BotIssueDraft) -> BotIssueOpened: ...
     def bot_update_issue(self, agent: str, asker: str, number: int | str | None, change: BotIssueChange) -> BotIssueUpdated: ...
 
@@ -392,15 +402,6 @@ class IssueOperations:
     def read_issue_record(self, key):
         return self._issue(key)
 
-    def read_issue(self, key):
-        issue = self._issue(key)
-        return issue, self.issues.linked_rooms(issue)
-
-    def discussion(self, issue, rooms):
-        latest, comments = self.issues.discussion(issue, rooms)
-        approvals = self.bridges.discussion_approvals(rooms)
-        return latest, comments, approvals, self.issues.participants(issue, rooms)
-
     def stored_comments(self, issue, offset, limit):
         return self.issues.stored_comments(issue, offset, limit)
 
@@ -473,30 +474,10 @@ class IssueOperations:
             raise IssueRejected("invalid", "Choose a workspace member")
         return f"human:{member.email.lower()}", member.display_name or identifier
 
-    def stage_attachments(self, knowledge_ids, file_ids, reader):
-        knowledge_ids, file_ids = list(dict.fromkeys(knowledge_ids)), list(dict.fromkeys(file_ids))
-        if knowledge_ids:
-            knowledge = self.attachments.knowledge(knowledge_ids, reader)
-            if len(knowledge) != len(knowledge_ids) or any(not fact.active or not fact.readable for fact in knowledge):
-                raise IssueRejected("missing", "Selected knowledge is unavailable")
-        if file_ids:
-            files = self.attachments.files(file_ids, reader)
-            if len(files) != len(file_ids) or any(not fact.active or not fact.readable for fact in files):
-                raise IssueRejected("missing", "Selected file is unavailable")
-            for fact in files:
-                if fact.file.visibility not in ("public", "workspace", "team"):
-                    if not self.attachments.may_share_file(fact.file, reader):
-                        raise IssueRejected("forbidden", "You cannot share this attachment with the issue")
-                    self.attachments.make_public(fact.file)
-        return knowledge_ids, file_ids
-
-    def stage_activity(self, issue, author, content, activity=None):
-        self.signals.activity(issue, author, content, activity)
-
     def open_issue(self, author, draft, reader):
         with self._transaction():
             assignee, name = self._assignee(draft.assignee)
-            knowledge, files = self.stage_attachments(draft.knowledge_ids, draft.file_ids, reader)
+            knowledge, files = select_issue_attachments(self.attachments, draft.knowledge_ids, draft.file_ids, reader)
             number = (self.issues.highest_number() or 0) + 1
             issue = self.issues.create(
                 number, author, IssueDraft(draft.title, draft.description.strip(), self._board_id(draft.board), assignee,
@@ -570,7 +551,9 @@ class IssueOperations:
                 raise IssueRejected("forbidden", "You do not have permission to reassign this issue")
             self._assign(issue, author, *self._assignee(change.assignee))
         if change.knowledge_ids is not None or change.file_ids is not None:
-            knowledge, files = self.stage_attachments(change.knowledge_ids or [], change.file_ids or [], reader)
+            knowledge, files = select_issue_attachments(
+                self.attachments, change.knowledge_ids or [], change.file_ids or [], reader,
+            )
             if change.knowledge_ids is not None:
                 issue.knowledge_ids = knowledge
             if change.file_ids is not None:

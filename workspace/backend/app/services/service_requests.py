@@ -75,12 +75,11 @@ def release_request(db, workspace, approval, actor_label):
         member = db.get(WorkspaceMember, (str(workspace.id), approval.requested_by))
         email = (original.get("payload") or {}).get("sender_email")
         owner = approval.policy_requirements.get("agent_owner")
-        from app.services.thread_agent_requests import issue_for_work
+        from app.services.thread_agent_requests import issue_for_work, issue_people
         people = channel_participant_emails(db, channel_row) if channel_row else set()
         issue = issue_for_work(db, channel_row)
         if approval.kind == ISSUE_KIND:
-            from app.routers.issues import _participants, _linked_channels
-            people = {p["source"].removeprefix("human:") for p in _participants(db, issue, _linked_channels(db, issue)) if p["source"].startswith("human:")} if issue else set()
+            people = issue_people(db, workspace.id, issue) if issue else set()
         if (not channel_row or not member or member.owner_email != owner
                 or email not in people
                 or owner not in people

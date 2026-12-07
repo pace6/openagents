@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy import select
 
+from app.business.issue_discussion import issue_followers
 from app.models import IssueComment, NotificationRecord
 
 
@@ -72,14 +73,6 @@ def signal_issue_people(db, workspace, issue, actor, emails, kind, title, messag
 def issue_snippet(content):
     from app.services.people_notify import _snippet
     return _snippet(content)
-
-
-def issue_followers(issue):
-    """People following an issue: its creator, assignee and joined participants."""
-    sources = [issue.created_by, issue.assignee] + [
-        p["source"] for p in issue.participants or [] if not p.get("removed")]
-    return {s.removeprefix("human:").lower() for s in sources
-            if s and s.startswith("human:") and "@" in s}
 
 
 def notify_issue_activity(db, workspace, issue, actor, actor_name, content, activity=None):

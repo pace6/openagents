@@ -184,7 +184,11 @@ def test_request_parent_preserves_its_earlier_room_after_rejected_kickoff(
         db.add(Issue(id="issue-probe", workspace_id=network, title="Probe", created_by=f"human:{email}",
                      participants=[{"source": "openagents:agent-alpha", "name": "agent-alpha"}]))
     db.commit()
-    monkeypatch.setattr(f"app.routers.{parent}.try_stage_message_blocking", lambda *args, **kwargs: None)
+    failure_point = (
+        "app.infrastructure.postgres.issue_discussion.PostgresIssueWorkRooms.stage_post"
+        if parent == "issues" else f"app.routers.{parent}.try_stage_message_blocking"
+    )
+    monkeypatch.setattr(failure_point, lambda *args, **kwargs: None)
 
     if parent == "sharing":
         path = "/v1/agents/agent-alpha/requests"

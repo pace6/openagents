@@ -4,16 +4,20 @@ from contextlib import contextmanager
 
 from fastapi import HTTPException
 
-from app.access import role_at_least
-from app.business.issues import IssueAttachmentReader, IssueRejected, IssuesPort, IssueViewer
+from app.access import resolve_current_user, role_at_least, verify_workspace_access
+from app.business.issue_discussion import IssueDiscussionPort
+from app.business.issues import IssueAttachmentReader, IssueAuthor, IssueRejected, IssuesPort, IssueViewer
+from app.services.visibility import resolve_viewer
+from app.services.workspace_directory import resolve_workspace
 
 _operations: IssuesPort
+_discussion: IssueDiscussionPort
 _STATUS = {"missing": 404, "forbidden": 403, "invalid": 422, "conflict": 409, "sign_in": 401}
 
 
-def bind_issues(operations: IssuesPort, open_scope):
-    global _operations, _open_scope
-    _operations, _open_scope = operations, open_scope
+def bind_issues(operations: IssuesPort, discussion: IssueDiscussionPort, open_scope):
+    global _operations, _discussion, _open_scope
+    _operations, _discussion, _open_scope = operations, discussion, open_scope
 
 
 @contextmanager
@@ -29,6 +33,50 @@ def http_issues(db, workspace_id):
             yield operations
     except IssueRejected as exc:
         raise HTTPException(_STATUS[exc.reason], str(exc)) from exc
+
+
+@contextmanager
+def issue_discussions(db, workspace_id):
+    with _open_scope(db, workspace_id):
+        yield _discussion
+
+
+@contextmanager
+def http_issue_discussions(db, workspace_id):
+    try:
+        with issue_discussions(db, workspace_id) as operations:
+            yield operations
+    except IssueRejected as exc:
+        raise HTTPException(_STATUS[exc.reason], str(exc)) from exc
+
+
+def issue_access(network, db, token, authorization, write=False):
+    workspace = resolve_workspace(db, network)
+    if not workspace:
+        raise HTTPException(404, "Workspace not found")
+    if not verify_workspace_access(workspace, token, authorization, db, min_role="member" if write else None):
+        raise HTTPException(403, "You do not have access to this action in this workspace")
+    return workspace
+
+
+def issue_author(db, authorization, source, source_name=None):
+    user = resolve_current_user(db, authorization)
+    if user:
+        return IssueAuthor(f"human:{user.email}", getattr(user, "display_name", None) or user.email)
+    if not source.startswith(("human:", "openagents:")) or not source.split(":", 1)[1].strip():
+        return None
+    return IssueAuthor(source, (source_name or "").strip() or source.split(":", 1)[1])
+
+
+def require_issue_author(db, authorization, source, source_name=None):
+    author = issue_author(db, authorization, source, source_name)
+    if author is None:
+        raise HTTPException(422, "Source must identify a human or agent")
+    return author.source, author.name
+
+
+def resolve_issue_viewer(db, workspace, token, authorization):
+    return resolve_viewer(db, workspace, token, authorization)
 
 
 def issue_viewer(viewer):

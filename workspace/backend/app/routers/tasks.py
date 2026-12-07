@@ -14,6 +14,7 @@ between columns as the agent reports progress.
 """
 
 import logging
+from dataclasses import asdict
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, Header, Path, Query
@@ -21,6 +22,9 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.boundary.issues import (
+    http_issue_discussions, http_issues, issue_access, require_issue_author, resolve_issue_viewer,
+)
 from app.boundary.room_lifecycle import stage_trusted_room
 from app.database import get_db
 from app.models import Channel, KanbanTask, Workflow, Workspace, WorkspaceMember
@@ -55,11 +59,8 @@ TASK_CHANNEL_PREFIX = "task:"
 def _link_issue_work(db, workspace, task):
     if not task.issue_id or not task.channel_name:
         return
-    from app.models import Issue, IssueThread
-    issue = db.execute(select(Issue).where(Issue.id == task.issue_id, Issue.workspace_id == workspace.id)).scalar_one_or_none()
-    channel = db.execute(select(Channel).where(Channel.name == task.channel_name, Channel.workspace_id == workspace.id)).scalar_one_or_none()
-    if issue and channel and not db.get(IssueThread, (issue.id, channel.id)):
-        db.add(IssueThread(issue_id=issue.id, channel_id=channel.id))
+    with http_issue_discussions(db, workspace.id) as issues:
+        issues.stage_task_work_link(task.issue_id, task.channel_name)
 
 
 def _task_channel_name(task_id: str) -> str:
@@ -180,72 +181,13 @@ def _clean_file_ids(db: Session, workspace_id: str, ids: Optional[List[str]]) ->
 
 
 def _task_attachments(db: Session, workspace_id: str, task: KanbanTask) -> list:
-    """Attachment dicts for the task's files, in the shape chat messages use
-    (see cloud_agent._post_response), so agents/clients render them the same."""
-    from app.models import FileRecord
-
-    from app.models import Issue
-    issue = db.get(Issue, task.issue_id) if task.issue_id else None
-    issue_ids = (issue.file_ids or []) if issue and str(issue.workspace_id) == workspace_id else []
-    ids = list(dict.fromkeys([*issue_ids, *(task.file_ids or [])]))
-    if not ids:
-        return []
-    rows = db.execute(
-        select(FileRecord).where(
-            FileRecord.workspace_id == workspace_id,
-            FileRecord.id.in_(ids),
-            FileRecord.status == "active",
-        )
-    ).scalars().all()
-    by_id = {r.id: r for r in rows}
-    return [
-        {
-            "file_id": r.id,
-            "filename": r.filename,
-            "content_type": r.content_type,
-            "size": r.size,
-        }
-        for r in (by_id[i] for i in ids if i in by_id)
-    ]
+    with http_issue_discussions(db, workspace_id) as issues:
+        return [asdict(file) for file in issues.task_attachments(task.issue_id, task.file_ids or [])]
 
 
 def _context_block(db: Session, workspace_id: str, task: KanbanTask) -> str:
-    """Render the task's attached knowledge as a kickoff context section.
-
-    Entries are referenced as @knowledge:<slug> — the same convention the chat
-    composer uses — so agents resolve them with their knowledge tool.
-    """
-    from app.models import Issue, IssueComment, KnowledgeEntry
-
-    issue_context = ""
-    knowledge_ids = list(task.knowledge_ids or [])
-    if task.issue_id:
-        issue = db.execute(select(Issue).where(Issue.id == task.issue_id, Issue.workspace_id == workspace_id)).scalar_one_or_none()
-        if issue:
-            knowledge_ids = list(dict.fromkeys([*(issue.knowledge_ids or []), *knowledge_ids]))
-            comments = list(db.execute(select(IssueComment).where(IssueComment.issue_id == issue.id,
-                IssueComment.kind != "status").order_by(IssueComment.created_at.desc()).limit(10)).scalars())
-            discussion = "\n\n".join(f"{c.author}: {c.content[:2000]}" for c in reversed(comments))
-            issue_context = f"\n\nRelated issue: {issue.title}\n{issue.description[:10000]}\n\nRecent discussion:\n{discussion}"
-
-    if not knowledge_ids:
-        return issue_context
-    rows = db.execute(
-        select(KnowledgeEntry).where(
-            KnowledgeEntry.workspace_id == workspace_id,
-            KnowledgeEntry.id.in_(knowledge_ids),
-            KnowledgeEntry.status == "active",
-        )
-    ).scalars().all()
-    if not rows:
-        return issue_context
-    by_id = {r.id: r for r in rows}
-    ordered = [by_id[i] for i in knowledge_ids if i in by_id]
-    lines = "\n".join(f"- “{r.title}” → @knowledge:{r.slug}" for r in ordered)
-    return issue_context + (
-        "\n\nContext documents — read each with your knowledge tool before "
-        f"starting:\n{lines}"
-    )
+    with http_issue_discussions(db, workspace_id) as issues:
+        return issues.task_context(task.issue_id, task.knowledge_ids or [])
 
 
 def _serialize_task(t: KanbanTask, run: Optional[dict] = None, last_message: Optional[str] = None) -> dict:
@@ -422,9 +364,9 @@ def create_task(
     priority = body.priority if body.priority in TASK_PRIORITIES else "normal"
 
     if body.issue_id:
-        from app.routers.issues import _access, _issue
-        _access(body.network, db, x_workspace_token, authorization, write=True)
-        _issue(db, workspace, body.issue_id)
+        issue_access(body.network, db, x_workspace_token, authorization, write=True)
+        with http_issues(db, workspace.id) as issues:
+            issues.read_issue_record(body.issue_id)
 
     task = KanbanTask(
         issue_id=body.issue_id or None,
@@ -616,15 +558,15 @@ def assign_task(
         return json_response(ResponseCode.NOT_FOUND, "Task not found")
 
     if task.issue_id:
-        from app.routers.issues import _access, _issue, _actor, _viewer
         from app.services.thread_agent_requests import issue_request_access
-        _access(body.network, db, x_workspace_token, authorization, write=True)
-        issue = _issue(db, workspace, task.issue_id)
+        issue_access(body.network, db, x_workspace_token, authorization, write=True)
+        with http_issues(db, workspace.id) as issues:
+            issue = issues.read_issue_record(task.issue_id)
         if issue.status == "closed":
             return json_response(ResponseCode.BAD_REQUEST, "Reopen the issue before starting work")
-        actor, _ = _actor(db, authorization, body.source or "human:user")
+        actor, _ = require_issue_author(db, authorization, body.source or "human:user")
         body.source = actor
-        viewer = _viewer(db, workspace, x_workspace_token, authorization)
+        viewer = resolve_issue_viewer(db, workspace, x_workspace_token, authorization)
         names = [_bare_agent(body.agent) or _bare_agent(task.assignee)]
         if task.workflow_id:
             workflow = db.execute(select(Workflow).where(Workflow.id == task.workflow_id, Workflow.workspace_id == workspace.id)).scalar_one_or_none()

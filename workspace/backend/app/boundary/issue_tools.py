@@ -1,11 +1,10 @@
 """Map the existing bot issue tool arguments and receipts to the Issues port."""
 
-from app.boundary.issues import issue_operations
+from app.boundary.issues import issue_discussions, issue_operations
 from app.business.issues import (
     STATUSES, TEAM_BOARD, TEAM_NAME, BotIssueChange, BotIssueDraft, CatalogBoard, IssueFilter, IssueListQuery, IssueRejected,
     parse_bot_issue_number,
 )
-from app.services import bot_issues
 from app.services.bot_paging import Document, InvalidCursor, Page, batches
 from app.services.cloud_agent import speaker_label
 
@@ -126,9 +125,14 @@ def _update(operations, agent, args, asker):
 
 
 def call_issue_tool(db, workspace_id, agent, name, args, *, room="", asker="", network_entry=False):
-    if name == "workspace_comment_issue":
-        return bot_issues.comment_issue(db, workspace_id, agent, args)
     workspace = str(workspace_id)
+    if name == "workspace_comment_issue":
+        with issue_discussions(db, workspace) as operations:
+            try:
+                issue = operations.bot_comment(args.get("number"), agent, _string(args, "text"))
+            except IssueRejected as exc:
+                return tool_text(str(exc), error=True)
+        return tool_text(f'Commented on #{issue.number} "{issue.title}". Say #{issue.number} in your reply.')
     with issue_operations(db, workspace) as operations:
         try:
             if name == "workspace_list_boards":

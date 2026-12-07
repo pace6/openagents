@@ -46,21 +46,6 @@ def linked_issue_rooms(db, issue):
     )
 
 
-def issue_participants(db, issue, channels):
-    people = {issue.created_by: {"source": issue.created_by, "name": issue.created_by_name or issue.created_by.split(":", 1)[-1]}}
-    for comment in db.execute(select(IssueComment).where(IssueComment.issue_id == issue.id)).scalars():
-        people[comment.author] = {"source": comment.author, "name": comment.author_name or comment.author.split(":", 1)[-1]}
-    for channel in channels:
-        for agent in channel.participants:
-            people[f"openagents:{agent.agent_name}"] = {"source": f"openagents:{agent.agent_name}", "name": agent.agent_name}
-    for person in issue.participants or []:
-        if person.get("removed"):
-            people.pop(person["source"], None)
-        else:
-            people[person["source"]] = person
-    return list(people.values())
-
-
 def discussion_entries(db, issue, channels, limit=None):
     """Merge saved comments and projected replies for display and handoff."""
     query = select(IssueComment).where(IssueComment.issue_id == issue.id)

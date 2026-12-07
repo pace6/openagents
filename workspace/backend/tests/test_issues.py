@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import patch, AsyncMock
 
 import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 
 from app.models import Channel, EventRecord, WorkspaceMember
@@ -58,7 +59,7 @@ def detail(client, ws, issue):
 
 def test_discussion_never_routes_agents(client, workspace, db):
     before = db.scalar(select(func.count()).select_from(Channel))
-    with patch("app.routers.issues.stage_trusted_room") as emit, patch("app.routers.issues.try_stage_message_blocking", emit):
+    with patch("app.infrastructure.postgres.issue_discussion.PostgresIssueWorkRooms.stage_room") as emit, patch("app.infrastructure.postgres.issue_discussion.PostgresIssueWorkRooms.stage_post", emit):
         issue = create(client, workspace)
         response = client.post(
             path(workspace, f"/{issue['id']}/comments"),
@@ -221,7 +222,7 @@ def test_viewer_can_read_but_cannot_mutate(client, workspace):
 
 def test_verified_author_wins_over_client_source(client, workspace):
     with patch(
-        "app.routers.issues.resolve_current_user",
+        "app.boundary.issues.resolve_current_user",
         return_value=SimpleNamespace(email="alice@example.com"),
     ):
         issue = create(client, workspace, source="human:someone-else")
@@ -229,7 +230,7 @@ def test_verified_author_wins_over_client_source(client, workspace):
 
 
 def test_promote_and_link_existing_thread_is_idempotent(client, workspace):
-    with patch("app.routers.issues.stage_trusted_room") as emit, patch("app.routers.issues.try_stage_message_blocking", emit):
+    with patch("app.infrastructure.postgres.issue_discussion.PostgresIssueWorkRooms.stage_room") as emit, patch("app.infrastructure.postgres.issue_discussion.PostgresIssueWorkRooms.stage_post", emit):
         issue = create(client, workspace, channel_name=workspace["channel"]["name"])
         for _ in range(2):
             assert (
@@ -280,7 +281,7 @@ def test_start_agent_work_with_discussion_context(client, workspace, db):
 
 def test_unadded_agent_mentions_stay_passive_and_closed_issues_reject_work(client, workspace, db):
     issue = create(client, workspace)
-    with patch("app.routers.issues.stage_trusted_room") as emit, patch("app.routers.issues.try_stage_message_blocking", emit):
+    with patch("app.infrastructure.postgres.issue_discussion.PostgresIssueWorkRooms.stage_room") as emit, patch("app.infrastructure.postgres.issue_discussion.PostgresIssueWorkRooms.stage_post", emit):
         response = client.post(path(workspace, f"/{issue['id']}/comments"), headers=headers(workspace),
                                json={"content": "@agent-alpha investigate"})
         assert response.status_code == 200
@@ -389,7 +390,7 @@ def test_issue_task_feature_is_removed_without_removing_workspace_tasks(client, 
 
 def test_failed_thread_creation_leaves_issue_open(client, workspace):
     issue = create(client, workspace)
-    with patch("app.routers.issues.stage_trusted_room", return_value=None):
+    with patch("app.infrastructure.postgres.issue_discussion.PostgresIssueWorkRooms.stage_room", return_value=None):
         response = request_work(client, workspace, issue)
     assert response.status_code == 200
     assert response.json()["data"]["dispatch_error"]
@@ -413,10 +414,19 @@ def test_display_names_are_preserved(client, workspace):
     assert response.json()["data"]["created_at"].endswith("+00:00")
 
 
+def test_an_empty_source_event_id_fails_the_comment_write(client, workspace):
+    issue = create(client, workspace)
+    without_server_exceptions = TestClient(client.app, raise_server_exceptions=False)
+    response = without_server_exceptions.post(path(workspace, f"/{issue['id']}/comments"), headers=headers(workspace),
+                                              json={"content": "A plain comment", "source_event_id": ""})
+    assert response.status_code == 500
+    assert detail(client, workspace, issue)["comments"] == []
+
+
 def test_failed_kickoff_keeps_thread_link_for_recovery(client, workspace):
     issue = create(client, workspace)
 
-    with patch("app.routers.issues.try_stage_message_blocking", return_value=None):
+    with patch("app.infrastructure.postgres.issue_discussion.PostgresIssueWorkRooms.stage_post", return_value=None):
         response = request_work(client, workspace, issue)
     assert response.status_code == 200
     assert response.json()["data"]["dispatch_error"]
@@ -515,7 +525,7 @@ def test_add_issue_participants_persists_people_and_agents_without_starting_work
     url = path(workspace, f"/{issue['id']}/participants")
     selection = [{"kind": "human", "id": "ANN@acme.test"}, {"kind": "agent", "id": "agent-alpha"}]
     before = db.scalar(select(func.count()).select_from(Channel))
-    with patch("app.routers.issues.stage_trusted_room") as emit, patch("app.routers.issues.try_stage_message_blocking", emit):
+    with patch("app.infrastructure.postgres.issue_discussion.PostgresIssueWorkRooms.stage_room") as emit, patch("app.infrastructure.postgres.issue_discussion.PostgresIssueWorkRooms.stage_post", emit):
         for _ in range(2):
             response = client.post(url, headers=_bearer("ben"), json={"participants": selection})
             assert response.status_code == 200, response.text
@@ -561,7 +571,7 @@ def test_participants_cannot_be_added_to_another_workspace_issue(client, workspa
 def test_non_direct_human_mentions_do_not_dispatch(client, workspace, content, source):
     issue = create(client, workspace)
     add_agents(client, workspace, issue)
-    with patch("app.routers.issues.stage_trusted_room") as emit, patch("app.routers.issues.try_stage_message_blocking", emit):
+    with patch("app.infrastructure.postgres.issue_discussion.PostgresIssueWorkRooms.stage_room") as emit, patch("app.infrastructure.postgres.issue_discussion.PostgresIssueWorkRooms.stage_post", emit):
         response = client.post(path(workspace, f"/{issue['id']}/comments"), headers=headers(workspace),
                                json={"content": content, "source": source})
         assert response.status_code == 200
@@ -577,7 +587,7 @@ def test_remove_inferred_agent_prevents_future_mentions_and_readd_restores(clien
     after = detail(client, workspace, issue)
     assert all(p["source"] != "openagents:agent-alpha" for p in after["participants"])
     assert after["threads"] == before["threads"]
-    with patch("app.routers.issues.stage_trusted_room") as emit, patch("app.routers.issues.try_stage_message_blocking", emit):
+    with patch("app.infrastructure.postgres.issue_discussion.PostgresIssueWorkRooms.stage_room") as emit, patch("app.infrastructure.postgres.issue_discussion.PostgresIssueWorkRooms.stage_post", emit):
         client.post(path(workspace, f"/{issue['id']}/comments"), headers=headers(workspace), json={"content": "@agent-alpha wait"})
         emit.assert_not_called()
     response = request_work(client, workspace, issue)
@@ -652,7 +662,7 @@ def test_create_human_assigned_issue_preserves_context(client, workspace, db, tw
     agent.owner_email = 'ann@acme.test'
     entry, file = seed_issue_context(db, workspace)
     before = db.scalar(select(func.count()).select_from(Channel))
-    with patch('app.routers.issues.stage_trusted_room') as emit, patch('app.routers.issues.try_stage_message_blocking', emit):
+    with patch('app.infrastructure.postgres.issue_discussion.PostgresIssueWorkRooms.stage_room') as emit, patch('app.infrastructure.postgres.issue_discussion.PostgresIssueWorkRooms.stage_post', emit):
         response = client.post(path(workspace), headers=_bearer('ann'), json={
             'title': 'Check evidence', 'source': 'human:spoof', 'assignee': 'human:ben@acme.test',
             'knowledge_ids': [entry.id, entry.id], 'file_ids': [file.id],
@@ -997,7 +1007,7 @@ def test_request_context_checks_access_before_saving_or_dispatching(client, work
         other = client.post('/v1/workspaces', json={'name': 'Other workspace'}).json()['data']
         entry.workspace_id = other['workspaceId']
     db.commit()
-    with patch('app.routers.issues.stage_trusted_room') as emit, patch('app.routers.issues.try_stage_message_blocking', emit):
+    with patch('app.infrastructure.postgres.issue_discussion.PostgresIssueWorkRooms.stage_room') as emit, patch('app.infrastructure.postgres.issue_discussion.PostgresIssueWorkRooms.stage_post', emit):
         response = client.post(path(workspace, f"/{issue['id']}/comments"), headers=_bearer('ben'),
             json={'content': '@agent-alpha investigate', 'knowledge_ids': [selected]})
         assert response.status_code == 404, response.text
