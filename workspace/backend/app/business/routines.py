@@ -11,8 +11,8 @@ from app.business.conversations import UnitOfWork
 from app.business.room_names import PERSONAL_ONLY
 from app.business.rooms import RoomDraft, Rooms
 from app.business.routine_schedule import (
-    RoutineSchedule, RoutineScheduleInput, ScheduleRejected, compute_next_fires_at, describe_schedule,
-    revise_schedule, validate_schedule,
+    RoutineSchedule, RoutineScheduleInput, ScheduleRejected, StoredSchedule, compute_next_fires_at, describe_schedule,
+    effective_schedule, revise_schedule, validate_schedule,
 )
 
 
@@ -71,7 +71,7 @@ class Routine:
     name: str
     message: str
     context: str | None
-    schedule: RoutineSchedule
+    schedule: RoutineSchedule | StoredSchedule
     created_by: str
     channel_name: str
     next_fires_at: datetime
@@ -85,7 +85,7 @@ class Routine:
 
 @dataclass(frozen=True)
 class CancelRoutine:
-    routine_id: str
+    routine: Routine
 
 
 @dataclass(frozen=True)
@@ -142,7 +142,7 @@ class RoutineSummary:
     id: str
     name: str
     status: str
-    schedule: RoutineSchedule
+    schedule: RoutineSchedule | StoredSchedule
     timezone: str | None
     next_fires_at: datetime
     last_fired_at: datetime | None
@@ -150,7 +150,7 @@ class RoutineSummary:
 
 class Routines(Protocol):
     def get(self, routine_id: str) -> Routine | None: ...
-    def workspace_for(self, routine_id: str) -> str | None: ...
+    def for_cancel(self, routine_id: str) -> Routine | None: ...
     def lock_for_run(self, routine_id: str) -> Routine | None: ...
     def save(self, routine: Routine, *, previous: Routine | None = None,
              supplied: tuple[str, ...] = ()) -> None: ...
@@ -171,7 +171,7 @@ class RoutineContext(Protocol):
 
 class RoutinePort(Protocol):
     async def agree_routine(self, caller: RoutineCaller, agreement: CreateRoutine | EditRoutine) -> Routine: ...
-    def workspace_for_cancel(self, routine_id: str) -> str: ...
+    def routine_for_cancel(self, routine_id: str) -> Routine: ...
     def control_routine(self, caller: RoutineCaller, control: CancelRoutine | QueueRoutine) -> None: ...
     def list_routines(self, caller: RoutineCaller, status: str | None, channel: str | None) -> list[ListedRoutine]: ...
     def list_runs(self, caller: RoutineCaller, routine_id: str, limit: int) -> list[RoutineRun]: ...
@@ -189,7 +189,8 @@ def run_outcome(replies: list[RoutineReply]) -> str | None:
     return "failed" if all(reply.message_type == "error" or reply.status in _FAILED for reply in answers) else "ok"
 
 
-def _next_fire(schedule: RoutineSchedule) -> datetime:
+def _next_fire(schedule: RoutineSchedule | StoredSchedule) -> datetime:
+    schedule = effective_schedule(schedule)
     return compute_next_fires_at(schedule.hour, schedule.minute, schedule.days, schedule.interval_minutes)
 
 
@@ -313,7 +314,7 @@ class RoutineOperations:
         return edited
 
     async def _edit_context(self, current: Routine, request: EditRoutine, name: str, message: str,
-                            schedule: RoutineSchedule, previous_fallback: str, regenerate: bool) -> str | None:
+                            schedule: RoutineSchedule | StoredSchedule, previous_fallback: str, regenerate: bool) -> str | None:
         schedule_text = describe_schedule(schedule)
         if request.context is not None:
             return request.context
@@ -323,11 +324,11 @@ class RoutineOperations:
             return fallback_context(name, message, schedule_text)
         return current.context
 
-    def workspace_for_cancel(self, routine_id: str) -> str:
-        workspace = self.routines.workspace_for(routine_id)
-        if workspace is None:
+    def routine_for_cancel(self, routine_id: str) -> Routine:
+        routine = self.routines.for_cancel(routine_id)
+        if routine is None:
             raise RoutineRejected(404, "Routine not found")
-        return workspace
+        return routine
 
     def control_routine(self, caller: RoutineCaller, control: CancelRoutine | QueueRoutine) -> None:
         cancel = isinstance(control, CancelRoutine)
@@ -335,7 +336,7 @@ class RoutineOperations:
         self.work.open()
         try:
             if cancel:
-                current = self._require(control.routine_id)
+                current = control.routine
                 if current.workspace != workspace:
                     raise RoutineRejected(404, "Routine not found")
                 if current.status == "cancelled":

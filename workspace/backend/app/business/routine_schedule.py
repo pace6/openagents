@@ -32,6 +32,24 @@ class IntervalSchedule:
 RoutineSchedule = DailySchedule | IntervalSchedule
 
 
+@dataclass(frozen=True)
+class StoredSchedule:
+    hour: int | None
+    minute: int | None
+    days: list[int] | None
+    interval_minutes: int | None
+
+
+def effective_schedule(schedule: RoutineSchedule | StoredSchedule) -> RoutineSchedule:
+    if not isinstance(schedule, StoredSchedule):
+        return schedule
+    if schedule.interval_minutes is not None:
+        return IntervalSchedule(schedule.interval_minutes)
+    if schedule.hour is None or schedule.minute is None:
+        raise TypeError("A daily schedule requires an hour and minute")
+    return DailySchedule(schedule.hour, schedule.minute, schedule.days)
+
+
 class ScheduleRejected(ValueError):
     pass
 
@@ -68,7 +86,8 @@ def validate_schedule(schedule: RoutineScheduleInput) -> RoutineSchedule:
     return DailySchedule(schedule.hour, schedule.minute, schedule.days)
 
 
-def revise_schedule(current: RoutineSchedule, requested: RoutineScheduleInput) -> RoutineSchedule:
+def revise_schedule(current: RoutineSchedule | StoredSchedule,
+                    requested: RoutineScheduleInput) -> RoutineSchedule | StoredSchedule:
     interval = requested.interval_minutes
     daily = any(value is not None for value in (requested.hour, requested.minute, requested.days))
     if interval is not None:
@@ -110,7 +129,8 @@ def compute_next_fires_at(hour: int | None, minute: int | None, days: list[int] 
     return today + timedelta(days=1)
 
 
-def describe_schedule(schedule: RoutineSchedule) -> str:
+def describe_schedule(schedule: RoutineSchedule | StoredSchedule) -> str:
+    schedule = effective_schedule(schedule)
     interval = schedule.interval_minutes
     if interval is not None:
         if interval >= 60:

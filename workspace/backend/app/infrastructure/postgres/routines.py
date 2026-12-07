@@ -3,8 +3,9 @@
 from contextlib import contextmanager
 
 from sqlalchemy import or_, select
+from sqlalchemy.orm.attributes import flag_dirty, flag_modified
 
-from app.business.routine_schedule import RoutineScheduleInput, validate_schedule
+from app.business.routine_schedule import StoredSchedule
 from app.business.routines import Routine, RoutineFire, RoutineReply, SourceRoom
 from app.infrastructure.postgres.conversations import _scope_state, open_read_scope
 from app.models import Channel, RoutineRecord, Workspace, WorkspaceMember
@@ -33,9 +34,7 @@ def open_routine_scope(db, workspace_id):
 
 
 def _routine(row):
-    schedule = validate_schedule(RoutineScheduleInput(
-        row.schedule_hour, row.schedule_minute, row.schedule_days, row.schedule_interval_minutes,
-    ))
+    schedule = StoredSchedule(row.schedule_hour, row.schedule_minute, row.schedule_days, row.schedule_interval_minutes)
     return Routine(row.id, str(row.workspace_id), row.name, row.message, row.context,
                     schedule, row.created_by, row.channel_name, row.next_fires_at, row.source_channel_name,
                    row.thread_id, row.status, row.timezone, row.last_fired_at, row.created_at)
@@ -60,10 +59,10 @@ class PostgresRoutines:
         )).scalar_one_or_none()
         return _routine(row) if row is not None else None
 
-    def workspace_for(self, routine_id):
+    def for_cancel(self, routine_id):
         store = _store()
-        workspace_id = store.db.scalar(select(RoutineRecord.workspace_id).where(RoutineRecord.id == routine_id))
-        return str(workspace_id) if workspace_id is not None else None
+        row = store.db.scalars(select(RoutineRecord).where(RoutineRecord.id == routine_id)).one_or_none()
+        return _routine(row) if row is not None else None
 
     def lock_for_run(self, routine_id):
         store = _store()
@@ -84,8 +83,13 @@ class PostgresRoutines:
             RoutineRecord.workspace_id == store.workspace_id, RoutineRecord.id == routine.id,
         )).scalar_one()
         for name, old in _fields(previous).items():
-            if fields[name] != old or name in supplied:
+            if fields[name] != old:
                 setattr(row, name, fields[name])
+                flag_modified(row, name)
+        if supplied:
+            # Notice the supplied assignment without putting an unchanged
+            # column in the UPDATE against a newer committed version of the row.
+            flag_dirty(row)
 
     def list(self, status, channel):
         store = _store()

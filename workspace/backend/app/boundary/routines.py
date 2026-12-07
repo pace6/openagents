@@ -35,10 +35,11 @@ def routine_request(db, network, token, authorization):
 
 def cancel_routine_request(db, routine_id, token, authorization) -> None:
     with _open_scope(db, None) as scope:
-        workspace = scope.workspace(_operations.workspace_for_cancel(routine_id))
+        routine = _operations.routine_for_cancel(routine_id)
+        workspace = scope.workspace(routine.workspace)
     caller = _caller(workspace, token, authorization)
     with _open_scope(db, caller.workspace):
-        _operations.control_routine(caller, CancelRoutine(routine_id))
+        _operations.control_routine(caller, CancelRoutine(routine))
 
 
 def routine_refusal(exc):

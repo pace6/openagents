@@ -48,9 +48,8 @@ class MemoryRoutinePorts:
     def get(self, routine_id):
         return self.rows.get(routine_id)
 
-    def workspace_for(self, routine_id):
-        routine = self.rows.get(routine_id)
-        return routine.workspace if routine is not None else None
+    def for_cancel(self, routine_id):
+        return self.rows.get(routine_id)
 
     def lock_for_run(self, routine_id):
         self.events.append("run lock")
@@ -187,11 +186,12 @@ async def test_noop_schedule_and_written_context_survive_edits_and_run_now_only_
     operations.control_routine(CALLER, QueueRoutine(created.id))
     assert before <= ports.rows[created.id].next_fires_at <= datetime.now(timezone.utc)
     assert ports.events == ["open", "run lock", "save", "commit"]
-    assert operations.workspace_for_cancel(created.id) == CALLER.workspace
+    cancellation = CancelRoutine(operations.routine_for_cancel(created.id))
+    assert cancellation.routine.workspace == CALLER.workspace
     with pytest.raises(RoutineRejected, match="Routine not found") as refused:
-        operations.control_routine(RoutineCaller("other", True), CancelRoutine(created.id))
+        operations.control_routine(RoutineCaller("other", True), cancellation)
     assert refused.value.status == 404 and ports.rows[created.id].status == "active"
-    operations.control_routine(CALLER, CancelRoutine(created.id))
+    operations.control_routine(CALLER, cancellation)
     assert ports.rows[created.id].status == "cancelled" and "routines:one" in ports.queues
 
 
