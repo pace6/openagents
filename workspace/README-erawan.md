@@ -823,6 +823,11 @@ face on it; without them (a routine, the system) it shows the app's icon.
 Titles are Thai: `<name> ส่งข้อความถึงคุณ`, `<name> พูดถึงคุณใน <room>`,
 `<name> ทำเสร็จแล้ว`, `<name> ติดปัญหา`.
 
+The body is the message as plain text (`push.plain_text`, pixel-team #150):
+a notification shows text as it is, so markdown's `**`, backticks, `#`,
+`>`, fences and a link's URL are taken out, a list's dash becomes `• `, and
+only then is it cut to 240 characters.
+
 ## Deploys and bot runs
 
 Erawan swaps the server only once the new one is ready, so requests keep

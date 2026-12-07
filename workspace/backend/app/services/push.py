@@ -181,6 +181,33 @@ def _content_of(event: dict) -> str:
     return str(content) if content else ""
 
 
+# A notification shows text as it is, so a message written in markdown (most
+# bots' answers) showed its ** and ` (pixel-team #150). What is left: the
+# words, a link's text, "• " for a list's dash, one line per line.
+_MD_RULES = [
+    (re.compile(r"^\s*(```|~~~).*$", re.M), ""),  # code fences
+    (re.compile(r"!\[([^\]]*)\]\([^)]*\)"), r"\1"),  # images
+    (re.compile(r"\[([^\]]+)\]\([^)]*\)"), r"\1"),  # links
+    (re.compile(r"(\*\*|__)(?=\S)(.+?)(?<=\S)\1"), r"\2"),  # bold
+    (re.compile(r"~~(?=\S)(.+?)(?<=\S)~~"), r"\1"),  # strikethrough
+    (re.compile(r"(?<![\w*])\*(?=\S)([^*\n]+?)(?<=\S)\*(?![\w*])"), r"\1"),  # *italic*
+    (re.compile(r"`+([^`\n]*)`+"), r"\1"),  # inline code
+    (re.compile(r"^\s{0,3}#{1,6}\s+", re.M), ""),  # headings
+    (re.compile(r"^\s{0,3}>\s?", re.M), ""),  # quotes
+    (re.compile(r"^\s*[-*+]\s+(?:\[[ xX]\]\s+)?", re.M), "• "),  # list items
+    (re.compile(r"^\s*([-*_])(\s*\1){2,}\s*$", re.M), ""),  # rules
+]
+
+
+def plain_text(text: str) -> str:
+    """A message's markdown as the plain text a notification can show."""
+    out = str(text or "")
+    for rule, to in _MD_RULES:
+        out = rule.sub(to, out)
+    lines = (" ".join(line.split()) for line in out.splitlines())
+    return "\n".join(line for line in lines if line).strip()
+
+
 def _message_type_of(event: dict) -> str:
     payload = event.get("payload") or {}
     return str(payload.get("message_type") or "chat")
@@ -299,7 +326,7 @@ def _build_alert(event: dict, reason: str, name: str | None = None) -> PushAlert
     else:  # chat / status
         title = sender_name
 
-    body = _content_of(event).strip()
+    body = plain_text(_content_of(event))
     if len(body) > 240:
         body = body[:237] + "…"
     if not body:
@@ -659,7 +686,7 @@ def fanout_for_notification(notification: dict) -> None:
             return
 
         channel = str(notification.get("channel_name") or "")
-        body = str(notification.get("message") or "").strip()
+        body = plain_text(notification.get("message") or "")
         if len(body) > 240:
             body = body[:237] + "…"
         alert = PushAlert(
