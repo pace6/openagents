@@ -138,6 +138,15 @@ class TestBrowseOneLevel:
         assert folder["relative_path"] == "deep"      # where it sits in this call
         assert folder["depth"] == 0
 
+    def test_a_folders_wire_fields_join_the_browsed_path_and_its_relative_path(self, client, populated):
+        nested = _browse(client, populated, path="docs", recursive="true")["data"]["folders"]
+        at_root = {f["path"]: f for f in _browse(client, populated, recursive="true")["data"]["folders"]}
+
+        assert nested == [{"name": "deep", "path": "docs/deep", "relative_path": "deep", "depth": 0,
+                           "file_count": 1, "folder_count": 0, "total_count": 1}]
+        assert at_root["docs/deep"] == {"name": "deep", "path": "docs/deep", "relative_path": "docs/deep",
+                                        "depth": 1, "file_count": 1, "folder_count": 0, "total_count": 1}
+
     def test_rejects_a_path_that_escapes_the_workspace(self, client, populated):
         resp = client.get(
             f"/v1/files/browse?network={populated['id']}&path=../etc",

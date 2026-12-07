@@ -45,7 +45,7 @@ class PersonReader:
     role: str | None = None
 
     def __post_init__(self):
-        if self.role is not None and not self.email:
+        if self.role is not None and not (self.email or "").strip():
             raise ValueError("A person without an email has no role")
 
 
@@ -80,7 +80,7 @@ def reader_of(kind: str, *, email: str | None = None, role: str | None = None, a
     role but no email, or facts of one kind of caller on another (a machine with a
     role, a person with an owner).
     """
-    if kind == "human" and agent_name is None and owner_email is None and (email or role is None):
+    if kind == "human" and agent_name is None and owner_email is None and ((email or "").strip() or role is None):
         return PersonReader(email, role)
     if kind == "agent" and agent_name and email is None and role is None:
         return AgentReader(agent_name, owner_email)
@@ -195,11 +195,17 @@ class BrowsedFile:
 
 @dataclass(frozen=True)
 class BrowsedFolder:
-    path: str
+    """A folder under the browsed folder `base` ('' for the Workspace root)."""
+
+    base: str
     relative_path: str
     file_count: int
     folder_count: int
     total_count: int
+
+    @property
+    def path(self) -> str:
+        return f"{self.base}/{self.relative_path}" if self.base else self.relative_path
 
     @property
     def name(self) -> str:
@@ -702,7 +708,7 @@ def _browse(records, folder, query, metadata_for) -> Browse:
         if needle and needle not in basename(relative_path).lower():
             continue
         folders.append(BrowsedFolder(
-            path=f"{folder}/{relative_path}" if folder else relative_path,
+            base=folder or "",
             relative_path=relative_path,
             file_count=direct_counts[relative_path],
             folder_count=len(child_folders.get(relative_path, ())),
