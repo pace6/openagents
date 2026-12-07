@@ -33,13 +33,13 @@ from sqlalchemy import func, select, text, update
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import OperationalError
 from app.business.owned_changes import BrowserChange, BrowserChangeKind
-from app.services.owned_change_recording import record_browser_change, stage_browser_change
+from app.boundary.owned_change_recording import record_browser_change, stage_browser_change
 from app.access import resolve_current_user
 from starlette.concurrency import run_in_threadpool
 
 from app import cache
 from app.browser import BLANK_PAGE, BROWSERFABRIC_API_KEY, BrowserManager, BrowserReactivationError
-from app.browser_maintenance import BROWSER_TAB_IDLE_MINUTES
+from app.boundary.browser_maintenance import BROWSER_TAB_IDLE_MINUTES
 from app.services.browser_frame import standard_browser_frame
 from app.browser_creds import (
     SOURCE_GLOBAL,

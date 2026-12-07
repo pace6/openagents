@@ -495,9 +495,9 @@ class TestRouterOpenClose:
 class TestBrowserSweep:
     def _run_sweep(self, manager, monkeypatch):
         monkeypatch.setattr(database, "SessionLocal", TestingSessionLocal)
-        with patch("app.browser_maintenance.BrowserManager") as MockManager:
+        with patch("app.boundary.browser_maintenance.BrowserManager") as MockManager:
             MockManager.get.return_value = manager
-            from app.browser_maintenance import sweep_browser_tabs
+            from app.boundary.browser_maintenance import sweep_browser_tabs
             return asyncio.run(sweep_browser_tabs())
 
     def _add_tab(self, db, ws_id, *, status="active", context_id=None,

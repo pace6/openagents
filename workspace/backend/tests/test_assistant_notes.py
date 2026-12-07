@@ -15,10 +15,12 @@ import pytest
 from redis.exceptions import ConnectionError as RedisConnectionError
 from sqlalchemy import select
 
+from app.boundary.bot_change_tools import call_file_tool
+from app.boundary.bot_tool_dispatch import call_context_tool
 from app.config import config
 from app.firebase_auth import mint_workspace_session
 from app.models import Channel, ChannelMember, CloudAgentConfig, EventRecord, FileRecord, User, WorkspaceMember, WorkspaceMembership
-from app.services import bot_files, bot_rooms, cloud_agent, grokbot_agent, hermes_agent, virtual_rooms
+from app.services import bot_rooms, cloud_agent, grokbot_agent, hermes_agent, virtual_rooms
 from app.storage import LocalFileStore
 
 
@@ -308,7 +310,7 @@ def test_each_provider_can_read_and_finish_without_duplicate(scene, client, db, 
         if bot in ("golf", "grok"):
             fields = {"c": note["target"], "e": note["id"], "s": note["source"], "ts": note["timestamp"]}
             cfg = SimpleNamespace(workspace_id=scene.wid, agent_name=bot)
-            read = asyncio.run(grokbot_agent.call_tool(db, "workspace_read_thread", cfg, fields, "owner@demo.test", {}))
+            read = asyncio.run(call_context_tool(db, "workspace_read_thread", cfg, fields, "owner@demo.test", {}))
             assert "Edited note" in read["content"][0]["text"]
             posted = asyncio.run(grokbot_agent.post_text(
                 db, cfg, fields, text if expect_reply else text + "\n", owner="owner@demo.test",
@@ -377,7 +379,7 @@ def test_source_photo_opens_in_mcp_and_connector(scene, client, db, local_files)
     assert not room["isError"] and file_id in transcript
     assert "Context 21" in transcript and "Context 23" in transcript
     assert "Context 20" not in transcript and "Context 24" not in transcript
-    result = asyncio.run(bot_files.call(db, "workspace_read_file", cfg, fields, {"file_id": file_id},
+    result = asyncio.run(call_file_tool(db, "workspace_read_file", cfg, fields, {"file_id": file_id},
                                         owner_email="owner@demo.test"))
     assert base64.b64decode(result["content"][1]["data"]) == photo
 
@@ -407,7 +409,7 @@ def test_virtual_upload_is_private_to_bot_and_owner(scene, client, db, local_fil
         monkeypatch.setattr(local_files, "save", save_then_expire)
     if transport == "mcp":
         cfg = SimpleNamespace(workspace_id=scene.wid, agent_name="golf")
-        result = asyncio.run(bot_files.call(db, "workspace_upload_file", cfg, {"c": note["target"]},
+        result = asyncio.run(call_file_tool(db, "workspace_upload_file", cfg, {"c": note["target"]},
                                             {"name": "note.txt", "text": "Private file", "visibility": "public"},
                                             owner_email="owner@demo.test"))
         assert result["isError"] == expired, result

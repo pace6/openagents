@@ -29,6 +29,7 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.boundary.bot_tool_dispatch import handle_grok_message
 from app.config import config
 from app.database import get_db
 from app.models import CloudAgentConfig, WorkspaceMember
@@ -69,9 +70,9 @@ async def grok_mcp(request: Request, db: Session = Depends(get_db)):
     except (ValueError, UnicodeDecodeError):
         return JSONResponse(grok._rpc_error(None, -32700, "Parse error"), status_code=400)
     if isinstance(body, list):
-        replies = [r for r in [await grok.handle_mcp_message(db, link, m) for m in body] if r is not None]
+        replies = [r for r in [await handle_grok_message(db, link, m) for m in body] if r is not None]
         return JSONResponse(replies) if replies else Response(status_code=202)
-    reply = await grok.handle_mcp_message(db, link, body)
+    reply = await handle_grok_message(db, link, body)
     if reply is None:
         return Response(status_code=202)
     return JSONResponse(reply)

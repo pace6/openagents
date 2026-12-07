@@ -27,6 +27,7 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.boundary.bot_tool_dispatch import handle_dots_message
 from app.database import get_db
 from app.models import CloudAgentConfig
 from app.response import ResponseCode, json_response, success_response
@@ -53,9 +54,9 @@ async def dots_mcp(key: str, request: Request, db: Session = Depends(get_db)):
     except (ValueError, UnicodeDecodeError):
         return JSONResponse(_rpc_error(None, -32700, "Parse error"), status_code=400)
     if isinstance(body, list):
-        replies = [r for r in [await dots.handle_mcp_message(db, link, m) for m in body] if r is not None]
+        replies = [r for r in [await handle_dots_message(db, link, m) for m in body] if r is not None]
         return JSONResponse(replies) if replies else Response(status_code=202)
-    reply = await dots.handle_mcp_message(db, link, body)
+    reply = await handle_dots_message(db, link, body)
     if reply is None:
         return Response(status_code=202)
     return JSONResponse(reply)

@@ -39,12 +39,13 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import select, update
 
 from app.business.owned_changes import BrowserChange, BrowserChangeKind
-from app.services.owned_change_recording import record_browser_change
+from app.boundary.owned_change_recording import record_browser_change
 from app.browser import BrowserManager
 from app.browser_creds import BrowserCredentialError, resolve_tab_key
 from app.models import BrowserTab, BrowserUsage, Workspace
 
-logger = logging.getLogger(__name__)
+# Keep the log category used to identify browser maintenance failures.
+logger = logging.getLogger("app.browser_maintenance")
 
 # Local tab cleanup only. Cloud idle sleep is managed by BrowserFabric.
 BROWSER_TAB_IDLE_MINUTES = int(os.environ.get("BROWSER_TAB_IDLE_MINUTES", "15"))

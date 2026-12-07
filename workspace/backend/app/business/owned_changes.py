@@ -1,6 +1,7 @@
 """Change records owned by Files, Knowledge and Browser."""
 
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Protocol
@@ -89,6 +90,17 @@ class BrowserChangeRecording(Protocol):
     def record_browser_change(self, change: BrowserChange) -> None: ...
 
 
+@contextmanager
+def _recording(work: UnitOfWork):
+    work.open()
+    try:
+        yield
+        work.commit()
+    except Exception:
+        work.rollback()
+        raise
+
+
 class FileChanges:
     def __init__(self, work: UnitOfWork, files: Files):
         self.work = work
@@ -99,9 +111,8 @@ class FileChanges:
         self.work.write()
 
     def record_file_change(self, change: FileChange) -> None:
-        self.work.open()
-        self.stage_file_change(change)
-        self.work.commit()
+        with _recording(self.work):
+            self.stage_file_change(change)
 
 
 class EntryChanges:
@@ -110,10 +121,9 @@ class EntryChanges:
         self.entries = entries
 
     def record_entry_change(self, change: EntryChange) -> None:
-        self.work.open()
-        self.entries.record_change(change)
-        self.work.write()
-        self.work.commit()
+        with _recording(self.work):
+            self.entries.record_change(change)
+            self.work.write()
 
 
 class BrowserChanges:
@@ -126,6 +136,5 @@ class BrowserChanges:
         self.work.write()
 
     def record_browser_change(self, change: BrowserChange) -> None:
-        self.work.open()
-        self.stage_browser_change(change)
-        self.work.commit()
+        with _recording(self.work):
+            self.stage_browser_change(change)

@@ -6,7 +6,7 @@ import pytest
 import app.main as main
 import app.database as database
 import app.browser as browser
-import app.browser_maintenance as maintenance
+import app.boundary.browser_maintenance as maintenance
 
 
 @pytest.mark.parametrize('enabled', [None, 'false', 'true'])

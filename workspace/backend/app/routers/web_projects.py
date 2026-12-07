@@ -21,7 +21,7 @@ from app.database import get_db
 from app.models import Channel, FileRecord, ProjectPreviewTicket, Workspace, WorkspaceMember
 from app.response import success_response
 from app.routers.sharing import _load
-from app.services.owned_change_recording import record_file_change
+from app.boundary.owned_change_recording import record_file_change
 from app.business.owned_changes import FileChange, FileChangeKind
 from app.routers.files import _owner_for, _viewer_for
 from app.routers.browser import _browser_conversation

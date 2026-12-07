@@ -24,7 +24,7 @@ from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.services.owned_change_recording import record_entry_change
+from app.boundary.owned_change_recording import record_entry_change
 from app.database import get_db
 from app.models import KnowledgeEntry, KnowledgeFolder, Workspace
 from app.response import ResponseCode, json_response, success_response

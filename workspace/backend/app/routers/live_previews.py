@@ -25,7 +25,7 @@ from app.models import BrowserTab, FileRecord
 from app.net_security import UnsafeURLError, safe_fetch
 from app.response import success_response
 from app.routers.files import _owner_for, _viewer_for
-from app.services.owned_change_recording import record_file_change
+from app.boundary.owned_change_recording import record_file_change
 from app.routers.sharing import _load
 from app.routers.web_projects import target_channel
 from app.services.access_model import allowed, can_read_file, resource_for_file

@@ -46,7 +46,7 @@ from app.infrastructure.room_delivery import RoomDelivery
 from app.services import completion_routing
 from app.services.event_delivery import notify_hosted_reply, notify_posted_people, publish_event_snapshot
 from app.services.message_staging import bind_message_writes
-from app.services.owned_change_recording import bind_owned_change_recording
+from app.boundary.owned_change_recording import bind_owned_change_recording
 
 
 logger = logging.getLogger(__name__)

@@ -398,7 +398,7 @@ async def _timer_loop():
     the 24-slot DB pool. Now the firing path uses a short-lived session and
     the heavy scans run off-loop via ``asyncio.to_thread``, far less often.
     """
-    from app.browser_maintenance import sweep_browser_tabs
+    from app.boundary.browser_maintenance import sweep_browser_tabs
 
     cycle = 0
     browser_sweep_task = None
@@ -482,7 +482,7 @@ async def lifespan(app: FastAPI):
     if os.environ.get("BACKGROUND_JOBS_ENABLED", "true").strip().lower() in ("1", "true", "yes"):
         logger.info("LIFESPAN: creating background tasks")
         background_tasks.append(asyncio.create_task(_timer_loop()))
-        from app.browser_maintenance import sweep_browser_tabs
+        from app.boundary.browser_maintenance import sweep_browser_tabs
         background_tasks.append(asyncio.create_task(sweep_browser_tabs()))
     else:
         logger.info("LIFESPAN: background jobs disabled on this replica")

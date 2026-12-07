@@ -34,7 +34,6 @@ reply from the dot never wakes the dot again.
 import hashlib
 import json
 import logging
-import re
 import time
 import uuid
 from datetime import datetime, timezone
@@ -393,52 +392,6 @@ _INSTRUCTIONS = (
     "Working without an event (on your own, or when a reference has expired), the same tools take your @name "
     "(bot) and a room, or a message id from workspace_read_room, instead of a reference."
 )
-
-_VERSION_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-
-
-async def handle_mcp_message(db, link: Link, message) -> Optional[dict]:
-    """One JSON-RPC message from the dot's plugin; None for a notification."""
-    if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):
-        return _rpc_error(message.get("id") if isinstance(message, dict) else None, -32600, "Invalid request")
-    if "id" not in message:
-        return None
-    msg_id = message.get("id")
-    method = message["method"]
-    params = message.get("params") if isinstance(message.get("params"), dict) else {}
-    if method == "initialize":
-        asked = params.get("protocolVersion")
-        return _rpc_result(msg_id, {
-            "protocolVersion": asked if isinstance(asked, str) and _VERSION_RE.match(asked) else "2025-06-18",
-            "capabilities": {"tools": {"listChanged": False}, "events": {}},
-            "serverInfo": {"name": "erawan-workspace", "title": PLUGIN_NAME, "version": "1"},
-            "instructions": _INSTRUCTIONS,
-        })
-    if method == "ping":
-        return _rpc_result(msg_id, {})
-    if method == "tools/list":
-        return _rpc_result(msg_id, {"tools": _TOOLS})
-    if method == "events/list":
-        return _rpc_result(msg_id, {"events": _EVENTS, "nextCursor": None})
-    if method == "events/subscribe":
-        return await _subscribe(db, link, msg_id, params)
-    if method == "events/unsubscribe":
-        return _unsubscribe(db, link, msg_id, params)
-    if method == "tools/call":
-        name = params.get("name")
-        args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-        if name == "workspace_ack":
-            return _rpc_result(msg_id, _ack(db, link, args.get("challenge")))
-        if name in grok.CONTEXT_TOOLS:
-            found, problem = bot_context.resolve(db, link, DOTS_PROVIDER, name, args, _reference)
-            if not found:
-                return _rpc_result(msg_id, _tool_text(problem, error=True))
-            return _rpc_result(msg_id, await grok.call_tool(db, name, *found, link.owner, args))
-        if name in bot_post.NAMES:
-            return _rpc_result(msg_id, await bot_post.call(db, name, link, DOTS_PROVIDER, args, _reference))
-        return _rpc_error(msg_id, -32602, f"Unknown tool: {name}")
-    return _rpc_error(msg_id, -32601, f"Method not found: {method}")
-
 
 def _bot(db, link: Link, params: dict):
     """(cfg, error) for the dot a subscription's arguments name."""

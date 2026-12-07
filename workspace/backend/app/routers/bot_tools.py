@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.boundary.bot_tool_dispatch import call_run_tool
 from app.database import get_db
 from app.models import Node, WorkspaceMember
 from app.response import ResponseCode, json_response, success_response
@@ -53,7 +54,7 @@ def _answer(result: dict):
 
 @router.post("/bot-tools")
 def run_tool(body: RunCall, db: Session = Depends(get_db)):
-    return _answer(bot_issues.call_with_reference(db, body.reference, body.tool, body.args))
+    return _answer(call_run_tool(db, body.reference, body.tool, body.args))
 
 
 @router.post("/bot-tools/agent")

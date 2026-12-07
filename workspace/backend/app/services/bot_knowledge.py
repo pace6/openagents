@@ -30,11 +30,10 @@ from typing import Optional
 
 from sqlalchemy import case, or_, select
 
-from app.services.owned_change_recording import record_entry_change
 from app.models import KnowledgeBody, KnowledgeEntry, Workspace
 from app.services import knowledge_body, knowledge_write
 from app.services.access_model import Principal, agent_usable_by, explain, resource_for_knowledge
-from app.services.bot_paging import Document, InvalidCursor, Page, batches, schemas
+from app.services.bot_paging import Document, Page, batches, schemas
 from app.services.event_store import substring_pattern
 
 logger = logging.getLogger(__name__)
@@ -297,34 +296,6 @@ def write(db, name: str, workspace_id: str, agent_name: str, owner_email: Option
     except knowledge_write.Refused as r:
         db.rollback()
         return f"Refused: {r.message}", None
-
-
-async def call(db, name: str, cfg, owner_email: Optional[str], args: dict) -> dict:
-    """One of the tools for the bot `cfg` (a CloudAgentConfig), as an MCP tool result."""
-    def text(t: str, error: bool = False) -> dict:
-        return {"content": [{"type": "text", "text": t}], "isError": error}
-    if name == "workspace_search_knowledge":
-        try:
-            return text(search(db, cfg.workspace_id, cfg.agent_name, owner_email, args.get("query"), args=args))
-        except InvalidCursor as exc:
-            return text(str(exc), error=True)
-    if name == "workspace_read_knowledge":
-        try:
-            got = read(db, cfg.workspace_id, cfg.agent_name, owner_email, args.get("id"), args=args)
-        except InvalidCursor as exc:
-            return text(str(exc), error=True)
-        return text(got) if got is not None else text("No entry with that id that you may read.", error=True)
-    try:
-        answer, event = write(db, name, cfg.workspace_id, cfg.agent_name, owner_email, args)
-    except knowledge_write.NulInMarkdown as exc:
-        return {**text(exc.message, error=True), "_meta": {"status": exc.status}}
-    if event is None:
-        return text(answer, error=True)
-    # The web's knowledge pages refresh on this event, as for a person's edit.
-    workspace = db.get(Workspace, str(cfg.workspace_id))
-    if workspace is not None:
-        record_entry_change(db, workspace, event, token=workspace.password_hash)
-    return text(answer)
 
 
 # ---------------------------------------------------------------------------

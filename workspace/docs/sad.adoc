@@ -571,7 +571,7 @@ Proposed change: today a comment that tags an agent on the issue's roster, on an
 |Participant: read a file |`read++_++file(participant, file)` |`Files.get`, then `FileContent.load`
 |===
 
-An ordinary single HTTP upload and a direct file deletion stage their event in the caller's transaction. When the event credential allows the record, the caller commits the event with the file change. An upload into an assistant note's private room records no file event. Batch uploads, bot file writes, folder changes, file moves and replacements, batch trash, restore and purge save the file or folder state first. Each permitted event then has its own commit, in the order the caller prepared those records.
+File HTTP entries use the request's Workspace credential, or the shared Workspace credential when the request has none. Bot file tools use the shared Workspace credential. An ordinary single HTTP upload and a direct file deletion stage their event in the caller's transaction. When the event credential allows the record, the caller commits the event with the file change. A valid member sign-in can authorize the request even when it carries a stale Workspace credential. When the event credential is refused in that case, the caller does not commit: the request answers success and saves neither the change nor its record. An upload into an assistant note's private room records no file event. Batch uploads, bot file writes, folder changes, file moves and replacements, batch trash, restore and purge save the file or folder state first. Each permitted event then has its own commit, in the order the caller prepared those records.
 
 Attaching a file to a message or a comment is part of posting it (`post++_++message`, `send++_++message`, `comment`).
 
@@ -587,9 +587,9 @@ Attaching a file to a message or a comment is part of posting it (`post++_++mess
 |Participant: organise the folders holding entries |`organise++_++entry++_++folders(participant, change)` |`Entries.record++_++change` (when a folder is renamed or deleted)
 |Participant: record a committed entry or folder change |`record++_++entry++_++change(participant, change)` |`Entries.record++_++change`
 |Participant: search and read entries |`search++_++knowledge(participant, query)`, `read++_++entry(participant, entry)` |`Entries.find`, `Entries.get`
+|===
 
 The entry or folder change is committed before its event is attempted. The event has its own commit when the event credential allows it. A REST entry supplies only the Workspace credential from the request, if any, to record the event. The person's sign-in can authorize the state change. Bot tools supply the Workspace's shared credential when set. Creating an empty folder records no event.
-|===
 
 *Sharing*
 
@@ -625,7 +625,7 @@ The entry or folder change is committed before its event is attempted. The event
 |Participant or Scheduler: record a committed tab open or close |`record++_++browser++_++change(participant++_++or++_++scheduler, change)` |`BrowserTabs.record++_++change`
 |===
 
-After the provider work, navigation and context changes stage their events in the caller's transaction. When the event credential allows the record, the caller commits the event with the tab or context change. Opening and closing save state before attempting a separate event. Idle cleanup attempts its event after saving the tab's outcome when it can load the Workspace. Failure to record an open or close cannot undo the committed state.
+Browser HTTP entries use the request's Workspace credential, or the shared Workspace credential when the request has none. Browser maintenance uses the shared Workspace credential. After the provider work, navigation and context changes stage their events in the caller's transaction. When the event credential allows the record, the caller commits the event with the tab or context change. A valid member sign-in can authorize the request even when it carries a stale Workspace credential. When the event credential is refused in that case, the caller does not commit: the request answers success and saves neither the change nor its record. Opening and closing save state before attempting a separate event. Idle cleanup attempts its event after saving the tab's outcome when it can load the Workspace. Failure to record an open or close cannot undo the committed state. An open can still return the saved tab when its separate event fails. A failed idle close event leaves that tab closed and lets the sweep continue.
 
 *G2. Person: see what an agent built, inside the Workspace.* Why: the result is reviewed where the work was discussed.
 
@@ -673,6 +673,8 @@ The approval record also carries access requests and service requests (S2, G9); 
 === 1.4 Driven ports and their contracts
 
 Each driven port is an interface Business Logic declares and owns. A contract states what Business Logic may rely on and what it may not. Where the system is unstable (Article 3), every read is best effort.
+
+Boundary checks the event credential before calling a file, knowledge or browser record operation and skips the call when that credential is refused.
 
 *One operation, one unit of work* (decided). Each use-case operation runs in one unit of work, which it opens and ends through the UnitOfWork port.
 

@@ -31,6 +31,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
+from app.boundary.bot_tool_dispatch import call_run_tool, protocol_version
 from app.database import get_db
 from app.models import CloudAgentConfig, WorkspaceMember
 from app.routers.grokbot import _origin_ok
@@ -73,7 +74,7 @@ def _without_reference(tools: list) -> list:
     return out
 
 
-# The tools /v1/bot-tools serves (bot_issues.call_with_reference), plus the reply.
+# The tools /v1/bot-tools serves (call_run_tool), plus the reply.
 TOOLS = [_REPLY] + _without_reference(
     bot_files.TOOLS + bot_rooms.TOOLS + bot_knowledge.TOOLS + bot_issues.TOOLS + bot_approvals.TOOLS)
 _BY_REFERENCE = bot_files.NAMES | bot_rooms.NAMES | bot_knowledge.NAMES | bot_issues.NAMES | bot_approvals.NAMES
@@ -109,7 +110,7 @@ async def _handle(db, authorization: Optional[str], message) -> Optional[dict]:
     params = message.get("params") if isinstance(message.get("params"), dict) else {}
     if method == "initialize":
         asked = params.get("protocolVersion")
-        version = asked if isinstance(asked, str) and grok._VERSION_RE.match(asked) else grok._PROTOCOL_VERSION
+        version = protocol_version(asked)
         return grok._rpc_result(msg_id, {
             "protocolVersion": version,
             "capabilities": {"tools": {"listChanged": False}},
@@ -136,7 +137,7 @@ async def _handle(db, authorization: Optional[str], message) -> Optional[dict]:
         return grok._rpc_result(msg_id, await grok.post_text(
             db, cfg, fields, args.get("text"), args.get("files"), grok._owner(member.owner_email)))
     # The same path as /v1/bot-tools: a sync call that runs its own event loop where it needs one.
-    return grok._rpc_result(msg_id, await run_in_threadpool(bot_issues.call_with_reference, db, token, name, args))
+    return grok._rpc_result(msg_id, await run_in_threadpool(call_run_tool, db, token, name, args))
 
 
 @router.post("/mcp/bot")

@@ -32,7 +32,7 @@ from sqlalchemy import case, func, select, update
 from sqlalchemy.orm import Session
 
 from app.business.owned_changes import FileChange, FileChangeKind
-from app.services.owned_change_recording import record_file_change, stage_file_change
+from app.boundary.owned_change_recording import record_file_change, stage_file_change
 from app.config import config
 from app.database import get_db
 from app.file_types import FILTER_GROUPS, KIND_GROUPS, kind_for, video_type

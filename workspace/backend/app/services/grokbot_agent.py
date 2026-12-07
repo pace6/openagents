@@ -487,10 +487,6 @@ _INSTRUCTIONS = (
     "(bot) and a room, or a message id from workspace_read_room, instead of a reference."
 )
 
-_PROTOCOL_VERSION = "2025-06-18"
-_VERSION_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-
-
 def _rpc_result(msg_id, result: dict) -> dict:
     return {"jsonrpc": "2.0", "id": msg_id, "result": result}
 
@@ -501,72 +497,6 @@ def _rpc_error(msg_id, code: int, message: str) -> dict:
 
 def _tool_text(text: str, error: bool = False) -> dict:
     return {"content": [{"type": "text", "text": text}], "isError": error}
-
-
-async def handle_mcp_message(db, link: Link, message) -> Optional[dict]:
-    """One JSON-RPC message from Grok Bot's plugin; None for a notification."""
-    if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):
-        return _rpc_error(message.get("id") if isinstance(message, dict) else None, -32600, "Invalid request")
-    msg_id = message.get("id")
-    method = message["method"]
-    params = message.get("params") or {}
-    if "id" not in message:
-        return None
-    if method == "initialize":
-        asked = params.get("protocolVersion") if isinstance(params, dict) else None
-        version = asked if isinstance(asked, str) and _VERSION_RE.match(asked) else _PROTOCOL_VERSION
-        return _rpc_result(msg_id, {
-            "protocolVersion": version,
-            "capabilities": {"tools": {"listChanged": False}},
-            "serverInfo": {"name": "erawan-workspace", "title": PLUGIN_NAME, "version": "1"},
-            "instructions": _INSTRUCTIONS,
-        })
-    if method == "ping":
-        return _rpc_result(msg_id, {})
-    if method == "tools/list":
-        return _rpc_result(msg_id, {"tools": _TOOLS})
-    if method == "tools/call":
-        name = params.get("name") if isinstance(params, dict) else None
-        args = params.get("arguments") if isinstance(params, dict) else None
-        args = args if isinstance(args, dict) else {}
-        if name == "workspace_ack":
-            return _rpc_result(msg_id, _ack(db, link, args.get("challenge")))
-        if name in bot_post.NAMES:
-            return _rpc_result(msg_id, await bot_post.call(db, name, link, GROKBOT_PROVIDER, args, _reference))
-        if name in CONTEXT_TOOLS:
-            found, problem = bot_context.resolve(db, link, GROKBOT_PROVIDER, name, args, _reference)
-            if not found:
-                return _rpc_result(msg_id, _tool_text(problem, error=True))
-            return _rpc_result(msg_id, await call_tool(db, name, *found, link.owner, args))
-        return _rpc_error(msg_id, -32602, f"Unknown tool: {name}")
-    return _rpc_error(msg_id, -32601, f"Method not found: {method}")
-
-
-async def call_tool(db, name: str, cfg, fields: dict, owner: str, args: dict) -> dict:
-    """One of CONTEXT_TOOLS for the bot ``cfg`` in the room and message ``fields`` name (Grok Bot, ChatGPT dots)."""
-    if name == "workspace_read_thread":
-        from fastapi import HTTPException
-        from app.services.bot_paging import InvalidCursor
-        try:
-            text = thread_text(db, cfg, fields, args)
-        except InvalidCursor as exc:
-            return _tool_text(str(exc), error=True)
-        except HTTPException as exc:
-            return _tool_text(str(exc.detail), error=True)
-        if not args.get("cursor"):
-            note_read(fields)
-        return _tool_text(text)
-    if name == "workspace_post_reply":
-        return await post_text(db, cfg, fields, args.get("text"), args.get("files"), owner)
-    if name in bot_issues.NAMES:
-        return bot_issues.call(db, name, cfg, fields, args)
-    if name in bot_files.NAMES:
-        return await bot_files.call(db, name, cfg, fields, args, owner)
-    if name in bot_rooms.NAMES:
-        return bot_rooms.call(db, name, cfg, fields, args)
-    if name in bot_approvals.NAMES:
-        return bot_approvals.call(db, name, cfg, fields, args)
-    return await bot_knowledge.call(db, name, cfg, owner, args)
 
 
 def _reference(db, link: Link, reference):

@@ -633,32 +633,3 @@ def run_note(reference: str, tool_only: bool = False) -> str:
         "say so instead of trying another way. "
         "The reference works for this message only."
     )
-
-
-def call_with_reference(db, reference: str, name: str, args: dict) -> dict:
-    """A tool for the run a reference names, if it is fresh and its bot is still in the team."""
-    from app.services.grokbot_agent import _unsign
-    fields = _unsign(RUN_PURPOSE, reference if isinstance(reference, str) else "", RUN_AGE)
-    from app.services import bot_approvals, bot_files, bot_knowledge, bot_rooms
-    if not fields or not isinstance(fields.get("c"), str) or name not in (
-            NAMES | bot_rooms.NAMES | bot_knowledge.NAMES | bot_approvals.NAMES | bot_files.NAMES):
-        return _text("This reference has expired or the tool is unknown. Ask again in the thread.", error=True)
-    cfg = db.get(CloudAgentConfig, fields.get("a"))
-    member = db.get(WorkspaceMember, (str(cfg.workspace_id), cfg.agent_name)) if cfg else None
-    if cfg is None or member is None or member.status == "removed":
-        return _text("This bot is no longer in the team.", error=True)
-    args = args if isinstance(args, dict) else {}
-    if name in bot_rooms.NAMES:
-        return bot_rooms.call(db, name, cfg, fields, args)
-    if name in bot_approvals.NAMES:
-        return bot_approvals.call(db, name, cfg, fields, args)
-    if name in bot_knowledge.NAMES:
-        # Run from a threadpool route (app/routers/bot_tools.py), so it may own an event loop.
-        import asyncio
-        return asyncio.run(bot_knowledge.call(db, name, cfg, member.owner_email, args))
-    if name in bot_files.NAMES:
-        import asyncio
-        # The answer reaches the bot as text only, so a photo is not sent as an image.
-        return asyncio.run(bot_files.call(db, name, cfg, fields, args, member.owner_email, images=False))
-    return call(db, name, cfg, fields, args)
-

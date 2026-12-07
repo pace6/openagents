@@ -25,7 +25,6 @@ the trash), and changes only records it may act on, as deleting one file on
 the web takes. It never deletes for good: the trash only, no purge.
 """
 
-from app.services.owned_change_recording import record_file_change
 from app.services.bot_paging import Document, InvalidCursor, Page, schemas
 from app.services.event_store import EventStore, ReceiptId, Service
 import base64
@@ -615,48 +614,3 @@ def attachments(db, cfg, owner_email: Optional[str], channel, reader: Optional[s
                     "contentType": record.content_type or "application/octet-stream",
                     "url": f"/v1/files/{record.id}"})
     return out
-
-
-async def call(db, name: str, cfg, fields: dict, args: dict, owner_email: Optional[str] = None,
-               images: bool = True) -> dict:
-    """One of the tools for the bot `cfg` on the wake `fields`, as an MCP tool result.
-
-    `images`: whether the caller can take an MCP image (Pixel Bot's tool returns text only).
-    """
-    from app.services import files_write as fw
-
-    if name == "workspace_read_file":
-        wanted = (_given(args, "file_id") or "").strip()
-        if wanted:
-            match = next(((r, n) for r, n in _files(db, cfg, fields) if r.id == wanted), None)
-            if match is not None:
-                return _opened(match[0], match[1], "attached to the message addressed to you", images, args, cfg)
-        _, may = _access(db, cfg, owner_email)
-        record = _record(db, cfg, may, wanted or None, None if wanted else _given(args, "path"))
-        if record is None:
-            return _text("No file with that file_id or path, attached to the message addressed to you "
-                         "or in Files, that you may read.", error=True)
-        return _opened(record, record.filename, "in Files", images, args, cfg)
-    if name == "workspace_list_files":
-        try:
-            return list_files(db, cfg, owner_email, args)
-        except InvalidCursor as exc:
-            return _text(str(exc), error=True)
-
-    problem = _writer(db, cfg, owner_email)
-    if problem:
-        return _text(problem, error=True)
-    try:
-        if name == "workspace_upload_file":
-            answer, events = await upload(db, cfg, fields, owner_email, args)
-        else:
-            answer, events = manage(db, cfg, owner_email, args)
-    except fw.Refused as r:
-        db.rollback()
-        return _text(f"Refused: {r.message}", error=True)
-    # The web's Files pages hear of it as of a person's change.
-    from app.models import Workspace
-    workspace = db.get(Workspace, str(cfg.workspace_id))
-    for event in events if workspace is not None else []:
-        record_file_change(db, workspace, event, token=workspace.password_hash)
-    return _text(answer)
