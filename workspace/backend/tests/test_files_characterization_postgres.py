@@ -5,14 +5,15 @@ pages and totals hold only what it may read, on PostgreSQL as on SQLite. A
 bot's list reaches through the Grok MCP door, as in test_files_characterization_bots.
 """
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.orm import Session
 
-from app.models import FileRecord
+from app.models import FileRecord, SecurityGroup, SecurityGroupMember
 from app.services.access_model import create_grant
 from tests.characterization_helpers import machine, saved, sign_in  # noqa: F401
 from tests.files_helpers import add_file, event_types, outside_world, store  # noqa: F401
@@ -102,6 +103,109 @@ def test_a_bots_list_reaches_its_own_its_owners_and_the_public_files(client, wor
     seen = listed()
     assert "- Notes/grok.md ·" in seen and "- Reports/q3.md ·" in seen
     assert "Reports/salary.md" not in seen and "Reports/board.md" not in seen
+
+
+@contextmanager
+def after_first(engine, matches, change):
+    """Commit `change` on another connection right after the first statement that `matches` accepts.
+
+    PostgreSQL reads committed rows statement by statement, so whatever the
+    request reads after that statement sees the change. Yields the statements it fired on.
+    """
+    fired = []
+
+    def hook(conn, cursor, statement, parameters, context, executemany):
+        if not fired and matches(statement):
+            fired.append(statement)
+            with engine.begin() as other:
+                other.execute(change)
+
+    event.listen(engine, "after_cursor_execute", hook)
+    try:
+        yield fired
+    finally:
+        event.remove(engine, "after_cursor_execute", hook)
+
+
+def test_a_bots_list_keeps_a_file_its_group_granted_when_it_leaves_the_group_mid_request(
+        client, pg, workspace, db, monkeypatch, store):
+    # Board is someone else's private file; the bot reads it only through its group.
+    ids, ref, key = _setup_files(client, workspace, db, monkeypatch)
+    group = SecurityGroup(workspace_id=workspace["id"], name="Readers", slug="readers", kind="custom")
+    db.add(group)
+    db.flush()
+    db.add(SecurityGroupMember(group_id=group.id, principal_kind="agent", principal_id="grok"))
+    create_grant(db, workspace["id"], resource_kind="file", resource_id=ids["board"], grantee_kind="group",
+                 grantee_id=group.id, rights=["read"], granted_by="someone")
+    db.commit()
+
+    def listed():
+        return _said(_call(client, key, "workspace_list_files", {"reference": ref, "recursive": True}))
+
+    def files_query(statement):
+        return statement.lstrip().upper().startswith("SELECT") and "FROM files" in statement
+
+    leave = text("DELETE FROM security_group_members WHERE principal_kind = 'agent' AND principal_id = 'grok'")
+    with after_first(pg, files_query, leave) as fired:
+        seen = listed()
+    assert fired, "the list ran no query on files"
+    # The bot leaves after the Files query; the exact checks still count the group it was in.
+    assert "- Reports/board.md ·" in seen
+    with Session(pg) as other:
+        assert other.query(SecurityGroupMember).filter_by(group_id=group.id).count() == 0
+    assert "Reports/board.md" not in listed()
+
+
+def test_info_and_download_decide_on_the_record_found_before_the_credential_check(
+        client, pg, db, workspace, store, sign_in, monkeypatch):
+    from app.routers import files as files_router
+
+    mia = sign_in(workspace, "mia") | machine(workspace)
+    ben = sign_in(workspace, "ben") | machine(workspace)
+    fid = add_file(db, workspace, store, "Shared/plan.md", "human:mia@issue.test", "public", data=b"plan")
+    verify = files_router._verify_workspace_access
+
+    def during_the_credential_check(change):
+        def changed_then_verified(*args, **kwargs):
+            with pg.begin() as other:
+                other.execute(text(change), {"id": fid})
+            return verify(*args, **kwargs)
+        monkeypatch.setattr(files_router, "_verify_workspace_access", changed_then_verified)
+
+    def reset():
+        with pg.begin() as other:
+            other.execute(text("UPDATE files SET status = 'active', visibility = 'public' WHERE id = :id"), {"id": fid})
+
+    def committed():
+        with Session(pg) as other:
+            found = other.get(FileRecord, fid)
+            return found.status, found.visibility
+
+    # Made private while Ben's credentials are checked: he still reads the public record found first.
+    during_the_credential_check("UPDATE files SET visibility = 'private' WHERE id = :id")
+    info = client.get(f"/v1/files/{fid}/info", headers=ben)
+    assert (info.status_code, info.json()["data"]["effective_visibility"]) == (200, "public")
+    assert committed() == ("active", "private")
+    reset()
+    download = client.get(f"/v1/files/{fid}", headers=ben)
+    assert (download.status_code, download.content) == (200, b"plan")
+    assert committed() == ("active", "private")
+    reset()
+
+    # Trashed while Mia's credentials are checked: the info of the active record found first.
+    during_the_credential_check("UPDATE files SET status = 'deleted' WHERE id = :id")
+    info = client.get(f"/v1/files/{fid}/info", headers=mia)
+    assert (info.status_code, info.json()["data"]["id"]) == (200, fid)
+    assert committed() == ("deleted", "public")
+    reset()
+
+    # Ben's refusal is decided on the private record found first, though it is made public meanwhile.
+    with pg.begin() as other:
+        other.execute(text("UPDATE files SET visibility = 'private' WHERE id = :id"), {"id": fid})
+    during_the_credential_check("UPDATE files SET visibility = 'public' WHERE id = :id")
+    refused = client.get(f"/v1/files/{fid}", headers=ben)
+    assert (refused.status_code, refused.json()["message"]) == (403, "No access to this file")
+    assert committed() == ("active", "public")
 
 
 @pytest.fixture
