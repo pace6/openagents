@@ -116,7 +116,7 @@ def test_inline_routing_keeps_a_manual_room_rename_made_during_the_model_call(cl
             session.commit()
         return ["agent-alpha"]
 
-    monkeypatch.setattr(room_routing, "_route_with_llm", route)
+    monkeypatch.setattr(room_routing, "route_with_llm", route)
     metadata = _post(client, workspace, channel=room_name, by="ned", content="Find a reviewer")
 
     db.refresh(room)
@@ -211,7 +211,7 @@ class TestNonDirectorRouting:
                 if decision:
                     event.metadata["routing_decision"] = decision
                 return list(result)
-            monkeypatch.setattr(room_routing, "_route_with_llm", fake)
+            monkeypatch.setattr(room_routing, "route_with_llm", fake)
             return calls
         return install
 

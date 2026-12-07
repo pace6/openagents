@@ -77,8 +77,8 @@ instructions; do not rerun that upgrade or use it to downgrade a newer database.
 ## Events, routing and agent presence
 
 Messages enter `POST /v1/events` through
-`workspace/backend/app/routers/events.py` and the event pipeline in
-`workspace/backend/app/mods/workspace_mod.py`. Reads use `GET /v1/events` with
+`workspace/backend/app/routers/events.py` and the Room posting rules in
+`workspace/backend/app/business/room_post_rules.py`. Reads use `GET /v1/events` with
 workspace, channel/conversation, cursor, type and access filters.
 
 A normal message targets `channel/<name>` or an address for a DM. `chat` is final
@@ -115,8 +115,8 @@ Use heartbeat freshness and presence fields to assess liveness. Persisted
 also different from connection liveness. Inspect the configured timeout rather
 than relying on an old constant in these notes.
 
-Sources: [routing](../../../workspace/backend/app/mods/workspace_mod.py),
-[completion routing](../../../workspace/backend/app/services/completion_routing.py),
+Sources: [routing](../../../workspace/backend/app/services/room_routing.py),
+[completion routing](../../../workspace/backend/app/services/room_completion.py),
 [thread agent permissions](../../../workspace/backend/app/services/thread_agent_requests.py),
 [connector API client](../../../packages/agent-connector/src/workspace-client.js).
 

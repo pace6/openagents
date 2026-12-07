@@ -65,7 +65,7 @@ def _rewrite_pg_to_sqlite(conn, cursor, statement, parameters, context, executem
     return statement, parameters
 
 
-def _test_sqlite_engine(path):
+def sqlite_test_engine(path):
     engine = create_engine(URL.create("sqlite", database=str(path)))
     event.listen(engine, "connect", _set_sqlite_pragma)
     event.listen(engine, "before_cursor_execute", _rewrite_pg_to_sqlite, retval=True)
@@ -77,7 +77,7 @@ def sqlite_schema_template(tmp_path_factory, integration_app):
     from app.database import Base
 
     path = tmp_path_factory.mktemp("workspace-schema") / "workspace.sqlite"
-    engine = _test_sqlite_engine(path)
+    engine = sqlite_test_engine(path)
     try:
         # Keep the template in rollback-journal mode so its closed main file
         # contains the whole schema. Only the per-test copies use WAL.
@@ -151,7 +151,7 @@ def setup_database(tmp_path, monkeypatch, integration_app, sqlite_schema_templat
 
     path = tmp_path / "workspace.sqlite"
     copyfile(sqlite_schema_template, path)
-    engine = _test_sqlite_engine(path)
+    engine = sqlite_test_engine(path)
     with engine.connect() as connection:
         assert connection.exec_driver_sql("PRAGMA journal_mode=WAL").scalar_one() == "wal"
 
@@ -172,9 +172,20 @@ def setup_database(tmp_path, monkeypatch, integration_app, sqlite_schema_templat
 @pytest.fixture(autouse=True)
 def drain_workspace_executors(setup_database, monkeypatch):
     """Wait for tracked work and raise any failures, including from follow-ups."""
+    from app.business.network_events import MESSAGE_POSTED, WorkspaceEvents
     from app.read_composition import _effects
     from app.services import hosted_agents, notify, workflow
     from app.services.cloud_agent import _cloud_executor, _followup_executor
+
+    opaque_messages = []
+    record_network_event = WorkspaceEvents.record_network_event
+
+    def check_opaque_event(self, actor, envelope):
+        if envelope.type == MESSAGE_POSTED:
+            opaque_messages.append(envelope.id)
+        return record_network_event(self, actor, envelope)
+
+    monkeypatch.setattr(WorkspaceEvents, "record_network_event", check_opaque_event)
 
     submitted = {}
     lock = Lock()
@@ -257,6 +268,7 @@ def drain_workspace_executors(setup_database, monkeypatch):
 
     yield drain
     drain()
+    assert not opaque_messages, f"Live messages reached the opaque event operation: {opaque_messages}"
 
 
 @pytest.fixture(autouse=True)

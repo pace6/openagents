@@ -514,7 +514,7 @@ def _reference(db, link: Link, reference):
 def thread_text(db, cfg, fields: dict, args: dict) -> str:
     """The thread a wake points at, as the bot reads it (Grok Bot, ChatGPT dots)."""
     from app.business.conversations import DirectHistory, RoomHistory, SnapshotHistory
-    from app.boundary.conversations import conversation_reads
+    from app.boundary.conversations import conversation_reads, file_context_for, knowledge_context_for
     from app.services.bot_paging import Document, Page, batches
     from app.services.bot_rooms import message_line, read_assistant_room
     from app.services.virtual_rooms import is_virtual_target
@@ -533,7 +533,7 @@ def thread_text(db, cfg, fields: dict, args: dict) -> str:
     if reaction:
         introduction.append(f"A reaction to your message:\n{reaction}")
     elif trigger is not None:
-        files = bot_files.files_note(db, cfg, fields)
+        files = file_context_for(db, cfg, fields)
         introduction.append("The message addressed to you:\n" + message_line(trigger) + ("\n\n" + files if files else ""))
     extras = []
     if trigger is not None:
@@ -550,7 +550,7 @@ def thread_text(db, cfg, fields: dict, args: dict) -> str:
     if introduction:
         # What of the team's knowledge base bears on it, so the answer does not
         # hang on the bot choosing to search (app/services/bot_knowledge.py).
-        knowledge = bot_knowledge.context_for(db, cfg.workspace_id, cfg.agent_name,
+        knowledge = knowledge_context_for(db, cfg.workspace_id, cfg.agent_name,
                                               (trigger.payload or {}).get("content", "") if trigger is not None else "")
         if knowledge:
             extras.append(knowledge)
@@ -590,7 +590,7 @@ def pass_back(cfg, fields: dict) -> str:
     return f'bot "{cfg.agent_name}" and {said}'
 
 
-async def post_text(db, cfg, fields: dict, text, files=None, owner: Optional[str] = None) -> dict:
+async def post_text(db, cfg, fields: dict, text, files=None, owner: Optional[str] = None, *, read_attachments) -> dict:
     """Post a bot's answer, with any files from Files, where a wake points (Grok Bot, ChatGPT dots)."""
     from app.services import files_write
     from app.services.cloud_agent import _post_response
@@ -626,7 +626,7 @@ async def post_text(db, cfg, fields: dict, text, files=None, owner: Optional[str
                 if room is None or room.bot != cfg.agent_name:
                     return _tool_text("Room no longer exists.", error=True)
                 reader = f"human:{room.owner}"
-            attached = bot_files.attachments(db, cfg, owner, channel, reader, files)
+            attached = read_attachments(db, cfg, owner, channel, reader, files)
         except files_write.Refused as r:
             return _tool_text(f"Refused: {r.message}", error=True)
     called = bot_post.called_room_bots(db, channel, cfg.agent_name, text) if channel else None

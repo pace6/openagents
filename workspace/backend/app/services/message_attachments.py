@@ -41,12 +41,12 @@ _TEXT_SUFFIXES = (".txt", ".md", ".csv", ".tsv", ".json", ".yaml", ".yml", ".xml
                   ".log", ".py", ".js", ".ts", ".tsx", ".sql", ".sh", ".ini", ".toml")
 
 
-def _is_text(content_type: str, filename: str) -> bool:
+def is_text_file(content_type: str, filename: str) -> bool:
     ct = (content_type or "").split(";")[0].strip().lower()
     return ct.startswith("text/") or ct in _TEXT_TYPES or (filename or "").lower().endswith(_TEXT_SUFFIXES)
 
 
-def _sender(db, workspace_id: str, source: str):
+def resolve_sender(db, workspace_id: str, source: str):
     """The principal who sent the message, for the read check."""
     from app.models import Workspace, WorkspaceMember
     from app.services.access_model import Principal, role_for_email
@@ -93,13 +93,13 @@ def _attached(db, workspace_id: str, event_data: dict) -> list:
 def has_files(db, workspace_id: str, event_data: dict, *, reader_address: str | None = None) -> bool:
     """Whether the message (or the sender's message just before it) has files."""
     try:
-        return bool(_readable(db, workspace_id, event_data, reader_address=reader_address)
+        return bool(readable_attachments(db, workspace_id, event_data, reader_address=reader_address)
                     if reader_address else _attached(db, workspace_id, event_data))
     except Exception:
         return False
 
 
-def _readable(db, workspace_id: str, event_data: dict, *, reader_address: str | None = None) -> list:
+def readable_attachments(db, workspace_id: str, event_data: dict, *, reader_address: str | None = None) -> list:
     """(FileRecord, the name it was sent as) for each attached file the sender may
     read, at most _MAX_FILES. The name is the message's own, without folders."""
     from app.models import FileRecord
@@ -107,8 +107,8 @@ def _readable(db, workspace_id: str, event_data: dict, *, reader_address: str | 
     items = _items(event_data.get("payload")) if reader_address else _attached(db, workspace_id, event_data)
     if not items:
         return []
-    sender = _sender(db, workspace_id, event_data.get("source") or "")
-    reader = _sender(db, workspace_id, reader_address) if reader_address else sender
+    sender = resolve_sender(db, workspace_id, event_data.get("source") or "")
+    reader = resolve_sender(db, workspace_id, reader_address) if reader_address else sender
     if sender is None or reader is None:
         return []
     records = []
@@ -133,13 +133,13 @@ def attachments_note(db, workspace_id: str, event_data: dict, sent=(), *, reader
     """
     try:
         from app.storage import get_file_store
-        records = _readable(db, workspace_id, event_data, reader_address=reader_address)
+        records = readable_attachments(db, workspace_id, event_data, reader_address=reader_address)
         if not records:
             return ""
         store = get_file_store()
         parts, named, budget = [], [], _TOTAL
         for record, name in records:
-            if budget > 0 and _is_text(record.content_type, record.filename):
+            if budget > 0 and is_text_file(record.content_type, record.filename):
                 data = store.read(record.storage_key)
                 if b"\x00" not in data[:4096]:
                     text = data.decode("utf-8", errors="replace")
@@ -171,10 +171,10 @@ def run_files(db, workspace_id: str, event_data: dict, max_bytes: int, max_count
         from app.storage import get_file_store
         store = get_file_store()
         out = {}
-        for record, name in _readable(db, workspace_id, event_data, reader_address=reader_address):
+        for record, name in readable_attachments(db, workspace_id, event_data, reader_address=reader_address):
             if len(out) >= max_count:
                 break
-            if _is_text(record.content_type, record.filename) or record.size > max_bytes:
+            if is_text_file(record.content_type, record.filename) or record.size > max_bytes:
                 continue
             data = store.read(record.storage_key)
             if len(data) > max_bytes:

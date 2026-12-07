@@ -1,5 +1,6 @@
 """Read and record Workspace events and commands sent to agent runtimes."""
 
+import logging
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import ClassVar, Protocol
@@ -7,7 +8,10 @@ from typing import ClassVar, Protocol
 from app.business.conversations import Poll, UnitOfWork
 
 
+logger = logging.getLogger(__name__)
+
 CONTROL_EVENT = "workspace.agent.control"
+MESSAGE_POSTED = "workspace.message.posted"
 
 
 @dataclass(frozen=True)
@@ -71,6 +75,10 @@ class AgentCommand:
     visibility: str
 
 
+class MessagePostingRequired(Exception):
+    """A chat post must use the posting operations."""
+
+
 class CommandSessionRevoked(Exception):
     """The legacy raw event metadata requests a session-revoked response."""
 
@@ -95,6 +103,22 @@ class StopHistory(Protocol):
     def commands_after(self, timestamp: int, limit: int) -> list[dict | None]: ...
 
 
+def agent_work_stopped(history: StopHistory, room: str) -> bool:
+    """Keep a late agent reply from restarting work after a person presses Stop."""
+    try:
+        last_human = history.latest_human_post_at(room) or 0
+        for payload in history.commands_after(last_human, 50):
+            payload = payload or {}
+            if payload.get("action") == "stop":
+                channel = payload.get("channel")
+                if not channel or channel == room:
+                    return True
+        return False
+    except Exception:
+        logger.warning("Stop-state lookup failed", exc_info=True)
+        return False
+
+
 class WorkspaceEventPort(Protocol):
     def poll_network_events(self, query: Poll) -> NetworkEventPage: ...
 
@@ -107,6 +131,8 @@ class WorkspaceEventPort(Protocol):
 
 class RoomAgentWorkPort(Protocol):
     def stop_agent_work(self, command: AgentCommand) -> AgentCommand: ...
+
+    def is_room_stopped(self, room: str) -> bool: ...
 
 
 def _commit_command(work: UnitOfWork, commands: AgentCommands, command: AgentCommand) -> AgentCommand:
@@ -143,6 +169,8 @@ class WorkspaceEvents:
         return _commit_command(self.work, self.commands, command)
 
     def record_network_event(self, actor: str, envelope: OpaqueEventEnvelope) -> NetworkEvent:
+        if envelope.type == MESSAGE_POSTED:
+            raise MessagePostingRequired("Messages must use the posting operations")
         event = NetworkEvent(envelope.id, envelope.network_id, envelope.type, actor, envelope.target,
                              envelope.timestamp, envelope.payload, envelope.metadata, envelope.visibility)
         room = None
@@ -168,9 +196,13 @@ class WorkspaceEvents:
 
 
 class RoomAgentWork:
-    def __init__(self, work: UnitOfWork, commands: AgentCommands):
+    def __init__(self, work: UnitOfWork, commands: AgentCommands, history: StopHistory):
         self.work = work
         self.commands = commands
+        self.history = history
 
     def stop_agent_work(self, command: AgentCommand) -> AgentCommand:
         return _commit_command(self.work, self.commands, command)
+
+    def is_room_stopped(self, room: str) -> bool:
+        return agent_work_stopped(self.history, room)

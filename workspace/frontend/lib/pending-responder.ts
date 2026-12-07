@@ -3,7 +3,7 @@ import type { WorkspaceAgent } from './types';
 
 /**
  * Whether the server will read `content` as addressing one of `agents`: the
- * same rule as _explicit_human_mentions in workspace_mod.py, so a bubble never
+ * same rule as explicit_human_mentions in the backend Room posting rules, so a bubble never
  * waits on a mention the server does not route. Code is not prose, and a
  * handle must stand alone (not inside an email, not followed by `+x` or `_x`).
  */

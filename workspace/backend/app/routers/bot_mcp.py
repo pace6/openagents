@@ -31,6 +31,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
+from app.boundary.bot_resource_access import attachments_for_post
 from app.boundary.bot_tool_dispatch import call_run_tool, protocol_version
 from app.database import get_db
 from app.models import CloudAgentConfig, WorkspaceMember
@@ -135,7 +136,9 @@ async def _handle(db, authorization: Optional[str], message) -> Optional[dict]:
     token, cfg, member, fields = run
     if name == _REPLY["name"]:
         return grok._rpc_result(msg_id, await grok.post_text(
-            db, cfg, fields, args.get("text"), args.get("files"), grok._owner(member.owner_email)))
+            db, cfg, fields, args.get("text"), args.get("files"), grok._owner(member.owner_email),
+            read_attachments=attachments_for_post,
+        ))
     # The same path as /v1/bot-tools: a sync call that runs its own event loop where it needs one.
     return grok._rpc_result(msg_id, await run_in_threadpool(call_run_tool, db, token, name, args))
 

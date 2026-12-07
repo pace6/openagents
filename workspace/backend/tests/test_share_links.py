@@ -224,7 +224,7 @@ def test_guest_routing_precedes_the_charge_and_a_full_quota_never_routes(client,
         observed.append(session.get(ThreadGuest, guest_id).post_window_count)
         return []
 
-    monkeypatch.setattr(room_routing, "_conversation_targets", route)
+    monkeypatch.setattr(room_routing, "conversation_targets", route)
     monkeypatch.setattr(guest_links, "GUEST_POSTS_PER_HOUR", 1)
     first = _post(client, token, guest["session"], "Please review", key="first")
     retry = _post(client, token, guest["session"], "Please review", key="first")

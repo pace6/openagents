@@ -181,3 +181,19 @@ def conversation_reads(session, workspace_id, **scope) -> Iterator[ConversationR
     operations, open_scope = _binding
     with open_scope(session, workspace_id, **scope):
         yield operations
+
+
+def file_context_for(db, cfg, fields: dict) -> str:
+    from app.boundary.bot_resource_access import message_files
+    from app.services.bot_files import files_note
+
+    return files_note(cfg, fields, message_files(db, cfg, fields))
+
+
+def knowledge_context_for(db, workspace_id: str, agent_name: str, message: str) -> str:
+    """Prepare the Knowledge that this bot may see with a message."""
+    from app.boundary.bot_resource_access import wake_knowledge_reader
+    from app.services.bot_knowledge import context_for
+
+    return context_for(db, workspace_id, agent_name, message,
+                       reader_for_wake=lambda: wake_knowledge_reader(db, workspace_id, agent_name))

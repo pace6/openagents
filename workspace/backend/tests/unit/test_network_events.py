@@ -1,10 +1,10 @@
 import pytest
 
 from app.business.network_events import (
-    AgentCommand, CommandSessionRevoked, NetworkEvent, OpaqueEventEnvelope, PersonPresence,
-    PersonPresenceKind, RoomAgentWork, WorkspaceEvents,
+    AgentCommand, CommandSessionRevoked, MESSAGE_POSTED, MessagePostingRequired, NetworkEvent,
+    OpaqueEventEnvelope, PersonPresence, PersonPresenceKind, RoomAgentWork, WorkspaceEvents,
+    agent_work_stopped,
 )
-from app.business.room_post_rules import agent_work_stopped
 
 
 class MemoryWork:
@@ -94,6 +94,18 @@ def test_revoked_metadata_rolls_back_opaque_record_and_request_transaction(ports
     assert work.saved == work.pending == []
 
 
+def test_live_message_cannot_be_recorded_as_an_opaque_event(ports):
+    work, commands = ports
+    events = MemoryRecords(work)
+    operation = WorkspaceEvents(work, events, commands, None)
+    envelope = OpaqueEventEnvelope("event", "team", MESSAGE_POSTED, "channel/demo", 20, {}, {}, "channel")
+
+    with pytest.raises(MessagePostingRequired):
+        operation.record_network_event("human:member", envelope)
+
+    assert work.saved == work.pending == events.activity == []
+
+
 class MemoryStopHistory:
     def __init__(self, last_human, records):
         self.last_human = last_human
@@ -120,7 +132,7 @@ def test_stop_commits_once_with_its_scope_and_leaves_raw_feed_to_the_entry(ports
     work, commands = ports
     stop = AgentCommand("stop", "team", "human:member", "openagents:agent", 20,
                         {"action": "stop", "channel": room}, {}, "direct")
-    operation = RoomAgentWork(work, commands)
+    operation = RoomAgentWork(work, commands, MemoryStopHistory(None, []))
 
     assert operation.stop_agent_work(stop) == stop
     assert work.saved == [stop]

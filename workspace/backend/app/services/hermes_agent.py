@@ -177,8 +177,8 @@ async def invoke_run_agent(db, workspace_id: str, event_data: dict, cloud_config
     # The team's knowledge base, what of it this bot may read and bears on the
     # message (app/services/bot_knowledge.py): Pixel Bot and Hermes call no
     # tools of ours, so it goes with the work.
-    from app.services.bot_knowledge import context_for
-    knowledge = context_for(db, workspace_id, agent_name, content)
+    from app.boundary.conversations import knowledge_context_for
+    knowledge = knowledge_context_for(db, workspace_id, agent_name, content)
     # How this run may open an issue: a reference for this message alone
     # (app/services/bot_issues.py, routers/bot_tools.py). Erawan Builder files none.
     tools = None

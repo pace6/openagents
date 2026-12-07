@@ -7,6 +7,95 @@ from typing import Protocol
 from app.business.conversations import Message, UnitOfWork
 
 
+_TASK_CLASSIFIER_PROMPT = """\
+You are tracking a long-running task on a Kanban board. An agent is working on \
+the task in a thread. From the task and the agent's LATEST message, decide the \
+task's current column.
+
+Task title: {title}
+Task description:
+{description}
+
+Recent thread (oldest → newest):
+{history}
+
+Agent's LATEST message:
+{content}
+
+Choose EXACTLY ONE status:
+- done         → the task is fully complete; the agent delivered the final \
+result and nothing remains to do.
+- need_input   → the agent is blocked and needs a human to decide, clarify, \
+approve, or provide something (credentials, a choice, missing info) before it \
+can continue.
+- in_progress  → the agent is still actively working or reporting intermediate \
+progress.
+
+Be conservative: pick "done" only when the work is clearly finished, and \
+"need_input" only when the agent explicitly needs a human to act. When unsure, \
+pick "in_progress".
+
+Output EXACTLY one line, lowercase, no punctuation or explanation:
+status:done
+status:need_input
+status:in_progress"""
+
+
+def next_column_position(positions: list[int]) -> int:
+    return max(positions) + 1 if positions else 0
+
+
+def progress_prompt(title, description, latest_content, recent) -> str:
+    history_lines = []
+    for evt in reversed(recent):
+        payload = evt.payload or {}
+        if payload.get("message_type", "chat") in ("thinking", "status", "todos", "approval", "artifact"):
+            continue
+        source = evt.source or ""
+        if source.startswith("human:"):
+            label = "human"
+        elif source.startswith("openagents:"):
+            label = source[len("openagents:"):]
+        else:
+            label = source
+        text = (payload.get("content") or "")[:500]
+        history_lines.append(f"[{label}] {text}")
+    history = "\n".join(history_lines) if history_lines else "(no prior messages)"
+
+    return _TASK_CLASSIFIER_PROMPT.format(
+        title=title,
+        description=(description or "(none)")[:1000],
+        history=history,
+        content=(latest_content or "")[:1000],
+    )
+
+
+def status_from_classifier(raw: str) -> str:
+    result = raw.lower()
+    if "need_input" in result:
+        return "need_input"
+    if "done" in result:
+        return "done"
+    return "in_progress"
+
+
+@dataclass(frozen=True)
+class TaskTransition:
+    title: str
+    message: str
+    priority: str
+    reason: str
+
+
+def transition_notification(title: str, assignee: str | None, status: str) -> TaskTransition | None:
+    if status == "need_input":
+        return TaskTransition("Task needs your input", f"“{title}” is blocked and needs your input.", "high", "approval")
+    if status == "done":
+        who = assignee or "an agent"
+        return TaskTransition("Task completed", f"“{title}” was completed by {who}.", "normal", "task_completed")
+    return None
+
+
 @dataclass(frozen=True)
 class TaskProgressState:
     id: str

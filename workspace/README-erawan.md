@@ -554,7 +554,7 @@ A person's `@all` calls the room's people (a mention for each, so their
 icon's number) and wakes every bot in the room that person may call, without
 asking the router; `@everyone` and `@ทุกคน` call the people only
 (`people_notify.has_all_mention`, `has_bots_all_mention`, and
-`workspace_mod._conversation_targets`). Upstream's `@all` was people only. A
+`room_routing.conversation_targets`). Upstream's `@all` was people only. A
 bot's `@all` wakes no bot, and a guest's wakes none either.
 
 Bot chat posts share one notification path, whether they arrive through the
@@ -617,7 +617,7 @@ routing model configured the send decides at once, as before. Pixel Team
 re-reads the room until `routing_deferred` is gone.
 
 Every call to a routing or task-card model runs in a thread
-(`workspace_mod._off_loop`, `asyncio.to_thread`): the model clients are
+(`room_routing.off_loop`, `asyncio.to_thread`): the model clients are
 synchronous, and on the event loop they held up every request of the one
 uvicorn worker for as long as the model took (1 to 11 seconds for Jev).
 

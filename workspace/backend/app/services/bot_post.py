@@ -16,7 +16,7 @@ a bot's report does not set the room's other bots talking. @bots (or @บอท)
 names every other bot in the room and no person (Pixel Team #53).
 
 A post, new or a reply, may carry files from Files (Pixel Team #66;
-bot_files.attachments says which).
+Boundary checks which readers can open the file).
 """
 
 import re
@@ -147,7 +147,7 @@ def _prose(text: str) -> str:
 
 def calls_all_bots(text: str) -> bool:
     """@bots or @บอท in a bot's message: every other bot in the room (Pixel Team #53)."""
-    from app.services.people_notify import has_bots_only_mention
+    from app.business.room_routing import has_bots_only_mention
     return has_bots_only_mention(_prose(text))
 
 
@@ -186,7 +186,7 @@ def called_bots_in(db, workspace_id: str, target: str, bot: str, text: str) -> l
     return called_room_bots(db, channel, bot, text) if channel else []
 
 
-async def call(db, name: str, link, provider: str, args: dict, by_reference) -> dict:
+async def call(db, name: str, link, provider: str, args: dict, by_reference, *, read_attachments) -> dict:
     from app.services import grokbot_agent as grok
     from app.services.cloud_agent import _post_response
 
@@ -230,7 +230,7 @@ async def call(db, name: str, link, provider: str, args: dict, by_reference) -> 
         return _text(f"Already posted in {_label(channel)} with this key; not posted again.")
     from app.services import files_write
     try:
-        attached = bot_files.attachments(db, cfg, link.owner, channel, None, files)
+        attached = read_attachments(db, cfg, link.owner, channel, None, files)
     except files_write.Refused as r:
         return _text(f"Refused: {r.message}", error=True)
 

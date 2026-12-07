@@ -11,6 +11,7 @@ from app.business.direct_messages import NO_RESPONSE
 from app.business.room_completion import CompletionAccess, CompletionQuestion, CompletionUpdate, ReprepareCompletion
 from app.config import config
 from app.infrastructure.postgres.conversations import _message, _scope_state
+from app.infrastructure.postgres.stop_history import PostgresStopHistory
 from app.models import Channel, Workspace
 from app.services import room_completion
 from app.services.event_delivery import event_payload, publish_event_snapshot
@@ -49,7 +50,7 @@ class PostgresRoomCompletion:
             reply, workspace, channel = saved
             message = replace(_message(reply), metadata=dict(reply.metadata_ or {}))
             question = await room_completion.completion_targets(
-                db, workspace, channel, message, access=self.access, prepare=True, committed=True,
+                db, workspace, channel, message, access=self.access, history=PostgresStopHistory(), prepare=True, committed=True,
             )
             return question if isinstance(question, CompletionQuestion) else None
         finally:
@@ -64,7 +65,7 @@ class PostgresRoomCompletion:
         message = replace(_message(reply), metadata=dict(reply.metadata_ or {}))
         assignment_id = str(uuid4())
         targets = await room_completion.completion_targets(
-            db, workspace, channel, message, access=self.access, committed=True,
+            db, workspace, channel, message, access=self.access, history=PostgresStopHistory(), committed=True,
             assignment_id=assignment_id, decision_before_lock=decision,
         )
         if isinstance(targets, ReprepareCompletion):

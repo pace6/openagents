@@ -13,6 +13,7 @@ from sqlalchemy import select
 from app.access import verify_workspace_access
 from app.business.conversations import Message
 from app.business.deferred_routing import DeferredDecision, DeferredRouting, DeferredUpdate
+from app.business.room_routing import routing_choice
 from app.infrastructure.postgres.conversations import _message, _scope_state
 from app.models import Channel, Workspace
 from app.services import room_routing
@@ -53,11 +54,11 @@ class PostgresDeferredRouting:
         metadata.pop(PENDING, None)
         event = replace(message, payload=deepcopy(message.payload or {}), metadata=metadata)
         candidates = list(request.candidates)
-        targets = tuple(name for name in await room_routing._route_with_llm(
+        targets = tuple(name for name in await room_routing.route_with_llm(
             channel, event, db, workspace, allow_human_stop=True, allowed_agents=candidates,
         ) if name in candidates)
         if not targets and metadata.get("routing_decision") != "stop":
-            room_routing._routing_choice(event, candidates)
+            routing_choice(event, candidates)
             metadata["routing_decision"] = "ask"
         return DeferredDecision(targets, metadata)
 

@@ -108,7 +108,7 @@ class TestSendEvent:
 
         assert resp.status_code == 200
         data = resp.json()["data"]
-        # workspace_mod should add target_agents with the channel master
+        # A post that selects the room master records that agent as its target.
         assert "target_agents" in data["metadata"]
         assert "agent-alpha" in data["metadata"]["target_agents"]
 

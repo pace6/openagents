@@ -12,7 +12,9 @@ from app.infrastructure.postgres.conversations import _scope_state, open_read_sc
 from app.infrastructure.postgres.network_events import stage_agent_command
 from app.infrastructure.postgres.room_messages import PostgresRoomPosting
 from app.models import EventRecord, Workspace
-from app.services.room_stop_history import is_room_stopped
+from app.business.network_events import agent_work_stopped
+from app.infrastructure.postgres.stop_history import PostgresStopHistory
+from app.services.event_store import EventStore, Service
 
 
 CONTROL = "workspace.agent.control"
@@ -234,7 +236,8 @@ def test_stop_uses_a_strictly_newer_room_or_workspace_command(
     ])
     db.commit()
 
-    assert is_room_stopped(db, SimpleNamespace(id=workspace["id"]), SimpleNamespace(name="room")) is stopped
+    history = PostgresStopHistory(EventStore(db, workspace["id"], Service()))
+    assert agent_work_stopped(history, "room") is stopped
 
 
 def test_room_routing_reads_stop_history_from_its_current_store(

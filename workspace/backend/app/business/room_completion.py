@@ -9,6 +9,30 @@ from app.business.conversations import AsyncEffect, Delivery, Message, UnitOfWor
 from app.business.rooms import Room, RoomAgent
 
 
+def bounded(value, limit=12000):
+    text = str(value or '')
+    if len(text) <= limit:
+        return text
+    # Handoffs/findings commonly occur at the end of a long result.
+    return text[:limit // 2] + '\n[...middle omitted...]\n' + text[-limit // 2:]
+
+
+def can_advance_completion(payload, metadata, response_mode):
+    # Only final, correlated chat replies can start a continuation.
+    return ((payload or {}).get('message_type', 'chat') == 'chat'
+            and metadata.get('status_kind') == 'completed' and bool(metadata.get('in_reply_to'))
+            and response_mode != 'passive')
+
+
+def normalize_completion_decision(decision, eligible_agents):
+    action = decision.get('action')
+    task = bounded(decision.get('task'), 2000)
+    selected = decision.get('agent')
+    if action == 'next' and (selected not in eligible_agents or not task.strip()):
+        action = 'ask'
+    return action, bounded(decision.get('reason'), 500), selected, task
+
+
 @dataclass(frozen=True)
 class CompletionQuestion:
     root_id: str

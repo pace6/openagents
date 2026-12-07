@@ -16,6 +16,7 @@ from redis.exceptions import ConnectionError as RedisConnectionError
 from sqlalchemy import select
 
 from app.boundary.bot_change_tools import call_file_tool
+from app.boundary.bot_resource_access import attachments_for_post
 from app.boundary.bot_tool_dispatch import call_context_tool
 from app.config import config
 from app.firebase_auth import mint_workspace_session
@@ -314,6 +315,7 @@ def test_each_provider_can_read_and_finish_without_duplicate(scene, client, db, 
             assert "Edited note" in read["content"][0]["text"]
             posted = asyncio.run(grokbot_agent.post_text(
                 db, cfg, fields, text if expect_reply else text + "\n", owner="owner@demo.test",
+                read_attachments=attachments_for_post,
             ))
             assert not posted["isError"], posted
             if not expect_reply:
@@ -336,7 +338,8 @@ def test_pixel_bot_mcp_reply_excludes_a_second_final_answer(scene, client, db):
     note = _assignment(scene)
     cfg = SimpleNamespace(workspace_id=scene.wid, agent_name="pixa")
     fields = {"c": note["target"], "e": note["id"], "s": note["source"]}
-    tool_reply = asyncio.run(grokbot_agent.post_text(db, cfg, fields, "Answer from the tool", owner="owner@demo.test"))
+    tool_reply = asyncio.run(grokbot_agent.post_text(db, cfg, fields, "Answer from the tool", owner="owner@demo.test",
+                                                     read_attachments=attachments_for_post))
     assert not tool_reply["isError"], tool_reply
     asyncio.run(hermes_agent.deliver_answer(db, scene.wid, note, cfg, 0,
                                            SimpleNamespace(run_mcp=True), "Duplicate final", []))

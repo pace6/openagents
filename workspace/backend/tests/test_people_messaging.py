@@ -575,7 +575,7 @@ def test_all_notifies_only_joined_people_without_waking_agents(client, workspace
     ('@ทุกคน', True), ('@ทุกคนช่วยดูหน่อย', True), ('ทุกคน', False),
 ])
 def test_all_token_boundaries(content, expected):
-    from app.services.people_notify import has_all_mention
+    from app.business.room_routing import has_all_mention
     assert has_all_mention(content) is expected
 
 
@@ -594,7 +594,7 @@ def test_all_from_a_person_wakes_every_bot_in_the_room_and_everyone_only_people(
     ('@บอท', True), ('@บอททุกตัวช่วยตาม', True), ('บอท', False),
 ])
 def test_bots_token_boundaries(content, expected):
-    from app.services.people_notify import has_all_mention, has_bots_only_mention
+    from app.business.room_routing import has_all_mention, has_bots_only_mention
     assert has_bots_only_mention(content) is expected
     assert not has_all_mention(content)
 
@@ -612,7 +612,7 @@ def test_bots_from_a_person_wakes_every_bot_in_the_room_and_tells_no_person(clie
 
 
 def test_a_bots_all_wakes_no_bot(client, workspace, people, db, pushes):
-    from app.services.people_notify import has_bots_all_mention
+    from app.business.room_routing import has_bots_all_mention
     assert has_bots_all_mention('@all') and not has_bots_all_mention('@ทุกคน') and not has_bots_all_mention('@everyone')
     _thread(client, workspace, name='bot-all', by='adam', visibility='workspace')
 

@@ -1,13 +1,18 @@
 """Synthetic provider probe: in-memory database, no real agent or user data."""
 import asyncio
 from datetime import datetime, timezone
-from tests.conftest import engine, TestingSessionLocal
-from app.database import Base
+from sqlalchemy.orm import Session
+
+from app.database import Base, install_sqlite_compat
 from app.models import Workspace, WorkspaceMember, Channel, ChannelMember
-from app.mods.workspace_mod import _route_with_llm
+from app.services.room_routing import route_with_llm
 from openagents.core.onm_events import Event
+from tests.conftest import sqlite_test_engine
+
+install_sqlite_compat()
+engine = sqlite_test_engine(":memory:")
 Base.metadata.create_all(engine)
-with TestingSessionLocal() as db:
+with Session(engine, autoflush=False) as db:
     ws = Workspace(name='Upgrade routing probe', creator_email='owner@example.test')
     db.add(ws); db.flush()
     ch = Channel(workspace_id=ws.id, name='probe', visibility='public', owner_email=ws.creator_email)
@@ -21,6 +26,6 @@ with TestingSessionLocal() as db:
              ('human-chat', 'Thanks Alex, see you at lunch!', [])]
     for name, content, expected in cases:
         event = Event(type='workspace.message.posted', source='human:owner@example.test', target='channel/probe', payload={'content':content,'sender_email':ws.creator_email})
-        targets = asyncio.run(_route_with_llm(ch,event,db,ws,allow_human_stop=True))
+        targets = asyncio.run(route_with_llm(ch,event,db,ws,allow_human_stop=True))
         assert targets == expected, f'{name}: unexpected routing {targets}'
         print(name + ': passed', flush=True)

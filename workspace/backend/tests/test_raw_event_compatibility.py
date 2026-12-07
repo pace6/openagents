@@ -109,6 +109,25 @@ def test_raw_legacy_broadcast_reaches_both_inboxes(client, workspace):
         assert page['next_cursor'] == saved['id']
 
 
+def test_raw_room_message_bypasses_the_opaque_event_port(client, db, workspace, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    reject_opaque = Mock(side_effect=AssertionError("a room message reached the opaque event port"))
+    monkeypatch.setattr("app.boundary.network_events._workspace_events",
+                        SimpleNamespace(record_network_event=reject_opaque))
+    body = {"type": "workspace.message.posted", "source": "human:sender",
+            "target": f"channel/{workspace['channel']['name']}", "payload": {"content": "Hello room"}}
+
+    response = post(client, workspace, body)
+
+    assert response.status_code == 200
+    identifier = response.json()["data"]["id"]
+    saved = db.scalars(select(EventRecord).where(EventRecord.id == identifier)).one()
+    assert (saved.type, saved.target, saved.payload["content"]) == (body["type"], body["target"], "Hello room")
+    reject_opaque.assert_not_called()
+
+
 def test_discover_keeps_the_advertised_mod_names(client, workspace):
     response = client.get('/v1/discover', params={'network': workspace['id']}, headers={
         'X-Workspace-Token': workspace['token'],

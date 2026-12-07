@@ -26,9 +26,7 @@ the web takes. It never deletes for good: the trash only, no purge.
 """
 
 from app.services.bot_paging import Document, InvalidCursor, Page, schemas
-from app.services.bot_resource_access import bot_file_access
 from app.services.bot_tool_io import string_arg, text_result
-from app.services.event_store import EventStore, ReceiptId, Service
 import base64
 import binascii
 import io
@@ -151,24 +149,8 @@ _IMAGE_BYTES = 4 * 1024 * 1024  # a photo that cannot be made smaller than this 
 # The waking message's files
 # ---------------------------------------------------------------------------
 
-def _trigger(db, workspace_id, fields: dict) -> Optional[dict]:
-    """The wake's message as the attachment helpers read an event."""
-    row = EventStore(db, workspace_id, Service()).get_events(ReceiptId(fields["e"])).get(fields["e"]) if fields.get("e") else None
-    if row is None:
-        return None
-    return {"id": row.id, "source": row.source, "target": row.target, "payload": row.payload or {},
-            "timestamp": row.timestamp}
-
-
-def message_files(db, cfg, fields: dict) -> list:
-    from app.services.message_attachments import _readable
-    event = _trigger(db, cfg.workspace_id, fields)
-    return _readable(db, cfg.workspace_id, event) if event else []
-
-
-def files_note(db, cfg, fields: dict) -> str:
+def files_note(cfg, fields: dict, files: list) -> str:
     """The lines workspace_read_thread ends with when the message has files; "" when none."""
-    files = message_files(db, cfg, fields)
     if not files:
         return ""
     from app.services.grokbot_agent import pass_back
@@ -200,7 +182,7 @@ def _image(data: bytes, mime: str) -> Optional[tuple]:
 
 def open_file(record, filename: str, where: str, images: bool, args: dict, cfg) -> dict:
     """The file as an MCP tool result: a photo as an image, a text file as text."""
-    from app.services.message_attachments import _is_text
+    from app.services.message_attachments import is_text_file
     from app.storage import get_file_store
 
     try:
@@ -219,7 +201,7 @@ def open_file(record, filename: str, where: str, images: bool, args: dict, cfg) 
             {"type": "text", "text": f"{filename}, {where} (file_id {record.id}). Image complete."},
             {"type": "image", "data": base64.b64encode(image[0]).decode("ascii"), "mimeType": image[1]},
         ], "isError": False}
-    if _is_text(record.content_type, record.filename) and b"\x00" not in data[:4096]:
+    if is_text_file(record.content_type, record.filename) and b"\x00" not in data[:4096]:
         text = data.decode("utf-8", errors="replace")
         return text_result(page.render([Document(text)] if not page.offset else [],
                                  header=f"--- {filename} ({record.content_type}, file_id {record.id}) ---",
@@ -518,86 +500,3 @@ def manage(db, cfg, args: dict, *, may) -> tuple:
     count, event = fw.rename_folder(db, wid, folder, new, source=source, may_act=may_act)
     db.commit()
     return f"Moved the folder {folder} to {new} ({count} files and folders with it).", [event]
-
-
-# ---------------------------------------------------------------------------
-# Files a bot posts with its message
-# ---------------------------------------------------------------------------
-
-def _unseen(db, cfg, channel, reader: Optional[str], record) -> Optional[str]:
-    """Why some who read the post could not open the file, or None.
-
-    The web attaches only a file it uploads at that moment into the room,
-    which therefore has the room's own readers; it has no rule for an older
-    file seen by fewer people, so such a file is refused rather than shown to
-    some readers as a broken attachment. `channel` is the room, or None for a
-    direct message, whose one reader is `reader` (the source it answers).
-    """
-    from app.models import Workspace
-    from app.services.access_model import (
-        Principal, can_read_file, channel_participant_emails, file_metadata_many, resource_for_channel,
-        role_for_email,
-    )
-    from app.services.message_attachments import _sender
-    wid = str(cfg.workspace_id)
-    name = record.filename.rsplit("/", 1)[-1]
-    bot = Principal("agent", agent_name=cfg.agent_name, workspace_id=wid)
-    if file_metadata_many(db, wid, bot, [record])[record.id]["effective_visibility"] == "public":
-        return None
-    if channel is None:
-        person = _sender(db, wid, reader or "")
-        if person is not None and can_read_file(db, wid, person, record):
-            return None
-        return f"{name} is not shared with the person you answer, so they could not open it."
-    if resource_for_channel(channel).visibility == "public":
-        return (f"{name} is not public, and everyone in the team reads this room. Save it into this room "
-                "(workspace_upload_file in this room, visibility left out) or as public, and attach that.")
-    workspace = db.get(Workspace, wid)
-    emails = set(channel_participant_emails(db, channel)) | ({channel.owner_email.strip().lower()}
-                                                             if (channel.owner_email or "").strip() else set())
-    unseen = [e for e in emails
-              if not can_read_file(db, wid, Principal("human", email=e, role=role_for_email(db, workspace, e),
-                                                      workspace_id=wid), record)]
-    if not unseen:
-        return None
-    return (f"{name} is seen by fewer people than this room: {len(unseen)} of its people could not open it. "
-            "Save it into this room (workspace_upload_file in this room, visibility left out) and attach that.")
-
-
-def attachments(db, cfg, owner_email: Optional[str], channel, reader: Optional[str], wanted) -> list:
-    """The `files` of a post, as a person's message carries them (the web's
-    use-chat-send.ts: fileId, filename, contentType, url), or files_write.Refused.
-
-    Each is found in Files by file_id or path with the bot's rights, as
-    workspace_read_file finds it: one it may not read is answered as one that
-    is not there. The web's size limit holds, and every reader of the post
-    (`channel` and `reader` as for _unseen) must be able to open it.
-    """
-    from app.config import config
-    from app.services import files_write as fw
-
-    if wanted is None:
-        return []
-    if not isinstance(wanted, list) or not all(isinstance(w, str) and w.strip() for w in wanted):
-        raise fw.Refused(400, "files is a list of file_ids or paths in Files.")
-    _, may = bot_file_access(db, cfg, owner_email)
-    out = []
-    for given in (w.strip() for w in wanted):
-        record = find_file(db, cfg, given, None)
-        if record is None or not may(record, "read"):
-            record = find_file(db, cfg, None, given)
-            if record is None or not may(record, "read"):
-                record = None
-        if record is None:
-            raise fw.Refused(404, f'No file "{given}" in Files that you may read.')
-        if any(a["fileId"] == record.id for a in out):
-            continue
-        if (record.size or 0) > config.MAX_FILE_SIZE:
-            raise fw.Refused(400, f"{record.filename}: {fw.too_large_message()}")
-        problem = _unseen(db, cfg, channel, reader, record)
-        if problem:
-            raise fw.Refused(403, problem)
-        out.append({"fileId": record.id, "filename": record.filename,
-                    "contentType": record.content_type or "application/octet-stream",
-                    "url": f"/v1/files/{record.id}"})
-    return out

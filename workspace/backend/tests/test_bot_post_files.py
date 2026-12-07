@@ -66,7 +66,7 @@ def test_a_bot_posts_its_own_photo_with_its_reply_as_a_person_attaches_one(clien
                         "url": f"/v1/files/{photo.id}"}
     # A bot this message wakes is given the file as for a person's message.
     event = {"source": msg.source, "target": msg.target, "payload": msg.payload, "timestamp": msg.timestamp}
-    assert [r.id for r, _ in message_attachments._readable(db, workspace["id"], event)] == [photo.id]
+    assert [r.id for r, _ in message_attachments.readable_attachments(db, workspace["id"], event)] == [photo.id]
 
 
 def test_a_bot_attaches_a_file_its_owner_may_read_by_path_or_id(client, workspace, db, monkeypatch):

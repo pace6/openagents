@@ -53,7 +53,7 @@ def trigger_for(db, workspace_id: str, message, email: str, emoji: str):
     from app.models import CloudAgentConfig, WorkspaceMember
     from app.services.access_model import can_use_agent
     from app.services.cloud_agent import speaker_label
-    from app.services.message_attachments import _sender
+    from app.services.message_attachments import resolve_sender
 
     source = message.source or ""
     if not source.startswith("openagents:") or message.type != "workspace.message.posted":
@@ -69,7 +69,7 @@ def trigger_for(db, workspace_id: str, message, email: str, emoji: str):
     if cfg is None or member is None:
         return None
     person = f"human:{email}"
-    principal = _sender(db, wid, person)
+    principal = resolve_sender(db, wid, person)
     if principal is None or not can_use_agent(db, wid, principal, member):
         return None
     who = speaker_label(person, {})

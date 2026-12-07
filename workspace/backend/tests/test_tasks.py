@@ -327,7 +327,7 @@ class TestProgressHook:
                 classifications.append((task_id, [row.payload["content"] for row in staged]))
             return "done"
 
-        monkeypatch.setattr(kanban_progress, "_classify_task_prompt", classify)
+        monkeypatch.setattr(kanban_progress, "classify_task_prompt", classify)
         db.commit()
         metadata = {"status_kind": "completed", "in_reply_to": "the-task"} if correlated else {}
         response = client.post("/v1/events", json={

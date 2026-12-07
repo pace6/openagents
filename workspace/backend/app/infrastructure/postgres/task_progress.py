@@ -17,7 +17,7 @@ def read_task_progress(db, workspace, room_name):
     if task is None:
         return None
     return TaskProgressState(task.id, task.status, task.assignee,
-                             kanban_progress._task_has_pending_approval(db, workspace, task))
+                             kanban_progress.task_has_pending_approval(db, workspace, task))
 
 
 class PostgresTaskProgress:
@@ -33,7 +33,7 @@ class PostgresTaskProgress:
     def prompt(self, message, task):
         store = _scope_state.get().store
         db = store.db
-        return kanban_progress._task_progress_prompt(db.get(KanbanTask, task.id),
+        return kanban_progress.task_progress_prompt(db.get(KanbanTask, task.id),
             (message.payload or {}).get("content", ""), db, db.get(Workspace, store.workspace_id), exclude_id=message.id)
 
     def end_read(self):
@@ -49,10 +49,10 @@ class PostgresTaskProgress:
             return
         workspace = db.get(Workspace, store.workspace_id)
         row.status = status
-        row.position = kanban_progress._next_task_position(db, workspace, status)
+        row.position = kanban_progress.next_task_position(db, workspace, status)
         self.work.write()
         if notify:
-            kanban_progress._notify_task_transition(row, status, db, workspace, after_commit=after_commit)
+            kanban_progress.notify_task_transition(row, status, db, workspace, after_commit=after_commit)
 
     async def classify(self, prompt, task_id):
-        return await asyncio.to_thread(kanban_progress._classify_task_prompt, prompt, task_id)
+        return await asyncio.to_thread(kanban_progress.classify_task_prompt, prompt, task_id)

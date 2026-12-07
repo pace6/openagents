@@ -340,7 +340,7 @@ class TestKanban:
         self, client, workspace, db, people, monkeypatch, drain_workspace_executors,
     ):
         from app.services import kanban_progress as wm
-        monkeypatch.setattr(wm, "_classify_task_prompt", lambda *a, **k: "in_progress")
+        monkeypatch.setattr(wm, "classify_task_prompt", lambda *a, **k: "in_progress")
         task = client.post("/v1/tasks", json={"network": workspace["id"], "title": "Email customers"},
                            headers=_tok(workspace)).json()["data"]
         client.post(f"/v1/tasks/{task['id']}/assign",

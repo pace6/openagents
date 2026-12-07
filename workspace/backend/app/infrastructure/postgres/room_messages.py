@@ -13,20 +13,21 @@ from app.event_context import EventContext
 
 from app.business.conversations import AsyncEffect, Message
 from app.business.direct_messages import NO_RESPONSE, is_failure_report
+from app.business.network_events import agent_work_stopped
 from app.business.room_messages import RoomFollowUps, RoomNotice, RoomWriteState
 from app.business.room_post_rules import (
-    ActiveRoomWorkflow, PostingRoom, RoomAgent, RoomPostingIdentity, agent_work_stopped,
+    ActiveRoomWorkflow, PostingRoom, RoomAgent, RoomPostingIdentity,
 )
-from app.business.room_routing import extract_mentions
+from app.business.room_routing import addresses_people_only, extract_mentions
 from app.config import config
 from app.infrastructure.postgres.conversations import _scope_state, open_read_scope
 from app.infrastructure.postgres.task_progress import read_task_progress
 from app.models import AgentService, Channel, ChannelMember, KanbanTask, User, Workspace, WorkspaceMember
 from app.services import room_routing as routing, router_model
-from app.services.kanban_progress import _next_task_position
+from app.services.kanban_progress import next_task_position
 from app.services.room_membership import join_channel_as_human
 from app.services.room_notices import blocked_notice_text, stage_system_notice
-from app.services.room_stop_history import PostgresStopHistory
+from app.infrastructure.postgres.stop_history import PostgresStopHistory
 from app.services.workspace_people import upsert_human_collaborator
 from app.services.access_model import can_use_service, resolve_principal
 from app.services.agent_sessions import validate_session
@@ -200,7 +201,7 @@ class PostgresRoomPosting:
 
     def online(self, room):
         db, workspace = _database()
-        return routing._online_participant_names(db, workspace, room)
+        return routing.online_participant_names(db, workspace, room)
 
     def stopped(self, room):
         return agent_work_stopped(PostgresStopHistory(_scope_state.get().store), room.name)
@@ -209,7 +210,7 @@ class PostgresRoomPosting:
         from app.services.review_handoff import reviewer_targets
 
         db, workspace = _database()
-        if routing._human_request_has_assignee(db, workspace, room):
+        if routing.human_request_has_assignee(db, workspace, room):
             return reviewer_targets(db, workspace, _room_row(room.name), message)
 
     def completion_enabled(self):
@@ -219,22 +220,22 @@ class PostgresRoomPosting:
         return bool(config.ROUTER_LLM_ENABLED and router_model.get_router_api_key())
 
     def addresses_people(self, message):
-        return routing._addresses_people_only(message)
+        return addresses_people_only(message)
 
     async def director_targets(self, message, room, candidates, identity):
         db, workspace = _database()
-        return await routing._non_director_targets(message, room, db, workspace, candidates,
+        return await routing.non_director_targets(message, room, db, workspace, candidates,
                                                    projected_person=_prospective_person(message, identity))
 
     async def conversation_targets(self, message, room, candidates, identity, notices):
         db, workspace = _database()
-        return await routing._conversation_targets(message, room, db, workspace, candidates, defer=identity.defer_routing,
+        return await routing.conversation_targets(message, room, db, workspace, candidates, defer=identity.defer_routing,
             projected_person=_prospective_person(message, identity),
             on_blocked=lambda name: notices.append(self.blocked_notice(room, name)))
 
     async def legacy_targets(self, message, room, identity, *, workflow):
         db, workspace = _database()
-        return await routing._route_with_llm(room, message, db, workspace,
+        return await routing.route_with_llm(room, message, db, workspace,
                          workflow_instruction=room.orchestration_instruction if workflow else None,
                          projected_person=_prospective_person(message, identity))
 
@@ -275,7 +276,7 @@ class PostgresRoomPosting:
         db, workspace = _database()
         row = db.get(KanbanTask, task.id)
         row.status = "in_progress"
-        row.position = _next_task_position(db, workspace, "in_progress")
+        row.position = next_task_position(db, workspace, "in_progress")
 
     def approval_facts(self, message, targets):
         from app.services.service_requests import room_approval_facts

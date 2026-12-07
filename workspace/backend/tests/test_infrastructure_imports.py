@@ -1,5 +1,6 @@
 import ast
 import re
+import subprocess
 import sys
 from collections import defaultdict, deque
 from dis import get_instructions
@@ -282,18 +283,48 @@ def test_direct_boundary_imports_are_listed():
     assert_listed(direct_boundary_imports(), {**LEGACY_EDGES, **STANDING_EDGES})
 
 
+REMOVED_WORKSPACE_PIPELINE = re.compile(
+    r"\b(?:pipeline_factory|AuthMod|WorkspaceMod|PersistenceMod|_emit_event_blocking|_route_with_llm)\b"
+    r"|\bapp\.mods\b|\bfrom\s+app\s+import\s+mods\b|\bapp[/\\]mods[/\\]"
+)
+LEGACY_EMITTER = re.compile(r"\b_emit_event\b")
+PIPELINE_COMPONENT = re.compile(
+    r"\b(?:onm_pipeline|PipelineContext|Pipeline|GuardMod|TransformMod|ObserveMod)\b",
+)
+SOURCE_SUFFIXES = {".py", ".pyw", ".sh", ".bash", ".zsh", ".ps1", ".psm1", ".cmd", ".bat",
+                   ".js", ".mjs", ".cjs", ".ts", ".tsx", ".yml", ".yaml", ".fsx"}
+
+
+def pipeline_references(root, paths):
+    for path in paths:
+        relative = path.as_posix()
+        if (path.suffix not in SOURCE_SUFFIXES and path.name not in {"Dockerfile", "Makefile"}
+                or relative == "workspace/backend/tests/test_infrastructure_imports.py" or not (root / path).is_file()):
+            continue
+        for number, line in enumerate((root / path).read_text(encoding="utf-8-sig").splitlines(), 1):
+            if (REMOVED_WORKSPACE_PIPELINE.search(line)
+                    or (not relative.startswith("sdk/") and LEGACY_EMITTER.search(line))
+                    or (relative.startswith("workspace/backend/app/") and PIPELINE_COMPONENT.search(line))):
+                yield f"{relative}:{number}"
+
+
 def test_workspace_production_has_no_event_pipeline():
-    obsolete = re.compile(
-        r"\b(?:pipeline_factory|onm_pipeline|PipelineContext|Pipeline|AuthMod|WorkspaceMod|PersistenceMod|"
-        r"GuardMod|TransformMod|ObserveMod|_emit_event|_emit_event_blocking)\b|\bapp\.mods\b"
-    )
-    references = [
-        f"{path.relative_to(BACKEND)}:{line}"
-        for _, path in sources_in()
-        for line, text in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
-        if obsolete.search(text)
-    ]
+    root = BACKEND.parents[1]
+    files = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+                           cwd=root, check=True, capture_output=True).stdout.decode().split("\0")
+    references = list(pipeline_references(root, map(Path, filter(None, files))))
     assert not references, "Workspace event pipeline references: " + ", ".join(references)
+
+
+def test_pipeline_scan_catches_a_retired_import_in_an_operations_script(tmp_path):
+    script = Path("workspace/operations/digitalocean/probe_router.py")
+    sdk = Path("sdk/src/openagents/sdk/onm_pipeline.py")
+    for path in (script, sdk):
+        (tmp_path / path).parent.mkdir(parents=True)
+    (tmp_path / script).write_text("def probe():\n    from app.mods.workspace_mod import _route_with_llm\n",
+                                   encoding="utf-8")
+    (tmp_path / sdk).write_text("from openagents.sdk.onm_mods import PipelineContext\n", encoding="utf-8")
+    assert list(pipeline_references(tmp_path, [script, sdk])) == [f"{script.as_posix()}:2"]
 
 
 def test_direct_scan_checks_a_service_callback_with_a_local_boundary_import(tmp_path, monkeypatch):

@@ -32,7 +32,6 @@ from sqlalchemy import case, or_, select
 
 from app.models import KnowledgeBody, KnowledgeEntry, Workspace
 from app.services import knowledge_body, knowledge_write
-from app.services.bot_resource_access import bot_resource_access
 from app.services.bot_paging import Document, Page, batches, schemas
 from app.services.event_store import substring_pattern
 
@@ -139,12 +138,6 @@ _SCANNED = 200
 _PREVIEW = 160
 
 
-def _reader(db, workspace_id: str, agent_name: str, owner_email: Optional[str]):
-    """A check `entry -> may this bot read it`, with the narrowing above."""
-    _, may = bot_resource_access(db, workspace_id, agent_name, owner_email)
-    return lambda entry: may(entry, "read")
-
-
 def _find(db, workspace_id: str, entry_id) -> Optional[KnowledgeEntry]:
     """The active entry an id, a slug or an @knowledge:<slug> names."""
     if not isinstance(entry_id, str) or not entry_id.strip():
@@ -156,9 +149,7 @@ def _find(db, workspace_id: str, entry_id) -> Optional[KnowledgeEntry]:
     ).limit(1)).scalars().first()
 
 
-def search(db, workspace_id: str, agent_name: str, owner_email: Optional[str], query, *, args=None, may_read=None) -> str:
-    if may_read is None:
-        may_read = _reader(db, workspace_id, agent_name, owner_email)
+def search(db, workspace_id: str, agent_name: str, owner_email: Optional[str], query, *, may_read, args=None) -> str:
     words = (query if isinstance(query, str) else "").strip()
     page = Page.open(args or {}, "knowledge-search", workspace_id, agent_name, owner_email, words)
     base = select(KnowledgeEntry).where(KnowledgeEntry.workspace_id == str(workspace_id), KnowledgeEntry.status == "active")
@@ -192,13 +183,11 @@ def search(db, workspace_id: str, agent_name: str, owner_email: Optional[str], q
     return page.render(items(), remaining="knowledge entries", empty=empty)
 
 
-def read(db, workspace_id: str, agent_name: str, owner_email: Optional[str], entry_id, *, args=None, may_read=None) -> Optional[str]:
+def read(db, workspace_id: str, agent_name: str, owner_email: Optional[str], entry_id, *, may_read, args=None) -> Optional[str]:
     """The entry as text, or None when it is not there or not the bot's to read."""
     e = _find(db, workspace_id, entry_id)
     if e is None:
         return None
-    if may_read is None:
-        may_read = _reader(db, workspace_id, agent_name, owner_email)
     if not may_read(e):
         return None
     page = Page.open(args or {}, "knowledge", workspace_id, agent_name, owner_email, e.id, e.updated_at)
@@ -306,21 +295,13 @@ def _shingles(text: str, n: int = 4) -> set:
     return {flat[i:i + n] for i in range(max(0, len(flat) - n + 1))}
 
 
-def _owner_of(db, workspace_id: str, agent_name: str) -> Optional[str]:
-    from app.models import WorkspaceMember
-    m = db.execute(select(WorkspaceMember).where(
-        WorkspaceMember.workspace_id == str(workspace_id), WorkspaceMember.agent_name == agent_name,
-    )).scalar_one_or_none()
-    return (m.owner_email or "").strip().lower() or None if m else None
-
-
-def context_for(db, workspace_id: str, agent_name: str, message: str) -> str:
+def context_for(db, workspace_id: str, agent_name: str, message: str, *, reader_for_wake) -> str:
     """What of the team's knowledge base goes with a message to this bot: all
     of it when it is small, else the entries closest to the message (by
     shared four-letter runs, which works for Thai as for English) and the
     titles of the rest. Only what the bot may read; "" when there is none."""
     try:
-        may_read = _reader(db, workspace_id, agent_name, _owner_of(db, workspace_id, agent_name))
+        may_read = reader_for_wake()
         rows = db.execute(select(KnowledgeEntry).where(
             KnowledgeEntry.workspace_id == str(workspace_id), KnowledgeEntry.status == "active",
         ).order_by(KnowledgeEntry.updated_at.desc()).limit(_SCANNED)).scalars().all()

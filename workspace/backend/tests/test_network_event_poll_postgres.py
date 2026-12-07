@@ -6,8 +6,8 @@ from sqlalchemy.orm import Session
 
 from app.boundary.network_events import poll_network_events
 from app.business.conversations import Poll
-from app.business.room_post_rules import agent_work_stopped
-from app.services.room_stop_history import PostgresStopHistory
+from app.business.network_events import agent_work_stopped
+from app.infrastructure.postgres.stop_history import PostgresStopHistory
 from app.models import EventRecord, Workspace
 from app.services.access_model import Principal
 from app.services.event_store import EventStore, PollMatch, PollScope, PollWindow, Service, Viewer

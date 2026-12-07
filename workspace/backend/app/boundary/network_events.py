@@ -4,7 +4,7 @@ from openagents.core.onm_mods import EventRejected
 
 from app.boundary.event_access import authorize_event
 from app.business.network_events import (
-    AgentCommand, OpaqueEventEnvelope, PersonPresence, PersonPresenceKind, RoomAgentWorkPort, WorkspaceEventPort,
+    AgentCommand, MessagePostingRequired, OpaqueEventEnvelope, PersonPresence, PersonPresenceKind, RoomAgentWorkPort, WorkspaceEventPort,
 )
 
 
@@ -25,6 +25,11 @@ def poll_network_events(db, workspace, viewer, request):
         return _workspace_events.poll_network_events(request)
 
 
+def is_room_stopped(db, workspace_id, room):
+    with _open_scope(db, workspace_id):
+        return _room_work.is_room_stopped(room)
+
+
 def record_network_event(event, context):
     if authorize_event(event, context) is None:
         raise EventRejected("auth", "rejected by guard")
@@ -36,7 +41,10 @@ def record_network_event(event, context):
             return _workspace_events.record_person_presence(presence)
         envelope = OpaqueEventEnvelope(event.id, event.network, event.type, event.target,
                                        event.timestamp, event.payload, event.metadata, visibility)
-        return _workspace_events.record_network_event(event.source, envelope)
+        try:
+            return _workspace_events.record_network_event(event.source, envelope)
+        except MessagePostingRequired as exc:
+            raise EventRejected("workspace_mod", str(exc)) from exc
 
 
 async def post_control_event(event, context):

@@ -2,17 +2,19 @@
 
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
 from sqlalchemy import select
 
 from app.business.room_routing import (
-    explicit_human_mentions as _explicit_human_mentions,
-    extract_leading_mention as _extract_leading_mention,
-    fallback_targets as _fallback_targets,
-    has_response_mode as _has_response_mode,
-    named_agent_recipient as _named_agent_recipient,
+    addresses_people_only, has_bots_all_mention, has_bots_only_mention,
+    has_single_agent_assignment, is_routing_agent_online, routing_choice,
+    explicit_human_mentions,
+    extract_leading_mention,
+    fallback_targets,
+    has_response_mode,
+    named_agent_recipient,
 )
 from app.config import config
 from app.services import router_model
@@ -44,23 +46,13 @@ def _member_is_online(m) -> bool:
     matching how /v1/discover and the agents list compute liveness. Cloud
     agents have no heartbeat loop, so for them the status column is trusted.
     """
-    from datetime import timedelta
-
-    from app.config import config
-    if (m.status or "").lower() != "online":
-        return False
-    if (getattr(m, "agent_type", "") or "").startswith("cloud:"):
-        return True
-    hb = m.last_heartbeat
-    if not hb:
-        return False
-    if hb.tzinfo is None:
-        hb = hb.replace(tzinfo=timezone.utc)
-    timeout = timedelta(seconds=config.AGENT_TIMEOUT_SECONDS)
-    return (datetime.now(timezone.utc) - hb) <= timeout
+    return is_routing_agent_online(
+        m.status, getattr(m, "agent_type", None), getattr(m, "last_heartbeat", None),
+        now=datetime.now(timezone.utc), timeout=timedelta(seconds=config.AGENT_TIMEOUT_SECONDS),
+    )
 
 
-def _online_participant_names(db, workspace, channel) -> set:
+def online_participant_names(db, workspace, channel) -> set:
     """Agent names of channel participants that are actually live (online column
     + fresh heartbeat). Routing prefers these so a thread whose previous agent
     went offline (e.g. a dead daemon) doesn't keep targeting it and stranding
@@ -82,23 +74,20 @@ def _online_participant_names(db, workspace, channel) -> set:
         return set()
 
 
-def _human_request_has_assignee(db, workspace, channel) -> bool:
+def human_request_has_assignee(db, workspace, channel) -> bool:
     """An ordinary reply must not widen a human's single-agent assignment.
 
     Dedicated job streams and planned workflows keep their coordination rules.
     Explicit agent handoffs are handled by the caller before this guard.
     """
-    if not _has_response_mode(channel) or channel.orchestration_mode == "workflow":
+    if not has_response_mode(channel) or channel.orchestration_mode == "workflow":
         return False
     latest = next(iter(EventStore(db, workspace.id, Service()).read_events(
         EventChannel(channel.name), Latest(1, Order.NEWEST_BY_TIME),
         EventMatch(type=WorkspaceEventTypes.MESSAGE_POSTED, source=Like("human:%"), chat=ChatKind.INCLUDING_MISSING_PG_TEXT),
         Projection.METADATA,
     )), {}) or {}
-    targets = latest.get("target_agents") or []
-    return bool(latest.get("routing_assignment")) or (
-        len(targets) == 1 and targets[0] != "__no_response__"
-    )
+    return has_single_agent_assignment(latest)
 
 
 def _prompt_inline(text: str) -> str:
@@ -289,30 +278,17 @@ def _decide_recipient(candidate_names, participant_lines, people, plan, history,
     return choice if choice in ("stop", "ask") else f"next:{choice}"
 
 
-def _routing_choice(event, candidates):
-    """Persist a pending choice on the original message; no agent is woken."""
-    from app.services.message_identity import human_sender_email
-    email = human_sender_email(event.payload or {}, event.metadata)
-    if candidates and email:
-        event.metadata["routing_choice"] = {
-            "status": "pending", "requester_email": email.lower(),
-            "candidates": list(dict.fromkeys(candidates)),
-        }
-    event.metadata["routing_decision"] = "ask"
-    return []
-
-
-async def _conversation_targets(event, channel, db, workspace, known_agents, defer=False, *,
+async def conversation_targets(event, channel, db, workspace, known_agents, defer=False, *,
                                 projected_person=None, on_blocked=None):
     """None defers agent coordination; [] explicitly means no agent response.
 
     ``defer``: a person's send answers before the routing model is asked;
     the deferred routing operation asks it after the commit and wakes the pick.
     """
-    if not _has_response_mode(channel):
+    if not has_response_mode(channel):
         return None
     content = str((event.payload or {}).get("content") or "")
-    lead = _extract_leading_mention(content, known_agents)
+    lead = extract_leading_mention(content, known_agents)
     if (event.source or "").startswith("openagents:"):
         if (channel.response_mode or "proactive") != "passive":
             return None
@@ -324,7 +300,7 @@ async def _conversation_targets(event, channel, db, workspace, known_agents, def
         # Consecutive leading mentions address multiple agents in either mode.
         targets = []
         remaining = content.lstrip()
-        while (name := _extract_leading_mention(remaining, known_agents)):
+        while (name := extract_leading_mention(remaining, known_agents)):
             if name not in targets:
                 targets.append(name)
             remaining = re.sub(r"^\s*(?:(?:,|and\b|&)\s*)?(?=@)", "", remaining[len(name) + 1:]).lstrip()
@@ -333,21 +309,20 @@ async def _conversation_targets(event, channel, db, workspace, known_agents, def
     # mode: "看一下这个 @codex" means the same as "@codex 看一下这个".
     if event.metadata.get("blocked_agents"):
         return []  # Never redirect a denied explicit request to someone else.
-    mentions = _explicit_human_mentions(content, known_agents)
+    mentions = explicit_human_mentions(content, known_agents)
     # @all from a person calls every bot in the room as well as its people
     # (Pixel Team #39); @everyone and @ทุกคน call the people only, and @bots
     # or @บอท the bots only (#53). A bot's own @all never gets here (this is a
     # person's message): bots would wake each other. A bot's @bots is
     # bot_post.called_room_bots, where the chain's depth ends it.
     from app.services.guest_identity import is_guest_source
-    from app.services.people_notify import has_bots_all_mention, has_bots_only_mention
     if (event.source.startswith("human:") and not is_guest_source(event.source)
             and (has_bots_all_mention(content) or has_bots_only_mention(content))):
         in_room = {p.agent_name for p in channel.participants or [] if p.agent_name != "__no_response__"}
         mentions = list(dict.fromkeys(mentions + [n for n in known_agents if n in in_room]))
     if (channel.response_mode or "proactive") == "passive":
         return mentions
-    if _addresses_people_only(event) and not mentions:
+    if addresses_people_only(event) and not mentions:
         return []
     if mentions:
         return mentions
@@ -388,20 +363,20 @@ async def _conversation_targets(event, channel, db, workspace, known_agents, def
         if name or email not in labels:
             labels[email] = name
     human_names = [name for email, label in labels.items() for name in (label, email)]
-    named = _named_agent_recipient(content, members, human_names)
+    named = named_agent_recipient(content, members, human_names)
     if named and named in candidates:
         event.metadata["routing_decision"] = "assign"
         return [named]
     from app.config import config
     if not config.ROUTER_LLM_ENABLED:
         event.metadata["router_unavailable"] = True
-        return _routing_choice(event, candidates)
+        return routing_choice(event, candidates)
     # Only a real model call is worth deferring; without a key the router answers at once.
     has_model = bool((config.MESSAGE_ROUTER_MODEL and config.MESSAGE_ROUTER_API_KEY) or router_model.get_router_api_key())
     if defer and has_model and channel.orchestration_mode != "workflow":
         event.metadata["routing_deferred"] = {"candidates": list(dict.fromkeys(candidates))}
         return []
-    targets = await _route_with_llm(
+    targets = await route_with_llm(
         channel, event, db, workspace,
         workflow_instruction=channel.orchestration_instruction if channel.orchestration_mode == "workflow" else None,
         allow_human_stop=True, allowed_agents=candidates,
@@ -411,11 +386,11 @@ async def _conversation_targets(event, channel, db, workspace, known_agents, def
     if targets:
         return targets
     if event.metadata.get("routing_decision") != "stop":
-        return _routing_choice(event, candidates)
+        return routing_choice(event, candidates)
     return []
 
 
-async def _off_loop(role, call):
+async def off_loop(role, call):
     """Run a blocking routing-model call in a thread, timed for router_health.
 
     The model clients here are synchronous; called on the event loop they held
@@ -429,7 +404,7 @@ async def _off_loop(role, call):
     return await asyncio.to_thread(router_health.timed, role, call)
 
 
-async def _route_with_llm(
+async def route_with_llm(
     channel, new_event: Event, db, workspace, workflow_instruction: Optional[str] = None,
     allow_human_stop: bool = False, allowed_agents: Optional[List[str]] = None,
     *, projected_person=None,
@@ -629,12 +604,12 @@ async def _route_with_llm(
                 from app.services import message_router
                 if message_router.uses_decisions():
                     provider, model = "decisions", config.MESSAGE_ROUTER_MODEL
-                    raw_result = await _off_loop("message", lambda: _decide_recipient(
+                    raw_result = await off_loop("message", lambda: _decide_recipient(
                         candidate_names, participant_lines, people_text, plan, history, sender, content))
                 else:
                     client = message_router.get_client(config.MESSAGE_ROUTER_BASE_URL, config.MESSAGE_ROUTER_API_KEY)
                     provider, model = "openai", config.MESSAGE_ROUTER_MODEL
-                    raw_result = await _off_loop("message", lambda: classify(client, provider, model, 500))
+                    raw_result = await off_loop("message", lambda: classify(client, provider, model, 500))
                 valid_targets = {f"next:{name.lower()}" for name in candidate_names}
                 if raw_result.lower() not in {"stop", "ask"} | valid_targets:
                     raise ValueError("Classifier returned an invalid routing decision")
@@ -650,14 +625,14 @@ async def _route_with_llm(
                 client, provider = router_model.get_llm_client()
                 model = router_model.get_router_model()
                 client = client.with_options(timeout=15, max_retries=0)
-                raw_result = await _off_loop("general", lambda: classify(client, provider, model, 256))
+                raw_result = await off_loop("general", lambda: classify(client, provider, model, 256))
                 valid_targets = {f"next:{name.lower()}" for name in candidate_names}
                 if raw_result.lower() not in {"stop", "ask"} | valid_targets:
                     raise ValueError("Router backup returned an invalid routing decision")
         else:
             client, provider = router_model.get_llm_client()
             model = router_model.get_router_model()
-            raw_result = await _off_loop("general", lambda: classify(client, provider, model, 256))
+            raw_result = await off_loop("general", lambda: classify(client, provider, model, 256))
 
         # Case-insensitive keyword detection but preserve original case
         # of the agent name so we can match it against participants
@@ -717,7 +692,7 @@ async def _route_with_llm(
         # router can silently drop a legitimate follow-up question like
         # "how about Julia?" after a previous "final answer" message.
         if not allow_human_stop and (new_event.source or "").startswith("human:"):
-            fallback = _fallback_targets(new_event, channel, [], online_set)
+            fallback = fallback_targets(new_event, channel, [], online_set)
             if fallback:
                 logger.info(
                     "LLM router returned stop/invalid for human message — "
@@ -733,7 +708,7 @@ async def _route_with_llm(
         # Same safety net on exception: humans still get a reply.
         if not allow_human_stop and (new_event.source or "").startswith("human:"):
             try:
-                fallback = _fallback_targets(new_event, channel, [], online_set)
+                fallback = fallback_targets(new_event, channel, [], online_set)
                 if fallback:
                     return fallback
             except Exception:
@@ -741,7 +716,7 @@ async def _route_with_llm(
         return []
 
 
-async def _non_director_targets(event, channel, db, workspace, known_agents, *, projected_person=None) -> List[str]:
+async def non_director_targets(event, channel, db, workspace, known_agents, *, projected_person=None) -> List[str]:
     """Agents a non-director's unmentioned message asks for work, per the router.
 
     Only thread participants the sender may use are candidates. The router can
@@ -751,35 +726,19 @@ async def _non_director_targets(event, channel, db, workspace, known_agents, *, 
     from app.config import config
     # The thread's response mode still applies: a passive thread wakes agents
     # only on an @mention, whoever speaks. A message addressed to a person
-    # (@email) is for that person, as in _conversation_targets.
-    if _has_response_mode(channel) and (channel.response_mode or "proactive") == "passive":
+    # (@email) is for that person, as in conversation_targets.
+    if has_response_mode(channel) and (channel.response_mode or "proactive") == "passive":
         return []
-    if _addresses_people_only(event):
+    if addresses_people_only(event):
         return []
     names = [p.agent_name for p in channel.participants or []
              if p.agent_name != "__no_response__" and p.agent_name in known_agents]
     if not names or not config.ROUTER_LLM_ENABLED:
         return []
-    targets = await _route_with_llm(
+    targets = await route_with_llm(
         channel, event, db, workspace,
         workflow_instruction=channel.orchestration_instruction if channel.orchestration_mode == "workflow" else None,
         allow_human_stop=True, allowed_agents=names,
         **({"projected_person": projected_person} if projected_person else {}),
     )
     return [name for name in targets if name in names]
-
-
-_PERSON_MENTION_RE = re.compile(r"(?<![\w.@-])@[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-
-
-def _addresses_people_only(event) -> bool:
-    """The message mentions at least one person (web composer's
-    `mentioned_humans`, or an `@<email>` token) — callers check separately
-    that it mentions no agent."""
-    payload = event.payload or {}
-    people = payload.get("mentioned_humans")
-    if isinstance(people, list) and any(isinstance(x, str) and "@" in x for x in people):
-        return True
-    from app.services.people_notify import has_all_mention
-    content = str(payload.get("content") or "")
-    return has_all_mention(content) or bool(_PERSON_MENTION_RE.search(content))

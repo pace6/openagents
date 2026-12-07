@@ -1,7 +1,10 @@
 """Decisions shared by the Workspace room routes."""
 
 import re
+from datetime import datetime, timedelta, timezone
 from typing import List, Optional
+
+from app.business.message_identity import human_sender_email
 
 
 TASK_CHANNEL_PREFIX = "task:"
@@ -174,3 +177,70 @@ def director_rule(event, channel, mentions: List[str], sender_email: Optional[st
     if not sender or sender == director:
         return None
     return "non_director" if mentions else "informational"
+
+
+def has_all_mention(content: str) -> bool:
+    """Everyone in the room: a standalone @all, @everyone or @ทุกคน, never an
+    email address or a longer handle. Thai runs on without spaces, so @ทุกคน
+    may be followed by more Thai ("@ทุกคนช่วยดู")."""
+    return bool(re.search(r"(?<![\w.@+-])@(?:all|everyone)(?![\w@+-]|\.[\w])", content, re.IGNORECASE)
+                or re.search(r"(?<![\w.@+-])@ทุกคน(?![A-Za-z0-9_@+-])", content))
+
+
+def has_bots_all_mention(content: str) -> bool:
+    """@all alone (not @everyone or @ทุกคน): everyone in the room, its bots too (Pixel Team #39)."""
+    return bool(re.search(r"(?<![\w.@+-])@all(?![\w@+-]|\.[\w])", content, re.IGNORECASE))
+
+
+def has_bots_only_mention(content: str) -> bool:
+    """@bots or @บอท alone: every bot in the room and none of its people
+    (Pixel Team #53), so a bot can ask the others to follow up with their
+    owners. A person's or a bot's: bot_post.called_room_bots."""
+    return bool(re.search(r"(?<![\w.@+-])@bots(?![\w@+-]|\.[\w])", content, re.IGNORECASE)
+                or re.search(r"(?<![\w.@+-])@บอท(?![A-Za-z0-9_@+-])", content))
+
+
+_PERSON_MENTION_RE = re.compile(r"(?<![\w.@-])@[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def addresses_people_only(event) -> bool:
+    """The message mentions at least one person (web composer's
+    `mentioned_humans`, or an `@<email>` token) — callers check separately
+    that it mentions no agent."""
+    payload = event.payload or {}
+    people = payload.get("mentioned_humans")
+    if isinstance(people, list) and any(isinstance(x, str) and "@" in x for x in people):
+        return True
+    content = str(payload.get("content") or "")
+    return has_all_mention(content) or bool(_PERSON_MENTION_RE.search(content))
+
+
+def routing_choice(event, candidates):
+    """Persist a pending choice on the original message; no agent is woken."""
+    email = human_sender_email(event.payload or {}, event.metadata)
+    if candidates and email:
+        event.metadata["routing_choice"] = {
+            "status": "pending", "requester_email": email.lower(),
+            "candidates": list(dict.fromkeys(candidates)),
+        }
+    event.metadata["routing_decision"] = "ask"
+    return []
+
+
+def has_single_agent_assignment(metadata: dict) -> bool:
+    targets = metadata.get("target_agents") or []
+    return bool(metadata.get("routing_assignment")) or (len(targets) == 1 and targets[0] != "__no_response__")
+
+
+def is_routing_agent_online(status: str | None, agent_type: str | None, heartbeat: datetime | None, *,
+                            now: datetime, timeout: timedelta) -> bool:
+    """Prefer a fresh heartbeat when deciding which agents can take a room turn."""
+    if (status or "").lower() != "online":
+        return False
+    if (agent_type or "").startswith("cloud:"):
+        return True
+    if heartbeat is None:
+        return False
+    if heartbeat.tzinfo is None:
+        heartbeat = heartbeat.replace(tzinfo=timezone.utc)
+    return now - heartbeat <= timeout

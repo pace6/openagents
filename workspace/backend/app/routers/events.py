@@ -39,7 +39,7 @@ from app.business.direct_messages import (
     COMPLETED_STATUS_KINDS, FAILED_STATUS_KINDS, SESSION_REVOKED,
     DeliveryConflict, DirectMessageRejected, structured_status_kind,
 )
-from app.boundary.network_events import poll_network_events, post_control_event, record_network_event
+from app.boundary.network_events import is_room_stopped, poll_network_events, post_control_event, record_network_event
 from app.business.conversations import AppendedMessage, AssistantHistory, AssistantTimeline, Poll
 from app.business.network_events import CONTROL_EVENT, CommandSessionRevoked
 from app.business.room_messages import AppendedRoomMessage, RoomMessageRejected, RoutingAssignment
@@ -711,10 +711,10 @@ def resolve_routing_choice(
         raise HTTPException(409, "A workflow is now running in this thread")
     payload = deepcopy(original.payload or {})
     if choice.get("continuation"):
-        from app.services.room_completion import bounded, latest_human
-        from app.services.room_stop_history import is_room_stopped
+        from app.business.room_completion import bounded
+        from app.services.room_completion import latest_human
         root = latest_human(db, workspace.id, original.target)
-        if not root or root.id != choice.get('root_id') or is_room_stopped(db, workspace, channel):
+        if not root or root.id != choice.get('root_id') or is_room_stopped(db, workspace.id, channel.name):
             raise HTTPException(409, "This request was stopped or superseded by a newer message")
         payload = {"content": "Continue this request: " + bounded((root.payload or {}).get('content'))
                    + "\nNext task: " + str(choice.get('task') or 'Determine and complete the remaining work.')

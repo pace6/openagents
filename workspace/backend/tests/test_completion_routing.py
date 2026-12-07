@@ -6,6 +6,8 @@ from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 import pytest
 from app.config import config
+from app.infrastructure.postgres.stop_history import PostgresStopHistory
+from app.services.event_store import EventStore, Service
 from app.models import CloudAgentConfig, EventRecord
 from app.services import room_completion as routing
 from app.services import thread_agent_requests
@@ -48,7 +50,8 @@ def route(db, setup, event):
         def access(room, agent, requester):
             return thread_agent_requests.request_access(db, ws.id, room, agent, requester)
 
-        targets = asyncio.run(routing.completion_targets(db, ws, ch, event, access=access))
+        history = PostgresStopHistory(EventStore(db, ws.id, Service()))
+        targets = asyncio.run(routing.completion_targets(db, ws, ch, event, access=access, history=history))
         event.metadata['target_agents'] = targets or ['__no_response__']
     apply_instructions(event, ctx)
     db.flush()
@@ -117,7 +120,7 @@ def test_only_current_completed_assignments_can_continue(db, setup, monkeypatch,
         db.add(EventRecord(id='new-root', network_id=ws.id, type=root.type, source=root.source,
             target=root.target, payload={'content': 'New task'}, metadata_={}, timestamp=200)); db.flush()
     if case == 'passive': ch.response_mode = 'passive'
-    if case == 'stopped': monkeypatch.setattr('app.services.room_completion.is_room_stopped', lambda *args: True)
+    if case == 'stopped': monkeypatch.setattr('app.services.room_completion.agent_work_stopped', lambda *args: True)
     if case == 'recalled': root.metadata_ = {**root.metadata_, 'recalled': True}
     assert route(db, setup, event) in (None, ['__no_response__'])
     model.assert_not_awaited()

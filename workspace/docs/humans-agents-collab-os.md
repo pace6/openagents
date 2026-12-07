@@ -47,8 +47,7 @@ disabled. "Approval" meant "an LLM guessed the agent looked blocked".
   - `POST /v1/approvals/{id}/approve|reject` (role-checked)
   - `GET|PUT /v1/approval-policy[?channel]` (admin+)
 - The request is posted into the thread as a `workspace.message.posted` event
-  with `message_type: "approval"`; `workspace_mod` never routes that type to
-  agents. The decision is posted back as a normal human message
+  with `message_type: "approval"`; the Room posting rules skip agent routing for that type. The decision is posted back as a normal human message
   `@agent ✅ Approved: …` with `target_agents=[agent]`, so it reaches the agent
   through the poll path every other human message uses.
 - Default policy mirrors the slide: deploy → Admin, spend → Owner,

@@ -497,9 +497,11 @@ When the removed agent was the Workspace master, the operation promotes the sole
 |===
 |Sub use case |Driving port |Driven ports
 |Person: report that a browser connection joined, is still present or left |`record++_++person++_++presence(person, presence)` |`Presence.append`
+|===
+
+Boundary accepts the shared Workspace credential when set, a connection token without room scope, a member-or-higher sign-in, or no credential in an open Workspace. A viewer sign-in is refused. For raw posts, a room-scoped token alone authorizes only its own agent’s messages in its own room. It cannot authorize this record. A refusal answers 401 "rejected by guard".
 
 The browser reports presence using its connection id and label. It reads the newest 200 presence events, uses a leave event to remove that connection, and treats each connection as stale 45 seconds after its last presence event. The browser combines multiple connections for the same person. A presence event does not update an agent membership.
-|===
 
 *W10. Service: record an event in the Workspace.* Why: Workspace participants can read what happened in the connected service.
 
@@ -507,9 +509,11 @@ The browser reports presence using its connection id and label. It reads the new
 |===
 |Sub use case |Driving port |Driven ports
 |Service: record an open-ended event |`record++_++network++_++event(service, event)` |`NetworkEvents.append`
-
-An open-ended event retains the sender, destination, visibility, payload and metadata received by the operation. If its kind begins with `workspace.message` and its destination is a room, the operation stages the room’s activity time with the event. The whole write rolls back and the raw request answers 401 if the event carries the session-revoked marker. A storage or commit failure rolls back the request and answers an error. The same rules apply to the presence write. After either write succeeds, the HTTP entry publishes the event inline before returning its receipt. The receipt omits visibility. The poll includes it.
 |===
+
+Boundary accepts the shared Workspace credential when set, a connection token without room scope, a member-or-higher sign-in, or no credential in an open Workspace. A viewer sign-in is refused. For raw posts, a room-scoped token alone authorizes only its own agent’s messages in its own room. It cannot authorize this record. A refusal answers 401 "rejected by guard".
+
+An open-ended event retains the sender, destination, visibility, payload and metadata received by the operation. The operation refuses `workspace.message.posted`, which goes through the posting operations. If an accepted event’s kind begins with `workspace.message` and its destination is a room, the operation stages the room’s activity time with the event. The whole write rolls back and the raw request answers 401 if the event carries the session-revoked marker. A storage or commit failure rolls back the request and answers an error. The same rules apply to the presence write. After either write succeeds, the HTTP entry publishes the event inline before returning its receipt. The receipt omits visibility. The poll includes it.
 
 *W11. Participant: send a command to an agent.* Why: the agent can act on the command when its runtime reads it.
 
@@ -680,6 +684,8 @@ The approval record also carries access requests and service requests (S2, G9); 
 === 1.4 Driven ports and their contracts
 
 Each driven port is an interface Business Logic declares and owns. A contract states what Business Logic may rely on and what it may not. Where the system is unstable (Article 3), every read is best effort.
+
+Room’s recipient, mention, Stop and completion rules live in Business Logic, as do Kanban’s task-progress and board-position rules. Services prepare model requests and coordinate reads and writes. Infrastructure implements StopHistory.
 
 Boundary checks the event credential before calling a file, knowledge or browser stage or record operation and skips the call when that credential is refused. Without an event credential, Boundary allows recording only in an open Workspace with no shared Workspace credential and no sign-in requirement. A caller commits its own change before it calls a record operation; a record operation's rollback covers the whole session.
 

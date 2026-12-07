@@ -2,7 +2,7 @@
 """
 Tests for the LLM-routed multi-agent orchestration.
 
-Tests the _route_with_llm function with mocked LLM responses.
+Tests the route_with_llm function with mocked LLM responses.
 """
 
 import asyncio
@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch, MagicMock, AsyncMock
 
 from app.models import Channel, ChannelMember, EventRecord, WorkspaceMember, Workspace
-from app.services.room_routing import _route_with_llm
+from app.services.room_routing import route_with_llm
 from app.services.router_model import anthropic_text
 
 
@@ -112,7 +112,7 @@ def test_anthropic_text_skips_thinking_blocks():
 
 
 class TestRouteWithLLM:
-    """Tests for _route_with_llm with Anthropic provider."""
+    """Tests for route_with_llm with Anthropic provider."""
 
     @patch("app.services.router_model.get_llm_client")
     @patch("app.services.router_model.get_router_api_key", return_value="test-key")
@@ -126,7 +126,7 @@ class TestRouteWithLLM:
         ch = multi_agent_workspace["channel"]
         event = _make_event("openagents:agent-master", "channel/session-test", "@agent-worker please do this")
 
-        assert _run(_route_with_llm(ch, event, db, ws)) == ["agent-worker"]
+        assert _run(route_with_llm(ch, event, db, ws)) == ["agent-worker"]
 
     @patch("app.services.router_model.get_llm_client")
     @patch("app.services.router_model.get_router_api_key", return_value="test-key")
@@ -140,7 +140,7 @@ class TestRouteWithLLM:
         ch = multi_agent_workspace["channel"]
         event = _make_event("openagents:agent-master", "channel/session-test", "@agent-worker please do this")
 
-        result = _run(_route_with_llm(ch, event, db, ws))
+        result = _run(route_with_llm(ch, event, db, ws))
         assert result == ["agent-worker"]
 
     @patch("app.services.router_model.get_llm_client")
@@ -156,7 +156,7 @@ class TestRouteWithLLM:
         event = _make_event("openagents:agent-master", "channel/session-test",
                             "Here's a summary of what @agent-worker found: everything looks good.")
 
-        result = _run(_route_with_llm(ch, event, db, ws))
+        result = _run(route_with_llm(ch, event, db, ws))
         assert result == []
 
     @patch("app.services.router_model.get_llm_client")
@@ -173,7 +173,7 @@ class TestRouteWithLLM:
         # Human sender so the first of the comma-list isn't a self-loop.
         event = _make_event("human:user", "channel/session-test", "Both agents need to act")
 
-        result = _run(_route_with_llm(ch, event, db, ws))
+        result = _run(route_with_llm(ch, event, db, ws))
         assert result == ["agent-master"]
 
     @patch("app.services.router_model.get_llm_client")
@@ -188,7 +188,7 @@ class TestRouteWithLLM:
         ch = multi_agent_workspace["channel"]
         event = _make_event("openagents:agent-master", "channel/session-test", "delegate to someone")
 
-        result = _run(_route_with_llm(ch, event, db, ws))
+        result = _run(route_with_llm(ch, event, db, ws))
         assert result == []
 
     @patch("app.services.router_model.get_llm_client")
@@ -203,7 +203,7 @@ class TestRouteWithLLM:
         ch = multi_agent_workspace["channel"]
         event = _make_event("openagents:agent-master", "channel/session-test", "test message")
 
-        result = _run(_route_with_llm(ch, event, db, ws))
+        result = _run(route_with_llm(ch, event, db, ws))
         assert result == []
 
     @patch("app.services.router_model.get_router_api_key", return_value="")
@@ -212,7 +212,7 @@ class TestRouteWithLLM:
         ch = multi_agent_workspace["channel"]
         event = _make_event("openagents:agent-master", "channel/session-test", "test")
 
-        result = _run(_route_with_llm(ch, event, db, ws))
+        result = _run(route_with_llm(ch, event, db, ws))
         assert result == []
 
     @patch("app.services.router_model.get_llm_client")
@@ -240,7 +240,7 @@ class TestRouteWithLLM:
         mock_get_client.return_value = (mock_client, "anthropic")
 
         event = _make_event("human:user", "channel/c1", "@Julia-Robot what's up?")
-        result = _run(_route_with_llm(ch, event, db, ws))
+        result = _run(route_with_llm(ch, event, db, ws))
         # Must canonicalize back to the stored case
         assert result == ["Julia-Robot"]
 
@@ -260,7 +260,7 @@ class TestRouteWithLLM:
         # agent-master just sent this message; router must not re-target it
         event = _make_event("openagents:agent-master", "channel/session-test", "some update")
 
-        result = _run(_route_with_llm(ch, event, db, ws))
+        result = _run(route_with_llm(ch, event, db, ws))
         assert result == [], "self-loop must be rejected"
 
 
@@ -287,7 +287,7 @@ class TestHumanMentionDeterministicRouting:
         db.refresh(ch)
         return ws, ch
 
-    @patch("app.services.room_routing._route_with_llm", new_callable=AsyncMock)
+    @patch("app.services.room_routing.route_with_llm", new_callable=AsyncMock)
     @patch("app.services.router_model.get_router_api_key", return_value="test-key")
     def test_human_mention_bypasses_llm_router(self, _key, mock_router, db, multi_agent_workspace):
         ws, _ch = self._dynamic_thread(db, multi_agent_workspace)
@@ -298,7 +298,7 @@ class TestHumanMentionDeterministicRouting:
         assert out.metadata.get("target_agents") == ["agent-worker"]
         mock_router.assert_not_called()
 
-    @patch("app.services.room_routing._route_with_llm", new_callable=AsyncMock)
+    @patch("app.services.room_routing.route_with_llm", new_callable=AsyncMock)
     @patch("app.services.router_model.get_router_api_key", return_value="test-key")
     def test_human_multiple_mentions_target_all(self, _key, mock_router, db, multi_agent_workspace):
         ws, _ch = self._dynamic_thread(db, multi_agent_workspace)
@@ -309,7 +309,7 @@ class TestHumanMentionDeterministicRouting:
         assert out.metadata.get("target_agents") == ["agent-master", "agent-worker"]
         mock_router.assert_not_called()
 
-    @patch("app.services.room_routing._route_with_llm", new_callable=AsyncMock)
+    @patch("app.services.room_routing.route_with_llm", new_callable=AsyncMock)
     @patch("app.services.router_model.get_router_api_key", return_value="test-key")
     def test_human_mention_ignores_unknown_agent_names(self, _key, mock_router, db, multi_agent_workspace):
         """A @token that isn't a workspace member isn't a mention — the
@@ -322,7 +322,7 @@ class TestHumanMentionDeterministicRouting:
         assert out.metadata.get("target_agents") == ["agent-worker"]
         mock_router.assert_called_once()
 
-    @patch("app.services.room_routing._route_with_llm", new_callable=AsyncMock)
+    @patch("app.services.room_routing.route_with_llm", new_callable=AsyncMock)
     @patch("app.services.router_model.get_router_api_key", return_value="test-key")
     def test_agent_mention_still_uses_llm_router(self, _key, mock_router, db, multi_agent_workspace):
         """Only human-authored mentions are deterministic; an agent @mentioning
@@ -366,7 +366,7 @@ class TestWorkflowMode:
         plan = "First @agent-worker writes tests, then @agent-master reviews."
         event = _make_event("human:user", "channel/session-test", "start the task")
 
-        result = _run(_route_with_llm(ch, event, db, ws, workflow_instruction=plan))
+        result = _run(route_with_llm(ch, event, db, ws, workflow_instruction=plan))
         assert result == ["agent-worker"]
         # The plan must appear in the prompt sent to the model.
         sent_prompt = mock_client.messages.create.call_args.kwargs["messages"][0]["content"]
@@ -385,7 +385,7 @@ class TestWorkflowMode:
         ch = multi_agent_workspace["channel"]
         event = _make_event("openagents:agent-master", "channel/session-test", "some update")
 
-        _run(_route_with_llm(ch, event, db, ws))  # no workflow_instruction
+        _run(route_with_llm(ch, event, db, ws))  # no workflow_instruction
         sent_prompt = mock_client.messages.create.call_args.kwargs["messages"][0]["content"]
         assert "COLLABORATION PLAN" not in sent_prompt
 
@@ -412,7 +412,7 @@ class TestWorkflowMode:
 
 
 class TestRouteWithOpenAI:
-    """Tests for _route_with_llm with OpenAI provider."""
+    """Tests for route_with_llm with OpenAI provider."""
 
     @patch("app.services.router_model.get_llm_client")
     @patch("app.services.router_model.get_router_api_key", return_value="test-key")
@@ -426,7 +426,7 @@ class TestRouteWithOpenAI:
         ch = multi_agent_workspace["channel"]
         event = _make_event("openagents:agent-master", "channel/session-test", "delegate to worker")
 
-        result = _run(_route_with_llm(ch, event, db, ws))
+        result = _run(route_with_llm(ch, event, db, ws))
         assert result == ["agent-worker"]
 
     @patch("app.services.router_model.get_llm_client")
@@ -441,7 +441,7 @@ class TestRouteWithOpenAI:
         ch = multi_agent_workspace["channel"]
         event = _make_event("openagents:agent-master", "channel/session-test", "Final summary here.")
 
-        result = _run(_route_with_llm(ch, event, db, ws))
+        result = _run(route_with_llm(ch, event, db, ws))
         assert result == []
 
 
@@ -691,7 +691,7 @@ def test_routing_budget_and_provider_specific_thinking(
     monkeypatch.setattr(router_model, 'get_router_model', lambda: model)
     event = _make_event('human:user' if human_request else 'openagents:agent-master',
                         'channel/session-test', 'Did you open the page?')
-    result = _run(_route_with_llm(multi_agent_workspace['channel'], event, db,
+    result = _run(route_with_llm(multi_agent_workspace['channel'], event, db,
                                  multi_agent_workspace['workspace'], allow_human_stop=human_request))
     assert result == ['agent-worker']
     create = client.chat.completions.create if provider == 'openai' else client.messages.create
@@ -709,7 +709,7 @@ class TestRoutingConversationEvidence:
         client.messages.create.return_value = _mock_anthropic_response('stop')
         with patch('app.services.router_model.get_router_api_key', return_value='test'), \
              patch('app.services.router_model.get_llm_client', return_value=(client, 'anthropic')):
-            _run(_route_with_llm(fixture['channel'], event, db, fixture['workspace'], **kwargs))
+            _run(route_with_llm(fixture['channel'], event, db, fixture['workspace'], **kwargs))
         return client.messages.create.call_args.kwargs['messages'][0]['content']
 
     def test_history_filters_noise_before_limit_and_excludes_current_future(self, db, multi_agent_workspace):
@@ -784,7 +784,7 @@ def test_dedicated_classifier_does_not_change_other_routing(db, multi_agent_work
     monkeypatch.setattr(router_model, 'get_router_model', lambda: 'general-model')
     event = _make_event('human:user' if human_request else 'openagents:agent-master',
                         'channel/session-test', 'Please open the page')
-    assert _run(_route_with_llm(multi_agent_workspace['channel'], event, db,
+    assert _run(route_with_llm(multi_agent_workspace['channel'], event, db,
                 multi_agent_workspace['workspace'], allow_human_stop=human_request)) == ['agent-worker']
     if human_request:
         factory.assert_called_once_with('https://router.example/v1', 'classifier-test-key')
@@ -821,7 +821,7 @@ def classifier_clients(monkeypatch):
 
 def classify_human(db, workspace):
     event = _make_event('human:user', 'channel/session-test', 'Please open the page')
-    result = _run(_route_with_llm(workspace['channel'], event, db,
+    result = _run(route_with_llm(workspace['channel'], event, db,
         workspace['workspace'], allow_human_stop=True, allowed_agents=['agent-worker']))
     return result, event
 

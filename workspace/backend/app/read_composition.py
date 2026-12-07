@@ -41,6 +41,7 @@ from app.infrastructure.postgres.owned_changes import PostgresBrowserTabs, Postg
 from app.infrastructure.postgres.room_completion import PostgresRoomCompletion
 from app.infrastructure.postgres.room_messages import PostgresRoomPosting, open_room_post_scope
 from app.infrastructure.postgres.rooms import PostgresRoomAccess, PostgresRooms
+from app.infrastructure.postgres.stop_history import PostgresStopHistory
 from app.infrastructure.postgres.task_progress import PostgresTaskProgress
 from app.infrastructure.room_delivery import RoomDelivery
 from app.services import room_completion, thread_agent_requests
@@ -120,7 +121,7 @@ def bind_read_ports():
     commands = PostgresAgentCommands(work)
     network_events.bind_network_events(
         WorkspaceEvents(work, PostgresNetworkEvents(), commands, PostgresPresence()),
-        RoomAgentWork(work, commands),
+        RoomAgentWork(work, commands, PostgresStopHistory()),
         open_read_scope,
     )
     messages = PostgresMessages(work)

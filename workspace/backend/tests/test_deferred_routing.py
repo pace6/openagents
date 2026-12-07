@@ -48,7 +48,7 @@ def test_send_answers_before_the_model_and_wakes_its_pick(client, workspace, rou
     db.add(CloudAgentConfig(workspace_id=workspace["id"], agent_name="agent-beta", provider="openai",
                             model="test-model", api_key="test-key"))
     db.commit()
-    with patch('app.services.room_routing._route_with_llm', side_effect=pick) as model, \
+    with patch('app.services.room_routing.route_with_llm', side_effect=pick) as model, \
             patch('app.services.cloud_agent.invoke_cloud_agents', new_callable=AsyncMock) as wake:
         data = send(client, workspace, router_on)
     # The answer came back with no agent woken and the routing still to do.
@@ -74,7 +74,7 @@ def test_deferred_routing_releases_the_request_worker_before_the_hosted_run(
                             model="test-model", api_key="test-key"))
     db.commit()
     monkeypatch.setattr(cloud_agent, "invoke_cloud_agents", invoke_hosted)
-    monkeypatch.setattr("app.services.room_routing._route_with_llm", AsyncMock(return_value=["agent-beta"]))
+    monkeypatch.setattr("app.services.room_routing.route_with_llm", AsyncMock(return_value=["agent-beta"]))
     room_name = router_on.name
 
     async def check():
@@ -121,7 +121,7 @@ def test_an_unclear_answer_becomes_the_senders_choice(client, workspace, router_
         event.metadata['routing_decision'] = 'ask'
         return []
 
-    with patch('app.services.room_routing._route_with_llm', side_effect=unsure):
+    with patch('app.services.room_routing.route_with_llm', side_effect=unsure):
         data = send(client, workspace, router_on)
     original = db.get(EventRecord, data['id'])
     db.refresh(original)
@@ -136,7 +136,7 @@ def test_stop_wakes_nobody(client, workspace, router_on, db):
         event.metadata['routing_decision'] = 'stop'
         return []
 
-    with patch('app.services.room_routing._route_with_llm', side_effect=stop):
+    with patch('app.services.room_routing.route_with_llm', side_effect=stop):
         data = send(client, workspace, router_on, 'thanks all')
     original = db.get(EventRecord, data['id'])
     db.refresh(original)
@@ -155,7 +155,7 @@ def test_no_model_configured_answers_at_once(client, workspace, router_on, db, m
 
 
 def test_a_mention_is_not_deferred(client, workspace, router_on, db):
-    with patch('app.services.room_routing._route_with_llm') as model:
+    with patch('app.services.room_routing.route_with_llm') as model:
         data = send(client, workspace, router_on, '@agent-alpha publish this')
     assert model.call_count == 0
     assert data['metadata']['target_agents'] == ['agent-alpha']

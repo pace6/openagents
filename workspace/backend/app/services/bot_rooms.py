@@ -89,12 +89,12 @@ def _text(t: str, error: bool = False) -> dict:
 def _rooms(db, cfg, asker: str) -> list:
     """The bot's rooms the asker may see: [(Channel, label)]."""
     from app.models import Channel, ChannelMember
-    from app.services.message_attachments import _sender
+    from app.services.message_attachments import resolve_sender
     from app.services.visibility import can_view_channel
     wid = str(cfg.workspace_id)
     # The bot asking for itself, working without a wake, sees every room it is in (Pixel Team #44).
     itself = asker == f"openagents:{cfg.agent_name}"
-    who = _sender(db, wid, asker or "")
+    who = resolve_sender(db, wid, asker or "")
     if not itself and (who is None or (who.kind == "human" and not who.role)):
         return []
     rows = db.execute(

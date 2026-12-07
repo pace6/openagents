@@ -5,6 +5,7 @@ import re
 from typing import Optional
 
 from app.boundary.bot_change_tools import call_file_tool, call_knowledge_tool
+from app.boundary.bot_resource_access import attachments_for_post
 from app.models import CloudAgentConfig, WorkspaceMember
 from app.services import bot_approvals, bot_context, bot_files, bot_issues, bot_knowledge, bot_post, bot_rooms
 from app.services import dots_agent as dots
@@ -57,7 +58,8 @@ async def call_context_tool(db, name: str, cfg, fields: dict, owner: str, args: 
             grok.note_read(fields)
         return grok._tool_text(text)
     if name == "workspace_post_reply":
-        return await grok.post_text(db, cfg, fields, args.get("text"), args.get("files"), owner)
+        return await grok.post_text(db, cfg, fields, args.get("text"), args.get("files"), owner,
+                                    read_attachments=attachments_for_post)
     if name in bot_issues.NAMES:
         return bot_issues.call(db, name, cfg, fields, args)
     if name in bot_files.NAMES:
@@ -98,7 +100,8 @@ async def handle_grok_message(db, link: grok.Link, message) -> Optional[dict]:
         if name == "workspace_ack":
             return grok._rpc_result(msg_id, grok._ack(db, link, args.get("challenge")))
         if name in bot_post.NAMES:
-            return grok._rpc_result(msg_id, await bot_post.call(db, name, link, grok.GROKBOT_PROVIDER, args, grok._reference))
+            return grok._rpc_result(msg_id, await bot_post.call(db, name, link, grok.GROKBOT_PROVIDER, args, grok._reference,
+                                                                read_attachments=attachments_for_post))
         if name in grok.CONTEXT_TOOLS:
             found, problem = bot_context.resolve(db, link, grok.GROKBOT_PROVIDER, name, args, grok._reference)
             if not found:
@@ -146,6 +149,7 @@ async def handle_dots_message(db, link: dots.Link, message) -> Optional[dict]:
                 return grok._rpc_result(msg_id, grok._tool_text(problem, error=True))
             return grok._rpc_result(msg_id, await call_context_tool(db, name, *found, link.owner, args))
         if name in bot_post.NAMES:
-            return grok._rpc_result(msg_id, await bot_post.call(db, name, link, dots.DOTS_PROVIDER, args, dots._reference))
+            return grok._rpc_result(msg_id, await bot_post.call(db, name, link, dots.DOTS_PROVIDER, args, dots._reference,
+                                                                read_attachments=attachments_for_post))
         return grok._rpc_error(msg_id, -32602, f"Unknown tool: {name}")
     return grok._rpc_error(msg_id, -32601, f"Method not found: {method}")

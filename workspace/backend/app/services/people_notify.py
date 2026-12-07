@@ -35,6 +35,7 @@ from typing import Iterable, Optional, Set
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.business.room_routing import has_all_mention
 from app.models import ChannelHumanMember, Channel, NotificationRecord, User, Workspace, WorkspaceCollaborator
 from app.services.message_identity import human_sender_email
 
@@ -44,27 +45,6 @@ SNIPPET_MAX = 240
 DM_COLLAPSE_WINDOW = timedelta(minutes=10)
 
 _EMAIL_MENTION_RE = re.compile(r"@([A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+)")
-
-
-def has_all_mention(content: str) -> bool:
-    """Everyone in the room: a standalone @all, @everyone or @ทุกคน, never an
-    email address or a longer handle. Thai runs on without spaces, so @ทุกคน
-    may be followed by more Thai ("@ทุกคนช่วยดู")."""
-    return bool(re.search(r"(?<![\w.@+-])@(?:all|everyone)(?![\w@+-]|\.[\w])", content, re.IGNORECASE)
-                or re.search(r"(?<![\w.@+-])@ทุกคน(?![A-Za-z0-9_@+-])", content))
-
-
-def has_bots_all_mention(content: str) -> bool:
-    """@all alone (not @everyone or @ทุกคน): everyone in the room, its bots too (Pixel Team #39)."""
-    return bool(re.search(r"(?<![\w.@+-])@all(?![\w@+-]|\.[\w])", content, re.IGNORECASE))
-
-
-def has_bots_only_mention(content: str) -> bool:
-    """@bots or @บอท alone: every bot in the room and none of its people
-    (Pixel Team #53), so a bot can ask the others to follow up with their
-    owners. A person's or a bot's: bot_post.called_room_bots."""
-    return bool(re.search(r"(?<![\w.@+-])@bots(?![\w@+-]|\.[\w])", content, re.IGNORECASE)
-                or re.search(r"(?<![\w.@+-])@บอท(?![A-Za-z0-9_@+-])", content))
 
 
 def dm_session_id(source: str, target: str) -> str:

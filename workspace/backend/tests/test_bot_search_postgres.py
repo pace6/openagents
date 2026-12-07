@@ -6,6 +6,7 @@ import pytest
 from sqlalchemy import insert, text
 from sqlalchemy.orm import sessionmaker
 
+from app.boundary.bot_resource_access import knowledge_reader
 from app.models import EventRecord, KnowledgeBody, KnowledgeEntry
 from app.services import bot_knowledge, bot_rooms
 from tests import conftest
@@ -53,6 +54,7 @@ def test_bot_searches_room_text_and_knowledge_bodies_in_thai_and_english(db, wor
         transcript = room["content"][0]["text"]
         assert re.findall(r"\(id ([\w-]+)\)", transcript) == [f"message-{key}"]
         assert samples[key] in transcript
-        knowledge = bot_knowledge.search(db, wid, cfg.agent_name, ASKER, term)
+        may_read = knowledge_reader(db, wid, cfg.agent_name, ASKER)
+        knowledge = bot_knowledge.search(db, wid, cfg.agent_name, ASKER, term, may_read=may_read)
         assert re.findall(r"^- id ([\w-]+)", knowledge, re.M) == [f"entry-{key}"]
         assert samples[key] in knowledge
