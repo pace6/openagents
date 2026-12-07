@@ -149,10 +149,24 @@ package "Business Logic" as BL #D6EAF8 {
   }
   package "Approval" as KAp #D6EAF8 {
     component OAp [
-    request_approval, decide_approval
-    check_approval
+    request_approval, read_approval, list_approvals
+    read_policy, replace_policy, decide_approval, expire_approvals
     ]
     interface "Approvals" as PAp
+    interface "ApprovalPolicies" as PApo
+    interface "ApprovalAccess" as PAac
+    interface "ApprovalSubjects" as PAs
+    interface "ApprovalApplicability" as PAapp
+    interface "ApprovalStaging" as PAst
+    interface "ApprovalMessages" as PAmsg
+    interface "ApprovalDecisionBridges" as PAbridge
+  }
+  package "Notifications" as KNo #D6EAF8 {
+    component ONo [
+    notify, list_notifications, read_notification
+    mark_read, mark_all_read, mark_channel_read, dismiss
+    ]
+    interface "NotificationAccess" as PNaccess
   }
   package "Shared driven ports" as KOut #D6EAF8 {
     interface "UnitOfWork" as PUow
@@ -167,6 +181,7 @@ package "Infrastructure" as I {
   [PostgreSQL adapters] as Pg
   [Redis adapters] as Rd
   [File storage adapter] as Fs
+  [Policy model adapter] as Llm
   [Push and email adapters\n(APNs, FCM, email)] as Push
   [Agent runtime adapters\n(agent network, cloud, hosted\nand Workspace-run bots)] as Rt
 }
@@ -226,9 +241,17 @@ ORt --> PUow
 ORt --> PMsg
 ORt --> PDel
 OAp --> PAp
-OAp --> PMsg
-OAp --> PDel
+OAp --> PApo
+OAp --> PAac
+OAp --> PAs
+OAp --> PAapp
+OAp --> PAst
+OAp --> PAmsg
+OAp --> PAbridge
 OAp --> PNo
+ONo --> PNo
+ONo --> PNaccess
+ONo --> PAp
 
 PUow <|.. Pg
 PWs <|.. Pg
@@ -249,6 +272,13 @@ PGr <|.. Pg
 PBr <|.. Pg
 PRt <|.. Pg
 PAp <|.. Pg
+PApo <|.. Pg
+PAac <|.. Pg
+PAs <|.. Pg
+PAapp <|.. Llm
+PAst <|.. Pg
+PAmsg <|.. Pg
+PNaccess <|.. Pg
 PMsg <|.. Pg
 PFc <|.. Fs
 PIe <|.. Push
@@ -280,7 +310,8 @@ endlegend
 |Browser |Browser tab and saved context |No |BrowserTabs
 |Sharing |Owner, grant, group |Yes |Grants, Groups
 |Routine |Routine and one-shot timer. A routine run is its fire message. |No |Routines, RoutineAccess, RoutineContext, Timers, ScheduledMessages, DuePassWork
-|Approval |Approval request and policy |No (Domain model, open question 5) |Approvals
+|Approval |Approval request and policy |No (Domain model, open question 5) |Approvals, ApprovalPolicies, ApprovalAccess, ApprovalSubjects, ApprovalApplicability, ApprovalStaging, IssueApprovalStaging, ApprovalMessages, ApprovalDecisionBridges
+|Notifications |Inbox notification and personal signals |No |Notifications, NotificationAccess
 |(shared) |One operation's writes; message in a room or a DM with its reactions and read markers; delivery to an agent; telling a person; command to an agent |Message: yes; the rest: no |UnitOfWork, Messages, Delivery, Notifications, AgentCommands
 |===
 
@@ -566,7 +597,7 @@ Each operation that sends a command shows the saved command to the clients watch
 |===
 |Sub use case |Driving port |Driven ports
 |Participant: open an issue on its own or link it to a room |`open++_++issue(author, draft, reader)` |`Rooms.room`, `IssueRoomAccess.can++_++view++_++room`, `Issues.participant`, `IssueAttachments.knowledge`, `IssueAttachments.files`, `IssueAttachments.may++_++share++_++file`, `IssueAttachments.make++_++public`, `Issues.highest++_++number`, `Issues.create`, `Issues.link++_++room`, `Boards.get`, `IssueSignals.mentioned`, `IssueSignals.assigned`
-|Person: delete an issue by its number or id |`delete++_++issue(key, viewer)` |`Issues.get`, `Issues.linked++_++rooms`, `Issues.room++_++is++_++shared`, `Rooms.retire`, `IssueBridges.cancel++_++workflow`, `IssueBridges.expire++_++approvals`, `IssueBridges.dismiss++_++notifications`, `Issues.delete`
+|Person: delete an issue by its number or id |`delete++_++issue(key, viewer)` |`Issues.get`, `Issues.linked++_++rooms`, `Issues.room++_++is++_++shared`, `Rooms.retire`, `IssueBridges.cancel++_++workflow`, `ApprovalStaging.expire++_++room++_++approvals`, `Notifications.dismiss++_++issue`, `Issues.delete`
 |Person: create an issue board |`create++_++board(viewer, name)` |`Boards.name++_++in++_++use`, `Boards.create`
 |Person: rename an issue board |`rename++_++board(viewer, board++_++id, name)` |`Boards.get`, `Boards.name++_++in++_++use`, `Boards.rename`
 |Person: delete an issue board |`delete++_++board(viewer, board++_++id)` |`Boards.lock++_++order`, `Boards.get`, `Issues.board++_++cards`, `Issues.save`, `Boards.delete`
@@ -596,7 +627,7 @@ The operation locks the Workspace before reading the highest existing issue numb
 |Participant: add people or agents to an issue’s roster |`add++_++participants(key, author, entries)` |`Issues.get`, `IssueDiscussionAccess.participant`, `Issues.touch`, `Issues.save`, `IssueSignals.participants++_++added`
 |Participant: remove an agent from the roster |`remove++_++agent(key, entry)` |`Issues.get`, `Issues.touch`, `Issues.save`
 |Person: set the issue’s request rule for their own agents |`set++_++agent++_++sharing(key, person, mode)` |`Issues.get`, `IssueDiscussionStore.save++_++sharing`, `Issues.save`
-|Participant: read the issue and its discussion |`read++_++discussion(key, reader)` |`Issues.get`, `IssueDiscussionStore`, `IssueDiscussionAccess`, `IssueBridges.discussion++_++approvals`
+|Participant: read the issue and its discussion |`read++_++discussion(key, reader)` |`Issues.get`, `IssueDiscussionStore`, `IssueDiscussionAccess`, `ApprovalStaging.discussion++_++approvals`
 |Task: link a named work room to its issue id |`stage++_++task++_++work++_++link(issue++_++id, room++_++name)` |`IssueDiscussionStore.stage++_++task++_++work++_++link`
 |Room routing and approval: find the issue attached to a work room |`issue++_++for++_++room(room)` |`IssueDiscussionStore.issue++_++for++_++room`
 |Room routing and approval, Tasks, events, thread access and review handoff: check if an agent can be asked to work on an issue |`request++_++access(issue, agent, email)` |`IssueDiscussionAccess.can++_++request`, `Issues.linked++_++rooms`, `IssueDiscussionStore.authors`, `IssueDiscussionStore.sharing`
@@ -807,12 +838,58 @@ Timer writes go to the first Routine claim attempt's commit, including a losing 
 [cols=",,",options="header",]
 |===
 |Sub use case |Driving port |Driven ports
-|Agent: request approval for an action |`request++_++approval(agent, action, details, risk)` |`Approvals.save`, `Notifications.notify` (approvers)
-|Approver: approve or reject |`decide++_++approval(approver, approval, decision, note)` |`Approvals.decide`, `Messages.append` (a partial approval: a note in the room that wakes no one; a decision that resolves the request: a message to the agent), `Delivery.deliver` (only when the decision resolves the request)
-|Agent: check the decision |`check++_++approval(agent, approval)` |`Approvals.get`
+|Agent: request approval for an action |`request++_++approval(workspace, request)` |`ApprovalSubjects.workspace`, `ApprovalAccess.agent++_++owner`, `ApprovalPolicies.read`, `ApprovalApplicability.match`, `ApprovalStaging.create`, `ApprovalAccess.event++_++write++_++allowed`, `ApprovalMessages.prepare`, `ApprovalMessages.refused`, `ApprovalMessages.stage`, `ApprovalSubjects.task`, `ApprovalSubjects.park`, `ApprovalAccess.reviewers`, `Notifications.notify`
+|Participant: read one request |`read++_++approval(workspace, approval++_++id, requesting++_++agent)` |`Approvals.get`, `ApprovalAccess.agent++_++owner`
+|Participant: list requests and pending counts |`list++_++approvals(workspace, query)` |`Approvals.page`, `Approvals.pending++_++by++_++agent`, `ApprovalAccess.owners`
+|Participant: read effective and saved policy |`read++_++policy(workspace, scope)` |`ApprovalPolicies.read`
+|Admin or Workspace credential holder: replace a policy |`replace++_++policy(workspace, scope, rules, caller)` |`ApprovalAccess.reviewer++_++role`, `ApprovalAccess.policy++_++editor`, `ApprovalPolicies.replace`, `ApprovalPolicies.read`
+|Approver: approve or reject a pending request |`decide++_++approval(workspace, approval++_++id, caller, decision)` |`Approvals.lock`, `ApprovalAccess.decision++_++actor`, `ApprovalStaging.update`, `ApprovalAccess.agent++_++owner`, `ApprovalAccess.event++_++write++_++allowed`, `ApprovalMessages.prepare`, `ApprovalMessages.refused`, `ApprovalMessages.stage`, `ApprovalSubjects.task`, `ApprovalSubjects.unpark`, `ApprovalDecisionBridges`, `ApprovalSubjects.decision++_++delivery`
+|Scheduler: expire due requests |`expire++_++approvals()` |`Approvals.due`, `ApprovalStaging.update`, `ApprovalSubjects.workspace`, `ApprovalAccess.agent++_++owner`, `ApprovalAccess.event++_++write++_++allowed`, `ApprovalMessages.prepare`, `ApprovalMessages.refused`, `ApprovalMessages.stage`
+|Issues: read approvals mentioned by the discussion |`discussion++_++approvals(workspace, rooms)` (IssueApprovalStaging) |`Approvals.discussion`
+|Issues: expire requests tied to retired work rooms |`expire++_++room++_++approvals(workspace, rooms, when)` (IssueApprovalStaging) |`Approvals.in++_++rooms`, `ApprovalStaging.update`
 |===
 
-The approval record also carries access requests and service requests (S2, G9); a decision on one of those resolves it through its own module, when that part is refactored.
+A request is an ordinary action, room, issue or service held work, direct-agent or thread-agent consent, or artifact publication. The ordinary action request takes a supported action kind, the proposed action and optional details, risk, assignee and requester. A decision is an approval or rejection with an optional note. The request kind selects which terminal staging contract applies.
+
+The REST request answers 404 for a missing Workspace, 401 for refused credentials, then 400 for an unsupported action kind, a blank action or a blank room, in that order. REST retains its declared source, assignee and requester. A bot tool accepts its signed room context, derives the requester from that context, and refuses a direct chat, an unknown kind or a blank action in that order. A bot check refuses an absent or foreign request, including a request made by another bot. The REST reads check the Workspace and credential. They impose no room check. A missing or foreign id answers 404. Listing `assignee=me` requires a signed-in caller. The list filters the requested rows and computes pending counts for the whole Workspace.
+
+Policy replacement answers 404 for a missing Workspace, then 403 if the caller fails the admin check. It answers 400 for invalid rules. It refuses excessive rules, duplicate ids, malformed conditions or unknown kinds, invalid named member requirements, stray approver emails and unsupported policies in request order. The policy read returns the effective rules together with the saved Workspace and room rules. Room legacy rules replace Workspace legacy rules of the same kind. Custom conditions remain additive. The model classifies applicability only, before the request writes. Only `no++_++match` removes a safeguard. Missing, failed, malformed or uncertain answers keep it.
+
+The request applies saved rules, named reviewers, the owning person and the fallback for uncovered action kinds. A saved block cannot become an allow or an owner exception. An owned agent acting for a named person other than its owner can require the owner's decision in place of a saved allow or named reviewers. Uncovered repository reads are allowed. Uncovered deploy, spend, external send, repository write, delete, shell and other actions ask the owner when there is one, or require an admin. A request made by the generic entry gets a default deadline when it remains pending. A consent request or artifact publication request has no generic deadline.
+
+An ordinary request flushes its record, stages its room card and commits immediately if that unpinned card was accepted. It then parks the task and stages the appropriate approval notifications for pending requests. The final commit saves those writes. A refusal to stage an unpinned card can leave a saved request without its card. A raised write failure rolls back the current transaction. A failure after the card commit leaves the request and card saved.
+
+Boundary verifies the Workspace credential and identifies the caller before `decide++_++approval`. The operation locks the approval row and refuses a missing row with 404 before it refuses a nonpending row with 400. It then reads and refreshes the actor through Access, on that same transaction. The signed-in actor's role and profile at that point supply the authority and the event label. On a legacy Workspace that does not require sign-in, its matching shared credential can act as the token actor. The no-actor, named-reviewer, assignee and role refusals remain distinct 403 outcomes.
+
+An owner-only request permits just the named owner. A request with named reviewers permits a current member or higher who has not voted and is a named reviewer or fills an unmet role requirement. A request without those requirements checks the minimum role. An assignee must meet the role, and only an admin or owner meeting it may replace an assignee. A rejection resolves the request at once. An approval records its vote, and stays pending until all named and role requirements are met. A saved partial card commits the vote and card before the final commit. It does not wake the agent or resume the task.
+
+An ordinary terminal decision flushes the resolution, stages its targeted chat, restores a parked linked task to In progress and commits once. A failed pinned append or task write aborts the decision. The approve entry checks the hosted recipient and saved event after that commit and can submit a hosted wake. The reject entry submits no direct wake. A consent or held-work bridge stages its current decision in the same session, under the approval lock. The artifact bridge waits for storage before flushing the decision. The consent bridge locks the agent before reading current ownership and room participation. The artifact bridge keeps its existing link lock and storage order. On approval, the held-work bridge rechecks ownership, participation and the request right for held room and Issue work. If the destination room belongs to a service, it also rechecks the requester's access to that service.
+
+The scheduler selects due pending requests on a separate session without taking the resolver lock. It updates and flushes the whole batch before any notice. Each notice reads its Workspace and checks the current event credential before staging. An accepted notice can commit the batch and the notice. Missing Workspaces skip the notice. A refusal can leave a saved expiry without a notice. A write failure rolls back only the current transaction. A final commit saves remaining expiry writes. Expiry sets no resolution event id, submits no hosted wake, and leaves tasks parked.
+
+*Notifications*
+
+*Person: learn about and clear Workspace activity.* Why: people can find a notification even when a push did not arrive.
+
+[cols=",,",options="header",]
+|===
+|Sub use case |Driving port |Driven ports
+|Participant: file a notification |`notify(workspace, draft)` |`Notifications.notify`
+|Participant: list notifications and the unread count |`list++_++notifications(workspace, viewer, query)` |`NotificationAccess.hidden++_++rooms`, `Notifications.page`, `Notifications.unread++_++count`, `Approvals.statuses`
+|Participant: find the notification and Workspace by id |`locate(notification++_++id)` |`Notifications.locate`
+|Participant: read a notification by id or open a push |`read++_++notification(notification)` |Uses the authorized notification from `locate`
+|Participant: mark one notification read |`mark++_++read(notification)` |`Notifications.mark++_++read`
+|Participant: mark active inbox items read |`mark++_++all++_++read(workspace)` |`Notifications.mark++_++all++_++read`
+|Participant: clear their channel’s signals |`mark++_++channel++_++read(workspace, viewer, channel)` |`Notifications.mark++_++channel++_++read`
+|Participant: dismiss a notification |`dismiss(notification)` |`Notifications.dismiss`
+|Issues: dismiss notifications that point at a retired issue or its rooms |`dismiss++_++issue(workspace, issue, rooms)` (Notifications staging) |`Notifications.dismiss++_++issue`
+|===
+
+A Workspace list checks the credential, scopes a person's rows to the person and their readable rooms, and retains the machine's Workspace scope. Signals need a signed-in person and must be addressed to that person and within the unread time window. A list that mixes signals and inbox items applies the personal audience to the entire list. The unread count uses the same audience and kinds, independently of the page. The list adds the current Approval status when the action reference names an approval.
+
+Notification creation answers 404 for a missing Workspace, 401 for refused credentials and 400 for an unsupported priority, in that order. Detail, mark-read and dismiss load the notification and its Workspace before the credential check. A missing notification or Workspace answers 404, including before a bad credential returns 401. These id operations do not add the list's audience check. Mark-read and dismiss each commit, even for a repeat. Read-all commits the mark for all active unread non-signal rows in the Workspace. Read-channel marks the signed-in person's unread signals in that channel and answers zero without committing for other callers. Issue dismissal stages in the Issue delete transaction.
+
+Notification staging flushes the row to obtain its id. A push-enabled row registers dispatch after its commit. Delivery checks the committed row in a separate session before sending, and uses the saved recipient, sender, reason and action reference. Rollback leaves no row to deliver. A failed push leaves the notification saved. Approval, guest-share and ordinary high-priority notifications keep their own reasons and links. The phone badge keeps counting distinct pending approvals addressed to the person, alongside unread active mentions and direct messages.
 
 [[14-driven-ports-and-their-contracts]]
 === 1.4 Driven ports and their contracts
@@ -844,7 +921,8 @@ For a raw event, a presented person’s bearer identity takes precedence over th
 |Messages: `append`, `page`, `get`, `save++_++reaction`, `save++_++read++_++marker` |A message in a room or a DM, its reactions, and what a participant has read |`append` with a key is idempotent within the Workspace and the sender: a retry with the same key and the same message (recipient, content, attachments, metadata and visibility) returns the saved message; the same key with any difference is refused. `page` returns, in (time, id) order and paged by a cursor on that order, one room's or DM's messages that the reader may see, together with the changes to them (a recall, an edit) that a reader needs to show them correctly; it leaves out a kind of message only when the caller asks. Hiding recalled messages and routing copies from a person's view is the operation's choice, not `page`'s. `save++_++reaction` is idempotent per person and reaction. `save++_++read++_++marker` only moves forward, never past the server's time, and clears the person's DM and mention signals up to the marker in the same unit of work. |Which of two messages written at the same moment through different entry paths comes first; (time, id) still gives one fixed order to read them in
 |Delivery: `deliver(agent, item)` |Telling an agent that an item is for it |Runs after the commit. For an agent that connects through the agent network and polls, a wake only: it tells the agent to read its inbox and carries no content; an agent that missed the wake finds the item on its next inbox read, if the item is committed and still visible to it. For a bot that Workspace or a provider runs (cloud, hosted, Workspace-run), it hands over the saved item and starts the bot's run. The Hermes, Pixel Bot and Erawan OPS runtimes record the runs they start and pick them up after a restart. |Arrival and retry. A bot that Workspace or a provider runs does not poll: a run that fails or times out is posted as an error where the item was, but a delivery lost before it runs is reported nowhere. A run picked up after a restart may still end in an error.
 |Inbox: `after(agent, cursor)` |The items waiting for an agent |Returns, in (time, id) order after the cursor, among the items the agent may see: the items addressed to it, and messages people posted without addressing any agent. With a room scope, only items in rooms the agent is a member of. A live assistant note is returned only to the agent it is addressed to, on a read without a scope; if the notes cannot be read, the call fails, so the agent reads again from the same cursor. `take++_++inbox` marks each assistant note on the page as delivered to its agent in its unit of work, so the marks are saved only when the page is returned: all or none. Recording in the note store that the agent has read a note (which starts the note's idle expiry) is an effect after the commit, so a failed page leaves no note read. An agent's control commands are not inbox items (2.3). |An item committed late with a time before the cursor; the stream head settles before it is read, which makes this rarer but does not exclude it
-|Notifications: `notify(person, item)` |Telling a person |Records an in-app notification for the person, with what it points to, in the unit of work. Its push runs after the commit. |The push's arrival or order
+|Notifications: `notify`, `locate`, `page`, `unread++_++count`, `mark++_++read`, `mark++_++all++_++read`, `mark++_++channel++_++read`, `dismiss`, `dismiss++_++issue` |Workspace notifications and personal signals |Stages inbox rows, read markers and dismissal in the open unit of work. `locate` returns the notification with its Workspace before credential checking. Pages and counts use the operation's audience and signal criteria. `dismiss++_++issue` stages dismissal by issue or retired room in the Issue transaction. Push-enabled rows register dispatch after commit and delivery checks the saved row again. |Push arrival, push order, or push for a missing row.
+|NotificationAccess: `hidden++_++rooms` |Rooms a signed-in recipient cannot read |Returns the hidden room names through the existing room visibility helper until Sharing/Workspace moves the Access rule. |That a room's visibility stays true after the read.
 |InviteEmail: `send(invite)` |Sending an invite by email |Runs after the commit. |Arrival
 |Rooms: `room`, `builtin++_++assistant`, `create`, `retire`, `agent++_++names`, `human++_++emails`, `agent++_++membership`, `add++_++person`, `add++_++agent`, `remove++_++agent`, `remove++_++person`, `save++_++master`, `save++_++owner`, `reassign++_++master`, `append++_++lifecycle++_++event` |A room and its members |`room` finds a room by name in its Workspace. `builtin++_++assistant` reports whether the Workspace has the built-in Yumi. `create` stages the room and returns its identity for the rest of the unit of work. `retire` stages deletion of the selected room without committing. `agent++_++names` returns all agent members ordered by name; `human++_++emails` returns the person members' email addresses; `agent++_++membership` returns the membership of a specific agent when present. `add++_++person` and `add++_++agent` stage a membership. `remove++_++agent` and `remove++_++person` remove the requested memberships. `save++_++master` sets or clears the master chosen by the operation. `save++_++owner` replaces the owner and can stage that person's room membership with the change. `reassign++_++master` changes the master in each room of the Workspace that had the removed agent as its master, to the successor or to no master. `append++_++lifecycle++_++event` stages the event with its assigned timestamp and event visibility in the same unit of work. |A room change reaching a live subscriber.
 |RoomAccess: `identify`, `agent`, `workspace++_++member`, `can++_++view++_++room`, `can++_++use++_++agent` |A participant and their access to a room and to an agent |`identify` resolves the participant from the event source and credential; a bearer can update the caller's user record in the unit of work. `agent` returns a Workspace agent and its owner and runtime type, if present. `workspace++_++member` reports whether an email belongs to a Workspace member. `can++_++view++_++room` and `can++_++use++_++agent` report the participant's access under the Workspace's grants and ownership. |That the participant may change the room's membership. Room applies its own rules.
@@ -864,7 +942,7 @@ For a raw event, a presented person’s bearer identity takes precedence over th
 |Presence: `append` |A browser connection joining, reporting presence or leaving |Stages the presence event with its sender, destination, payload, visibility and metadata. Returns the saved event with its id and time for the presence poll. |A browser reporting when it leaves, or a live subscriber receiving the event.
 |Issues: `highest++_++number`, `share++_++workspace++_++key`, `create`, `save`, `delete`, `get`, `find`, `count`, `active++_++counts`, `board++_++version`, `labels`, `list++_++details`, `board++_++cards`, `lane++_++ranks`, `spread++_++lane`, `linked++_++rooms`, `link++_++room`, `stored++_++comments`, `room++_++is++_++shared`, `participant`, `agent`, `agent++_++author`, `touch`, `append++_++comment` |An issue, its rank, its room links and its comments |`highest++_++number` locks the Workspace and returns its highest existing issue number, or no number. `share++_++workspace++_++key` shares the Workspace key before an ordered write. `create` stages the issue with the number chosen by the operation. `get` finds the issue by Workspace number or id and can lock it for a write. `find` returns the requested list or lane page. `count` counts issues that match the supplied board and filters. `active++_++counts`, `board++_++version` and `labels` return the facts for the board and label views. `list++_++details` returns comment counts and linked rooms for the issues in a list. `board++_++cards` locks the board’s issues in id order. `lane++_++ranks` returns ranks in order and `spread++_++lane` updates only cards still in that lane, preserving their activity times. `save` stages the changed issue and rank in the same unit of work as its history and notifications. `linked++_++rooms` returns the existing room links. `link++_++room` stages a link and updates issue activity. `stored++_++comments` reads persisted comments and copies of results for a bot’s page. `room++_++is++_++shared` reports other issue links. `participant` finds a person who belongs to the Workspace by email. `agent` finds an agent by name and returns its ownership facts when present. `agent++_++author` returns the author and display name for the bot’s issue receipt and activity. `touch` updates the issue’s activity time. `delete` writes the issue-deletion audit log and stages removal of the issue before the operation commits. `append++_++comment` records the comment and its activity together. The stored copy of a source result is unique per issue. |An issue number being reserved permanently after its issue is deleted. Delivery of a live update.
 |IssueAttachments: `knowledge`, `files`, `may++_++share++_++file`, `make++_++public` |Files and Knowledge selected for an issue |`knowledge` and `files` return a fact for each supplied id that exists in the Workspace, with its active status and the caller’s readability. Readability may be unevaluated when the selection contains a missing, inactive or unreadable item. `may++_++share++_++file` reports whether the caller may share the selected file. The adapter reads a file's readability through Files' FileAccess. It gets the share fact and a Knowledge entry's readability from the access model until the Files writes and the Knowledge slice move those rules. `make++_++public` stages the operation’s chosen visibility change in the caller’s unit of work. |That a selected item exists, is active, or can be read or shared.
-|IssueBridges: `discussion++_++approvals`, `cancel++_++workflow`, `expire++_++approvals`, `dismiss++_++notifications` |Approval discussion and the workflow, approval and notification changes required on deletion |`discussion++_++approvals` returns issue-agent approvals in the supplied visible linked rooms. The Approval/Sharing slice moves this read and `expire++_++approvals` to Approvals. `cancel++_++workflow` writes the cancellation directly in the caller’s unit of work. It matches `services.workflow.cancel++_++run`: running and paused runs of the retired work room in the Workspace become cancelled. The Workflow slice replaces this bridge with Workflow’s port. `expire++_++approvals` stages expiry of pending approvals in retired rooms. `dismiss++_++notifications` stages dismissal of active notifications that point to the issue or retired rooms. The Notifications slice moves this write to Notifications. The bridge uses the caller’s unit of work for each read or write. |Delivery of a notification or an update to a live subscriber.
+|IssueBridges: `cancel++_++workflow` |Workflow cancellation on room retirement |`cancel++_++workflow` stages the cancellation in the caller’s unit of work. Running and paused runs of the retired work room in the Workspace become cancelled. This matches `services.workflow.cancel++_++run`. The Workflow slice replaces the bridge with Workflow’s port. |An update to a live subscriber.
 |IssueDiscussionStore: `room`, `authors`, `event`, `copied`, `append`, `comment++_++receipt`, `discussion`, `latest`, `sharing`, `save++_++sharing`, `issued++_++shares`, `active++_++agents`, `issue++_++for++_++room`, `stage++_++task++_++work++_++link`, `issue++_++by++_++id`, `task++_++context`, `knowledge++_++references`, `ordered++_++files` |Stored discussion, roster and linked work |`room` loads a nondeleted room by name. `authors` loads the saved comment authors. `event` reads a Workspace event by receipt id. `copied` finds a saved copy by issue id and source receipt id. `append` stages a comment or result and its issue activity; `comment++_++receipt` returns its saved fields. `discussion` loads comments and the eligible work replies in the supplied rooms; `latest` returns the latest agent reply per requested room. `sharing` reads a person’s issue-sharing preference; `save++_++sharing` stages it. `issued++_++shares` and `active++_++agents` list enabled issue-sharing preferences and nonremoved agents. `issue++_++for++_++room` reads the issue linked to the specified work room or its Task. `stage++_++task++_++work++_++link` stages an absent Task room link without a commit or activity change. `issue++_++by++_++id` finds the issue by stored id. `task++_++context` reads the issue and its ten most recent non-status comments for the Task. `knowledge++_++references` and `ordered++_++files` return active records in the requested order. |An issue number being usable as the stored issue id for a copy-collision lookup. Delivery of a wake or signal.
 |IssueRoomAccess: `can++_++view++_++room` |Visibility of the requested room |`can++_++view++_++room` returns whether the caller can read the named room through `services.visibility.can++_++view++_++channel++_++name`. The Sharing/Access slice moves this rule. |That a room with that name exists.
 |IssueDiscussionAccess: `participant`, `can++_++view++_++room`, `public++_++room`, `can++_++request`, `owner++_++name`, `file++_++facts`, `knowledge++_++facts` |Visibility, membership and request-right facts |`participant` returns the person’s Workspace membership or the agent’s status and personal-assistant identity. It checks the agent’s identity through `personal++_++assistant.is++_++yumi` until the personal assistant’s rules move. `can++_++view++_++room` uses `services.visibility.can++_++view++_++channel++_++name` to check whether the caller can read the room. `public++_++room` uses `access++_++model.resource++_++for++_++channel` to check whether the room is public. The Sharing/Access slice moves both visibility rules. `can++_++request` reads the agent request right through `access++_++model.explain` and `personal++_++assistant.is++_++yumi`. The Approval/Sharing slice moves this request-right read. `owner++_++name` reads the agent owner’s display name from the user record when present. `file++_++facts` and `knowledge++_++facts` return active records and the caller’s read access, through Files' FileAccess and `access++_++model.can++_++read++_++knowledge`. The Knowledge slice moves its rule. Issues applies the request, roster, tag, reply and attachment rules. |That an eligible agent is online, or that a fact stays true after the request’s transaction.
@@ -884,7 +962,15 @@ For a raw event, a presented person’s bearer identity takes precedence over th
 |DuePassWork: `open`. DueTick: `watch++_++expiry`, `finish` |The due pass's work and carried writes |`open` supplies a work scope for one tick. `watch++_++expiry` runs Watch on the same session, indicating whether the tick carries timer writes. `finish` commits any remaining writes and re-raises a recovered Watch transaction failure after the commit. Infrastructure handles transaction recovery. |A final commit if a failure invalidates the tick's outer transaction.
 |RoutineAccess: `agent`, `personal++_++agent`, `source++_++room` |Routine owner and source-room facts |`agent` reads Workspace membership. `personal++_++agent` reads built-in personal-assistant identity using `is++_++yumi` until the personal assistant's rules move. That work has no assigned slice. `source++_++room` reads the room name and status in the selected Workspace. It applies no room-visibility or Sharing rule. |Agent availability or access to the room for any other purpose.
 |RoutineContext: `prepare` |Instructions for the proposed routine agreement |Uses the configured provider with the name, task, schedule and up to 8,000 characters of conversation history. It falls back to the name, task and schedule when the provider is missing or fails. |That generated instructions are stored if the agreement is rolled back.
-|Approvals: `save`, `get`, `decide` |An approval request and its decision |`decide` records a decision only while the request is pending, under a lock, so two decisions made at the same time cannot both resolve it. A rejection by a permitted approver resolves the request at once. An approval resolves it only when every named member and any required role has approved; until then the approval is recorded as partial. A decision on a resolved request is refused. |—
+|Approvals: `get`, `lock`, `page`, `pending++_++by++_++agent`, `due`, `discussion`, `in++_++rooms`, `statuses` |Approval requests and their projections |Returns the Workspace's requested record or filtered page and pending totals. `lock` returns the decision record under the row lock through the decision. `due` returns pending requests at or before the cutoff, without that lock. `discussion` returns issue-agent approvals in visible linked rooms. `in++_++rooms` supplies the pending approvals in the retiring rooms. `statuses` supplies current status by action reference. |That a read without the decision lock excludes a simultaneous change, or that an event exists for a request.
+|ApprovalPolicies: `read`, `replace` |Saved rules at a Workspace or room scope |Returns raw saved policy rules for the scope. Stages the validated replacement in the caller's unit of work, with the updater and the updated time. |That every action has a saved rule or that a condition applies.
+|ApprovalAccess: `agent++_++owner`, `owners`, `reviewers`, `reviewer++_++role`, `decision++_++actor`, `policy++_++editor`, `event++_++write++_++allowed` |Approval authority and shared event credential facts |Returns agent ownership and the roles of possible reviewers. `decision++_++actor` returns the actor, role and profile label after the row lock and pending check. It refreshes the user in the same transaction using Access's existing identity and role code until Sharing/Workspace moves it. `event++_++write++_++allowed` checks the shared Workspace credential on the Workspace loaded for that stage through Access. The fact uses the held Workspace record and returns the accepted message, with the existing scoped cleaning if that credential takes the scoped path. Each stage checks it just before staging. `policy++_++editor` refreshes the editor on the same transaction after rule validation. Sharing/Workspace moves the shared credential rule. |That a role authorizes a particular decision, or that a room accepts the post.
+|ApprovalApplicability: `match` |Whether a saved condition applies to the proposed action |Returns a condition classification. The model classifies only applicability and the operation combines the results with the policy. |An answer from an unavailable model, or a permission decision.
+|ApprovalSubjects: `workspace`, `task`, `park`, `unpark`, `decision++_++delivery` |Approval subjects and committed delivery input |Supplies the Workspace for an expiry notice and the task linked to the room. The task staging bridge saves the status the operation selects. Tasks replaces the bridge with its port. `decision++_++delivery` reads the saved resolution event and hosted eligibility after the decision commits. |A linked task, a resolution event, or a running hosted agent.
+|ApprovalStaging: `create`, `create++_++held`, `update`, `flush` |Approval writes |Stages creation and the specified changes to a loaded approval. Room, DM and deferred routing call `create++_++held` to stage the request on their own session and then stage its card and notification in that same transaction. The caller owns commit and rollback. Approval/Sharing push 3 replaces the held-work decision bridge. |A commit or automatic retries.
+|IssueApprovalStaging: `discussion++_++approvals`, `expire++_++room++_++approvals` |Approval records for Issues |Supplies the Issue discussion read and silently expires pending approvals in retiring rooms on the caller's unit of work. The caller owns commit and rollback. |A commit, card or notification from silent expiry.
+|ApprovalMessages: `prepare`, `stage`, `refused` |Approval card, decision and expiry messages |Prepares a message with its id, source, destination and targets. Stages through Room in the caller's transaction, preserving an ordinary decision's pinned target. Logs an event credential refusal when called by Approval. The caller decides whether an unpinned refusal continues or a pinned refusal aborts. |That Room accepts a stage or that a recipient acts.
+|ApprovalDecisionBridges: `artifact`, `consent`, `held++_++work` |Decisions that belong to another feature |Stages the existing decision under the approval lock in the same session. Consent and held work keep their fresh checks and are replaced by Approval/Sharing push 3. Artifact publication keeps its storage-before-flush order and is replaced by push 4. |An outside storage rollback or successful delivery of the resulting message.
 |===
 
 [[15-rules-the-operations-carry-from-the-vision]]

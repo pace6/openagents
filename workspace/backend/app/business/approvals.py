@@ -1,0 +1,547 @@
+"""Approval use cases and the ports they use in the caller's transaction."""
+
+import asyncio
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from enum import StrEnum
+from typing import Protocol, TypedDict
+
+from app.business.approval_cards import (
+    STATUS_APPROVED, STATUS_EXPIRED, STATUS_PENDING, STATUS_REJECTED, kind_class, notification_copy,
+    request_text, resolution_text, serialize,
+)
+from app.business.approval_policy import (
+    DEFAULT_ASK_KINDS, KINDS, POLICIES, POLICY_ADMIN, POLICY_ALLOW, POLICY_ANY, POLICY_BLOCK, POLICY_OWNER,
+    REQUIRED_MIN_ROLE, RISKS, WORKSPACE_SCOPE, ActionKind, ApprovalRefused, PolicyRule, can_resolve,
+    effective_rules, evaluate_policy, normalize_email, role_can_resolve, validate_rules,
+)
+from app.business.conversations import Message, UnitOfWork
+from app.business.notifications import NotificationDraft, NotificationStaging
+
+
+class SpecialApprovalKind(StrEnum):
+    SERVICE_REQUEST = "service_request"
+    ROOM_REQUEST = "thread_agent_request"
+    ISSUE_REQUEST = "issue_agent_request"
+    AGENT_CONSENT = "agent_sharing_request"
+    THREAD_CONSENT = "thread_agent_access_request"
+    PUBLIC_SHARE = "public_share_request"
+
+
+HELD_WORK = (SpecialApprovalKind.SERVICE_REQUEST, SpecialApprovalKind.ROOM_REQUEST, SpecialApprovalKind.ISSUE_REQUEST)
+CONSENT = (SpecialApprovalKind.AGENT_CONSENT, SpecialApprovalKind.THREAD_CONSENT)
+
+
+class DecisionKind(StrEnum):
+    APPROVE = "approve"
+    REJECT = "reject"
+
+
+@dataclass(frozen=True)
+class ApprovalDecision:
+    kind: DecisionKind
+    note: str | None
+
+
+class ApprovalAppendRefused(RuntimeError):
+    """The ordinary decision could not stage its pinned message."""
+
+
+@dataclass(frozen=True)
+class ApprovalCaller:
+    """An identity checked at entry. Access retains the proof for the in-transaction read."""
+    person: str | None
+    authorization: str | None
+    workspace_credential: str | None
+
+
+@dataclass(frozen=True)
+class DecisionActor:
+    id: str
+    label: str
+    role: str | None
+
+
+@dataclass(frozen=True)
+class ActionApproval:
+    room: str
+    agent: str
+    kind: ActionKind
+    action: str
+    details: str | None = None
+    risk: str | None = None
+    assignee_email: str | None = None
+    requester_email: str | None = None
+    include_owner_on_receipt: bool = True
+
+
+@dataclass(frozen=True)
+class HeldApprovalDraft:
+    room: str
+    agent: str
+    kind: SpecialApprovalKind
+    action: str
+    details: str
+    assignee: str
+    requirements: dict
+
+
+@dataclass(frozen=True)
+class ApprovalQuery:
+    status: str | None
+    room: str | None
+    kind: str | None
+    assignee: str | None
+    limit: int
+
+
+@dataclass(frozen=True)
+class ApprovalMessage:
+    source: str
+    room: str
+    payload: dict
+    approval_id: str
+    targets: tuple[str, ...] = ()
+
+
+class ApprovalWorkspace(Protocol):
+    id: str
+
+
+class ApprovalRecord(Protocol):
+    id: str
+    workspace_id: str
+    channel_name: str
+    requested_by: str
+    kind: str
+    action: str
+    details: str | None
+    risk: str | None
+    required_role: str
+    assignee_email: str | None
+    policy_requirements: dict | None
+    status: str
+    resolved_by: str | None
+    resolved_by_role: str | None
+    note: str | None
+    resolution_event_id: str | None
+    request_event_id: str | None
+    created_at: datetime | None
+    resolved_at: datetime | None
+    expires_at: datetime | None
+
+
+class TaskSubject(Protocol):
+    status: str
+
+
+class ApprovalWrite(TypedDict, total=False):
+    status: str
+    resolved_by: str
+    resolved_by_role: str | None
+    resolved_at: datetime
+    note: str | None
+    request_event_id: str
+    resolution_event_id: str
+    policy_requirements: dict
+
+
+@dataclass(frozen=True)
+class DecisionReceipt:
+    approval: dict
+    wake: Message | None
+
+
+class Approvals(Protocol):
+    def get(self, workspace: str, approval_id: str, requesting_agent: str | None = None) -> ApprovalRecord | None: ...
+    def lock(self, workspace: str, approval_id: str) -> ApprovalRecord | None: ...
+    def page(self, workspace: str, query: ApprovalQuery) -> Sequence[ApprovalRecord]: ...
+    def pending_by_agent(self, workspace: str) -> dict[str, int]: ...
+    def due(self, cutoff: datetime) -> Sequence[ApprovalRecord]: ...
+    def discussion(self, workspace: str, rooms: Sequence[str]) -> Sequence[ApprovalRecord]: ...
+    def in_rooms(self, workspace: str, rooms: Sequence[str]) -> Sequence[ApprovalRecord]: ...
+    def statuses(self, workspace: str, ids: Sequence[str]) -> dict[str, str]: ...
+
+
+class ApprovalPolicies(Protocol):
+    def read(self, workspace: str, scope: str) -> "SavedPolicy | None": ...
+    def replace(self, workspace: str, scope: str, rules: list, editor: str) -> "SavedPolicy": ...
+
+
+class SavedPolicy(Protocol):
+    rules: list
+
+
+class ApprovalAccess(Protocol):
+    def agent_owner(self, workspace: str, agent: str) -> str | None: ...
+    def owners(self, workspace: str) -> dict[str, str | None]: ...
+    def reviewers(self, workspace: str) -> Sequence[tuple[str, str]]: ...
+    def reviewer_role(self, workspace: str, email: str | None) -> str | None: ...
+    def decision_actor(self, workspace: ApprovalWorkspace, caller: ApprovalCaller) -> DecisionActor | None: ...
+    def policy_editor(self, caller: ApprovalCaller) -> str: ...
+    def event_write_allowed(self, workspace: ApprovalWorkspace, message: Message) -> Message | None: ...
+
+
+class ApprovalApplicability(Protocol):
+    def match(self, conditions: list, action: str, details: str | None) -> dict: ...
+
+
+class ApprovalSubjects(Protocol):
+    def workspace(self, workspace: str) -> ApprovalWorkspace | None: ...
+    def task(self, workspace: str, room: str) -> TaskSubject | None: ...
+    def park(self, task: TaskSubject) -> None: ...
+    def unpark(self, task: TaskSubject) -> None: ...
+    def decision_delivery(self, approval: ApprovalRecord, hosted_only: bool) -> Message | None: ...
+
+
+class HeldApprovalStaging(Protocol):
+    def create_held(self, workspace: str, draft: HeldApprovalDraft) -> ApprovalRecord: ...
+
+    def update(self, approval: ApprovalRecord, change: ApprovalWrite) -> None: ...
+
+
+class ApprovalStaging(HeldApprovalStaging, Protocol):
+    def create(self, workspace: str, request: ActionApproval, values: dict) -> ApprovalRecord: ...
+
+    def flush(self) -> None: ...
+
+
+def held_approval_draft(room, reviewer, details, trigger_id, snapshot) -> HeldApprovalDraft:
+    kind = SpecialApprovalKind(reviewer.kind)
+    return HeldApprovalDraft(room, reviewer.agent_name, kind,
+                             f"Start a task with {reviewer.display_name or reviewer.agent_name}",
+                             details, reviewer.email, {
+                                 "members": [reviewer.email], "approved_by": [], "role_required": None,
+                                 "role_approved": False, "service_trigger": snapshot, "trigger_event_id": trigger_id,
+                                 "agent_owner": reviewer.email if kind in (
+                                     SpecialApprovalKind.ROOM_REQUEST, SpecialApprovalKind.ISSUE_REQUEST) else None,
+                             })
+
+
+class IssueApprovalStaging(Protocol):
+    def discussion_approvals(self, workspace: str, rooms: Sequence[str]) -> Sequence[ApprovalRecord]: ...
+    def expire_room_approvals(self, workspace: str, rooms: Sequence[str], when: datetime) -> None: ...
+
+
+class ApprovalMessages(Protocol):
+    def prepare(self, workspace: ApprovalWorkspace, draft: ApprovalMessage) -> Message: ...
+    async def stage(self, workspace: ApprovalWorkspace, message: Message, *, pinned: str | None) -> bool: ...
+    def refused(self, workspace: ApprovalWorkspace) -> None: ...
+
+
+class ApprovalDecisionBridges(Protocol):
+    def artifact(self, workspace: ApprovalWorkspace, approval: ApprovalRecord, actor: DecisionActor) -> None: ...
+    def consent(self, workspace: ApprovalWorkspace, approval: ApprovalRecord, actor: DecisionActor) -> None: ...
+    def held_work(self, workspace: ApprovalWorkspace, approval: ApprovalRecord, actor: DecisionActor) -> None: ...
+
+
+class ApprovalExpiryPort(Protocol):
+    def expire_approvals(self, cutoff: datetime | None = None, *, tell_agents: bool = True) -> list[str]: ...
+
+
+class ApprovalPort(ApprovalExpiryPort, Protocol):
+    def request_approval(self, workspace: ApprovalWorkspace | str, request: ActionApproval) -> dict: ...
+    def read_approval(self, workspace: str, approval_id: str, requesting_agent: str | None = None) -> dict: ...
+    def list_approvals(self, workspace: str, query: ApprovalQuery) -> dict: ...
+    def read_policy(self, workspace: str, scope: str) -> dict: ...
+    def replace_policy(self, workspace: str, scope: str, rules: list[PolicyRule], caller: ApprovalCaller) -> dict: ...
+    def decide_approval(self, workspace: ApprovalWorkspace, approval_id: str, caller: ApprovalCaller,
+                        decision: ApprovalDecision) -> DecisionReceipt: ...
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _expiry(when: datetime) -> ApprovalWrite:
+    return {"status": STATUS_EXPIRED, "resolved_by": "system", "resolved_at": when}
+
+
+class IssueApprovalRecords:
+    def __init__(self, approvals: Approvals, staging: ApprovalStaging):
+        self.approvals = approvals
+        self.staging = staging
+
+    def discussion_approvals(self, workspace, rooms):
+        return self.approvals.discussion(workspace, rooms)
+
+    def expire_room_approvals(self, workspace, rooms, when):
+        for approval in self.approvals.in_rooms(workspace, rooms):
+            self.staging.update(approval, _expiry(when))
+
+
+class ApprovalOperations:
+    def __init__(self, work: UnitOfWork, approvals: Approvals, policies: ApprovalPolicies, access: ApprovalAccess,
+                 applicability: ApprovalApplicability, subjects: ApprovalSubjects, staging: ApprovalStaging,
+                 messages: ApprovalMessages, notifications: NotificationStaging, bridges: ApprovalDecisionBridges,
+                 ttl_hours: int):
+        self.work = work
+        self.approvals = approvals
+        self.policies = policies
+        self.access = access
+        self.applicability = applicability
+        self.subjects = subjects
+        self.staging = staging
+        self.messages = messages
+        self.notifications = notifications
+        self.bridges = bridges
+        self.ttl_hours = ttl_hours
+
+    def _serialize(self, row: ApprovalRecord, requester: str | None = None) -> dict:
+        return serialize(row, owner_email=self.access.agent_owner(row.workspace_id, row.requested_by),
+                         requester_email=requester)
+
+    def read_approval(self, workspace, approval_id, requesting_agent=None):
+        approval = self.approvals.get(workspace, approval_id, requesting_agent) if approval_id else None
+        if approval is None or approval.workspace_id != workspace or (
+                requesting_agent is not None and approval.requested_by != requesting_agent):
+            raise ApprovalRefused(404, "Approval not found")
+        if requesting_agent is not None:
+            return serialize(approval)
+        return self._serialize(approval)
+
+    def list_approvals(self, workspace, query):
+        rows = self.approvals.page(workspace, query)
+        owners = self.access.owners(workspace)
+        return {"approvals": [serialize(row, owner_email=owners.get(row.requested_by)) for row in rows],
+                "pending_by_agent": self.approvals.pending_by_agent(workspace)}
+
+    def _effective_rules(self, workspace, scope):
+        workspace_policy = self.policies.read(workspace, WORKSPACE_SCOPE)
+        channel_policy = self.policies.read(workspace, scope) if scope and scope != WORKSPACE_SCOPE else None
+        return effective_rules(workspace_policy.rules if workspace_policy else [],
+                               channel_policy.rules if channel_policy else [])
+
+    def read_policy(self, workspace, scope):
+        workspace_policy = self.policies.read(workspace, WORKSPACE_SCOPE)
+        channel_policy = self.policies.read(workspace, scope) if scope != WORKSPACE_SCOPE else None
+        return {"scope": scope, "rules": self._effective_rules(workspace, scope),
+                "workspace_rules": workspace_policy.rules if workspace_policy else [],
+                "channel_rules": channel_policy.rules if channel_policy else [],
+                "policies": list(POLICIES), "defaults": []}
+
+    def replace_policy(self, workspace, scope, rules, caller):
+        self.work.open()
+        try:
+            clean = validate_rules(rules, lambda email: self.access.reviewer_role(workspace, email))
+            saved = self.policies.replace(workspace, scope, clean, self.access.policy_editor(caller))
+            self._commit()
+        except Exception:
+            self.work.rollback()
+            raise
+        return {"scope": scope, "rules": self._effective_rules(workspace, scope), "saved": saved.rules}
+
+    def request_approval(self, workspace, request):
+        if request.kind not in KINDS:
+            raise ApprovalRefused(400, "Unsupported approval kind")
+        self.work.open()
+        try:
+            if isinstance(workspace, str):
+                workspace = self.subjects.workspace(workspace)
+            row = self._create_request(workspace, request)
+            self._commit()
+        except Exception:
+            self.work.rollback()
+            raise
+        if request.include_owner_on_receipt:
+            return self._serialize(row, request.requester_email)
+        return serialize(row, requester_email=request.requester_email)
+
+    def _create_request(self, workspace, request):
+        wid = str(workspace.id)
+        owner = self.access.agent_owner(wid, request.agent)
+        assignee = normalize_email(request.assignee_email)
+        requester = normalize_email(request.requester_email)
+        requirements = {}
+        rules = self._effective_rules(wid, request.room)
+        policy, note = evaluate_policy(rules, request.kind, request.action, request.details,
+                                       self.applicability.match, requirements=requirements)
+        covered = note is not None or any(
+            rule["kind"] in (request.kind, "other") for rule in rules if not rule["kind"].startswith("custom:"))
+        if not covered and request.kind in DEFAULT_ASK_KINDS:
+            policy = POLICY_ANY if owner else POLICY_ADMIN
+        if requirements.get("members"):
+            assignee = requirements["members"][0] if len(requirements["members"]) == 1 else None
+        elif owner and policy not in (POLICY_ALLOW, POLICY_BLOCK):
+            assignee = owner
+            requirements["owner_only"] = True
+        if (owner and requester and requester != owner and policy != POLICY_BLOCK
+                and (covered or requirements.get("members")) and (policy == POLICY_ALLOW or requirements.get("members"))):
+            policy, requirements, assignee = POLICY_ANY, {"owner_only": True}, owner
+            note = ((note + " ") if note else "") + "Asked for by someone other than the bot's owner, so the owner decides."
+        values = {
+            "required_role": policy if policy in REQUIRED_MIN_ROLE else POLICY_ANY,
+            "assignee_email": assignee, "policy_requirements": requirements or None,
+            "status": STATUS_PENDING, "note": note,
+        }
+        if policy in (POLICY_ALLOW, POLICY_BLOCK):
+            values.update(status=STATUS_APPROVED if policy == POLICY_ALLOW else STATUS_REJECTED,
+                          resolved_by="policy", resolved_at=_now())
+            if policy == POLICY_BLOCK:
+                values["note"] = "Blocked by workspace policy." + (" " + note if note else "")
+        else:
+            values["expires_at"] = _now() + timedelta(hours=self.ttl_hours)
+        row = self.staging.create(wid, request, values)
+        source = f"openagents:{request.agent}"
+        card = self.messages.prepare(workspace, ApprovalMessage(source, request.room, {
+            "content": request_text(row, requester), "message_type": "approval",
+            "approval": serialize(row, owner_email=owner, requester_email=requester),
+            **({"requester_email": requester} if requester else {}),
+        }, row.id))
+        self.staging.update(row, {"request_event_id": card.id})
+        self._post(workspace, card)
+
+        if row.status == STATUS_PENDING:
+            task = self.subjects.task(wid, request.room)
+            if task is not None and task.status != "need_input":
+                self.subjects.park(task)
+            title, message = notification_copy(row, requester)
+            for recipient in self._recipients(wid, requirements, assignee or owner, row.required_role):
+                self.notifications.notify(wid, NotificationDraft(
+                    source, title, message, priority="high", channel_name=request.room, reason="approval",
+                    recipient_email=recipient, kind=kind_class(request.kind), action_ref=row.id,
+                ))
+        self.staging.flush()
+        return row
+
+    def _recipients(self, workspace, requirements, assignee, role):
+        recipients = set(requirements.get("members") or [assignee])
+        if recipients == {None} and role in (POLICY_ADMIN, POLICY_OWNER):
+            recipients = {email for email, rank in self.access.reviewers(workspace)
+                          if email and role_can_resolve(rank, role)} or {None}
+        if requirements.get("members") and requirements.get("role_required"):
+            recipients.update(email for email, rank in self.access.reviewers(workspace)
+                              if role_can_resolve(rank, requirements["role_required"]))
+        return recipients
+
+    def decide_approval(self, workspace, approval_id, caller, decision):
+        self.work.open()
+        try:
+            row = self.approvals.lock(str(workspace.id), approval_id)
+            if row is None:
+                raise ApprovalRefused(404, "Approval not found")
+            if row.status != STATUS_PENDING:
+                raise ApprovalRefused(400, f"Approval is already {row.status}")
+            actor = self.access.decision_actor(workspace, caller)
+            self._check_reviewer(row, actor)
+            self._decide(workspace, row, actor, decision)
+            self._commit()
+        except Exception:
+            self.work.rollback()
+            raise
+        wake = None
+        if decision.kind == DecisionKind.APPROVE:
+            if row.kind in KINDS and row.status in (STATUS_APPROVED, STATUS_REJECTED):
+                wake = self.subjects.decision_delivery(row, hosted_only=True)
+            elif row.kind in HELD_WORK and row.status == STATUS_APPROVED:
+                wake = self.subjects.decision_delivery(row, hosted_only=False)
+        return DecisionReceipt(self._serialize(row), wake)
+
+    def _check_reviewer(self, row, actor):
+        if actor is None:
+            raise ApprovalRefused(403, "Sign in as a workspace member to resolve approvals")
+        if can_resolve(row, actor.id, actor.role):
+            return
+        if (row.policy_requirements or {}).get("members"):
+            raise ApprovalRefused(403, "Only the reviewers required by the policy may resolve this request")
+        if row.assignee_email and role_can_resolve(actor.role, row.required_role):
+            raise ApprovalRefused(403, f"This request is addressed to {row.assignee_email}; only they or an admin may resolve it")
+        raise ApprovalRefused(403, f"This action requires {row.required_role} approval; your role is {actor.role}")
+
+    def _partial_vote(self, row, actor, note):
+        requirements = row.policy_requirements or {}
+        if not requirements.get("members"):
+            return False
+        email = normalize_email(actor.id)
+        votes = sorted(set(requirements.get("approved_by", [])) | {email})
+        updated = {**requirements, "approved_by": votes,
+                   "decisions": [*requirements.get("decisions", []),
+                                 {"email": email, "role": actor.role, "note": note, "at": _now().isoformat()}]}
+        if requirements.get("role_required") and role_can_resolve(actor.role, requirements["role_required"]):
+            updated["role_approved"] = True
+        self.staging.update(row, {"policy_requirements": updated})
+        return not (set(updated["members"]).issubset(votes) and (
+            not updated.get("role_required") or updated.get("role_approved")))
+
+    def _decide(self, workspace, row, actor, decision):
+        approve = decision.kind == DecisionKind.APPROVE
+        note = (decision.note or "").strip() or None
+        if approve and self._partial_vote(row, actor, note):
+            self.staging.flush()
+            card = self.messages.prepare(workspace, ApprovalMessage(f"human:{actor.id}", row.channel_name, {
+                "content": f"Approval recorded from {actor.label}; waiting for the remaining reviewers.",
+                "message_type": "approval", "approval": self._serialize(row),
+            }, row.id))
+            self._post(workspace, card)
+            return
+
+        self.staging.update(row, {"status": STATUS_APPROVED if approve else STATUS_REJECTED,
+                                  "resolved_by": actor.id, "resolved_by_role": actor.role,
+                                  "resolved_at": _now(), "note": note})
+        if row.kind == SpecialApprovalKind.PUBLIC_SHARE:
+            self.bridges.artifact(workspace, row, actor)
+            return
+        self.staging.flush()
+        if row.kind in CONSENT:
+            self.bridges.consent(workspace, row, actor)
+            return
+        if row.kind in HELD_WORK:
+            self.bridges.held_work(workspace, row, actor)
+            return
+
+        message = self.messages.prepare(workspace, ApprovalMessage(f"human:{actor.id}", row.channel_name, {
+            "content": resolution_text(row, actor.label), "message_type": "chat", "sender_type": "human",
+            "sender_name": actor.label, "sender_id": actor.id, "mentions": [row.requested_by],
+            "approval": self._serialize(row),
+        }, row.id, (row.requested_by,)))
+        self.staging.update(row, {"resolution_event_id": message.id})
+        self._post(workspace, message, pinned=row.requested_by)
+        task = self.subjects.task(str(workspace.id), row.channel_name)
+        if task is not None and task.status == "need_input":
+            self.subjects.unpark(task)
+        self.staging.flush()
+
+    def expire_approvals(self, cutoff=None, *, tell_agents=True):
+        self.work.open()
+        try:
+            now = cutoff or _now()
+            rows = self.approvals.due(now)
+            ids = [row.id for row in rows]
+            for row in rows:
+                self.staging.update(row, _expiry(now))
+            if rows:
+                self.staging.flush()
+            if tell_agents:
+                for row in rows:
+                    workspace = self.subjects.workspace(row.workspace_id)
+                    if workspace is not None:
+                        content = (f"@{row.requested_by} ⌛ Not approved: nobody decided within "
+                                   f"{self.ttl_hours} hours, so do not do it: {row.action}")
+                        notice = self.messages.prepare(workspace, ApprovalMessage("system:approvals", row.channel_name, {
+                            "content": content, "message_type": "chat", "mentions": [row.requested_by],
+                            "approval": self._serialize(row),
+                        }, row.id, (row.requested_by,)))
+                        self._post(workspace, notice)
+            self._commit()
+            return ids
+        except Exception:
+            self.work.rollback()
+            raise
+
+    def _post(self, workspace, message, *, pinned=None):
+        async def stage():
+            allowed = self.access.event_write_allowed(workspace, message)
+            if allowed is None:
+                self.messages.refused(workspace)
+                if pinned:
+                    raise ApprovalAppendRefused("rejected by guard")
+                return False
+            return await self.messages.stage(workspace, allowed, pinned=pinned)
+
+        if asyncio.run(stage()) and not pinned:
+            self._commit()
+
+    def _commit(self):
+        self.work.write()
+        self.work.commit()

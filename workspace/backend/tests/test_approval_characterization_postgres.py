@@ -235,6 +235,36 @@ def test_second_decision_waits_on_the_approval_row_until_the_first_commits(
         assert row.resolution_event_id is not None
 
 
+def test_decision_uses_the_current_reviewer_profile_after_waiting_for_the_lock(client, pg, workspace, sign_in):
+    reviewer = sign_in(workspace, "review-owner", "owner")
+    approval_id = saved(ask(client, workspace, source="openagents:declared-agent",
+                            assignee_email="review-owner@issue.test"))["id"]
+    with ThreadPoolExecutor(max_workers=1) as worker, Session(pg) as blocker:
+        blocker.execute(select(ApprovalRequest.id).where(ApprovalRequest.id == approval_id).with_for_update())
+        pid = blocker.scalar(text("SELECT pg_backend_pid()"))
+        pending = worker.submit(decide, client, workspace, approval_id, reviewer)
+        try:
+            wait_for_lock(pg, pid, "%FROM approvals%FOR UPDATE%", pending)
+            renamed = client.patch("/v1/account/profile", headers=reviewer,
+                                   json={"display_name": "Renamed Reviewer"})
+            assert saved(renamed)["displayName"] == "Renamed Reviewer"
+        finally:
+            blocker.commit()
+        assert saved(pending.result(timeout=4))["status"] == "approved"
+
+    with Session(pg) as reader:
+        approval = reader.get(ApprovalRequest, approval_id)
+        message = reader.get(EventRecord, approval.resolution_event_id)
+        assert message.payload["sender_name"] == "Renamed Reviewer"
+        message_id = message.id
+    polled = saved(client.get("/v1/events", headers=machine(workspace), params={
+        "network": workspace["id"], "target": f"channel/{workspace['channel']['name']}",
+        "type": "workspace.message.posted",
+    }))
+    decision = next(event for event in polled["events"] if event["id"] == message_id)
+    assert decision["payload"]["sender_name"] == "Renamed Reviewer"
+
+
 @pytest.fixture
 def named_reviewers(client, pg, workspace, sign_in):
     first = sign_in(workspace, "first-reviewer")

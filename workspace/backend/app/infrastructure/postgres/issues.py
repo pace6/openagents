@@ -13,12 +13,12 @@ from app.business.issues import (
 from app.business.files import reader_of
 from app.infrastructure.issue_discussion import link_issue_room, linked_issue_rooms
 from app.infrastructure.issue_signals import (
-    append_issue_comment, issue_followers, issue_signal_channel, issue_snippet,
+    append_issue_comment, issue_followers, issue_snippet,
     notify_issue_activity, signal_issue_people,
 )
 from app.infrastructure.postgres.conversations import _scope_state
 from app.models import (
-    ApprovalRequest, Channel, FileRecord, Issue, IssueBoard, IssueComment, IssueThread, KnowledgeEntry, NotificationRecord,
+    Channel, FileRecord, Issue, IssueBoard, IssueComment, IssueThread, KnowledgeEntry,
     User, WorkflowRun, Workspace, WorkspaceMember, WorkspaceMembership,
 )
 from app.services.access_model import Principal, can_manage, can_read_knowledge, resource_for_file
@@ -308,14 +308,6 @@ class PostgresIssueAttachments:
 
 
 class PostgresIssueBridges:
-    def discussion_approvals(self, rooms):
-        db, workspace = _db()
-        names = {room.name for room in rooms}
-        return list(db.scalars(select(ApprovalRequest).where(
-            ApprovalRequest.workspace_id == workspace, ApprovalRequest.channel_name.in_(names),
-            ApprovalRequest.kind == "issue_agent_request",
-        )))
-
     def cancel_workflow(self, room):
         db, workspace = _db()
         # Shares the cancellation rule with Workflow until its port replaces this bridge.
@@ -327,27 +319,6 @@ class PostgresIssueBridges:
         for run in runs:
             run.status = "cancelled"
         db.flush()
-
-    def expire_approvals(self, rooms, when):
-        db, workspace = _db()
-        names = [room.name for room in rooms]
-        for approval in db.scalars(select(ApprovalRequest).where(
-            ApprovalRequest.workspace_id == workspace, ApprovalRequest.channel_name.in_(names),
-            ApprovalRequest.status == "pending",
-        )):
-            approval.status, approval.resolved_by, approval.resolved_at = "expired", "system", when
-
-    def dismiss_notifications(self, issue, rooms):
-        db, workspace = _db()
-        retired = [room.name for room in rooms]
-        for notification in db.scalars(select(NotificationRecord).where(
-            NotificationRecord.workspace_id == workspace, NotificationRecord.status == "active",
-            or_(NotificationRecord.channel_name.in_([issue_signal_channel(issue.id), *retired]),
-                (NotificationRecord.kind == "issue_completed") &
-                NotificationRecord.action_ref.endswith(f":{issue.id}")),
-        )):
-            notification.status = "dismissed"
-
 
 class PostgresIssueSignals:
     def result_shared(self, issue, sharer, result_author, content):

@@ -8,6 +8,8 @@ from functools import partial
 from sqlalchemy import select
 
 from openagents.core.onm_mods import EventRejected
+from app.business.approvals import HeldApprovalStaging
+from app.business.notifications import NotificationStaging
 
 from app.event_context import EventContext
 
@@ -87,8 +89,10 @@ def _prospective_person(message, identity):
 
 
 class PostgresRoomPosting:
-    def __init__(self, follow_ups: RoomFollowUps):
+    def __init__(self, follow_ups: RoomFollowUps, approvals: HeldApprovalStaging, notifications: NotificationStaging):
         self.follow_ups = follow_ups
+        self.approvals = approvals
+        self.notifications = notifications
 
     def session_revoked(self, message):
         if not message.source.startswith("openagents:"):
@@ -304,7 +308,7 @@ class PostgresRoomPosting:
         if approval.denied:
             post_denial_notices(message, db, workspace, approval.denied)
         await stage_requests(message, db, workspace, list(approval.targets), approval.reviewers, stage_card,
-                             after_commit=after_commit)
+                             approvals=self.approvals, notifications=self.notifications, after_commit=after_commit)
 
     def stamp_instructions(self, message):
         from app.services.thread_collaboration import apply_instructions

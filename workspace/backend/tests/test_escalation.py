@@ -6,7 +6,8 @@ from datetime import datetime, timedelta, timezone
 import app.access as access
 import pytest
 from app.models import ApprovalRequest, EventRecord, NotificationRecord, User, WorkspaceMember, WorkspaceMembership
-from app.services import approvals as svc
+from app.boundary.approvals import approval_operations
+from app.infrastructure.postgres.approvals import replace_approval_policy
 from sqlalchemy import select
 
 AGENT = "agent-alpha"
@@ -20,7 +21,7 @@ OWNER = "mia@acme.test"
 @pytest.fixture(autouse=True)
 def configured_review_policy(db, workspace):
     """Notification and assignee tests explicitly opt into human review."""
-    svc.set_rules(db, workspace['id'], '*', [{'kind': 'external_send', 'policy': 'any'}], 'test-admin')
+    replace_approval_policy(db, workspace['id'], '*', [{'kind': 'external_send', 'policy': 'any'}], 'test-admin')
     db.commit()
 
 
@@ -296,8 +297,8 @@ class TestExpireStale:
         rows[done["id"]].expires_at = now - timedelta(hours=1)  # already decided; untouched
         db.commit()
 
-        flipped = svc.expire_stale(db, now=now)
-        db.commit()
+        with approval_operations(db, workspace["id"]) as operations:
+            flipped = operations.expire_approvals(now, tell_agents=False)
         assert flipped == [stale["id"]]
         db.expire_all()
         assert rows[stale["id"]].status == "expired" and rows[stale["id"]].resolved_by == "system"
@@ -305,6 +306,7 @@ class TestExpireStale:
         assert rows[never["id"]].status == "pending"
         assert rows[done["id"]].status == "approved"
         # Idempotent.
-        assert svc.expire_stale(db, now=now) == []
+        with approval_operations(db, workspace['id']) as operations:
+            assert operations.expire_approvals(now, tell_agents=False) == []
         got = client.get(f"/v1/approvals/{stale['id']}?network={workspace['id']}", headers=_tok(workspace)).json()["data"]
         assert got["status"] == "expired" and got["expires_at"] is not None

@@ -177,6 +177,20 @@ def resolve_current_user(db: Session, authorization: Optional[str]) -> Optional[
     return get_or_create_user(db, claims)
 
 
+def approval_decision_actor(db: Session, workspace: Workspace, token, authorization):
+    """Read the reviewer after Approval has locked and checked the pending request."""
+    role = resolve_user_role(db, workspace, authorization)
+    if role is not None:
+        user = resolve_current_user(db, authorization)
+        email = user.email if user else "member"
+        label = user.display_name if user and user.display_name else email
+        return email, label, role
+    token_ok = bool(workspace.password_hash and token == workspace.password_hash)
+    if token_ok and not workspace.require_login:
+        return "token", "Workspace member", "owner"
+    return None, None, None
+
+
 def get_or_create_user_by_email(db: Session, email: str) -> User:
     """Resolve (or create) a User row by email alone — for inviting a teammate
     who hasn't logged in yet. The row starts with no provider uid; it's

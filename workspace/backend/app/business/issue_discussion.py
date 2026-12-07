@@ -9,9 +9,10 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, NotRequired, Protocol, Sequence, TypedDict
 
+from app.business.approvals import IssueApprovalStaging
 from app.business.conversations import Message, UnitOfWork
 from app.business.issues import (
-    IssueAttachmentReader, IssueAttachments, IssueAuthor, IssueBridges, IssueRecord, IssueRejected,
+    IssueAttachmentReader, IssueAttachments, IssueAuthor, IssueRecord, IssueRejected,
     IssueRoomAccess, IssueSignals, Issues, parse_bot_issue_number, select_issue_attachments, set_issue_status,
 )
 from app.business.room_names import PERSONAL_ONLY
@@ -246,14 +247,14 @@ def request_access_from_facts(agent: RequestAgent | None, email: str | None, rig
 class IssueDiscussions:
     def __init__(self, work: IssueDiscussionWork, issues: Issues, discussion: IssueDiscussionStore,
                  access: IssueDiscussionAccess, attachments: IssueAttachments, signals: IssueDiscussionSignals,
-                 bridges: IssueBridges, rooms: IssueWorkRooms):
+                 approvals: IssueApprovalStaging, rooms: IssueWorkRooms):
         self.work = work
         self.issues = issues
         self.discussion = discussion
         self.access = access
         self.attachments = attachments
         self.signals = signals
-        self.bridges = bridges
+        self.approvals = approvals
         self.rooms = rooms
 
     @contextmanager
@@ -389,7 +390,7 @@ class IssueDiscussions:
         rooms = self._visible_rooms(issue, reader)
         latest = self.discussion.latest(rooms)
         comments = self.discussion.discussion(issue, rooms)
-        approvals = self.bridges.discussion_approvals(rooms)
+        approvals = self.approvals.discussion_approvals(issue.workspace_id, [room.name for room in rooms])
         people = [dict(entry) for entry in self._roster(issue, rooms)]
         ids = {id_ for comment in comments for id_ in comment.get("file_ids") or []}
         if ids:

@@ -5,6 +5,7 @@ from openagents.core.onm_events import Event
 from app.models import ApprovalRequest, Channel, ChannelMember, WorkspaceMember
 from app.services import approvals
 from app.services.access_model import channel_participant_emails, create_grant
+from app.services.message_staging import stage_legacy_approval_message
 from app.services.notify import notify, REASON_APPROVAL
 
 KIND = "agent_sharing_request"
@@ -66,7 +67,7 @@ def create_request(db, workspace, channel, member, requester, requester_label, *
                  "approval": approvals.serialize(request)},
         metadata={"approval_id": request.id, "target_agents": ["__no_response__"]})
     request.request_event_id = card.id
-    approvals._emit(db, workspace, card)
+    stage_legacy_approval_message(db, workspace, card)
     notify(db, str(workspace.id), source="system:approval", title=request.action,
         message=f"{requester_label} requested access to {agent}.", priority="high",
         channel_name=channel.name, reason=REASON_APPROVAL, recipient_email=owner,
@@ -108,4 +109,4 @@ def resolve_request(db, workspace, request, actor_id, actor_label):
                  "approval": approvals.serialize(request)},
         metadata={"approval_id": request.id, "target_agents": ["__no_response__"]})
     request.resolution_event_id = event.id
-    approvals._emit(db, workspace, event)
+    stage_legacy_approval_message(db, workspace, event)

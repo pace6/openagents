@@ -8,7 +8,7 @@ from openagents.core.onm_events import Event
 from openagents.core.onm_mods import EventRejected
 
 from app.business.room_messages import PreparedDestination
-from app.business.conversations import Message
+from app.business.conversations import ApprovedTarget, Message
 
 
 class StageMessage(Protocol):
@@ -49,3 +49,11 @@ async def try_stage_message(event: Event, workspace, db, *, token=None, notices=
 
 def try_stage_message_blocking(event: Event, workspace, db, *, token=None, notices=None, stage_parent=None) -> Event | None:
     return asyncio.run(try_stage_message(event, workspace, db, token=token, notices=notices, stage_parent=stage_parent))
+
+
+def stage_legacy_approval_message(db, workspace, event: Event, *, approved_agent=None):
+    """Stage a consent or artifact message at its existing transaction boundary."""
+    if approved_agent:
+        asyncio.run(stage_message(event, workspace, db, token=workspace.password_hash, pinned=ApprovedTarget(approved_agent)))
+    elif try_stage_message_blocking(event, workspace, db, token=workspace.password_hash) is not None:
+        db.commit()

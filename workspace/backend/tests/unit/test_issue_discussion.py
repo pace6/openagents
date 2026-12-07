@@ -104,7 +104,7 @@ class MemoryWork:
 class MemoryIssues:
     def __init__(self, work):
         self.work = work
-        self.issue = SimpleNamespace(id="issue", title="Review", description="Check the evidence",
+        self.issue = SimpleNamespace(id="issue", workspace_id="workspace", title="Review", description="Check the evidence",
                                      status="open", created_by=ALICE.source, created_by_name=ALICE.name,
                                      assignee=None, participants=[{"source": BOT.source, "name": BOT.name}],
                                      file_ids=[], knowledge_ids=[], closed_at=None)
@@ -240,8 +240,9 @@ class MemorySignals:
 
 
 class MemoryBridges:
-    def discussion_approvals(self, rooms):
-        return [room.name for room in rooms]
+    def discussion_approvals(self, workspace, rooms):
+        assert workspace == "workspace"
+        return rooms
 
 
 class MemoryRooms:

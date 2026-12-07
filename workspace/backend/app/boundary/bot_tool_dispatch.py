@@ -6,6 +6,7 @@ import time
 from typing import Optional
 
 from app.boundary.issue_tools import call_issue_tool
+from app.boundary.approvals import call_approval_tool
 from app.boundary.bot_change_tools import call_file_tool, call_knowledge_tool
 from app.boundary.bot_resource_access import attachments_for_post
 from app.boundary.conversations import file_context_for, knowledge_context_for
@@ -38,7 +39,7 @@ def call_run_tool(db, reference: str, name: str, args: dict) -> dict:
     if name in bot_rooms.NAMES:
         return bot_rooms.call(db, name, cfg, fields, args)
     if name in bot_approvals.NAMES:
-        return bot_approvals.call(db, name, cfg, fields, args)
+        return call_approval_tool(db, name, cfg, fields, args)
     if name in bot_knowledge.NAMES:
         # Run from a threadpool route (app/routers/bot_tools.py), so it may own an event loop.
         return asyncio.run(call_knowledge_tool(db, name, cfg, member.owner_email, args))
@@ -104,7 +105,7 @@ async def call_context_tool(db, name: str, cfg, fields: dict, owner: str, args: 
     if name in bot_rooms.NAMES:
         return bot_rooms.call(db, name, cfg, fields, args)
     if name in bot_approvals.NAMES:
-        return bot_approvals.call(db, name, cfg, fields, args)
+        return call_approval_tool(db, name, cfg, fields, args)
     return await call_knowledge_tool(db, name, cfg, owner, args)
 
 

@@ -7,7 +7,9 @@ from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from typing import Literal, Protocol
 
+from app.business.approvals import IssueApprovalStaging
 from app.business.conversations import UnitOfWork
+from app.business.notifications import NotificationStaging
 from app.business.rooms import Room, Rooms
 
 TEAM_BOARD = "team"
@@ -240,10 +242,7 @@ def select_issue_attachments(attachments: IssueAttachments, knowledge_ids, file_
 
 
 class IssueBridges(Protocol):
-    def discussion_approvals(self, rooms: list[Room]): ...
     def cancel_workflow(self, room: Room) -> None: ...
-    def expire_approvals(self, rooms: list[Room], when: datetime) -> None: ...
-    def dismiss_notifications(self, issue: IssueRecord, rooms: list[Room]) -> None: ...
 
 
 class IssueSignals(Protocol):
@@ -301,6 +300,7 @@ class RankedIssue(Protocol):
 
 class IssueRecord(RankedIssue, Protocol):
     id: str
+    workspace_id: str
     number: int | None
     title: str
     description: str
@@ -352,7 +352,8 @@ def issue_rank(left: int | None, right: int | None) -> int:
 
 class IssueOperations:
     def __init__(self, work: UnitOfWork, issues: Issues, boards: Boards, signals: IssueSignals,
-                 attachments: IssueAttachments, rooms: Rooms, bridges: IssueBridges, room_access: IssueRoomAccess):
+                 attachments: IssueAttachments, rooms: Rooms, bridges: IssueBridges, room_access: IssueRoomAccess,
+                 approvals: IssueApprovalStaging, notifications: NotificationStaging):
         self.work = work
         self.issues = issues
         self.boards = boards
@@ -361,6 +362,8 @@ class IssueOperations:
         self.rooms = rooms
         self.bridges = bridges
         self.room_access = room_access
+        self.approvals = approvals
+        self.notifications = notifications
 
     @contextmanager
     def _transaction(self):
@@ -619,9 +622,10 @@ class IssueOperations:
                     self.rooms.retire(room)
                     self.bridges.cancel_workflow(room)
                     retired.append(room)
+            retired_names = [room.name for room in retired]
             if retired:
-                self.bridges.expire_approvals(retired, now)
-            self.bridges.dismiss_notifications(issue, retired)
+                self.approvals.expire_room_approvals(issue.workspace_id, retired_names, now)
+            self.notifications.dismiss_issue(issue.workspace_id, issue.id, retired_names)
             self.issues.delete(issue, retired, viewer.email)
             self._commit()
 

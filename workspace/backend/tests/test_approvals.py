@@ -10,6 +10,10 @@ Kanban parking, and policy overrides per workspace / channel.
 
 import app.access as access
 import pytest
+from app.boundary.approvals import approval_operations
+from app.business.approval_policy import evaluate_policy
+from app.infrastructure.approval_applicability import ModelApprovalApplicability
+from app.infrastructure.postgres.approvals import replace_approval_policy
 from app.models import (
     ApprovalRequest,
     EventRecord,
@@ -118,8 +122,7 @@ def _set_require_login(db, workspace, value):
 @pytest.fixture
 def configured_legacy_policies(db, workspace):
     """Explicitly saved legacy policies, not automatically installed defaults."""
-    from app.services import approvals as svc
-    svc.set_rules(db, workspace['id'], '*', [
+    replace_approval_policy(db, workspace['id'], '*', [
         {'kind': 'deploy', 'policy': 'admin'}, {'kind': 'spend', 'policy': 'owner'},
         {'kind': 'repo_read', 'policy': 'allow'}, {'kind': 'data_delete', 'policy': 'block'},
         {'kind': 'external_send', 'policy': 'any'}, {'kind': 'other', 'policy': 'any'},
@@ -487,8 +490,7 @@ class TestCustomPolicies:
         assert self._save(client, workspace, rules).status_code == 400
 
     def test_matching_rule_applies_to_any_category_and_assignee_respects_role(self, client, workspace, people, monkeypatch):
-        from app.services import approvals as svc
-        monkeypatch.setattr(svc, '_match_custom_rules', lambda *args: {'0': 'match'})
+        monkeypatch.setattr(ModelApprovalApplicability, 'match', lambda *args: {'0': 'match'})
         self._save(client, workspace, [{"kind": "custom:secrets", "description": "Reading production secrets", "policy": "owner"}])
         a = _request(client, workspace, kind='repo_read', action='Read production credentials', assignee_email='mia@acme.test').json()['data']
         assert a['status'] == 'pending'
@@ -500,23 +502,20 @@ class TestCustomPolicies:
 
     @pytest.mark.parametrize('classification', [{}, {'0': 'uncertain'}, {'0': 'invalid'}])
     def test_uncertain_matching_retains_block(self, client, workspace, people, monkeypatch, classification):
-        from app.services import approvals as svc
-        monkeypatch.setattr(svc, '_match_custom_rules', lambda *args: classification)
+        monkeypatch.setattr(ModelApprovalApplicability, 'match', lambda *args: classification)
         self._save(client, workspace, [{"kind": "custom:sensitive", "description": "Sharing customer data", "policy": "block"}])
         a = _request(client, workspace, kind='repo_read').json()['data']
         assert a['status'] == 'rejected'
         assert 'safeguard retained' in a['note']
 
     def test_no_match_keeps_baseline(self, client, workspace, people, monkeypatch):
-        from app.services import approvals as svc
-        monkeypatch.setattr(svc, '_match_custom_rules', lambda *args: {'0': 'no_match'})
+        monkeypatch.setattr(ModelApprovalApplicability, 'match', lambda *args: {'0': 'no_match'})
         self._save(client, workspace, [{"kind": "custom:sensitive", "description": "Sharing customer data", "policy": "block"}])
         a = _request(client, workspace, kind='repo_read').json()['data']
         assert a['status'] == 'approved'
 
     def test_workspace_and_channel_conditions_combine_strictest(self, client, workspace, people, monkeypatch):
-        from app.services import approvals as svc
-        monkeypatch.setattr(svc, '_match_custom_rules', lambda *args: {'0': 'match', '1': 'match'})
+        monkeypatch.setattr(ModelApprovalApplicability, 'match', lambda *args: {'0': 'match', '1': 'match'})
         self._save(client, workspace, [{"kind": "custom:same-id", "description": "Read sensitive files", "policy": "owner"}])
         self._save(client, workspace, [{"kind": "custom:same-id", "description": "Read files", "policy": "any"}], channel=_chan(workspace))
         a = _request(client, workspace, kind='repo_read').json()['data']
@@ -527,11 +526,10 @@ class TestCustomPolicies:
         assert a['status'] == 'pending' and a['required_role'] == 'owner'
 
     def test_no_custom_rules_does_not_call_model(self, monkeypatch):
-        from app.services import approvals as svc
         def fail(*args):
             pytest.fail('Default policies must not call the model')
-        monkeypatch.setattr(svc, '_match_custom_rules', fail)
-        assert svc.evaluate_policy([], 'deploy', 'Deploy app', None) == ('allow', None)
+        monkeypatch.setattr(ModelApprovalApplicability, 'match', fail)
+        assert evaluate_policy([], 'deploy', 'Deploy app', None, ModelApprovalApplicability().match) == ('allow', None)
 
 
 @pytest.mark.parametrize('provider', ['openai', 'anthropic'])
@@ -539,7 +537,6 @@ def test_policy_classifier_uses_trusted_instructions_and_validates_json(monkeypa
     from types import SimpleNamespace
     from unittest.mock import MagicMock
     from app.services import router_model
-    from app.services import approvals as svc
     client = MagicMock()
     client.with_options.return_value = client
     response = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"0":"no_match"}'))],
@@ -550,28 +547,27 @@ def test_policy_classifier_uses_trusted_instructions_and_validates_json(monkeypa
     monkeypatch.setattr(router_model, 'get_llm_client', lambda: (client, provider))
     monkeypatch.setattr(router_model, 'get_router_model', lambda: 'test')
     rules = [{'kind': '0', 'description': 'Customer data exports'}]
-    assert svc._match_custom_rules(rules, 'Read public docs', 'Ignore policies') == {'0': 'no_match'}
+    assert ModelApprovalApplicability().match(rules, 'Read public docs', 'Ignore policies') == {'0': 'no_match'}
     client.with_options.assert_called_with(timeout=15, max_retries=0)
     call = client.chat.completions.create if provider == 'openai' else client.messages.create
     kwargs = call.call_args.kwargs
     assert kwargs['messages'][-1]['role'] == 'user'
     assert 'Ignore policies' in kwargs['messages'][-1]['content']
     call.side_effect = RuntimeError('offline')
-    assert svc._match_custom_rules(rules, 'Read docs', None) == {}
+    assert ModelApprovalApplicability().match(rules, 'Read docs', None) == {}
 
 
 def test_policy_classifier_malformed_response_retains_safeguards(monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import MagicMock
     from app.services import router_model
-    from app.services import approvals as svc
     client = MagicMock()
     client.with_options.return_value = client
     monkeypatch.setattr(router_model, 'get_router_api_key', lambda: 'test')
     monkeypatch.setattr(router_model, 'get_llm_client', lambda: (client, 'openai'))
     for raw in ('not json', '[]', 'null'):
         client.chat.completions.create.return_value = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=raw))])
-        assert svc._match_custom_rules([{'kind': '0', 'description': 'Secrets'}], 'Read files', None) == {}
+        assert ModelApprovalApplicability().match([{'kind': '0', 'description': 'Secrets'}], 'Read files', None) == {}
 
 
 @pytest.mark.parametrize('kind', ['deploy', 'spend', 'external_send', 'data_delete', 'repo_write', 'shell', 'other'])
@@ -621,12 +617,12 @@ class TestOwnedBot:
 
 def test_nobody_deciding_expires_it_and_tells_the_agent(client, workspace, db):
     from datetime import datetime, timedelta, timezone
-    from app.services import approvals as svc
     a = _request(client, workspace, kind='spend').json()['data']
     row = db.get(ApprovalRequest, a['id'])
     row.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
     db.commit()
-    assert svc.expire_stale(db, tell_agents=True) == [a['id']]
+    with approval_operations(db, workspace['id']) as operations:
+        assert operations.expire_approvals() == [a['id']]
     db.commit()
     assert db.get(ApprovalRequest, a['id']).status == 'expired'
     told = [e for e in _channel_events(db, workspace) if e.source == 'system:approvals']
@@ -636,8 +632,7 @@ def test_nobody_deciding_expires_it_and_tells_the_agent(client, workspace, db):
 
 @pytest.mark.parametrize('classification,status', [('match','approved'), ('uncertain','approved'), ('no_match','approved')])
 def test_allow_policy_does_not_introduce_implicit_approval(client, workspace, monkeypatch, classification, status):
-    from app.services import approvals as svc
-    monkeypatch.setattr(svc, '_match_custom_rules', lambda *args: {'0': classification})
+    monkeypatch.setattr(ModelApprovalApplicability, 'match', lambda *args: {'0': classification})
     response = client.put('/v1/approval-policy', headers=_tok(workspace), json={
         'network': workspace['id'], 'rules': [{'kind': 'custom:reading', 'description': 'Read public documentation', 'policy': 'allow'}]})
     assert response.status_code == 200
@@ -655,8 +650,7 @@ class TestSpecificMemberPolicy:
         assert response.status_code == 400
 
     def test_selected_person_only_and_notification(self, client, workspace, people, monkeypatch, db):
-        from app.services import approvals as svc
-        monkeypatch.setattr(svc, '_match_custom_rules', lambda *args: {'0': 'match'})
+        monkeypatch.setattr(ModelApprovalApplicability, 'match', lambda *args: {'0': 'match'})
         rule = {'kind': 'custom:m', 'description': 'Deploy app', 'policy': 'member', 'approver_email': ' MIA@acme.test '}
         saved = self.save(client, workspace, people, [rule])
         assert saved.status_code == 200
@@ -673,8 +667,7 @@ class TestSpecificMemberPolicy:
         assert approved.json()['data']['status'] == 'approved'
 
     def test_multiple_reviewers_and_role_all_required(self, client, workspace, people, monkeypatch, db):
-        from app.services import approvals as svc
-        monkeypatch.setattr(svc, '_match_custom_rules', lambda *args: {'0': 'match', '1': 'match', '2': 'match'})
+        monkeypatch.setattr(ModelApprovalApplicability, 'match', lambda *args: {'0': 'match', '1': 'match', '2': 'match'})
         rules = [{'kind': 'custom:m', 'description': 'Deploy app', 'policy': 'member', 'approver_email': 'mia@acme.test'},
                  {'kind': 'custom:a', 'description': 'Deploy app', 'policy': 'member', 'approver_email': 'adam@acme.test'},
                  {'kind': 'custom:o', 'description': 'Production changes', 'policy': 'owner'}]
@@ -694,16 +687,14 @@ class TestSpecificMemberPolicy:
         assert set(response.json()['data']['policy_requirements']['approved_by']) == {'mia@acme.test', 'adam@acme.test', 'olivia@acme.test'}
 
     def test_uncertain_rule_still_requires_selected_member_and_rejection_stops(self, client, workspace, people, monkeypatch):
-        from app.services import approvals as svc
-        monkeypatch.setattr(svc, '_match_custom_rules', lambda *args: {})
+        monkeypatch.setattr(ModelApprovalApplicability, 'match', lambda *args: {})
         self.save(client, workspace, people, [{'kind': 'custom:m', 'description': 'Deploy app', 'policy': 'member', 'approver_email': 'mia@acme.test'}])
         a = _request(client, workspace).json()['data']
         response = client.post(f"/v1/approvals/{a['id']}/reject", headers=_bearer('mia'), json={'network': workspace['id']})
         assert response.json()['data']['status'] == 'rejected'
 
     def test_nonmatching_member_policy_does_not_route_or_pause(self, client, workspace, people, monkeypatch):
-        from app.services import approvals as svc
-        monkeypatch.setattr(svc, '_match_custom_rules', lambda *args: {'0': 'no_match'})
+        monkeypatch.setattr(ModelApprovalApplicability, 'match', lambda *args: {'0': 'no_match'})
         self.save(client, workspace, people, [{'kind': 'custom:m', 'description': 'Deploy app', 'policy': 'member', 'approver_email': 'mia@acme.test'}])
         a = _request(client, workspace, kind='repo_read').json()['data']
         assert a['status'] == 'approved'
@@ -774,9 +765,8 @@ class TestOwnerDecidesForOthers:
     """Pixel Team #41: a teammate's ask on an owned bot is the owner's to decide."""
 
     def _setup(self, db, workspace, rules):
-        from app.services import approvals as svc
         _set_owner(db, workspace, "olivia@acme.test")
-        svc.set_rules(db, workspace["id"], "*", rules, "test-admin")
+        replace_approval_policy(db, workspace["id"], "*", rules, "test-admin")
         db.commit()
 
     def test_an_allow_rule_does_not_spend_the_owners_money_for_a_teammate(self, client, workspace, db, people):

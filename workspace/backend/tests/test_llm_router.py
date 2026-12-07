@@ -26,7 +26,7 @@ async def prepare_room_post(event, context):
                               event.timestamp, event.payload, event.metadata, event.visibility)
     with open_room_post_scope(extra["db"], workspace.id, token=extra.get("token"),
                               bearer=extra.get("bearer_token"), defer_routing=bool(extra.get("defer_routing"))):
-        plan = await RoomPostRules(PostgresRoomPosting(MagicMock(spec=RoomFollowUps))).prepare(message)
+        plan = await RoomPostRules(PostgresRoomPosting(MagicMock(spec=RoomFollowUps), object(), object())).prepare(message)
     event.payload, event.metadata = plan.message.payload, plan.message.metadata
     return plan
 

@@ -27,6 +27,7 @@ class Card:
     kanban_position: int | None = None
     created_by: str = "human:author@test"
     title: str = "Example"
+    workspace_id: str = "workspace"
 
 
 @dataclass
@@ -205,18 +206,22 @@ class MemoryBridges:
     def cancel_workflow(self, room):
         self.calls.append(("cancel", room.name))
 
-    def expire_approvals(self, rooms, when):
-        self.calls.append(("expire", [room.name for room in rooms]))
+    def expire_room_approvals(self, workspace, rooms, when):
+        assert workspace == "workspace"
+        self.calls.append(("expire", rooms))
 
-    def dismiss_notifications(self, issue, rooms):
-        self.calls.append(("dismiss", issue.id, [room.name for room in rooms]))
+    def dismiss_issue(self, workspace, issue, rooms):
+        assert workspace == "workspace"
+        self.calls.append(("dismiss", issue, rooms))
 
 
 @pytest.fixture
 def ports():
     calls = []
     rooms = MemoryRooms(calls)
-    return Work(), MemoryIssues(calls), MemoryBoards(calls), MemorySignals(), MemoryAttachments(), rooms, MemoryBridges(calls), rooms
+    effects = MemoryBridges(calls)
+    return (Work(), MemoryIssues(calls), MemoryBoards(calls), MemorySignals(), MemoryAttachments(),
+            rooms, effects, rooms, effects, effects)
 
 
 @pytest.mark.parametrize("scenario", ["missing", "deleted", "unreadable"])

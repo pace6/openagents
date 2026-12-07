@@ -527,7 +527,8 @@ def create_request(db: Session, workspace: Workspace, *, channel_name: str, agen
                           "approval": approvals.serialize(request, owner_email=owner, requester_email=requester_email)},
                  metadata={"approval_id": request.id})
     request.request_event_id = card.id
-    approvals._emit(db, workspace, card)
+    from app.services.message_staging import stage_legacy_approval_message
+    stage_legacy_approval_message(db, workspace, card)
     for recipient in {e for e in (approvals._norm_email(requester_email), owner) if e}:
         notify(db, wid, source=f"openagents:{agent}", title=request.action,
                message=f"{agent} asks to share \"{title}\" publicly.", priority="high",
@@ -585,7 +586,8 @@ def resolve_request(db: Session, workspace: Workspace, request: ApprovalRequest,
         metadata={"approval_id": request.id, "target_agents": [request.requested_by]},
     )
     request.resolution_event_id = event.id
-    approvals._emit(db, workspace, event, approved_agent=request.requested_by)
+    from app.services.message_staging import stage_legacy_approval_message
+    stage_legacy_approval_message(db, workspace, event, approved_agent=request.requested_by)
 
 
 def guess_type(path: str) -> str:

@@ -47,7 +47,7 @@ def post_denial_notices(event, db, workspace, denied):
         blocked_notice(db, workspace, channel, member, message_id=event.id)
 
 
-async def gate_requests(event, context, *, stage_card, after_commit=None):
+async def gate_requests(event, context, *, stage_card, approvals, notifications, after_commit=None):
     targets = request_targets(event)
     if not targets:
         return event
@@ -57,7 +57,7 @@ async def gate_requests(event, context, *, stage_card, after_commit=None):
         post_denial_notices(event, db, workspace, approval.denied)
 
     return await stage_requests(event, db, workspace, list(approval.targets), approval.reviewers, stage_card,
-                                after_commit=after_commit)
+                                approvals=approvals, notifications=notifications, after_commit=after_commit)
 
 
 def release_request(db, workspace, approval, actor_label):

@@ -11,9 +11,11 @@ from app.event_context import EventContext
 from sqlalchemy import select
 
 from app.access import verify_workspace_access
+from app.business.approvals import HeldApprovalStaging
 from app.business.conversations import Message
 from app.business.deferred_routing import DeferredDecision, DeferredRouting, DeferredUpdate
 from app.business.room_routing import routing_choice
+from app.business.notifications import NotificationStaging
 from app.infrastructure.postgres.conversations import _message, _scope_state
 from app.models import Channel, Workspace
 from app.services import room_routing
@@ -27,9 +29,11 @@ PENDING = "routing_deferred"
 
 
 class PostgresDeferredRouting:
-    def __init__(self, work, messages):
+    def __init__(self, work, messages, approvals: HeldApprovalStaging, notifications: NotificationStaging):
         self.work = work
         self.messages = messages
+        self.approvals = approvals
+        self.notifications = notifications
 
     def pending(self, message_id):
         store = _scope_state.get().store
@@ -112,7 +116,8 @@ class PostgresDeferredRouting:
             append(card)
 
         try:
-            await gate_requests(event, context, stage_card=stage_card, after_commit=after_commit)
+            await gate_requests(event, context, stage_card=stage_card, approvals=self.approvals,
+                                notifications=self.notifications, after_commit=after_commit)
         except EventRejected as exc:
             logger.warning("deferred_routing: %s not delivered: %s", record.id, exc.reason)
             return None

@@ -9,6 +9,8 @@ from inspect import iscoroutinefunction
 
 from app.boundary.files import bind_files
 from app.boundary.issues import bind_issues
+from app.boundary.approvals import bind_approvals
+from app.boundary.notifications import bind_notifications
 from app.boundary.jobs import bind_due_jobs
 from app.boundary.agent_lifecycle import bind_agent_lifecycle
 from app.boundary.room_lifecycle import bind_room_lifecycle
@@ -21,6 +23,9 @@ from app.boundary.conversations import (
 )
 from app.boundary import network_events
 from app.business.agent_lifecycle import AgentLifecycle
+from app.business.approvals import (
+    ApprovalExpiryPort, ApprovalOperations, ApprovalRecord, ApprovalWorkspace, DecisionActor, IssueApprovalRecords,
+)
 from app.business.conversations import ConversationReads, Message
 from app.business.deferred_routing import RouteDeferred
 from app.business.direct_messages import DirectMessages
@@ -28,6 +33,7 @@ from app.business.files import FileReads
 from app.business.issues import IssueOperations
 from app.business.issue_discussion import IssueDiscussions
 from app.business.network_events import RoomAgentWork, WorkspaceEvents
+from app.business.notifications import NotificationOperations
 from app.business.owned_changes import BrowserChanges, EntryChanges, FileChanges
 from app.business.room_completion import RoomCompletion, RoomCompletionPort
 from app.business.room_lifecycle import RoomLifecycle
@@ -39,9 +45,13 @@ from app.business.task_progress import TaskProgress, TaskProgressPort
 from app.business.watches import WatchFollowUp, WatchItem, WatchOperations
 from app.config import config
 from app.database import SessionLocal
+from app.infrastructure.approval_applicability import ModelApprovalApplicability
 from app.infrastructure.direct_message_effects import DirectPostEffects
 from app.infrastructure.file_storage import StoredFileContent
 from app.infrastructure.postgres.agent_lifecycle import PostgresAgentLifecycle
+from app.infrastructure.postgres.approvals import (
+    PostgresApprovalAccess, PostgresApprovalMessages, PostgresApprovalPolicies, PostgresApprovalSubjects, PostgresApprovals,
+)
 from app.infrastructure.postgres.conversations import _effects as _effects
 from app.infrastructure.postgres.conversations import (
     PostgresAssistantNotes, PostgresInbox, PostgresMessages, PostgresUnitOfWork, _scope_state, open_read_scope,
@@ -57,6 +67,7 @@ from app.infrastructure.postgres.issue_discussion import (
     PostgresIssueDiscussionAccess, PostgresIssueDiscussionStore, PostgresIssueDiscussionWork, PostgresIssueWorkRooms,
 )
 from app.infrastructure.postgres.network_events import PostgresAgentCommands, PostgresNetworkEvents, PostgresPresence
+from app.infrastructure.postgres.notifications import PostgresNotificationAccess, PostgresNotifications, notification_cutoff
 from app.infrastructure.postgres.owned_changes import PostgresBrowserTabs, PostgresEntries, PostgresFiles
 from app.infrastructure.postgres.room_completion import PostgresRoomCompletion
 from app.infrastructure.postgres.room_messages import PostgresRoomPosting, open_room_post_scope
@@ -89,10 +100,37 @@ def _background_scope(workspace_id, *, schedule):
         yield
 
 
-async def _expire_approvals():
-    from app.services.approvals import expire_and_tell
+class ApprovalExpiryRunner:
+    def __init__(self, approvals: ApprovalExpiryPort):
+        self.approvals = approvals
 
-    await asyncio.to_thread(expire_and_tell)
+    async def __call__(self):
+        await asyncio.to_thread(self.run)
+
+    def run(self):
+        with SessionLocal() as db, open_read_scope(db, ""):
+            self.approvals.expire_approvals()
+
+
+class ApprovalDecisionStaging:
+    """Keep each special decision in the session and order of the Approval operation."""
+
+    def artifact(self, workspace: ApprovalWorkspace, approval: ApprovalRecord, actor: DecisionActor) -> None:
+        from app.services.public_shares import resolve_request
+
+        db = _scope_state.get().store.db
+        with db.no_autoflush:
+            resolve_request(db, workspace, approval, actor.id, actor.label)
+
+    def consent(self, workspace: ApprovalWorkspace, approval: ApprovalRecord, actor: DecisionActor) -> None:
+        from app.services.agent_sharing_requests import resolve_request
+
+        resolve_request(_scope_state.get().store.db, workspace, approval, actor.id, actor.label)
+
+    def held_work(self, workspace: ApprovalWorkspace, approval: ApprovalRecord, actor: DecisionActor) -> None:
+        from app.services.service_requests import release_request
+
+        release_request(_scope_state.get().store.db, workspace, approval, actor.label)
 
 
 async def run_with_async_effects(open_scope, operation, workspace_id, request):
@@ -189,7 +227,8 @@ def bind_read_ports():
         ConversationReads(work, messages, PostgresInbox(work), assistant_notes),
         open_read_scope,
     )
-    context = PostgresDirectMessageContext()
+    approvals, notifications = PostgresApprovals(), PostgresNotifications()
+    context = PostgresDirectMessageContext(approvals, notifications)
     http = DirectPostEffects(notify_posted_people, publish_event_snapshot)
     hosted = DirectPostEffects(notify_hosted_reply, partial(publish_event_snapshot, invalidate=False))
     direct = DirectMessages(work, messages, context, context, context)
@@ -209,8 +248,17 @@ def bind_read_ports():
     tasks = PostgresTaskProgress(work)
     follow_ups = RoomFollowUpRunner(completion, TaskProgress(work, tasks, tasks), run_routing)
     bind_room_follow_ups(follow_ups)
-    room = PostgresRoomPosting(follow_ups)
+    room = PostgresRoomPosting(follow_ups, approvals, notifications)
     posts = RoomMessages(work, messages, RoomPostRules(room), room, room)
+    approval_operations = ApprovalOperations(
+        work, approvals, PostgresApprovalPolicies(), PostgresApprovalAccess(), ModelApprovalApplicability(),
+        PostgresApprovalSubjects(), approvals, PostgresApprovalMessages(posts, open_room_post_scope, schedule_parent_post),
+        notifications, ApprovalDecisionStaging(), config.APPROVAL_TTL_HOURS,
+    )
+    bind_approvals(approval_operations, open_read_scope)
+    bind_notifications(NotificationOperations(work, notifications, PostgresNotificationAccess(), approvals,
+                                              notification_cutoff), open_read_scope)
+    issue_approvals = IssueApprovalRecords(approvals, approvals)
     scheduled_messages = PostgresScheduledMessages(posts, open_room_post_scope, schedule_parent_post)
     timers = TimerOperations(work, PostgresTimers(), scheduled_messages)
     bind_timers(timers)
@@ -220,16 +268,17 @@ def bind_read_ports():
                               WatchWakeDelivery(invoke_hosted))
     bind_watches(watches, WatchFollowUpRunner(watches), open_watch_scope)
     bind_due_jobs(DueJobs(PostgresDuePassWork(), timers, RoutineScheduling(work, routines, scheduled_messages),
-                          watches, _expire_approvals))
+                          watches, ApprovalExpiryRunner(approval_operations)))
     bind_room_messages(posts, open_room_post_scope)
     bind_message_staging(posts, direct, open_read_scope, schedule_parent_post)
     issue_access = PostgresIssueDiscussionAccess(file_access)
     discussion = IssueDiscussions(PostgresIssueDiscussionWork(schedule_effects), issues,
                                   PostgresIssueDiscussionStore(), issue_access,
-                                  issue_attachments, issue_signals, issue_bridges,
+                                  issue_attachments, issue_signals, issue_approvals,
                                   PostgresIssueWorkRooms(room_lifecycle, posts, open_room_post_scope, schedule_parent_post))
     bind_issues(IssueOperations(work, issues, PostgresIssueBoards(), issue_signals,
-                               issue_attachments, rooms, issue_bridges, issue_access), discussion, open_read_scope)
+                               issue_attachments, rooms, issue_bridges, issue_access, issue_approvals, notifications),
+                discussion, open_read_scope)
 
     def append_history(db, message):
         with open_read_scope(db, message.network_id):
@@ -240,6 +289,6 @@ def bind_read_ports():
             assistant_notes.append_note(message)
 
     bind_message_writes(stage_produced_message, append_history, append_assistant_note)
-    deferred = PostgresDeferredRouting(work, messages)
+    deferred = PostgresDeferredRouting(work, messages, approvals, notifications)
     bind_deferred_routing(RouteDeferred(work, deferred, deferred, delivery), run_routing)
     cloud_agent.bind_room_reply(post_hosted_room_reply, route_room_completion, classify_task_post)

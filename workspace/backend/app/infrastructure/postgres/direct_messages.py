@@ -8,7 +8,9 @@ from openagents.core.onm_events import Event
 from openagents.core.onm_mods import EventRejected
 
 from app.access import verify_workspace_access
+from app.business.approvals import HeldApprovalStaging
 from app.business.conversations import Message
+from app.business.notifications import NotificationStaging
 from app.infrastructure.postgres.conversations import _scope_state
 from app.models import User, Workspace, WorkspaceMember
 from app.services.agent_sessions import validate_session
@@ -19,6 +21,10 @@ from app.services.service_request_gate import gate_direct_requests
 
 
 class PostgresDirectMessageContext:
+    def __init__(self, approvals: HeldApprovalStaging, notifications: NotificationStaging):
+        self.approvals = approvals
+        self.notifications = notifications
+
     def hosted_sender(self, message):
         # Only the server runtime entry can vouch for this sender. An HTTP
         # event may claim the same address or metadata without being its run.
@@ -74,5 +80,6 @@ class PostgresDirectMessageContext:
             stage_card(Message(card.id, store.workspace_id, card.type, card.source, card.target,
                                card.timestamp, card.payload, card.metadata, card.visibility))
 
-        gated = await gate_direct_requests(event, db, workspace, append, after_commit=after_commit)
+        gated = await gate_direct_requests(event, db, workspace, append, approvals=self.approvals,
+                                           notifications=self.notifications, after_commit=after_commit)
         return replace(message, metadata=gated.metadata)

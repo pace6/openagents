@@ -12,6 +12,7 @@ from sqlalchemy.pool import QueuePool
 from app import database, main
 from app.boundary.jobs import run_due_pass
 from app.database import get_db
+from app.infrastructure.postgres import due_jobs
 from app.models import CloudAgentConfig, ModelAccess
 from app.services import model_probe
 from tests.conftest import TestingSessionLocal
@@ -122,14 +123,13 @@ def test_timer_pool_wait_does_not_block_event_loop(monkeypatch):
         def commit(self): pass
         def close(self):
             if self.connection is not None: self.connection.close()
-    monkeypatch.setattr(database, 'SessionLocal', EmptySession)
+    monkeypatch.setattr(due_jobs, 'SessionLocal', EmptySession)
 
     async def exercise():
         held = pool.connect()
         pending = asyncio.create_task(run_due_pass())
         try:
-            while not waiting.is_set():
-                await asyncio.sleep(0.001)
+            assert await asyncio.to_thread(waiting.wait, 2), 'Due pass did not reach the session pool'
             assert not pending.done()
             held.close()
             await pending

@@ -39,7 +39,6 @@ LEGACY_EDGES = {
 # Each allowance applies only to the named first import and terminal edge.
 ROOM_ROUTING_EDGES = (
     ("app.services.thread_agent_requests", "app.boundary.issues"),
-    ("app.services.agent_sharing_requests", "app.routers.sharing"),
     ("app.services.bot_rooms", "app.boundary.conversations"),
     ("app.services.grokbot_agent", "app.boundary.conversations"),
     ("app.services.guest_links", "app.boundary.conversations"),
@@ -49,6 +48,10 @@ ROOM_ROUTING_EDGES = (
     ("app.services.public_shares", "app.routers.web_projects"),
     ("app.services.virtual_replies", "app.boundary.files"),
     ("app.services.yumi", "app.main"),
+)
+WORKFLOW_ROOM_ROUTING_EDGES = tuple(
+    edge for edge in ROOM_ROUTING_EDGES
+    if edge[0] not in {"app.services.thread_agent_requests", "app.services.guest_links"}
 )
 ADAPTER_ENTRY_OWNERS = {
     ("deferred_routing", "app.services.service_requests"): "Approval/Sharing slice.",
@@ -60,7 +63,7 @@ ADAPTER_ENTRY_OWNERS = {
 ADAPTER_EDGE_EXCEPTIONS = {
     (f"app.infrastructure.postgres.{root}", first_import, edge): owner
     for (root, first_import), owner in ADAPTER_ENTRY_OWNERS.items()
-    for edge in ROOM_ROUTING_EDGES
+    for edge in (WORKFLOW_ROOM_ROUTING_EDGES if first_import == "app.services.workflow" else ROOM_ROUTING_EDGES)
 }
 LEGACY_ADAPTER_IMPORTS = {
     ("app.routers.workspaces", "app.infrastructure.postgres.network_events"): "W4/W5 model and skill commands.",
@@ -73,7 +76,6 @@ TEMPORARY_IMPORTS = {
 }
 BRIDGE_RECEIVERS = ("app.services", "app.infrastructure", "app.business", "app.mods")
 MESSAGE_STAGING_OWNERS = {
-    "app.services.approvals": "Approval/Sharing",
     "app.services.service_requests": "Approval/Sharing",
     "app.services.public_shares": "Approval/Sharing",
     "app.services.agent_sharing_requests": "Approval/Sharing",
@@ -347,7 +349,7 @@ def test_direct_scan_checks_a_service_callback_with_a_local_boundary_import(tmp_
     file.write_text(source, encoding="utf-8")
     probe = ModuleType("app.services.probe")
     exec(compile(source, str(file), "exec"), vars(probe))
-    adapter = PostgresRoomPosting(probe.injected_callback)
+    adapter = PostgresRoomPosting(probe.injected_callback, object(), object())
     assert adapter.follow_ups is probe.injected_callback
     # This service module is a composition callback, so no adapter imports it.
     with pytest.raises(AssertionError, match=r"Unlisted edges:.*app.services.probe.*app.boundary"):
@@ -713,8 +715,8 @@ def test_startup_audits_detect_a_boundary_callback_given_to_the_composed_adapter
 
     construct = read_composition.PostgresRoomPosting
 
-    def construct_with_boundary_callback(_follow_ups):
-        return construct(partial(route_room_completion))
+    def construct_with_boundary_callback(_follow_ups, approvals, notifications):
+        return construct(partial(route_room_completion), approvals, notifications)
 
     try:
         with monkeypatch.context() as patch:
@@ -804,12 +806,9 @@ def test_message_staging_bridge_owners_match_its_legacy_callers():
             continue
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))):
             if (isinstance(node, ast.ImportFrom) and node.module == "app.services.message_staging"
-                    and any(name.name in {"stage_message", "try_stage_message", "try_stage_message_blocking"}
+                    and any(name.name in {"stage_message", "try_stage_message", "try_stage_message_blocking",
+                                          "stage_legacy_approval_message"}
                             for name in node.names)):
-                callers.add(module)
-            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                    and isinstance(node.func.value, ast.Name) and node.func.value.id == "approvals"
-                    and node.func.attr == "_emit"):
                 callers.add(module)
     assert_listed(callers, MESSAGE_STAGING_OWNERS)
 
