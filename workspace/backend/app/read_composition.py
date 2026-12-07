@@ -10,6 +10,7 @@ from inspect import iscoroutinefunction
 from app.boundary.issues import bind_issues
 from app.boundary.agent_lifecycle import bind_agent_lifecycle
 from app.boundary.room_lifecycle import bind_room_lifecycle
+from app.boundary.watches import bind_watches
 from app.boundary.conversations import (
     bind_conversation_reads, bind_deferred_routing, bind_direct_messages,
     bind_message_staging, bind_room_follow_ups, bind_room_messages, classify_task_post,
@@ -29,6 +30,7 @@ from app.business.room_lifecycle import RoomLifecycle
 from app.business.room_messages import RoomMessages
 from app.business.room_post_rules import RoomPostRules
 from app.business.task_progress import TaskProgress, TaskProgressPort
+from app.business.watches import WatchFollowUp, WatchItem, WatchOperations
 from app.database import SessionLocal
 from app.infrastructure.direct_message_effects import DirectPostEffects
 from app.infrastructure.postgres.agent_lifecycle import PostgresAgentLifecycle
@@ -52,7 +54,12 @@ from app.infrastructure.postgres.room_messages import PostgresRoomPosting, open_
 from app.infrastructure.postgres.rooms import PostgresRoomAccess, PostgresRooms
 from app.infrastructure.postgres.stop_history import PostgresStopHistory
 from app.infrastructure.postgres.task_progress import PostgresTaskProgress
+from app.infrastructure.postgres.watches import (
+    PostgresWatchAccess, PostgresWatchMessages, PostgresWatchSubjects, PostgresWatches,
+    open_watch_request, open_watch_scope,
+)
 from app.infrastructure.room_delivery import RoomDelivery
+from app.infrastructure.watch_delivery import WatchWakeDelivery
 from app.services import room_completion, thread_agent_requests
 from app.services.event_delivery import notify_hosted_reply, notify_posted_people, publish_event_snapshot
 from app.services.message_staging import bind_message_writes
@@ -102,6 +109,20 @@ class RoomFollowUpRunner:
             await self.run(self.tasks.classify_post, message.network_id, message)
         except Exception:
             logger.exception("Kanban task progress hook failed for %s", message.id)
+
+
+class WatchFollowUpRunner:
+    def __init__(self, operations: WatchFollowUp):
+        self.operations = operations
+
+    def wake_watchers(self, workspace: str, item: WatchItem) -> None:
+        if not item.candidate:
+            return
+        with SessionLocal() as db, open_watch_scope(db):
+            try:
+                self.operations.wake_watchers(workspace, item)
+            except Exception:
+                logger.exception("watches: notify_watchers failed")
 
 
 def bind_read_ports():
@@ -164,6 +185,11 @@ def bind_read_ports():
     bind_room_follow_ups(follow_ups)
     room = PostgresRoomPosting(follow_ups)
     posts = RoomMessages(work, messages, RoomPostRules(room), room, room)
+    watch_store = PostgresWatches()
+    watches = WatchOperations(watch_store, watch_store, PostgresWatchAccess(), PostgresWatchSubjects(),
+                              PostgresWatchMessages(posts, open_room_post_scope, schedule_parent_post),
+                              WatchWakeDelivery(invoke_hosted))
+    bind_watches(watches, WatchFollowUpRunner(watches), open_watch_request, open_watch_scope)
     bind_room_messages(posts, open_room_post_scope)
     bind_message_staging(posts, direct, open_read_scope, schedule_parent_post)
     issue_access = PostgresIssueDiscussionAccess()

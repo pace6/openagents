@@ -296,7 +296,8 @@ def test_cloud_reply_dispatches_the_next_agent_after_commit(db, setup, monkeypat
 def test_completion_failure_leaves_a_hosted_reply_and_runs_its_other_effects(db, setup, monkeypatch, caplog):
     from sqlalchemy import select
     from app.infrastructure.postgres.room_completion import PostgresRoomCompletion
-    from app.services import cloud_agent, integrations, watches, workflow
+    from app.read_composition import WatchFollowUpRunner
+    from app.services import cloud_agent, integrations, workflow
     from tests.test_cloud_agent_dm import _quiet_cloud_side_effects
 
     ws, _, root, _ = setup
@@ -307,7 +308,7 @@ def test_completion_failure_leaves_a_hosted_reply_and_runs_its_other_effects(db,
     ran = [Event(), Event(), Event()]
     monkeypatch.setattr(workflow, "advance_workflow", lambda *_: ran[0].set())
     monkeypatch.setattr(integrations, "relay_for_event", lambda *_: ran[1].set())
-    monkeypatch.setattr(watches, "notify_watchers", lambda *_: ran[2].set())
+    monkeypatch.setattr(WatchFollowUpRunner, "wake_watchers", lambda *_: ran[2].set())
 
     async def fail_apply(*_):
         raise RuntimeError("channel lock timed out")

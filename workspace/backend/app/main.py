@@ -371,8 +371,8 @@ async def _fire_due_in_thread():
 
         # ── Expire due agent watches (one final wake-up for silent ones) ──
         try:
-            from app.services.watches import expire_due
-            await expire_due(db, now)
+            from app.boundary.watches import expire_due_watches
+            await expire_due_watches(db, now)
         except Exception:
             logger.exception("Watch expiry failed")
 

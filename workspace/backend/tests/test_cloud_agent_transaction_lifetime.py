@@ -87,7 +87,7 @@ def test_event_request_session_released_before_cloud_background_task(client, wor
     monkeypatch.setattr(cloud_agent, "invoke_cloud_agents", cloud_background)
     for path in (
         "app.services.push.fanout_for_event", "app.services.workflow.advance_workflow",
-        "app.services.integrations.relay_for_event", "app.services.watches.notify_watchers",
+        "app.services.integrations.relay_for_event", "app.read_composition.WatchFollowUpRunner.wake_watchers",
     ):
         monkeypatch.setattr(path, lambda *args, **kwargs: None)
     response = client.post("/v1/events", headers={"X-Workspace-Token": workspace["token"]}, json={
@@ -148,7 +148,7 @@ def test_cloud_worker_finishes_without_waiting_for_watch_hook(workspace, monkeyp
             )
 
     monkeypatch.setattr(cloud_agent, "_invoke_cloud_agents", invocation)
-    monkeypatch.setattr("app.services.watches.notify_watchers", watch_hook)
+    monkeypatch.setattr("app.read_composition.WatchFollowUpRunner.wake_watchers", watch_hook)
     for path in (
         "app.services.push.fanout_for_event", "app.services.workflow.advance_workflow",
         "app.services.integrations.relay_for_event",

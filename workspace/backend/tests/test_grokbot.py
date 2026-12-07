@@ -25,13 +25,13 @@ def session_secret(monkeypatch):
 def quiet_side_effects(monkeypatch):
     import app.services.integrations as integrations
     import app.services.push as push
-    import app.services.watches as watches
+    from app.read_composition import WatchFollowUpRunner
     import app.services.workflow as workflow
 
     monkeypatch.setattr(push, "fanout_for_event", lambda *_a, **_k: None)
     monkeypatch.setattr(workflow, "advance_workflow", lambda *_a, **_k: None)
     monkeypatch.setattr(integrations, "relay_for_event", lambda *_a, **_k: None)
-    monkeypatch.setattr(watches, "notify_watchers", lambda *_a, **_k: None)
+    monkeypatch.setattr(WatchFollowUpRunner, "wake_watchers", lambda *_a, **_k: None)
 
 
 def _headers(ws):

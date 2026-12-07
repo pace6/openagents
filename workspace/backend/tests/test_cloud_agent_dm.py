@@ -59,13 +59,13 @@ def _quiet_cloud_side_effects(monkeypatch):
     """Keep post-response assertions local to the event pipeline."""
     import app.services.integrations as integrations
     import app.services.push as push
-    import app.services.watches as watches
+    from app.read_composition import WatchFollowUpRunner
     import app.services.workflow as workflow
 
     monkeypatch.setattr(push, "fanout_for_event", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(workflow, "advance_workflow", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(integrations, "relay_for_event", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(watches, "notify_watchers", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(WatchFollowUpRunner, "wake_watchers", lambda *_args, **_kwargs: None)
 
 
 def test_persons_dm_does_not_hold_a_request_worker_during_hosted_bot_run(

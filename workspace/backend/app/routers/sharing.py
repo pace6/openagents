@@ -885,8 +885,8 @@ def _after_message_hooks(background_tasks: BackgroundTasks, workspace_id: str, r
     background_tasks.add_task(fanout_for_event, workspace_id, snapshot)
     from app.services.cloud_agent import invoke_cloud_agents
     background_tasks.add_task(invoke_cloud_agents, workspace_id, snapshot)
-    from app.services.watches import notify_watchers
-    background_tasks.add_task(notify_watchers, workspace_id, snapshot)
+    from app.boundary.watches import wake_watchers
+    background_tasks.add_task(wake_watchers, workspace_id, snapshot)
 
 
 @router.post("/agents/{agent}/requests")

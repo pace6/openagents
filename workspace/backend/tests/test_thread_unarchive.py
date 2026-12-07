@@ -14,10 +14,10 @@ def no_side_effects(monkeypatch):
     import app.routers.events as events_mod
     import app.services.cloud_agent as cloud_mod
     import app.services.integrations as integ_mod
-    import app.services.watches as watches_mod
+    from app.read_composition import WatchFollowUpRunner
     noop = lambda *a, **k: None  # noqa: E731
     for mod, name in ((events_mod, "invoke_cloud_agents"), (cloud_mod, "invoke_cloud_agents"),
-                      (integ_mod, "relay_for_event"), (watches_mod, "notify_watchers")):
+                      (integ_mod, "relay_for_event"), (WatchFollowUpRunner, "wake_watchers")):
         if hasattr(mod, name):
             monkeypatch.setattr(mod, name, noop)
 

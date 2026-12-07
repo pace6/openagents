@@ -577,7 +577,7 @@ def quiet_background(monkeypatch):
     import app.services.cloud_agent as cloud_agent
     import app.services.integrations as integrations
     import app.services.push as push
-    import app.services.watches as watches
+    from app.read_composition import WatchFollowUpRunner
     import app.services.workflow as workflow
 
     def noop(*args, **kwargs):
@@ -587,7 +587,7 @@ def quiet_background(monkeypatch):
     monkeypatch.setattr(cloud_agent, "invoke_cloud_agents", noop)
     monkeypatch.setattr(workflow, "advance_workflow", noop)
     monkeypatch.setattr(integrations, "relay_for_event", noop)
-    monkeypatch.setattr(watches, "notify_watchers", noop)
+    monkeypatch.setattr(WatchFollowUpRunner, "wake_watchers", noop)
 
 
 class TestSpeakerAttribution:

@@ -1,10 +1,8 @@
 # -*- coding: utf-8 -*-
 """Agent watches — bounded subscriptions that bring news back to the origin thread.
 
-The service opens sessions via its module-level ``SessionLocal`` (patched to
-the shared in-memory SQLite here, like the integrations tests). Cloud-agent
-invocation is stubbed to record calls: the point is that the wake-up lands in
-the origin thread targeted at the watcher and that the assistant gets invoked.
+Cloud-agent invocation is recorded so the tests can verify the saved wake
+and its target together with dispatch.
 """
 
 import asyncio
@@ -14,14 +12,10 @@ import pytest
 from sqlalchemy import select
 
 import app.services.cloud_agent as cloud_agent
-import app.services.watches as svc
+import app.business.watches as rules
+from app.boundary.watches import expire_due_watches, wake_watchers
 from app.models import AgentWatch, EventRecord, KanbanTask
 from tests.conftest import TestingSessionLocal
-
-
-@pytest.fixture(autouse=True)
-def _patch_service_db(monkeypatch):
-    monkeypatch.setattr(svc, "SessionLocal", TestingSessionLocal)
 
 
 @pytest.fixture
@@ -144,7 +138,7 @@ class TestApi:
         r = _create_watch(client, workspace, setup["origin"], "agent", "agent-alpha", minutes=99999, max_fires=999)
         assert r.status_code == 200
         w = r.json()["data"]["watch"]
-        assert w["max_fires"] == svc.MAX_MAX_FIRES
+        assert w["max_fires"] == rules.MAX_MAX_FIRES
         assert datetime.fromisoformat(w["expires_at"]) - datetime.now(timezone.utc) < timedelta(hours=24, minutes=1)
 
     def test_rearm_refreshes_in_place(self, client, workspace, setup):
@@ -156,19 +150,19 @@ class TestApi:
         assert len(r.json()["data"]["watches"]) == 1
 
     def test_active_cap(self, client, workspace, setup, monkeypatch):
-        monkeypatch.setattr(svc, "MAX_ACTIVE_PER_WATCHER", 1)
+        monkeypatch.setattr(rules, "MAX_ACTIVE_PER_WATCHER", 1)
         assert _create_watch(client, workspace, setup["origin"], "thread", setup["work"]).status_code == 200
         assert _create_watch(client, workspace, setup["origin"], "agent", "agent-alpha").status_code == 400
 
 
 # ---------------------------------------------------------------------------
-# notify_watchers hook
+# Watch follow-up
 # ---------------------------------------------------------------------------
 
 class TestNotify:
     def test_thread_watch_wakes_watcher_in_origin(self, client, workspace, setup, invoked):
         _create_watch(client, workspace, setup["origin"], "thread", setup["work"])
-        svc.notify_watchers(workspace["id"], _agent_event(setup["work"], status_kind="completed"))
+        wake_watchers(workspace["id"], _agent_event(setup["work"], status_kind="completed"))
 
         wake = _events(client, workspace, setup["origin"])[0]
         assert wake["source"] == "system:watch"
@@ -194,7 +188,7 @@ class TestNotify:
     def test_agent_watch_matches_any_thread(self, client, workspace, setup, invoked):
         other = _make_thread(client, workspace, "Elsewhere", ["agent-alpha"], master="agent-alpha")
         _create_watch(client, workspace, setup["origin"], "agent", "agent-alpha")
-        svc.notify_watchers(workspace["id"], _agent_event(other, content="done elsewhere"))
+        wake_watchers(workspace["id"], _agent_event(other, content="done elsewhere"))
         wake = _events(client, workspace, setup["origin"])[0]
         assert wake["source"] == "system:watch" and "done elsewhere" in wake["payload"]["content"]
         assert wake["metadata"]["watch"]["kind"] == "reply"
@@ -202,7 +196,7 @@ class TestNotify:
     def test_thread_and_agent_watch_coalesce_into_one_wake(self, client, workspace, setup, invoked):
         _create_watch(client, workspace, setup["origin"], "thread", setup["work"])
         _create_watch(client, workspace, setup["origin"], "agent", "agent-alpha")
-        svc.notify_watchers(workspace["id"], _agent_event(setup["work"]))
+        wake_watchers(workspace["id"], _agent_event(setup["work"]))
         wakes = [e for e in _events(client, workspace, setup["origin"]) if e["source"] == "system:watch"]
         assert len(wakes) == 1
         assert len(wakes[0]["metadata"]["watch"]["ids"]) == 2
@@ -229,16 +223,16 @@ class TestNotify:
             {**_agent_event(setup["work"]), "type": "network.channel.join"},
         ]
         for ev in ignored:
-            svc.notify_watchers(workspace["id"], ev)
+            wake_watchers(workspace["id"], ev)
         assert invoked == []
         assert not [e for e in _events(client, workspace, setup["origin"]) if e["source"] == "system:watch"]
 
     def test_error_kind_and_max_fires(self, client, workspace, setup, invoked):
         _create_watch(client, workspace, setup["origin"], "thread", setup["work"], max_fires=2)
-        svc.notify_watchers(workspace["id"], _agent_event(setup["work"], content="boom", status_kind="error"))
+        wake_watchers(workspace["id"], _agent_event(setup["work"], content="boom", status_kind="error"))
         assert _events(client, workspace, setup["origin"])[0]["metadata"]["watch"]["kind"] == "error"
-        svc.notify_watchers(workspace["id"], _agent_event(setup["work"]))
-        svc.notify_watchers(workspace["id"], _agent_event(setup["work"]))  # exhausted → no third wake
+        wake_watchers(workspace["id"], _agent_event(setup["work"]))
+        wake_watchers(workspace["id"], _agent_event(setup["work"]))  # exhausted → no third wake
         wakes = [e for e in _events(client, workspace, setup["origin"]) if e["source"] == "system:watch"]
         assert len(wakes) == 2 and len(invoked) == 2
         db = TestingSessionLocal()
@@ -257,7 +251,7 @@ class TestNotify:
                           assignee="agent-alpha", created_by="human:raphael", channel_name="task:abc"))
         db.commit()
         _create_watch(client, workspace, setup["origin"], "thread", "task:abc")
-        svc.notify_watchers(workspace["id"], _agent_event("task:abc", content="Which region?"))
+        wake_watchers(workspace["id"], _agent_event("task:abc", content="Which region?"))
         wake = _events(client, workspace, setup["origin"])[0]
         assert "need input" in wake["metadata"]["watch"]["kind"]
         assert "Ship it" in wake["payload"]["content"]
@@ -267,7 +261,7 @@ class TestNotify:
         w = db.execute(select(AgentWatch)).scalar_one()
         w.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
         db.commit()
-        svc.notify_watchers(workspace["id"], _agent_event(setup["work"]))
+        wake_watchers(workspace["id"], _agent_event(setup["work"]))
         assert invoked == []
 
     def test_route_hook_fires_end_to_end(self, client, workspace, setup, invoked, quiet_background):
@@ -302,7 +296,7 @@ class TestExpiry:
         self._expire(wid, db)
 
         async def run():
-            n = await svc.expire_due(db)
+            n = await expire_due_watches(db)
             await asyncio.sleep(0)  # let the scheduled invoke task run
             return n
 
@@ -316,14 +310,14 @@ class TestExpiry:
 
     def test_fired_watch_expires_quietly(self, client, workspace, setup, invoked, db):
         wid = _create_watch(client, workspace, setup["origin"], "thread", setup["work"]).json()["data"]["watch"]["id"]
-        svc.notify_watchers(workspace["id"], _agent_event(setup["work"]))
+        wake_watchers(workspace["id"], _agent_event(setup["work"]))
         assert len(invoked) == 1
         self._expire(wid, db)
-        assert asyncio.run(svc.expire_due(db)) == 1
+        assert asyncio.run(expire_due_watches(db)) == 1
         db.expire_all()
         assert db.get(AgentWatch, wid).status == "expired"
         assert len(invoked) == 1  # no second wake
-        assert asyncio.run(svc.expire_due(db)) == 0
+        assert asyncio.run(expire_due_watches(db)) == 0
 
 
 # ---------------------------------------------------------------------------

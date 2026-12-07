@@ -30,13 +30,14 @@ def no_background(monkeypatch):
     import app.routers.events as events_mod
     import app.services.notify as notify_mod
     import app.services.push as push_mod
-    import app.services.watches as watches_mod
+    from app.read_composition import WatchFollowUpRunner
     monkeypatch.setattr(notify_mod, "_dispatch", lambda snapshot: None)
     monkeypatch.setattr(push_mod, "fanout_for_event", lambda *a, **k: None)
-    monkeypatch.setattr(watches_mod, "notify_watchers", lambda *a, **k: None)
+    wake_watchers = WatchFollowUpRunner.wake_watchers
+    monkeypatch.setattr(WatchFollowUpRunner, "wake_watchers", lambda *a, **k: None)
     monkeypatch.setattr(events_mod, "_run_cloud_agents_in_thread", lambda *a, **k: None, raising=False)
-    with patch("app.services.cloud_agent.invoke_cloud_agents", new_callable=AsyncMock):
-        yield
+    monkeypatch.setattr("app.services.cloud_agent.invoke_cloud_agents", AsyncMock())
+    return wake_watchers
 
 
 @pytest.fixture
@@ -202,9 +203,12 @@ class TestWhoYumiActsFor:
         llm.assert_not_called()
 
 
-def test_watch_wake_in_a_personal_conversation_acts_for_its_owner(client, db, workspace, monkeypatch):
-    from app.models import ChannelMember, CloudAgentConfig, Workspace, WorkspaceMember
-    from app.services import watches
+def test_watch_wake_in_a_personal_conversation_acts_for_its_owner(client, db, workspace, monkeypatch,
+                                                                 no_background, team):
+    from app.models import ChannelMember, CloudAgentConfig, WorkspaceMember
+    from app.read_composition import WatchFollowUpRunner
+
+    monkeypatch.setattr(WatchFollowUpRunner, "wake_watchers", no_background)
     db.add(WorkspaceMember(workspace_id=workspace["id"], agent_name="yumi", agent_type="cloud:openagents",
                            status="online"))
     db.add(CloudAgentConfig(workspace_id=workspace["id"], agent_name="yumi", provider="openagents", model="m", api_key=""))
@@ -219,9 +223,20 @@ def test_watch_wake_in_a_personal_conversation_acts_for_its_owner(client, db, wo
     async def capture(workspace_id, snapshot):
         seen.append(snapshot)
     monkeypatch.setattr("app.services.cloud_agent.invoke_cloud_agents", capture)
-    ws = db.get(Workspace, workspace["id"])
-    asyncio.run(watches._emit_wake(db, ws, "yumi", "yumi-mia-2", "update", {}, 0, True))
-    assert seen and seen[0]["metadata"][ACTING_FOR] == "mia@acme.test"
+    subject = workspace["channel"]["name"]
+    watch = client.post("/v1/watches", headers=team["mia"]["headers"], json={
+        "network": workspace["id"], "source": "openagents:yumi", "channel": "yumi-mia-2",
+        "subject_kind": "thread", "subject": subject,
+    })
+    assert watch.status_code == 200, watch.text
+    response = client.post("/v1/events", headers={"X-Workspace-Token": workspace["token"]}, json={
+        "network": workspace["id"], "type": "workspace.message.posted", "source": "openagents:agent-alpha",
+        "target": f"channel/{subject}", "payload": {"content": "update", "message_type": "chat"},
+    })
+    assert response.status_code == 200, response.text
+    wake, = [snapshot for snapshot in seen if snapshot["source"] == "system:watch"]
+    assert wake["metadata"][ACTING_FOR] == "mia@acme.test"
+    assert db.get(EventRecord, wake["id"]).metadata_[ACTING_FOR] == "mia@acme.test"
 
 
 class TestWatchesRespectAccess:
@@ -242,11 +257,14 @@ class TestWatchesRespectAccess:
         assert self._watch(client, workspace, team["mia"], mine, "thread", "nope").status_code == 404
 
     def test_excerpts_reach_only_readers_who_may_see_them(self, client, db, workspace, team):
-        from app.services.watches import may_relay
+        from app.business.watches import may_relay
+        from app.infrastructure.postgres.watches import PostgresWatchAccess, open_watch_scope
         secret = _private_thread(client, workspace, team["adam"], "adam-secret-2")
         adams_other = _private_thread(client, workspace, team["adam"], "adam-other")
         mias = _private_thread(client, workspace, team["mia"], "mia-other")
-        assert may_relay(db, workspace["id"], secret, adams_other)
-        assert not may_relay(db, workspace["id"], secret, mias)
-        assert not may_relay(db, workspace["id"], secret, workspace["channel"]["name"]
-                             if isinstance(workspace["channel"], dict) else workspace["channel"])
+        with open_watch_scope(db):
+            access = PostgresWatchAccess()
+            assert may_relay(access, workspace["id"], secret, adams_other)
+            assert not may_relay(access, workspace["id"], secret, mias)
+            assert not may_relay(access, workspace["id"], secret, workspace["channel"]["name"]
+                                 if isinstance(workspace["channel"], dict) else workspace["channel"])

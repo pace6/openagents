@@ -15,11 +15,11 @@ def schedule_event_fanout(background_tasks: BackgroundTasks, workspace_id, snaps
 def schedule_message_followups(background_tasks: BackgroundTasks, workspace_id, snapshot, *, builder_progress=None):
     from app.services.cloud_agent import invoke_cloud_agents
     from app.services.integrations import relay_for_event
-    from app.services.watches import notify_watchers
+    from app.boundary.watches import wake_watchers
     from app.services.workflow import advance_workflow
 
     background_tasks.add_task(invoke_cloud_agents, workspace_id, snapshot)
     if builder_progress is not None:
         background_tasks.add_task(builder_progress, workspace_id, snapshot)
-    for followup in (advance_workflow, relay_for_event, notify_watchers):
+    for followup in (advance_workflow, relay_for_event, wake_watchers):
         background_tasks.add_task(followup, workspace_id, snapshot)

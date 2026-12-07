@@ -7,7 +7,7 @@ from contextlib import AbstractContextManager, contextmanager
 from inspect import iscoroutinefunction
 
 from app.boundary.event_access import authorize_event
-from app.business.conversations import ApprovedTarget, ConversationReadPort, Message
+from app.business.conversations import AppendedMessage, ApprovedTarget, ConversationReadPort, Message
 from app.business.deferred_routing import DeferredRoutingPort
 from app.business.direct_messages import DirectMessagePort, DirectMessageStaging
 from app.business.room_messages import (
@@ -115,7 +115,7 @@ async def post_hosted_direct_reply(event, context, *, item=None):
     # Successive hosted replies run their notification effects in order.
     for effect in effects:
         await asyncio.to_thread(effect)
-    return result
+    return _hosted_post(result)
 
 
 async def _invoke_direct_post(operations: DirectMessagePort, open_scope, event, context, *,
@@ -157,7 +157,14 @@ async def post_hosted_room_reply(event, context, *, item=None):
     result = await post_room_event(event, context, item=item, schedule=effects.append, runtime_sender=event.source)
     for effect in effects:
         await asyncio.to_thread(effect)
-    return result
+    return _hosted_post(result)
+
+
+def _hosted_post(result):
+    from app.boundary.watches import watch_follow_up
+    from app.services.cloud_agent import HostedPost
+
+    return HostedPost(result, watch_follow_up()) if isinstance(result, AppendedMessage) else result
 
 
 async def route_room_completion(message):

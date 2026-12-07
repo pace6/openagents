@@ -14,12 +14,15 @@ import os
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar, copy_context
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional
 
 from sqlalchemy import select
 
 from app.config import config
+from app.business.conversations import AppendedMessage
+from app.business.watches import WatchFollowUp, WatchItem
 from app.database import SessionLocal
 from app.models import CloudAgentConfig, FileRecord, Workspace, WorkspaceMember
 from app.services.cloud_providers import (
@@ -42,6 +45,12 @@ _cloud_executor = ThreadPoolExecutor(
 # invocation loop, whose default executor asyncio.run() joins on shutdown.
 _followup_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="cloud-followup")
 _in_cloud_worker = ContextVar("in_cloud_worker", default=False)
+
+
+@dataclass(frozen=True)
+class HostedPost:
+    posted: AppendedMessage
+    watches: WatchFollowUp
 
 
 def bind_direct_reply(post):
@@ -1031,7 +1040,6 @@ async def _post_response(
     an agent error.
     """
     from app.models import Workspace
-    from app.business.conversations import AppendedMessage
     from openagents.core.onm_events import Event
     from openagents.core.onm_mods import EventRejected
     from app.event_context import EventContext
@@ -1112,23 +1120,25 @@ async def _post_response(
         logger.warning("cloud_agent: response event rejected: %s", exc.reason)
         return
 
-    if not isinstance(result, AppendedMessage):
+    if not isinstance(result, HostedPost):
         return
     from app.business.room_messages import AppendedRoomMessage
     from app.services.event_delivery import event_payload
 
-    snapshot = event_payload(result.message)
+    posted = result.posted
+    snapshot = event_payload(posted.message)
     if reply_visibility == "direct":
-        await _follow_up_cloud_reply(workspace_id, snapshot)
+        await _follow_up_cloud_reply(result.watches, workspace_id, snapshot)
         return
-    if isinstance(result, AppendedRoomMessage) and result.classify_task:
-        await _classify_task_post(result.message)
-    await _follow_up_cloud_reply(workspace_id, snapshot, dispatch_room_mentions, explicit_targets)
-    if isinstance(result, AppendedRoomMessage) and result.route_completion:
-        await _route_room_completion(result.message)
+    if isinstance(posted, AppendedRoomMessage) and posted.classify_task:
+        await _classify_task_post(posted.message)
+    await _follow_up_cloud_reply(result.watches, workspace_id, snapshot, dispatch_room_mentions, explicit_targets)
+    if isinstance(posted, AppendedRoomMessage) and posted.route_completion:
+        await _route_room_completion(posted.message)
 
 
-async def _follow_up_cloud_reply(workspace_id, snapshot, dispatch_room_mentions=False, explicit_targets=None):
+async def _follow_up_cloud_reply(watches: WatchFollowUp, workspace_id, snapshot, dispatch_room_mentions=False,
+                                 explicit_targets=None):
     # If this reply lands in a workflow thread, advance the run. Cloud replies
     # use the bound posting operations directly, so the
     # route's advance hook never sees them. advance_workflow is a no-op when the
@@ -1163,12 +1173,10 @@ async def _follow_up_cloud_reply(workspace_id, snapshot, dispatch_room_mentions=
     # Same story for agent watches: a cloud agent's reply in a watched thread
     # must wake the watcher exactly like a node agent's reply does.
     try:
-        from app.services.watches import notify_watchers
-
         _followup_executor.submit(
-            notify_watchers,
+            watches.wake_watchers,
             workspace_id,
-            snapshot,
+            WatchItem.from_event(snapshot),
         )
     except Exception:
         logger.warning("cloud_agent: failed to schedule watch notify", exc_info=True)

@@ -70,7 +70,6 @@ MESSAGE_STAGING_OWNERS = {
     "app.services.agent_sharing_requests": "Approval/Sharing",
     "app.services.guest_links": "Sharing/Access",
     "app.services.workflow": "Workflow",
-    "app.services.watches": "Watch",
     "app.services.integrations": "Service integrations",
     "app.services.virtual_replies": "DM assistant notes",
     "app.main": "Routine (timer and routine loop)",
