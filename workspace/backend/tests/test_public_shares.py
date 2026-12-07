@@ -355,12 +355,13 @@ def test_approval_prepares_storage_before_flushing_its_rows(client, db, workspac
     save = public_shares._write_snapshot
 
     def save_snapshot(*args):
+        keys = save(*args)
         order.append("storage")
-        return save(*args)
+        return keys
 
     def observe_write(conn, cursor, statement, parameters, context, executemany):
         sql = statement.lower().lstrip()
-        if sql.startswith(("update approval_requests", "update public_shares", "insert into public_shares")):
+        if sql.startswith(("update approvals", "update public_shares", "insert into public_shares")):
             order.append("write")
 
     monkeypatch.setattr(public_shares, "_write_snapshot", save_snapshot)

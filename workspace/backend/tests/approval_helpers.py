@@ -16,12 +16,17 @@ def decide(client, workspace, approval_id, headers, decision="approve"):
                        json={"network": workspace["id"]})
 
 
-def upload_public_file(client, workspace, owner, data=b"report", name="report.txt", content_type="text/plain"):
+def upload_file(client, workspace, owner, data=b"report", name="report.txt", content_type="text/plain", *,
+                visibility):
     upload = saved(client.post("/v1/files", headers=owner, data={"network": workspace["id"]},
                                files={"file": (name, data, content_type)}))
     saved(client.patch(f"/v1/files/{upload['id']}", headers=owner,
-                       json={"network": workspace["id"], "visibility": "public"}))
+                       json={"network": workspace["id"], "visibility": visibility}))
     return upload["id"]
+
+
+def upload_public_file(client, workspace, owner, data=b"report", name="report.txt", content_type="text/plain"):
+    return upload_file(client, workspace, owner, data, name, content_type, visibility="public")
 
 
 def ask_public(client, workspace, file_id, *, headers=None, **fields):
