@@ -455,7 +455,6 @@ from app.services.event_store import (
     EventStore,
     POSTED,
     Projection,
-    ReceiptId,
     Service,
     Since,
     WakeReply,
@@ -511,49 +510,21 @@ def _reference(db, link: Link, reference):
     return cfg, fields
 
 
-def thread_text(db, cfg, fields: dict, args: dict) -> str:
-    """The thread a wake points at, as the bot reads it (Grok Bot, ChatGPT dots)."""
+def thread_text(db, cfg, fields: dict, page, trigger, *, reaction: str, files_note: str, notes) -> str:
+    """Render the thread history with the context supplied by the tool entry."""
+    from app.boundary.conversations import conversation_reads
     from app.business.conversations import DirectHistory, RoomHistory, SnapshotHistory
-    from app.boundary.conversations import conversation_reads, file_context_for, knowledge_context_for
-    from app.services.bot_paging import Document, Page, batches
-    from app.services.bot_rooms import message_line, read_assistant_room
-    from app.services.virtual_rooms import is_virtual_target
-    if is_virtual_target(fields["c"]):
-        tail = ("A reply here goes to your DM with the owner. "
-                f"Call workspace_post_reply with {pass_back(cfg, fields)} and useful text, or exactly NO_REPLY if none is needed.")
-        return read_assistant_room(db, cfg, fields["c"].removeprefix("channel/"), {"cursor": args.get("cursor")}, tail=tail)
+    from app.services.bot_paging import Document, batches
+    from app.services.bot_rooms import message_line
 
     target, source = fields["c"], fields.get("s")
-    page = Page.open(args, "thread", cfg.workspace_id, cfg.agent_name, target, source, fields.get("e"),
-                     snapshot=int(time.time() * 1000) + 1)
-    store = EventStore(db, cfg.workspace_id, Service())
-    trigger = store.get_events(ReceiptId(fields["e"])).get(fields["e"]) if fields.get("e") else None
-    reaction = fields.get("r") if isinstance(fields.get("r"), str) else ""
     introduction = []
     if reaction:
         introduction.append(f"A reaction to your message:\n{reaction}")
     elif trigger is not None:
-        files = file_context_for(db, cfg, fields)
-        introduction.append("The message addressed to you:\n" + message_line(trigger) + ("\n\n" + files if files else ""))
-    extras = []
-    if trigger is not None:
-        from app.services.room_roster import safe_room_note
-        sender, stamp = (fields.get("s"), {"acting_for": (fields.get("s") or "").removeprefix("human:")}) \
-            if reaction else (trigger.source, trigger.metadata_)
-        room = safe_room_note(db, cfg.workspace_id, fields["c"], cfg.agent_name, sender, stamp)
-        if room:
-            extras.append(room)
-    from app.services.thread_collaboration import instructions_for
-    room_rules = instructions_for(db, cfg.workspace_id, fields["c"], cfg.agent_name)
-    if room_rules:
-        extras.append(room_rules)
-    if introduction:
-        # What of the team's knowledge base bears on it, so the answer does not
-        # hang on the bot choosing to search (app/services/bot_knowledge.py).
-        knowledge = knowledge_context_for(db, cfg.workspace_id, cfg.agent_name,
-                                              (trigger.payload or {}).get("content", "") if trigger is not None else "")
-        if knowledge:
-            extras.append(knowledge)
+        introduction.append("The message addressed to you:\n" + message_line(trigger)
+                            + ("\n\n" + files_note if files_note else ""))
+    extras = [note for note in notes if note]
     if extras:
         introduction.append(Document("\n\n".join(extras)))
     # The tools a plugin lists are fixed when it is added: one added before the

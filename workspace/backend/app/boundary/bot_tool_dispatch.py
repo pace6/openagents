@@ -2,14 +2,18 @@
 
 import asyncio
 import re
+import time
 from typing import Optional
 
 from app.boundary.bot_change_tools import call_file_tool, call_knowledge_tool
 from app.boundary.bot_resource_access import attachments_for_post
+from app.boundary.conversations import file_context_for, knowledge_context_for
 from app.models import CloudAgentConfig, WorkspaceMember
 from app.services import bot_approvals, bot_context, bot_files, bot_issues, bot_knowledge, bot_post, bot_rooms
 from app.services import dots_agent as dots
 from app.services import grokbot_agent as grok
+from app.services.bot_paging import InvalidCursor, Page
+from app.services.event_store import EventStore, ReceiptId, Service
 
 _PROTOCOL_VERSION = "2025-06-18"
 _VERSION_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -43,13 +47,43 @@ def call_run_tool(db, reference: str, name: str, args: dict) -> dict:
     return bot_issues.call(db, name, cfg, fields, args)
 
 
+def _read_thread(db, cfg, fields, args):
+    from app.services.room_roster import safe_room_note
+    from app.services.thread_collaboration import instructions_for
+    from app.services.virtual_rooms import is_virtual_target
+
+    target, source = fields["c"], fields.get("s")
+    if is_virtual_target(target):
+        tail = ("A reply here goes to your DM with the owner. "
+                f"Call workspace_post_reply with {grok.pass_back(cfg, fields)} and useful text, or exactly NO_REPLY if none is needed.")
+        return bot_rooms.read_assistant_room(db, cfg, target.removeprefix("channel/"), {"cursor": args.get("cursor")}, tail=tail)
+
+    page = Page.open(args, "thread", cfg.workspace_id, cfg.agent_name, target, source, fields.get("e"),
+                     snapshot=int(time.time() * 1000) + 1)
+    store = EventStore(db, cfg.workspace_id, Service())
+    trigger = store.get_events(ReceiptId(fields["e"])).get(fields["e"]) if fields.get("e") else None
+    reaction = fields.get("r") if isinstance(fields.get("r"), str) else ""
+    files = file_context_for(db, cfg, fields) if trigger is not None and not reaction else ""
+    room = None
+    if trigger is not None:
+        sender, stamp = (source, {"acting_for": (source or "").removeprefix("human:")}) \
+            if reaction else (trigger.source, trigger.metadata_)
+        room = safe_room_note(db, cfg.workspace_id, target, cfg.agent_name, sender, stamp)
+    room_rules = instructions_for(db, cfg.workspace_id, target, cfg.agent_name)
+    knowledge = ""
+    if reaction or trigger is not None:
+        content = (trigger.payload or {}).get("content", "") if trigger is not None else ""
+        knowledge = knowledge_context_for(db, cfg.workspace_id, cfg.agent_name, content)
+    return grok.thread_text(db, cfg, fields, page, trigger, reaction=reaction, files_note=files,
+                            notes=(room, room_rules, knowledge))
+
+
 async def call_context_tool(db, name: str, cfg, fields: dict, owner: str, args: dict) -> dict:
     """One of CONTEXT_TOOLS for the bot ``cfg`` in the room and message ``fields`` name (Grok Bot, ChatGPT dots)."""
     if name == "workspace_read_thread":
         from fastapi import HTTPException
-        from app.services.bot_paging import InvalidCursor
         try:
-            text = grok.thread_text(db, cfg, fields, args)
+            text = _read_thread(db, cfg, fields, args)
         except InvalidCursor as exc:
             return grok._tool_text(str(exc), error=True)
         except HTTPException as exc:

@@ -781,6 +781,48 @@ def test_grok_reads_the_thread_then_looks_at_the_photo_attached(client, workspac
         assert max(im.size) == 1600  # sent smaller than the 2400 px original
 
 
+def test_grok_thread_uses_attachment_and_knowledge_rights_at_read_time(client, workspace, db, monkeypatch):
+    from app.models import FileRecord, ResourceGrant
+
+    allowed = _photo(client, workspace, name="release.png", size=(10, 10))
+    hidden = _photo(client, workspace, name="private-draft.png", size=(10, 10))
+    private_file = db.get(FileRecord, hidden)
+    private_file.owner, private_file.visibility = "human:someone@pace6.tech", "private"
+    db.commit()
+    entry = _entry(db, workspace, "Release checklist", "Confirm the staging receipt.",
+                   "private", "human:someone@pace6.tech")
+    key, ref = _woken_on(client, workspace, db, monkeypatch, {
+        "content": "@grok read the release checklist",
+        "attachments": [{"fileId": allowed, "filename": "release.png", "contentType": "image/png"}],
+    })
+
+    # This permission did not exist when the webhook was sent.
+    _grant(db, workspace, "knowledge", entry, "agent", "grok", ("read",))
+    read = _call(client, key, "workspace_read_thread", {"reference": ref})
+    assert read["isError"] is False
+    (item,) = read["content"]
+    text = item["text"]
+    assert item["type"] == "text"
+    assert "The message addressed to you:" in text and "@grok read the release checklist" in text
+    assert f"release.png (image/png" in text and f"file_id: {allowed}" in text
+    assert "## Release checklist\nConfirm the staging receipt." in text
+    assert text.index("## Release checklist") < text.index(f"file_id: {allowed}")
+    assert "private-draft.png" not in text and hidden not in text
+
+    file_result = _call(client, key, "workspace_read_file", {"reference": ref, "file_id": hidden})
+    assert file_result["isError"] is True and "private-draft" not in str(file_result)
+    assert _call(client, key, "workspace_read_thread", {"reference": "forged"})["isError"] is True
+
+    grant = db.scalar(select(ResourceGrant).where(ResourceGrant.resource_id == entry))
+    db.delete(grant)
+    db.commit()
+    again = _call(client, key, "workspace_read_thread", {"reference": ref})
+    assert again["isError"] is False
+    text = again["content"][0]["text"]
+    assert "Release checklist" not in text and "Confirm the staging receipt." not in text
+    assert f"file_id: {allowed}" in text
+    assert _call(client, key, "workspace_read_knowledge", {"reference": ref, "id": entry})["isError"] is True
+
 def test_a_file_not_attached_to_the_waking_message_is_refused(client, workspace, db, monkeypatch):
     from app.models import FileRecord
     other = _photo(client, workspace, name="secret.png", size=(10, 10))
