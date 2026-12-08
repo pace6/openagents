@@ -63,3 +63,13 @@ def test_clean_progress_is_the_same_object():
 
 def test_keeps_the_scheme_word():
     assert redact_secrets(f'curl -H "Authorization: Bearer {GH}"') == 'curl -H "Authorization: Bearer [REDACTED]"'
+
+
+def test_keeps_a_long_tool_name():
+    line = "mcp__openagents-workspace__workspace_status › {}"
+    assert redact_secrets(line) == line
+
+
+def test_masks_a_long_random_key():
+    key = "Zx9" + "kQ2mP7vL" * 5
+    assert key not in redact_secrets(f"Bash › ./deploy --key {key}")

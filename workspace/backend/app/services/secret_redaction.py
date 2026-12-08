@@ -43,7 +43,9 @@ _RULES: list[tuple[re.Pattern, object]] = [
     (re.compile(r"\b(bearer)[ \t]+(?!\[REDACTED)[A-Za-z0-9._~+/=-]{8,}", re.I), r"\1 [REDACTED]"),
     (re.compile(r"\b(basic)[ \t]+(?:[A-Za-z0-9+/]{16,}={0,2}|[A-Za-z0-9+/]{4,}={1,2})", re.I), r"\1 [REDACTED]"),
     (re.compile(r"([?&](?:api[_-]?key|key|token|access_token|secret)=)[^&\s\"']+", re.I), r"\1[REDACTED]"),
-    (re.compile(r"\b[A-Za-z0-9_-]{40,}\b"), "[REDACTED]"),
+    # A long random run: upper, lower and digits all in it, so long names
+    # (mcp__openagents-workspace__workspace_status, file slugs) stay.
+    (re.compile(r"\b(?=[A-Za-z0-9_-]*[0-9])(?=[A-Za-z0-9_-]*[a-z])(?=[A-Za-z0-9_-]*[A-Z])[A-Za-z0-9_-]{40,}\b"), "[REDACTED]"),
     (re.compile(r"\b[0-9a-f]{32,}(?:\.[A-Za-z0-9]{8,})?\b", re.I), "[REDACTED]"),
 ]
 
