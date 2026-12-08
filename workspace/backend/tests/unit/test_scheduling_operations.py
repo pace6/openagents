@@ -166,3 +166,20 @@ def test_backoff_counts_consecutive_failures_only(outcomes, expected):
         if outcome in ("ok", "failed-and-ok"):
             replies.append(TimedReply(fired + 2, completed if outcome == "ok" else plain))
     assert consecutive_failed_runs(QueueHistory(fires[::-1], tuple(replies))) == (expected, fires[-1])
+
+
+@pytest.mark.asyncio
+async def test_due_routine_fires_ten_minutes_after_a_healthy_reply():
+    work, messages = MemoryWork(), MemoryMessages()
+    last = MILLISECONDS - 10 * MINUTE
+    prior = last - 10 * MINUTE
+    history = QueueHistory((last, prior), (
+        TimedReply(prior + 1000, RoutineReply("chat", "error", "x")),
+        TimedReply(last + 1000, RoutineReply("chat", "completed", "x")),
+    ))
+    queue = MemoryQueue(work, NOW, last_fire=last, answered=True, history=history)
+    operations = RoutineScheduling(work, queue, messages)
+    candidate = _candidate()
+    operations.claim_due_routine(candidate, NOW)
+    await operations.fire_routine(candidate, NOW)
+    assert len(messages.posts) == 1
