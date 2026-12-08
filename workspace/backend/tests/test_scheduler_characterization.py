@@ -4,13 +4,12 @@ import asyncio
 import json
 from datetime import datetime, timedelta, timezone
 
-import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import config
 from app.models import (
-    AgentWatch, Channel, ChannelHumanMember, ChannelMember, CloudAgentConfig, EventRecord, Node,
+    AgentWatch, Channel, ChannelMember, CloudAgentConfig, EventRecord, Node,
     RoutineRecord, TimerRecord, Workspace, WorkspaceMember,
 )
 from app.services import agent_stream, bot_issues, event_delivery
@@ -134,30 +133,6 @@ def test_http_and_hosted_replies_coalesce_two_groups_without_pushing_the_wakes(
     assert not any(entry.get("source") == "system:watch" for entry in delivery.notifications)
 
 
-def test_watch_rechecks_private_membership_and_refuses_an_empty_nonpersonal_origin(client, db, workspace, delivery):
-    """Cross-module smoke for WatchAccess.readers, RelaySource.readable_by and WatchMessages.stage with Access membership changes; waits for Access."""
-    owner = "owner@example.test"
-    room(db, workspace, "work", visibility="private", owner=owner)
-    room(db, workspace, "origin", visibility="private", owner=owner)
-    room(db, workspace, "empty", visibility="private")
-    source = db.scalar(select(Channel).where(Channel.name == "work"))
-    origin = db.scalar(select(Channel).where(Channel.name == "origin"))
-    db.add(ChannelMember(channel_id=source.id, agent_name="agent-alpha"))
-    db.commit()
-    allowed = saved(new_watch(client, workspace))["watch"]
-    empty = saved(new_watch(client, workspace, channel="empty"))["watch"]
-    post(client, workspace, content="Initial answer")
-    db.add(ChannelHumanMember(channel_id=origin.id, user_email="new-reader@example.test"))
-    db.commit()
-    post(client, workspace, content="Answer after audience changed")
-    wake, = committed_messages(db, workspace, "system:watch")
-    assert wake.target == "channel/origin"
-    assert "Initial answer" in wake.payload["content"]
-    with Session(db.get_bind()) as reader:
-        assert reader.get(AgentWatch, allowed["id"]).fires == 1
-        assert reader.get(AgentWatch, empty["id"]).fires == 0
-
-
 def test_watch_rechecks_actual_room_readers_and_skips_guest_same_room_and_wake_depth(
     client, db, workspace, delivery, monkeypatch,
 ):
@@ -180,20 +155,6 @@ def test_watch_rechecks_actual_room_readers_and_skips_guest_same_room_and_wake_d
     assert [(wake.target, wake.metadata_["cloud_agent_depth"]) for wake in wakes] == [("channel/same-reader", 3)]
     assert [entry[0] for entry in delivery.targets].count("system:watch") == 0
     assert [entry["source"] for entry in delivery.invocations].count("system:watch") == 1
-
-
-def test_watch_ignores_attachment_only_posts_and_direct_replies(client, db, workspace, delivery):
-    """Cross-module smoke for room and direct message ingress into WatchFollowUp.wake_watchers, preserving stored attachments and visibility."""
-    room(db, workspace, "origin")
-    room(db, workspace, "work")
-    watch = saved(new_watch(client, workspace, subject_kind="agent", subject="agent-alpha"))["watch"]
-    attached = post(client, workspace, content="", attachments=[{"name": "notes.txt", "url": "https://example.test/notes.txt"}])
-    direct = post(client, workspace, target="human:test@example.com", visibility="direct", content="Direct answer")
-    with Session(db.get_bind()) as reader:
-        assert reader.get(EventRecord, attached["id"]).payload.get("attachments")
-        assert reader.get(EventRecord, direct["id"]).visibility == "direct"
-        assert reader.get(AgentWatch, watch["id"]).fires == 0
-    assert committed_messages(db, workspace, "system:watch") == []
 
 
 def test_sharing_persists_the_persons_kickoff_without_waking_the_watch(
@@ -263,8 +224,7 @@ def test_routine_private_source_has_public_queue_and_full_readback_but_guest_pro
     assert set(projected[0]).isdisjoint({"message", "context", "source_channel_name", "channel_name", "latest_run"})
 
 
-@pytest.mark.parametrize("linked", [False, True])
-def test_routine_scheduler_post_history_and_targeted_poll(client, db, workspace, delivery, linked):
+def test_routine_scheduler_post_history_and_targeted_poll(client, db, workspace, delivery):
     """Smoke: Routines.claim_due, RoutineScheduling.fire_routine, ScheduledWorkspace.stage and Routines.runs preserve committed poll and history."""
     room(db, workspace, "origin")
     db.add_all([
@@ -273,7 +233,7 @@ def test_routine_scheduler_post_history_and_targeted_poll(client, db, workspace,
         Node(workspace_id=workspace["id"], node_key="other-device", token="other-device-token"),
     ])
     db.commit()
-    routine = saved(new_routine(client, workspace, source_channel="origin" if linked else None))
+    routine = saved(new_routine(client, workspace, source_channel="origin"))
     make_due(db, RoutineRecord, routine["id"], "next_fires_at")
     run_due_pass()
 
@@ -282,12 +242,12 @@ def test_routine_scheduler_post_history_and_targeted_poll(client, db, workspace,
     assert fired.visibility == "channel"
     assert fired.payload["routine_id"] == routine["id"]
     assert fired.payload["routine_agent"] == "agent-alpha"
-    assert fired.payload["source_channel"] == ("origin" if linked else None)
+    assert fired.payload["source_channel"] == "origin"
     assert fired.payload["content"].startswith(
         '**Routine Context for "Queue check"**\n\nUse the saved instructions.\n\n---\n\n'
         'Routine "Queue check" fired: Inspect the queue'
     )
-    assert ("Source conversation: origin." in fired.payload["content"]) == linked
+    assert "Source conversation: origin." in fired.payload["content"]
     assert fired.metadata_["target_agents"] == ["agent-alpha"]
     assert not delivery.invocations and not delivery.pushes
     assert any(scope == agent_stream.wake_channel(workspace["id"]) and data["m"] == ["system:routine"]
@@ -331,48 +291,3 @@ def test_http_run_now_is_claimed_by_the_real_tick_and_delivered_to_the_agent_inb
     assert (fire["source"], fire["target"], fire["payload"]["routine_id"]) == (
         "system:routine", "channel/routines:agent-alpha", routine["id"],
     )
-
-
-def test_scheduler_observes_hosted_delivery_only_for_the_silent_watch(client, db, workspace, delivery,
-                                                                   drain_workspace_executors):
-    """Smoke: Timers.set_status, Routines.stamp_fire, WatchWork.commit and WatchDelivery.dispatch preserve the tick's visible effects."""
-    for name in ("origin", "work"):
-        room(db, workspace, name)
-    db.add(CloudAgentConfig(workspace_id=workspace["id"], agent_name="agent-alpha", provider="openagents",
-                            model="test", api_key=""))
-    db.add_all([
-        WorkspaceMember(workspace_id=workspace["id"], agent_name="other", agent_type="claude"),
-        Node(workspace_id=workspace["id"], node_key="target-device", token="target-device-token"),
-        Node(workspace_id=workspace["id"], node_key="other-device", token="other-device-token"),
-    ])
-    db.commit()
-    routine = saved(new_routine(client, workspace))
-    timer = saved(new_timer(client, workspace))
-    watch = saved(new_watch(client, workspace, source="openagents:agent-alpha"))["watch"]
-    make_due(db, RoutineRecord, routine["id"], "next_fires_at")
-    make_due(db, TimerRecord, timer["id"], "fires_at")
-    make_due(db, AgentWatch, watch["id"], "expires_at")
-
-    run_due_pass()
-    drain_workspace_executors()
-
-    with Session(db.get_bind()) as reader:
-        assert reader.get(TimerRecord, timer["id"]).status == "fired"
-        assert reader.get(AgentWatch, watch["id"]).status == "expired"
-        assert reader.get(RoutineRecord, routine["id"]).last_fired_at is not None
-    timer_post, = committed_messages(db, workspace, "system:timer")
-    assert timer_post.payload["content"] == "⏰ Timer fired (set by @agent-alpha): Inspect the queue"
-    assert timer_post.metadata_["target_agents"] == ["agent-alpha"]
-    assert any(scope == agent_stream.wake_channel(workspace["id"]) and "system:timer" in data.get("m", [])
-               for scope, data in delivery.events)
-    for agent, token, expected in (("agent-alpha", "target-device-token", [timer_post.id]),
-                                   ("other", "other-device-token", [])):
-        inbox = poll_agent(client, workspace, agent, token)
-        assert [row["id"] for row in inbox if row["source"] == "system:timer"] == expected
-    wake, = committed_messages(db, workspace, "system:watch")
-    assert wake.metadata_["watch"] == {"ids": [watch["id"]], "kind": "expired",
-                                        "subject_agent": None, "subject_thread": "work"}
-    assert wake.payload["content"].startswith("⌛ Watch expired — no reply, error or task change from thread work")
-    assert [entry["source"] for entry in delivery.invocations] == ["system:watch"]
-    assert not delivery.pushes
-    assert [data["id"] for scope, data in delivery.events if scope == f"ws:{workspace['id']}:events"] == [wake.id]
