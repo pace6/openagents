@@ -7,8 +7,8 @@ from unittest.mock import Mock
 import pytest
 
 from app.boundary import approvals as boundary
-from app.business.access import ApprovalCaller
-from app.business.approval_policy import ApprovalRefused
+from app.business.access import ApprovalCaller, WorkspaceCredentials
+from app.business.approval_policy import ApprovalRefused, PolicyRule
 from app.business.approvals import ApprovalDecision, ApprovalPort, DecisionKind
 from tests.characterization_helpers import machine
 from tests.test_notification_boundaries import inbox_workspace, sign_in  # noqa: F401
@@ -72,3 +72,26 @@ def test_decision_route_maps_the_operation_refusal(client, inbox_workspace, appr
 
     assert response.json()["code"] == status
     assert response.json()["message"] == detail
+
+@pytest.mark.parametrize(("status", "detail", "missing"), [
+    (404, "Network not found", True),
+    (403, "Admin role required", False),
+    (400, "Unknown action kind", False),
+])
+def test_policy_route_passes_the_workspace_and_returns_the_original_refusal(
+        client, inbox_workspace, approval_port, sign_in, status, detail, missing):
+    approval_port.replace_policy.side_effect = ApprovalRefused(status, detail)
+    headers = sign_in(inbox_workspace, "invalid-policy-viewer" if status != 400 else "invalid-policy-admin",
+                      "viewer" if status != 400 else "admin")
+    response = client.put("/v1/approval-policy", headers=headers, json={
+        "network": "missing" if missing else inbox_workspace["id"],
+        "rules": [{"kind": "unknown", "policy": "allow"}],
+    })
+
+    assert response.status_code == status
+    assert response.json()["message"] == detail
+    workspace, scope, rules, caller = approval_port.replace_policy.call_args.args
+    assert (workspace.id if workspace else None) == (None if missing else inbox_workspace["id"])
+    assert scope == "*"
+    assert rules == [PolicyRule("unknown", "allow")]
+    assert caller == WorkspaceCredentials(None, headers["Authorization"])
