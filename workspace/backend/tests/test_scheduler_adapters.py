@@ -173,7 +173,7 @@ def test_routine_personal_agent_distinguishes_the_installed_assistant(db, networ
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("configured", [False], ids=["no-key"])
+@pytest.mark.parametrize("configured", [False, True], ids=["no-key", "timeout"])
 async def test_routine_context_falls_back_with_no_key_or_provider_timeout(monkeypatch, configured):
     """RoutineContext.prepare uses the fallback when there is no provider key or the call times out."""
     prompts = []

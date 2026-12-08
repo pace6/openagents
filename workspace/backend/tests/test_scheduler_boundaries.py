@@ -10,7 +10,7 @@ import pytest
 from app.boundary import routines as routine_boundary, watches as watch_boundary
 from app.business import routine_schedule, routines, scheduling, watches
 from app.business.routines import EditRoutine, RoutineFire, RoutineReply, SourceRoom
-from app.models import Workspace, WorkspaceMember
+from app.models import Node, Workspace, WorkspaceMember
 from tests.characterization_helpers import machine, sign_in  # noqa: F401
 from tests.fakes.routines import MemoryRoutinePorts
 from tests.fakes.scheduling import MemoryMessages, MemoryTimers, MemoryWork
@@ -473,3 +473,54 @@ def test_routine_list_and_guest_summary_show_both_stored_schedule_fields(client,
     runs = f"/v1/routines/{routine_id}/runs?network={workspace['id']}"
     assert_success(client.get(runs, headers=headers), {"runs": []})
     assert_success(client.post(run, headers=headers), {"status": "queued"})
+
+
+@pytest.fixture
+def credential_matrix(db, scheduler_boundary, sign_in):
+    workspace = scheduler_boundary.workspace
+    db.add_all([
+        Node(workspace_id=workspace["id"], node_key="unscoped", token="unscoped-token"),
+        Node(workspace_id=workspace["id"], node_key="scoped", token="scoped-token",
+             scope_channel="origin", scope_agent="agent-alpha"),
+    ])
+    db.commit()
+    member = sign_in(workspace, "member")
+    viewer = sign_in(workspace, "viewer", "viewer")
+    return {
+        "machine": (machine(workspace), True),
+        "machine-repeated-as-bearer": (
+            {**machine(workspace), "Authorization": f"Bearer {workspace['token']}"}, True,
+        ),
+        "device": ({"X-Workspace-Token": "unscoped-token"}, True),
+        "scoped": ({"X-Workspace-Token": "scoped-token"}, False),
+        "member": (member, True),
+        "viewer": (viewer, True),
+        "viewer-and-scoped": ({**viewer, "X-Workspace-Token": "scoped-token"}, True),
+        "invalid-bearer-and-machine": ({**machine(workspace), "Authorization": "Bearer bad-session"}, False),
+        "missing": ({}, False),
+    }
+
+
+@pytest.mark.parametrize("kind", ["watches", "routines", "timers"])
+def test_workspace_gate_preserves_read_and_write_roles(client, scheduler_boundary, credential_matrix, kind):
+    workspace = scheduler_boundary.workspace
+    create, get_rows = {
+        "watches": (new_watch, lambda: scheduler_boundary.watches.persisted),
+        "routines": (new_routine, lambda: scheduler_boundary.routines.rows),
+        "timers": (new_timer, lambda: scheduler_boundary.timers.rows),
+    }[kind]
+    previous_ids = set()
+    for name, (headers, accepted) in credential_matrix.items():
+        read = client.get(route(workspace, kind), headers=headers)
+        write_fields = {"source": f"openagents:watcher-{name}"} if kind == "watches" else {}
+        result = create(client, workspace, headers=headers, **write_fields)
+        if accepted:
+            assert read.status_code == 200, read.text
+            assert result.status_code == 200, result.text
+        else:
+            assert_refusal(read, 401, "Invalid credentials")
+            assert_refusal(result, 401, "Invalid credentials")
+        ids = set(get_rows())
+        assert len(ids - previous_ids) == int(accepted), name
+        assert previous_ids <= ids
+        previous_ids = ids

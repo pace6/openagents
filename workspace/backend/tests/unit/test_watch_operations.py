@@ -353,3 +353,38 @@ async def test_expiry_selects_due_watches_and_only_the_silent_one_wakes(watch):
     assert "remember" in wake.content
     assert ports.steps == ["expired", "commit", "expired", "stage", "commit", "publish", "schedule hosted", "commit"]
     assert await expire_watch_batch(operations, now, 50) == 0
+
+
+@pytest.mark.parametrize(("payload", "metadata", "expected"), [
+    ({"content": "default answer"}, {}, "reply"),
+    ({"content": "stopped", "message_type": "chat"}, {"status_kind": "cancelled"}, "error"),
+], ids=["default-type", "cancelled-chat"])
+def test_watch_candidate_handles_default_chat_and_cancelled_status(watch, payload, metadata, expected):
+    operations, ports = watch
+    add(ports, "watch")
+    operations.wake_watchers("ws", WatchItem.from_event({
+        "type": "workspace.message.posted", "source": "openagents:agent-alpha", "target": "channel/work",
+        "payload": payload, "metadata": metadata,
+    }))
+    wake, = ports.messages
+    assert wake.watch["kind"] == expected
+
+
+def test_watch_update_keeps_the_original_excerpt_and_matching_note_order(watch):
+    operations, ports = watch
+    thread_note = "My thread note"
+    agent_note = "My agent note"
+    add(ports, "thread", note=thread_note)
+    add(ports, "agent", kind="agent", subject="agent-alpha", note=agent_note)
+    ports.titles["work"] = "Work"
+    operations.wake_watchers("ws", reply(content="x" * 701))
+
+    wake, = ports.messages
+    notes = {"thread": thread_note, "agent": agent_note}
+    watch_ids = wake.watch["ids"]
+    assert set(watch_ids) == notes.keys()
+    assert wake.content == (
+        '👀 Watch update — agent-alpha posted in "Work" (thread id: work) [reply]:\n\n'
+        + "x" * 700 + " …\n\nYour note when you set this watch: "
+        + " | ".join(notes[watch_id] for watch_id in watch_ids)
+    )

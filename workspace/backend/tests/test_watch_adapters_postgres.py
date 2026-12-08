@@ -83,3 +83,18 @@ async def test_stage_persists_the_wake_in_the_origin(db, networks):
         assert post.metadata_["watch"] == {"kind": "completed", "subject_thread": "work"}
         assert post.metadata_["target_agents"] == ["yumi"]
         assert post.metadata_["cloud_agent_depth"] == 1
+
+
+def test_save_keeps_the_granted_agents_name_as_the_watch_subject(db, networks):
+    """Watches.save persists an agent enrollment's subject."""
+    from app.business.watches import WatchEnrollment, WatchSubject
+
+    here, _ = networks
+    enrollment = WatchEnrollment(here, "watcher", "origin", WatchSubject("agent", "private-agent"),
+                                 "Tell me", NOW + timedelta(minutes=30), 10)
+    with open_watch_scope(db):
+        watch_id = PostgresWatches().save(enrollment, fires=0)
+        db.commit()
+
+    with Session(db.get_bind()) as reader:
+        assert reader.get(AgentWatch, watch_id).subject == "private-agent"
