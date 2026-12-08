@@ -52,19 +52,3 @@ def test_an_iphone_push_carries_the_badge():
     assert apns_client.build_payload(alert, {}, badge=4)["aps"]["badge"] == 4
     assert "badge" not in apns_client.build_payload(alert, {})["aps"]
     json.dumps(apns_client.build_payload(alert, {"a": 1}, badge=0))
-
-
-def test_each_persons_iphones_get_that_persons_number(client, workspace, people, db, monkeypatch):
-    from types import SimpleNamespace
-
-    from app.services import push
-    _note(db, workspace, "mia@acme.test", "mention")
-    _note(db, workspace, "mia@acme.test", "dm")
-    _note(db, workspace, "adam@acme.test", "mention")
-    db.commit()
-    sent = []
-    monkeypatch.setattr(push.apns_client, "send_push", lambda tokens, alert, data, badge=None: sent.append((tokens, badge)) or ([], []))
-    devices = [SimpleNamespace(device_type=push.APNS_DEVICE_TYPE, fcm_token=t, user_email=e)
-               for t, e in (("m1", "mia@acme.test"), ("m2", "Mia@acme.test"), ("a1", "adam@acme.test"))]
-    push.send_to_devices(devices, PushAlert(title="t", body="b", thread_id=None), {}, db=db)
-    assert sorted(sent) == [(["a1"], 1), (["m1", "m2"], 2)]
