@@ -11,49 +11,55 @@ from tests import conftest
 
 
 @contextmanager
-def _postgres_test(postgres_scratch, monkeypatch, drain, *, bind_workers=False):
+def _postgres_test(postgres_scratch, drain, *, bind_workers=False):
     """Bind sessions for one case and drain before touching its PostgreSQL rows.
 
     Keep both bindings live through the drain and schema cleanup. Work that
-    outlives the drain stops the session before truncation. A completed
+    outlives the drain stops the session with the bindings and rows intact. A completed
     worker's error propagates after cleanup and restoration of the bindings.
     """
     engine, schema = postgres_scratch
-    with monkeypatch.context() as patch:
+    patch = pytest.MonkeyPatch()
+    try:
         patch.setattr(conftest, "TestingSessionLocal", sessionmaker(bind=engine, autoflush=False))
         if bind_workers:
             patch.setitem(SessionLocal.kw, "bind", engine)
         try:
             yield engine
         finally:
-            try:
-                drain()
-            finally:
-                if conftest.overdue_background_work_is_running():
-                    pytest.exit("PostgreSQL test still has background work running after the drain", returncode=1)
-                # Qualified names and no CASCADE keep TRUNCATE in this schema.
-                tables = ", ".join(f'"{schema}"."{t.name}"' for t in Base.metadata.tables.values())
-                with engine.begin() as conn:
-                    conn.execute(text(f"TRUNCATE {tables}"))
+            if not conftest.background_stopping:
+                try:
+                    drain()
+                finally:
+                    if not conftest.background_stopping:
+                        # Qualified names and no CASCADE keep TRUNCATE in this schema.
+                        tables = ", ".join(f'"{schema}"."{t.name}"' for t in Base.metadata.tables.values())
+                        with engine.begin() as conn:
+                            conn.execute(text(f"TRUNCATE {tables}"))
+    finally:
+        if not conftest.background_stopping:
+            patch.undo()
 
 
 @pytest.fixture(autouse=True)
-def pg(postgres_scratch, setup_database, monkeypatch, drain_workspace_executors):
+def pg(postgres_scratch, setup_database, drain_workspace_executors):
     """Give request dependencies and the db fixture a private PostgreSQL schema.
 
     SessionLocal keeps its outer binding. Teardown drains tracked work before
-    truncating the schema and restoring the request-session factory.
+    truncating the schema and restoring the request-session factory. A drain
+    timeout ends the session with the schema and bindings in place.
     """
-    with _postgres_test(postgres_scratch, monkeypatch, drain_workspace_executors) as engine:
+    with _postgres_test(postgres_scratch, drain_workspace_executors) as engine:
         yield engine
 
 
 @pytest.fixture(autouse=True)
-def worker_pg(postgres_scratch, setup_database, monkeypatch, drain_workspace_executors):
+def worker_pg(postgres_scratch, setup_database, drain_workspace_executors):
     """Give request dependencies, the db fixture and SessionLocal the same schema.
 
     Workers can read committed rows through the teardown drain. The fixture
-    then truncates the schema and restores both session bindings.
+    then truncates the schema and restores both session bindings. A drain
+    timeout ends the session with all three bindings in place.
     """
-    with _postgres_test(postgres_scratch, monkeypatch, drain_workspace_executors, bind_workers=True) as engine:
+    with _postgres_test(postgres_scratch, drain_workspace_executors, bind_workers=True) as engine:
         yield engine

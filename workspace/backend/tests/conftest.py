@@ -12,10 +12,8 @@ import os
 from shutil import copyfile
 from threading import Lock, Thread
 from time import monotonic
-from traceback import format_exception
 from types import SimpleNamespace
 import uuid
-import warnings
 
 import pytest
 from sqlalchemy import URL, create_engine, event, text
@@ -28,7 +26,7 @@ def _refuse_database_connection():
 
 
 _inactive_database = None
-_overdue_jobs = {}
+background_stopping = False
 
 
 @pytest.fixture(scope="session")
@@ -119,12 +117,15 @@ def postgres_test_schema(uri, *, statement_timeout_ms=None):
             try:
                 yield scratch, schema
             finally:
-                scratch.dispose()
+                if not background_stopping:
+                    scratch.dispose()
         finally:
-            with admin.begin() as conn:
-                conn.execute(text(f"DROP SCHEMA {schema} CASCADE"))
+            if not background_stopping:
+                with admin.begin() as conn:
+                    conn.execute(text(f"DROP SCHEMA {schema} CASCADE"))
     finally:
-        admin.dispose()
+        if not background_stopping:
+            admin.dispose()
 
 
 @pytest.fixture(scope="module")
@@ -156,28 +157,9 @@ def _background_errors(jobs):
     return BaseExceptionGroup("Workspace background work failed", failures) if failures else None
 
 
-def overdue_background_work_is_running():
-    """Return whether a worker that outlasted a drain can still be using its database."""
-    return any(not future.done() for future in _overdue_jobs)
-
-
-def _wait_for_overdue_jobs():
-    completed, still_running = wait(_overdue_jobs, timeout=15)
-    errors = _background_errors((future, _overdue_jobs.pop(future)) for future in completed)
-    if errors is not None:
-        warnings.warn(pytest.PytestWarning(
-            "The previous test's timed-out background work failed during the grace period:\n"
-            + "".join(format_exception(errors)),
-        ), stacklevel=2)
-    if still_running:
-        pytest.exit("The previous test still has background work running", returncode=1)
-
-
 @pytest.fixture(autouse=True)
-def setup_database(tmp_path, monkeypatch, integration_app, sqlite_schema_template):
+def setup_database(tmp_path, integration_app, sqlite_schema_template):
     from app.database import SessionLocal, get_db
-
-    _wait_for_overdue_jobs()
 
     path = tmp_path / "workspace.sqlite"
     copyfile(sqlite_schema_template, path)
@@ -185,17 +167,18 @@ def setup_database(tmp_path, monkeypatch, integration_app, sqlite_schema_templat
     with engine.connect() as connection:
         assert connection.exec_driver_sql("PRAGMA journal_mode=WAL").scalar_one() == "wal"
 
-    monkeypatch.setitem(integration_app.dependency_overrides, get_db, override_get_db)
+    request_binding = pytest.MonkeyPatch()
+    request_binding.setitem(integration_app.dependency_overrides, get_db, override_get_db)
     TestingSessionLocal.configure(bind=engine)
     SessionLocal.configure(bind=engine)
     try:
         yield
     finally:
-        TestingSessionLocal.configure(bind=None)
-        SessionLocal.configure(bind=_inactive_database)
-        engine.dispose()
-        # A timed-out worker can still hold the file open on Windows.
-        if not _overdue_jobs:
+        if not background_stopping:
+            TestingSessionLocal.configure(bind=None)
+            SessionLocal.configure(bind=_inactive_database)
+            request_binding.undo()
+            engine.dispose()
             path.unlink(missing_ok=True)
 
 
@@ -269,8 +252,10 @@ def drain_workspace_executors(setup_database, monkeypatch):
     monkeypatch.setattr(workflow, "_spawn", spawn_workflow)
 
     def drain(*, timeout=15):
+        global background_stopping
+        if background_stopping:
+            return
         deadline = monotonic() + timeout
-        overdue = set()
         while True:
             with lock:
                 pending = [future for future in submitted if not future.done()]
@@ -278,27 +263,25 @@ def drain_workspace_executors(setup_database, monkeypatch):
                 break
             _, overdue = wait(pending, timeout=max(0, deadline - monotonic()))
             if overdue:
-                break
+                with lock:
+                    work = sorted({submitted[future] for future in overdue})
+                background_stopping = True
+                names = ", ".join(f"{label} ({name})" for label, name in work)
+                pytest.exit(f"Workspace background work exceeded {timeout} seconds: {names}", returncode=1)
 
         with lock:
-            overdue_labels = sorted({submitted[future][0] for future in overdue})
             completed = {future: name for future, name in submitted.items() if future.done()}
-            _overdue_jobs.update((future, name) for future, name in submitted.items() if not future.done())
             for future in completed:
                 del submitted[future]
-                _overdue_jobs.pop(future, None)
 
         errors = _background_errors(completed.items())
-        if overdue:
-            raise pytest.fail.Exception(
-                f"Workspace background work exceeded {timeout} seconds: {', '.join(overdue_labels)}",
-            ) from errors
         if errors is not None:
             raise errors
 
     yield drain
-    drain()
-    assert not opaque_messages, f"Live messages reached the opaque event operation: {opaque_messages}"
+    if not background_stopping:
+        drain()
+        assert not opaque_messages, f"Live messages reached the opaque event operation: {opaque_messages}"
 
 
 @pytest.fixture(autouse=True)
@@ -341,7 +324,8 @@ def db():
     try:
         yield session
     finally:
-        session.close()
+        if not background_stopping:
+            session.close()
 
 
 @pytest.fixture

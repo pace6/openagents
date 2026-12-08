@@ -4,6 +4,7 @@ from threading import Event
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import text
 
 from app.models import Workspace
 from app.services import notify, push
@@ -79,3 +80,85 @@ def test_finished_worker_failure_is_reported_and_the_next_case_sees_no_row(pytes
         "*ERROR at teardown of test_worker_fails_after_commit*",
         "*RuntimeError: worker failure after committing a row*",
     ])
+
+
+@pytest.mark.parametrize("entry", ["postgres", "root"])
+def test_drain_timeout_exits_with_the_live_workers_bindings_intact(pytester, monkeypatch, pg, entry):
+    """The failing child run leaves SQL cleanup and binding restoration alone."""
+    backend = str(Path(__file__).resolve().parents[1])
+    monkeypatch.setenv("PYTHONPATH", backend, prepend=os.pathsep)
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    child_schema = pytester.path / "child-schema"
+    imports = "from tests.postgres_helpers import worker_pg as pg" if entry == "postgres" else ""
+    pytester.makepyfile(f'''{imports}
+import atexit
+from concurrent.futures import wait
+from pathlib import Path
+from threading import Event
+
+from sqlalchemy import event
+from sqlalchemy.engine import Engine
+
+from app.database import SessionLocal, get_db
+from app.services import notify
+from tests import conftest
+
+
+def test_live_worker(postgres_scratch, integration_app, monkeypatch):
+    _, schema = postgres_scratch
+    Path("child-schema").write_text(schema, encoding="ascii")
+
+    def observe_sql(conn, cursor, statement, parameters, context, executemany):
+        if statement.startswith(("TRUNCATE", "DROP SCHEMA")):
+            print("DATABASE CLEANUP:", statement.split()[0])
+
+    event.listen(Engine, "before_cursor_execute", observe_sql)
+    worker_binding = SessionLocal.kw["bind"]
+    request_binding = conftest.TestingSessionLocal.kw["bind"]
+    dependency = integration_app.dependency_overrides[get_db]
+
+    @atexit.register
+    def report_bindings():
+        if (SessionLocal.kw["bind"] is worker_binding
+                and conftest.TestingSessionLocal.kw["bind"] is request_binding
+                and integration_app.dependency_overrides.get(get_db) is dependency):
+            print("DATABASE BINDINGS PRESERVED")
+
+    started = Event()
+    release = Event()
+
+    def live_push():
+        with SessionLocal() as session:
+            session.connection()
+            started.set()
+            release.wait()
+
+    def expire_drain(futures, timeout):
+        print("WAITING FOR TRACKED WORK")
+        return wait(futures, timeout=0)
+
+    notify.threading.Thread(target=live_push, daemon=True).start()
+    assert started.wait(5)
+    monkeypatch.setattr(conftest, "wait", expire_drain)
+
+
+def test_a_later_case_is_never_started():
+    print("LATER CASE STARTED")
+''')
+    try:
+        result = pytester.runpytest_subprocess("-p", "tests.conftest", "--tb=short", "-qs", timeout=35)
+        output = result.stdout.str() + result.stderr.str()
+        assert result.ret == 1, output
+        assert "Exit: Workspace background work exceeded 15 seconds: notification push (test_live_worker.<locals>.live_push)" in output
+        assert "DATABASE BINDINGS PRESERVED" in output
+        assert output.count("WAITING FOR TRACKED WORK") == 1
+        assert "DATABASE CLEANUP:" not in output
+        assert "LATER CASE STARTED" not in output
+        assert "ExceptionGroup" not in output and "ERROR at teardown" not in output
+    finally:
+        # Only the parent harness removes the schema after its child and worker have exited.
+        if child_schema.exists():
+            schema = child_schema.read_text(encoding="ascii")
+            assert schema.startswith("workspace_test_") and schema.isidentifier()
+            with pg.begin() as conn:
+                conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))

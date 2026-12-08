@@ -1,6 +1,3 @@
-from concurrent.futures import Future
-from threading import Event
-
 import pytest
 
 from app import database
@@ -66,48 +63,3 @@ def test_tracks_hosted_agent_termination(drain_workspace_executors, monkeypatch)
         drain_workspace_executors()
     assert caught.value.exceptions == (error,)
     assert error.__notes__ == [f"Workspace background job: hosted agent termination ({fail.__qualname__})"]
-
-
-def test_reports_timeout_while_worker_holds_connection(inline_conversation_effects, drain_workspace_executors):
-    checked_out, release = Event(), Event()
-    error = ValueError("work failed before timeout")
-
-    def fail():
-        raise error
-
-    def hold_connection():
-        with SessionLocal() as db:
-            db.connection()
-            checked_out.set()
-            assert release.wait(5)
-
-    inline_conversation_effects(hold_connection)
-    try:
-        assert checked_out.wait(5)
-        failed = cloud_agent._followup_executor.submit(fail)
-        assert failed.exception(timeout=5) is error
-        with pytest.raises(
-            pytest.fail.Exception, match="background work exceeded 0 seconds: conversation effect",
-        ) as caught:
-            drain_workspace_executors(timeout=0)
-        assert caught.value.__cause__.exceptions == (error,)
-        assert error.__notes__ == [f"Workspace background job: cloud follow-up ({fail.__qualname__})"]
-    finally:
-        release.set()
-
-
-def test_reports_failure_after_a_background_job_timed_out(monkeypatch):
-    from tests import conftest
-
-    future = Future()
-    future.set_exception(ValueError("termination failed after timeout"))
-    overdue = {future: ("hosted agent termination", "late_worker")}
-    monkeypatch.setattr(conftest, "_overdue_jobs", overdue)
-
-    with pytest.warns(pytest.PytestWarning, match="previous test") as warnings:
-        conftest._wait_for_overdue_jobs()
-
-    report = str(warnings[0].message)
-    assert "ValueError: termination failed after timeout" in report
-    assert "hosted agent termination (late_worker)" in report
-    assert overdue == {}
