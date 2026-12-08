@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.boundary import conversations
+from app.business.routine_schedule import DailySchedule, IntervalSchedule
 from app.business.scheduling import RoutinePost
 from app.infrastructure.postgres.room_messages import open_room_post_scope
 from app.infrastructure.postgres.routines import PostgresRoutines, open_routine_scope
@@ -83,3 +84,58 @@ def test_routine_save_advances_the_due_time_and_keeps_the_interval(db, networks)
     with Session(db.get_bind()) as reader:
         row = reader.get(RoutineRecord, "routine")
         assert (row.next_fires_at, row.schedule_interval_minutes) == (now, 60)
+
+
+
+def test_rooms_room_finds_the_existing_routine_queue(db, networks):
+    """Rooms.room resolves the agent's queue among the Workspace's named rooms."""
+    from app.infrastructure.postgres.rooms import PostgresRooms
+
+    here, _ = networks
+    queue = Channel(workspace_id=here, name=QUEUE, title="Routine queue", visibility="public")
+    db.add_all([queue, Channel(workspace_id=here, name="origin", title="Origin", visibility="public")])
+    db.commit()
+
+    with open_routine_scope(db, here):
+        assert PostgresRooms().room(QUEUE).id == queue.id
+
+
+
+@pytest.mark.parametrize(("before", "after", "expected"), [
+    (DailySchedule(8, 30, [0, 1]), IntervalSchedule(30), (None, None, None, 30)),
+    (IntervalSchedule(30), DailySchedule(9, 15), (9, 15, None, None)),
+], ids=["daily-to-interval", "interval-to-daily"])
+def test_routine_save_replaces_the_schedule_fields(db, networks, before, after, expected):
+    """Routines.save clears the old mode's columns when a Routine changes schedule."""
+    here, _ = networks
+    db.add(routine_row(here, "routine", schedule_hour=before.hour, schedule_minute=before.minute,
+                       schedule_days=before.days, schedule_interval_minutes=before.interval_minutes))
+    db.commit()
+
+    with open_routine_scope(db, here):
+        routines = PostgresRoutines()
+        current = routines.get("routine")
+        routines.save(replace(current, schedule=after, stored_schedule=None), previous=current)
+        db.commit()
+
+    with Session(db.get_bind()) as reader:
+        row = reader.get(RoutineRecord, "routine")
+        assert (row.schedule_hour, row.schedule_minute, row.schedule_days, row.schedule_interval_minutes) == expected
+
+
+
+def test_routine_save_updates_the_agent_and_queue(db, networks):
+    """Routines.save keeps the new owner and execution queue of the same Routine."""
+    here, _ = networks
+    db.add(routine_row(here, "routine", schedule_interval_minutes=30))
+    db.commit()
+
+    with open_routine_scope(db, here):
+        routines = PostgresRoutines()
+        current = routines.get("routine")
+        routines.save(replace(current, created_by="agent-beta", channel_name="routines:agent-beta"), previous=current)
+        db.commit()
+
+    with Session(db.get_bind()) as reader:
+        row = reader.get(RoutineRecord, "routine")
+        assert (row.created_by, row.channel_name) == ("agent-beta", "routines:agent-beta")

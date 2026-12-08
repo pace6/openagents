@@ -411,3 +411,38 @@ def test_watch_create_refuses_the_current_thread(client, scheduler_boundary):
     workspace = scheduler_boundary.workspace
     response = new_watch(client, workspace, channel="origin", subject="origin")
     assert response.status_code == 400
+
+
+
+def test_routine_create_rejects_an_unknown_agent_on_the_wire(client, scheduler_boundary):
+    response = new_routine(client, scheduler_boundary.workspace, interval_minutes=15, source="openagents:not-a-real-agent")
+    assert response.status_code == 403
+    assert "not a member" in response.json()["message"].lower()
+
+
+@pytest.mark.parametrize(("created", "change", "expected"), [
+    ({"hour": 8, "minute": 30, "days": [0, 1], "interval_minutes": None},
+     {"interval_minutes": 30}, (None, None, None, 30)),
+    ({"interval_minutes": 30}, {"hour": 9, "minute": 15}, (9, 15, None, None)),
+], ids=["daily-to-interval", "interval-to-daily"])
+def test_routine_patch_returns_the_switched_schedule_on_the_wire(client, scheduler_boundary, created, change, expected):
+    workspace = scheduler_boundary.workspace
+    identifier = new_routine(client, workspace, **created).json()["data"]["id"]
+    response = client.patch(f"/v1/routines/{identifier}", headers=machine(workspace),
+                            json={"network": workspace["id"], **change})
+    assert response.status_code == 200
+    row = response.json()["data"]
+    assert tuple(row[field] for field in ("schedule_hour", "schedule_minute", "schedule_days",
+                                          "schedule_interval_minutes")) == expected
+
+
+
+def test_routine_patch_returns_the_reassigned_agent_and_queue(client, scheduler_boundary):
+    workspace = scheduler_boundary.workspace
+    scheduler_boundary.routines.agents.add("agent-beta")
+    identifier = new_routine(client, workspace, interval_minutes=30).json()["data"]["id"]
+    response = client.patch(f"/v1/routines/{identifier}", headers=machine(workspace),
+                            json={"network": workspace["id"], "source": "openagents:agent-beta"})
+
+    row = response.json()["data"]
+    assert (row["created_by"], row["channel_name"]) == ("agent-beta", "routines:agent-beta")
