@@ -1,10 +1,10 @@
 """dm_pair_summaries trigger + backfill against a real PostgreSQL.
 
 Opt in with OPENAGENTS_TEST_POSTGRES_SCRATCH_URL pointing at a scratch
-database: the test creates and drops its own events / dm_pair_summaries /
-dm_summary_backfills tables there. The trigger SQL is loaded from migration
-101 itself, and every check compares against conversation_pairs_query, the
-aggregate the DM list uses today.
+database. The module creates its events, dm_pair_summaries and
+dm_summary_backfills tables in a private schema. The trigger SQL is loaded
+from migration 101 itself, and every check compares against
+conversation_pairs_query, the aggregate the DM list uses today.
 """
 import importlib.util
 import os
@@ -17,11 +17,12 @@ from queue import Queue
 from time import monotonic, sleep
 
 import pytest
-from sqlalchemy import create_engine, event, text
+from sqlalchemy import event, text
 
 from app.models import DmPairSummary, DmSummaryBackfill, EventRecord
 from app.services import dm_pair_summary
 from app.services.event_store import _conversation_pairs_query as conversation_pairs_query
+from tests.conftest import postgres_test_schema
 
 URL = os.getenv("OPENAGENTS_TEST_POSTGRES_SCRATCH_URL")
 pytestmark = pytest.mark.skipif(not URL, reason="requires a scratch PostgreSQL database")
@@ -44,22 +45,24 @@ def _migration():
     return module
 
 
+@pytest.fixture(scope="module")
+def dm_schema():
+    with postgres_test_schema(URL) as scratch:
+        yield scratch
+
+
 @pytest.fixture
-def pg(monkeypatch):
-    engine = create_engine(URL)
+def pg(dm_schema, monkeypatch):
+    engine, schema = dm_schema
     with engine.begin() as conn:
-        for table in reversed(TABLES):
-            table.drop(conn, checkfirst=True)
-        conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
         for table in TABLES:
             table.create(conn)
     monkeypatch.setattr(dm_pair_summary, "_backfilled", {})
     yield engine
     with engine.begin() as conn:
         for table in reversed(TABLES):
-            table.drop(conn, checkfirst=True)
-        conn.execute(text("DROP FUNCTION IF EXISTS dm_pair_summary_apply()"))
-    engine.dispose()
+            table.drop(conn)
+        conn.execute(text(f'DROP FUNCTION IF EXISTS "{schema}".dm_pair_summary_apply()'))
 
 
 def install_trigger(engine):

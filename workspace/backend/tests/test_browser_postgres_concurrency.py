@@ -21,6 +21,8 @@ from datetime import datetime, timezone
 
 import pytest
 
+from tests.conftest import postgres_test_schema
+
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL", "")
 
 pytestmark = [
@@ -32,19 +34,20 @@ pytestmark = [
 ]
 
 
+@pytest.fixture(scope="module")
+def browser_schema():
+    with postgres_test_schema(TEST_DATABASE_URL) as (engine, _):
+        yield engine
+
+
 @pytest.fixture
-def pg_engine():
-    from sqlalchemy import create_engine, text
+def pg_engine(browser_schema):
     from app.database import Base
     import app.models  # noqa: F401 — register models
 
-    engine = create_engine(TEST_DATABASE_URL)
-    with engine.begin() as conn:
-        conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
-    Base.metadata.create_all(bind=engine)
-    yield engine
-    Base.metadata.drop_all(bind=engine)
-    engine.dispose()
+    Base.metadata.create_all(bind=browser_schema, checkfirst=False)
+    yield browser_schema
+    Base.metadata.drop_all(bind=browser_schema, checkfirst=False)
 
 
 def _insert_close_failed_tab(engine, ws_id: str) -> str:

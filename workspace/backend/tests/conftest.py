@@ -7,6 +7,7 @@ share committed state without sharing a connection or transaction.
 """
 
 from concurrent.futures import Future, wait
+from contextlib import contextmanager
 import os
 from shutil import copyfile
 from threading import Lock, Thread
@@ -90,6 +91,31 @@ def sqlite_schema_template(tmp_path_factory, integration_app):
 TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False)
 
 
+@contextmanager
+def postgres_test_schema(uri, *, statement_timeout_ms=None):
+    schema = "workspace_test_" + uuid.uuid4().hex
+    admin = create_engine(uri)
+    assert admin.dialect.name == "postgresql"
+    try:
+        with admin.begin() as conn:
+            conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public"))
+            conn.execute(text(f"CREATE SCHEMA {schema}"))
+        try:
+            options = f"-csearch_path={schema},public"
+            if statement_timeout_ms is not None:
+                options += f" -cstatement_timeout={statement_timeout_ms}"
+            scratch = create_engine(uri, connect_args={"options": options})
+            try:
+                yield scratch, schema
+            finally:
+                scratch.dispose()
+        finally:
+            with admin.begin() as conn:
+                conn.execute(text(f"DROP SCHEMA {schema} CASCADE"))
+    finally:
+        admin.dispose()
+
+
 @pytest.fixture(scope="module")
 def postgres_scratch(integration_app):
     from app.database import Base
@@ -97,21 +123,52 @@ def postgres_scratch(integration_app):
     uri = os.getenv("OPENAGENTS_TEST_POSTGRES_SCRATCH_URL")
     if not uri:
         pytest.skip("set OPENAGENTS_TEST_POSTGRES_SCRATCH_URL to run PostgreSQL checks")
-    schema = "workspace_test_" + uuid.uuid4().hex
-    admin = create_engine(uri)
-    assert admin.dialect.name == "postgresql"
-    scratch = create_engine(uri, connect_args={"options": f"-csearch_path={schema},public -cstatement_timeout=10000"})
-    with admin.begin() as conn:
-        conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public"))
-        conn.execute(text(f"CREATE SCHEMA {schema}"))
-    try:
+    with postgres_test_schema(uri, statement_timeout_ms=10_000) as (scratch, schema):
         Base.metadata.create_all(scratch, checkfirst=False)
         yield scratch, schema
+
+
+_public_table_baseline = pytest.StashKey[dict[str, set[str]]]()
+
+
+def _postgres_public_tables(uri):
+    engine = create_engine(uri)
+    try:
+        with engine.connect() as conn:
+            return set(conn.scalars(text("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")))
     finally:
-        scratch.dispose()
-        with admin.begin() as conn:
-            conn.execute(text(f"DROP SCHEMA {schema} CASCADE"))
-        admin.dispose()
+        engine.dispose()
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_sessionstart(session):
+    # The controller snapshots once, before any xdist worker can create tables.
+    if hasattr(session.config, "workerinput"):
+        return
+    urls = dict.fromkeys(os.getenv(name, "") for name in (
+        "OPENAGENTS_TEST_POSTGRES_SCRATCH_URL", "TEST_DATABASE_URL",
+    ))
+    session.config.stash[_public_table_baseline] = {
+        uri: _postgres_public_tables(uri) for uri in urls if uri.startswith("postgresql")
+    }
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_sessionfinish(session, exitstatus):
+    snapshots = session.config.stash.get(_public_table_baseline, {})
+    leaked = set()
+    for uri, original in snapshots.items():
+        leaked.update(_postgres_public_tables(uri) - original)
+    if leaked:
+        if exitstatus == pytest.ExitCode.OK:
+            session.exitstatus = pytest.ExitCode.TESTS_FAILED
+        message = "ERROR PostgreSQL tests left tables in public: " + ", ".join(sorted(leaked))
+        reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+        if reporter is None:
+            print(message)
+        else:
+            reporter.write_line("")
+            reporter.write_line(message, red=True)
 
 
 def override_get_db():
