@@ -1,6 +1,5 @@
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
 
 import pytest
 
@@ -9,8 +8,9 @@ from app.business.routine_schedule import (
 )
 from app.business.routines import (
     CancelRoutine, CreateRoutine, EditRoutine, PersonalRoutineAgent, QueueRoutine, Routine, RoutineCaller,
-    RoutineFire, RoutineOperations, RoutineRejected, RoutineReply, SourceRoom,
+    RoutineFire, RoutineOperations, RoutinePort, RoutineRejected, RoutineReply, SourceRoom, fallback_context,
 )
+from tests.fakes.routines import MemoryRoutinePorts
 
 
 @pytest.mark.parametrize("schedule, stored", [
@@ -36,94 +36,6 @@ def test_routine_keeps_incomplete_or_stray_stored_fields(schedule, stored):
     assert routine.schedule_fields == stored
 
 
-class MemoryRoutinePorts:
-    def __init__(self):
-        self.rows = {}
-        self.queues = {}
-        self.members = {}
-        self.fires = {}
-        self.events = []
-        self.reject_save = False
-        self.agents = {"one", "two", "yumi"}
-        self.source_rooms = {"origin": SourceRoom("origin", "active"), "gone": SourceRoom("gone", "deleted")}
-
-    def open(self):
-        self.staged = {}
-        self.new_queues = {}
-        self.new_members = {}
-        self.writing = False
-        self.events.append("open")
-
-    def write(self):
-        self.writing = True
-
-    def commit(self):
-        assert self.writing
-        self.rows.update(self.staged)
-        self.queues.update(self.new_queues)
-        self.members.update(self.new_members)
-        self.events.append("commit")
-
-    def rollback(self):
-        self.staged.clear()
-        self.new_queues.clear()
-        self.new_members.clear()
-        self.events.append("rollback")
-
-    def get(self, routine_id):
-        return self.rows.get(routine_id)
-
-    def for_cancel(self, routine_id):
-        return self.rows.get(routine_id)
-
-    def lock_for_run(self, routine_id):
-        self.events.append("run lock")
-        return self.rows.get(routine_id)
-
-    def save(self, routine, *, previous=None, supplied=()):
-        assert self.writing
-        self.events.append("save")
-        if self.reject_save and routine.created_by == "two":
-            raise RuntimeError("routine storage refused the write")
-        self.staged[routine.id] = routine
-
-    def list(self, status, channel):
-        return list(self.rows.values())
-
-    def for_source_room(self, channel):
-        return [row for row in self.rows.values() if row.source_channel_name == channel]
-
-    def runs(self, routine, limit):
-        return self.fires.get(routine.id, [])[:limit]
-
-    def agent(self, name):
-        return name in self.agents
-
-    def personal_agent(self, name):
-        return name == "yumi"
-
-    def source_room(self, name):
-        return self.source_rooms.get(name)
-
-    def room(self, name):
-        return self.queues.get(name)
-
-    def create(self, draft):
-        assert self.writing
-        self.events.append("queue")
-        self.new_queues[draft.name] = draft
-        return SimpleNamespace(id=draft.name)
-
-    def add_agent(self, room, agent):
-        assert self.writing
-        self.events.append("membership")
-        self.new_members[room] = agent
-
-    async def prepare(self, name, message, schedule, history):
-        self.events.append(("prepare", name, message, schedule, history))
-        return f"Instructions for {message}"
-
-
 @pytest.fixture
 def routines():
     ports = MemoryRoutinePorts()
@@ -137,7 +49,8 @@ def test_calendar_uses_the_next_utc_occurrence_and_wakes_at_an_interval():
     monday = datetime(2026, 12, 7, 9, tzinfo=timezone.utc)
     assert compute_next_fires_at(9, 0, [0], now=monday) == monday + timedelta(days=7)
     assert compute_next_fires_at(9, 0, [1, 4], now=monday) == monday + timedelta(days=1)
-    assert compute_next_fires_at(None, None, None, 11, now=monday) == monday + timedelta(minutes=11)
+    assert compute_next_fires_at(None, None, None, 5, now=monday) == monday + timedelta(minutes=5)
+    assert compute_next_fires_at(10, 0, None, now=monday) == monday + timedelta(hours=1)
 
 
 @pytest.mark.asyncio
@@ -145,6 +58,12 @@ def test_calendar_uses_the_next_utc_occurrence_and_wakes_at_an_interval():
     (RoutineCaller(None, False), RoutineScheduleInput(), "unknown", "gone", 404, "Network not found"),
     (RoutineCaller("ws", False), RoutineScheduleInput(), "unknown", "gone", 401, "Invalid credentials"),
     (CALLER, RoutineScheduleInput(interval_minutes=0), "unknown", "gone", 400, "interval_minutes must be 1-1440"),
+    (CALLER, RoutineScheduleInput(interval_minutes=1441), "unknown", "gone", 400, "interval_minutes must be 1-1440"),
+    (CALLER, RoutineScheduleInput(8, 0, interval_minutes=15), "unknown", "gone", 400, "not both"),
+    (CALLER, RoutineScheduleInput(), "unknown", "gone", 400, "Specify either interval_minutes"),
+    (CALLER, RoutineScheduleInput(interval_minutes=15, days=[0, 1]), "unknown", "gone", 400,
+     "days is not allowed in interval mode"),
+    (CALLER, RoutineScheduleInput(hour=9), "unknown", "gone", 400, "hour and minute are both required"),
     (CALLER, RoutineScheduleInput(interval_minutes=10), "unknown", "gone", 403, "is not a member"),
     (CALLER, RoutineScheduleInput(interval_minutes=10), "one", "gone", 400, "Source conversation not found"),
 ])
@@ -163,6 +82,192 @@ async def test_a_personal_agent_cannot_have_a_queue(routines):
         await operations.agree_routine(CALLER, CreateRoutine("Name", "Task", "yumi", RoutineScheduleInput(interval_minutes=10)))
     assert ports.events == ["open", ("prepare", "Name", "Task", "Every 10 minutes", None), "rollback"]
     assert ports.rows == ports.queues == ports.members == {}
+
+
+@pytest.mark.asyncio
+async def test_create_normalizes_agent_reuses_queue_and_keeps_source_separate(routines):
+    operations, ports = routines
+    first = await operations.agree_routine(
+        CALLER, CreateRoutine("Name", "Task", "openagents:one", RoutineScheduleInput(8, 30), channel="old-hint"),
+    )
+    second = await operations.agree_routine(
+        CALLER, CreateRoutine("Name", "Task", "one", RoutineScheduleInput(interval_minutes=15),
+                              source_channel="", channel="origin"),
+    )
+    assert first.id != second.id
+    assert (first.created_by, second.created_by, first.channel_name, second.channel_name) == (
+        "one", "one", "routines:one", "routines:one",
+    )
+    assert first.schedule == DailySchedule(8, 30) and second.schedule == IntervalSchedule(15)
+    assert (first.source_channel_name, second.source_channel_name) == (None, "origin")
+    assert ports.events.count("queue") == 1 and ports.members == {"routines:one": "one"}
+    assert [x.routine.id for x in operations.list_routines(CALLER, None, "origin")] == [second.id]
+    assert {x.routine.id for x in operations.list_routines(CALLER, None, "routines:one")} == {first.id, second.id}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["missing-thread", "routines:one", "routine:legacy", "gone"])
+async def test_legacy_hint_is_ignored_but_an_explicit_bad_source_is_rejected(routines, source):
+    operations, ports = routines
+    ports.source_rooms["routines:one"] = SourceRoom("routines:one", "active")
+    ports.source_rooms["routine:legacy"] = SourceRoom("routine:legacy", "active")
+    request = CreateRoutine("Name", "Task", "one", RoutineScheduleInput(interval_minutes=60))
+    unlinked = await operations.agree_routine(CALLER, replace(request, channel=source))
+    assert unlinked.source_channel_name is None
+    for invalid in (replace(request, source_channel=source), EditRoutine(unlinked.id, RoutineScheduleInput(),
+                                                                        source_channel=source)):
+        with pytest.raises(RoutineRejected, match="Source conversation not found") as refusal:
+            await operations.agree_routine(CALLER, invalid)
+        assert refusal.value.status == 400
+    assert ports.rows == {unlinked.id: unlinked}
+
+
+@pytest.mark.asyncio
+async def test_created_routine_saves_the_context_returned_by_the_preparation_port(routines, monkeypatch):
+    operations, ports = routines
+    fallback = "Routine: Queue check\n\nTask: Inspect the queue\nSchedule: Every 1h"
+
+    async def prepare(name, message, schedule, history):
+        assert (name, message, schedule, history) == (
+            "Queue check", "Inspect the queue", "Every 1h", "Check the pending reports",
+        )
+        return fallback
+
+    monkeypatch.setattr(ports, "prepare", prepare)
+    routine = await operations.agree_routine(
+        CALLER, CreateRoutine(
+            "Queue check", "Inspect the queue", "one", RoutineScheduleInput(interval_minutes=60),
+            context="", conversation_history="Check the pending reports",
+        ),
+    )
+    assert routine.context == ports.rows[routine.id].context == fallback
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("fields", "supplied"), [
+    ({"status": "active"}, ("status",)),
+    ({"context": "Use the saved instructions."}, ("context",)),
+    ({"source_channel": "origin"}, ("source_channel_name",)),
+    ({}, ()),
+], ids=["status", "context", "source-room", "empty"])
+async def test_unchanged_values_are_still_supplied_to_the_routine_store(routines, fields, supplied):
+    operations, ports = routines
+    routine = await operations.agree_routine(
+        CALLER, CreateRoutine(
+            "Queue check", "Inspect the queue", "one", RoutineScheduleInput(interval_minutes=60),
+            context="Use the saved instructions.", source_channel="origin",
+        ),
+    )
+    updated = await operations.agree_routine(CALLER, EditRoutine(routine.id, RoutineScheduleInput(), **fields))
+    assert updated == routine
+    assert ports.supplied_fields == [(), supplied]
+
+
+@pytest.mark.asyncio
+async def test_link_edit_preserves_the_schedule_and_queue_but_rejects_an_empty_explicit_source(routines):
+    operations, ports = routines
+    row = await operations.agree_routine(
+        CALLER, CreateRoutine("Name", "Task", "one", RoutineScheduleInput(8, 30), channel="old-hint"),
+    )
+    linked = await operations.agree_routine(
+        CALLER, EditRoutine(row.id, RoutineScheduleInput(), source_channel="origin", context="Author's instructions"),
+    )
+    assert linked == replace(row, source_channel_name="origin", context="Author's instructions")
+    with pytest.raises(RoutineRejected, match="Source conversation not found"):
+        await operations.agree_routine(CALLER, EditRoutine(row.id, RoutineScheduleInput(), source_channel=""))
+    assert ports.rows[row.id] == linked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("before", "edit", "expected"), [
+    (RoutineScheduleInput(8, 30), RoutineScheduleInput(hour=10), DailySchedule(10, 30)),
+    (RoutineScheduleInput(8, 30, [0, 1, 2]), RoutineScheduleInput(days=[5, 6]), DailySchedule(8, 30, [5, 6])),
+    (RoutineScheduleInput(8, 30, [0, 1]), RoutineScheduleInput(interval_minutes=30), IntervalSchedule(30)),
+    (RoutineScheduleInput(interval_minutes=30), RoutineScheduleInput(9, 15), DailySchedule(9, 15)),
+    (RoutineScheduleInput(interval_minutes=1440), RoutineScheduleInput(interval_minutes=1), IntervalSchedule(1)),
+])
+async def test_edit_revises_the_schedule_without_replacing_the_routine(routines, before, edit, expected):
+    operations, ports = routines
+    row = await operations.agree_routine(CALLER, CreateRoutine("Name", "Task", "one", before, context="Keep"))
+    row = replace(row, last_fired_at=row.created_at - timedelta(minutes=10))
+    ports.rows[row.id] = row
+    start = datetime.now(timezone.utc)
+    updated = await operations.agree_routine(CALLER, EditRoutine(row.id, edit, name="Renamed"))
+    finish = datetime.now(timezone.utc)
+    assert updated.schedule_fields == expected
+    assert (updated.id, updated.last_fired_at, updated.created_at, updated.name, updated.message, updated.context) == (
+        row.id, row.last_fired_at, row.created_at, "Renamed", "Task", "Keep",
+    )
+    assert compute_next_fires_at(expected.hour, expected.minute, expected.days, expected.interval_minutes,
+                                 now=start) <= updated.next_fires_at <= compute_next_fires_at(
+        expected.hour, expected.minute, expected.days, expected.interval_minutes, now=finish,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("fields", "status", "message"), [
+    ({"schedule": RoutineScheduleInput(hour=9)}, 400, "hour and minute are both required"),
+    ({"schedule": RoutineScheduleInput(8, 0, interval_minutes=15)}, 400, "not both"),
+    ({"schedule": RoutineScheduleInput(interval_minutes=0)}, 400, "interval_minutes must be 1-1440"),
+    ({"schedule": RoutineScheduleInput(interval_minutes=1441)}, 400, "interval_minutes must be 1-1440"),
+    ({"source": "openagents:nope"}, 403, "is not a member"),
+    ({"status": "cancelled"}, 400, "status must be 'active' or 'paused'"),
+])
+async def test_edit_refuses_invalid_changes_without_replacing_the_agreement(routines, fields, status, message):
+    operations, ports = routines
+    row = await operations.agree_routine(CALLER, CreateRoutine("Name", "Task", "one",
+                                                               RoutineScheduleInput(interval_minutes=30)))
+    edit = replace(EditRoutine(row.id, RoutineScheduleInput()), **fields)
+    with pytest.raises(RoutineRejected, match=message) as refusal:
+        await operations.agree_routine(CALLER, edit)
+    assert refusal.value.status == status
+    assert ports.rows == {row.id: row}
+
+
+@pytest.mark.asyncio
+async def test_pause_resume_and_cancel_keep_the_agreement_and_rearm_only_on_resume(routines):
+    operations, ports = routines
+    row = await operations.agree_routine(CALLER, CreateRoutine("Name", "Task", "one",
+                                                               RoutineScheduleInput(8, 30, [0, 1]), context="Keep"))
+    row = replace(row, next_fires_at=row.created_at - timedelta(minutes=10))
+    ports.rows[row.id] = row
+    edit = EditRoutine(row.id, RoutineScheduleInput())
+    paused = await operations.agree_routine(CALLER, replace(edit, status="paused"))
+    assert paused == replace(row, status="paused")
+    assert [x.routine for x in operations.list_routines(CALLER, None, None)] == [paused]
+    with pytest.raises(RoutineRejected, match="Resume the routine before running it"):
+        operations.control_routine(CALLER, QueueRoutine(row.id))
+    resumed = await operations.agree_routine(CALLER, replace(edit, status="active"))
+    assert resumed.status == "active" and resumed.next_fires_at > paused.next_fires_at
+    await operations.agree_routine(CALLER, replace(edit, status="paused"))
+    operations.control_routine(CALLER, CancelRoutine(operations.routine_for_cancel(row.id)))
+    assert operations.list_routines(CALLER, None, None) == []
+    with pytest.raises(RoutineRejected, match="Routine is cancelled"):
+        await operations.agree_routine(CALLER, replace(edit, name="Back from the dead"))
+
+
+@pytest.mark.asyncio
+async def test_edit_keeps_noop_interval_and_refreshes_the_fallback_or_explicit_context(routines):
+    operations, ports = routines
+    schedule = RoutineScheduleInput(interval_minutes=30)
+    row = await operations.agree_routine(
+        CALLER, CreateRoutine("Old", "Task", "one", schedule, context=fallback_context("Old", "Task", "Every 30 minutes")),
+    )
+    rename = EditRoutine(row.id, schedule, name="New")
+    matched = await operations.agree_routine(CALLER, rename)
+    assert matched.next_fires_at == row.next_fires_at
+    assert matched.context == "Routine: New\n\nTask: Task\nSchedule: Every 30 minutes"
+    rescheduled = await operations.agree_routine(CALLER, replace(rename, schedule=RoutineScheduleInput(interval_minutes=120)))
+    assert rescheduled.context == "Routine: New\n\nTask: Task\nSchedule: Every 2h"
+    regenerated = await operations.agree_routine(CALLER, replace(rename, message="New task"))
+    assert regenerated.context == "Instructions for New task"
+    explicit = await operations.agree_routine(CALLER, replace(rename, message="More", context="Written"))
+    assert explicit.context == "Written"
+    ports.events.clear()
+    authored = await operations.agree_routine(CALLER, replace(rename, name="Newer",
+                                                               schedule=RoutineScheduleInput(interval_minutes=120)))
+    assert authored.context == "Written"
+    assert not any(isinstance(step, tuple) and step[0] == "prepare" for step in ports.events)
 
 
 @pytest.mark.asyncio
@@ -220,23 +325,42 @@ async def test_noop_schedule_and_written_context_survive_edits_and_run_now_only_
     assert ports.rows[created.id].status == "cancelled" and "routines:one" in ports.queues
 
 
-def test_readback_distinguishes_run_outcomes_and_limits_shared_fields(routines):
+def test_readback_distinguishes_run_outcomes(routines):
     operations, ports = routines
     now = datetime.now(timezone.utc)
     timestamp = int(now.timestamp() * 1000)
     routine = Routine("r", "ws", "Daily", "Secret task", "Secret instructions", DailySchedule(9, 0),
                       "one", "routines:one", now, "origin")
     ports.rows[routine.id] = routine
-    ports.fires[routine.id] = [
+    ports.fires[(routine.workspace, routine.id)] = [
         RoutineFire("working", timestamp, "routines:one", None, []),
-        RoutineFire("old", timestamp, "routines:two", timestamp + 1, []),
-        RoutineFire("failed", timestamp, "routines:two", None, [RoutineReply("chat", "failed", "broken")]),
-        RoutineFire("ok", timestamp, "routines:one", None, [RoutineReply("chat", "", "x" * 2001)]),
+        RoutineFire("old", timestamp - 1, "routines:two", timestamp, []),
+        RoutineFire("failed", timestamp - 2, "routines:two", None, [RoutineReply("chat", "failed", "broken")]),
+        RoutineFire("ok", timestamp - 3, "routines:one", None, [RoutineReply("chat", "", "x" * 2001)]),
+        RoutineFire("stale", timestamp - 31 * 60_000, "routines:one", None, []),
     ]
     runs = operations.list_runs(CALLER, routine.id, 20)
-    assert [run.status for run in runs] == ["waiting", "unanswered", "failed", "responded"]
+    assert [run.status for run in runs] == ["waiting", "unanswered", "failed", "responded", "unanswered"]
     assert (runs[2].channel_name, runs[2].summary, runs[3].summary) == ("routines:two", "broken", "x" * 2000)
     entry, = operations.list_routines(CALLER, None, None)
     assert entry.latest_run == runs[0] and entry.routine.context == "Secret instructions"
-    summary, = operations.source_room_summary("origin")
-    assert set(asdict(summary)) == {"id", "name", "status", "schedule", "timezone", "next_fires_at", "last_fired_at"}
+
+
+def test_routine_port_projects_guest_summary_without_task_or_context(routines):
+    operations, ports = routines
+    now = datetime(2026, 12, 8, 3, 55, tzinfo=timezone.utc)
+    routine = Routine("r", "ws", "Daily", "Secret task", "Secret instructions", DailySchedule(9, 0),
+                      "one", "routines:one", now, "origin", last_fired_at=now - timedelta(days=1),
+                      created_at=now - timedelta(days=2))
+    ports.rows = {
+        "r": routine,
+        "other-room": replace(routine, id="other-room", source_channel_name="other"),
+        "other-workspace": replace(routine, id="other-workspace", workspace="other"),
+        "cancelled": replace(routine, id="cancelled", status="cancelled"),
+    }
+    port: RoutinePort = operations
+    summary, = port.source_room_summary("origin")
+    assert asdict(summary) == {
+        "id": "r", "name": "Daily", "status": "active", "schedule": {"hour": 9, "minute": 0, "days": None},
+        "timezone": "UTC", "next_fires_at": now, "last_fired_at": now - timedelta(days=1),
+    }

@@ -1,169 +1,13 @@
-from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from app.business.watches import (
-    AgentUse, MonitorRequest, OriginReaders, RoomRead, SavedWake, SubjectTask, WakeRefused,
+    AgentUse, MonitorRequest, OriginReaders, RoomRead, SubjectTask, WakeRefused,
     WatchCaller, WatchEnrollment, WatchItem, WatchOperations, WatchRecord, WatchRejected, WatchSubject,
 )
-
-
-class MemoryRelaySource:
-    def __init__(self, ports, name):
-        self.ports = ports
-        self.name = name
-
-    def readable_by(self, email):
-        return self.ports.room_read(self.name, reader=email, anonymous=email is None).readable
-
-
-class MemoryWatchPorts:
-    def __init__(self):
-        self.rows = {}
-        self.persisted = {}
-        self.rooms = {
-            "origin": RoomRead(True, True),
-            "work": RoomRead(True, True),
-            "other": RoomRead(True, True),
-        }
-        self.views = {}
-        self.source_reads = []
-        self.audience = {}
-        self.agents = {"agent-alpha": AgentUse(True, True)}
-        self.guest = False
-        self.workspace_status = "available"
-        self.guard = True
-        self.tasks = {}
-        self.errors = {}
-        self.pending = []
-        self.messages = []
-        self.steps = []
-
-    def get(self, watch_id):
-        return self.rows.get(watch_id)
-
-    def active_for(self, workspace, watcher):
-        return [row.id for row in self.list_active(workspace, watcher, None)]
-
-    def find_active(self, entry):
-        return next((row for row in self.list_active(entry.workspace, entry.watcher, None)
-                     if row.enrollment.origin == entry.origin and row.enrollment.subject == entry.subject), None)
-
-    def list_active(self, workspace, watcher, origin):
-        return sorted(
-            (row for row in self.rows.values() if row.status == "active" and row.enrollment.workspace == workspace
-             and (watcher is None or row.enrollment.watcher == watcher)
-             and (origin is None or row.enrollment.origin == origin)),
-            key=lambda row: row.enrollment.expires_at,
-        )
-
-    def save(self, enrollment, fires, watch_id=None):
-        if watch_id is None:
-            watch_id = str(len(self.rows) + 1)
-            self.rows[watch_id] = WatchRecord(watch_id, enrollment, fires, "active")
-        else:
-            self.rows[watch_id] = replace(self.rows[watch_id], enrollment=enrollment, fires=fires)
-        self.steps.append("save")
-        return watch_id
-
-    def matching(self, workspace, origin, sender):
-        return [row for row in self.rows.values() if row.status == "active"
-                and row.enrollment.workspace == workspace
-                and row.enrollment.subject in (WatchSubject("thread", origin), WatchSubject("agent", sender))]
-
-    def record_fire(self, watches):
-        self.steps.append("counts")
-        self.rows.update((watch.id, watch) for watch in watches)
-
-    def expired(self, now, limit):
-        return [watch.id for watch in self.rows.values()
-                if watch.status == "active" and watch.enrollment.expires_at <= now][:limit]
-
-    def set_status(self, watch_id, status):
-        self.rows[watch_id] = replace(self.rows[watch_id], status=status)
-        self.steps.append(status)
-
-    @contextmanager
-    def begin(self):
-        self.steps.append("begin")
-        try:
-            yield
-        except Exception:
-            self.rollback()
-            raise
-
-    @contextmanager
-    def expiry(self):
-        yield
-
-    def commit(self):
-        self.persisted = dict(self.rows)
-        self.messages.extend(self.pending)
-        self.pending.clear()
-        self.steps.append("commit")
-
-    def rollback(self):
-        self.rows = dict(self.persisted)
-        self.pending.clear()
-        self.steps.append("rollback")
-
-    def room_read(self, name, *, reader=None, anonymous=False):
-        return self.views.get((name, reader, anonymous), self.rooms.get(name, RoomRead(False)))
-
-    def room(self, workspace, name, *, anonymous=False):
-        return self.room_read(name, anonymous=anonymous)
-
-    def relay_source(self, workspace, name):
-        self.source_reads.append(name)
-        return MemoryRelaySource(self, name) if self.room_read(name).exists else None
-
-    def agent(self, workspace, name):
-        return self.agents.get(name, AgentUse(False))
-
-    def readers(self, workspace, name):
-        return self.audience.get(name, OriginReaders(frozenset(), None, False))
-
-    def acting_person(self, workspace, name):
-        audience = self.readers(workspace, name)
-        return audience.owner if audience.personal else None
-
-    def event_write_allowed(self, workspace):
-        return self.guard
-
-    def exists(self, workspace, subject):
-        return (self.room(workspace, subject.name).exists if subject.kind == "thread"
-                else self.agent(workspace, subject.name).exists)
-
-    def workspace_state(self, workspace):
-        return self.workspace_status
-
-    def sender_is_guest(self, workspace, sender):
-        return self.guest
-
-    def task(self, workspace, room):
-        return self.tasks.get(room)
-
-    def title(self, workspace, room):
-        return room
-
-    async def stage(self, wake):
-        self.steps.append("stage")
-        if wake.origin in self.errors:
-            raise self.errors[wake.origin]
-        self.pending.append(wake)
-        return SavedWake(str(len(self.messages) + 1), "workspace.message.posted", "system:watch",
-                         f"channel/{wake.origin}", {"content": wake.content}, wake.watch, 1)
-
-    def publish(self, workspace, wake):
-        assert self.messages[-1].origin == wake.target.removeprefix("channel/")
-        self.steps.append("publish")
-
-    async def dispatch(self, workspace, wake, *, wait):
-        self.steps.append("await hosted" if wait else "schedule hosted")
-        if "hosted" in self.errors:
-            raise self.errors["hosted"]
+from tests.fakes.watches import MemoryWatchPorts
 
 
 @pytest.fixture
@@ -229,6 +73,46 @@ def test_monitor_clamps_rearms_overdue_and_checks_active_cap(watch):
     assert ports.steps == ["begin", "save", "commit"]
 
 
+def test_monitor_normalizes_new_watch_and_clamps_both_ends(watch):
+    operations, ports = watch
+    caller = WatchCaller("ws", True, True)
+    start = datetime.now(timezone.utc)
+    row, refreshed = operations.monitor(caller, monitor_request(subject_kind="agent", subject=" openagents:agent-alpha ",
+                                                               minutes=99_999, max_fires=999, note="  Remember  "))
+    end = datetime.now(timezone.utc)
+    assert not refreshed and row == ports.persisted[row.id]
+    assert (row.enrollment.subject, row.enrollment.note, row.enrollment.max_fires) == (
+        WatchSubject("agent", "agent-alpha"), "Remember", 50,
+    )
+    assert start + timedelta(days=1) <= row.enrollment.expires_at <= end + timedelta(days=1)
+    again, refreshed = operations.monitor(caller, monitor_request(subject_kind="agent", subject="agent-alpha",
+                                                                 minutes=0, max_fires=0, note=" "))
+    assert refreshed and again.id == row.id and len(ports.rows) == 1
+    assert again.enrollment.note == "Remember" and again.enrollment.max_fires == 1
+
+
+def test_monitor_respects_private_subjects_for_people_and_skips_origin_checks_for_machines(watch):
+    operations, ports = watch
+    ports.rooms["private"] = RoomRead(True, False)
+    ports.agents["private-agent"] = AgentUse(True, False)
+    signed_person = WatchCaller("ws", True)
+    for fields, error in (
+        ({"channel": "private", "subject": "missing"}, "No access to the thread the watch reports to"),
+        ({"subject": "private"}, "No access to the thread to watch"),
+        ({"subject_kind": "agent", "subject": "private-agent"}, "No access to the agent to watch"),
+    ):
+        with pytest.raises(WatchRejected, match=error) as refusal:
+            operations.monitor(signed_person, monitor_request(**fields))
+        assert refusal.value.status == 403
+    assert not ports.rows
+    row, _ = operations.monitor(WatchCaller("ws", True, True), monitor_request(channel="private"))
+    unknown, _ = operations.monitor(WatchCaller("ws", True, True), monitor_request(channel="missing"))
+    assert (row.enrollment.origin, unknown.enrollment.origin) == ("private", "missing")
+    ports.agents["private-agent"] = AgentUse(True, True)
+    permitted, _ = operations.monitor(signed_person, monitor_request(subject_kind="agent", subject="private-agent"))
+    assert operations.list_watches(signed_person, None, None) == [permitted]
+
+
 def test_list_and_stop_follow_origin_access_and_ignore_the_watcher_identity(watch):
     operations, ports = watch
     overdue = add(ports, "due", watcher="someone-else", overdue=True)
@@ -281,7 +165,7 @@ def test_wake_groups_matches_and_records_each_fire_before_delivery(watch):
 
 
 @pytest.mark.parametrize("changes", [
-    {"source": "human:a"}, {"target": "human:a"}, {"message_type": "thinking"},
+    {"source": "human:a"}, {"target": "human:a"}, {"message_type": "thinking"}, {"message_type": "status"},
     {"content": ""}, {"watch_update": True}, {"type": "other"},
 ])
 def test_nonreply_candidates_never_stage_or_commit_a_wake(watch, changes):
@@ -289,6 +173,86 @@ def test_nonreply_candidates_never_stage_or_commit_a_wake(watch, changes):
     add(ports, "watch")
     operations.wake_watchers("ws", reply(**changes))
     assert ports.steps == []
+
+
+@pytest.mark.parametrize("guard", ["watcher", "origin", "expired", "guest"])
+def test_wake_ignores_self_origin_overdue_and_guest_matches(watch, guard):
+    operations, ports = watch
+    if guard == "watcher":
+        row = add(ports, "watch", watcher="agent-alpha")
+    elif guard == "origin":
+        row = add(ports, "watch", origin="work")
+    else:
+        row = add(ports, "watch", overdue=guard == "expired")
+        ports.guest = guard == "guest"
+    operations.wake_watchers("ws", reply())
+    assert not ports.messages and ports.persisted[row.id] == row
+
+
+def test_agent_watch_fires_in_another_thread_and_stops_at_the_fire_cap(watch):
+    operations, ports = watch
+    row = add(ports, "agent", kind="agent", subject="agent-alpha")
+    ports.titles["other"] = "Sales report"
+    ports.audience["origin"] = OriginReaders(frozenset({"owner@example.test"}), "owner@example.test", True)
+    operations.wake_watchers("ws", reply(target="channel/other", content="Report is ready.", status_kind="error"))
+    operations.wake_watchers("ws", reply(target="channel/other", id="second"))
+    operations.wake_watchers("ws", reply(target="channel/other", id="third"))
+    first, second = ports.messages
+    assert [wake.watch["kind"] for wake in (first, second)] == ["error", "reply"]
+    assert first.watch["subject_thread"] == "other" and first.depth == 1
+    assert first.content.startswith("👀 Watch update")
+    assert all(piece in first.content for piece in ("agent-alpha", "Sales report", "Report is ready."))
+    assert ports.persisted[row.id].fires == 2 and ports.persisted[row.id].status == "exhausted"
+    assert ports.persisted[row.id].last_fired_at is not None
+
+
+@pytest.mark.parametrize(("message_type", "metadata", "content", "kind"), [
+    ("chat", {}, "answer", "reply"),
+    (None, {}, "default answer", "reply"),
+    ("error", {}, "failure", "error"),
+    ("chat", {"status_kind": "cancelled"}, "stopped", "error"),
+    ("thinking", {}, "thinking", None),
+    ("status", {"status_kind": "completed"}, "completed status", None),
+    ("todos", {}, "task state", None),
+    ("artifact", {}, "artifact data", None),
+    ("approval", {}, "approval card", None),
+    ("chat", {"watch": {"ids": ["earlier"]}}, "relay", None),
+    ("chat", {}, "   ", None),
+])
+def test_watch_classifies_candidate_messages_from_the_event_shape(watch, message_type, metadata, content, kind):
+    operations, ports = watch
+    add(ports, "watch")
+    event = WatchItem.from_event({
+        "type": "workspace.message.posted", "source": "openagents:agent-alpha", "target": "channel/work",
+        "payload": {"content": content, "message_type": message_type}, "metadata": metadata,
+    })
+    operations.wake_watchers("ws", event)
+    assert [wake.watch["kind"] for wake in ports.messages] == ([kind] if kind else [])
+
+
+def test_watch_formats_the_bounded_excerpt_and_grouped_notes_in_match_order(watch):
+    operations, ports = watch
+    add(ports, "thread", note="My thread note")
+    add(ports, "agent", kind="agent", subject="agent-alpha", note="My agent note")
+    ports.titles["work"] = "Work"
+    operations.wake_watchers("ws", reply(content="x" * 701))
+    wake, = ports.messages
+    assert wake.watch["ids"] == ["thread", "agent"]
+    assert wake.content == (
+        '👀 Watch update — agent-alpha posted in "Work" (thread id: work) [reply]:\n\n'
+        + "x" * 700 + " …\n\nYour note when you set this watch: My thread note | My agent note"
+    )
+
+
+def test_watch_describes_a_task_waiting_for_input(watch):
+    operations, ports = watch
+    add(ports, "watch", subject="task:abc")
+    ports.rooms["task:abc"] = RoomRead(True, True)
+    ports.tasks["task:abc"] = SubjectTask("Ship it", "need_input")
+    operations.wake_watchers("ws", reply(target="channel/task:abc", content="Which region?"))
+    wake, = ports.messages
+    assert wake.watch["kind"] == 'reply; task "Ship it" is now in need input'
+    assert "Which region?" in wake.content
 
 
 def test_only_readable_private_audiences_get_the_excerpt(watch):
@@ -322,6 +286,11 @@ def test_watch_event_uses_payload_status_before_metadata():
     snapshot = {"payload": {"status_kind": " Completed "}, "metadata": {"status_kind": "FAILED"}}
     assert WatchItem.from_event(snapshot).status_kind == "completed"
     assert WatchItem.from_event({"metadata": snapshot["metadata"]}).status_kind == "failed"
+    blank = WatchItem.from_event({
+        "type": "workspace.message.posted", "source": "openagents:agent-alpha", "target": "channel/work",
+        "payload": {"content": "  ", "message_type": "chat"},
+    })
+    assert blank.content == "" and not blank.candidate
 
 
 def test_refused_wake_credential_rolls_back_group_before_staging(watch):
@@ -376,5 +345,7 @@ async def test_expiry_selects_due_watches_and_only_the_silent_one_wakes(watch):
     }
     wake, = ports.messages
     assert wake.watch["ids"] == ["silent"] and wake.watch["kind"] == "expired"
+    assert wake.content.startswith("⌛ Watch expired")
     assert "remember" in wake.content
     assert ports.steps == ["expired", "commit", "expired", "stage", "commit", "publish", "schedule hosted", "commit"]
+    assert operations.expired_watches(now, 50) == []

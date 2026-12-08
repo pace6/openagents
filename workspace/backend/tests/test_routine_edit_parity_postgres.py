@@ -39,6 +39,9 @@ def edit(client, workspace, routine_id, **fields):
 def test_repeated_active_field_refreshes_the_panel_without_undoing_a_cancellation(
     client, workspace, pg, provider, delivery,
 ):
+    """Smoke: Routines.save, Routines.for_cancel and the commit hook refresh the UI without undoing a
+    concurrent cancellation.
+    """
     routine_id = saved(new_routine(client, workspace))["id"]
     waiting, release = provider
     delivery.events.clear()
@@ -65,6 +68,9 @@ def test_repeated_active_field_refreshes_the_panel_without_undoing_a_cancellatio
 def test_daily_minute_edit_racing_interval_edit_preserves_the_stored_mixed_schedule(
     client, pg, provider, delivery,
 ):
+    """Smoke: Routines.save and Routines.get preserve the committed mixed schedule across racing
+    edits.
+    """
     share = published_share(client)
     workspace = {"id": share["workspaceId"], "token": share["token"]}
     routine_id = saved(new_routine(client, workspace, source="pr-reviewer", source_channel=share["channel"]["name"],
@@ -121,6 +127,9 @@ def test_daily_minute_edit_racing_interval_edit_preserves_the_stored_mixed_sched
 
 
 def test_concurrent_deletes_both_decide_on_the_active_row_they_read(client, workspace, pg):
+    """Smoke: Routines.for_cancel and Routines.save preserve both cancellation receipts from their
+    original reads.
+    """
     routine_id = saved(new_routine(client, workspace))["id"]
     path, headers = f"/v1/routines/{routine_id}", machine(workspace)
     second_read, release_second = Event(), Event()

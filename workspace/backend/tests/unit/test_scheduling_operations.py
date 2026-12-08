@@ -9,7 +9,8 @@ from app.boundary import jobs
 from app.business.routine_schedule import IntervalSchedule, StoredSchedule
 from app.business.routines import QueueHistory, Routine, RoutineCaller, RoutineRejected, RoutineReply, TimedReply
 from app.business.scheduling import (
-    DueJobs, DueRoutine, RoutineScheduling, Timer, TimerCancellation, TimerOperations, TimerRequest,
+    BACKOFF_MAX_MS, DueJobs, DueRoutine, RoutineScheduling, Timer, TimerOperations, TimerRequest,
+    backoff_wait_ms, consecutive_failed_runs,
 )
 
 
@@ -17,66 +18,7 @@ NOW = datetime(2026, 12, 7, 9, 0, tzinfo=timezone.utc)
 MILLISECONDS = int(NOW.timestamp() * 1000)
 MINUTE = 60_000
 CALLER = RoutineCaller("ws", True)
-
-
-class MemoryWork:
-    def __init__(self):
-        self.commits = 0
-        self.changed = False
-
-    def open(self):
-        self.changed = False
-
-    def write(self):
-        self.changed = True
-
-    def commit(self):
-        assert self.changed
-        self.commits += 1
-
-
-class MemoryTimers:
-    def __init__(self, timers=()):
-        self.rows = {timer.id: timer for timer in timers}
-
-    def cancellation_target(self, timer_id):
-        timer = self.rows.get(timer_id)
-        return TimerCancellation(timer.id, timer.workspace, timer.status) if timer else None
-
-    def get(self, timer_id):
-        return self.rows.get(timer_id)
-
-    def add(self, timer):
-        self.rows[timer.id] = timer
-
-    def active(self, channel):
-        return [timer for timer in self.rows.values() if timer.status == "active" and (not channel or timer.channel == channel)]
-
-    def due(self, now):
-        return [timer for timer in self.rows.values() if timer.status == "active" and timer.fires_at <= now]
-
-    def set_status(self, timer, status):
-        row = self.rows[timer.id]
-        assert row.workspace == timer.workspace
-        self.rows[timer.id] = replace(row, status=status)
-
-
-class MemoryMessages:
-    def __init__(self):
-        self.posts = []
-
-    def workspace(self, workspace):
-        if workspace == "missing":
-            return None
-        self.loaded = workspace
-        return self
-
-    def event_write_allowed(self):
-        return self.loaded != "refused"
-
-    async def stage(self, chat):
-        assert self.loaded == chat.workspace
-        self.posts.append(chat)
+from tests.fakes.scheduling import MemoryMessages, MemoryQueue, MemoryTimers, MemoryWork
 
 
 def test_timer_authorizes_before_delay_validation_and_cancels_only_its_workspace():
@@ -95,6 +37,15 @@ def test_timer_authorizes_before_delay_validation_and_cancels_only_its_workspace
     assert missing.value.status == 404 and work.commits == 1
     operations.cancel_timer(CALLER, target)
     assert not operations.list_timers(CALLER, None) and work.commits == 2
+
+
+@pytest.mark.parametrize("delay", [0, 86_401])
+def test_timer_rejects_out_of_range_delay_without_saving(delay):
+    operations = TimerOperations(MemoryWork(), MemoryTimers(), MemoryMessages())
+    with pytest.raises(RoutineRejected, match="delay must be between 1 and 86400 seconds") as refused:
+        operations.set_timer(CALLER, TimerRequest(delay, "text", "unverified", "nonexistent"))
+    assert refused.value.status == 400
+    assert not operations.timers.rows
 
 
 @pytest.mark.asyncio
@@ -139,34 +90,6 @@ async def test_due_job_includes_a_timer_that_becomes_due_while_opening_its_work_
     assert len(messages.posts) == 1
 
 
-class MemoryQueue:
-    def __init__(self, work, *, claim=True, last_fire=None, answered=False, history=QueueHistory((), ())):
-        self.work = work
-        self.claim = claim
-        self.last = last_fire
-        self.has_answer = answered
-        self.history = history
-        self.stamped = []
-
-    def claim_due(self, routine_id, now, next_fire):
-        assert (routine_id, now, next_fire) == ("routine", NOW, NOW + timedelta(minutes=10))
-        return self.claim
-
-    def latest_fire(self, workspace, room):
-        assert (workspace, room, self.work.commits) == ("ws", "routines:agent-alpha", 1)
-        return self.last
-
-    def answered(self, workspace, room, agent, after):
-        assert (agent, after) == ("agent-alpha", self.last)
-        return self.has_answer
-
-    def recent_runs(self, workspace, room, agent):
-        return self.history
-
-    def stamp_fire(self, routine_id, when):
-        self.stamped.append((routine_id, when))
-
-
 def _candidate():
     return DueRoutine(Routine("routine", "ws", "Report", "Check it", None, IntervalSchedule(10),
                              "openagents:agent-alpha", "routines:agent-alpha", NOW, "origin"),
@@ -175,7 +98,7 @@ def _candidate():
 
 def test_losing_routine_claim_still_commits_the_carried_timer_transaction():
     work = MemoryWork()
-    operations = RoutineScheduling(work, MemoryQueue(work, claim=False), MemoryMessages())
+    operations = RoutineScheduling(work, MemoryQueue(work, NOW, claim=False), MemoryMessages())
     assert not operations.claim_due_routine(_candidate(), NOW)
     assert work.commits == 1
 
@@ -192,14 +115,18 @@ def test_due_candidate_uses_the_interval_when_the_stored_row_also_has_a_daily_mi
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("age,answered,fires", [(29, False, False), (29, True, False), (30, True, True)])
-async def test_queue_wide_busy_and_failure_windows_only_apply_after_the_claim(age, answered, fires):
+@pytest.mark.parametrize("age,answered,healthy,fires", [
+    (10, True, False, False), (29, False, False, False), (29, True, False, False), (30, True, False, True),
+    (31, True, False, True), (10, True, True, True),
+])
+async def test_queue_wide_busy_and_failure_windows_only_apply_after_the_claim(age, answered, healthy, fires):
     work, messages = MemoryWork(), MemoryMessages()
     last = MILLISECONDS - age * MINUTE
     prior = last - 10 * MINUTE
     failed = RoutineReply("error", "", "quota exhausted")
-    history = QueueHistory((last, prior), (TimedReply(prior + 1, failed), TimedReply(last + 1, failed)))
-    queue = MemoryQueue(work, last_fire=last, answered=answered, history=history)
+    latest_reply = RoutineReply("chat", "completed", "Ready") if healthy else failed
+    history = QueueHistory((last, prior), (TimedReply(prior + 1, failed), TimedReply(last + 1, latest_reply)))
+    queue = MemoryQueue(work, NOW, last_fire=last, answered=answered, history=history)
     operations = RoutineScheduling(work, queue, messages)
     candidate = _candidate()
     assert operations.claim_due_routine(candidate, NOW)
@@ -212,5 +139,29 @@ async def test_queue_wide_busy_and_failure_windows_only_apply_after_the_claim(ag
             "routines:agent-alpha", "system:routine", "agent-alpha", "origin", "routine",
         )
         assert "Source conversation: origin." in chat.content
+        assert "workspace_get_history" in chat.content
+        assert "Keep ordinary check results in this background run." in chat.content
     else:
         assert not messages.posts
+
+
+def test_backoff_doubles_only_after_two_failures_and_caps():
+    assert [backoff_wait_ms(n) for n in (0, 1, 2, 3, 8)] == [0, 0, 30 * MINUTE, 60 * MINUTE, BACKOFF_MAX_MS]
+
+
+@pytest.mark.parametrize(("outcomes", "expected"), [
+    (("failed", "ok", "failed", "failed", "failed"), 3),
+    (("failed", "failed", None), 0),
+    (("failed", "failed-and-ok"), 0),
+])
+def test_backoff_counts_consecutive_failures_only(outcomes, expected):
+    fires = tuple(100 + 10 * i for i in range(len(outcomes)))
+    failed = RoutineReply("chat", "error", "Provider refused")
+    ok = RoutineReply("chat", "", "Ready")
+    replies = []
+    for fired, outcome in zip(fires, outcomes):
+        if outcome in ("failed", "failed-and-ok"):
+            replies.append(TimedReply(fired + 1, failed))
+        if outcome in ("ok", "failed-and-ok"):
+            replies.append(TimedReply(fired + 2, ok))
+    assert consecutive_failed_runs(QueueHistory(fires[::-1], tuple(replies))) == (expected, fires[-1])
