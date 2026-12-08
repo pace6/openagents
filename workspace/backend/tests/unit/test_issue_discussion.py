@@ -122,10 +122,11 @@ def test_new_work_commits_comment_room_link_post_and_status_separately(content):
 
 def test_failed_kickoff_does_not_undo_comment_room_or_link():
     operation, work, issues = issue_service(failure=True)
+    issues.issue.kanban_position = 42
     result = operation.comment("issue", ALICE, READER, CommentDraft("@agent-alpha check this"))
     assert result.dispatch_error == WORK_FAILED and result.wake is None
     assert result.comment["content"] == "@agent-alpha check this"
-    assert issues.issue.status == "open"
+    assert (issues.issue.status, issues.issue.kanban_position) == ("open", 42)
     assert work.commits == [["comment", "activity"], ["room creation"], ["issue link"]]
     assert work.rollbacks == [["kickoff"]]
 
@@ -137,6 +138,25 @@ def test_failed_creation_keeps_the_saved_comment_and_does_not_start_work():
     assert (receipt.dispatch_error, receipt.channel, receipt.wake) == (WORK_FAILED, None, None)
     assert issues.issue.status == "open" and issues.room_links["issue"] == []
     assert work.commits == [["comment", "activity"]] and work.rollbacks == [[]]
+
+
+def test_failed_continuation_keeps_only_the_new_comment():
+    """A failed continuation preserves the existing link and commits only the comment."""
+    operation, work, issues = issue_service(failure=True)
+    issues.room_links["issue"] = [room("existing-work")]
+    content = "@agent-alpha Please investigate"
+
+    receipt = operation.comment("issue", ALICE, READER, CommentDraft(content))
+
+    assert receipt.comment["content"] == content
+    assert receipt.dispatch_error == (
+        "Your comment was saved, but the agent request could not be delivered. "
+        "Check the linked work before trying again."
+    )
+    assert receipt.channel is None and receipt.wake is None
+    assert issues.issue.status == "open"
+    assert [linked.name for linked in issues.room_links["issue"]] == ["existing-work"]
+    assert work.commits == [["comment", "activity"]]
 
 
 def test_continuation_omits_room_and_link_commits():

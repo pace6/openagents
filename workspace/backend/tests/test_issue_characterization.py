@@ -7,7 +7,7 @@ from typing import NamedTuple
 from unittest.mock import AsyncMock
 
 import pytest
-from sqlalchemy import delete, event, select, text
+from sqlalchemy import delete, event, select
 from sqlalchemy.orm import Session
 
 from app import cache
@@ -18,24 +18,16 @@ from app.models import (
     EventRecord,
     Issue,
     IssueAgentSharing,
-    IssueBoard,
     IssueComment,
     IssueThread,
     KanbanTask,
     Node,
     NotificationRecord,
     ResourceGrant,
-    User,
-    Workspace,
     WorkspaceMember,
-    WorkspaceMembership,
 )
-from app.services import agent_stream, bot_issues, cloud_agent
-from tests.characterization_helpers import (
-    join_share_guest as _guest, machine, published_share as _published, saved,
-    share_token as _token, sign_in,  # noqa: F401
-)
-from tests.test_bot_tools import ASKER, _team
+from app.services import agent_stream, cloud_agent
+from tests.characterization_helpers import machine, saved, sign_in  # noqa: F401
 from tests.test_visibility import no_push  # noqa: F401
 
 
@@ -54,40 +46,6 @@ def add_agent(client, ws, issue_id, headers):
 
 def comment(client, ws, issue_id, headers, content, **fields):
     return client.post(url(ws, f"/{issue_id}/comments"), headers=headers, json={"content": content, **fields})
-
-
-def test_a_jam_guest_and_a_room_scoped_device_cannot_read_workspace_issues(client, db, sign_in):
-    jam = _published(client)
-    ws = {"id": jam["workspaceId"], "token": jam["token"]}
-    issue = create(client, ws, machine(ws), source="openagents:pr-reviewer")
-    guest = _guest(client, _token(jam))
-    assert client.get(f"/v1/guest-links/public/{_token(jam)}",
-                      headers={"X-Guest-Session": guest["session"]}).status_code == 200
-    db.add_all([
-        Node(workspace_id=ws["id"], node_key="guest-device", token="scoped-device-token",
-             scope_channel=jam["channel"]["name"], scope_agent="pr-reviewer"),
-        Node(workspace_id=ws["id"], node_key="member-device", token="unscoped-device-token"),
-    ])
-    db.commit()
-    outsider = sign_in(ws, "outsider")
-    # Remove the membership; the bearer is valid and still identifies the same person.
-    user = db.scalar(select(User).where(User.email == "outsider@issue.test"))
-    db.execute(delete(WorkspaceMembership).where(WorkspaceMembership.user_id == user.id))
-    db.commit()
-    for credential in (
-        {},
-        outsider | machine(ws),
-        {"X-Guest-Session": guest["session"]},
-        {"X-Workspace-Token": "scoped-device-token"},
-    ):
-        for route in ("", f"/{issue['number']}", "/boards", "/labels", "/board-version"):
-            assert client.get(url(ws, route) + ("&board=team" if route == "/board-version" else ""), headers=credential).status_code == 403, route
-        assert comment(client, ws, issue["id"], credential, "No issue access").status_code == 403
-    node = {"X-Workspace-Token": "unscoped-device-token"}
-    assert saved(client.get(url(ws, f"/{issue['number']}"), headers=node))["created_by"] == "openagents:pr-reviewer"
-    assert saved(comment(client, ws, issue["id"], node, "Allowed machine", source="openagents:pr-reviewer"))[
-        "author"
-    ] == "openagents:pr-reviewer"
 
 
 class WorkState(NamedTuple):
@@ -139,50 +97,6 @@ DISPATCH_FAILED = (
 )
 
 
-@pytest.mark.parametrize("deleted_after", [
-    WorkState("open", 1, 0, 0, 0),
-    WorkState("open", 1, 1, 1, 0),
-], ids=["comment-commit", "link-commit"])
-@pytest.mark.smoke
-def test_issue_work_rechecks_workspace_access_after_each_commit(
-    client, db, workspace, sign_in, monkeypatch, deleted_after
-):
-    member = sign_in(workspace, "member")
-    issue_id = create(client, workspace, member)["id"]
-    add_agent(client, workspace, issue_id, member)
-    wake = AsyncMock()
-    monkeypatch.setattr(cloud_agent, "invoke_cloud_agents", wake)
-    changes = []
-
-    def delete_workspace(state):
-        if state == deleted_after:
-            response = client.patch(f"/v1/workspaces/{workspace['id']}", headers=machine(workspace),
-                                    json={"status": "deleted"})
-            changes.append(response.status_code)
-
-    content = "@agent-alpha Check the receipt"
-    with committed_work(db, workspace, issue_id, delete_workspace) as states:
-        data = saved(comment(client, workspace, issue_id, member, content))
-
-    db.expire_all()
-    assert changes == [200]
-    assert db.get(Workspace, workspace["id"]).status == "deleted"
-    assert states[-1] == deleted_after
-    assert db.get(IssueComment, data["id"]).content == content
-    assert data["dispatch_error"] == DISPATCH_FAILED
-    assert "channel_name" not in data
-    wake.assert_not_awaited()
-
-
-def reject_issue_work_post(db):
-    with db.get_bind().begin() as connection:
-        connection.execute(text("""
-            CREATE TRIGGER reject_issue_work_post BEFORE INSERT ON events
-            WHEN NEW.type = 'workspace.message.posted' AND NEW.target LIKE 'channel/issue-work-%'
-            BEGIN SELECT RAISE(ABORT, 'issue work post rejected by test'); END
-        """))
-
-
 def make_agent_private(db, ws):
     db.get(WorkspaceMember, (ws["id"], "agent-alpha")).owner_email = "owner@issue.test"
     db.execute(delete(ResourceGrant).where(
@@ -198,10 +112,9 @@ def request_access(client, ws, issue_id, headers):
     return next(p["request_access"] for p in view["participants"] if p["source"] == "openagents:agent-alpha")
 
 
-@pytest.mark.parametrize("reject_kickoff", [False, True])
 @pytest.mark.smoke
 def test_new_work_saves_comment_room_link_kickoff_and_progress_separately(
-    client, db, workspace, sign_in, monkeypatch, reject_kickoff
+    client, db, workspace, sign_in, monkeypatch
 ):
     member = sign_in(workspace, "member")
     issue = create(client, workspace, member, description="Diagnostic context")
@@ -212,14 +125,11 @@ def test_new_work_saves_comment_room_link_kickoff_and_progress_separately(
     published = []
     monkeypatch.setattr(cloud_agent, "invoke_cloud_agents", wake)
     monkeypatch.setattr(cache, "publish_event", lambda channel, payload: published.append((channel, payload)))
-    if not reject_kickoff:
-        other_device = Node(workspace_id=workspace["id"], node_key="other-device", token="other-agent-token")
-        db.add(other_device)
-        db.flush()
-        db.add(WorkspaceMember(workspace_id=workspace["id"], agent_name="agent-beta", node_id=other_device.id))
-        db.commit()
-    if reject_kickoff:
-        reject_issue_work_post(db)
+    other_device = Node(workspace_id=workspace["id"], node_key="other-device", token="other-agent-token")
+    db.add(other_device)
+    db.flush()
+    db.add(WorkspaceMember(workspace_id=workspace["id"], agent_name="agent-beta", node_id=other_device.id))
+    db.commit()
     db.get(Issue, iid).kanban_position = 42
     db.commit()
     with committed_work(db, workspace, iid) as states:
@@ -234,14 +144,6 @@ def test_new_work_saves_comment_room_link_kickoff_and_progress_separately(
     hints = [json.loads(payload) for channel, payload in published
              if channel == agent_stream.wake_channel(workspace["id"])]
     assert not any(channel == f"ws:{workspace['id']}:events" for channel, _ in published)
-    if reject_kickoff:
-        assert hints == []
-        assert states == expected
-        assert data["dispatch_error"] == DISPATCH_FAILED
-        assert "channel_name" not in data
-        assert db.get(Issue, iid).kanban_position == 42
-        wake.assert_not_awaited()
-        return
     assert states[3:] == [WorkState("open", 1, 1, 1, 1), WorkState("in_progress", 1, 1, 1, 1)]
     assert hints == [{"m": ["human:member@issue.test"]}]
     assert data["channel_name"] == linked.name and "dispatch_error" not in data
@@ -280,73 +182,6 @@ def test_new_work_saves_comment_room_link_kickoff_and_progress_separately(
                          WorkState("in_progress", 3, 1, 1, 2)]
     assert wake.await_count == 2
     assert db.get(EventRecord, wake.await_args.args[1]["id"]).payload["content"] == "@agent-alpha Continue here"
-
-
-@pytest.mark.parametrize("failure", ["continue", "create-room"])
-@pytest.mark.smoke
-def test_failed_issue_work_keeps_only_the_new_comment(client, db, workspace, sign_in, monkeypatch, failure):
-    member = sign_in(workspace, "member")
-    iid = create(client, workspace, member)["id"]
-    add_agent(client, workspace, iid, member)
-    if failure == "continue":
-        room = Channel(workspace_id=workspace["id"], name="issue-work-existing", visibility="public")
-        db.add(room)
-        db.flush()
-        db.add(ChannelMember(channel_id=room.id, agent_name="agent-alpha"))
-        db.commit()
-        saved(client.post(url(workspace, f"/{iid}/links"), headers=member, json={"channel_name": room.name}))
-        reject_issue_work_post(db)
-        before = WorkState("open", 0, 1, 1, 0)
-    else:
-        with db.get_bind().begin() as connection:
-            connection.execute(text("""
-                CREATE TRIGGER reject_issue_work_room BEFORE INSERT ON channels
-                WHEN NEW.name LIKE 'issue-work-%'
-                BEGIN SELECT RAISE(ABORT, 'issue work room rejected by test'); END
-            """))
-        before = WorkState("open", 0, 0, 0, 0)
-    wake = AsyncMock()
-    hints = []
-    monkeypatch.setattr(cloud_agent, "invoke_cloud_agents", wake)
-    monkeypatch.setattr(cache, "publish_event", lambda channel, payload: hints.append(channel))
-    events = select(EventRecord.id).where(EventRecord.network_id == workspace["id"])
-    existing_events = set(db.scalars(events))
-    content = "@agent-alpha Please investigate"
-    with committed_work(db, workspace, iid) as states:
-        result = saved(comment(client, workspace, iid, member, content))
-    assert states == [before._replace(comments=1)]
-    assert result["dispatch_error"] == DISPATCH_FAILED and "channel_name" not in result
-    assert db.get(IssueComment, result["id"]).content == content
-    assert set(db.scalars(events)) == existing_events
-    assert agent_stream.wake_channel(workspace["id"]) not in hints
-    wake.assert_not_awaited()
-
-
-def test_machine_human_source_starts_issue_work_without_the_human_request_right(
-    client, db, workspace, sign_in, monkeypatch
-):
-    sign_in(workspace, "owner")
-    asker = sign_in(workspace, "asker")
-    make_agent_private(db, workspace)
-    iid = create(client, workspace, asker)["id"]
-    add_agent(client, workspace, iid, asker)
-    assert request_access(client, workspace, iid, asker) == "no"
-    wake = AsyncMock()
-    monkeypatch.setattr(cloud_agent, "invoke_cloud_agents", wake)
-
-    with committed_work(db, workspace, iid) as states:
-        result = saved(comment(client, workspace, iid, machine(workspace), "@agent-alpha Machine request",
-                               source="human:asker@issue.test"))
-    assert states[:3] == [WorkState("open", 1, 0, 0, 0), WorkState("open", 1, 1, 0, 0),
-                          WorkState("open", 1, 1, 1, 0)]
-    assert states[3:] == [WorkState("open", 1, 1, 1, 2), WorkState("in_progress", 1, 1, 1, 2)]
-    assert result["author"] == "human:asker@issue.test" and "dispatch_error" not in result
-    assert result["channel_name"].startswith("issue-work-")
-    wake.assert_awaited_once()
-    post = db.get(EventRecord, wake.await_args.args[1]["id"])
-    assert post.target == f"channel/{result['channel_name']}"
-    assert "Requested work: @agent-alpha Machine request" in post.payload["content"]
-    assert post.metadata_["target_agents"] == ["__no_response__"]
 
 
 def test_denied_request_keeps_comment_and_approval_is_a_separate_room_effect(
@@ -477,278 +312,3 @@ def test_issue_read_merges_history_by_time_then_id_and_copies_a_result_once(clie
     assert reread["comments"][-1]["reply_channel_name"] == work.name
     listing = saved(client.get(url(workspace), headers=member))
     assert listing["issues"][0]["comment_count"] == 2
-
-
-def test_board_and_issue_writes_keep_the_human_and_machine_rules(client, db, workspace, sign_in):
-    member = sign_in(workspace, "member")
-    peer = sign_in(workspace, "peer")
-    admin = sign_in(workspace, "admin", "admin")
-    trusted = machine(workspace)
-    board_route = url(workspace, "/boards")
-    refused = client.post(board_route, headers=trusted, json={"name": "No machine board"})
-    assert (refused.status_code, refused.json()["detail"]) == (403, "Sign in to create an issue board")
-    board = saved(client.post(board_route, headers=member, json={"name": "  Release  work  "}))
-    board_id = board["id"]
-    assert board["name"] == "Release work" and board["created_by"] == "human:member@issue.test"
-    assert client.post(board_route, headers=member, json={"name": "release WORK"}).status_code == 409
-    assert client.post(board_route, headers=member, json={"name": "Team issues"}).status_code == 409
-    assert client.patch(url(workspace, f"/boards/{board_id}"), headers=peer,
-                        json={"name": "Denied"}).status_code == 403
-    assert client.delete(url(workspace, f"/boards/{board_id}"), headers=trusted).status_code == 403
-    assert saved(client.patch(url(workspace, f"/boards/{board_id}"), headers=admin,
-                              json={"name": "Shipping"})) == {"id": board_id, "name": "Shipping"}
-    first = create(client, workspace, member, "First", board_id=board_id)
-    second = create(client, workspace, member, "Second", board_id=board_id)
-    assert (first["number"], second["number"]) == (1, 2)
-    assert db.get(IssueBoard, board_id).name == "Shipping"
-
-    saved(client.post(url(workspace, f"/{second['id']}/move"), headers=member, json={
-        "board": board_id, "status": "open", "before": first["id"],
-    }))
-    ranked = saved(client.get(url(workspace) + f"&board={board_id}&kanban=true&per_column=true&limit=1",
-                              headers=member))
-    assert [row["id"] for row in ranked["issues"]] == [second["id"]]
-    assert ranked["next_in_column"] == {"open": first["id"]}
-    assert db.get(Issue, second["id"]).kanban_position is not None
-
-    assert saved(client.delete(url(workspace, f"/boards/{board_id}"), headers=admin)) == {
-        "id": board_id, "deleted": True, "moved_issues": 2,
-    }
-    db.expire_all()
-    assert db.get(IssueBoard, board_id) is None
-    for card in (first, second):
-        stored = db.get(Issue, card["id"])
-        assert (stored.number, stored.board_id, stored.kanban_position) == (card["number"], None, None)
-    assert client.delete(url(workspace, f"/{first['id']}"), headers=trusted).status_code == 403
-    assert saved(client.delete(url(workspace, f"/{first['id']}"), headers=member)) == {
-        "id": first["id"], "deleted": True,
-    }
-    db.expire_all()
-    assert db.get(Issue, first["id"]) is None
-
-
-@pytest.mark.parametrize(("content", "source"), [
-    ("Examples use `@agent-alpha` as a handle.", None),
-    ("```text\n@agent-alpha\n```", None),
-    ("> @agent-alpha quoted request", None),
-    ("@agent-alpha-longer investigate", None),
-    ("Email agent-alpha@example.com or help@agent-alpha.test.", None),
-    ("@agent-alpha investigate", "openagents:agent-beta"),
-])
-def test_passive_mentions_save_an_issue_comment_without_starting_work(
-    client, db, workspace, sign_in, content, source
-):
-    member = sign_in(workspace, "member")
-    iid = create(client, workspace, member)["id"]
-    add_agent(client, workspace, iid, member)
-    events = select(EventRecord.id).where(EventRecord.network_id == workspace["id"])
-    existing_events = set(db.scalars(events))
-
-    credential = machine(workspace) if source else member
-    with committed_work(db, workspace, iid) as states:
-        result = saved(comment(client, workspace, iid, credential, content, **({"source": source} if source else {})))
-    assert states == [WorkState("open", 1, 0, 0, 0)]
-    assert "channel_name" not in result and "dispatch_error" not in result
-    stored = db.get(IssueComment, result["id"])
-    assert (stored.author, stored.content) == (source or "human:member@issue.test", content)
-    assert set(db.scalars(events)) == existing_events
-
-
-def test_a_tombstone_blocks_a_tag_for_an_agent_in_a_linked_room(client, db, workspace, sign_in):
-    member = sign_in(workspace, "member")
-    room = workspace["channel"]["name"]
-    iid = create(client, workspace, member, channel_name=room)["id"]
-    assert request_access(client, workspace, iid, member) == "yes"
-    assert saved(client.post(url(workspace, f"/{iid}/participants/remove"), headers=member,
-                             json={"kind": "agent", "id": "agent-alpha"})) == {"removed": True}
-    db.expire_all()
-    assert db.get(Issue, iid).participants == [
-        {"source": "openagents:agent-alpha", "name": "agent-alpha", "removed": True}
-    ]
-    view = saved(client.get(url(workspace, f"/{iid}"), headers=member))
-    assert [thread["channel_name"] for thread in view["threads"]] == [room]
-    assert all(p["source"] != "openagents:agent-alpha" for p in view["participants"])
-    events = select(EventRecord.id).where(EventRecord.network_id == workspace["id"])
-    existing_events = set(db.scalars(events))
-
-    with committed_work(db, workspace, iid) as states:
-        result = saved(comment(client, workspace, iid, member, "@agent-alpha Follow up"))
-    assert states == [WorkState("open", 1, 0, 1, 0)]
-    assert "channel_name" not in result and "dispatch_error" not in result
-    assert db.get(IssueComment, result["id"]).content == "@agent-alpha Follow up"
-    assert set(db.scalars(events)) == existing_events
-
-
-@pytest.mark.parametrize("transport", ["mcp", "run-json", "network"])
-def test_the_six_bot_issue_tools_keep_their_wire_and_persistence(client, db, workspace, sign_in, transport):
-    sign_in(workspace, "member")
-    cfg = _team(db, workspace)
-    reference = bot_issues.run_reference(cfg, "channel/general", f"human:{ASKER}")
-    device = Node(workspace_id=workspace["id"], node_key="issue-device", token="issue-device-token")
-    db.add(device)
-    db.flush()
-    db.get(WorkspaceMember, (workspace["id"], "nok")).node_id = device.id
-    db.commit()
-
-    if transport == "network":
-        network_url = f"/v1/bot-tools/agent?network={workspace['id']}"
-        wrong_agent = {"tool": "workspace_list_boards", "args": {}, "agent_name": "agent-alpha", "channel": "general"}
-        mismatch = client.post(network_url, headers={"X-Workspace-Token": "issue-device-token"}, json=wrong_agent)
-        assert (mismatch.status_code, mismatch.json()["detail"]) == (403, "This computer does not run that agent")
-        # A shared credential does not require the submitted agent to belong to a particular device.
-        assert saved(client.post(network_url, headers=machine(workspace), json=wrong_agent))["ok"] is True
-
-    def call(name, args, credential=True):
-        if transport == "mcp":
-            response = client.post("/v1/mcp/bot", headers={"Authorization": f"Bearer {reference}"} if credential else {},
-                                   json={"jsonrpc": "2.0", "id": 7, "method": "tools/call",
-                                         "params": {"name": name, "arguments": args}})
-            assert response.status_code == 200, response.text
-            wire = response.json()
-            assert wire["jsonrpc"] == "2.0" and wire["id"] == 7
-            result = wire["result"]
-            return not result["isError"], result["content"][0]["text"]
-        if transport == "run-json":
-            response = client.post("/v1/bot-tools", json={"tool": name, "args": args,
-                                                          "reference": reference if credential else "invalid"})
-        else:
-            response = client.post(f"/v1/bot-tools/agent?network={workspace['id']}",
-                                   headers={"X-Workspace-Token": "issue-device-token"} if credential else {},
-                                   json={"tool": name, "args": args, "agent_name": "nok",
-                                         "requester": ASKER, "channel": "general"})
-            if not credential:
-                assert response.status_code == 403
-                return False, response.json()["detail"]
-        data = saved(response)
-        return data["ok"], data["text"]
-
-    assert call("workspace_create_issue", {"title": "Refused"}, credential=False)[0] is False
-    ok, opened = call("workspace_create_issue", {"title": "Review stock", "description": "All warehouses",
-                                                 "board": "Shipping", "create_board": True, "assignee": "asker"})
-    assert ok and 'Opened issue #1 "Review stock" on the new board "Shipping"' in opened
-    ok, boards = call("workspace_list_boards", {})
-    assert ok and "Team issues" in boards and "Shipping" in boards
-    if transport == "network":
-        assert boards == "Boards: Team issues; Shipping"
-    else:
-        assert "Team issues (id team)" in boards and "Shipping (id " in boards
-
-    ok, moved = call("workspace_update_issue", {"number": 1, "status": "verifying"})
-    assert ok and "open → verifying" in moved
-    ok, listed = call("workspace_list_issues", {"board": "shipping", "assignee": "asker"})
-    assert ok and "#1 Review stock | verifying | Shipping" in listed
-    assert call("workspace_comment_issue", {"number": 1, "text": "Stock checked. @nok"})[0] is True
-    ok, read = call("workspace_read_issue", {"number": 1})
-    assert ok and read.startswith("#1 Review stock | verifying | Shipping")
-    assert "All warehouses" in read and "Stock checked. @nok" in read
-    assert "open → verifying" not in read
-    assert call("workspace_read_issue", {"number": 2})[0] is False
-
-    db.expire_all()
-    issue = db.scalar(select(Issue).where(Issue.workspace_id == workspace["id"]))
-    assert (issue.number, issue.created_by, issue.assignee, issue.status) == (
-        1, "openagents:nok", f"human:{ASKER}", "verifying",
-    )
-    note = db.scalar(select(IssueComment).where(IssueComment.issue_id == issue.id, IssueComment.kind == "comment"))
-    assert (note.author, note.content) == ("openagents:nok", "Stock checked. @nok")
-    assert f"id {note.id}" in read
-    assert db.scalar(select(Channel.name).join(IssueThread).where(IssueThread.issue_id == issue.id)) == "general"
-    assert db.scalars(select(Channel).where(Channel.name.startswith("issue-work-"))).all() == []
-    assert db.scalar(select(NotificationRecord.title).where(
-        NotificationRecord.recipient_email == ASKER, NotificationRecord.channel_name == f"issue:{issue.id}"
-    )) == "นก commented on Review stock"
-
-
-@pytest.mark.parametrize("transport", ["network", "run-json", "mcp"])
-def test_bot_issue_create_links_the_transport_room_but_always_says_it_linked(
-    client, db, workspace, sign_in, transport
-):
-    sign_in(workspace, "member")
-    cfg = _team(db, workspace)
-    private = Channel(workspace_id=workspace["id"], name="owner-only", visibility="private",
-                      owner_email="member@issue.test")
-    db.add(private)
-    db.commit()
-    assert db.get(ChannelMember, (private.id, cfg.agent_name)) is None
-
-    def create_in_context(context):
-        name = "workspace_create_issue"
-        args = {"title": "Compare counts", "room": private.name, "channel": private.name, "channel_name": private.name}
-        if transport == "network":
-            response = client.post(f"/v1/bot-tools/agent?network={workspace['id']}", headers=machine(workspace),
-                                   json={"tool": name, "args": args, "agent_name": cfg.agent_name, "channel": context})
-            result = saved(response)
-        else:
-            ref = bot_issues.run_reference(cfg, context, f"human:{ASKER}")
-            if transport == "run-json":
-                result = saved(client.post("/v1/bot-tools", json={"tool": name, "args": args, "reference": ref}))
-            else:
-                response = client.post("/v1/mcp/bot", headers={"Authorization": f"Bearer {ref}"},
-                                       json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                                             "params": {"name": name, "arguments": args}})
-                assert response.status_code == 200, response.text
-                mcp = response.json()["result"]
-                result = {"ok": not mcp["isError"], "text": mcp["content"][0]["text"]}
-        assert result["ok"] is True
-        return result["text"]
-
-    if transport == "network":
-        opened = create_in_context(private.name)
-        unlinked = create_in_context("unknown-room")
-        expected = private.name
-    else:
-        opened = create_in_context("channel/general")
-        unlinked = create_in_context(f"human:{ASKER}")
-        expected = "general"
-
-    for number, receipt in enumerate((opened, unlinked), 1):
-        assert receipt == (
-            f'Opened issue #{number} "Compare counts" on "Team issues", linked to this thread. '
-            f"Say #{number} in your reply."
-        )
-    db.expire_all()
-    links = db.execute(select(Issue.number, Channel.name).join(IssueThread, IssueThread.issue_id == Issue.id)
-                       .join(Channel, Channel.id == IssueThread.channel_id)
-                       .where(Issue.workspace_id == workspace["id"])).all()
-    assert links == [(1, expected)]
-    assert db.get(ChannelMember, (private.id, cfg.agent_name)) is None
-
-
-def test_an_asker_who_neither_opened_nor_holds_the_issue_cannot_take_it(
-    client, db, workspace, sign_in
-):
-    sign_in(workspace, "member")
-    cfg = _team(db, workspace)
-    issue = Issue(workspace_id=workspace["id"], number=1, title="Check stock",
-                  created_by="human:creator@issue.test", assignee="human:current@issue.test")
-    db.add(issue)
-    db.commit()
-
-    reference = bot_issues.run_reference(cfg, "channel/general", f"human:{ASKER}")
-    result = saved(client.post("/v1/bot-tools", json={
-        "reference": reference, "tool": "workspace_update_issue", "args": {"number": 1, "assignee": "asker"},
-    }))
-    assert result == {
-        "ok": False, "text": "Only whoever opened #1 or has it now may give it to someone else.",
-    }
-    db.refresh(issue)
-    assert issue.assignee == "human:current@issue.test"
-    assert db.scalars(select(IssueComment).where(IssueComment.issue_id == issue.id)).all() == []
-    assert db.scalars(select(NotificationRecord).where(NotificationRecord.channel_name == f"issue:{issue.id}")).all() == []
-
-
-def test_the_person_who_opened_an_issue_can_ask_the_bot_to_assign_it_to_them(
-    client, db, workspace, sign_in
-):
-    sign_in(workspace, "member")
-    cfg = _team(db, workspace)
-    issue = Issue(workspace_id=workspace["id"], number=1, title="Check stock", created_by=f"human:{ASKER}")
-    db.add(issue)
-    db.commit()
-    reference = bot_issues.run_reference(cfg, "channel/general", f"human:{ASKER}")
-    result = saved(client.post("/v1/bot-tools", json={
-        "reference": reference, "tool": "workspace_update_issue", "args": {"number": 1, "assignee": "asker"},
-    }))
-    assert result["ok"] is True and "given to" in result["text"]
-    db.refresh(issue)
-    assert issue.assignee == f"human:{ASKER}"

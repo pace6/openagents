@@ -162,7 +162,7 @@ def test_issue_count_applies_all_filters_before_paging(records):
 
 def test_issue_create_enforces_workspace_number_and_allows_equal_titles(records):
     """Issues.create flushes the new issue under the Workspace's unique number constraint."""
-    author = IssueAuthor("human:owner@example.test", "Owner")
+    author = IssueAuthor("openagents:nok", "นก")
     draft = IssueDraft("Same title", assignee="human:ben@example.test")
     with open_read_scope(records.db, records.workspace.id):
         adapter = PostgresIssues()
@@ -176,8 +176,9 @@ def test_issue_create_enforces_workspace_number_and_allows_equal_titles(records)
     assert foreign.workspace_id == records.other.id and foreign.id != first.id
     records.db.commit()
     with Session(records.db.get_bind()) as reader:
-        assert (reader.get(Issue, first.id).assignee, reader.get(Issue, first.id).assignee_name) == (
-            "human:ben@example.test", "Ben",
+        created = reader.get(Issue, first.id)
+        assert (created.created_by, created.assignee, created.assignee_name) == (
+            "openagents:nok", "human:ben@example.test", "Ben",
         )
 
 

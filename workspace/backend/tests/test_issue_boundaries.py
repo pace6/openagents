@@ -6,16 +6,17 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from sqlalchemy import delete, select
 
 from app.boundary import issues as boundary
-from app.business.issue_discussion import CommentReceipt, FileView, ParticipantFact
+from app.business.issue_discussion import WORK_FAILED, CommentReceipt, FileView, ParticipantFact
 from app.business.issues import (
     IssueAttachmentReader, IssueAuthor, IssueFileFact, IssueKnowledgeFact, IssueLaneQuery, IssueListQuery,
     IssueOperations, TEAM_BOARD,
 )
-from app.models import CloudAgentConfig, Node, Workspace, WorkspaceMember
+from app.models import CloudAgentConfig, Node, User, Workspace, WorkspaceMember, WorkspaceMembership
 from app.services import bot_issues
-from tests.characterization_helpers import saved, sign_in  # noqa: F401
+from tests.characterization_helpers import join_share_guest, machine, published_share, saved, share_token, sign_in  # noqa: F401
 from tests.fakes.issues import (
     Board, Card, File, MemoryAttachments, MemoryBoards, MemoryBridges, MemoryIssues, MemoryRooms, MemorySignals,
     MemoryWork, issue_service, room,
@@ -182,6 +183,41 @@ def test_issue_list_denies_missing_credentials_and_allows_viewer_reads(issue_htt
     assert (sign_in.status_code, sign_in.json()["detail"]) == (401, "Sign in to view issues assigned to you")
 
 
+def test_workspace_issue_routes_refuse_jam_guests_and_room_scoped_devices(issue_http, client, db, sign_in):
+    """Room credentials stay scoped while a workspace device can read and comment."""
+    jam = published_share(client)
+    workspace = {"id": jam["workspaceId"], "token": jam["token"]}
+    params = {"network": workspace["id"]}
+    source = "openagents:pr-reviewer"
+    issue = saved(client.post("/v1/issues", params=params, headers=machine(workspace),
+                              json={"source": source, "title": "Inspect checkout"}))
+    token = share_token(jam)
+    guest = join_share_guest(client, token)
+    guest_headers = {"X-Guest-Session": guest["session"]}
+    assert client.get(f"/v1/guest-links/public/{token}", headers=guest_headers).status_code == 200
+    db.add_all([
+        Node(workspace_id=workspace["id"], node_key="guest-device", token="scoped-device-token",
+             scope_channel=jam["channel"]["name"], scope_agent="pr-reviewer"),
+        Node(workspace_id=workspace["id"], node_key="member-device", token="unscoped-device-token"),
+    ])
+    outsider = sign_in(workspace, "outsider")
+    user = db.scalar(select(User).where(User.email == "outsider@issue.test"))
+    db.execute(delete(WorkspaceMembership).where(WorkspaceMembership.user_id == user.id))
+    db.commit()
+
+    numbered = f"/v1/issues/{issue['number']}"
+    comments = f"/v1/issues/{issue['id']}/comments"
+    for headers in ({}, outsider | machine(workspace), guest_headers, {"X-Workspace-Token": "scoped-device-token"}):
+        for route in ("/v1/issues", numbered, "/v1/issues/boards", "/v1/issues/labels", "/v1/issues/board-version"):
+            assert client.get(route, params={**params, "board": "team"}, headers=headers).status_code == 403, route
+        assert client.post(comments, params=params, headers=headers, json={"content": "No issue access"}).status_code == 403
+
+    headers = {"X-Workspace-Token": "unscoped-device-token"}
+    assert saved(client.get(numbered, params=params, headers=headers))["created_by"] == source
+    assert saved(client.post(comments, params=params, headers=headers,
+                             json={"content": "Allowed machine", "source": source}))["author"] == source
+
+
 def test_issue_board_list_version_and_labels_wire(issue_http, sign_in):
     card, board, records = issue_http.issue, issue_http.board, issue_http.issues
     records.issues.clear()
@@ -335,8 +371,9 @@ def test_create_rename_delete_board_wire(issue_http):
         "id": board_id, "name": "Archive",
     }
     issue_http.issue.board_id = board_id
+    issue_http.issues.issues["second"] = Card("second", 2, board_id, title="Second")
     assert saved(issue_http.request("DELETE", f"/boards/{board_id}")) == {
-        "id": board_id, "deleted": True, "moved_issues": 1,
+        "id": board_id, "deleted": True, "moved_issues": 2,
     }
     assert issue_http.issue.board_id is None
 
@@ -520,6 +557,18 @@ def test_issue_work_comment_returns_the_linked_room(issue_http):
                                       body={"content": "@agent-alpha Investigate", "source": "human:alice"})
 
     assert saved(response)["channel_name"] == "issue-work-existing"
+
+
+def test_issue_comment_returns_the_saved_receipt_with_dispatch_error(issue_http):
+    """A saved comment with a failed dispatch keeps its successful response and warning."""
+    content = "@agent-alpha Please investigate"
+    receipt = CommentReceipt({"id": "comment", "content": content}, dispatch_error=WORK_FAILED)
+    with patch.object(issue_http.discussion, "comment", return_value=receipt):
+        response = issue_http.request("POST", "/card/comments", body={"content": content})
+
+    data = saved(response)
+    assert data["content"] == content and data["dispatch_error"] == WORK_FAILED
+    assert "channel_name" not in data
 
 
 def test_machine_issue_writes_keep_the_supplied_author_name(issue_http):
@@ -741,3 +790,52 @@ def test_bot_can_update_a_human_issue_without_a_requester(issue_http, bot_tool, 
         ok, response = bot_tool(transport, "workspace_update_issue", {"number": 1, **changes}, has_requester=False)
         assert ok, response
         assert getattr(issue_http.issue, field) == expected
+
+
+@pytest.mark.parametrize("owns_issue", [False, True], ids=["outsider", "creator"])
+def test_issue_bot_assignment_receipt(issue_http, bot_tool, owns_issue):
+    """The run-reference entry returns the original bot assignment refusal or success."""
+    card = issue_http.issue
+    card.title = "Check stock"
+    card.created_by = "human:author@issue.test" if owns_issue else "human:creator@issue.test"
+    card.assignee = None if owns_issue else "human:current@issue.test"
+
+    result = bot_tool("run-json", "workspace_update_issue", {"number": 1, "assignee": "asker"}, raw=True)
+
+    if owns_issue:
+        assert result["ok"] is True and "given to" in result["text"]
+    else:
+        assert result == {"ok": False, "text": "Only whoever opened #1 or has it now may give it to someone else."}
+
+
+def test_issue_board_tool_refuses_a_node_for_a_different_agent(issue_http, bot_tool, client):
+    """A device cannot use the board tool as an agent registered elsewhere."""
+    body = {"tool": "workspace_list_boards", "args": {}, "agent_name": "other", "channel": "general"}
+    route = "/v1/bot-tools/agent"
+    params = {"network": issue_http.network}
+
+    denied = client.post(route, params=params, headers={"X-Workspace-Token": "issue-device-token"}, json=body)
+    assert (denied.status_code, denied.json()["detail"]) == (403, "This computer does not run that agent")
+    allowed = client.post(route, params=params, headers=issue_http.machine, json=body)
+    assert saved(allowed)["ok"] is True
+
+
+@pytest.mark.parametrize("transport", ["network", "run-json", "mcp"])
+def test_bot_issue_creation_uses_the_transport_room_in_its_receipt(issue_http, bot_tool, transport):
+    """Create takes its linked room from the call context and keeps the issued receipt."""
+    issue_http.issues.issues.clear()
+    if transport == "network":
+        linked, absent, expected = "owner-only", "unknown-room", "owner-only"
+    else:
+        linked, absent, expected = "channel/general", "human:author@issue.test", "general"
+    args = {"title": "Compare counts", "room": "owner-only", "channel": "owner-only", "channel_name": "owner-only"}
+    for number, context in enumerate((linked, absent), 1):
+        ok, receipt = bot_tool(transport, "workspace_create_issue", args, context=context, shared=True)
+        assert ok and receipt == (
+            f'Opened issue #{number} "Compare counts" on "Team issues", linked to this thread. '
+            f"Say #{number} in your reply."
+        )
+
+    first, second = issue_http.issues.issues.values()
+    assert [room.name for room in issue_http.issues.linked_rooms(first)] == [expected]
+    assert issue_http.issues.linked_rooms(second) == []
