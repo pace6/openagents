@@ -144,3 +144,9 @@ def test_a_page_a_person_opens_leaves_agents_tabs_alone(client, workspace, peopl
                     json={'network': workspace['id'], 'url': URL, 'source': 'openagents:agent-alpha'})
     assert r.status_code == 200, r.text
     manager.close_tab.assert_not_called()
+
+
+@pytest.mark.parametrize('url', ['http://example.com/', 'javascript:alert(1)', 'ftp://x.test/', 'https://user:pw@x.test/',
+                                 'https://', 'https://x.test/a b', 'data:text/html,hi', 'https://x.test:99999/'])
+def test_unsafe_addresses_rejected(client, workspace, people, url):
+    assert create(client, workspace, url=url, visibility='private').status_code == 400

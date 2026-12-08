@@ -9,7 +9,7 @@ from sqlalchemy import select
 
 from app.models import Channel, ChannelHumanMember, ChannelMember, EventRecord, FileRecord
 from app.services import message_attachments
-from tests.test_bot_files import _said, _setup_files
+from tests.test_bot_files import SOMEONE, _file, _said, _setup_files
 from tests.test_grokbot import (  # noqa: F401  (the autouse fixtures apply here too)
     OWNER, _call, _mcp, quiet_side_effects, session_secret,
 )
@@ -140,3 +140,16 @@ def test_the_grok_server_lists_files_on_its_post_reply(client, workspace, db, mo
     _, _, key = _setup_files(client, workspace, db, monkeypatch)
     tools = _mcp(client, key, "tools/list").json()["result"]["tools"]
     assert "files" in next(t for t in tools if t["name"] == "workspace_post_reply")["inputSchema"]["properties"]
+
+
+def test_a_file_seen_by_fewer_people_than_the_room_is_refused(client, workspace, db, monkeypatch):
+    ids, ref, key = _setup_files(client, workspace, db, monkeypatch)
+    _room(db, workspace)
+    # The web attaches only a file it puts into the room then, so it never shows a room a narrower file.
+    public = _call(client, key, "workspace_post_reply", {"reference": ref, "text": "Bands.", "files": [ids["salary"]]})
+    assert public["isError"] is True and "salary.md is not public" in _said(public)
+    _room(db, workspace, name="team", visibility="private", people=(OWNER, "teammate@pace6.tech"))
+    private = _call(client, key, "workspace_post_message",
+                    {"bot": "grok", "room": "team", "text": "Bands.", "files": [ids["salary"]]})
+    assert private["isError"] is True and "1 of its people could not open it" in _said(private)
+    assert _posts(db) == [] and _posts(db, "channel/team") == []

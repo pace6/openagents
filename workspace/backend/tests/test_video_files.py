@@ -9,7 +9,7 @@ import pytest
 from app import storage
 from app.models import FileRecord
 from app.storage import FallbackFileStore, LocalFileStore, S3FileStore
-from tests.files_helpers import visible_file_record as _add
+from tests.test_file_rights import _add
 from tests.test_shared_in_chat import _get, _say
 from tests.test_visibility import _bearer, _create_thread, people, no_push  # noqa: F401
 
@@ -217,3 +217,33 @@ def test_same_size_edit_after_rename_replaces_cached_poster(client, workspace, p
     fresh = still()
     assert fresh and fresh != original and still() == fresh
     assert decode.call_count == 2
+
+
+def test_stream_full_and_invalid_then_check_access_first(client, clip, monkeypatch):
+    fid, data, store = clip
+    path = f"/v1/files/{fid}"
+    for headers in ({}, {"Range": "bytes=0-1", "If-Range": '"stale"'},
+                    {"Range": "bytes=8-2"}, {"Range": "bytes=abc"}, {"Range": "bytes= 0-1"}):
+        response = client.get(path, headers={**_bearer("mia"), **headers})
+        assert response.status_code == 200 and response.content == data
+    monkeypatch.setattr(store, "open_stream", lambda *a: pytest.fail("storage touched"))
+    for value in ("bytes=9999999-", "bytes=-0"):
+        response = client.get(path, headers={**_bearer("mia"), "Range": value})
+        assert response.status_code == 416 and response.headers["content-range"] == f"bytes */{len(data)}"
+    for headers in ({}, _bearer("vic")):
+        response = client.get(path, headers={**headers, "Range": "bytes=9999999-"})
+        assert response.status_code in (401, 403) and "content-range" not in response.headers
+
+
+def test_full_text_uses_gzip_but_ranges_and_video_do_not(client, clip, db, monkeypatch):
+    fid, data, store = clip
+    path = f"/v1/files/{fid}"
+    headers = {**_bearer("mia"), "Accept-Encoding": "gzip"}
+    assert "content-encoding" not in client.get(path, headers=headers).headers
+    row = db.get(FileRecord, fid)
+    row.filename, row.content_type = "report.md", "text/markdown"
+    db.commit()
+    monkeypatch.setattr(store, "read", lambda key: data)
+    assert client.get(path, headers=headers).headers["content-encoding"] == "gzip"
+    partial = client.get(path, headers={**headers, "Range": "bytes=0-2047"})
+    assert partial.status_code == 206 and "content-encoding" not in partial.headers

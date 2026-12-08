@@ -336,3 +336,46 @@ def test_a_visibility_change_records_no_event_and_keeps_the_public_link(client, 
 # ---------------------------------------------------------------------------
 # Reads
 # ---------------------------------------------------------------------------
+
+
+def test_a_viewer_changes_what_it_may_act_on_except_by_moving_it(client, db, workspace, store, sign_in):
+    vera = sign_in(workspace, "vera", "viewer") | machine(workspace)
+    ws = workspace["id"]
+    mine = saved(upload(client, workspace, vera, name="draft.md"))
+    assert row(db, mine["id"]).owner == "human:vera@issue.test"
+    assert saved(client.post("/v1/files/folders", headers=vera, json={"network": ws, "path": "Plans"}))
+    batch = saved(client.post("/v1/files/upload", headers=vera, data={"network": ws, "path": "Plans"},
+                              files=[("files", ("a.md", b"a", "text/markdown"))]))
+    assert batch["uploaded_count"] == 1
+    edited = client.put(f"/v1/files/{mine['id']}/content", headers=vera, json={"network": ws, "content": "v2"})
+    assert edited.status_code == 200, edited.text
+    assert client.patch(f"/v1/files/{mine['id']}", headers=vera,
+                        json={"network": ws, "visibility": "public"}).status_code == 200
+    moved = client.post(f"/v1/files/{mine['id']}/move", headers=vera, json={"network": ws, "path": "Plans/draft.md"})
+    assert (moved.status_code, moved.json()["message"]) == (403, "Only workspace members can move files")
+    assert client.patch("/v1/files/folders", headers=vera,
+                        json={"network": ws, "path": "Plans", "new_path": "Later"}).status_code == 200
+    trashed = saved(client.post("/v1/files/trash", headers=vera, json={"network": ws, "file_ids": [mine["id"]]}))
+    entry = trashed["entries"][0]["trash_id"]
+    assert saved(client.post("/v1/files/trash/restore", headers=vera, json={"network": ws, "trash_ids": [entry]}))
+    again = saved(client.post("/v1/files/trash", headers=vera, json={"network": ws, "file_ids": [mine["id"]]}))
+    purged = saved(client.post("/v1/files/trash/purge", headers=vera,
+                               json={"network": ws, "trash_ids": [again["entries"][0]["trash_id"]]}))
+    assert purged["purged_count"] == 1 and row(db, mine["id"]) is None
+
+
+def test_a_reader_lists_and_downloads_its_trashed_files_but_not_their_info(client, db, workspace, store, sign_in):
+    mia = sign_in(workspace, "mia") | machine(workspace)
+    ben = sign_in(workspace, "ben") | machine(workspace)
+    ws = workspace["id"]
+    made = saved(upload(client, workspace, mia, data=b"secret"))
+    saved(client.post("/v1/files/trash", headers=mia, json={"network": ws, "file_ids": [made["id"]]}))
+    listed = saved(client.get(f"/v1/files?network={ws}&status=deleted", headers=mia))
+    assert [(f["id"], f["status"]) for f in listed["files"]] == [(made["id"], "deleted")]
+    assert listed["storage"] == {"used_bytes": 6, "active_bytes": 0, "trash_bytes": 6, "limit_bytes": None}
+    assert saved(client.get(f"/v1/files?network={ws}&status=deleted", headers=ben))["files"] == []
+    download = client.get(f"/v1/files/{made['id']}", headers=mia)
+    assert (download.status_code, download.content) == (200, b"secret")
+    assert client.get(f"/v1/files/{made['id']}", headers=ben).status_code == 403
+    assert client.get(f"/v1/files/{made['id']}/info", headers=mia).status_code == 404
+    assert client.get(f"/v1/files/{made['id']}/poster", headers=mia).status_code == 404

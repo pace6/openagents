@@ -101,3 +101,15 @@ def test_overlapping_edits_keep_winner_and_discard_losing_object(client, workspa
         assert losing.result(timeout=5).status_code == 409
     assert db.get(FileRecord, file_id).storage_key == staged[b"fast"]
     assert store.read(staged[b"fast"]) == b"fast" and not store.exists(staged[b"slow"])
+
+
+def test_refuses_a_stale_save(client, workspace):
+    original = b"v1\n"
+    file_id = _upload(client, workspace, "doc.md", original, "text/markdown")
+    assert _put(client, workspace, file_id, content="v2\n", base_sha256=_sha(original)).status_code == 200
+
+    stale = _put(client, workspace, file_id, content="v2 from someone else\n", base_sha256=_sha(original))
+    assert stale.status_code == 409
+
+    download = client.get(f"/v1/files/{file_id}", headers=_headers(workspace))
+    assert download.content == b"v2\n"
