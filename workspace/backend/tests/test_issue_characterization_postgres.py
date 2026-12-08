@@ -6,7 +6,7 @@ from threading import Event
 
 import pytest
 from sqlalchemy import select, text
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.boundary.issues import issue_discussions
@@ -17,6 +17,7 @@ from app.infrastructure.postgres.issues import PostgresIssues
 from app.models import Channel, EventRecord, Issue, IssueBoard, IssueComment, IssueThread, Workspace
 from tests.characterization_helpers import saved, sign_in  # noqa: F401
 from tests.postgres_helpers import pg  # noqa: F401
+from tests.test_issue_characterization import comment, create, url
 
 
 def wait_for_request_locks(engine, table, count, *requests):
@@ -182,3 +183,33 @@ def test_two_result_copies_serialize_on_the_issue_and_share_a_receipt(db, pg):
     (row,) = db.scalars(select(IssueComment).where(IssueComment.issue_id == "issue")).all()
     assert (row.id, row.kind, row.source_event_id) == (first["id"], "result", "source-room-message")
     assert db.get(Issue, "issue").status == "open"
+
+
+def test_two_http_result_copies_serialize_on_the_issue_and_share_a_receipt(client, db, pg, workspace, sign_in):
+    """The second request finds the stored copy under the row lock, before attempting an insert."""
+    author = sign_in(workspace, "author")
+    issue = create(client, workspace, author)
+    room = Channel(workspace_id=workspace["id"], name="historical-work", visibility="public")
+    db.add(room)
+    db.add(EventRecord(id="source-room-message", network_id=workspace["id"], target="channel/historical-work",
+                       source="openagents:agent-alpha", type="workspace.message.posted", timestamp=100,
+                       payload={"content": "Results from work", "message_type": "chat"}))
+    db.commit()
+    saved(client.post(url(workspace, f"/{issue['id']}/links"), headers=author, json={"channel_name": room.name}))
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        with pg.begin() as blocker:
+            blocker.execute(select(Issue.id).where(Issue.id == issue["id"]).with_for_update())
+            requests = [
+                workers.submit(comment, client, workspace, identifier, author, "", source_event_id="source-room-message")
+                for identifier in (issue["number"], issue["id"])
+            ]
+            wait_for_request_locks(pg, "issues", 2, *requests)
+            assert db.scalars(select(IssueComment.id).where(IssueComment.issue_id == issue["id"])).all() == []
+        first, second = [saved(request.result(timeout=10)) for request in requests]
+    assert first == second
+    (row,) = db.scalars(select(IssueComment).where(IssueComment.issue_id == issue["id"])).all()
+    assert (row.id, row.kind, row.source_event_id) == (first["id"], "result", "source-room-message")
+    with pytest.raises(IntegrityError), db.begin_nested():
+        db.add(IssueComment(issue_id=issue["id"], kind="result", author="openagents:agent-alpha",
+                            source_event_id="source-room-message", content="Duplicate"))
+        db.flush()
