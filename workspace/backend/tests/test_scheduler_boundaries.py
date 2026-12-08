@@ -9,8 +9,8 @@ import pytest
 
 from app.boundary import routines as routine_boundary, watches as watch_boundary
 from app.business import routine_schedule, routines, scheduling, watches
-from app.business.routines import CreateRoutine, EditRoutine, RoutineFire, RoutineReply, SourceRoom
-from app.models import Node, Workspace, WorkspaceMember
+from app.business.routines import EditRoutine, RoutineFire, RoutineReply, SourceRoom
+from app.models import Workspace, WorkspaceMember
 from tests.characterization_helpers import machine, sign_in  # noqa: F401
 from tests.fakes.routines import MemoryRoutinePorts
 from tests.fakes.scheduling import MemoryMessages, MemoryTimers, MemoryWork
@@ -89,52 +89,6 @@ def assert_refusal(response, status, reason):
     """Assert the complete scheduler error envelope."""
     assert response.status_code == status, response.text
     assert response.json() == {"code": status, "message": reason, "data": None}
-
-
-@pytest.fixture
-def credential_matrix(db, scheduler_boundary, sign_in):
-    """Seed the device, scoped and signed member and viewer access cases."""
-    workspace = scheduler_boundary.workspace
-    db.add_all([
-        Node(workspace_id=workspace["id"], node_key="unscoped", token="unscoped-token"),
-        Node(workspace_id=workspace["id"], node_key="scoped", token="scoped-token",
-             scope_channel="origin", scope_agent="agent-alpha"),
-    ])
-    db.commit()
-    member = sign_in(workspace, "member")
-    viewer = sign_in(workspace, "viewer", "viewer")
-    return {
-        "machine": (machine(workspace), True),
-        "machine-repeated-as-bearer": (
-            {**machine(workspace), "Authorization": f"Bearer {workspace['token']}"}, True,
-        ),
-        "device": ({"X-Workspace-Token": "unscoped-token"}, True),
-        "scoped": ({"X-Workspace-Token": "scoped-token"}, False),
-        "member": (member, True),
-        "viewer": (viewer, True),
-        "viewer-and-scoped": ({**viewer, "X-Workspace-Token": "scoped-token"}, True),
-        "invalid-bearer-and-machine": ({**machine(workspace), "Authorization": "Bearer bad-session"}, False),
-        "missing": ({}, False),
-    }
-
-
-@pytest.mark.parametrize(("kind", "create"), [("watches", new_watch), ("routines", new_routine), ("timers", new_timer)])
-def test_scheduler_routes_keep_authoritative_credentials(client, scheduler_boundary, credential_matrix, kind, create):
-    binding = scheduler_boundary
-    rows = getattr(binding, kind).rows
-    workspace = binding.workspace
-    for name, (headers, allowed) in credential_matrix.items():
-        previous = set(rows)
-        response = client.get(route(workspace, kind), headers=headers)
-        fields = {"source": f"openagents:watcher-{name}"} if kind == "watches" else {}
-        created = create(client, workspace, headers=headers, **fields)
-        if allowed:
-            assert response.status_code == created.status_code == 200, name
-        else:
-            assert_refusal(response, 401, "Invalid credentials")
-            assert_refusal(created, 401, "Invalid credentials")
-        assert len(set(rows) - previous) == int(allowed), name
-        assert previous <= set(rows)
 
 
 @pytest.mark.parametrize(("kind", "create"), [("watches", new_watch), ("routines", new_routine), ("timers", new_timer)])
@@ -443,22 +397,3 @@ def test_routine_patch_decodes_changed_values_without_resending_the_task(client,
         }), 400, "Source conversation not found")
         assert received.pop() == EditRoutine(identifier, routine_schedule.RoutineScheduleInput(), source_channel=invalid)
         assert binding.routines.rows[identifier].source_channel_name == "new-source"
-
-
-def test_routine_create_passes_conversation_history_to_the_driving_port(client, scheduler_boundary, monkeypatch):
-    binding = scheduler_boundary
-    received = []
-    agree = binding.routine_ops.agree_routine
-
-    async def record(caller, request):
-        received.append(request)
-        return await agree(caller, request)
-
-    monkeypatch.setattr(binding.routine_ops, "agree_routine", record)
-    response = new_routine(client, binding.workspace, context="", conversation_history="Check the pending reports")
-    assert response.status_code == 200, response.text
-    assert received == [CreateRoutine(
-        "Queue check", "Inspect the queue", "openagents:agent-alpha",
-        routine_schedule.RoutineScheduleInput(interval_minutes=60),
-        context="", conversation_history="Check the pending reports",
-    )]

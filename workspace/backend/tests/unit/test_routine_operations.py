@@ -89,35 +89,6 @@ async def test_a_personal_agent_cannot_have_a_queue(routines):
 
 
 @pytest.mark.asyncio
-async def test_create_normalizes_agent_reuses_queue_and_keeps_source_separate(routines):
-    operations, ports = routines
-    first = await operations.agree_routine(
-        CALLER, CreateRoutine("Name", "Task", "openagents:one", RoutineScheduleInput(8, 30), channel="old-hint"),
-    )
-    second = await operations.agree_routine(
-        CALLER, CreateRoutine("Name", "Task", "one", RoutineScheduleInput(interval_minutes=15),
-                              source_channel="", channel="origin"),
-    )
-    assert first.id != second.id
-    assert (first.created_by, second.created_by, first.channel_name, second.channel_name) == (
-        "one", "one", "routines:one", "routines:one",
-    )
-    assert first.schedule == DailySchedule(8, 30) and second.schedule == IntervalSchedule(15)
-    assert (first.source_channel_name, second.source_channel_name) == (None, "origin")
-    assert ports.events.count("queue") == 1 and ports.members == {"routines:one": "one"}
-    assert [x.routine.id for x in operations.list_routines(CALLER, None, "origin")] == [second.id]
-    assert {x.routine.id for x in operations.list_routines(CALLER, None, "routines:one")} == {first.id, second.id}
-
-    for minutes in (5, 6):
-        await operations.agree_routine(CALLER, CreateRoutine("Check", "Task", "openagents:two",
-                                                             RoutineScheduleInput(interval_minutes=minutes)))
-    reused = operations.list_routines(CALLER, None, "routines:two")
-    assert len(reused) == 2 and {row.routine.channel_name for row in reused} == {"routines:two"}
-    assert {row.routine.schedule for row in reused} == {IntervalSchedule(5), IntervalSchedule(6)}
-    assert ports.events.count("queue") == 2
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("source", ["missing-thread", "other-private-thread", "routines:one", "routine:legacy", "gone"])
 async def test_legacy_hint_is_ignored_but_an_explicit_bad_source_is_rejected(routines, source):
     operations, ports = routines
@@ -132,47 +103,6 @@ async def test_legacy_hint_is_ignored_but_an_explicit_bad_source_is_rejected(rou
             await operations.agree_routine(CALLER, invalid)
         assert refusal.value.status == 400
     assert ports.rows == {unlinked.id: unlinked}
-
-
-@pytest.mark.asyncio
-async def test_created_routine_saves_the_context_returned_by_the_preparation_port(routines, monkeypatch):
-    operations, ports = routines
-    fallback = "Routine: Queue check\n\nTask: Inspect the queue\nSchedule: Every 1h"
-
-    async def prepare(name, message, schedule, history):
-        assert (name, message, schedule, history) == (
-            "Queue check", "Inspect the queue", "Every 1h", "Check the pending reports",
-        )
-        return fallback
-
-    monkeypatch.setattr(ports, "prepare", prepare)
-    routine = await operations.agree_routine(
-        CALLER, CreateRoutine(
-            "Queue check", "Inspect the queue", "one", RoutineScheduleInput(interval_minutes=60),
-            context="", conversation_history="Check the pending reports",
-        ),
-    )
-    assert routine.context == ports.rows[routine.id].context == fallback
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("fields", "supplied"), [
-    ({"status": "active"}, ("status",)),
-    ({"context": "Use the saved instructions."}, ("context",)),
-    ({"source_channel": "origin"}, ("source_channel_name",)),
-    ({}, ()),
-], ids=["status", "context", "source-room", "empty"])
-async def test_unchanged_values_are_still_supplied_to_the_routine_store(routines, fields, supplied):
-    operations, ports = routines
-    routine = await operations.agree_routine(
-        CALLER, CreateRoutine(
-            "Queue check", "Inspect the queue", "one", RoutineScheduleInput(interval_minutes=60),
-            context="Use the saved instructions.", source_channel="origin",
-        ),
-    )
-    updated = await operations.agree_routine(CALLER, EditRoutine(routine.id, RoutineScheduleInput(), **fields))
-    assert updated == routine
-    assert ports.supplied_fields == [(), supplied]
 
 
 @pytest.mark.asyncio

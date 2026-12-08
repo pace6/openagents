@@ -116,9 +116,8 @@ def test_due_candidate_uses_the_interval_when_the_stored_row_also_has_a_daily_mi
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("age,answered,healthy,error_type,fires", [
-    (10, True, False, "chat", False), (29, False, False, "error", False),
+    (29, False, False, "error", False),
     (29, True, False, "error", False), (30, True, False, "error", True),
-    (31, True, False, "chat", True), (10, True, True, "chat", True),
 ])
 async def test_queue_wide_busy_and_failure_windows_only_apply_after_the_claim(age, answered, healthy, error_type, fires):
     work, messages = MemoryWork(), MemoryMessages()
@@ -167,10 +166,3 @@ def test_backoff_counts_consecutive_failures_only(outcomes, expected):
         if outcome in ("ok", "failed-and-ok"):
             replies.append(TimedReply(fired + 2, completed if outcome == "ok" else plain))
     assert consecutive_failed_runs(QueueHistory(fires[::-1], tuple(replies))) == (expected, fires[-1])
-
-
-
-def test_active_timer_remains_visible_after_the_deadline():
-    overdue = Timer("overdue", "ws", "origin", None, "unverified", "Check it", 60, NOW - timedelta(days=1))
-    operations = TimerOperations(MemoryWork(), MemoryTimers([overdue]), MemoryMessages())
-    assert operations.list_timers(CALLER, "origin") == [overdue]

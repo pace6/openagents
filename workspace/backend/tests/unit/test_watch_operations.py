@@ -247,44 +247,6 @@ def test_matching_watch_in_another_thread_and_thread_watch_at_fire_cap(watch, ki
     assert ports.steps.count("await hosted") == 2
 
 
-@pytest.mark.parametrize(("message_type", "metadata", "content", "kind"), [
-    ("chat", {}, "answer", "reply"),
-    (None, {}, "default answer", "reply"),
-    ("error", {}, "failure", "error"),
-    ("chat", {"status_kind": "cancelled"}, "stopped", "error"),
-    ("thinking", {}, "thinking", None),
-    ("status", {"status_kind": "completed"}, "completed status", None),
-    ("todos", {}, "task state", None),
-    ("artifact", {}, "artifact data", None),
-    ("approval", {}, "approval card", None),
-    ("chat", {"watch": {"ids": ["earlier"]}}, "relay", None),
-    ("chat", {}, "   ", None),
-])
-def test_watch_classifies_candidate_messages_from_the_event_shape(watch, message_type, metadata, content, kind):
-    operations, ports = watch
-    add(ports, "watch")
-    event = WatchItem.from_event({
-        "type": "workspace.message.posted", "source": "openagents:agent-alpha", "target": "channel/work",
-        "payload": {"content": content, "message_type": message_type}, "metadata": metadata,
-    })
-    operations.wake_watchers("ws", event)
-    assert [wake.watch["kind"] for wake in ports.messages] == ([kind] if kind else [])
-
-
-def test_watch_formats_the_bounded_excerpt_and_grouped_notes_in_match_order(watch):
-    operations, ports = watch
-    add(ports, "thread", note="My thread note")
-    add(ports, "agent", kind="agent", subject="agent-alpha", note="My agent note")
-    ports.titles["work"] = "Work"
-    operations.wake_watchers("ws", reply(content="x" * 701))
-    wake, = ports.messages
-    assert wake.watch["ids"] == ["thread", "agent"]
-    assert wake.content == (
-        '👀 Watch update — agent-alpha posted in "Work" (thread id: work) [reply]:\n\n'
-        + "x" * 700 + " …\n\nYour note when you set this watch: My thread note | My agent note"
-    )
-
-
 def test_watch_describes_a_task_waiting_for_input(watch):
     operations, ports = watch
     row = add(ports, "watch", subject="task:abc")

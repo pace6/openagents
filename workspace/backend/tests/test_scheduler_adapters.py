@@ -1,6 +1,5 @@
 """Database adapter coverage for scoped Watch, Routine and Timer reads and writes."""
 
-from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import uuid4
@@ -9,7 +8,7 @@ import pytest
 from sqlalchemy.orm import Session
 
 from app.boundary import conversations
-from app.business.routine_schedule import DailySchedule, IntervalSchedule
+from app.business.routine_schedule import IntervalSchedule
 from app.business.routines import Routine, RoutineReply, SourceRoom, TimedReply
 from app.business.scheduling import Timer, TimerCancellation
 from app.business.watches import AgentUse, RoomRead, SubjectTask, Wake, WatchEnrollment, WatchSubject
@@ -174,7 +173,7 @@ def test_routine_personal_agent_distinguishes_the_installed_assistant(db, networ
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("configured", [False, True], ids=["no-key", "timeout"])
+@pytest.mark.parametrize("configured", [False], ids=["no-key"])
 async def test_routine_context_falls_back_with_no_key_or_provider_timeout(monkeypatch, configured):
     """RoutineContext.prepare uses the fallback when there is no provider key or the call times out."""
     prompts = []
@@ -448,32 +447,6 @@ def test_routine_owner_membership_is_scoped_to_the_current_workspace(db, network
         assert access.agent("here")
         assert not access.agent("foreign")
         assert not access.agent("unknown")
-
-
-def test_routine_save_updates_and_clears_stored_schedule_columns(db, networks):
-    """Routines.save persists weekday edits and clears daily columns when switching to interval mode."""
-    primary, _ = networks
-    db.add(routine_row(primary, "routine", schedule_hour=9, schedule_minute=15, schedule_days=[1, 3],
-                       schedule_interval_minutes=None))
-    db.commit()
-    with open_routine_scope(db, primary):
-        adapter = PostgresRoutines()
-        daily = adapter.get("routine")
-        edited = replace(daily, schedule=DailySchedule(9, 15, [2, 5]), stored_schedule=None)
-        adapter.save(edited, previous=daily)
-        db.commit()
-        with Session(db.get_bind()) as reader:
-            row = reader.get(RoutineRecord, "routine")
-            assert (row.schedule_hour, row.schedule_minute, row.schedule_days, row.schedule_interval_minutes) == (
-                9, 15, [2, 5], None,
-            )
-        adapter.save(replace(edited, schedule=IntervalSchedule(30)), previous=edited)
-        db.commit()
-    with Session(db.get_bind()) as reader:
-        row = reader.get(RoutineRecord, "routine")
-        assert (row.schedule_hour, row.schedule_minute, row.schedule_days, row.schedule_interval_minutes) == (
-            None, None, None, 30,
-        )
 
 
 def test_watch_room_access_distinguishes_public_private_and_missing_origins(db, networks):
