@@ -10,7 +10,8 @@ import pytest
 from app.boundary import issues as boundary
 from app.business.issue_discussion import FileView, ParticipantFact
 from app.business.issues import (
-    IssueAttachmentReader, IssueAuthor, IssueFileFact, IssueKnowledgeFact, IssueLaneQuery, IssueOperations, TEAM_BOARD,
+    IssueAttachmentReader, IssueAuthor, IssueFileFact, IssueKnowledgeFact, IssueLaneQuery, IssueListQuery,
+    IssueOperations, TEAM_BOARD,
 )
 from app.models import CloudAgentConfig, Node, Workspace, WorkspaceMember
 from app.services import bot_issues
@@ -127,6 +128,28 @@ def test_list_issue_query_and_response(issue_http):
     second = saved(request("GET", **active_params, offset=first["next_offset"]))
     assert [row["id"] for row in second["issues"]] == ["card"]
     assert second["next_offset"] is None and "next_in_column" not in second
+
+
+@pytest.mark.parametrize("params, query_type", [
+    pytest.param({}, IssueListQuery, id="plain-default"),
+    pytest.param({"kanban": "true", "per_column": "true", "board": TEAM_BOARD}, IssueLaneQuery, id="kanban-default"),
+    pytest.param({"limit": 0}, None, id="below-minimum"),
+    pytest.param({"limit": 201}, None, id="above-maximum"),
+])
+def test_issue_list_limit_defaults_and_bounds(issue_http, params, query_type):
+    issues = issue_http.issues
+    with patch.object(issues, "list_details", wraps=issues.list_details) as list_details:
+        response = issue_http.request("GET", **params)
+
+    if query_type is None:
+        assert response.status_code == 422, response.text
+        assert issues.last_query is None
+        list_details.assert_not_called()
+    else:
+        assert response.status_code == 200, response.text
+        query, _ = issues.last_query
+        assert isinstance(query, query_type)
+        assert query.limit == 100
 
 
 def test_issue_list_rejects_unbound_column_pagination_and_an_unknown_board(issue_http):
