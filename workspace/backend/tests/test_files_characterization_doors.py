@@ -35,6 +35,8 @@ from tests.test_bot_mcp import _run_token, _tool
 from tests.test_dots import _add_dot, _call as _dot_call, _key as _dot_key, _setup as _dot_setup
 from tests.test_grokbot import OWNER, _call as _grok_call, _team_role, session_secret  # noqa: F401
 
+pytestmark = pytest.mark.smoke
+
 SOMEONE = "human:someone@pace6.tech"
 
 

@@ -20,6 +20,33 @@ FILE_EVENTS = (
     "workspace.folder.created", "workspace.folder.renamed", "workspace.folder.deleted", "workspace.trash.purged",
 )
 
+# Oldest first. Mia reads her own files, the public files and the grant for q4.
+FILE_LAYOUT = (
+    ("Reports/q1.md", "human:mia@issue.test", "public"),
+    ("Reports/q2.md", "human:ben@issue.test", "private"),
+    ("Reports/q3.md", "human:mia@issue.test", "private"),
+    ("Reports/deep/q4.md", "human:ben@issue.test", "private"),
+    ("Reports/deep/.keep", "human:ben@issue.test", "public"),
+    ("notes.md", "human:ben@issue.test", "public"),
+    ("ben.md", "human:ben@issue.test", "private"),
+    ("bot.md", "openagents:agent-alpha", "private"),
+)
+
+
+def request_move(client, workspace, headers, file_id, path):
+    return client.post(f"/v1/files/{file_id}/move", headers=headers,
+                       json={"network": workspace["id"], "path": path})
+
+
+def visible_file_record(db, workspace, filename, person, visibility, content_type="text/plain"):
+    file_id = str(uuid.uuid4())
+    email = f"human:{person}@acme.test"
+    key = f"{workspace['id']}/{file_id}/{filename.rsplit('/', 1)[-1]}"
+    db.add(FileRecord(id=file_id, workspace_id=workspace["id"], filename=filename, content_type=content_type,
+                      size=3, storage_key=key, uploaded_by=email, owner=email, visibility=visibility, status="active"))
+    db.commit()
+    return file_id
+
 
 @pytest.fixture(autouse=True)
 def outside_world(monkeypatch):

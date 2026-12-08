@@ -2,298 +2,24 @@
 
 import asyncio
 import hashlib
-from dataclasses import dataclass, field
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from app.business.file_writes import (
     UPLOADER, BotChange, BotUpload, BotWake, EntryTrashed, FileInPlace, FileMoved, FileWriter, FileWrites,
-    FolderMoved, NewFile, NoFileWrites, SentBytes, SentUrl, SingleUpload,
+    FolderMoved, NoFileWrites, SentBytes, SentUrl, SingleUpload,
 )
 from app.business.files import (
-    AgentReader, BotReader, FileRejected, MachineReader, PersonReader, RequestCredential, RightFact,
+    AgentReader, BotReader, BrowseQuery, FileReads, FileRejected, MachineReader, PersonReader, RequestCredential,
 )
 from app.business.owned_changes import FileChangeKind
 
-
-@dataclass
-class File:
-    id: str
-    filename: str
-    visibility: str | None = "private"
-    status: str = "active"
-    workspace_id: str = "w1"
-    content_type: str | None = "text/plain"
-    size: int | None = 3
-    storage_key: str = ""
-    uploaded_by: str | None = None
-    owner: str | None = None
-    channel_name: str | None = None
-    created_at: datetime | None = None
-    trash_id: str | None = None
-    trash_path: str | None = None
-    deleted_at: datetime | None = None
-
-    def __post_init__(self):
-        self.storage_key = self.storage_key or f"key-{self.id}"
-
-
-@dataclass(frozen=True, eq=False)
-class Held:
-    reader: object
-
-    @property
-    def agent_name(self):
-        return getattr(self.reader, "agent_name", None)
-
-
-def name_of(reader) -> str:
-    reader = reader.reader if isinstance(reader, Held) else reader
-    return getattr(reader, "email", None) or reader.agent_name
-
-
-class MemoryWork:
-    def __init__(self, log):
-        self.log = log
-
-    def open(self):
-        pass
-
-    def write(self):
-        self.log.append("write")
-
-    def commit(self):
-        self.log.append("commit")
-
-    def rollback(self):
-        self.log.append("rollback")
-
-    def after_commit(self, effect):
-        pass
-
-
-class MemoryRecords:
-    def __init__(self, log, *files):
-        self.log = log
-        self.records = {f.id: f for f in files}
-        self.replace_ok = True
-
-    def workspace_id(self):
-        return "w1"
-
-    def _active(self):
-        return [f for f in self.records.values() if f.status == "active"]
-
-    def in_folder(self, path):
-        return [f for f in self._active() if f.filename.startswith(f"{path}/")]
-
-    def folder_named(self, path):
-        if not path:
-            return None
-        if any(f.filename.startswith(f"{path}/") for f in self._active()):
-            return path
-        hit = next((f.filename for f in self._active() if f.filename.lower().startswith(f"{path.lower()}/")), None)
-        return hit[:len(path)] if hit else None
-
-    def at(self, path):
-        return [f for f in self._active() if f.filename == path]
-
-    def active_names(self):
-        return {f.filename for f in self._active()}
-
-    def active(self, file_id):
-        found = self.records.get(file_id)
-        return found if found is not None and found.status == "active" else None
-
-    def at_path(self, path):
-        return next((f for f in self._active() if f.filename == path), None)
-
-    def trashed(self):
-        return [f for f in self.records.values() if f.status == "deleted"]
-
-    def add(self, new: NewFile, *, flush):
-        self.log.append(("add", new.filename, flush))
-        record = File(new.id, new.filename, visibility=new.visibility, content_type=new.content_type, size=new.size,
-                      storage_key=new.storage_key, uploaded_by=new.uploaded_by, owner=new.owner,
-                      channel_name=new.channel_name)
-        self.records[record.id] = record
-        return record
-
-    def save(self, file):
-        self.log.append(("save", file.id))
-
-    def remove(self, file):
-        self.log.append(("remove", file.id))
-        del self.records[file.id]
-
-    def replace_content(self, file, old_key, new_key, size):
-        self.log.append(("replace", file.id))
-        if not self.replace_ok or file.storage_key != old_key:
-            return False
-        file.storage_key, file.size = new_key, size
-        return True
-
-
-class MemoryContent:
-    def __init__(self, log, stored=None):
-        self.log = log
-        self.stored = dict(stored or {})
-        self.refuse_store = None
-        self.failing_drops = set()
-
-    async def store(self, workspace_id, file_id, name, data):
-        self.log.append(("store", name))
-        if self.refuse_store:
-            raise ValueError(self.refuse_store)
-        key = f"{workspace_id}/{file_id}/{name}"
-        self.stored[key] = data
-        return key
-
-    def store_now(self, workspace_id, file_id, name, data):
-        self.log.append(("store_now", name))
-        if self.refuse_store:
-            raise ValueError(self.refuse_store)
-        key = f"{workspace_id}/{file_id}/{name}"
-        self.stored[key] = data
-        return key
-
-    async def read_key(self, key):
-        if key not in self.stored:
-            raise FileNotFoundError(key)
-        return self.stored[key]
-
-    async def drop(self, key):
-        self.log.append(("drop", key))
-        if key in self.failing_drops:
-            raise OSError("gone")
-        self.stored.pop(key, None)
-
-
-@dataclass
-class MemoryAccess:
-    log: list
-    reads: dict = field(default_factory=dict)      # reader name -> file ids it reads
-    acts: dict = field(default_factory=dict)       # reader name -> file ids it acts on
-    manages: dict = field(default_factory=dict)    # reader name -> file ids it manages
-    inherited: set = field(default_factory=set)    # (reader name, file id, right): a right from the bot's owner
-    roles: dict = field(default_factory=dict)      # email -> role in the Workspace
-    protected: bool = True                         # the Workspace has a shared credential or requires login
-
-    def hold(self, reader):
-        held = Held(reader)
-        self.log.append(("hold", name_of(reader)))
-        return held
-
-    def readable(self, reader, file):
-        self.log.append(("readable", file.id))
-        return file.visibility == "public" or file.id in self.reads.get(name_of(reader), ())
-
-    def right(self, reader, file, right):
-        self.log.append(("right", right, file.id))
-        pool = self.reads if right == "read" else self.acts
-        allowed = file.id in pool.get(name_of(reader), ()) or (right == "read" and file.visibility == "public")
-        return RightFact(allowed, (name_of(reader), file.id, right) in self.inherited)
-
-    def manageable(self, reader, file):
-        self.log.append(("manageable", file.id))
-        return file.id in self.manages.get(name_of(reader), ())
-
-    def file_metadata(self, reader, file):
-        return {"visibility": file.visibility}
-
-    def person(self, email):
-        return PersonReader(email, self.roles.get(email))
-
-    def credential_holds(self, credential, role):
-        # As the Access rule: in a protected Workspace only the test member token holds a role,
-        # and a request with no credential holds none. An open Workspace (no shared credential,
-        # no required login) lets every request through, with or without a credential.
-        self.log.append(("holds", role))
-        if not self.protected:
-            return True
-        return credential.token == "member-token" and role in ("member", "viewer")
-
-
-class MemoryLinks:
-    def __init__(self, log):
-        self.log = log
-
-    def revoke(self, file_ids):
-        self.log.append(("revoke", list(file_ids)))
-
-    def move(self, old_ids, new_id):
-        if old_ids:
-            self.log.append(("links_move", list(old_ids), new_id))
-
-
-class MemoryPlacement:
-    def __init__(self, log, folder="people/alice@test/2026-12-08"):
-        self.log = log
-        self.default = folder
-
-    def folder(self, reader, room, dm_with):
-        self.log.append(("placement", room, dm_with))
-        return self.default
-
-    def free_path(self, folder, name):
-        return f"{folder}/{name}"
-
-
-@dataclass(frozen=True)
-class Note:
-    bot: str
-    owner: str
-
-
-class MemoryNotes:
-    def __init__(self, log, notes=None, gone=False):
-        self.log = log
-        self.notes = notes or {}
-        self.gone = gone
-
-    def is_note_room(self, room):
-        return bool(room) and room.startswith("note-")
-
-    def room(self, room, agent_name):
-        if not self.is_note_room(room):
-            return None
-        note = self.notes.get(room)
-        if note is None or note.bot != agent_name:
-            raise FileRejected("gone", "Room no longer exists")
-        return note
-
-    def owner(self, room):
-        note = self.notes.get(room)
-        return note.owner if note else None
-
-    async def commit(self, note, storage_key):
-        self.log.append(("note_commit", storage_key))
-        if self.gone:
-            raise FileRejected("gone", "Room no longer exists")
-
-
-class MemoryDownloads:
-    def __init__(self, log, answer=(b"downloaded", "image/png", "pic.png")):
-        self.log = log
-        self.answer = answer
-
-    async def fetch(self, url):
-        self.log.append(("fetch", url))
-        if isinstance(self.answer, Exception):
-            raise self.answer
-        return self.answer
-
-
-class MemoryEvents:
-    def __init__(self, log, allowed=True):
-        self.log = log
-        self.allowed = allowed
-
-    def stage(self, credential, change):
-        self.log.append(("stage", change.type, credential))
-        return self.allowed
-
+from tests.fakes.files import (
+    File, Held, MemoryAccess, MemoryContent, MemoryDownloads, MemoryEvents, MemoryLinks, MemoryNotes,
+    MemoryPlacement, MemoryRecords, MemoryWork, Note,
+)
 
 ALICE = PersonReader("alice@test", "member")
 BOB = PersonReader("bob@test", "member")
@@ -312,9 +38,9 @@ def log():
 
 
 def writes(log, *files, max_size=100, placement=None, notes=None, downloads=None, events=None, **access):
-    records = MemoryRecords(log, *files)
-    content = MemoryContent(log, {f.storage_key: b"old text" for f in files})
     access = MemoryAccess(log, **access)
+    records = MemoryRecords(log, *files, access=access)
+    content = MemoryContent(log, {f.storage_key: b"old text" for f in files})
 
     def bot_reader(agent_name, owner_email):
         return BotReader(access.hold(AgentReader(agent_name, owner_email)), False)
@@ -489,6 +215,52 @@ def test_replace_needs_the_act_right_on_the_old_file_and_moves_its_links(log):
     assert ("links_move", ["old"], new_id) in log
 
 
+def test_batch_upload_uses_root_or_the_selected_folder_and_discards_directory_parts(log):
+    ops, _, _ = writes(log)
+    writer = as_writer(MACHINE)
+    for folder, uploads, expected in (
+        ("docs", [Incoming("report.pdf", b"pdf-bytes", "application/pdf")], ["docs/report.pdf"]),
+        (None, [Incoming("top.txt", b"x")], ["top.txt"]),
+        ("batch", [Incoming("a.txt", b"a"), Incoming("b.png", b"b", "image/png"),
+                   Incoming("c.csv", b"c", "text/csv")], ["batch/a.txt", "batch/b.png", "batch/c.csv"]),
+        ("docs", [Incoming("../../etc/passwd", b"x")], ["docs/passwd"]),
+        ("docs", [Incoming(".keep", b""), Incoming("real.txt", b"x")], ["docs/real.txt"]),
+    ):
+        uploaded = run(ops.upload_files(writer, folder, uploads, "rename", None, None))
+        assert [file.record.filename for file in uploaded.files] == expected
+    assert uploaded.skipped == [{"filename": ".keep", "reason": "invalid_name"}]
+    ops, rows, content = writes(log)
+    made = run(ops.upload_files(writer, "docs", [Incoming("note.md", b"# hi", "text/markdown")], "rename", None, None))
+    reads = FileReads(rows, content, rows.access, lambda: 100)
+    assert names_in(reads, "docs") == ["note.md"] and made.files[0].record.filename == "docs/note.md"
+
+
+def test_batch_upload_preserves_numbering_duplicate_names_dotfiles_and_conflict_modes(log):
+    ops, records, _ = writes(log)
+    writer = as_writer(MACHINE)
+
+    def upload(folder, incoming, mode="rename"):
+        return run(ops.upload_files(writer, folder, incoming, mode, None, None))
+
+    for path in ("docs/a.txt", "docs/a (2).txt", "docs/a (3).txt"):
+        (uploaded,) = upload("docs", [Incoming("a.txt", b"x")]).files
+        assert (uploaded.name, uploaded.record.filename) == ("a.txt", path)
+    duplicates = upload("docs", [Incoming("dup.txt", b"1"), Incoming("dup.txt", b"2")])
+    assert [file.record.filename for file in duplicates.files] == ["docs/dup.txt", "docs/dup (2).txt"]
+    upload("cfg", [Incoming(".env", b"1")])
+    (dotfile,) = upload("cfg", [Incoming(".env", b"2")]).files
+    assert dotfile.record.filename == "cfg/.env (2)"
+
+    (old,) = upload("docs", [Incoming("r.txt", b"v1")]).files
+    skipped = upload("docs", [Incoming("r.txt", b"v2"), Incoming("new.txt", b"x")], "error")
+    assert skipped.skipped == [{"filename": "r.txt", "reason": "exists"}]
+    assert [file.record.filename for file in skipped.files] == ["docs/new.txt"]
+    (replacement,) = upload("docs", [Incoming("r.txt", b"v2")], "replace").files
+    assert replacement.replaced and replacement.record.id != old.record.id
+    assert [file.id for file in records.at("docs/r.txt")] == [replacement.record.id]
+    assert records.records[old.record.id].status == "deleted"
+
+
 def test_a_batch_snapshots_each_record_before_its_commit(log):
     ops, _, _ = writes(log)
     batch = run(ops.upload_files(as_writer(ALICE), None, [Incoming("a.txt")], "rename", "r1", None))
@@ -594,6 +366,21 @@ def test_a_move_into_a_folder_found_whatever_its_case_commits_and_a_move_in_plac
     log.clear()
     assert ops.move_file(_mover(), file, "Docs/b.txt").change is None
     assert commits(log) == 0
+
+
+def test_a_file_can_be_renamed_moved_to_an_existing_folder_and_sent_to_the_root(log):
+    row = File("quote", "Inbox/quote.pdf", visibility="public")
+    ops, _, _ = writes(log, row, File("existing", "Contracts/old.pdf"), acts={"alice@test": {row.id}})
+    writer = as_writer(ALICE, credential=MEMBER_TOKEN)
+    for path, previous, resulting in (
+        ("Inbox/quote-v2.pdf", "Inbox/quote.pdf", "Inbox/quote-v2.pdf"),
+        ("contracts/quote-v2.pdf", "Inbox/quote-v2.pdf", "Contracts/quote-v2.pdf"),
+        ("quote-v2.pdf", "Contracts/quote-v2.pdf", "quote-v2.pdf"),
+    ):
+        moved = ops.move_file(writer, row, path)
+        assert (moved.previous, row.filename) == (previous, resulting)
+    same = ops.move_file(writer, row, "quote-v2.pdf")
+    assert same.change is None and row.filename == "quote-v2.pdf" and commits(log) == 3
 
 
 def test_a_move_without_the_act_right_is_refused(log):
@@ -830,6 +617,73 @@ def test_a_bots_upload_without_a_folder_goes_where_the_wakes_chat_puts_files(log
         ("placement", None, "human:bee@test"), ("placement", "r1", None)]
 
 
+def test_a_bots_upload_checks_the_same_size_encoding_name_and_input_exclusivity(log):
+    limit = 1024 * 1024
+    ops, records, content = writes(log, roles={"alice@test": "member"}, max_size=limit)
+    for upload, message in (
+        (_upload(name="big.txt", text="x" * (limit + 1)), "File too large. Maximum size: 1MB"),
+        (_upload(name="b.bin", text=None, base64="not base64!"), "Invalid base64"),
+        (_upload(name=".keep", text=""), "name"),
+        (_upload(name="t.md", text="a", base64="YQ=="), "exactly one"),
+        (_upload(name="t.md", text="a", folder="../etc"), "folder path"),
+    ):
+        denied = rejected_async(ops.bot_upload("writer", "alice@test", BotWake("general", ""), upload))
+        assert denied.reason == "invalid" and message.lower() in denied.message.lower()
+    assert records.records == {} and content.stored == {} and commits(log) == 0
+
+
+def test_a_bot_renames_moves_and_creates_folders_with_case_and_collision_checks(log):
+    q3 = File("q3", "Reports/q3.md", visibility="public")
+    salary = File("salary", "Reports/salary.md")
+    ops, records, _ = writes(log, q3, salary, roles={"alice@test": "member"},
+                             reads={"writer": {"salary"}}, acts={"writer": {"q3", "salary"}})
+
+    def change(action, **fields):
+        return ops.bot_change("writer", "alice@test", _change(action, **fields))
+
+    run(change("create_folder", path="Plans"))
+    assert records.at_path("Plans/.keep").visibility == "public"
+    assert rejected_async(change("create_folder", path="plans")).reason == "invalid"
+    run(change("move", file_id=q3.id, to="Plans/"))
+    assert q3.filename == "Plans/q3.md"
+    run(change("move", path="Plans/q3.md", to="Plans/q3-final.md"))
+    assert q3.filename == "Plans/q3-final.md"
+    assert rejected_async(change("move", file_id=salary.id, to="Plans/q3-final.md")).reason == "conflict"
+    assert "create_folder true" in rejected_async(change("move", file_id=salary.id, to="Nowhere/salary.md")).message
+    assert salary.filename == "Reports/salary.md"
+    run(change("move", path="Plans", to="Archive/Plans", create=True))
+    assert q3.filename == "Archive/Plans/q3-final.md" and records.at_path("Archive/Plans/.keep") is not None
+
+
+def test_a_bot_without_a_member_owner_reads_but_cannot_write_then_a_viewer_owner_can(log):
+    q3 = File("q3", "Reports/q3.md", visibility="public")
+    board = File("board", "Reports/board.md")
+    ops, records, content = writes(log, q3, board, acts={"writer": {"q3"}})
+    access = records.access
+    reads = FileReads(records, content, access, lambda: 100)
+    bot = reads.bot_reader("writer", "alice@test")
+    assert reads.bot_files(bot, "") == [q3]
+    for blocked in (
+        ops.bot_upload("writer", "alice@test", BotWake("general", ""), _upload(name="a.md", text="a")),
+        ops.bot_change("writer", "alice@test", _change("trash", file_id=q3.id)),
+    ):
+        assert "no longer in this team" in rejected_async(blocked).message
+    assert commits(log) == 0 and q3.status == "active"
+
+    access.roles["alice@test"] = "viewer"
+    saved = run(ops.bot_upload("writer", "alice@test", BotWake("general", ""), _upload(name="a.md", text="a")))
+    assert saved.record.owner == "openagents:writer"
+    run(ops.bot_change("writer", "alice@test", _change("trash", file_id=q3.id)))
+    assert q3.status == "deleted"
+    for action, attrs in (("trash", {}), ("move", {"to": "Reports/b.md"})):
+        assert rejected_async(ops.bot_change("writer", "alice@test", _change(action, file_id=board.id, **attrs))).reason == "missing"
+    access.reads["writer"] = {"board"}
+    assert reads.bot_read(bot, board.id, None).file is board
+    denied = rejected_async(ops.bot_change("writer", "alice@test", _change("move", file_id=board.id, to="Reports/b.md")))
+    assert denied.reason == "forbidden"
+    assert (board.status, board.filename) == ("active", "Reports/board.md")
+
+
 def test_a_bots_upload_takes_a_free_name_and_its_room_or_asked_visibility(log):
     ops, _, _ = writes(log, File("t", "Notes/a.md", visibility="public"), roles={"alice@test": "member"})
     in_room = run(ops.bot_upload("writer", "alice@test", BotWake("r1", ""), _upload(folder="notes")))
@@ -854,6 +708,292 @@ def test_a_bots_upload_into_an_assistant_note_is_private_and_records_no_event(lo
 
 def _change(action, path="", file_id=None, to="", create=False, trash_id=""):
     return BotChange(action, path, file_id, to, create, trash_id)
+
+
+def trash_setup(log):
+    files = [File(id, path, size=size, content_type=kind, visibility="public")
+             for id, path, size, kind in (
+                 ("report", "docs/report.pdf", 300, "application/pdf"),
+                 ("notes", "docs/notes.md", 40, "text/markdown"),
+                 ("data", "docs/deep/data.csv", 120, "text/csv"),
+                 ("image", "media/shot.png", 900, "image/png"),
+                 ("top", "top.txt", 10, "text/plain"),
+                 ("keep", "empty/.keep", 0, "application/octet-stream"),
+             )]
+    ops, records, content = writes(log, *files)
+    reads = FileReads(records, content, records.access, lambda: 100)
+    return ops, reads, records, content
+
+
+def names_in(reads, path=""):
+    return [file.relative for file in reads.browse(MACHINE, BrowseQuery(path=path, recursive=True)).files]
+
+
+def test_trash_one_file_and_a_whole_folder_as_independent_entries(log):
+    ops, reads, records, _ = trash_setup(log)
+    writer = as_writer(MACHINE)
+    assert reads.list_trash(MACHINE) == []
+    (folder,), missing, _ = ops.trash(writer, [], ["docs"])
+    assert missing == []
+    assert (folder["kind"], folder["path"], folder["file_count"], folder["size"]) == ("folder", "docs", 3, 460)
+    assert names_in(reads) == ["media/shot.png", "top.txt"]
+    (folder,) = reads.list_trash(MACHINE)
+    assert [file["filename"] for file in folder["files"]] == ["docs/deep/data.csv", "docs/notes.md", "docs/report.pdf"]
+    assert (folder["name"], folder["files"][0]["kind"]) == ("docs", "sheet")
+    (single,), missing, _ = ops.trash(writer, ["top"], [])
+    assert missing == []
+    assert (single["kind"], single["path"], single["file_count"]) == ("file", "top.txt", 1)
+    assert names_in(reads) == ["media/shot.png"]
+    first_delete = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    for file_id in ("data", "notes", "report"):
+        records.records[file_id].deleted_at = first_delete
+    records.records["top"].deleted_at = first_delete + timedelta(seconds=1)
+    listed = reads.list_trash(MACHINE)
+    assert [entry["path"] for entry in listed] == ["top.txt", "docs"]
+    assert sum(entry["file_count"] for entry in listed) == 4
+
+
+def test_trash_mixed_targets_empty_folders_and_missing_targets(log):
+    writer = as_writer(MACHINE)
+    ops, _, _, _ = trash_setup(log)
+    entries, missing, _ = ops.trash(writer, ["top"], ["media"])
+    assert {entry["kind"] for entry in entries} == {"file", "folder"} and missing == []
+    (entry,), missing, _ = ops.trash(writer, [], ["empty"])
+    assert (entry["kind"], entry["file_count"], missing) == ("folder", 0, [])
+    entries, missing, _ = ops.trash(writer, ["no-such-id"], ["nope"])
+    assert entries == [] and set(missing) == {"no-such-id", "nope"}
+    ops, _, _, _ = trash_setup(log)
+    entries, missing, _ = ops.trash(writer, ["top", "gone"], [])
+    assert [entry["path"] for entry in entries] == ["top.txt"] and missing == ["gone"]
+
+
+def test_old_file_and_folder_deletes_have_separate_trash_entries(log):
+    ops, reads, records, _ = trash_setup(log)
+    writer = as_writer(MACHINE)
+    ops.delete_file(writer, records.records["top"])
+    (entry,) = reads.list_trash(MACHINE)
+    assert (entry["kind"], entry["path"], entry["deleted_at"], entry["trash_id"]) == ("file", "top.txt", None, "top")
+    entries, missing, _ = ops.restore(writer, ["top"])
+    assert len(entries) == 1 and missing == [] and "top.txt" in names_in(reads)
+    ops.delete_folder(writer, "docs")
+    listed = reads.list_trash(MACHINE)
+    assert len(listed) == 3 and sum(entry["file_count"] for entry in listed) == 3
+    assert [entry["kind"] for entry in listed] == ["file", "file", "file"]
+
+
+def test_restore_one_entry_or_all_keeps_the_files_and_recreates_the_folder(log):
+    writer = as_writer(MACHINE)
+    ops, reads, _, _ = trash_setup(log)
+    (note,), _, _ = ops.trash(writer, ["top"], [])
+    entries, missing, _ = ops.restore(writer, [note["trash_id"]])
+    assert len(entries) == 1 and missing == [] and reads.list_trash(MACHINE) == []
+    assert "top.txt" in names_in(reads)
+    (folder,), _, _ = ops.trash(writer, [], ["docs"])
+    assert ops.restore(writer, ["nope"])[0:2] == ([], ["nope"])
+    ops.restore(writer, [folder["trash_id"]])
+    assert names_in(reads, "docs") == ["deep/data.csv", "notes.md", "report.pdf"]
+    (media,), _, _ = ops.trash(writer, [], ["media"])
+    assert "media" not in [folder.path for folder in reads.browse(MACHINE, BrowseQuery()).folders]
+    ops.restore(writer, [media["trash_id"]])
+    assert "media" in [folder.path for folder in reads.browse(MACHINE, BrowseQuery()).folders]
+    ops.trash(writer, [], ["docs"])
+    ops.trash(writer, ["top"], [])
+    entries, missing, _ = ops.restore(writer, None)
+    assert sum(entry["file_count"] for entry in entries) == 4 and missing == []
+    assert reads.list_trash(MACHINE) == []
+
+
+def test_restore_numbers_a_file_when_its_original_name_has_been_taken(log):
+    writer = as_writer(MACHINE)
+    ops, reads, records, _ = trash_setup(log)
+    (entry,), _, _ = ops.trash(writer, ["top"], [])
+    records.records["new"] = File("new", "top.txt", size=99, visibility="public")
+    (restored,), missing, _ = ops.restore(writer, [entry["trash_id"]])
+    assert (restored["renamed_count"], restored["files"][0]["filename"], missing) == (1, "top (2).txt", [])
+    assert [path for path in names_in(reads) if path.startswith("top")] == ["top (2).txt", "top.txt"]
+
+
+def test_purge_one_entry_or_all_leaves_active_files_and_refuses_a_purged_entry(log):
+    writer = as_writer(MACHINE)
+    ops, reads, records, content = trash_setup(log)
+    (folder,), _, _ = ops.trash(writer, [], ["docs"])
+    (top,), _, _ = ops.trash(writer, ["top"], [])
+    assert run(ops.purge(writer, ["nope"])).not_found == ["nope"]
+    assert run(ops.purge(writer, [folder["trash_id"]])).purged == 3
+    assert [entry["trash_id"] for entry in reads.list_trash(MACHINE)] == [top["trash_id"]]
+    assert ops.restore(writer, [folder["trash_id"]])[0:2] == ([], [folder["trash_id"]])
+    assert not any(file.filename.startswith("docs/") for file in records.records.values())
+    assert names_in(reads) == ["media/shot.png"]
+    assert not {"key-report", "key-data", "key-notes"} & set(content.stored)
+
+    ops, reads, _, _ = trash_setup(log)
+    ops.trash(writer, ["top"], ["docs"])
+    assert run(ops.purge(writer, None)).entries == 2
+    assert reads.list_trash(MACHINE) == []
+    assert names_in(reads) == ["media/shot.png"]
+
+
+MIA = PersonReader("mia@acme.test", "member")
+OLGA = PersonReader("olga@acme.test", "member")
+VIC = PersonReader("vic@acme.test", "viewer")
+
+
+def protected_file(file_id, filename, *, owner=MIA, visibility="private", **fields):
+    return File(file_id, filename, visibility=visibility, owner=f"human:{owner.email}", **fields)
+
+
+def test_a_private_trash_target_is_hidden_without_read_and_refused_without_act(log):
+    secret = protected_file("secret", "notes/secret.txt")
+    ops, _, _ = writes(log, secret)
+    for reader in (OLGA, VIC):
+        assert ops.trash(as_writer(reader), [secret.id], [])[:2] == ([], [secret.id])
+        read_only, _, _ = writes(log, secret, reads={reader.email: {secret.id}})
+        assert rejected(lambda: read_only.trash(as_writer(reader), [secret.id], [])).reason == "forbidden"
+        assert secret.status == "active"
+    owner, _, _ = writes(log, secret, acts={MIA.email: {secret.id}})
+    assert owner.trash(as_writer(MIA), [secret.id], [])[0] and secret.status == "deleted"
+
+
+def test_a_trash_request_is_atomic_and_private_keep_does_not_lock_the_folder(log):
+    mine = protected_file("mine", "docs/mine.txt", owner=OLGA, visibility="public")
+    hers = protected_file("hers", "docs/hers.txt")
+    loose = protected_file("loose", "loose.txt", owner=OLGA)
+    unseen = protected_file("unseen", "private-docs/hers.txt")
+    keep = protected_file("keep", "shared/.keep")
+    public = protected_file("public", "shared/pub.txt", visibility="public")
+    ops, _, _ = writes(log, mine, hers, loose, unseen, keep, public,
+                       acts={OLGA.email: {mine.id, loose.id, public.id}})
+    writer = as_writer(OLGA)
+    refused = rejected(lambda: ops.trash(writer, [loose.id], ["docs"]))
+    assert refused.reason == "forbidden" and "1 of the files" in refused.message
+    assert [file.status for file in (mine, hers, loose)] == ["active"] * 3
+    assert ops.trash(writer, [], ["private-docs"])[:2] == ([], ["private-docs"])
+    assert unseen.status == "active"
+    assert ops.trash(writer, [], ["shared"])[0]
+    assert (keep.status, public.status) == ("deleted", "deleted")
+
+
+@pytest.mark.parametrize("reader", [OLGA, VIC])
+def test_a_reader_with_act_can_trash_public_files_and_folders(log, reader):
+    one = protected_file("one", "pub/one.txt", visibility="public")
+    top = protected_file("top", "top.txt", visibility="public")
+    ops, _, _ = writes(log, one, top, acts={reader.email: {one.id, top.id}})
+    entries, missing, _ = ops.trash(as_writer(reader), [top.id], ["pub"])
+    assert len(entries) == 2 and missing == []
+    assert (one.status, top.status) == ("deleted", "deleted")
+
+
+@pytest.mark.parametrize("action", ["restore", "purge"])
+def test_trash_selection_keeps_unseen_entries_private_and_refuses_partial_folder_writes(log, action):
+    secret = protected_file("secret", "secret.txt", status="deleted", trash_id="secret-entry")
+    mine = protected_file("mine", "mine.txt", owner=OLGA, status="deleted", trash_id="mine-entry")
+    public = protected_file("public", "pub.txt", visibility="public", status="deleted", trash_id="public-entry")
+    folder = protected_file("folder", "docs/mine.txt", owner=OLGA, visibility="public", status="deleted", trash_id="docs")
+    hidden = protected_file("hidden", "docs/hers.txt", status="deleted", trash_id="docs")
+
+    def apply(ops, reader, selection):
+        if action == "restore":
+            return ops.restore(as_writer(reader), selection)[1]
+        return run(ops.purge(as_writer(reader), selection)).not_found
+
+    for reader in (OLGA, VIC):
+        ops, _, _ = writes(log, secret, mine, public, folder, hidden)
+        assert apply(ops, reader, ["secret-entry"]) == ["secret-entry"]
+        read_only, _, _ = writes(log, secret, reads={reader.email: {secret.id}})
+        assert rejected(lambda: apply(read_only, reader, ["secret-entry"])).reason == "forbidden"
+        assert secret.status == "deleted"
+
+        ops, records, _ = writes(log, public, acts={reader.email: {public.id}})
+        assert apply(ops, reader, ["public-entry"]) == []
+        assert (records.records.get(public.id).status if public.id in records.records else None) == (
+            "active" if action == "restore" else None)
+        public.status, public.trash_id = "deleted", "public-entry"
+
+    mixed, _, _ = writes(log, folder, hidden, acts={OLGA.email: {folder.id}})
+    assert rejected(lambda: apply(mixed, OLGA, ["docs"])).reason == "forbidden"
+    assert (folder.status, hidden.status) == ("deleted", "deleted")
+    selected, records, _ = writes(log, secret, mine, acts={OLGA.email: {mine.id}})
+    assert apply(selected, OLGA, None) == [] and records.records[secret.id].status == "deleted"
+    assert (records.records.get(mine.id).status if mine.id in records.records else None) == (
+        "active" if action == "restore" else None)
+    own, records, _ = writes(log, secret, acts={MIA.email: {secret.id}})
+    assert apply(own, MIA, ["secret-entry"]) == []
+    assert (records.records.get(secret.id).status if secret.id in records.records else None) == (
+        "active" if action == "restore" else None)
+
+
+def test_folder_rename_and_delete_respect_the_rights_of_every_record(log):
+    secret = protected_file("secret", "mine/secret.txt")
+    pub = protected_file("pub", "docs/pub.txt", owner=OLGA, visibility="public")
+    nested = protected_file("nested", "docs/deep/hers.txt")
+    ops, _, _ = writes(log, secret, pub, nested, acts={OLGA.email: {pub.id}, VIC.email: {pub.id}})
+    for reader in (OLGA, VIC):
+        writer = as_writer(reader)
+        assert rejected(lambda: ops.rename_folder(writer, "mine", "taken")).reason == "missing"
+        assert rejected(lambda: ops.delete_folder(writer, "mine")).reason == "missing"
+        assert rejected(lambda: ops.rename_folder(writer, "docs", "papers")).reason == "forbidden"
+        assert rejected(lambda: ops.delete_folder(writer, "docs")).reason == "forbidden"
+        assert (secret.filename, pub.filename, nested.filename) == ("mine/secret.txt", "docs/pub.txt", "docs/deep/hers.txt")
+        assert [file.status for file in (secret, pub, nested)] == ["active"] * 3
+        public = protected_file("public", "pub/one.txt", visibility="public")
+        allowed, _, _ = writes(log, public, acts={reader.email: {public.id}})
+        assert allowed.rename_folder(writer, "pub", "shared")[0] == 1 and public.filename == "shared/one.txt"
+        assert allowed.delete_folder(writer, "shared")[0] == 1 and public.status == "deleted"
+
+    owner, _, _ = writes(log, secret, acts={MIA.email: {secret.id}})
+    writer = as_writer(MIA)
+    assert owner.rename_folder(writer, "mine", "ours")[0] == 1 and secret.filename == "ours/secret.txt"
+    assert owner.delete_folder(writer, "ours")[0] == 1 and secret.status == "deleted"
+
+
+def test_batch_replace_keeps_an_unseen_or_read_only_file_but_allows_a_file_the_reader_can_change(log):
+    for reader in (OLGA, VIC):
+        private = protected_file("private", "docs/a.txt")
+        public = protected_file("public", "docs/a.txt", visibility="public")
+        writer = as_writer(reader)
+        for mode in ("replace", "error"):
+            ops, _, _ = writes(log, private)
+            result = run(ops.upload_files(writer, "docs", [Incoming("a.txt", b"new")], mode, None, None))
+            assert result.skipped == []
+            assert (result.files[0].record.filename, result.files[0].replaced) == ("docs/a (2).txt", False)
+            assert private.status == "active"
+        ops, _, _ = writes(log, private, reads={reader.email: {private.id}})
+        refused = run(ops.upload_files(writer, "docs", [Incoming("a.txt", b"new")], "replace", None, None))
+        assert refused.files == [] and refused.skipped == [{"filename": "a.txt", "reason": "no_access"}]
+        assert private.status == "active"
+        ops, _, _ = writes(log, public, acts={reader.email: {public.id}})
+        changed = run(ops.upload_files(writer, "docs", [Incoming("a.txt", b"new")], "replace", None, None))
+        assert changed.files[0].record.filename == "docs/a.txt" and public.status == "deleted"
+    owned = protected_file("owned", "docs/a.txt")
+    ops, _, _ = writes(log, owned, acts={MIA.email: {owned.id}})
+    result = run(ops.upload_files(as_writer(MIA), "docs", [Incoming("a.txt", b"new")], "replace", None, None))
+    assert (result.files[0].record.filename, result.files[0].replaced, owned.status) == ("docs/a.txt", True, "deleted")
+
+
+@pytest.mark.parametrize("action", ["delete", "edit", "share"])
+def test_single_file_write_hides_unreadable_files_and_refuses_read_only_callers(log, action):
+    def apply(ops, reader, row):
+        writer = as_writer(reader)
+        if action == "delete":
+            return ops.delete_file(writer, row)
+        if action == "edit":
+            return run(ops.replace_file(writer, row, "# new", None))
+        return ops.set_file_visibility(writer, row, "public")
+
+    for reader in (OLGA, VIC):
+        row = protected_file("one", "a.md", content_type="text/markdown")
+        ops, _, _ = writes(log, row)
+        assert rejected(lambda: apply(ops, reader, row)).reason == "missing"
+        read_only, _, _ = writes(log, row, reads={reader.email: {row.id}})
+        assert rejected(lambda: apply(read_only, reader, row)).reason == "forbidden"
+        assert row.status == "active"
+        if action != "share":
+            public = protected_file("public", "a.md", visibility="public", content_type="text/markdown")
+            allowed, _, _ = writes(log, public, acts={reader.email: {public.id}})
+            apply(allowed, reader, public)
+    owned = protected_file("owned", "a.md", content_type="text/markdown")
+    ops, _, _ = writes(log, owned, acts={MIA.email: {owned.id}}, manages={MIA.email: {owned.id}})
+    apply(ops, MIA, owned)
 
 
 def test_a_bots_restore_needs_every_record_of_the_entry_readable(log):

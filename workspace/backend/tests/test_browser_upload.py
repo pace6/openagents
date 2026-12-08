@@ -5,6 +5,8 @@ size cap, Browser Fabric error mapping, and the manager forwarding to BF's
 `upload_file` tool with the tab's existing session.
 """
 
+import pytest
+
 import asyncio
 import base64
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -49,6 +51,7 @@ def test_inline_base64_upload(MockManager, _ens, client):
     assert base64.b64decode(sent["data_base64"]) == PNG
 
 
+@pytest.mark.smoke
 @patch("app.routers.browser._ensure_connected", new_callable=AsyncMock)
 @patch("app.routers.browser.BrowserManager")
 def test_upload_from_workspace_file(MockManager, _ens, client):
@@ -69,6 +72,7 @@ def test_upload_from_workspace_file(MockManager, _ens, client):
     assert base64.b64decode(sent["data_base64"]) == PNG
 
 
+@pytest.mark.smoke
 @patch("app.routers.browser._ensure_connected", new_callable=AsyncMock)
 @patch("app.routers.browser.BrowserManager")
 def test_unknown_file_id_and_bad_items_are_400(MockManager, _ens, client):

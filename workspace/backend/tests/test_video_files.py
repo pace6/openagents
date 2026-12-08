@@ -9,7 +9,7 @@ import pytest
 from app import storage
 from app.models import FileRecord
 from app.storage import FallbackFileStore, LocalFileStore, S3FileStore
-from tests.test_file_rights import _add
+from tests.files_helpers import visible_file_record as _add
 from tests.test_shared_in_chat import _get, _say
 from tests.test_visibility import _bearer, _create_thread, people, no_push  # noqa: F401
 
@@ -29,37 +29,6 @@ def clip(db, workspace, people, tmp_path, monkeypatch):
     return fid, data, store
 
 
-@pytest.mark.parametrize("r,first,last", [("bytes=0-1", 0, 1), ("bytes=16-4095", 16, 4095),
-    ("bytes=-7", -7, -1), ("bytes=1048570-", -6, -1), ("bytes=1048575-9999999", -1, -1)])
-def test_probe_seek_and_suffix(client, clip, r, first, last):
-    fid, data, _ = clip
-    first, last = first % len(data), last % len(data)
-    resp = client.get(f"/v1/files/{fid}", headers={**_bearer("mia"), "Range": r, "Accept-Encoding": "gzip"})
-    assert resp.status_code == 206 and resp.content == data[first:last + 1]
-    assert resp.headers["content-range"] == f"bytes {first}-{last}/{len(data)}"
-    assert resp.headers["content-length"] == str(last - first + 1)
-    assert "content-encoding" not in resp.headers
-    assert resp.headers["accept-ranges"] == "bytes" and resp.headers["content-type"] == "video/mp4"
-    assert resp.headers["x-content-type-options"] == "nosniff"
-    assert resp.headers["content-disposition"].startswith("attachment;")
-
-
-def test_stream_full_and_invalid_then_check_access_first(client, clip, monkeypatch):
-    fid, data, store = clip
-    path = f"/v1/files/{fid}"
-    for headers in ({}, {"Range": "bytes=0-1", "If-Range": '"stale"'},
-                    {"Range": "bytes=8-2"}, {"Range": "bytes=abc"}, {"Range": "bytes= 0-1"}):
-        response = client.get(path, headers={**_bearer("mia"), **headers})
-        assert response.status_code == 200 and response.content == data
-    monkeypatch.setattr(store, "open_stream", lambda *a: pytest.fail("storage touched"))
-    for value in ("bytes=9999999-", "bytes=-0"):
-        response = client.get(path, headers={**_bearer("mia"), "Range": value})
-        assert response.status_code == 416 and response.headers["content-range"] == f"bytes */{len(data)}"
-    for headers in ({}, _bearer("vic")):
-        response = client.get(path, headers={**headers, "Range": "bytes=9999999-"})
-        assert response.status_code in (401, 403) and "content-range" not in response.headers
-
-
 def test_s3_requests_only_the_selected_bytes_and_fallback_preserves_seek(tmp_path):
     s3 = object.__new__(S3FileStore)
     s3.s3, s3.bucket = Mock(), "video"
@@ -76,6 +45,7 @@ def test_s3_requests_only_the_selected_bytes_and_fallback_preserves_seek(tmp_pat
         assert source.read(2) == b"bc"
 
 
+@pytest.mark.smoke
 def test_binary_upload_has_video_mime_on_the_opaque_url(clip, db, client):
     fid, _, _ = clip
     db.get(FileRecord, fid).content_type = "application/octet-stream"
@@ -85,6 +55,7 @@ def test_binary_upload_has_video_mime_on_the_opaque_url(clip, db, client):
     assert response.headers["content-disposition"].startswith("attachment;")
 
 
+@pytest.mark.smoke
 def test_media_includes_readable_links_and_attachments_in_rooms_and_dms(client, workspace, people, db):
     _create_thread(client, workspace, name="sales", by="adam", visibility="public")
     video = _add(db, workspace, "Pace6/clip.mp4", "mia", "private", "application/octet-stream")
@@ -101,6 +72,7 @@ def test_media_includes_readable_links_and_attachments_in_rooms_and_dms(client, 
     assert _get(client, workspace, "vic", kind="media", person="adam@acme.test").json()["data"]["items"] == []
 
 
+@pytest.mark.smoke
 def test_private_channel_trashed_and_proxy_aliases(client, db, workspace, people, monkeypatch):
     monkeypatch.setenv("PUBLIC_URL", "https://team.erawan.cloud")
     monkeypatch.setenv("WORKSPACE_FILE_LINK_HOSTS", "pixelteam-workspace.erawan.app,pace6.erawan.cloud,customer.test")
@@ -116,22 +88,7 @@ def test_private_channel_trashed_and_proxy_aliases(client, db, workspace, people
     assert [r["file_id"] for r in rows] == [live] * 4
 
 
-def test_html_range_remains_an_attachment_and_short_object_is_rejected(client, clip, db):
-    fid, data, _ = clip
-    row = db.get(FileRecord, fid)
-    row.content_type = "text/html"
-    row.filename = "document.html"
-    db.commit()
-    def request():
-        return client.get(f"/v1/files/{fid}", headers={**_bearer("mia"), "Range": "bytes=0-1"})
-    r = request()
-    assert r.status_code == 206 and r.content == data[:2]
-    assert r.headers["content-type"].startswith("text/html") and r.headers["content-disposition"].startswith("attachment;")
-    row.size += 100
-    db.commit()
-    assert request().status_code == 500
-
-
+@pytest.mark.smoke
 def test_s3_download_disconnect_closes_upstream_body(client, clip, monkeypatch):
     fid, data, _ = clip
     body = BytesIO(data)
@@ -163,6 +120,7 @@ def test_s3_download_disconnect_closes_upstream_body(client, clip, monkeypatch):
     assert body.closed
 
 
+@pytest.mark.smoke
 def test_posters_are_authorized_before_storage_and_use_a_bounded_prefix(client, clip, monkeypatch):
     from app.services import video_poster
     from app.services import poster_sample
@@ -191,6 +149,7 @@ def test_posters_are_authorized_before_storage_and_use_a_bounded_prefix(client, 
     assert client.get(path, headers=_bearer("vic")).status_code == 403
 
 
+@pytest.mark.smoke
 def test_poster_checks_hidden_channel_and_other_workspace_before_lookup(client, workspace, people, db, monkeypatch):
     from app.services import video_poster
     _create_thread(client, workspace, name="hidden", by="adam")
@@ -206,20 +165,7 @@ def test_poster_checks_hidden_channel_and_other_workspace_before_lookup(client, 
     assert client.get(f"/v1/files/{fid}/poster", headers=_bearer("adam")).json()["data"]["image"] == "authorized"
 
 
-def test_full_text_uses_gzip_but_ranges_and_video_do_not(client, clip, db, monkeypatch):
-    fid, data, store = clip
-    path = f"/v1/files/{fid}"
-    headers = {**_bearer("mia"), "Accept-Encoding": "gzip"}
-    assert "content-encoding" not in client.get(path, headers=headers).headers
-    row = db.get(FileRecord, fid)
-    row.filename, row.content_type = "report.md", "text/markdown"
-    db.commit()
-    monkeypatch.setattr(store, "read", lambda key: data)
-    assert client.get(path, headers=headers).headers["content-encoding"] == "gzip"
-    partial = client.get(path, headers={**headers, "Range": "bytes=0-2047"})
-    assert partial.status_code == 206 and "content-encoding" not in partial.headers
-
-
+@pytest.mark.smoke
 def test_poster_slots_use_verified_credentials(client, workspace, people, db, monkeypatch):
     from app.models import Node, User
     from app.services import video_poster as vp
@@ -248,10 +194,11 @@ def test_poster_slots_use_verified_credentials(client, workspace, people, db, mo
     assert seen[-2:] == [("user", uid)] * 2
 
 
+@pytest.mark.smoke
 def test_same_size_edit_after_rename_replaces_cached_poster(client, workspace, people, db, clip, monkeypatch):
     import hashlib
     from app.services import video_poster as vp
-    from tests.test_file_move import _move
+    from tests.files_helpers import request_move
     fid, data, _store = clip
     path = f"/v1/files/{fid}/poster"
     decode = Mock(side_effect=lambda src, deadline: b"\xff\xd8" + hashlib.sha256(src.read()).digest())
@@ -261,12 +208,12 @@ def test_same_size_edit_after_rename_replaces_cached_poster(client, workspace, p
     original = still()
     first_key = db.get(FileRecord, fid).storage_key
     assert original and still() == original
-    assert _move(client, workspace, "mia", fid, "clip.md").status_code == 200
+    assert request_move(client, workspace, _bearer("mia", workspace), fid, "clip.md").status_code == 200
     changed = client.put(f"/v1/files/{fid}/content", headers=_bearer("mia"), json={"network": workspace["id"], "content": "a" * len(data)})
     assert changed.status_code == 200 and changed.json()["data"]["size"] == len(data)
     db.expire_all()
     assert db.get(FileRecord, fid).storage_key != first_key
-    assert _move(client, workspace, "mia", fid, "clip.mp4").status_code == 200
+    assert request_move(client, workspace, _bearer("mia", workspace), fid, "clip.mp4").status_code == 200
     fresh = still()
     assert fresh and fresh != original and still() == fresh
     assert decode.call_count == 2

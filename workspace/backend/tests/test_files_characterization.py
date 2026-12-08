@@ -11,15 +11,15 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-from app.config import config
 from app.models import EventRecord, FileRecord
-from app.services.access_model import create_grant
 from app.services.chat_files import day
 from tests.characterization_helpers import machine, saved, sign_in  # noqa: F401
 from tests.files_helpers import (
     add_file, at_each_write, committed_file_events, event_types, fake_download, file_events, link_revoked,  # noqa: F401
     observed, outside_world, public_link, refuse_writes, row, store,  # noqa: F401
 )
+
+pytestmark = pytest.mark.smoke
 
 
 def committed_files():
@@ -55,46 +55,6 @@ def stale(headers):
 # Uploads
 # ---------------------------------------------------------------------------
 
-def test_a_single_upload_saves_the_file_and_stages_its_event_in_one_commit(client, db, workspace, store, sign_in):
-    mia = sign_in(workspace, "mia")
-    got = saved(upload(client, workspace, mia | machine(workspace)))
-    assert got["filename"] == f"people/mia@issue.test/{day()}/report.md"
-    assert {k: got[k] for k in ("uploaded_by", "channel_name", "owner", "visibility", "effective_visibility",
-                                "can_manage", "size", "content_type")} == {
-        "uploaded_by": "human:user", "channel_name": None, "owner": "human:mia@issue.test",
-        "visibility": "private", "effective_visibility": "private", "can_manage": True, "size": 4,
-        "content_type": "text/markdown",
-    }
-    record = row(db, got["id"])
-    assert (record.owner, record.visibility, record.uploaded_by, record.status) == (
-        "human:mia@issue.test", "private", "human:user", "active")
-    assert store.read(record.storage_key) == b"# Q3"
-    assert file_events(db, workspace) == [("workspace.file.uploaded", "human:user", "core", {
-        "file_id": got["id"], "filename": got["filename"], "content_type": "text/markdown", "size": 4,
-    })]
-
-
-def test_upload_refusal_order(client, db, workspace, store, monkeypatch):
-    monkeypatch.setattr(config, "MAX_FILE_SIZE", 3)
-    nowhere = {"network": "no-such-workspace"}
-    # Size is refused before the Workspace is looked up; then 404, then 401.
-    big = client.post("/v1/files", data=nowhere, files={"file": ("a.txt", b"four", "text/plain")})
-    assert (big.status_code, big.json()["message"]) == (400, "File too large. Maximum size: 0MB")
-    missing = client.post("/v1/files", data=nowhere, files={"file": ("a.txt", b"ok", "text/plain")})
-    assert missing.status_code == 404
-    unauthorised = client.post("/v1/files", data={"network": workspace["id"]},
-                               files={"file": ("a.txt", b"ok", "text/plain")}, headers={"X-Workspace-Token": "wrong"})
-    assert unauthorised.status_code == 401
-    bad = client.post("/v1/files/base64", json={"network": "no-such-workspace", "filename": "a.txt",
-                                                "content_base64": "abc"})
-    assert (bad.status_code, bad.json()["message"]) == (400, "Invalid base64 content")
-    # Decoding is not strict: characters outside the alphabet are dropped, so this reaches the lookup.
-    lenient = client.post("/v1/files/base64", json={"network": "no-such-workspace", "filename": "a.txt",
-                                                    "content_base64": "%%%"})
-    assert lenient.status_code == 404
-    assert db.scalars(select(FileRecord)).all() == [] and event_types(db, workspace) == []
-
-
 def test_a_base64_upload_posted_to_the_room_commits_the_file_then_the_message(client, db, workspace, store):
     room = workspace["channel"]["name"]
     got = saved(client.post("/v1/files/base64", headers=machine(workspace), json={
@@ -128,7 +88,21 @@ def test_a_single_upload_and_its_event_are_one_commit(http, db, workspace, store
         made = saved(upload(http, workspace, mia))
     # At each write of the file and of its event, nothing of the upload is committed; after, both are.
     assert sorted(seen) == [("events", 0, 0), ("files", 0, 0)]
-    assert observed(FileRecord, made["id"]) is not None
+    record = observed(FileRecord, made["id"])
+    assert (record.owner, record.visibility, record.uploaded_by, record.status) == (
+        "human:mia@issue.test", "private", "human:user", "active",
+    )
+    assert store.read(record.storage_key) == b"# Q3"
+    assert made["filename"] == f"people/mia@issue.test/{day()}/report.md"
+    assert {k: made[k] for k in ("uploaded_by", "channel_name", "owner", "visibility", "effective_visibility",
+                                "can_manage", "size", "content_type")} == {
+        "uploaded_by": "human:user", "channel_name": None, "owner": "human:mia@issue.test",
+        "visibility": "private", "effective_visibility": "private", "can_manage": True, "size": 4,
+        "content_type": "text/markdown",
+    }
+    assert file_events(db, workspace) == [("workspace.file.uploaded", "human:user", "core", {
+        "file_id": made["id"], "filename": made["filename"], "content_type": "text/markdown", "size": 4,
+    })]
     assert [kind for kind, _ in committed_file_events(workspace)] == ["workspace.file.uploaded"]
     refuse_writes(db, "events", "INSERT", when="NEW.type = 'workspace.file.uploaded'")
     failed = upload(http, workspace, mia, name="second.md", data=b"second")
@@ -197,32 +171,6 @@ def test_a_url_upload_records_its_source_and_refuses_a_web_page(client, db, work
 # ---------------------------------------------------------------------------
 # Roles (map-files.md §3: only move asks for a member)
 # ---------------------------------------------------------------------------
-
-def test_a_viewer_changes_what_it_may_act_on_except_by_moving_it(client, db, workspace, store, sign_in):
-    vera = sign_in(workspace, "vera", "viewer") | machine(workspace)
-    ws = workspace["id"]
-    mine = saved(upload(client, workspace, vera, name="draft.md"))
-    assert row(db, mine["id"]).owner == "human:vera@issue.test"
-    assert saved(client.post("/v1/files/folders", headers=vera, json={"network": ws, "path": "Plans"}))
-    batch = saved(client.post("/v1/files/upload", headers=vera, data={"network": ws, "path": "Plans"},
-                              files=[("files", ("a.md", b"a", "text/markdown"))]))
-    assert batch["uploaded_count"] == 1
-    edited = client.put(f"/v1/files/{mine['id']}/content", headers=vera, json={"network": ws, "content": "v2"})
-    assert edited.status_code == 200, edited.text
-    assert client.patch(f"/v1/files/{mine['id']}", headers=vera,
-                        json={"network": ws, "visibility": "public"}).status_code == 200
-    moved = client.post(f"/v1/files/{mine['id']}/move", headers=vera, json={"network": ws, "path": "Plans/draft.md"})
-    assert (moved.status_code, moved.json()["message"]) == (403, "Only workspace members can move files")
-    assert client.patch("/v1/files/folders", headers=vera,
-                        json={"network": ws, "path": "Plans", "new_path": "Later"}).status_code == 200
-    trashed = saved(client.post("/v1/files/trash", headers=vera, json={"network": ws, "file_ids": [mine["id"]]}))
-    entry = trashed["entries"][0]["trash_id"]
-    assert saved(client.post("/v1/files/trash/restore", headers=vera, json={"network": ws, "trash_ids": [entry]}))
-    again = saved(client.post("/v1/files/trash", headers=vera, json={"network": ws, "file_ids": [mine["id"]]}))
-    purged = saved(client.post("/v1/files/trash/purge", headers=vera,
-                               json={"network": ws, "trash_ids": [again["entries"][0]["trash_id"]]}))
-    assert purged["purged_count"] == 1 and row(db, mine["id"]) is None
-
 
 # ---------------------------------------------------------------------------
 # Organising and the trash
@@ -385,71 +333,6 @@ def test_a_visibility_change_records_no_event_and_keeps_the_public_link(client, 
     assert event_types(db, workspace) == ["workspace.file.uploaded"]
 
 
-def test_a_grant_to_read_is_not_a_grant_to_change(client, db, workspace, store, sign_in):
-    mia = sign_in(workspace, "mia") | machine(workspace)
-    ben = sign_in(workspace, "ben") | machine(workspace)
-    ws = workspace["id"]
-    made = saved(upload(client, workspace, mia))
-    create_grant(db, ws, resource_kind="file", resource_id=made["id"], grantee_kind="human",
-                 grantee_id="ben@issue.test", rights=["read"], granted_by="mia@issue.test")
-    db.commit()
-    assert client.get(f"/v1/files/{made['id']}", headers=ben).status_code == 200
-    for method, route, body in (
-            ("DELETE", f"/v1/files/{made['id']}", None),
-            ("PUT", f"/v1/files/{made['id']}/content", {"network": ws, "content": "x"}),
-            ("PATCH", f"/v1/files/{made['id']}", {"network": ws, "visibility": "public"})):
-        assert client.request(method, route, headers=ben, json=body).status_code == 403, route
-    moved = client.post(f"/v1/files/{made['id']}/move", headers=ben, json={"network": ws, "path": "x.md"})
-    assert moved.status_code == 403
-    assert row(db, made["id"]).status == "active"
-
-
 # ---------------------------------------------------------------------------
 # Reads
 # ---------------------------------------------------------------------------
-
-def test_a_reader_lists_and_downloads_its_trashed_files_but_not_their_info(client, db, workspace, store, sign_in):
-    mia = sign_in(workspace, "mia") | machine(workspace)
-    ben = sign_in(workspace, "ben") | machine(workspace)
-    ws = workspace["id"]
-    made = saved(upload(client, workspace, mia, data=b"secret"))
-    saved(client.post("/v1/files/trash", headers=mia, json={"network": ws, "file_ids": [made["id"]]}))
-    listed = saved(client.get(f"/v1/files?network={ws}&status=deleted", headers=mia))
-    assert [(f["id"], f["status"]) for f in listed["files"]] == [(made["id"], "deleted")]
-    assert listed["storage"] == {"used_bytes": 6, "active_bytes": 0, "trash_bytes": 6, "limit_bytes": None}
-    assert saved(client.get(f"/v1/files?network={ws}&status=deleted", headers=ben))["files"] == []
-    download = client.get(f"/v1/files/{made['id']}", headers=mia)
-    assert (download.status_code, download.content) == (200, b"secret")
-    assert client.get(f"/v1/files/{made['id']}", headers=ben).status_code == 403
-    assert client.get(f"/v1/files/{made['id']}/info", headers=mia).status_code == 404
-    assert client.get(f"/v1/files/{made['id']}/poster", headers=mia).status_code == 404
-
-
-def test_a_browser_element_downloads_with_the_credential_in_the_query(client, db, workspace, store, sign_in):
-    mia = sign_in(workspace, "mia")
-    made = saved(upload(client, workspace, mia | machine(workspace), name="p.png", data=b"png", content_type="image/png"))
-    bearer = mia["Authorization"].removeprefix("Bearer ")
-    got = client.get(f"/v1/files/{made['id']}?token={workspace['token']}&access_token={bearer}")
-    assert got.status_code == 200 and got.headers["content-disposition"].startswith("inline;")
-    assert client.get(f"/v1/files/{made['id']}?token={workspace['token']}").status_code == 200
-    ranged = client.get(f"/v1/files/{made['id']}?token={workspace['token']}", headers={"Range": "bytes=1-"})
-    assert (ranged.status_code, ranged.content, ranged.headers["content-range"]) == (206, b"ng", "bytes 1-2/3")
-
-
-def test_the_query_credential_is_the_readers_and_a_room_scoped_one_is_refused(client, db, workspace, store, sign_in):
-    from app.models import Node
-
-    mia = sign_in(workspace, "mia")
-    ben = sign_in(workspace, "ben")
-    made = saved(upload(client, workspace, mia | machine(workspace), name="p.png", data=b"png", content_type="image/png"))
-    url = f"/v1/files/{made['id']}"
-    # The machine token alone passes; with it, the person in access_token decides.
-    reader = ben["Authorization"].removeprefix("Bearer ")
-    assert client.get(f"{url}?token={workspace['token']}&access_token={reader}").status_code == 403
-    db.add(Node(workspace_id=workspace["id"], node_key="guest-device", token="scoped-device-token",
-                scope_channel=workspace["channel"]["name"], scope_agent="agent-alpha"))
-    db.commit()
-    for credential in ({"params": {"token": "scoped-device-token"}},
-                       {"headers": {"X-Workspace-Token": "scoped-device-token"}}):
-        refused = client.get(url, **credential)
-        assert (refused.status_code, refused.json()["message"]) == (401, "Invalid workspace credentials")

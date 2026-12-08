@@ -1,148 +1,15 @@
 """Exercise the Files read decisions through the driving operations with memory ports."""
 
-from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from app.business.files import (
-    MAX_ATTACHED_FILES, AgentReader, BrowsedFile, FileQuery, FileReads, FileRejected, MachineReader, OpenedFile,
+    MAX_ATTACHED_FILES, AgentReader, BrowseQuery, BrowsedFile, FileQuery, FileReads, FileRejected, MachineReader, OpenedFile,
     PersonReader, RightFact, RoomAudience, StorageUsage, reader_of,
 )
 
-
-@dataclass
-class File:
-    id: str
-    filename: str = ""
-    visibility: str = "private"
-    status: str = "active"
-    workspace_id: str = "w1"
-    content_type: str | None = "text/plain"
-    size: int | None = 3
-    storage_key: str = ""
-    uploaded_by: str | None = None
-    owner: str | None = None
-    channel_name: str | None = None
-    created_at: datetime | None = None
-    trash_id: str | None = None
-    trash_path: str | None = None
-    deleted_at: datetime | None = None
-
-    def __post_init__(self):
-        self.filename = self.filename or f"{self.id}.txt"
-
-
-@dataclass(frozen=True, eq=False)
-class Held:
-    """What MemoryAccess.hold gives: a reader with its own identity, as the access model's Principal has."""
-
-    reader: object
-
-    @property
-    def agent_name(self):
-        return getattr(self.reader, "agent_name", None)
-
-
-def name_of(reader) -> str:
-    reader = reader.reader if isinstance(reader, Held) else reader
-    return getattr(reader, "email", None) or reader.agent_name
-
-
-class MemoryFiles:
-    def __init__(self, calls, *files):
-        self.records = {f.id: f for f in files}
-        self.calls = calls
-
-    def by_id(self, file_id):
-        return self.records.get(file_id)
-
-    def get(self, file_id):
-        found = self.records.get(file_id)
-        return found if found is not None and found.workspace_id == "w1" else None
-
-    def active(self, file_id):
-        found = self.get(file_id)
-        return found if found is not None and found.status == "active" else None
-
-    def at_path(self, path):
-        return next((f for f in self.records.values() if f.filename == path and f.status == "active"), None)
-
-    def page(self, reader, query):
-        self.calls.append(("page", reader))
-        rows = [f for f in self.records.values() if f.status == query.status]
-        return rows[query.offset:query.offset + query.limit], len(rows)
-
-    def under(self, reader, folder):
-        self.calls.append(("under", reader))
-        return [f for f in self.records.values() if f.status == "active"]
-
-    def trashed(self):
-        return [f for f in self.records.values() if f.status == "deleted"]
-
-    def bot_reach(self, bot, status, folder, by_name):
-        self.calls.append(("reach", bot))
-        rows = [f for f in self.records.values() if f.status == status]
-        return sorted(rows, key=lambda f: (f.filename, f.id) if by_name else (f.id,))
-
-    def usage(self):
-        return StorageUsage(7, 0)
-
-
-class MemoryContent:
-    def load(self, file):
-        return f"bytes of {file.id}".encode()
-
-    def open(self, file, span):
-        return ("handle", file.id, span)
-
-
-@dataclass
-class MemoryAccess:
-    calls: list
-    reads: dict = field(default_factory=dict)       # reader name -> file ids it reads
-    rights: dict = field(default_factory=dict)      # (reader name, file id, right) -> RightFact
-    shared: set = field(default_factory=set)        # bots other people may call
-    members: dict = field(default_factory=dict)     # address -> FileReader
-    audience: RoomAudience = RoomAudience(True)
-
-    def hold(self, reader):
-        held = Held(reader)
-        self.calls.append(("hold", held))
-        return held
-
-    def readable(self, reader, file):
-        self.calls.append(("readable", reader, file.id))
-        return file.visibility == "public" or file.id in self.reads.get(name_of(reader), ())
-
-    def visible(self, reader, files):
-        return [f for f in files if self.readable(reader, f)]
-
-    def right(self, reader, file, right):
-        self.calls.append(("right", reader, file.id))
-        return self.rights.get((name_of(reader), file.id, right), RightFact(False, False))
-
-    def metadata(self, reader, files):
-        self.calls.append(("metadata", reader, [f.id for f in files]))
-        return {f.id: {"effective_visibility": f.visibility} for f in files}
-
-    def file_metadata(self, reader, file):
-        self.calls.append(("file_metadata", reader, file.id))
-        return {"visibility": file.visibility, "effective_visibility": file.visibility}
-
-    def bot_shared(self, agent_name):
-        self.calls.append(("shared", agent_name))
-        return agent_name in self.shared
-
-    def participant(self, address):
-        return self.members.get(address)
-
-    def person(self, email):
-        return PersonReader(email, "member")
-
-    def room_audience(self, room):
-        return self.audience
-
+from tests.fakes.files import File, MemoryAccess, MemoryContent, MemoryRecords, name_of
 
 ALICE = PersonReader("alice@test", "member")
 BOB = PersonReader("bob@test", "member")
@@ -156,7 +23,9 @@ def calls():
 
 def reads(calls, *files, **access):
     access = MemoryAccess(calls, **access)
-    return FileReads(MemoryFiles(calls, *files), MemoryContent(), access, lambda: 100), access
+    records = MemoryRecords(calls, *files, access=access)
+    content = MemoryContent(calls, {file.storage_key: f"bytes of {file.id}".encode() for file in files})
+    return FileReads(records, content, access, lambda: 100), access
 
 
 def held_in(calls, op):
@@ -166,13 +35,14 @@ def held_in(calls, op):
 # -- visibility metadata -------------------------------------------------------
 
 def test_a_page_carries_the_access_metadata_of_its_rows_for_the_reader_it_was_read_for(calls):
-    files, _ = reads(calls, File("a", visibility="public"), File("b", visibility="team"))
+    files, _ = reads(calls, File("a", visibility="public"), File("b", visibility="team", size=4))
 
     page = files.list_files(ALICE, FileQuery(limit=1))
 
     assert [f.id for f in page.files] == ["a"]
     assert page.total == 2
-    assert page.metadata == {"a": {"effective_visibility": "public"}}
+    assert page.metadata == {"a": {"owner": None, "owner_label": None, "visibility": "public",
+                                    "effective_visibility": "public", "can_manage": False}}
     assert page.storage == StorageUsage(7, 0)
     (held,) = held_in(calls, "hold")
     assert held_in(calls, "page") == [held]
@@ -186,8 +56,8 @@ def test_a_later_page_does_not_report_storage(calls):
 
 
 def test_a_browse_asks_metadata_only_for_the_files_on_its_page(calls):
-    files, _ = reads(calls, File("a", filename="docs/a.txt"), File("b", filename="b.txt"),
-                     File("c", filename="c.txt"))
+    files, _ = reads(calls, File("a", visibility="public", filename="docs/a.txt"), File("b", visibility="public", filename="b.txt"),
+                     File("c", visibility="public", filename="c.txt"))
 
     from app.business.files import BrowseQuery
     browsed = files.browse(ALICE, BrowseQuery(limit=1))
@@ -230,7 +100,8 @@ def test_read_file_decides_on_the_located_record_and_opens_its_bytes(calls):
     assert opened.file is located
     assert opened.metadata is None
     assert opened.load() == b"bytes of a"
-    assert opened.open((0, 1)) == ("handle", "a", (0, 1))
+    with opened.open((0, 1)) as stream:
+        assert stream.read() == b"by"
 
 
 def test_read_file_refuses_a_reader_who_may_not_read_it(calls):
@@ -248,7 +119,8 @@ def test_read_file_with_details_gives_the_metadata_for_the_reader_that_decided(c
 
     opened = files.read_file(ALICE, files.locate("a"), details=True)
 
-    assert opened.metadata == {"visibility": "public", "effective_visibility": "public"}
+    assert opened.metadata == {"owner": None, "owner_label": None, "visibility": "public",
+                               "effective_visibility": "public", "can_manage": False}
     (held,) = held_in(calls, "hold")
     assert [c[1] for c in calls if c[0] in ("readable", "file_metadata")] == [held, held]
 
@@ -268,7 +140,7 @@ def test_a_bot_holds_one_reader_for_its_whole_call(calls):
     assert [e["trash_id"] for e in trash] == ["c"]
     assert held_in(calls, "hold") == [bot.reader]
     assert held_in(calls, "reach") == [bot.reader, bot.reader]
-    assert held_in(calls, "right") == [bot.reader] * 3
+    assert held_in(calls, "right") == [bot.reader] * 2
 
 
 def test_a_shared_bot_cannot_use_what_it_inherits_from_its_owner(calls):
@@ -310,6 +182,34 @@ def test_a_bot_post_finds_its_files_with_the_bots_rights_and_refuses_one_it_may_
     with pytest.raises(FileRejected) as refused:
         files.post_attachments("bot", None, ["x"], room=object(), reader_address=None)
     assert refused.value.reason == "missing"
+    with pytest.raises(FileRejected) as missing:
+        files.post_attachments("bot", None, ["unknown"], room=object(), reader_address=None)
+    assert refused.value.message.replace('"x"', '"unknown"') == missing.value.message
+
+
+def test_a_bot_attaches_private_files_only_if_everyone_in_the_room_can_read_them(calls):
+    pay = File("private", "Reports/salary.md", owner="human:alice@test", visibility="private")
+    report = File("report", "Reports/q3.md", visibility="public")
+    files, access = reads(calls, pay, report, rights={("bot", pay.id, "read"): RightFact(True, True)})
+    room = object()
+    assert files.post_attachments("bot", ALICE.email, [report.filename], room, None) == [report]
+    with pytest.raises(FileRejected, match="salary.md is not public") as public_refusal:
+        files.post_attachments("bot", ALICE.email, [pay.id], room, None)
+    assert public_refusal.value.reason == "forbidden"
+    access.audience = RoomAudience(False, (ALICE,))
+    assert files.post_attachments("bot", ALICE.email, [pay.id], room, None) == [pay]
+    access.audience = RoomAudience(False, (ALICE, BOB))
+    with pytest.raises(FileRejected, match="1 of its people could not open it") as private_refusal:
+        files.post_attachments("bot", ALICE.email, [pay.id], room, None)
+    assert private_refusal.value.reason == "forbidden"
+
+
+def test_a_bot_cannot_post_a_file_over_the_files_size_limit(calls):
+    large = File("large", "Reports/big.md", visibility="public", size=101)
+    files, _ = reads(calls, large)
+    with pytest.raises(FileRejected, match=r"Reports/big.md: File too large") as refused:
+        files.post_attachments("bot", None, [large.id], room=object(), reader_address=None)
+    assert refused.value.reason == "invalid"
 
 
 def test_a_bot_post_without_files_or_with_malformed_files_settles_no_reader(calls):
@@ -432,8 +332,8 @@ def test_each_reader_case_holds_only_its_own_facts():
 
 
 def test_a_browsed_files_kind_and_group_follow_the_file(calls):
-    files, _ = reads(calls, File("p", filename="p.png", content_type="image/png"),
-                     File("d", filename="d.md", content_type="text/markdown"))
+    files, _ = reads(calls, File("p", visibility="public", filename="p.png", content_type="image/png"),
+                     File("d", visibility="public", filename="d.md", content_type="text/markdown"))
 
     from app.business.file_types import KIND_GROUPS, kind_for
     from app.business.files import BrowseQuery
@@ -446,7 +346,7 @@ def test_a_browsed_files_kind_and_group_follow_the_file(calls):
 
 
 def test_a_browsed_folders_name_depth_and_path_follow_its_base_and_relative_path(calls):
-    files, _ = reads(calls, File("a", filename="Plans/2026/q1/a.md"), File("b", filename="Top/b.md"))
+    files, _ = reads(calls, File("a", visibility="public", filename="Plans/2026/q1/a.md"), File("b", visibility="public", filename="Top/b.md"))
 
     from app.business.files import BrowsedFolder, BrowseQuery
     browsed = files.browse(ALICE, BrowseQuery(path="Plans", recursive=True))
@@ -458,3 +358,117 @@ def test_a_browsed_folders_name_depth_and_path_follow_its_base_and_relative_path
         ("Plans", "Plans", "Plans", 0), ("Top", "Top", "Top", 0)]
     assert set(BrowsedFolder.__dataclass_fields__) == {
         "base", "relative_path", "file_count", "folder_count", "total_count"}
+
+
+BROWSE_TREE = (
+    ("docs/report.pdf", "application/pdf", 300),
+    ("docs/notes.md", "text/markdown", 40),
+    ("docs/deep/data.csv", "text/csv", 120),
+    ("media/shot.png", "image/png", 900),
+    ("media/clip.mp4", "video/mp4", 5000),
+    ("top.txt", "text/plain", 10),
+    ("empty/.keep", "application/octet-stream", 0),
+)
+
+
+def browse_tree(calls, entries=BROWSE_TREE):
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    records = [File(str(i), name, visibility="public", content_type=kind, size=size,
+                    created_at=start + timedelta(minutes=i))
+               for i, (name, kind, size) in enumerate(entries)]
+    files, _ = reads(calls, *records)
+    return files
+
+
+def test_browse_counts_one_level_then_expands_the_selected_folder(calls):
+    files = browse_tree(calls)
+    top = files.browse(MACHINE, BrowseQuery())
+    assert [(f.path, f.file_count, f.folder_count, f.total_count) for f in top.folders] == [
+        ("docs", 2, 1, 3), ("empty", 0, 0, 0), ("media", 2, 0, 2)]
+    assert top.folders[0].name == "docs"
+    assert [f.relative for f in top.files] == ["top.txt"] and top.total == 1
+
+    docs = files.browse(MACHINE, BrowseQuery(path="docs"))
+    assert docs.path == "docs"
+    (subfolder,) = docs.folders
+    assert (subfolder.path, subfolder.relative_path, subfolder.depth) == ("docs/deep", "deep", 0)
+    assert [(f.relative, f.kind, f.group) for f in docs.files] == [
+        ("notes.md", "markdown", "documents"), ("report.pdf", "pdf", "documents")]
+    empty = files.browse(MACHINE, BrowseQuery(path="empty"))
+    assert empty.files == [] and empty.total == 0
+
+
+def test_recursive_browse_returns_every_descendant_and_relative_names(calls):
+    files = browse_tree(calls)
+    top = files.browse(MACHINE, BrowseQuery(recursive=True))
+    assert [(f.path, f.depth) for f in top.folders] == [
+        ("docs", 0), ("docs/deep", 1), ("empty", 0), ("media", 0)]
+    assert {f.relative for f in top.files} == {name for name, _, _ in BROWSE_TREE if name != "empty/.keep"}
+    assert top.total == 6
+    docs = files.browse(MACHINE, BrowseQuery(path="docs", recursive=True))
+    assert {f.relative for f in docs.files} == {"report.pdf", "notes.md", "deep/data.csv"}
+    assert {f.file.filename for f in docs.files} == {"docs/report.pdf", "docs/notes.md", "docs/deep/data.csv"}
+
+
+def test_browse_can_select_only_folders_or_only_files(calls):
+    files = browse_tree(calls)
+    selected = files.browse(MACHINE, BrowseQuery(include="files"))
+    assert selected.folders == [] and [f.relative for f in selected.files] == ["top.txt"]
+    folders = files.browse(MACHINE, BrowseQuery(include="folders"))
+    assert folders.folders and folders.files == [] and folders.total == 0
+
+
+def test_browse_matches_file_paths_and_only_a_folders_own_name(calls):
+    files = browse_tree(calls)
+    for query in (BrowseQuery(recursive=True, q="report"), BrowseQuery(recursive=True, q="REPORT")):
+        found = files.browse(MACHINE, query)
+        assert found.folders == [] and [f.relative for f in found.files] == ["docs/report.pdf"] and found.total == 1
+    deep = files.browse(MACHINE, BrowseQuery(recursive=True, q="deep"))
+    assert [f.path for f in deep.folders] == ["docs/deep"]
+    assert [f.relative for f in deep.files] == ["docs/deep/data.csv"]
+    docs = files.browse(MACHINE, BrowseQuery(recursive=True, q="docs", type_group="documents"))
+    assert docs.total == 2 and docs.type_counts == {"documents": 2, "sheets": 1}
+
+    literal = browse_tree(calls, (("logs/100%_done.txt", "text/plain", 10), ("logs/other.txt", "text/plain", 10)))
+    found = literal.browse(MACHINE, BrowseQuery(recursive=True, q="100%_"))
+    assert [f.relative for f in found.files] == ["logs/100%_done.txt"]
+
+
+def test_browse_type_counts_apply_path_and_depth_before_the_type_filter(calls):
+    files = browse_tree(calls)
+    counts = {"documents": 3, "sheets": 1, "images": 1, "video": 1}
+    assert files.browse(MACHINE, BrowseQuery(recursive=True)).type_counts == counts
+    images = files.browse(MACHINE, BrowseQuery(recursive=True, type_group="images"))
+    assert images.total == 1 and [f.relative for f in images.files] == ["media/shot.png"]
+    assert images.type_counts == counts
+    assert files.browse(MACHINE, BrowseQuery(path="media")).type_counts == {"images": 1, "video": 1}
+    assert files.browse(MACHINE, BrowseQuery(path="docs")).type_counts == {"documents": 2}
+    assert files.browse(MACHINE, BrowseQuery(path="docs", recursive=True)).type_counts == {"documents": 2, "sheets": 1}
+
+
+def test_browse_sorts_by_name_size_or_time_before_paging(calls):
+    files = browse_tree(calls)
+    names = files.browse(MACHINE, BrowseQuery(path="docs", recursive=True))
+    assert [f.relative for f in names.files] == ["deep/data.csv", "notes.md", "report.pdf"]
+    biggest = files.browse(MACHINE, BrowseQuery(recursive=True, sort="size"))
+    assert [f.file.size for f in biggest.files] == [5000, 900, 300, 120, 40, 10]
+    smallest = files.browse(MACHINE, BrowseQuery(recursive=True, sort="size", order="asc"))
+    assert [f.file.size for f in smallest.files] == [10, 40, 120, 300, 900, 5000]
+    latest = files.browse(MACHINE, BrowseQuery(recursive=True, sort="recent"))
+    assert [f.relative for f in latest.files] == [
+        "top.txt", "media/clip.mp4", "media/shot.png", "docs/deep/data.csv", "docs/notes.md", "docs/report.pdf"]
+    seen = []
+    for offset in (0, 2, 4, 6):
+        page = files.browse(MACHINE, BrowseQuery(recursive=True, limit=2, offset=offset))
+        assert page.total == 6
+        seen.extend(f.relative for f in page.files)
+    assert len(seen) == len(set(seen)) == 6
+
+
+def test_browse_can_read_a_folder_larger_than_the_default_flat_page(calls):
+    files = browse_tree(calls, [(f"bulk/file-{i:03d}.txt", "text/plain", 10) for i in range(60)])
+    assert len(files.list_files(MACHINE, FileQuery()).files) == 50
+    browsed = files.browse(MACHINE, BrowseQuery(path="bulk", limit=500))
+    assert browsed.total == len(browsed.files) == 60
+    (folder,) = files.browse(MACHINE, BrowseQuery()).folders
+    assert folder.file_count == folder.total_count == 60

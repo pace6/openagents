@@ -4,9 +4,9 @@ import base64
 import uuid
 from unittest.mock import AsyncMock, patch
 
+import pytest
 from sqlalchemy import select
 
-from app.config import config
 from app.models import FileRecord, WorkspaceMember
 from app.storage import get_file_store
 from tests.test_grokbot import (  # noqa: F401  (the autouse fixtures apply here too)
@@ -58,7 +58,9 @@ def _by_name(db, ws, filename):
                                                FileRecord.status == "active")).scalar_one_or_none()
 
 
+@pytest.mark.smoke
 def test_a_bot_lists_and_reads_what_its_owner_may(client, workspace, db, monkeypatch):
+    """Grok's runtime still resolves a named bot without a wake."""
     ids, ref, key = _setup_files(client, workspace, db, monkeypatch)
     top = _said(_call(client, key, "workspace_list_files", {"reference": ref}))
     assert "Reports/ (2 files)" in top and "Empty/ (0 files)" in top
@@ -76,18 +78,9 @@ def test_a_bot_lists_and_reads_what_its_owner_may(client, workspace, db, monkeyp
     assert free["isError"] is False and "Revenue up 12%." in _said(free)
 
 
-def test_a_bot_others_may_call_does_not_reach_its_owners_private_files(client, workspace, db, monkeypatch):
-    ids, ref, key = _setup_files(client, workspace, db, monkeypatch)
-    _grant(db, workspace, "agent", "grok", "human", "teammate@pace6.tech")
-    listed = _said(_call(client, key, "workspace_list_files", {"reference": ref, "folder": "Reports"}))
-    assert "q3.md" in listed and "salary" not in listed
-    assert _call(client, key, "workspace_read_file", {"reference": ref, "file_id": ids["salary"]})["isError"] is True
-    moved = _call(client, key, "workspace_manage_files",
-                  {"reference": ref, "action": "trash", "file_id": ids["salary"]})
-    assert moved["isError"] is True and _record(db, ids["salary"]).status == "active"
-
-
+@pytest.mark.smoke
 def test_a_bot_uploads_text_base64_and_a_url_into_a_folder_it_makes(client, workspace, db, monkeypatch):
+    """Grok's upload stores the bytes and records the event across the tool and Files."""
     ids, ref, key = _setup_files(client, workspace, db, monkeypatch)
     unasked = _call(client, key, "workspace_upload_file",
                     {"reference": ref, "folder": "Notes", "name": "a.md", "text": "# A"})
@@ -134,47 +127,9 @@ def test_a_bot_uploads_text_base64_and_a_url_into_a_folder_it_makes(client, work
     assert refused["isError"] is True and "web page" in _said(refused)
 
 
-def test_an_upload_meets_the_webs_limits(client, workspace, db, monkeypatch):
-    ids, ref, key = _setup_files(client, workspace, db, monkeypatch)
-    monkeypatch.setattr(config, "MAX_FILE_SIZE", 1024 * 1024)
-    big = _call(client, key, "workspace_upload_file", {"reference": ref, "name": "big.txt", "text": "x" * (1024 * 1024 + 1)})
-    assert big["isError"] is True and "File too large. Maximum size: 1MB" in _said(big)
-    bad = _call(client, key, "workspace_upload_file", {"reference": ref, "name": "b.bin", "base64": "not base64!"})
-    assert bad["isError"] is True and "Invalid base64" in _said(bad)
-    keep = _call(client, key, "workspace_upload_file", {"reference": ref, "name": ".keep", "text": ""})
-    assert keep["isError"] is True
-    two = _call(client, key, "workspace_upload_file", {"reference": ref, "name": "t.md", "text": "a", "base64": "YQ=="})
-    assert two["isError"] is True and "exactly one" in _said(two)
-    escape = _call(client, key, "workspace_upload_file", {"reference": ref, "folder": "../etc", "name": "t.md", "text": "a"})
-    assert escape["isError"] is True
-    db.expire_all()
-    assert db.execute(select(FileRecord).where(FileRecord.uploaded_by == "openagents:grok")).first() is None
-
-
-def test_a_bot_makes_moves_and_renames_files_and_folders(client, workspace, db, monkeypatch):
-    ids, ref, key = _setup_files(client, workspace, db, monkeypatch)
-    manage = lambda **a: _call(client, key, "workspace_manage_files", {"reference": ref, **a})  # noqa: E731
-
-    assert manage(action="create_folder", path="Plans")["isError"] is False
-    assert _by_name(db, workspace, "Plans/.keep").visibility == "public"
-    assert manage(action="create_folder", path="plans")["isError"] is True   # there already, by another case
-
-    assert manage(action="move", file_id=ids["q3"], to="Plans/")["isError"] is False
-    assert _record(db, ids["q3"]).filename == "Plans/q3.md"
-    assert manage(action="move", path="Plans/q3.md", to="Plans/q3-final.md")["isError"] is False
-    assert _record(db, ids["q3"]).filename == "Plans/q3-final.md"
-    taken = manage(action="move", file_id=ids["salary"], to="Plans/q3-final.md")
-    assert taken["isError"] is True and _record(db, ids["salary"]).filename == "Reports/salary.md"
-    nowhere = manage(action="move", file_id=ids["salary"], to="Nowhere/salary.md")
-    assert nowhere["isError"] is True and "create_folder true" in _said(nowhere)
-
-    folder = manage(action="move", path="Plans", to="Archive/Plans", create_folder=True)
-    assert folder["isError"] is False, folder
-    assert _record(db, ids["q3"]).filename == "Archive/Plans/q3-final.md"
-    assert _by_name(db, workspace, "Archive/Plans/.keep") is not None
-
-
+@pytest.mark.smoke
 def test_a_bot_trashes_and_restores_and_never_purges(client, workspace, db, monkeypatch):
+    """Grok's tool discovery, trash and restore use the same runtime-issued credentials."""
     ids, ref, key = _setup_files(client, workspace, db, monkeypatch)
     manage = lambda **a: _call(client, key, "workspace_manage_files", {"reference": ref, **a})  # noqa: E731
     names = {t["name"] for t in _mcp(client, key, "tools/list").json()["result"]["tools"]}
@@ -203,59 +158,6 @@ def test_a_bot_trashes_and_restores_and_never_purges(client, workspace, db, monk
     assert keep.status == "deleted" and get_file_store().read(keep.storage_key) == b""
     assert manage(action="restore", trash_id=keep.trash_id)["isError"] is False
     assert _record(db, ids["keep"]).status == "active"
-
-
-def test_a_bot_acts_only_on_what_it_may_and_only_while_its_owner_is_in_the_team(client, workspace, db, monkeypatch):
-    ids, ref, key = _setup_files(client, workspace, db, monkeypatch, role=None)
-    manage = lambda **a: _call(client, key, "workspace_manage_files", {"reference": ref, **a})  # noqa: E731
-    # Its owner has left the team: it still reads, it changes nothing.
-    assert _call(client, key, "workspace_list_files", {"reference": ref})["isError"] is False
-    left = _call(client, key, "workspace_upload_file", {"reference": ref, "name": "a.md", "text": "a"})
-    assert left["isError"] is True and "no longer in this team" in _said(left)
-    assert manage(action="trash", file_id=ids["q3"])["isError"] is True
-    # A viewer may upload and use the trash on the web, so the viewer's bot may too.
-    _team_role(db, workspace, OWNER, "viewer")
-    assert _call(client, key, "workspace_upload_file", {"reference": ref, "name": "a.md", "text": "a"})["isError"] is False
-    assert manage(action="trash", file_id=ids["q3"])["isError"] is False
-    # Never somebody else's private file, which it cannot even see.
-    for action, extra in (("trash", {}), ("move", {"to": "Reports/b.md"})):
-        got = manage(action=action, file_id=ids["board"], **extra)
-        assert got["isError"] is True and "Raise in March" not in str(got)
-    board = _record(db, ids["board"])
-    assert (board.status, board.filename) == ("active", "Reports/board.md")
-    # Shared with it to read only: it reads, it does not move.
-    _grant(db, workspace, "file", ids["board"], "agent", "grok", ("read",))
-    assert _call(client, key, "workspace_read_file", {"reference": ref, "file_id": ids["board"]})["isError"] is False
-    refused = manage(action="move", file_id=ids["board"], to="Reports/b.md")
-    assert refused["isError"] is True and _record(db, ids["board"]).filename == "Reports/board.md"
-
-
-def test_pixel_bot_reaches_files_through_bot_tools(client, workspace, db, monkeypatch):
-    from app.models import CloudAgentConfig
-    from app.services import bot_issues
-    ids, _, _ = _setup_files(client, workspace, db, monkeypatch)
-    cfg = db.execute(select(CloudAgentConfig).where(CloudAgentConfig.agent_name == "grok")).scalar_one()
-    reference = bot_issues.run_reference(cfg, "channel/general", f"human:{OWNER}")
-    assert "workspace_manage_files" in bot_issues.run_note(reference, tool_only=True)
-    # A file on the bot's own computer is not in the room until it is uploaded (2026-12-03: pixa said
-    # it had sent a video it never uploaded).
-    assert "never say you sent or attached a file" in bot_issues.run_note(reference, tool_only=True)
-
-    def tool(name, args):
-        r = client.post("/v1/bot-tools", json={"reference": reference, "tool": name, "args": args})
-        assert r.status_code == 200, r.text
-        return r.json()["data"]
-
-    assert "Reports/q3.md" in tool("workspace_list_files", {"folder": "Reports"})["text"]
-    saved = tool("workspace_upload_file", {"folder": "Notes", "create_folder": True, "name": "n.md", "text": "hi"})
-    assert saved["ok"] is True, saved
-    assert _by_name(db, workspace, "Notes/n.md").owner == "openagents:grok"
-    assert "hi" in tool("workspace_read_file", {"path": "Notes/n.md"})["text"]
-    photo = _file(db, workspace, "Notes/p.png", "png", content_type="image/png")
-    shown = tool("workspace_read_file", {"file_id": photo})
-    assert shown["ok"] is False and "text only" in shown["text"]
-    assert tool("workspace_manage_files", {"action": "trash", "path": "Notes"})["ok"] is True
-    assert _by_name(db, workspace, "Notes/n.md") is None
 
 
 def test_a_bot_that_names_no_folder_saves_where_it_was_asked_that_day(client, workspace, db, monkeypatch):

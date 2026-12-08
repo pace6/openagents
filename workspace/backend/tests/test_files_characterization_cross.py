@@ -27,6 +27,8 @@ from tests.files_helpers import (  # noqa: F401
 )
 from tests.test_web_projects import body as project_body
 
+pytestmark = pytest.mark.smoke
+
 
 @pytest.fixture
 def http(integration_app):
@@ -148,7 +150,9 @@ def _title(workspace):
                                                          Channel.name == "r1")).one()
 
 
+@pytest.mark.smoke
 def test_a_room_rename_moves_its_folder_in_the_same_commit(http, db, workspace, store, sign_in):
+    """Room's folder bridge and the room rename commit together."""
     fid, url = _room_file(http, db, workspace, sign_in)
 
     def committed(table):

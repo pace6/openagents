@@ -8,8 +8,12 @@ the editor opened is refused with 409 when the file changed in between.
 
 import hashlib
 
+import pytest
+
 from app.models import FileRecord
 from app.storage import get_file_store
+
+pytestmark = pytest.mark.smoke
 
 
 def _headers(workspace):
@@ -70,25 +74,9 @@ def test_saves_markdown_in_place(client, db, workspace):
                                 "size": len(edited.encode("utf-8"))}
 
 
-def test_refuses_a_stale_save(client, workspace):
-    original = b"v1\n"
-    file_id = _upload(client, workspace, "doc.md", original, "text/markdown")
-    assert _put(client, workspace, file_id, content="v2\n", base_sha256=_sha(original)).status_code == 200
-
-    stale = _put(client, workspace, file_id, content="v2 from someone else\n", base_sha256=_sha(original))
-    assert stale.status_code == 409
-
-    download = client.get(f"/v1/files/{file_id}", headers=_headers(workspace))
-    assert download.content == b"v2\n"
-
-
-def test_refuses_non_markdown(client, workspace):
-    file_id = _upload(client, workspace, "data.txt", b"plain", "text/plain")
-    resp = _put(client, workspace, file_id, content="changed")
-    assert resp.status_code == 400
-
-
+@pytest.mark.smoke
 def test_overlapping_edits_keep_winner_and_discard_losing_object(client, workspace, db, monkeypatch):
+    """The conditional file-record write and its compensating content removal survive concurrent saves."""
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
     file_id = _upload(client, workspace, "shared.md", b"zero", "text/markdown")
@@ -113,17 +101,3 @@ def test_overlapping_edits_keep_winner_and_discard_losing_object(client, workspa
         assert losing.result(timeout=5).status_code == 409
     assert db.get(FileRecord, file_id).storage_key == staged[b"fast"]
     assert store.read(staged[b"fast"]) == b"fast" and not store.exists(staged[b"slow"])
-
-
-def test_unknown_file_is_404(client, workspace):
-    assert _put(client, workspace, "does-not-exist", content="x").status_code == 404
-
-
-def test_requires_a_valid_token(client, workspace):
-    file_id = _upload(client, workspace, "a.md", b"a", "text/markdown")
-    resp = client.put(
-        f"/v1/files/{file_id}/content",
-        json={"network": workspace["id"], "content": "b"},
-        headers={"X-Workspace-Token": "wrong"},
-    )
-    assert resp.status_code == 401

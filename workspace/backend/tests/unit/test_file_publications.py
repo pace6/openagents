@@ -5,140 +5,28 @@ import hashlib
 import io
 import json
 import zipfile
-from urllib.parse import urlsplit
 
 import pytest
 
 from app.business.file_publications import (
-    LIVE_PREVIEW_TYPE, PROJECT_TYPE, BundleFile, FilePublications, LivePreview, LivePreviewView, PreviewRequest,
-    ProjectInfo, ProjectRequest, PublicationRoom, TicketGrant, UrlParts, build_bundle, live_preview_of,
+    LIVE_PREVIEW_TYPE, MAX_BUNDLE_BYTES, PROJECT_TYPE, BundleFile, FilePublications, LivePreview, LivePreviewView, PreviewRequest,
+    ProjectInfo, ProjectRequest, PublicationRoom, TicketGrant, build_bundle, live_preview_of,
     live_preview_url, open_bundle, project_revision,
 )
-from app.business.file_writes import FileWriter, NewFile
+from app.business.file_writes import FileWriter
 from app.business.files import AgentReader, FileRejected, MachineReader, PersonReader, RequestCredential
-from tests.unit.test_file_writes import File, MemoryAccess, MemoryWork
+from tests.fakes.files import (
+    File, MemoryAccess, MemoryContent, MemoryRecords, MemoryRooms, MemoryTickets, MemoryWork, split,
+)
 
 ALICE = PersonReader("alice@test", "member")
 URL = "https://site.example.test/page"
 PAGE = BundleFile("index.html", base64.b64encode(b"<p>hi</p>").decode())
 
 
-class MemoryRecords:
-    def __init__(self, log, *files):
-        self.log = log
-        self.records = {f.id: f for f in files}
-        self.on_save = None
-
-    def workspace_id(self):
-        return "w1"
-
-    def by_id(self, file_id):
-        self.log.append(("by_id", file_id))
-        return self.records.get(file_id)
-
-    def lock(self, file_id):
-        self.log.append(("lock", file_id))
-        return self.records.get(file_id)
-
-    def add(self, new: NewFile, *, flush):
-        self.log.append(("add", new.filename, flush))
-        record = File(new.id, new.filename, visibility=new.visibility, content_type=new.content_type, size=new.size,
-                      storage_key=new.storage_key, uploaded_by=new.uploaded_by, owner=new.owner,
-                      channel_name=new.channel_name)
-        self.records[record.id] = record
-        return record
-
-    def save(self, file):
-        self.log.append(("save", file.id))
-
-
-class MemoryContent:
-    def __init__(self, log, stored=None):
-        self.log = log
-        self.stored = dict(stored or {})
-        self.failing_drops = set()
-        self.during_drop = None
-
-    def store_now(self, workspace_id, file_id, name, data):
-        self.log.append(("store_now", name))
-        key = f"{workspace_id}/{file_id}/{name}"
-        self.stored[key] = data
-        return key
-
-    def load(self, file):
-        self.log.append(("load", file.id))
-        if file.storage_key not in self.stored:
-            raise FileNotFoundError(file.storage_key)
-        return self.stored[file.storage_key]
-
-    def drop_now(self, key):
-        self.log.append(("drop_now", key))
-        if self.during_drop:
-            self.during_drop(key)
-        if key in self.failing_drops:
-            raise OSError("gone")
-        self.stored.pop(key, None)
-
-
-class MemoryRooms:
-    """Room records by name (PublicationRoom facts) and the one-to-one chats that hold a message."""
-
-    def __init__(self, log, rooms=None, chats=()):
-        self.log = log
-        self.rooms = rooms if rooms is not None else {}
-        self.chats = set(chats)
-
-    def room(self, reader, name):
-        self.log.append(("room", name))
-        return self.rooms.get(name)
-
-    def chat_has_message(self, first, second):
-        self.log.append(("chat", first, second))
-        return (first, second) in self.chats
-
-
-class MemoryTickets:
-    def __init__(self, log, grants=None, open_workspaces=("w1",), roles=None, members=None, readable=()):
-        self.log = log
-        self.grants = dict(grants or {})
-        self.open_workspaces = set(open_workspaces)
-        self.roles = dict(roles or {})
-        self.members = dict(members or {})
-        self.readable_ids = set(readable)
-        self.readers = []
-
-    def issue(self, reader, record, seconds):
-        self.log.append(("issue", record.id, seconds))
-        return "token"
-
-    def grant(self, token):
-        self.log.append(("grant", token))
-        return self.grants.get(token)
-
-    def workspace_open(self, workspace_id):
-        return workspace_id in self.open_workspaces
-
-    def role(self, workspace_id, email):
-        return self.roles.get(email)
-
-    def agent_owner(self, workspace_id, agent_name):
-        return (agent_name in self.members, self.members.get(agent_name))
-
-    def readable(self, workspace_id, reader, record):
-        self.readers.append(reader)
-        return record.id in self.readable_ids
-
-
 class Work(MemoryWork):
     def open(self):
         self.log.append("open")
-
-
-def split(url):
-    """The UrlSplitter double: the standard library's reading of a URL."""
-    parts = urlsplit(url)
-    parts.port
-    return UrlParts(parts.scheme, parts.hostname or "", bool(parts.username or parts.password))
 
 
 class FailingWork(Work):
@@ -153,9 +41,10 @@ def log():
 
 
 def publications(log, *files, stored=None, rooms=None, chats=(), tickets=None, work=None, **access):
-    records = MemoryRecords(log, *files)
+    access = MemoryAccess(log, **access)
+    records = MemoryRecords(log, *files, access=access)
     content = MemoryContent(log, stored)
-    ops = FilePublications(work or Work(log), records, content, MemoryAccess(log, **access),
+    ops = FilePublications(work or Work(log), records, content, access,
                            MemoryRooms(log, rooms, chats), tickets or MemoryTickets(log), split)
     return ops, records, content
 
@@ -214,20 +103,30 @@ def test_a_projects_revision_names_its_stored_bundle():
 @pytest.mark.parametrize("url, message", [
     ("", "Enter the full preview address, for example https://name.trycloudflare.com."),
     ("https://a b.test/", "Enter the full preview address, for example https://name.trycloudflare.com."),
+    ("https://x.test/a b", "Enter the full preview address, for example https://name.trycloudflare.com."),
     ("https://" + "a" * 2050, "Enter the full preview address, for example https://name.trycloudflare.com."),
     ("https://host:port/", "The preview address is not a valid URL."),
+    ("https://x.test:99999/", "The preview address is not a valid URL."),
     ("https:///path", "The preview address has no host."),
+    ("https://", "The preview address has no host."),
+    ("javascript:alert(1)", "The preview address has no host."),
+    ("data:text/html,hi", "The preview address has no host."),
     ("https://user:pw@host.test/", "Remove the user name or password from the preview address."),
+    ("https://user:pw@x.test/", "Remove the user name or password from the preview address."),
     ("http://example.com/", "Use an https address. Browsers block plain http pages inside the workspace; "
                             "a tunnel such as cloudflared gives your local server an https address."),
     ("ftp://example.com/", "Only https addresses can be previewed."),
+    ("ftp://x.test/", "Only https addresses can be previewed."),
 ])
 def test_a_live_preview_url_is_refused_with_its_reason(url, message):
     refused = rejected(lambda: live_preview_url(url, split))
     assert (refused.reason, refused.message) == ("invalid", message)
 
 
-@pytest.mark.parametrize("url", ["https://site.test/", "http://localhost:3000/", "http://127.0.0.1/", "http://[::1]:8/"])
+@pytest.mark.parametrize("url", [
+    "https://site.test/", "http://localhost:3000/", "http://127.0.0.1/", "http://[::1]:8/",
+    "http://127.0.0.1:8080/x", "https://example.com",
+])
 def test_a_live_preview_shows_https_anywhere_and_http_on_this_machine(url):
     assert live_preview_url(f"  {url} ", split) == url
 
@@ -255,14 +154,14 @@ def test_a_publication_that_is_not_an_active_one_of_its_kind_here_is_missing_bef
     ops, _, _ = publications(log, *([record] if record else []), reads={"alice@test": {"p"}})
     refused = rejected(lambda: ops.project_info(ALICE, "p"))
     assert (refused.reason, refused.message) == ("missing", "Project not available.")
-    assert ("readable", "p") not in log
+    assert not any(step[0] == "readable" for step in log if isinstance(step, tuple))
 
 
 def test_a_publication_the_reader_may_not_read_is_missing(log):
     ops, _, _ = publications(log, a_preview())
     refused = rejected(lambda: ops.live_preview(ALICE, "v"))
     assert (refused.reason, refused.message) == ("missing", "Live preview not available.")
-    assert log[-1] == ("readable", "v")
+    assert (log[-1][0], log[-1][2]) == ("readable", "v")
 
 
 def test_a_projects_info_is_found_unlocked_and_asks_no_act_right(log):
@@ -275,7 +174,7 @@ def test_an_opened_live_preview_reads_its_content_then_answers_the_act_right_wit
     stored = {"key-v": json.dumps({"url": URL, "title": "Signup"}).encode()}
     ops, _, _ = publications(log, a_preview(), stored=stored, reads={"alice@test": {"v"}}, acts={"alice@test": {"v"}})
     assert ops.open_live_preview(ALICE, "v") == LivePreviewView("v", URL, "Signup", True)
-    assert [e for e in log if e[0] == "hold"] == [("hold", "alice@test")]
+    assert [e[1].reader for e in log if e[0] == "hold"] == [ALICE]
     assert log.index(("load", "v")) < max(i for i, e in enumerate(log) if e[0] == "right")
 
 
@@ -291,7 +190,7 @@ def test_a_project_preview_checks_the_bundle_commits_a_ticket_then_answers_the_a
     ops, _, _ = publications(log, a_project(), stored=stored, reads={"alice@test": {"p"}})
     preview = ops.open_project_preview(ALICE, "p")
     assert (preview.entrypoint, preview.files, preview.can_update, preview.ticket, preview.expires_in) == (
-        "index.html", ["a.js", "index.html"], False, "token", 3600)
+        "index.html", ["a.js", "index.html"], False, "ticket-1", 3600)
     order = [e if isinstance(e, str) else e[0] for e in log]
     assert order.index("open") < order.index("load") < order.index("issue") < order.index("write") \
         < order.index("commit") < len(order) - 1 - order[::-1].index("right")
@@ -302,6 +201,16 @@ def test_a_project_preview_of_a_bad_bundle_is_missing_and_issues_no_ticket(log):
     refused = rejected(lambda: ops.open_project_preview(ALICE, "p"))
     assert (refused.reason, refused.message) == ("missing", "Project bundle is unavailable or invalid.")
     assert not any(e[0] == "issue" for e in log if isinstance(e, tuple)) and commits(log) == 0
+
+
+def test_project_preview_refuses_oversized_stored_content_before_issuing_a_ticket(log):
+    compressed = io.BytesIO()
+    with zipfile.ZipFile(compressed, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("__openagents_project__.json", '{"entrypoint":"index.html"}')
+        archive.writestr("index.html", "x" * (MAX_BUNDLE_BYTES + 1))
+    ops, _, _ = publications(log, a_project(), stored={"key-p": compressed.getvalue()}, reads={"alice@test": {"p"}})
+    assert rejected(lambda: ops.open_project_preview(ALICE, "p")).reason == "missing"
+    assert not any(isinstance(step, tuple) and step[0] == "issue" for step in log)
 
 
 def grant(kind="human", email="alice@test", agent_name=None, key="key-p", expired=False):
@@ -359,6 +268,30 @@ def test_a_built_bundle_opens_with_its_manifest():
     opened = open_bundle(build_bundle("index.html", (PAGE, BundleFile("a/b.js", "eA=="))))
     assert (opened.entrypoint, opened.files) == ("index.html", ["a/b.js", "index.html"])
     assert opened.archive.read("index.html") == b"<p>hi</p>"
+
+
+@pytest.mark.parametrize("path", [
+    "../secret", "/absolute", "assets/../../secret", ".env", "node_modules/pkg.js",
+    "assets\\evil.js", "a%2fb", "index.html",
+])
+def test_project_publication_rejects_an_unsafe_or_duplicate_asset_path(log, path):
+    ops, _, content = publications(log)
+    attempt = project(files=(PAGE, BundleFile(path, "eA==")))
+    denied = rejected(lambda: ops.publish_web_project(writer(), None, attempt))
+    assert (denied.reason, denied.message) == (
+        "invalid", "Project paths must be unique, relative, and exclude hidden files and dependency folders.")
+    assert content.stored == {} and commits(log) == 0
+
+
+def test_project_publication_rejects_a_missing_entry_or_invalid_encoding(log):
+    ops, _, content = publications(log)
+    for attempt, expected in (
+        (project(bad_bundle=True), "The entry page was not included in the project."),
+        (project(files=(BundleFile("index.html", "!!invalid"),)), "Invalid file content."),
+    ):
+        denied = rejected(lambda: ops.publish_web_project(writer(), None, attempt))
+        assert (denied.reason, denied.message) == ("invalid", expected)
+    assert content.stored == {} and commits(log) == 0
 
 
 def test_stored_live_preview_content_is_read_without_the_store(log):
@@ -576,3 +509,6 @@ def test_a_new_live_preview_is_named_for_its_host(log):
         "site.example.test", "site.example.test.livepreview.json", "r1")
     assert published.record.storage_key.endswith("/live-preview.json")
     assert published.change.payload["content_type"] == LIVE_PREVIEW_TYPE
+    url = "https://ray-retired-actual-advocate.trycloudflare.com/signup-preview/index.html"
+    made = ops.publish_live_preview(writer(), None, preview(url=url))
+    assert made.title == "ray-retired-actual-advocate.trycloudflare.com"
