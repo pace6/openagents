@@ -234,55 +234,6 @@ def test_signed_tool_derives_the_requester_rejects_dm_context_and_checks_only_it
         assert reader.get(ApprovalRequest, approval_id).status == "pending"
 
 
-@pytest.mark.parametrize("method", ["GET", "POST", "DELETE"])
-def test_artifact_link_checks_location_before_credentials_and_separates_read_from_management(
-    client, workspace, sign_in, method,
-):
-    owner = sign_in(workspace, "file-owner")
-    reader = sign_in(workspace, "other-member")
-    file_id = upload_public_file(client, workspace, owner)
-    key = {"network": workspace["id"], "kind": "file", "id": file_id}
-
-    def call(headers, **changes):
-        query = {**key, **changes}
-        payload = {"json": query} if method == "POST" else {"params": query}
-        return client.request(method, "/v1/public-shares", headers=headers, **payload)
-
-    invalid = {"X-Workspace-Token": "invalid-credential"}
-    assert_error(call(invalid, network="absent", kind="other"), 400, "kind must be file or knowledge")
-    assert_error(call(invalid, network="absent"), 404, "Not found")
-    assert_error(call(invalid, id=str(uuid.uuid4())), 404, "Not found")
-    assert_error(call(invalid), 401, "Invalid workspace credentials")
-    if method == "GET":
-        token = saved(publish_file(client, workspace, file_id, owner))["link"]["token"]
-        assert saved(call(owner))["link"]["token"] == token
-        readback = saved(call(reader))
-        assert readback["can_manage"] is False and readback["link"]["active"] is True
-        assert set(readback["link"]) == {"active", "created_at", "snapshot_at", "expires_at"}
-    elif method == "POST":
-        assert_error(call(machine(workspace)), 403, "Only a signed-in person can create a public link")
-        assert_error(call(reader), 403, "Only the artifact's owner or an admin can create a public link")
-    else:
-        error = "Only the artifact's owner or an admin can revoke a public link"
-        assert_error(call(machine(workspace)), 403, error)
-        assert_error(call(reader), 403, error)
-
-
-@pytest.mark.parametrize("method", ["GET", "POST", "DELETE"])
-def test_public_share_requires_read_access_even_for_a_signed_admin(client, workspace, sign_in, method):
-    owner = sign_in(workspace, "artifact-owner")
-    admin = sign_in(workspace, "artifact-admin", "admin")
-    file_id = upload_file(client, workspace, owner, visibility="private")
-    token = saved(publish_file(client, workspace, file_id, owner))["link"]["token"]
-    query = {"network": workspace["id"], "kind": "file", "id": file_id}
-    payload = {"json": query} if method == "POST" else {"params": query}
-
-    response = client.request(method, "/v1/public-shares", headers=admin, **payload)
-
-    assert_error(response, 403, "No access to this artifact")
-    assert saved(client.get("/v1/public-shares", params=query, headers=owner))["link"]["token"] == token
-
-
 def test_public_share_dedupe_uses_artifact_and_room_but_ignores_agent_reason_and_expiry(
     client, db, workspace, sign_in,
 ):

@@ -85,6 +85,10 @@ class MemoryShares:
         self.existing = replace(link, revoked_at=stamp)
         self.calls.append("flush revocation")
 
+    def revoke(self, kind, keys, when):
+        if self.existing.resource_kind == kind and self.existing.resource_id in keys:
+            self.retire(self.existing, when)
+
     def lock_retiring(self, link):
         assert link is self.existing and link.revoked_at is None
         self.calls.append("lock previous")
@@ -227,3 +231,65 @@ def test_artifact_read_permission_precedes_publication_management_and_expiry():
         shares.publish_public_share(artifact, memory.existing.expires_at)
     assert error.value.status == 403
     assert memory.calls == ["rollback"]
+
+@pytest.mark.parametrize(("network", "kind", "key", "status", "detail"), [
+    ("absent", "other", "file", 400, "kind must be file or knowledge"),
+    ("absent", "file", "file", 404, "Not found"),
+    ("workspace", "file", "absent", 404, "Not found"),
+], ids=["kind-first", "absent-workspace", "absent-artifact"])
+def test_locate_refuses_invalid_location_before_any_actor_lookup(network, kind, key, status, detail):
+    shares = MemoryShares().operations()
+    with pytest.raises(PublicShareRefused, match=detail) as refused:
+        shares.locate(network, kind, key)
+    assert refused.value.status == status
+
+
+def test_an_active_link_receipt_reveals_the_token_only_to_its_manager(monkeypatch):
+    memory = MemoryShares()
+    memory.existing = replace(memory.existing, expires_at=None)
+    shares = memory.operations()
+    located = shares.locate("workspace", "file", "file")
+    assert shares.read_public_share(located)["link"]["token"] == "previous"
+    creator = MemoryShares()
+    monkeypatch.setattr(memory, "member", lambda _workspace, _email: creator)
+    memory.manager = False
+    visible = shares.read_public_share(located)
+
+    assert visible["can_manage"] is False and visible["link"]["active"] is True
+    assert set(visible["link"]) == {"active", "created_at", "snapshot_at", "expires_at"}
+
+
+@pytest.mark.parametrize(("action", "actor", "detail"), [
+    ("publish_public_share", "machine", "Only a signed-in person can create a public link"),
+    ("publish_public_share", "human", "Only the artifact's owner or an admin can create a public link"),
+    ("revoke_public_share", "machine", "Only the artifact's owner or an admin can revoke a public link"),
+    ("revoke_public_share", "human", "Only the artifact's owner or an admin can revoke a public link"),
+], ids=["publish-machine", "publish-reader", "revoke-machine", "revoke-reader"])
+def test_public_link_management_refuses_a_machine_or_read_only_person(action, actor, detail):
+    memory = MemoryShares()
+    memory.kind = actor
+    memory.manager = actor == "machine"
+    shares = memory.operations()
+    located = shares.locate("workspace", "file", "file")
+    args = (None,) if action == "publish_public_share" else ()
+
+    with pytest.raises(PublicShareRefused, match=detail) as refused:
+        getattr(shares, action)(located, *args)
+    assert refused.value.status == 403
+
+
+@pytest.mark.parametrize("action", ["read_public_share", "publish_public_share", "revoke_public_share"])
+def test_every_link_operation_refuses_an_administrator_without_read_access(action):
+    memory = MemoryShares()
+    memory.readable = False
+    memory.existing = replace(memory.existing, expires_at=None)
+    shares = memory.operations()
+    located = shares.locate("workspace", "file", "file")
+    args = (None,) if action == "publish_public_share" else ()
+
+    with pytest.raises(PublicShareRefused, match="No access to this artifact") as refused:
+        getattr(shares, action)(located, *args)
+    assert refused.value.status == 403
+
+    memory.readable = True
+    assert shares.read_public_share(located)["link"]["token"] == "previous"
