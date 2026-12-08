@@ -154,3 +154,20 @@ def test_quiet_notification_still_inserts_without_registering_delivery(inbox):
     assert memory.rows[row.id] is row
     assert memory.calls == ["open", "insert", "commit"]
     assert memory.effects == []
+
+
+@pytest.mark.parametrize(("kwargs", "expected_push"), [
+    ({"push": False}, False),
+    ({"priority": "high"}, True),
+], ids=["no-push", "high-without-reason"])
+def test_legacy_notify_delegates_the_original_push_setting_and_omitted_reason(monkeypatch, kwargs, expected_push):
+    from app.infrastructure.postgres import notifications
+    from app.services.notify import notify
+
+    drafts = []
+    monkeypatch.setattr(notifications, "stage_notification_in_session",
+                        lambda _db, _workspace, draft, **_kwargs: drafts.append(draft))
+    notify(object(), "workspace", source="system:test", title="t", message="m", **kwargs)
+
+    draft, = drafts
+    assert (draft.push, draft.reason) == (expected_push, None)

@@ -94,6 +94,20 @@ def test_notification_detail_maps_a_missing_row(client, inbox_workspace, notice_
     port.read_notification.assert_called_once_with("absent", WorkspaceCredentials(inbox_workspace["token"], None))
 
 
+def test_notification_detail_passes_missing_or_bad_credentials(client, notice_port):
+    port, _ = notice_port
+    port.read_notification.side_effect = NotificationRefused(401, "Invalid credentials")
+
+    missing = client.get("/v1/notifications/note-42")
+    assert missing.status_code == 401
+    port.read_notification.assert_called_once_with("note-42", WorkspaceCredentials(None, None))
+
+    port.read_notification.reset_mock()
+    wrong = client.get("/v1/notifications/note-42", headers={"X-Workspace-Token": "wrong"})
+    assert wrong.status_code == 401
+    port.read_notification.assert_called_once_with("note-42", WorkspaceCredentials("wrong", None))
+
+
 def test_notification_list_normalizes_query_and_serializes_approval_status(
         client, inbox_workspace, sign_in, notice_port):
     port, row = notice_port

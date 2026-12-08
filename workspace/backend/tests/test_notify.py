@@ -43,58 +43,6 @@ def _device(db, workspace_id: str, token: str = "TOKEN-1", prefs=None, email="te
     return row
 
 
-class TestNotifyFilesAndPushes:
-    def test_push_fires_only_after_commit(self, db, workspace, captured_push):
-        from app.services.notify import notify
-
-        notify(
-            db, workspace["id"],
-            source="openagents:alpha", title="t", message="m",
-        )
-        # Still in the caller's transaction — the phone must not know yet.
-        assert captured_push == []
-
-        db.commit()
-        assert len(captured_push) == 1
-        assert captured_push[0]["title"] == "t"
-
-    def test_rollback_sends_nothing(self, db, workspace, captured_push):
-        from app.services.notify import notify
-
-        notify(db, workspace["id"], source="system:test", title="t", message="m")
-        db.rollback()
-        assert captured_push == []
-
-    def test_push_false_files_without_sending(self, db, workspace, captured_push):
-        from app.services.notify import notify
-
-        record = notify(
-            db, workspace["id"],
-            source="system:campaign", title="credits", message="m", push=False,
-        )
-        db.commit()
-
-        assert db.query(NotificationRecord).filter_by(id=record.id).count() == 1
-        assert captured_push == []
-
-    def test_reason_defaults_to_task_completed(self, db, workspace, captured_push):
-        from app.services.notify import notify
-
-        notify(db, workspace["id"], source="system:test", title="t", message="m")
-        db.commit()
-        assert captured_push[0]["reason"] == "task_completed"
-
-    def test_high_priority_alone_does_not_become_approval(self, db, workspace, captured_push):
-        """Muting "Approval Requests" must not silence urgent errors."""
-        from app.services.notify import notify
-
-        notify(
-            db, workspace["id"],
-            source="system:test", title="t", message="m", priority="high",
-        )
-        db.commit()
-        assert captured_push[0]["reason"] == "task_completed"
-
 class TestFanoutForNotification:
     def _fanout(self, monkeypatch, snapshot):
         """Run the real fan-out against the test database.
@@ -173,20 +121,6 @@ class TestFanoutForNotification:
 
 
 class TestNotificationEndpoints:
-    def test_get_one_requires_credentials(self, client, workspace, captured_push):
-        created = client.post("/v1/notifications", json={
-            "network": workspace["id"],
-            "source": "openagents:alpha",
-            "title": "t",
-            "message": "m",
-        }, headers={"X-Workspace-Token": workspace["token"]}).json()["data"]
-
-        assert client.get(f"/v1/notifications/{created['id']}").status_code == 401
-        assert client.get(
-            f"/v1/notifications/{created['id']}",
-            headers={"X-Workspace-Token": "wrong"},
-        ).status_code == 401
-
     def test_list_carries_kind_and_action_ref(self, client, workspace, captured_push, monkeypatch):
         """An approval request that waits for a person files an inbox row the web client can
         render as an actionable card: GET /v1/notifications returns `kind`,
