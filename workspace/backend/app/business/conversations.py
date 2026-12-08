@@ -119,6 +119,18 @@ class DirectHistory:
 
 
 @dataclass(frozen=True)
+class ThreadHistory:
+    request: RoomHistory | DirectHistory | None
+    after: HistoryAnchor | None
+    missing_until_id: bool
+
+    def batch(self, offset: int, limit: int) -> RoomHistory | DirectHistory | None:
+        if self.request is None:
+            return None
+        return replace(self.request, window=replace(self.request.window, offset=offset, limit=limit, after=self.after))
+
+
+@dataclass(frozen=True)
 class Page:
     rows: list[Message]
     after_position: dict | None = None
@@ -159,7 +171,8 @@ class Messages(Protocol):
     def page(self, request: Poll | RoomHistory | DirectHistory,
              selection: HistorySelection = HistorySelection()) -> Page: ...
 
-    def history_anchor(self, request: RoomHistory | DirectHistory, message_id: str) -> HistoryAnchor | None: ...
+    def history_anchor(self, request: RoomHistory | DirectHistory, message_id: str,
+                       selection: HistorySelection) -> HistoryAnchor | None: ...
 
     def save_read_marker(self, person: str, markers: dict[str, int | None]) -> tuple[dict, dict]: ...
 
@@ -185,7 +198,8 @@ class ConversationReadPort(Protocol):
 
     def read_dm(self, request: Poll | DirectHistory) -> Page: ...
 
-    def history_anchor(self, request: RoomHistory | DirectHistory, message_id: str) -> HistoryAnchor | None: ...
+    def plan_thread_history(self, target: str, source: str | None, snapshot: int,
+                            addressed: HistoryAnchor | None, until_id: str | None) -> ThreadHistory: ...
 
     def complete_assistant_read(self, room: str, agent: str, note: str) -> bool: ...
 
@@ -253,8 +267,24 @@ class ConversationReads:
             return self._run(self.messages.page, request)
         return self._run(self.messages.page, request, self._history_selection(request.window))
 
-    def history_anchor(self, request: RoomHistory | DirectHistory, message_id: str) -> HistoryAnchor | None:
-        return self._run(self.messages.history_anchor, request, message_id)
+    def plan_thread_history(self, target: str, source: str | None, snapshot: int,
+                            addressed: HistoryAnchor | None, until_id: str | None) -> ThreadHistory:
+        window = SnapshotHistory(snapshot, 0, 0, addressed.id if addressed is not None else None)
+        request = None
+        if target.startswith("channel/"):
+            request = RoomHistory(target.removeprefix("channel/"), window)
+        elif source and target != source:
+            request = DirectHistory(source, target, window)
+
+        after = None
+        if until_id is not None:
+            if addressed is not None and addressed.id == until_id:
+                after = addressed
+            elif request is not None and "\x00" not in until_id:
+                anchor = self._run(self.messages.history_anchor, request, until_id, self._history_selection(window))
+                if anchor is not None and anchor.timestamp < snapshot:
+                    after = anchor
+        return ThreadHistory(request, after, missing_until_id=until_id is not None and after is None)
 
     def complete_assistant_read(self, room: str, agent: str, note: str) -> bool:
         return self._run(self.notes.complete_read, room, agent, note)

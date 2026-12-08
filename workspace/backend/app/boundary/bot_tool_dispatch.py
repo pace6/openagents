@@ -3,7 +3,6 @@
 import asyncio
 import re
 import time
-from dataclasses import replace
 from typing import Optional
 
 from app.boundary.issue_tools import call_issue_tool
@@ -11,7 +10,7 @@ from app.boundary.approvals import call_approval_tool
 from app.boundary.bot_change_tools import call_file_tool, call_knowledge_tool
 from app.boundary.bot_resource_access import attachments_for_post
 from app.boundary.conversations import conversation_reads, file_context_for, knowledge_context_for
-from app.business.conversations import DirectHistory, RoomHistory, SnapshotHistory
+from app.business.conversations import HistoryAnchor
 from app.models import CloudAgentConfig, WorkspaceMember
 from app.services import bot_approvals, bot_context, bot_files, bot_issues, bot_knowledge, bot_post, bot_rooms
 from app.services import dots_agent as dots
@@ -75,18 +74,9 @@ def _read_thread(db, cfg, fields, args):
     store = EventStore(db, cfg.workspace_id, Service())
     trigger = store.get_events(ReceiptId(fields["e"])).get(fields["e"]) if fields.get("e") else None
     reaction = fields.get("r") if isinstance(fields.get("r"), str) else ""
-    window = SnapshotHistory(page.snapshot, 0, 0, trigger.id if trigger and not reaction else None)
-    history = None
-    if target.startswith("channel/"):
-        history = RoomHistory(target.removeprefix("channel/"), window)
-    elif source and target != source:
-        history = DirectHistory(source, target, window)
-    anchor = None
-    if until_id is not None and history is not None and "\x00" not in until_id:
-        with conversation_reads(db, cfg.workspace_id) as reads:
-            anchor = reads.history_anchor(history, until_id)
-        if anchor is not None:
-            history = replace(history, window=replace(window, after=anchor))
+    addressed = HistoryAnchor(trigger.timestamp, trigger.id) if trigger is not None and not reaction else None
+    with conversation_reads(db, cfg.workspace_id) as reads:
+        history = reads.plan_thread_history(target, source, page.snapshot, addressed, until_id)
     files = file_context_for(db, cfg, fields) if trigger is not None and not reaction else ""
     room = None
     if trigger is not None:
@@ -95,12 +85,11 @@ def _read_thread(db, cfg, fields, args):
         room = safe_room_note(db, cfg.workspace_id, target, cfg.agent_name, sender, stamp)
     room_rules = instructions_for(db, cfg.workspace_id, target, cfg.agent_name)
     knowledge = ""
-    if reaction or trigger is not None or anchor is not None:
+    if reaction or trigger is not None or history.after is not None:
         content = (trigger.payload or {}).get("content", "") if trigger is not None else ""
-        knowledge = knowledge_context_for(db, cfg.workspace_id, cfg.agent_name, content, titles_only=anchor is not None)
+        knowledge = knowledge_context_for(db, cfg.workspace_id, cfg.agent_name, content, titles_only=history.after is not None)
     return grok.thread_text(db, cfg, fields, page, trigger, reaction=reaction, files_note=files,
-                             notes=(room, room_rules, knowledge), history=history,
-                             unknown_until_id=until_id if anchor is None else None)
+                             notes=(room, room_rules, knowledge), history=history)
 
 
 async def call_context_tool(db, name: str, cfg, fields: dict, owner: str, args: dict) -> dict:

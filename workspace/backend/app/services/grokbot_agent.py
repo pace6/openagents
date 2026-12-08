@@ -42,7 +42,7 @@ import re
 import socket
 import threading
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import urlsplit
@@ -512,7 +512,7 @@ def _reference(db, link: Link, reference):
 
 
 def thread_text(db, cfg, fields: dict, page, trigger, *, reaction: str, files_note: str, notes,
-                history, unknown_until_id: str | None) -> str:
+                history) -> str:
     """Render the thread history with the context supplied by the tool entry."""
     from app.boundary.conversations import conversation_reads
     from app.business.conversations import RoomHistory
@@ -520,14 +520,11 @@ def thread_text(db, cfg, fields: dict, page, trigger, *, reaction: str, files_no
     from app.services.bot_rooms import message_line
 
     introduction = []
-    keep_first = False
     if reaction:
         introduction.append(f"A reaction to your message:\n{reaction}")
-        keep_first = history is not None and history.window.after is not None
     elif trigger is not None:
         introduction.append("The message addressed to you:\n" + message_line(trigger)
                             + ("\n\n" + files_note if files_note else ""))
-        keep_first = True
     extras = [note for note in notes if note]
     if extras:
         introduction.append(Document("\n\n".join(extras)))
@@ -539,24 +536,24 @@ def thread_text(db, cfg, fields: dict, page, trigger, *, reaction: str, files_no
              "say that your owner has to refresh the plugin's tools (or add it again), so you get it.")
     tail += "\n\n" + reply_rule.thread_end(same, bool(reaction))
     header = f"You are @{cfg.agent_name} in this Workspace thread. History is oldest first on this page."
-    if unknown_until_id is not None:
-        header = f"until_id {unknown_until_id} is not a message in this thread; this is the full page.\n{header}"
+    if history.missing_until_id:
+        header = f"until_id is not a message in this thread; this is the full page.\n{header}"
 
     with conversation_reads(db, cfg.workspace_id) as reads:
         def read_batch(offset, limit):
-            request = replace(history, window=replace(history.window, limit=limit, offset=offset))
+            request = history.batch(offset, limit)
+            if request is None:
+                return []
             if isinstance(request, RoomHistory):
                 return reads.read_room(request).rows
             return reads.read_dm(request).rows
 
         def items():
             yield from introduction[page.offset:]
-            if history is None:
-                return
             for row in batches(read_batch, max(0, page.offset - len(introduction))):
                 yield message_line(row)
 
-        return page.render(items(), header=header, remaining="older messages", reverse=True, keep_first=keep_first, tail=tail)
+        return page.render(items(), header=header, remaining="older messages", reverse=True, tail=tail)
 
 
 def pass_back(cfg, fields: dict) -> str:

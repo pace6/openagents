@@ -209,6 +209,15 @@ def _history_scope(request: RoomHistory | DirectHistory) -> Channel | DirectPair
     return Channel(request.room) if isinstance(request, RoomHistory) else DirectPair(request.sender, request.recipient)
 
 
+def _history_match(window, selection: HistorySelection) -> EventMatch:
+    return EventMatch(
+        chat=ChatKind.INCLUDING_MISSING, exclude_routing=selection.exclude_routing,
+        unrecalled=selection.unrecalled,
+        source=(Like("human:%"), Like("openagents:%")) if selection.participant_senders else None,
+        exclude_id=window.exclude_message if isinstance(window, SnapshotHistory) else None,
+    )
+
+
 class PostgresMessages:
     def __init__(self, work: PostgresUnitOfWork):
         self.work = work
@@ -280,12 +289,7 @@ class PostgresMessages:
             where = EventMatch(visibility=Visibility.CHANNEL_HISTORY if selection.channel_history else Visibility.ANY)
             rows = self._guest_history(store, scope, window, where)
         else:
-            match = EventMatch(
-                chat=ChatKind.INCLUDING_MISSING, exclude_routing=selection.exclude_routing,
-                unrecalled=selection.unrecalled,
-                source=(Like("human:%"), Like("openagents:%")) if selection.participant_senders else None,
-                exclude_id=window.exclude_message if isinstance(window, SnapshotHistory) else None,
-            )
+            match = _history_match(window, selection)
             if isinstance(window, SnapshotHistory):
                 after = Cursor(window.after.timestamp, window.after.id) if window.after is not None else None
                 rows = store.read_messages(scope, BeforeTime(window.before, window.limit, window.offset, after), match)
@@ -293,9 +297,10 @@ class PostgresMessages:
                 rows = store.read_messages(scope, Latest(window.limit, offset=window.offset), match)
         return Page([_message(row) for row in rows])
 
-    def history_anchor(self, request: RoomHistory | DirectHistory, message_id: str) -> HistoryAnchor | None:
+    def history_anchor(self, request: RoomHistory | DirectHistory, message_id: str,
+                       selection: HistorySelection) -> HistoryAnchor | None:
         store = _scope_state.get().store
-        lookup = MessageIds((message_id,), _history_scope(request), EventMatch(chat=ChatKind.INCLUDING_MISSING))
+        lookup = MessageIds((message_id,), _history_scope(request), _history_match(request.window, selection))
         row = store.get_events(lookup).get(message_id)
         return HistoryAnchor(row.timestamp, row.id) if row is not None else None
 

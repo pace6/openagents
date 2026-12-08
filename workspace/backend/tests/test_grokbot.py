@@ -836,7 +836,7 @@ def test_grok_thread_uses_attachment_and_knowledge_rights_at_read_time(client, w
     assert "The message addressed to you:" in text and "@grok read the release checklist" in text
     assert f"release.png (image/png" in text and f"file_id: {allowed}" in text
     assert "## Release checklist\nConfirm the staging receipt." in text
-    assert text.index("The message addressed to you:") < text.index(f"file_id: {allowed}") < text.index("## Release checklist")
+    assert text.index("## Release checklist") < text.index(f"file_id: {allowed}")
     assert "private-draft.png" not in text and hidden not in text
 
     file_result = _call(client, key, "workspace_read_file", {"reference": ref, "file_id": hidden})
@@ -911,4 +911,4 @@ def test_grok_reads_the_rooms_instructions_for_it_in_the_thread(client, workspac
     db.commit()
     thread = _call(client, key, "workspace_read_thread", {"reference": ref})["content"][0]["text"]
     assert "Instructions for you in this room" in thread and "ตอบเป็นภาษาไทยเสมอ" in thread
-    assert thread.index("The message addressed to you") < thread.index("ตอบเป็นภาษาไทยเสมอ")
+    assert thread.index("ตอบเป็นภาษาไทยเสมอ") < thread.index("The message addressed to you")
