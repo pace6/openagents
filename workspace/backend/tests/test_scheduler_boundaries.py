@@ -1,7 +1,6 @@
 """Signed and machine Workspace requests through the scheduler driving ports."""
 
 from contextlib import contextmanager
-from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import uuid4
@@ -10,13 +9,13 @@ import pytest
 
 from app.boundary import routines as routine_boundary, watches as watch_boundary
 from app.business import routine_schedule, routines, scheduling, watches
-from app.business.routines import RoutineFire, RoutineReply
-from app.models import Node, Workspace
+from app.business.routines import CreateRoutine, EditRoutine, RoutineFire, RoutineReply, SourceRoom
+from app.models import Node, Workspace, WorkspaceMember
 from tests.characterization_helpers import machine, sign_in  # noqa: F401
 from tests.fakes.routines import MemoryRoutinePorts
 from tests.fakes.scheduling import MemoryMessages, MemoryTimers, MemoryWork
 from tests.fakes.watches import MemoryWatchPorts
-from tests.scheduler_helpers import new_routine, new_timer, new_watch, route
+from tests.scheduler_helpers import new_routine, new_timer, new_watch, post, room, route
 
 
 NOW = datetime(2026, 12, 8, 5, 0, tzinfo=timezone.utc)
@@ -77,7 +76,7 @@ def scheduler_boundary(db, monkeypatch):
     for module in (watches, routines, routine_schedule, scheduling):
         monkeypatch.setattr(module, "datetime", FrozenClock)
     return SimpleNamespace(workspace=workspace, watches=watch_store, routines=routine_store, timers=timer_store,
-                           scheduled=scheduled)
+                           scheduled=scheduled, routine_ops=routine_ops)
 
 
 def assert_success(response, expected):
@@ -244,10 +243,7 @@ def test_timer_route_envelopes_and_list_filter(client, scheduler_boundary):
     }
     assert_success(response, payload)
     assert new_timer(client, workspace).status_code == 200
-    overdue = NOW - timedelta(seconds=1)
     rows = scheduler_boundary.timers.rows
-    rows[identifier] = replace(rows[identifier], fires_at=overdue)
-    payload["fires_at"] = overdue.isoformat()
     assert_success(client.get(route(workspace, "timers") + "&channel=nonexistent",
                               headers=machine(workspace)), {"timers": [payload]})
     assert_success(client.delete(f"/v1/timers/{identifier}?network=ignored", headers=machine(workspace)),
@@ -272,10 +268,6 @@ def test_routine_route_envelopes_and_history(client, scheduler_boundary):
         "source_channel_name": "origin", "created_at": NOW.isoformat(),
     }
     assert_success(created, payload)
-    assert_refusal(client.patch(f"/v1/routines/{identifier}", headers=machine(workspace), json={
-        "network": workspace["id"], "source_channel": "",
-    }), 400, "Source conversation not found")
-    assert binding.routines.rows[identifier].source_channel_name == "origin"
     unlinked = new_routine(client, workspace, name="Unlinked", interval_minutes=30)
     unlinked_id = unlinked.json()["data"]["id"]
     unlinked_payload = {
@@ -384,3 +376,89 @@ def test_signed_daily_routine_wire_preserves_the_phone_and_web_schedule(client, 
     assert_success(edited, updated)
     assert_success(client.get(route(workspace, "routines"), headers=headers),
                    {"routines": [{**updated, "latest_run": None}]})
+
+
+
+def test_http_error_and_cancelled_chat_reach_the_watch_follow_up(client, db, scheduler_boundary, monkeypatch):
+    workspace = scheduler_boundary.workspace
+    db.add(WorkspaceMember(workspace_id=workspace["id"], agent_name="agent-alpha", agent_type="claude"))
+    db.commit()
+    room(db, workspace, "work")
+    received = []
+    monkeypatch.setattr(watch_boundary, "wake_watchers", lambda network, snapshot: received.append((network, snapshot)))
+
+    explicit = post(client, workspace, message_type="error", content="Authentication failed")
+    cancelled = post(client, workspace, message_type="chat", metadata={"status_kind": "cancelled"}, content="Stopped")
+
+    assert [(network, snapshot["id"], snapshot["payload"]["message_type"],
+             (snapshot["metadata"] or {}).get("status_kind")) for network, snapshot in received] == [
+        (workspace["id"], explicit["id"], "error", None),
+        (workspace["id"], cancelled["id"], "chat", "cancelled"),
+    ]
+
+
+def test_routine_patch_decodes_changed_values_without_resending_the_task(client, scheduler_boundary, monkeypatch):
+    binding = scheduler_boundary
+    workspace = binding.workspace
+    binding.routines.source_rooms.update({
+        "new-source": SourceRoom("new-source", "active"),
+        "deleted": SourceRoom("deleted", "deleted"),
+        "routines:agent-alpha": SourceRoom("routines:agent-alpha", "active"),
+    })
+    headers = machine(workspace)
+    created = new_routine(client, workspace, hour=8, minute=30, days=[0], interval_minutes=None,
+                          channel="origin", source_channel="")
+    assert created.status_code == 200, created.text
+    original = created.json()["data"]
+    assert original["source_channel_name"] == "origin"
+    identifier = original["id"]
+    received = []
+    agree = binding.routine_ops.agree_routine
+
+    async def record(caller, request):
+        received.append(request)
+        return await agree(caller, request)
+
+    monkeypatch.setattr(binding.routine_ops, "agree_routine", record)
+    for fields, command, expected in (
+        ({"hour": 10}, EditRoutine(identifier, routine_schedule.RoutineScheduleInput(hour=10)),
+         (10, 30, [0], "origin")),
+        ({"days": [2, 4]}, EditRoutine(identifier, routine_schedule.RoutineScheduleInput(days=[2, 4])),
+         (10, 30, [2, 4], "origin")),
+        ({"source_channel": "new-source"},
+         EditRoutine(identifier, routine_schedule.RoutineScheduleInput(), source_channel="new-source"),
+         (10, 30, [2, 4], "new-source")),
+    ):
+        response = client.patch(f"/v1/routines/{identifier}", headers=headers,
+                                json={"network": workspace["id"], **fields})
+        assert response.status_code == 200, response.text
+        assert received.pop() == command
+        row = response.json()["data"]
+        assert tuple(row[key] for key in ("schedule_hour", "schedule_minute", "schedule_days", "source_channel_name")) == expected
+        assert (row["channel_name"], row["message"]) == (original["channel_name"], original["message"])
+
+    for invalid in ("", "deleted", "routines:agent-alpha"):
+        assert_refusal(client.patch(f"/v1/routines/{identifier}", headers=headers, json={
+            "network": workspace["id"], "source_channel": invalid,
+        }), 400, "Source conversation not found")
+        assert received.pop() == EditRoutine(identifier, routine_schedule.RoutineScheduleInput(), source_channel=invalid)
+        assert binding.routines.rows[identifier].source_channel_name == "new-source"
+
+
+def test_routine_create_passes_conversation_history_to_the_driving_port(client, scheduler_boundary, monkeypatch):
+    binding = scheduler_boundary
+    received = []
+    agree = binding.routine_ops.agree_routine
+
+    async def record(caller, request):
+        received.append(request)
+        return await agree(caller, request)
+
+    monkeypatch.setattr(binding.routine_ops, "agree_routine", record)
+    response = new_routine(client, binding.workspace, context="", conversation_history="Check the pending reports")
+    assert response.status_code == 200, response.text
+    assert received == [CreateRoutine(
+        "Queue check", "Inspect the queue", "openagents:agent-alpha",
+        routine_schedule.RoutineScheduleInput(interval_minutes=60),
+        context="", conversation_history="Check the pending reports",
+    )]

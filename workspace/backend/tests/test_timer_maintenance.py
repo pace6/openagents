@@ -57,7 +57,7 @@ def test_run_maintenance_empty_db_ok(session_factory):
 
 
 def test_fire_due_empty_db_ok(session_factory):
-    """Smoke: Routines.due, Timers.due and Watches.expired commit an empty due-job pass."""
+    """An empty due-job pass returns successfully."""
     asyncio.run(main.jobs.run_due_pass())
 
 

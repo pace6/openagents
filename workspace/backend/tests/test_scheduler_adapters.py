@@ -1,5 +1,6 @@
 """Database adapter coverage for scoped Watch, Routine and Timer reads and writes."""
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import uuid4
@@ -7,19 +8,22 @@ from uuid import uuid4
 import pytest
 from sqlalchemy.orm import Session
 
-from app.business.routine_schedule import IntervalSchedule
+from app.boundary import conversations
+from app.business.routine_schedule import DailySchedule, IntervalSchedule
 from app.business.routines import Routine, RoutineReply, SourceRoom, TimedReply
 from app.business.scheduling import Timer, TimerCancellation
-from app.business.watches import AgentUse, SubjectTask, WatchEnrollment, WatchSubject
+from app.business.watches import AgentUse, RoomRead, SubjectTask, Wake, WatchEnrollment, WatchSubject
 from app.infrastructure.postgres.conversations import open_read_scope
 from app.infrastructure.postgres.routines import PostgresRoutineAccess, PostgresRoutines, open_routine_scope
+from app.infrastructure.postgres.room_messages import open_room_post_scope
 from app.infrastructure.postgres.timers import PostgresTimers
 from app.infrastructure.postgres.watches import (
-    PostgresRelaySource, PostgresWatchAccess, PostgresWatchSubjects, PostgresWatches, open_watch_scope,
+    PostgresRelaySource, PostgresWatchAccess, PostgresWatchMessages, PostgresWatchSubjects, PostgresWatches,
+    open_watch_scope,
 )
 from app.infrastructure.routine_context import RoutineContextPreparation
 from app.models import (
-    AgentWatch, Channel, ChannelHumanMember, CloudAgentConfig, EventRecord, KanbanTask, RoutineRecord, TimerRecord,
+    AgentWatch, Channel, ChannelHumanMember, ChannelMember, CloudAgentConfig, EventRecord, KanbanTask, RoutineRecord, TimerRecord,
     Workspace, WorkspaceMember,
 )
 from app.services.access_model import Principal, create_grant
@@ -170,8 +174,9 @@ def test_routine_personal_agent_distinguishes_the_installed_assistant(db, networ
 
 
 @pytest.mark.asyncio
-async def test_routine_context_keeps_the_deterministic_fallback_on_provider_timeout(monkeypatch):
-    """RoutineContext.prepare includes history in the prompt and returns fallback when the provider times out."""
+@pytest.mark.parametrize("configured", [False, True], ids=["no-key", "timeout"])
+async def test_routine_context_falls_back_with_no_key_or_provider_timeout(monkeypatch, configured):
+    """RoutineContext.prepare uses the fallback when there is no provider key or the call times out."""
     prompts = []
 
     def fail(**request):
@@ -179,12 +184,16 @@ async def test_routine_context_keeps_the_deterministic_fallback_on_provider_time
         raise TimeoutError("test provider unavailable")
 
     provider = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=fail)))
-    monkeypatch.setattr(router_model, "get_router_api_key", lambda: "test-key")
+    monkeypatch.setattr(router_model, "get_router_api_key", lambda: "test-key" if configured else None)
     monkeypatch.setattr(router_model, "get_llm_client", lambda: (provider, "openai"))
     context = await RoutineContextPreparation().prepare("Queue check", "Inspect the queue", "Every 1h",
                                                         "Check the pending reports")
     assert context == "Routine: Queue check\n\nTask: Inspect the queue\nSchedule: Every 1h"
-    assert len(prompts) == 1 and "Check the pending reports" in prompts[0]
+    if configured:
+        prompt, = prompts
+        assert "Check the pending reports" in prompt
+    else:
+        assert prompts == []
 
 
 def test_routine_runs_filters_fire_identity_and_uses_the_fired_agent_until_the_next_queue_fire(db, networks):
@@ -219,7 +228,10 @@ def test_routine_runs_filters_fire_identity_and_uses_the_fired_agent_until_the_n
 def test_routine_recent_runs_keeps_only_the_eight_newest_queue_fires_and_replies(db, networks):
     """Routines.recent_runs scopes by room and Workspace and clips the history at its oldest included fire."""
     here, other = networks
+    failure = message(here, "error-reply", 910, "openagents:agent-alpha", "Authentication failed")
+    failure.metadata_ = {"status_kind": "error"}
     db.add_all([
+        failure,
         *(message(here, f"fire-{n}", 100 * n, "system:routine", str(n)) for n in range(1, 11)),
         message(here, "old-reply", 210, "openagents:agent-alpha", "Old"),
         message(here, "queue-answer", 310, "openagents:agent-alpha", "Current"),
@@ -232,7 +244,10 @@ def test_routine_recent_runs_keeps_only_the_eight_newest_queue_fires_and_replies
     with open_routine_scope(db, here):
         history = PostgresRoutines().recent_runs(here, QUEUE, "agent-alpha")
     assert history.fires == tuple(range(1000, 200, -100))
-    assert history.replies == (TimedReply(310, RoutineReply("chat", "", "Current")),)
+    assert history.replies == (
+        TimedReply(310, RoutineReply("chat", "", "Current")),
+        TimedReply(910, RoutineReply("chat", "error", "Authentication failed")),
+    )
 
 
 def test_watch_find_active_matches_the_entire_enrollment_key(db, networks):
@@ -292,6 +307,7 @@ def test_watch_matching_distinguishes_agent_and_thread_subjects(db, networks):
         watch_row(here, "agent", subject_kind="agent", subject="agent-alpha"),
         watch_row(here, "same-name-but-agent", subject_kind="agent", subject="work"),
         watch_row(here, "same-name-but-thread", subject="agent-alpha"),
+        watch_row(here, "exhausted", status="exhausted", fires=2, max_fires=2),
         watch_row(here, "stopped", status="stopped"),
         watch_row(other, "foreign"),
     ])
@@ -416,3 +432,89 @@ def test_timer_locates_cancellation_by_id_without_request_workspace(db, networks
         timers = PostgresTimers()
         assert timers.cancellation_target("specific") == TimerCancellation("specific", here, "fired")
         assert timers.cancellation_target("absent") is None
+
+
+
+def test_routine_owner_membership_is_scoped_to_the_current_workspace(db, networks):
+    """RoutineAccess.agent accepts only an agent registered in the current Workspace."""
+    primary, other = networks
+    db.add_all([
+        WorkspaceMember(workspace_id=primary, agent_name="here", agent_type="claude"),
+        WorkspaceMember(workspace_id=other, agent_name="foreign", agent_type="claude"),
+    ])
+    db.commit()
+    with open_routine_scope(db, primary):
+        access = PostgresRoutineAccess()
+        assert access.agent("here")
+        assert not access.agent("foreign")
+        assert not access.agent("unknown")
+
+
+def test_routine_save_updates_and_clears_stored_schedule_columns(db, networks):
+    """Routines.save persists weekday edits and clears daily columns when switching to interval mode."""
+    primary, _ = networks
+    db.add(routine_row(primary, "routine", schedule_hour=9, schedule_minute=15, schedule_days=[1, 3],
+                       schedule_interval_minutes=None))
+    db.commit()
+    with open_routine_scope(db, primary):
+        adapter = PostgresRoutines()
+        daily = adapter.get("routine")
+        edited = replace(daily, schedule=DailySchedule(9, 15, [2, 5]), stored_schedule=None)
+        adapter.save(edited, previous=daily)
+        db.commit()
+        with Session(db.get_bind()) as reader:
+            row = reader.get(RoutineRecord, "routine")
+            assert (row.schedule_hour, row.schedule_minute, row.schedule_days, row.schedule_interval_minutes) == (
+                9, 15, [2, 5], None,
+            )
+        adapter.save(replace(edited, schedule=IntervalSchedule(30)), previous=edited)
+        db.commit()
+    with Session(db.get_bind()) as reader:
+        row = reader.get(RoutineRecord, "routine")
+        assert (row.schedule_hour, row.schedule_minute, row.schedule_days, row.schedule_interval_minutes) == (
+            None, None, None, 30,
+        )
+
+
+def test_watch_room_access_distinguishes_public_private_and_missing_origins(db, networks):
+    """WatchAccess.room resolves the current Workspace and the signed reader's room access."""
+    here, other = networks
+    db.add_all([
+        Channel(workspace_id=here, name="open", title="Readable", visibility="public"),
+        Channel(workspace_id=here, name="private", title="Private", visibility="private",
+                owner_email="owner@example.test"),
+        Channel(workspace_id=other, name="missing", title="Other Workspace", visibility="public"),
+    ])
+    db.commit()
+    with open_watch_scope(db) as scope:
+        scope.viewer = Principal("human", email="viewer@example.test", workspace_id=here, role="viewer")
+        access = PostgresWatchAccess()
+        assert access.room(here, "open") == RoomRead(True, True)
+        assert access.room(here, "private") == RoomRead(True, False)
+        assert access.room(here, "missing") == RoomRead(False)
+
+
+@pytest.mark.asyncio
+async def test_watch_stage_commits_the_excerpt_and_ordered_notes_and_ids(db, networks):
+    """WatchMessages.stage commits the supplied rendered text and ordered watch IDs unchanged."""
+    here, _ = networks
+    room = Channel(workspace_id=here, name="origin", title="Origin", visibility="public")
+    db.add_all([WorkspaceMember(workspace_id=here, agent_name="watcher", agent_type="claude"), room])
+    db.flush()
+    db.add(ChannelMember(channel_id=room.id, agent_name="watcher"))
+    db.commit()
+    expected = (
+        'Watch update from "Work":\n\n' + "x" * 700 + " \n\n"
+        "Your note when you set this watch: Second note | First note"
+    )
+    ids = ["watch-b", "watch-a"]
+    rooms, _, _, schedule = conversations._staging
+    adapter = PostgresWatchMessages(rooms, open_room_post_scope, schedule)
+    with open_watch_scope(db) as scope:
+        scope.workspaces[here] = db.get(Workspace, here)
+        saved = await adapter.stage(Wake(here, "watcher", "origin", expected, {"ids": ids, "kind": "reply"}, 1, None))
+        db.commit()
+    with Session(db.get_bind()) as reader:
+        row = reader.get(EventRecord, saved.id)
+        assert row.payload["content"] == expected
+        assert row.metadata_["watch"]["ids"] == ids

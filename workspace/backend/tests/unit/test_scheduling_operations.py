@@ -167,3 +167,10 @@ def test_backoff_counts_consecutive_failures_only(outcomes, expected):
         if outcome in ("ok", "failed-and-ok"):
             replies.append(TimedReply(fired + 2, completed if outcome == "ok" else plain))
     assert consecutive_failed_runs(QueueHistory(fires[::-1], tuple(replies))) == (expected, fires[-1])
+
+
+
+def test_active_timer_remains_visible_after_the_deadline():
+    overdue = Timer("overdue", "ws", "origin", None, "unverified", "Check it", 60, NOW - timedelta(days=1))
+    operations = TimerOperations(MemoryWork(), MemoryTimers([overdue]), MemoryMessages())
+    assert operations.list_timers(CALLER, "origin") == [overdue]
