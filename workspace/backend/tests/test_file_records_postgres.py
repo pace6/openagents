@@ -135,6 +135,39 @@ def test_file_placement_folder_defaults_bare_bot_uploads_to_the_owners_day(db, m
         assert folder == f"people/founder@pace6.tech/{day()}"
 
 
+def test_make_public_does_not_commit_an_issues_private_attachment(db, pg, move_records):
+    """Files.make_public stays in the issue's session so a parent rollback keeps the file private."""
+    file = db.get(FileRecord, "mine")
+    file.visibility = "private"
+    db.commit()
+    with open_read_scope(db, move_records):
+        PostgresFileRecords().make_public(file)
+        db.flush()
+        assert file.visibility == "public"
+        with Session(pg) as reader:
+            assert reader.get(FileRecord, "mine").visibility == "private"
+        db.rollback()
+    with Session(pg) as reader:
+        assert reader.get(FileRecord, "mine").visibility == "private"
+
+
+def test_save_leaves_a_project_replacement_pending_until_the_caller_finishes(db, pg, move_records):
+    """Files.save stages the updated bundle reference without committing it."""
+    file = db.get(FileRecord, "mine")
+    file.filename, file.content_type = "Dashboard.webproject.zip", PROJECT_TYPE
+    db.commit()
+    with open_read_scope(db, move_records):
+        file.filename, file.storage_key = "Next.webproject.zip", "new-bundle"
+        PostgresFileRecords().save(file)
+        db.flush()
+        with Session(pg) as reader:
+            assert reader.get(FileRecord, "mine").storage_key == "mine"
+        db.rollback()
+    with Session(pg) as reader:
+        (observed,) = reader.scalars(select(FileRecord).where(FileRecord.id == "mine"))
+        assert (observed.filename, observed.storage_key) == ("Dashboard.webproject.zip", "mine")
+
+
 @pytest.mark.parametrize("gap_ms, asking_agent, takes_photo", [
     (60_000, "agent-alpha", True),
     (60 * 60 * 1000, "agent-alpha", False),

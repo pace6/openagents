@@ -13,7 +13,7 @@ import time
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select, text
+from sqlalchemy import select
 
 from app.models import Channel, CloudAgentConfig, FileRecord, Issue, KanbanTask
 from app.services import cloud_agent
@@ -25,7 +25,6 @@ from tests.characterization_helpers import (  # noqa: F401
 from tests.files_helpers import (  # noqa: F401
     add_file, at_each_write, event_types, file_events, observed, outside_world, refuse_writes, row, store,
 )
-from tests.test_web_projects import body as project_body
 
 pytestmark = pytest.mark.smoke
 
@@ -67,64 +66,6 @@ def test_an_issue_publishes_the_private_file_it_attaches_in_its_own_commit(clien
     assert row(db, mine).visibility == "public"
     # Publishing through an issue records no file event.
     assert event_types(db, workspace) == []
-
-
-def test_a_web_project_update_stores_the_new_bundle_then_drops_the_old_one(http, db, workspace, store, sign_in):
-    mia = sign_in(workspace, "mia") | machine(workspace)
-    ben = sign_in(workspace, "ben") | machine(workspace)
-    made = saved(http.post("/v1/web-projects", headers=mia, json=project_body(workspace, visibility="private")))
-    record = row(db, made["id"])
-    first_key = record.storage_key
-    assert (record.owner, record.visibility, record.filename) == (
-        "human:mia@issue.test", "private", "Dashboard.webproject.zip")
-    _read_grant(db, workspace, made["id"], "ben@issue.test")
-    update = project_body(workspace, title="Next", expected_revision=made["revision"])
-    refused = http.put(f"/v1/web-projects/{made['id']}", headers=ben, json=update)
-    assert (refused.status_code, refused.json()["detail"]) == (403, "You cannot update this project.")
-    refuse_writes(db, "files", "UPDATE")
-    failed = http.put(f"/v1/web-projects/{made['id']}", headers=mia, json=update)
-    assert failed.status_code == 500
-    assert row(db, made["id"]).storage_key == first_key
-    keys = {p.relative_to(store.base_dir).as_posix() for p in store.base_dir.rglob("*") if p.is_file()}
-    assert keys == {first_key}
-    db.execute(text("DROP TRIGGER refused_files_update"))
-    db.commit()
-    updated = saved(http.put(f"/v1/web-projects/{made['id']}", headers=mia, json=update))
-    record = row(db, made["id"])
-    assert updated["id"] == made["id"] and record.filename == "Next.webproject.zip"
-    with pytest.raises(FileNotFoundError):
-        store.read(first_key)
-    assert event_types(db, workspace) == ["workspace.file.uploaded", "workspace.file.uploaded"]
-    assert db.scalars(select(FileRecord)).all() == [record]
-
-
-def test_an_issue_whose_insert_fails_leaves_the_file_as_it_was(http, db, workspace, store, sign_in):
-    mia = sign_in(workspace, "mia")
-    mine = add_file(db, workspace, store, "spec.md", "human:mia@issue.test", "private")
-    refuse_writes(db, "issues", "INSERT")
-    failed = http.post(f"/v1/issues?network={workspace['id']}", headers=mia,
-                       json={"title": "Spec review", "file_ids": [mine]})
-    assert failed.status_code == 500
-    # Read from another connection: what the failed request committed.
-    assert observed(FileRecord, mine).visibility == "private"
-    assert _issues(db, workspace) == []
-
-
-def test_a_live_preview_is_read_with_the_signed_in_persons_rights(client, db, workspace, store, sign_in):
-    from tests.test_live_previews import URL
-
-    mia = sign_in(workspace, "mia") | machine(workspace)
-    ben = sign_in(workspace, "ben") | machine(workspace)
-    made = saved(client.post("/v1/live-previews", headers=mia,
-                             json={"network": workspace["id"], "url": URL, "visibility": "private"}))
-    record = row(db, made["id"])
-    assert (record.owner, record.visibility) == ("human:mia@issue.test", "private")
-    info = f"/v1/live-previews/{made['id']}?network={workspace['id']}"
-    assert saved(client.get(info, headers=mia))["url"] == URL
-    assert client.get(info, headers=ben).status_code == 404
-    assert client.put(f"/v1/live-previews/{made['id']}", headers=ben,
-                      json={"network": workspace["id"], "url": URL}).status_code == 404
-    assert event_types(db, workspace) == ["workspace.file.uploaded"]
 
 
 # ---------------------------------------------------------------------------

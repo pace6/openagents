@@ -438,6 +438,23 @@ def test_a_failed_commit_rolls_back_and_drops_the_new_content(log):
     assert content.stored == {}
 
 
+def test_a_failed_project_update_keeps_the_old_bundle_and_drops_only_the_new_one(log, monkeypatch):
+    old = a_project(visibility="private")
+    work = Work(log)
+    ops, _, content = publications(log, old, stored={"key-p": b"old"}, reads={"alice@test": {"p"}},
+                                   acts={"alice@test": {"p"}}, work=work)
+
+    def refuse_update():
+        raise RuntimeError("refused file update")
+
+    monkeypatch.setattr(work, "write", refuse_update)
+    with pytest.raises(RuntimeError, match="refused file update"):
+        ops.publish_web_project(writer(), "p", project(title="Next", expected_revision=project_revision(old)))
+
+    assert "rollback" in log and commits(log) == 0
+    assert content.stored == {"key-p": b"old"}
+
+
 def test_the_event_carries_the_record_as_it_is_after_the_old_contents_drop(log):
     old = a_project()
     ops, _, content = publications(log, old, reads={"alice@test": {"p"}}, acts={"alice@test": {"p"}})
