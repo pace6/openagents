@@ -14,10 +14,10 @@ import pytest
 from app.boundary import conversations, files as boundary
 from app.business.file_publications import FilePublications, PublicationRoom
 from app.business.file_writes import FileWrites
-from app.business.files import FileReads, RightFact
+from app.business.files import FileReads, PersonReader, RightFact, RoomAudience
 from app.business.room_messages import RoomMessageReceipt
 from app.config import config
-from app.models import Channel, CloudAgentConfig, Node, Workspace, WorkspaceMember
+from app.models import Channel, ChannelMember, CloudAgentConfig, Node, Workspace, WorkspaceMember
 from app.storage import StoredSizeMismatch
 from tests.characterization_helpers import sign_in  # noqa: F401
 from tests.fakes.files import (
@@ -902,10 +902,10 @@ def grok_files_http(file_http, db):
     key = grok.connection_key(world.workspace, owner)
 
     def call(tool, **arguments):
-        response = world.client.post("/v1/mcp/grok", headers={grok.KEY_HEADER: key}, json={
-            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": tool, "arguments": {"reference": reference, **arguments}},
-        })
+        message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call" if tool else "tools/list"}
+        if tool:
+            message["params"] = {"name": tool, "arguments": {"reference": reference, **arguments}}
+        response = world.client.post("/v1/mcp/grok", headers={grok.KEY_HEADER: key}, json=message)
         assert response.status_code == 200
         return response.json()["result"]
 
@@ -937,6 +937,111 @@ def test_grok_file_upload_refusal_names_the_lost_membership(grok_files_http):
 
     assert refusal["isError"] is True and "no longer in this team" in refusal["content"][0]["text"]
     assert not world.records
+
+
+def test_grok_lists_the_files_input_on_post_reply(grok_files_http):
+    _, call = grok_files_http
+    tools = call(None)["tools"]
+    reply = next(tool for tool in tools if tool["name"] == "workspace_post_reply")
+    assert "files" in reply["inputSchema"]["properties"]
+
+
+@pytest.fixture
+def grok_file_post(grok_files_http, db, monkeypatch):
+    world, call = grok_files_http
+    messages = []
+
+    def room(name, visibility="public", member=True):
+        channel = Channel(workspace_id=world.workspace, name=name, visibility=visibility)
+        db.add(channel)
+        db.flush()
+        if member:
+            db.add(ChannelMember(channel_id=channel.id, agent_name="grok"))
+        db.commit()
+
+    async def post_message(message, _key):
+        messages.append(message)
+        return RoomMessageReceipt(message)
+
+    monkeypatch.setattr(conversations, "_room_posts", conversations._room_posts)
+    conversations.bind_room_messages(SimpleNamespace(post_message=post_message), lambda *_args, **_kwargs: nullcontext())
+    return world, call, room, messages
+
+
+@pytest.mark.parametrize("private", [False, True], ids=["public-path", "private-id"])
+def test_grok_passes_the_file_in_the_named_room_post(grok_file_post, private):
+    world, call, room, messages = grok_file_post
+    owner = PersonReader("founder@pace6.tech", "member")
+    if private:
+        room("founders", "private")
+        file = add_file(world, "salary", "Reports/salary.md", "text/markdown", b"Band C pays 80k.")
+        file.visibility, file.owner = "private", f"human:{owner.email}"
+        world.access.rights["grok", file.id, "read"] = RightFact(True, True)
+        world.access.audience = RoomAudience(False, (owner,))
+        destination, body, wanted = "founders", "Bands.", file.id
+    else:
+        room("general")
+        file = add_file(world, "q3", "Reports/q3.md", "text/markdown", b"Revenue up 12%.")
+        destination, body, wanted = "general", "Q3, as asked.", file.filename
+
+    posted = call("workspace_post_message", bot="grok", room=destination, text=body, files=[wanted])
+
+    assert posted["isError"] is False
+    (message,) = messages
+    assert (message.target, [entry["fileId"] for entry in message.payload["attachments"]]) == (
+        f"channel/{destination}", [file.id],
+    )
+
+
+def test_grok_file_only_reply_passes_one_attachment_and_uses_its_name_as_text(grok_file_post):
+    world, call, room, messages = grok_file_post
+    room("general")
+    file = add_file(world, "q3", "Reports/q3.md", "text/markdown", b"Revenue up 12%.")
+    posted = call("workspace_post_reply", files=[file.id, file.filename])
+    assert posted["isError"] is False
+    (message,) = messages
+    assert message.payload["content"] == file.filename and len(message.payload["attachments"]) == 1
+
+    empty = call("workspace_post_reply", text=" ", files=[])
+    assert empty["isError"] is True and "Nothing to post" in empty["content"][0]["text"]
+    assert call("workspace_post_reply", files=file.filename)["isError"] is True
+    assert messages == [message]
+
+
+@pytest.mark.parametrize("tool, destination, reason", [
+    ("workspace_post_reply", "general", "not in this room"),
+    ("workspace_post_message", "secret", "not in a room"),
+])
+def test_grok_file_post_refuses_the_room_without_the_bot(grok_file_post, tool, destination, reason):
+    world, call, room, messages = grok_file_post
+    room(destination, member=False)
+    file = add_file(world, "q3", "Reports/q3.md", "text/markdown", b"Revenue up 12%.")
+
+    refused = call(tool, bot="grok", room=destination, text="x", files=[file.id])
+
+    assert refused["isError"] is True and reason in refused["content"][0]["text"]
+    assert messages == []
+
+
+@pytest.mark.parametrize("public", [True, False], ids=["public-room", "private-room"])
+def test_grok_refuses_a_file_narrower_than_the_rooms_audience(grok_file_post, public):
+    world, call, room, messages = grok_file_post
+    owner = PersonReader("founder@pace6.tech", "member")
+    file = add_file(world, "salary", "Reports/salary.md", "text/markdown", b"Band C pays 80k.")
+    file.owner, file.visibility = f"human:{owner.email}", "private"
+    world.access.rights["grok", file.id, "read"] = RightFact(True, True)
+    if public:
+        room("general")
+        result = call("workspace_post_reply", text="Bands.", files=[file.id])
+        detail = "salary.md is not public"
+    else:
+        room("team", "private")
+        world.access.audience = RoomAudience(False, (owner, PersonReader("teammate@pace6.tech", "member")))
+        result = call("workspace_post_message", room="team", text="Bands.", files=[file.id])
+        detail = "1 of its people could not open it"
+
+    assert result["isError"] is True and detail in result["content"][0]["text"]
+    assert messages == []
 
 
 def test_file_tools_route_a_signed_run_and_preserve_the_text_only_reply(file_bot_http):

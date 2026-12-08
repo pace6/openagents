@@ -10,7 +10,7 @@ from app.infrastructure.postgres.conversations import open_read_scope
 from app.infrastructure.postgres.files import (
     PostgresFileAccess, PostgresFilePlacement, PostgresFileRecords, PostgresPreviewTickets, PostgresPublicationRooms,
 )
-from app.models import Channel, EventRecord, FileRecord, Node, User, Workspace, WorkspaceMembership
+from app.models import Channel, ChannelHumanMember, EventRecord, FileRecord, Node, User, Workspace, WorkspaceMembership
 from app.services.message_attachments import _earlier
 from app.services.access_model import create_grant
 from app.services.chat_files import day
@@ -126,6 +126,22 @@ def test_file_access_right_does_not_let_a_bot_act_on_a_read_grant(db, move_recor
         bot = AgentReader("grok", "founder@pace6.tech")
         assert rights.right(bot, record, "read") == RightFact(True, False)
         assert rights.right(bot, record, "act") == RightFact(False, False)
+
+
+def test_file_access_room_audience_distinguishes_public_and_private_readers(db, move_records):
+    """FileAccess.room_audience returns the private room's owner and added reader."""
+    owner, teammate = "founder@pace6.tech", "teammate@pace6.tech"
+    public = Channel(workspace_id=move_records, name="general", visibility="public")
+    private = Channel(workspace_id=move_records, name="team", visibility="private", owner_email=owner)
+    db.add_all([public, private])
+    db.flush()
+    db.add(ChannelHumanMember(channel_id=private.id, user_email=teammate))
+    db.flush()
+    with open_read_scope(db, move_records):
+        access = PostgresFileAccess()
+        assert access.room_audience(public).public
+        audience = access.room_audience(private)
+        assert not audience.public and {reader.email for reader in audience.readers} == {owner, teammate}
 
 
 def test_file_placement_folder_defaults_bare_bot_uploads_to_the_owners_day(db, move_records):

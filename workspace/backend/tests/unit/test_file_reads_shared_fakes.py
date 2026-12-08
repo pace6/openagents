@@ -198,6 +198,25 @@ def test_a_bot_cannot_post_a_file_over_the_files_size_limit(calls):
     assert refused.value.reason == "invalid"
 
 
+@pytest.mark.parametrize("public, teammate, refusal", [
+    (False, False, None),
+    (True, False, "salary.md is not public"),
+    (False, True, "1 of its people could not open it"),
+], ids=["all-room-readers-may-open", "public-room", "private-room-with-unseen-reader"])
+def test_a_bots_private_attachment_requires_every_room_reader_to_open_it(calls, public, teammate, refusal):
+    owner = PersonReader("founder@pace6.tech", "member")
+    readers = (owner, PersonReader("teammate@pace6.tech", "member")) if teammate else (owner,)
+    file = File("salary", "Reports/salary.md", owner=f"human:{owner.email}", visibility="private")
+    files, _ = reads(calls, file, rights={("grok", file.id, "read"): RightFact(True, True)},
+                     audience=RoomAudience(public, readers))
+
+    if refusal is None:
+        assert files.post_attachments("grok", owner.email, [file.id], room=object(), reader_address=None) == [file]
+    else:
+        with pytest.raises(FileRejected, match=refusal):
+            files.post_attachments("grok", owner.email, [file.id], room=object(), reader_address=None)
+
+
 def test_a_bot_post_without_files_or_with_malformed_files_settles_no_reader(calls):
     files, _ = reads(calls, File("a", visibility="public"))
 
