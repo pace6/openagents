@@ -1,7 +1,8 @@
 """Notification delivery adapters with the caller's own PostgreSQL transaction."""
 
 import pytest
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.business.access import WorkspaceCredentials
 from app.business.notifications import NotificationPush
@@ -67,9 +68,9 @@ def _notice(workspace, id="notif-1"):
                               message="Blocked", created_by="openagents:alpha", priority="high")
 
 
-def _schedule(db, workspace, *, id="notif-1", message="\u201cShip it\u201d is blocked."):
+def _schedule(db, workspace, *, id="notif-1", message="\u201cShip it\u201d is blocked.", action="", recipient=""):
     payload = NotificationPush(id, workspace, "Task needs your input", message, "high", "task-1",
-                               "openagents:alpha", "approval", "", "", "")
+                               "openagents:alpha", "approval", action, recipient, "")
     with open_read_scope(db, workspace):
         notifications.PostgresNotificationDelivery().schedule(payload, after_commit=None)
 
@@ -89,13 +90,19 @@ def _device(db, workspace, prefs=None):
 
 
 def test_delivery_sends_the_original_alert_and_tap_payload(db, delivery, transport_calls):
-    """NotificationDelivery.schedule delivers the persisted notification to the Workspace device."""
-    db.add(_notice(delivery))
+    """NotificationDelivery.schedule serializes the persisted action and delivers to the addressee only."""
+    notice = _notice(delivery)
+    notice.action_ref = "approval-42"
+    notice.recipient_email = "test@example.com"
+    db.add_all([notice, DeviceToken(workspace_id=delivery, fcm_token="OTHER-DEVICE", device_type="android",
+                                   user_email="other@example.com")])
     _device(db, delivery)
-    _schedule(db, delivery)
+    _schedule(db, delivery, action=notice.action_ref, recipient=notice.recipient_email)
     db.commit()
 
     ((tokens, alert, data),) = transport_calls
+    with Session(db.get_bind()) as reader:
+        assert data["action_ref"] == reader.get(NotificationRecord, data["notification_id"]).action_ref == "approval-42"
     assert tokens == ["TOKEN-A"]
     assert (alert.title, alert.body) == ("Task needs your input", "\u201cShip it\u201d is blocked.")
     assert (data["notification_id"], data["channel"], data["reason"], data["event_type"]) == (
@@ -165,3 +172,36 @@ def test_delivery_does_not_fan_out_a_rolled_back_insert_after_an_unrelated_commi
     db.commit()
 
     assert fanout_calls == []
+
+
+def test_delivery_is_quiet_when_postgres_refuses_the_notification_commit(db, pg, delivery, fanout_calls):
+    """NotificationDelivery.schedule dispatches nothing if PostgreSQL rejects the caller's commit."""
+    with pg.begin() as connection:
+        connection.exec_driver_sql("""
+            CREATE FUNCTION reject_approval_notice_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                RAISE EXCEPTION 'test rejected notification commit';
+            END;
+            $$
+        """)
+        connection.exec_driver_sql("""
+            CREATE CONSTRAINT TRIGGER reject_approval_notice_commit
+            AFTER INSERT ON notifications DEFERRABLE INITIALLY DEFERRED
+            FOR EACH ROW EXECUTE FUNCTION reject_approval_notice_commit()
+        """)
+    try:
+        db.add(_notice(delivery))
+        db.flush()
+        _schedule(db, delivery)
+        with pytest.raises(DBAPIError, match="test rejected notification commit"):
+            db.commit()
+        db.rollback()
+    finally:
+        db.rollback()
+        with pg.begin() as connection:
+            connection.exec_driver_sql("DROP TRIGGER reject_approval_notice_commit ON notifications")
+            connection.exec_driver_sql("DROP FUNCTION reject_approval_notice_commit()")
+
+    assert fanout_calls == []
+    with Session(pg) as reader:
+        assert reader.get(NotificationRecord, "notif-1") is None

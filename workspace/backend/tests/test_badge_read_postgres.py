@@ -48,7 +48,12 @@ def test_badge_pending_counts_distinct_requests_across_workspaces_even_if_the_no
     db.commit()
 
     with open_read_scope(db, first.id):
-        assert PostgresApprovals().badge_pending(email) == 2
+        port = PostgresApprovals()
+        assert port.badge_pending(email) == 2
+        assert port.badge_pending("other-reviewer@issue.test") == 0
+        approvals[0].status = "rejected"
+        db.commit()
+        assert port.badge_pending(email) == 1
 
 
 def test_badge_unread_includes_the_readers_dm_from_another_workspace(db):
