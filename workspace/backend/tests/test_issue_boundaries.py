@@ -112,6 +112,17 @@ def test_list_issue_query_and_response(issue_http):
     ):
         assert {row["id"] for row in saved(request("GET", **values))["issues"]} == expected
 
+    for age, row in enumerate((card, records["second"], records["paused"], records["closed"])):
+        row.title = f"Follow-up {row.status}"
+        row.updated_at = card.updated_at + timedelta(seconds=age)
+    active_params = {"q": "Follow-up", "assigned_to_me": "true", "active_only": "true", "limit": 1}
+    first = saved(request("GET", **active_params))
+    assert [row["id"] for row in first["issues"]] == ["second"]
+    assert first["next_offset"] == 1 and "next_in_column" not in first
+    second = saved(request("GET", **active_params, offset=first["next_offset"]))
+    assert [row["id"] for row in second["issues"]] == ["card"]
+    assert second["next_offset"] is None and "next_in_column" not in second
+
 
 def test_issue_list_rejects_unbound_column_pagination_and_an_unknown_board(issue_http):
     unbound = issue_http.request("GET", per_column="true")
@@ -271,6 +282,19 @@ def test_signed_admin_or_owner_can_change_due_date_and_assignee_on_a_bot_issue(i
     owner = sign_in(workspace, "owner", "owner")
     issue_http.issue.created_by = "openagents:agent-alpha"
     payload = {"source": issue_http.issue.created_by, "source_name": "Agent Alpha"}
+    assert issue_http.issue.assignee is None
+    denied_due_date = [
+        issue_http.request("PATCH", "/card", headers=headers, body={"due_date": "2028-02-29", "source": source})
+        for headers, source in (
+            (issue_http.machine, issue_http.issue.created_by),
+            (issue_http.member, "human:author@issue.test"),
+        )
+    ]
+    due_date_refusal = {"detail": "Only the person who opened this issue or a workspace admin can change its due date"}
+    assert [(response.status_code, response.json()) for response in denied_due_date] == [
+        (403, due_date_refusal), (403, due_date_refusal),
+    ]
+    assert issue_http.issue.due_date is None
     wrong = issue_http.request("PATCH", "/card", headers=issue_http.member,
                                body={**payload, "assignee": "human:author@issue.test"})
     assert wrong.status_code == 403
@@ -474,26 +498,30 @@ def test_six_bot_issue_tools_translate_each_transport_to_memory_operations(issue
     assert ok and "#1 Review stock | verifying" in active and "Resolved stock" not in active
     ok, explicit = bot_tool(transport, "workspace_list_issues", {"status": "verifying"})
     assert ok and "#1 Review stock | verifying" in explicit and "Peer stock" not in explicit
-    shared = transport == "network"
     issue.participants.append({"source": "openagents:nok", "name": "นก"})
     catalog = set(issue_http.issues.room_catalog)
     before = issue_http.work.committed
-    comment = "Stock checked. @nok"
-    assert bot_tool(transport, "workspace_comment_issue", {"number": "#1", "text": comment}, shared=shared) == (
-        True, 'Commented on #1 "Review stock". Say #1 in your reply.',
-    )
-    note = issue_http.issues.comments[issue.id][0]
-    assert (note.author, note.author_name, note.content, note.kind) == ("openagents:nok", "นก", comment, "comment")
-    assert issue_http.discussion.signals.activities == [(issue.id, IssueAuthor("openagents:nok", "นก"), comment, "commented on")]
+    comments = [(False, "#1", "Stock checked. @nok")]
+    if transport == "network":
+        comments = [(True, "#1", "Stock checked from the workspace. @nok"), (False, 1, "Stock checked. @nok")]
+    for shared, number, comment in comments:
+        assert bot_tool(transport, "workspace_comment_issue", {"number": number, "text": comment}, shared=shared) == (
+            True, 'Commented on #1 "Review stock". Say #1 in your reply.',
+        )
+        note = next(row for row in issue_http.issues.comments[issue.id] if row.content == comment)
+        assert (note.author, note.author_name, note.kind) == ("openagents:nok", "นก", "comment")
+        ok, read = bot_tool(transport, "workspace_read_issue", {"number": 1}, shared=shared)
+        assert ok and read.startswith("#1 Review stock | verifying | Shipping")
+        assert "All warehouses" in read and "open → verifying" not in read
+        line, = [line for line in read.splitlines() if f"id {note.id})" in line]
+        assert line.startswith("- นก (@nok, ") and line.endswith(f": {comment}")
+    assert issue_http.discussion.signals.activities == [
+        (issue.id, IssueAuthor("openagents:nok", "นก"), comment, "commented on") for _, _, comment in comments
+    ]
     assert set(issue_http.issues.room_catalog) == catalog
-    assert issue_http.work.committed == before + 1
+    assert issue_http.work.committed == before + len(comments)
     assert bot_tool(transport, "workspace_comment_issue", {"number": 1, "text": " "})[0] is False
     assert bot_tool(transport, "workspace_comment_issue", {"number": 9, "text": "Still pending"})[0] is False
-    ok, read = bot_tool(transport, "workspace_read_issue", {"number": 1}, shared=shared)
-    assert ok and read.startswith("#1 Review stock | verifying | Shipping")
-    assert "All warehouses" in read and "Stock checked. @nok" in read
-    assert f"id {issue_http.issues.comments[issue.id][0].id}" in read
-    assert "open → verifying" not in read
     assert bot_tool(transport, "workspace_read_issue", {"number": 99})[0] is False
     assert bot_tool(transport, "workspace_update_issue", {"number": 1, "assignee": "asker"}) == (
         True, "#1 already is that way; nothing changed.",

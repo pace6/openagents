@@ -358,39 +358,56 @@ def test_smoke_issue_mention_stays_in_personal_signals_until_read(client, worksp
     ann = sign_in(workspace, "ann")
     ben = sign_in(workspace, "ben")
     response = client.post(path(workspace), headers=ann,
-                           json={"title": "Fix login", "description": "Owner: @ben@issue.test",
-                                 "assignee": "human:ben@issue.test"})
+                           json={"title": "Fix login", "description": "Owner: @ben@issue.test"})
     assert response.status_code == 200, response.text
     issue = response.json()["data"]
-    issue_url = path(workspace, f"/{issue['id']}")
+    assert issue["assignee"] is None
     channel = {"network": workspace["id"], "channel": f"issue:{issue['id']}"}
 
-    original = _signals(client, workspace, ben)["notifications"]
-    assert {(notice["kind"], notice["channel_name"]) for notice in original} == {
-        ("mention", channel["channel"]), ("issue", channel["channel"]),
-    }
+    signals = _signals(client, workspace, ben)
+    assert signals["unread_count"] == 1
+    (original,) = signals["notifications"]
+    assert (original["kind"], original["channel_name"]) == ("mention", channel["channel"])
     assert client.patch("/v1/notifications/read-channel", params=channel, headers=ben).status_code == 200
     assert client.post(path(workspace, f"/{issue['id']}/comments"), headers=ann,
                        json={"content": "@ben@issue.test First pass done. `@ann@issue.test`"}).status_code == 200
-    (mention,) = _signals(client, workspace, ben)["notifications"]
+    signals = _signals(client, workspace, ben)
+    assert signals["unread_count"] == 1
+    (mention,) = signals["notifications"]
     assert (mention["kind"], mention["title"]) == ("mention", "Ann mentioned you in Fix login")
+    assert mention["channel_name"] == channel["channel"]
     assert "First pass done" in mention["message"]
+    assert _signals(client, workspace, ann)["unread_count"] == 0
+    inbox = client.get("/v1/notifications", params={"network": workspace["id"]}, headers=ben)
+    assert inbox.status_code == 200, inbox.text
+    assert inbox.json()["data"]["unread_count"] == 0
+    assert inbox.json()["data"]["notifications"] == []
     assert client.patch("/v1/notifications/read-channel", params=channel, headers=ben).status_code == 200
-    assert client.post(path(workspace, f"/{issue['id']}/comments"), headers=ann,
-                       json={"content": "Follow-up after the mention"}).status_code == 200
+    assert _signals(client, workspace, ben)["unread_count"] == 0
+
+    response = client.post(path(workspace), headers=ann,
+                           json={"title": "Fix login", "assignee": "human:ben@issue.test"})
+    assert response.status_code == 200, response.text
+    assigned = response.json()["data"]
+    channel["channel"] = f"issue:{assigned['id']}"
+    issue_url = path(workspace, f"/{assigned['id']}")
+    (assignment_notice,) = _signals(client, workspace, ben)["notifications"]
+    assert (assignment_notice["kind"], assignment_notice["channel_name"]) == ("issue", channel["channel"])
+    assert assignment_notice["title"] == "Ann assigned you Fix login"
+    assert client.patch("/v1/notifications/read-channel", params=channel, headers=ben).status_code == 200
+    assert client.post(path(workspace, f"/{assigned['id']}/comments"), headers=ann,
+                       json={"content": "First pass done"}).status_code == 200
     (comment_notice,) = _signals(client, workspace, ben)["notifications"]
     assert comment_notice["title"] == "Ann commented on Fix login"
     assert client.patch(issue_url, headers=ann, json={"status": "paused"}).status_code == 200
-    (status_notice,) = [row for row in _signals(client, workspace, ben)["notifications"] if row["kind"] == "issue"]
+    (status_notice,) = _signals(client, workspace, ben)["notifications"]
+    assert status_notice["kind"] == "issue"
     assert status_notice["id"] == comment_notice["id"]
     assert status_notice["title"] == "Ann updated Fix login"
     assert _signals(client, workspace, ann)["unread_count"] == 0
-    inbox = client.get('/v1/notifications', params={'network': workspace['id']}, headers=ben)
-    assert inbox.json()['data']['unread_count'] == 0
-
     assert client.patch("/v1/notifications/read-channel", params=channel, headers=ben).status_code == 200
     assert _signals(client, workspace, ben)["unread_count"] == 0
-    assert client.post(path(workspace, f"/{issue['id']}/comments"), headers=ben, json={"content": "On it"}).status_code == 200
+    assert client.post(path(workspace, f"/{assigned['id']}/comments"), headers=ben, json={"content": "On it"}).status_code == 200
     (reply_notice,) = _signals(client, workspace, ann)["notifications"]
     assert reply_notice["title"] == "Ben commented on Fix login"
 
