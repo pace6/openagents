@@ -300,6 +300,17 @@ class TestResolve:
 
 @pytest.mark.usefixtures("configured_legacy_policies")
 class TestList:
+    def test_filters_and_pending_by_agent(self, client, workspace):
+        _request(client, workspace)
+        _request(client, workspace, source="openagents:agent-beta", kind="deploy", action="Deploy")
+        _request(client, workspace, kind="repo_read", action="Clone")  # auto-approved
+        resp = client.get(f"/v1/approvals?network={workspace['id']}&status=pending", headers=_tok(workspace))
+        data = resp.json()["data"]
+        assert {a["requested_by"] for a in data["approvals"]} == {"agent-alpha", "agent-beta"}
+        assert data["pending_by_agent"] == {"agent-alpha": 1, "agent-beta": 1}
+        everything = client.get(f"/v1/approvals?network={workspace['id']}", headers=_tok(workspace)).json()["data"]
+        assert len(everything["approvals"]) == 3
+
     def test_get_one(self, client, workspace):
         a = _request(client, workspace).json()["data"]
         resp = client.get(f"/v1/approvals/{a['id']}?network={workspace['id']}", headers=_tok(workspace))
@@ -468,6 +479,16 @@ class TestCustomPolicies:
         response = client.get('/v1/approval-policy', params={"network": workspace['id']}, headers=_tok(workspace))
         assert not any(r.get('description') for r in response.json()['data']['rules'])
 
+    @pytest.mark.parametrize('rules', [
+        [{"kind": "custom:x", "description": " ", "policy": "owner"}],
+        [{"kind": "custom:x", "description": "x" * 1001, "policy": "admin"}],
+        [{"kind": "not-real", "policy": "owner"}],
+        [{"kind": "custom:x", "description": "Something", "policy": "admin"}] * 2,
+        [{"kind": f"custom:{i}", "description": "Something", "policy": "admin"} for i in range(21)],
+    ])
+    def test_invalid_policies(self, client, workspace, people, rules):
+        assert self._save(client, workspace, rules).status_code == 400
+
     def test_matching_rule_applies_to_any_category_and_assignee_respects_role(self, client, workspace, people, monkeypatch):
         monkeypatch.setattr(ModelApprovalApplicability, 'match', lambda *args: {'0': 'match'})
         self._save(client, workspace, [{"kind": "custom:secrets", "description": "Reading production secrets", "policy": "owner"}])
@@ -598,6 +619,11 @@ def test_nobody_deciding_expires_it_and_tells_the_agent(client, workspace, db):
 class TestSpecificMemberPolicy:
     def save(self, client, workspace, people, rules):
         return client.put('/v1/approval-policy', headers=_bearer('adam'), json={'network': workspace['id'], 'rules': rules})
+
+    @pytest.mark.parametrize('email', [None, 'missing@acme.test', 'vic@acme.test'])
+    def test_requires_current_eligible_member(self, client, workspace, people, email):
+        response = self.save(client, workspace, people, [{'kind': 'custom:m', 'description': 'Deploy app', 'policy': 'member', 'approver_email': email}])
+        assert response.status_code == 400
 
     def test_selected_person_only_and_notification(self, client, workspace, people, monkeypatch, db):
         monkeypatch.setattr(ModelApprovalApplicability, 'match', lambda *args: {'0': 'match'})

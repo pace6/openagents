@@ -77,6 +77,24 @@ class TestNotifyFilesAndPushes:
         assert db.query(NotificationRecord).filter_by(id=record.id).count() == 1
         assert captured_push == []
 
+    def test_reason_defaults_to_task_completed(self, db, workspace, captured_push):
+        from app.services.notify import notify
+
+        notify(db, workspace["id"], source="system:test", title="t", message="m")
+        db.commit()
+        assert captured_push[0]["reason"] == "task_completed"
+
+    def test_high_priority_alone_does_not_become_approval(self, db, workspace, captured_push):
+        """Muting "Approval Requests" must not silence urgent errors."""
+        from app.services.notify import notify
+
+        notify(
+            db, workspace["id"],
+            source="system:test", title="t", message="m", priority="high",
+        )
+        db.commit()
+        assert captured_push[0]["reason"] == "task_completed"
+
 class TestFanoutForNotification:
     def _fanout(self, monkeypatch, snapshot):
         """Run the real fan-out against the test database.

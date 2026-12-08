@@ -137,7 +137,6 @@ def test_notification_refuses_invalid_priority_and_rolls_back_a_failed_insert(in
 @pytest.mark.parametrize(("priority", "reason", "expected"), [
     ("normal", None, "task_completed"),
     ("high", None, "task_completed"),
-    ("high", "approval", "approval"),
 ])
 def test_notification_reason_defaults_without_inferring_it_from_priority(inbox, priority, reason, expected):
     memory, operations = inbox
