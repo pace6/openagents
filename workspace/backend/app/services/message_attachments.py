@@ -204,7 +204,9 @@ def without_credential(url):
 
 
 def payload_without_credentials(payload):
-    """A message payload whose attachment URLs carry no token; the same object when none did."""
+    """A message payload whose attachment URLs, and progress text, carry no token; the same object when none did."""
+    from app.services.secret_redaction import progress_without_secrets
+    payload = progress_without_secrets(payload)
     if not isinstance(payload, dict) or not isinstance(payload.get("attachments"), list):
         return payload
     items = payload["attachments"]

@@ -5,6 +5,7 @@ import { workspaceApi } from '@/lib/api';
 import { eventToMessage } from '@/lib/types';
 import { compareMessages, mergeMessages } from '@/lib/message-merge';
 import { useLiveStream } from '@/lib/live-stream-context';
+import { belongsToDm } from '@/components/chat/chat-message-cache';
 import type { ONMEvent, WorkspaceMessage } from '@/lib/types';
 
 interface UsePollingOptions {
@@ -22,21 +23,12 @@ function parseDMSession(sessionId: string | null): [string, string] | null {
   return null;
 }
 
-function normalizeAgentAddress(address: string): string {
-  return address.replace(/^openagents:/, '');
-}
-
 function messageBelongsToSession(
   msg: WorkspaceMessage,
   sessionId: string,
   dmPair: [string, string] | null,
 ): boolean {
-  if (!dmPair) return msg.sessionId === sessionId;
-  return (
-    msg.sessionId === sessionId ||
-    dmPair.includes(msg.sessionId) ||
-    dmPair.map(normalizeAgentAddress).includes(normalizeAgentAddress(msg.sessionId))
-  );
+  return dmPair ? belongsToDm(msg, sessionId, dmPair) : msg.sessionId === sessionId;
 }
 
 function scopeMessageToSession(
