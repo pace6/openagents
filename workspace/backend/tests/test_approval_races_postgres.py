@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from time import monotonic, sleep
 
-from sqlalchemy import text
+from sqlalchemy import inspect, text
 from sqlalchemy.orm import Session
 
 from app.infrastructure.postgres.agent_sharing import PostgresSharingMemberships
@@ -101,6 +101,7 @@ def test_approval_write_saves_status_and_resolution_reference_together(db, pg):
 
     with open_read_scope(db, wid):
         PostgresApprovals().update(approval, {"status": "approved", "resolution_event_id": "message"})
+        assert inspect(approval).attrs.status.history.has_changes()
         db.commit()
 
     with Session(pg) as reader:

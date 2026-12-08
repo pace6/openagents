@@ -623,3 +623,26 @@ def test_request_preserves_the_declared_bot_and_requester_and_notifies_the_assig
     assert result["assignee_email"] == "reviewer@issue.test"
     assert memory.prepared_messages[0].payload["requester_email"] == "named-reader@issue.test"
     assert ("notification", "reviewer@issue.test") in memory.calls
+
+def test_only_the_requesting_bot_reads_its_owned_approval(approvals, monkeypatch):
+    memory, operation = approvals
+    memory.owner = "bot-owner@issue.test"
+    created = operation.request_approval(memory.workspace_row, ActionApproval(
+        "general", "agent-alpha", "external_send", "Send a report",
+        requester_email="caller@issue.test", include_owner_on_receipt=False,
+    ))
+    assert created["requested_by"] == "agent-alpha" and created["assignee_email"] == "bot-owner@issue.test"
+    assert created["policy_requirements"]["owner_only"] is True
+    row, = memory.records
+    monkeypatch.setattr(memory, "get", lambda workspace, id, agent: row, raising=False)
+
+    own = operation.read_approval(memory.workspace_row.id, created["id"], "agent-alpha")
+    assert own["id"] == created["id"] and own["status"] == "pending"
+    with pytest.raises(ApprovalRefused, match="Approval not found"):
+        operation.read_approval(memory.workspace_row.id, created["id"], "agent-beta")
+    outsider = ApprovalCaller("unrelated-admin@issue.test", None, None)
+    memory.actor = DecisionActor("unrelated-admin@issue.test", "Admin", "admin")
+    with pytest.raises(ApprovalRefused, match="This request is addressed to bot-owner@issue.test"):
+        operation.decide_approval(memory.workspace_row, created["id"], outsider,
+                                  ApprovalDecision(DecisionKind.APPROVE, None))
+    assert memory.committed[created["id"]] == ("pending", None)

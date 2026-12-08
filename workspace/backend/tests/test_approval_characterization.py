@@ -29,52 +29,6 @@ def assert_error(response, status, message):
     assert response.json()["message"] == message
 
 
-def test_signed_tool_derives_the_requester_rejects_dm_context_and_checks_only_its_own_requests(
-    client, db, workspace, sign_in,
-):
-    sign_in(workspace, "caller")
-    admin = sign_in(workspace, "unrelated-admin", "admin")
-    sign_in(workspace, "bot-owner")
-    db.get(WorkspaceMember, (workspace["id"], "agent-alpha")).owner_email = "bot-owner@issue.test"
-    alpha = CloudAgentConfig(workspace_id=workspace["id"], agent_name="agent-alpha",
-                             provider="changbot", model="changbot", api_key="test", status="active")
-    beta = CloudAgentConfig(workspace_id=workspace["id"], agent_name="agent-beta",
-                            provider="changbot", model="changbot", api_key="test", status="active")
-    saved(client.post("/v1/join", json={"network": workspace["id"], "agent_name": "agent-beta",
-                                       "token": workspace["token"]}))
-    db.add_all([alpha, beta])
-    db.commit()
-    channel = workspace["channel"]["name"]
-
-    def tool(config, target, name, **args):
-        ref = run_reference(config, target, "human:caller@issue.test")
-        return saved(client.post("/v1/bot-tools", json={"reference": ref, "tool": name, "args": args}))
-
-    rejected = tool(alpha, "human:caller@issue.test", "workspace_request_approval",
-                    action="Send a report privately")
-    assert rejected == {"ok": False, "text": "Approvals are asked for in a room, not in a direct chat: ask the person here instead."}
-    asked = tool(alpha, f"channel/{channel}", "workspace_request_approval",
-                 action="Send a report", kind="external_send", source="openagents:agent-beta",
-                 requester_email="owner@issue.test")
-    assert asked["ok"] is True and asked["text"].startswith("PENDING:")
-    assert "then end your turn" in asked["text"]
-    with Session(db.get_bind()) as reader:
-        (row,) = reader.scalars(select(ApprovalRequest)).all()
-        assert row.requested_by == "agent-alpha" and row.assignee_email == "bot-owner@issue.test"
-        assert row.policy_requirements["owner_only"] is True
-        card = reader.get(EventRecord, row.request_event_id)
-        assert card.payload["requester_email"] == "caller@issue.test"
-        approval_id = row.id
-    check = tool(alpha, f"channel/{channel}", "workspace_check_approval", approval_id=approval_id)
-    assert check == asked
-    forbidden = tool(beta, f"channel/{channel}", "workspace_check_approval", approval_id=approval_id)
-    assert forbidden == {"ok": False, "text": "No approval with that id that you asked for."}
-    assert_error(decide(client, workspace, approval_id, admin), 403,
-                 "This request is addressed to bot-owner@issue.test; only they or an admin may resolve it")
-    with Session(db.get_bind()) as reader:
-        assert reader.get(ApprovalRequest, approval_id).status == "pending"
-
-
 def test_public_share_dedupe_uses_artifact_and_room_but_ignores_agent_reason_and_expiry(
     client, db, workspace, sign_in,
 ):
@@ -115,60 +69,6 @@ def test_public_share_dedupe_uses_artifact_and_room_but_ignores_agent_reason_and
     assert saved(decide(client, workspace, first["id"], reviewer, "reject"))["status"] == "rejected"
     with Session(db.get_bind()) as reader:
         assert reader.scalar(select(PublicShare.id).where(PublicShare.resource_id == file_id)) is None
-
-
-@pytest.mark.parametrize("replace_expired", [False, True])
-def test_approval_prepares_storage_before_flushing_its_rows(
-    client, db, workspace, sign_in, monkeypatch, replace_expired,
-):
-    owner = sign_in(workspace, "mia")
-    file_id = upload_public_file(client, workspace, owner, b"# done", "report.md", "text/markdown")
-    engine = db.get_bind()
-    expired_token = None
-    if replace_expired:
-        expired_token = saved(publish_file(client, workspace, file_id, owner))["link"]["token"]
-        with Session(engine) as writer:
-            old = writer.scalars(select(PublicShare).where(PublicShare.token == expired_token)).one()
-            old.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
-            writer.commit()
-    approval_id = saved(ask_public(client, workspace, file_id))["id"]
-    order = []
-    store = get_file_store()
-    save = store.save
-
-    def observe_save(workspace_id, folder, filename, data):
-        key = save(workspace_id, folder, filename, data)
-        if folder.startswith("public-shares/"):
-            order.append("storage completed")
-        return key
-
-    def observe_write(conn, cursor, statement, parameters, context, executemany):
-        sql = statement.lower().lstrip()
-        if sql.startswith("update approvals "):
-            order.append("approval updated")
-        elif sql.startswith("update public_shares "):
-            order.append("old link revoked")
-        elif sql.startswith("insert into public_shares "):
-            order.append("link inserted")
-
-    monkeypatch.setattr(store, "save", observe_save)
-    event.listen(engine, "before_cursor_execute", observe_write)
-    try:
-        saved(decide(client, workspace, approval_id, owner))
-    finally:
-        event.remove(engine, "before_cursor_execute", observe_write)
-    completed, *writes = order
-    assert completed == "storage completed"
-    assert {"approval updated", "link inserted"} <= set(writes)
-    assert ("old link revoked" in writes) is replace_expired
-    with Session(engine) as reader:
-        if expired_token is not None:
-            old = reader.scalars(select(PublicShare).where(PublicShare.token == expired_token)).one()
-            assert old.revoked_at is not None
-        link = reader.scalars(select(PublicShare).where(
-            PublicShare.resource_id == file_id, PublicShare.revoked_at.is_(None),
-        )).one()
-        assert link.approval_id == approval_id
 
 
 def test_approval_checks_knowledge_body_but_copies_the_current_embedded_image(client, db, workspace, sign_in):

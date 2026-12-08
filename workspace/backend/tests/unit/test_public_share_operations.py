@@ -27,6 +27,7 @@ class MemoryShares:
         self.content = b"Report"
         self.existing = self.link("previous", datetime.now(timezone.utc) - timedelta(hours=1))
         self.new_link = None
+        self.staged_approval = None
         self.copy_bytes = {"old": self.content}
 
     def link(self, token, expiry=None):
@@ -97,8 +98,9 @@ class MemoryShares:
         assert self.copy_bytes[keys.content] == snapshot.data
         assert snapshot.title == "report.md"
         assert snapshot.content_type == "text/markdown"
+        self.staged_approval = change.get('approval')
         if not isinstance(link, PublicLink):
-            assert self.existing.revoked_at is not None
+            assert self.existing is None or self.existing.revoked_at is not None
             self.new_link = replace(self.link(link.token), storage_key=keys.content)
         else:
             self.existing = replace(link, storage_key=keys.content)
@@ -293,3 +295,26 @@ def test_every_link_operation_refuses_an_administrator_without_read_access(actio
 
     memory.readable = True
     assert shares.read_public_share(located)["link"]["token"] == "previous"
+
+@pytest.mark.parametrize("replace_expired", [False, True], ids=["new", "replace-expired"])
+def test_approved_publication_stores_bytes_before_staging_links_and_flushing_approval(replace_expired):
+    memory = MemoryShares()
+    if not replace_expired:
+        memory.existing = None
+    shares = memory.operations()
+    request = PublicArtifactApproval(
+        id="approval", workspace_id="workspace", status="approved", channel_name="general", requested_by="bot",
+        kind=SpecialApprovalKind.PUBLIC_SHARE, action="Create a public link", details=None, risk="medium",
+        required_role="any", assignee_email=None,
+        policy_requirements={"share_artifact_kind": "file", "share_artifact_id": "file"},
+        note=None, resolved_by=memory.email, resolved_by_role="member", resolution_event_id=None,
+        request_event_id="request", created_at=None, resolved_at=None, expires_at=None,
+    )
+
+    shares.stage_public_share_decision(memory.workspace_row, request, DecisionActor(memory.email, "Owner", "member"))
+
+    assert memory.calls.index("write copy") < min(memory.calls.index("stage pointer"), memory.calls.index("flush approved pointer"))
+    assert ("flush revocation" in memory.calls) is replace_expired
+    if replace_expired:
+        assert memory.calls.index("write copy") < memory.calls.index("flush revocation")
+    assert memory.staged_approval == request.id

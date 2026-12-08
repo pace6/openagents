@@ -9,8 +9,9 @@ import pytest
 from app.boundary import approvals as boundary
 from app.business.access import ApprovalCaller, WorkspaceCredentials
 from app.business.approval_policy import ApprovalRefused, PolicyRule
-from app.business.approvals import ApprovalDecision, ApprovalPort, ApprovalQuery, DecisionKind
-from app.models import Node, WorkspaceMember
+from app.business.approvals import ActionApproval, ApprovalDecision, ApprovalPort, ApprovalQuery, DecisionKind
+from app.models import CloudAgentConfig, Node, WorkspaceMember
+from app.services.bot_issues import run_reference
 from tests.characterization_helpers import machine
 from tests.test_notification_boundaries import inbox_workspace, sign_in  # noqa: F401
 
@@ -235,3 +236,47 @@ def test_approval_list_and_detail_wire_accept_a_signed_viewer(
     assert detail.json()["data"]["id"] == "approval"
     approval_port.list_approvals.assert_called_once_with(wid, ApprovalQuery(None, None, None, None, 50))
     approval_port.read_approval.assert_called_once_with(wid, "approval")
+
+def test_signed_approval_tool_uses_the_original_run_context_and_requesting_bot(
+        client, db, inbox_workspace, approval_port, sign_in):
+    wid = inbox_workspace["id"]
+    sign_in(inbox_workspace, "caller")
+    alpha, beta = [CloudAgentConfig(workspace_id=wid, agent_name=agent, provider="changbot",
+                                   model="changbot", api_key="test", status="active")
+                   for agent in ("agent-alpha", "agent-beta")]
+    db.add_all([alpha, beta, *(WorkspaceMember(workspace_id=wid, agent_name=bot.agent_name) for bot in (alpha, beta))])
+    db.commit()
+    pending = {"id": "approval", "status": "pending", "resolved_by": None, "resolved_by_role": None,
+               "note": None, "action": "Send a report", "required_role": "any"}
+    approval_port.request_approval.return_value = pending
+
+    def read(workspace, id, agent):
+        assert (workspace, id) == (wid, "approval")
+        if agent == "agent-beta":
+            raise ApprovalRefused(404, "Approval not found")
+        assert agent == "agent-alpha"
+        return pending
+
+    approval_port.read_approval.side_effect = read
+
+    def call(bot, target, tool, **args):
+        reference = run_reference(bot, target, "human:caller@issue.test")
+        response = client.post("/v1/bot-tools", json={"reference": reference, "tool": tool, "args": args})
+        return response.json()["data"]
+
+    dm = call(alpha, "human:caller@issue.test", "workspace_request_approval", action="Send a report privately")
+    assert dm == {
+        "ok": False, "text": "Approvals are asked for in a room, not in a direct chat: ask the person here instead.",
+    }
+    asked = call(alpha, "channel/general", "workspace_request_approval", action="Send a report", kind="external_send",
+                 source="openagents:agent-beta", requester_email="owner@issue.test")
+    assert asked["ok"] and asked["text"].startswith("PENDING:")
+    assert "then end your turn" in asked["text"]
+    approval_port.request_approval.assert_called_once_with(wid, ActionApproval(
+        "general", "agent-alpha", "external_send", "Send a report",
+        requester_email="caller@issue.test", include_owner_on_receipt=False,
+    ))
+    assert call(alpha, "channel/general", "workspace_check_approval", approval_id="approval") == asked
+    assert call(beta, "channel/general", "workspace_check_approval", approval_id="approval") == {
+        "ok": False, "text": "No approval with that id that you asked for.",
+    }
