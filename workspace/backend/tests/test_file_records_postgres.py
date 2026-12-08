@@ -1,6 +1,8 @@
 """Files record adapter cases separated from HTTP scenarios."""
 
 import pytest
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from app.business.files import MachineReader
 from app.infrastructure.postgres.conversations import open_read_scope
@@ -52,3 +54,35 @@ def test_under_does_not_apply_the_flat_list_page_size(db):
 
     with open_read_scope(db, workspace.id):
         assert len(PostgresFileRecords().under(MachineReader(), "bulk")) == 60
+
+
+def test_remove_purges_the_selected_folder_rows_from_storage(db, pg):
+    """Files.remove deletes the purged row after its caller commits."""
+    workspace = Workspace(name="Files purge")
+    db.add(workspace)
+    db.flush()
+    workspace_id = workspace.id
+    rows = [
+        FileRecord(id=id_, workspace_id=workspace_id, filename=name, size=size,
+                   content_type=kind, storage_key=id_, uploaded_by="human:user", status=status)
+        for id_, name, size, kind, status in (
+            ("report", "docs/report.pdf", 300, "application/pdf", "deleted"),
+            ("notes", "docs/notes.md", 40, "text/markdown", "deleted"),
+            ("data", "docs/deep/data.csv", 120, "text/csv", "deleted"),
+            ("shot", "media/shot.png", 900, "image/png", "active"),
+            ("top", "top.txt", 10, "text/plain", "active"),
+        )
+    ]
+    db.add_all(rows)
+    db.commit()
+
+    with open_read_scope(db, workspace_id):
+        adapter = PostgresFileRecords()
+        for row in rows[:3]:
+            adapter.remove(row)
+        db.commit()
+
+    with Session(pg) as reader:
+        names = reader.scalars(select(FileRecord.filename).where(FileRecord.workspace_id == workspace_id)
+                               .order_by(FileRecord.filename)).all()
+    assert names == ["media/shot.png", "top.txt"]

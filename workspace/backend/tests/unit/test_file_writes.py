@@ -729,6 +729,49 @@ def names_in(reads, path=""):
     return [file.relative for file in reads.browse(MACHINE, BrowseQuery(path=path, recursive=True)).files]
 
 
+def test_trashing_docs_counts_every_file_and_leaves_only_unrelated_files_in_browse(log):
+    ops, reads, _, _ = trash_setup(log)
+
+    (entry,), _, _ = ops.trash(as_writer(MACHINE), [], ["docs"])
+
+    assert (entry["kind"], entry["path"], entry["file_count"], entry["size"]) == ("folder", "docs", 3, 460)
+    assert names_in(reads) == ["media/shot.png", "top.txt"]
+
+
+def test_list_trash_lists_the_latest_entry_first_and_previews_the_folder_in_name_order(log):
+    ops, reads, records, _ = trash_setup(log)
+    writer = as_writer(MACHINE)
+    ops.trash(writer, [], ["docs"])
+    ops.trash(writer, ["top"], [])
+    for key in ("report", "notes", "data"):
+        records.records[key].deleted_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    records.records["top"].deleted_at = datetime(2026, 1, 2, tzinfo=timezone.utc)
+
+    top, folder = reads.list_trash(MACHINE)
+
+    assert top["path"] == "top.txt"
+    assert folder["name"] == "docs"
+    assert [file["filename"] for file in folder["files"]] == [
+        "docs/deep/data.csv", "docs/notes.md", "docs/report.pdf",
+    ]
+    assert folder["files"][0]["kind"] == "sheet"
+
+
+def test_restore_all_clears_trash_and_rebuilds_the_folder_from_its_original_paths(log):
+    ops, reads, _, _ = trash_setup(log)
+    writer = as_writer(MACHINE)
+    ops.trash(writer, [], ["docs"])
+    ops.trash(writer, ["top"], [])
+    assert "docs" not in [folder.path for folder in reads.browse(MACHINE, BrowseQuery()).folders]
+
+    entries, _, _ = ops.restore(writer, None)
+
+    assert sum(entry["file_count"] for entry in entries) == 4
+    assert reads.list_trash(MACHINE) == []
+    assert names_in(reads, "docs") == ["deep/data.csv", "notes.md", "report.pdf"]
+    assert "docs" in [folder.path for folder in reads.browse(MACHINE, BrowseQuery()).folders]
+
+
 def test_old_file_and_folder_deletes_have_separate_trash_entries(log):
     ops, reads, records, _ = trash_setup(log)
     writer = as_writer(MACHINE)
