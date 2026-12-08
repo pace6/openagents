@@ -108,6 +108,19 @@ def test_an_upload_commits_only_when_its_event_was_staged(log):
     assert log[-3:] == [("stage", FileChangeKind.UPLOADED, NO_CREDENTIAL), "write", "commit"]
 
 
+def test_an_upload_keeps_its_bytes_when_the_event_write_raises(log, monkeypatch):
+    ops, _, content = writes(log)
+
+    def refuse(_credential, _event):
+        raise RuntimeError("refused upload event")
+
+    monkeypatch.setattr(ops.events, "stage", refuse)
+    with pytest.raises(RuntimeError, match="refused upload event"):
+        run(ops.upload_file(as_writer(ALICE), _single("second.md", b"second")))
+    assert commits(log) == 0
+    assert list(content.stored.values()) == [b"second"]
+
+
 def test_a_bare_name_lands_in_the_placed_folder_and_a_path_lands_as_given(log):
     ops, _, _ = writes(log)
     bare = run(ops.upload_file(as_writer(ALICE), _single("a.txt")))
@@ -445,6 +458,7 @@ def test_a_managers_visibility_change(log, asked, room, outcome):
     else:
         ops.set_file_visibility(as_writer(ALICE), file, asked)
         assert file.visibility == outcome and commits(log) == 1
+        assert not any(isinstance(call, tuple) and call[0] in ("stage", "revoke") for call in log)
 
 
 def test_no_visibility_asked_still_commits_and_changes_nothing(log):

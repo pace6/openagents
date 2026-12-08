@@ -10,12 +10,26 @@ from unittest.mock import Mock
 import pytest
 
 from app import storage
+from app.business.files import FileRejected
+from app.infrastructure.file_download import UrlFileDownloads
 from app.infrastructure.file_storage import StoredFileContent
+from tests.files_helpers import fake_download
 
 
 @pytest.fixture
 def setup_database():
     """These tests exercise only the storage port."""
+
+
+def test_url_download_keeps_pdf_bytes_and_refuses_a_web_page(monkeypatch):
+    """FileDownloads.fetch distinguishes the PDF from a successful HTML download."""
+    url = "https://example.com/r/plan.pdf"
+    fake_download(monkeypatch, b"%PDF-1.7", "application/pdf")
+    assert asyncio.run(UrlFileDownloads().fetch(url)) == (b"%PDF-1.7", "application/pdf", "plan.pdf")
+    page = "https://example.com/"
+    fake_download(monkeypatch, b"<html>", "text/html", url=page)
+    with pytest.raises(FileRejected, match="URL returned a web page, not a downloadable file"):
+        asyncio.run(UrlFileDownloads().fetch(page))
 
 
 def test_stored_file_content_open_reads_the_span_and_refuses_the_wrong_size(tmp_path, monkeypatch):
