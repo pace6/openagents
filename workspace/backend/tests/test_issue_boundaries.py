@@ -190,12 +190,13 @@ def test_issue_board_list_version_and_labels_wire(issue_http, sign_in):
     assert saved(issue_http.request("GET", "/boards"))["boards"] == [team]
     records.issues[card.id] = card
     records.issues["shipping-card"] = Card("shipping-card", 2, board.id)
+    records.issues["team-second"] = Card("team-second", 3, None, updated_at=card.updated_at - timedelta(seconds=1))
     issue_http.boards.boards[board.id] = board
     admin = sign_in({"id": issue_http.network}, "other-admin", "admin")
     for headers, manages in ((issue_http.member, True), (admin, True), (issue_http.machine, False),
                              (issue_http.viewer | issue_http.machine, False)):
         assert saved(issue_http.request("GET", "/boards", headers=headers))["boards"] == [
-            {**team, "active_count": 1},
+            {**team, "active_count": 2},
             {"id": "board", "name": "Shipping", "default": False, "active_count": 1,
              "created_by": card.created_by, "can_manage": manages},
         ]
@@ -203,7 +204,7 @@ def test_issue_board_list_version_and_labels_wire(issue_http, sign_in):
         detail = saved(issue_http.request("GET", "/1", headers=headers))
         assert (detail["id"], detail["can_delete"]) == ("card", manages)
         assert saved(issue_http.request("GET", "/board-version", headers=headers, board="team")) == {
-            "version": f"1/{card.updated_at.isoformat()}",
+            "version": f"2/{card.updated_at.isoformat()}",
         }
     assert issue_http.request("GET", "/labels", headers={"X-Workspace-Token": "invalid"}).status_code == 403
 
@@ -509,6 +510,16 @@ def test_issue_comment_with_source_event_returns_the_copy_receipt(issue_http):
         response = issue_http.request("POST", "/1/comments", body={"content": "", "source_event_id": event_id})
 
     assert saved(response) == receipt
+
+
+def test_issue_work_comment_returns_the_linked_room(issue_http):
+    """The machine's comment response includes the room from the driving receipt."""
+    receipt = CommentReceipt({"id": "comment"}, channel="issue-work-existing")
+    with patch.object(issue_http.discussion, "comment", return_value=receipt):
+        response = issue_http.request("POST", "/card/comments", headers=issue_http.machine,
+                                      body={"content": "@agent-alpha Investigate", "source": "human:alice"})
+
+    assert saved(response)["channel_name"] == "issue-work-existing"
 
 
 def test_machine_issue_writes_keep_the_supplied_author_name(issue_http):

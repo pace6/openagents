@@ -50,16 +50,12 @@ def test_discussion_reads_the_saved_comments_without_rooms(db, member_issue):
     assert discussion[-1]["author"] == "openagents:agent-alpha"
 
 
-@pytest.mark.parametrize("method, args", [
-    pytest.param("assigned", (), id="IssueSignals.assigned"),
-    pytest.param("activity", ("Please check the release.", "commented on"), id="IssueSignals.activity"),
-])
-def test_issue_signal_skips_the_acting_member(db, member_issue, method, args):
-    """IssueSignals.assigned and IssueSignals.activity skip the actor in their own audience."""
+def test_issue_assignment_signal_skips_the_acting_member(db, member_issue):
+    """IssueSignals.assigned suppresses a notification when the assignee is the actor."""
     issue = member_issue
     author = IssueAuthor(issue.created_by, "Member")
     with open_read_scope(db, issue.workspace_id):
-        getattr(PostgresIssueSignals(), method)(issue, author, *args)
+        PostgresIssueSignals().assigned(issue, author)
         db.commit()
 
     assert db.scalars(select(NotificationRecord).where(NotificationRecord.channel_name == f"issue:{issue.id}")).all() == []

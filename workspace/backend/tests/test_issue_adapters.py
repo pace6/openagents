@@ -380,11 +380,11 @@ def test_append_keeps_comment_attribution_and_attachment_ids(records):
         with pytest.raises(IntegrityError), records.db.begin_nested():
             store.append(issue, author, "A plain comment", [], "")
             records.db.flush()
-        store.append(issue, author, "", ["shot"], None)
+        store.append(issue, author, "Please check the release.", ["shot"], None)
         records.db.commit()
     (comment,) = records.db.scalars(select(IssueComment)).all()
     assert (comment.author, comment.author_name, comment.content, comment.kind, comment.file_ids) == (
-        "human:bob-id", "Bob", "", "comment", ["shot"],
+        "human:bob-id", "Bob", "Please check the release.", "comment", ["shot"],
     )
     assert comment.created_at is not None
 

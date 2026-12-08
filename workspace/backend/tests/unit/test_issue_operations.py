@@ -314,6 +314,50 @@ def test_board_moves_create_activity_and_reset_rank_when_the_board_changes(ports
     assert work.committed == 3
 
 
+@pytest.mark.parametrize("board_id, status, change, expected", [
+    pytest.param(None, "open", BotIssueChange("", "", "", "Sales", "", False), ("sales", "open"), id="custom-board"),
+    pytest.param("sales", "open", BotIssueChange("", "", "closed", "", "", False), ("sales", "closed"), id="status"),
+    pytest.param("sales", "closed", BotIssueChange("", "", "", "Team issues", "", False), (None, "closed"), id="team-board"),
+])
+def test_bot_board_and_status_changes_clear_the_rank(ports, board_id, status, change, expected):
+    """A bot edit clears rank when it changes the board or the lane."""
+    _, issues, boards, *_ = ports
+    boards.boards["sales"] = Board("sales", "Sales", "human:mia@acme.test")
+    card = issues.issues["call"] = Card("call", 1, board_id, status, 1024, title="Call back")
+
+    IssueOperations(*ports).bot_update_issue("agent-alpha", "", card.number, change)
+
+    assert (card.board_id, card.status, card.kanban_position) == (*expected, None)
+
+
+@pytest.mark.parametrize("bot", [False, True], ids=["web", "bot"])
+def test_board_change_refuses_a_destination_deleted_before_its_lock(ports, monkeypatch, bot):
+    """A board change that loses the order lock race keeps the original board and rank."""
+    _, issues, boards, *_ = ports
+    sales = boards.boards["sales"] = Board("sales", "Sales", "human:mia@acme.test")
+    card = issues.issues["lead"] = Card("lead", 1, None, kanban_position=1024, title="Lead")
+    operations = IssueOperations(*ports)
+    lock_order = boards.lock_order
+
+    def lock_after_delete(board_id):
+        assert board_id == sales.id
+        boards.delete(sales)
+        lock_order(board_id)
+
+    monkeypatch.setattr(boards, "lock_order", lock_after_delete)
+    with pytest.raises(IssueRejected, match="was deleted" if bot else "Issue board not found") as refusal:
+        if bot:
+            operations.bot_update_issue("agent-alpha", "", card.number, BotIssueChange("", "", "", "Sales", "", False))
+        else:
+            change = IssueChange(frozenset({"board_id"}), board_id=sales.id)
+            operations.update_issue(card.id, IssueAuthor("human:mia@acme.test", "Mia"), IssueViewer("mia@acme.test"),
+                                    change, None)
+
+    assert refusal.value.reason == "missing"
+    assert card.board_id is None
+    assert card.kanban_position is not None
+
+
 def test_board_management_allows_the_creator_and_admin_only(ports):
     _, _, boards, *_ = ports
     operations = IssueOperations(*ports)
@@ -360,15 +404,19 @@ def test_reopened_card_appends_after_existing_open_cards(ports):
     assert work.committed == 1
 
 
-def test_move_into_an_empty_lane_gives_the_card_a_rank(ports):
-    """Moving the only open card in Team issues gives it a stored position."""
-    _, issues, *_ = ports
+@pytest.mark.parametrize("board_id", [None, "sales"], ids=["team-board", "custom-board"])
+def test_move_into_an_empty_lane_gives_the_card_a_rank(ports, board_id):
+    """Moving the only open card on its board gives it a stored position."""
+    _, issues, boards, *_ = ports
     author = IssueAuthor("human:mia@acme.test", "Mia")
-    card = issues.issues["estimate"] = Card("estimate", 1, None, title="Estimate", created_by=author.source)
+    boards.boards["sales"] = Board("sales", "Sales", author.source)
+    card = issues.issues["estimate"] = Card("estimate", 1, board_id, title="Estimate", created_by=author.source)
 
-    IssueOperations(*ports).move_card(card.id, author, CardMove(TEAM_BOARD, "open", None))
+    IssueOperations(*ports).move_card(card.id, author, CardMove(board_id or TEAM_BOARD, "open", None))
 
-    assert card.kanban_position == CARD_GAP
+    assert card.kanban_position is not None
+    if board_id is None:
+        assert card.kanban_position == CARD_GAP
 
 
 def test_changing_labels_adds_one_issue_history_row(ports):

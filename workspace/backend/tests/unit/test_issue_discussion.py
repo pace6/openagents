@@ -108,11 +108,13 @@ def test_hidden_work_and_unreadable_attachments_do_not_enter_readback():
 @pytest.mark.parametrize("content", ["@agent-alpha check this"])
 def test_new_work_commits_comment_room_link_post_and_status_separately(content):
     operation, work, issues = issue_service()
+    issues.issue.kanban_position = 1024
     result = operation.comment("issue", ALICE, READER, CommentDraft(content))
     assert result.dispatch_error is None
     assert result.channel == "issue-work-new" and result.wake.target == "channel/issue-work-new"
     assert result.comment["content"] == content
     assert (issues.issue.status, issues.issue.assignee) == ("in_progress", None)
+    assert issues.issue.kanban_position is None
     assert operation.rooms.posts[0][1].agents == ("agent-alpha",)
     assert work.commits == [["comment", "activity"], ["room creation"], ["issue link"], ["kickoff"],
                             ["status: in_progress"]]

@@ -104,6 +104,20 @@ def test_board_get_scopes_lookup_and_takes_an_update_lock(db, pg, order_workspac
         assert busy.value.orig.pgcode == "55P03"
 
 
+def test_share_workspace_key_blocks_the_old_lock_but_permits_fk_reads(db, pg, order_workspace):
+    """Issues.share_workspace_key conflicts with FOR UPDATE and permits KEY SHARE readers."""
+    db.commit()
+    query = select(Workspace.id).where(Workspace.id == order_workspace)
+    with open_read_scope(db, order_workspace):
+        PostgresIssues().share_workspace_key()
+        with pg.connect() as reader:
+            assert reader.scalar(query.with_for_update(read=True, key_share=True, nowait=True)) == order_workspace
+            reader.rollback()
+            with pytest.raises(OperationalError) as conflict:
+                reader.execute(query.with_for_update(nowait=True))
+        assert conflict.value.orig.pgcode == "55P03"
+
+
 def test_board_order_lock_is_scoped_to_workspace_and_board(db, pg, order_workspace):
     """Boards.lock_order excludes a concurrent holder of the same board order."""
     with open_read_scope(db, order_workspace):
