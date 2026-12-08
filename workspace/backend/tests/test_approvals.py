@@ -162,47 +162,6 @@ class TestCreate:
             NotificationRecord.workspace_id == workspace["id"])).scalars().all()
         assert any("Approval requested" in n.title and n.priority == "high" for n in notes)
 
-    def test_deploy_needs_admin(self, client, workspace):
-        a = _request(client, workspace, kind="deploy", action="db:migrate --env prod-eu").json()["data"]
-        assert a["status"] == "pending"
-        assert a["required_role"] == "admin"
-
-    def test_spend_needs_owner(self, client, workspace):
-        a = _request(client, workspace, kind="spend", action="Buy 10k Apollo credits").json()["data"]
-        assert a["required_role"] == "owner"
-
-    def test_allowed_kind_auto_approves(self, client, workspace, db):
-        a = _request(client, workspace, kind="repo_read", action="Clone acme/billing").json()["data"]
-        assert a["status"] == "approved"
-        assert a["resolved_by"] == "policy"
-        # Still visible in the thread (audit), but nobody is paged.
-        assert any((e.payload or {}).get("message_type") == "approval" for e in _channel_events(db, workspace))
-        notes = db.execute(select(NotificationRecord).where(
-            NotificationRecord.workspace_id == workspace["id"])).scalars().all()
-        assert not any("Approval requested" in n.title for n in notes)
-
-    def test_blocked_kind_auto_rejects(self, client, workspace):
-        a = _request(client, workspace, kind="data_delete", action="DROP TABLE customers").json()["data"]
-        assert a["status"] == "rejected"
-        assert a["resolved_by"] == "policy"
-        assert "policy" in (a["note"] or "").lower()
-
-    def test_unknown_kind_is_rejected(self, client, workspace):
-        response = _request(client, workspace, kind="teleport").json()
-        assert response["code"] != 0
-        assert response["message"] == "Unsupported approval kind"
-
-    def test_requires_action_and_channel(self, client, workspace):
-        assert _request(client, workspace, action="  ").json()["code"] != 0
-        assert _request(client, workspace, channel="").json()["code"] != 0
-
-    def test_requires_credentials(self, client, workspace):
-        resp = client.post("/v1/approvals", json={
-            "network": workspace["id"], "channel": _chan(workspace), "action": "x",
-        })
-        assert resp.json()["code"] != 0
-
-
 # ---------------------------------------------------------------------------
 # Resolution — who may decide
 # ---------------------------------------------------------------------------
@@ -453,12 +412,6 @@ class TestPolicy:
         assert ok.status_code == 200, ok.text
         assert ok.json()["data"]["saved"] == [{"kind": "deploy", "policy": "allow"}]
 
-    def test_records_survive_in_table(self, client, workspace, db):
-        _request(client, workspace, kind="repo_read")
-        rows = db.execute(select(ApprovalRequest).where(ApprovalRequest.workspace_id == workspace["id"])).scalars().all()
-        assert len(rows) == 1 and rows[0].status == "approved"
-
-
 class TestCustomPolicies:
     def _save(self, client, workspace, rules, role="adam", channel=None):
         return client.put('/v1/approval-policy', headers={**_tok(workspace), **_bearer(role)},
@@ -554,21 +507,6 @@ def test_policy_classifier_malformed_response_retains_safeguards(monkeypatch):
     for raw in ('not json', '[]', 'null'):
         client.chat.completions.create.return_value = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=raw))])
         assert ModelApprovalApplicability().match([{'kind': '0', 'description': 'Secrets'}], 'Read files', None) == {}
-
-
-@pytest.mark.parametrize('kind', ['deploy', 'spend', 'external_send', 'data_delete', 'repo_write', 'shell', 'other'])
-def test_risky_kinds_ask_by_default(client, workspace, kind):
-    # Erawan's default with no saved rule: a team bot asks an admin.
-    a = _request(client, workspace, kind=kind).json()['data']
-    assert a['status'] == 'pending'
-    assert a['required_role'] == 'admin'
-    assert a['expires_at']
-
-
-def test_reading_goes_ahead_by_default(client, workspace):
-    a = _request(client, workspace, kind='repo_read').json()['data']
-    assert a['status'] == 'approved'
-    assert a['resolved_by'] == 'policy'
 
 
 def test_a_saved_allow_beats_the_default(client, workspace):

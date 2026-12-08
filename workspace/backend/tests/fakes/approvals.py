@@ -19,6 +19,7 @@ class MemoryApproval:
         self.committed = {}
         self.may_edit = False
         self.wake = None
+        self.prepared_messages = []
 
     def open(self):
         self.calls.append("open")
@@ -87,6 +88,7 @@ class MemoryApproval:
 
     def prepare(self, workspace, draft):
         assert workspace is self.workspace_row
+        self.prepared_messages.append(draft)
         return SimpleNamespace(id="message", payload=draft.payload)
 
     def message_credential(self, workspace):

@@ -255,3 +255,47 @@ def test_custom_policy_only_applies_a_possible_match(approvals, policy, matches,
 
     assert result["status"] == expected
     assert ("safeguard retained" in (result["note"] or "")) is retains_safeguard
+
+
+@pytest.mark.parametrize(("kind", "action", "policy", "status", "role"), [
+    ("deploy", "db:migrate --env prod-eu", "admin", "pending", "admin"),
+    ("spend", "Buy 10k Apollo credits", "owner", "pending", "owner"),
+    ("repo_read", "Clone acme/billing", "allow", "approved", None),
+    ("data_delete", "DROP TABLE customers", "block", "rejected", None),
+], ids=["admin", "owner", "allow", "block"])
+def test_request_applies_the_saved_legacy_policy(approvals, kind, action, policy, status, role):
+    memory, operation = approvals
+    memory.rules = [{"kind": kind, "policy": policy}]
+    result = operation.request_approval(memory.workspace_row, ActionApproval(
+        "general", "agent-alpha", kind, action,
+    ))
+
+    assert result["status"] == status
+    if role is not None:
+        assert result["required_role"] == role
+    if status != "pending":
+        assert result["resolved_by"] == "policy"
+    if policy == "allow":
+        assert any(card.payload["message_type"] == "approval" for card in memory.prepared_messages)
+        assert not any(isinstance(call, tuple) and call[0] == "notification" for call in memory.calls)
+    if policy == "block":
+        assert "policy" in result["note"].lower()
+
+
+def test_team_bot_without_saved_rules_waits_for_an_admin_until_its_deadline(approvals):
+    memory, operation = approvals
+    result = operation.request_approval(memory.workspace_row, ActionApproval(
+        "general", "agent-alpha", "deploy", "Send incident note to 38 customers",
+    ))
+
+    assert (result["status"], result["required_role"]) == ("pending", "admin")
+    assert result["expires_at"]
+
+
+def test_read_without_a_saved_rule_is_approved_by_policy(approvals):
+    memory, operation = approvals
+    result = operation.request_approval(memory.workspace_row, ActionApproval(
+        "general", "agent-alpha", "repo_read", "Send incident note to 38 customers",
+    ))
+
+    assert (result["status"], result["resolved_by"]) == ("approved", "policy")
