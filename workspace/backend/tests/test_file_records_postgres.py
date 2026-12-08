@@ -5,10 +5,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.business.file_publications import PROJECT_TYPE
-from app.business.files import MachineReader, PersonReader
+from app.business.files import EARLIER_ATTACHMENTS_MS, MachineReader, PersonReader
 from app.infrastructure.postgres.conversations import open_read_scope
 from app.infrastructure.postgres.files import PostgresFileAccess, PostgresFileRecords, PostgresPreviewTickets, PostgresPublicationRooms
 from app.models import Channel, EventRecord, FileRecord, Node, User, Workspace, WorkspaceMembership
+from app.services.message_attachments import _earlier
 from tests.postgres_helpers import pg  # noqa: F401
 
 
@@ -41,6 +42,12 @@ def test_by_id_does_not_resolve_an_unknown_move_target(db, move_records):
     """Files.by_id reports a missing ID when other files exist."""
     with open_read_scope(db, move_records):
         assert PostgresFileRecords().by_id("no-such-id") is None
+
+
+def test_active_does_not_return_another_file_for_an_unknown_attachment_id(db, move_records):
+    """Files.active finds no row for the absent attachment ID."""
+    with open_read_scope(db, move_records):
+        assert PostgresFileRecords().active("00000000-0000-0000-0000-000000000000") is None
 
 
 def test_file_access_readable_keeps_hidden_room_video_private(db):
@@ -87,6 +94,30 @@ def test_file_access_user_id_is_the_same_across_workspaces(db):
     for workspace in workspaces:
         with open_read_scope(db, workspace.id):
             assert PostgresFileAccess().user_id(person.email) == person.id
+
+
+@pytest.mark.parametrize("gap_ms, asking_agent, takes_photo", [
+    (60_000, "agent-alpha", True),
+    (60 * 60 * 1000, "agent-alpha", False),
+    (60_000, "agent-beta", False),
+], ids=["recent", "too-old", "other-sender"])
+def test_earlier_attachment_query_reads_only_the_recent_photo_of_the_sender(db, gap_ms, asking_agent, takes_photo):
+    """EventStore.read_messages selects the sender's earlier attachment in the room and time window."""
+    workspace = Workspace(name="Photo in a room")
+    db.add(workspace)
+    db.flush()
+    now = 1_700_000_000_000
+    target = "channel/photos"
+    attachment = {"fileId": "photo", "filename": "lunch.jpg", "contentType": "image/jpeg"}
+    db.add(EventRecord(id="photo-1", network_id=workspace.id, type="workspace.message.posted",
+                       source="openagents:agent-alpha", target=target, timestamp=now - gap_ms,
+                       payload={"attachments": [attachment]}, metadata_={}))
+    db.commit()
+    ask = {"id": "ask-1", "source": f"openagents:{asking_agent}", "target": target, "timestamp": now}
+
+    earlier = _earlier(db, workspace.id, ask)
+
+    assert list(earlier(EARLIER_ATTACHMENTS_MS)) == ([[attachment]] if takes_photo else [])
 
 
 def test_under_does_not_apply_the_flat_list_page_size(db):
