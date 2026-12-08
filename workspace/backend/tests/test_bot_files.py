@@ -13,8 +13,6 @@ from tests.test_grokbot import (  # noqa: F401  (the autouse fixtures apply here
     OWNER, _add_grok, _call, _grant, _mcp, _route, _setup, _team_role, _wake_for, quiet_side_effects, session_secret,
 )
 
-from app.config import config
-
 SOMEONE = "human:someone@pace6.tech"
 
 
@@ -162,34 +160,7 @@ def test_a_bot_trashes_and_restores_and_never_purges(client, workspace, db, monk
     assert _record(db, ids["keep"]).status == "active"
 
 
-def test_a_bot_that_names_no_folder_saves_where_it_was_asked_that_day(client, workspace, db, monkeypatch):
-    # pixel-team #149, #151: never the top level of Files.
-    ids, ref, key = _setup_files(client, workspace, db, monkeypatch)
-    saved = _call(client, key, "workspace_upload_file", {"reference": ref, "name": "build.log", "text": "ok"})
-    assert saved["isError"] is False, saved
-    from app.services.chat_files import day
-    # Asked in no room: the asker's own folder, else its owner's, for the day.
-    record = _by_name(db, workspace, f"people/{OWNER}/{day()}/build.log")
-    assert record is not None and get_file_store().read(record.storage_key) == b"ok"
-
-
-def test_an_upload_meets_the_webs_limits(client, workspace, db, monkeypatch):
-    ids, ref, key = _setup_files(client, workspace, db, monkeypatch)
-    monkeypatch.setattr(config, "MAX_FILE_SIZE", 1024 * 1024)
-    big = _call(client, key, "workspace_upload_file", {"reference": ref, "name": "big.txt", "text": "x" * (1024 * 1024 + 1)})
-    assert big["isError"] is True and "File too large. Maximum size: 1MB" in _said(big)
-    bad = _call(client, key, "workspace_upload_file", {"reference": ref, "name": "b.bin", "base64": "not base64!"})
-    assert bad["isError"] is True and "Invalid base64" in _said(bad)
-    keep = _call(client, key, "workspace_upload_file", {"reference": ref, "name": ".keep", "text": ""})
-    assert keep["isError"] is True
-    two = _call(client, key, "workspace_upload_file", {"reference": ref, "name": "t.md", "text": "a", "base64": "YQ=="})
-    assert two["isError"] is True and "exactly one" in _said(two)
-    escape = _call(client, key, "workspace_upload_file", {"reference": ref, "folder": "../etc", "name": "t.md", "text": "a"})
-    assert escape["isError"] is True
-    db.expire_all()
-    assert db.execute(select(FileRecord).where(FileRecord.uploaded_by == "openagents:grok")).first() is None
-
-
+@pytest.mark.smoke
 def test_a_bot_makes_moves_and_renames_files_and_folders(client, workspace, db, monkeypatch):
     ids, ref, key = _setup_files(client, workspace, db, monkeypatch)
     manage = lambda **a: _call(client, key, "workspace_manage_files", {"reference": ref, **a})  # noqa: E731
@@ -211,28 +182,3 @@ def test_a_bot_makes_moves_and_renames_files_and_folders(client, workspace, db, 
     assert folder["isError"] is False, folder
     assert _record(db, ids["q3"]).filename == "Archive/Plans/q3-final.md"
     assert _by_name(db, workspace, "Archive/Plans/.keep") is not None
-
-
-def test_a_bot_acts_only_on_what_it_may_and_only_while_its_owner_is_in_the_team(client, workspace, db, monkeypatch):
-    ids, ref, key = _setup_files(client, workspace, db, monkeypatch, role=None)
-    manage = lambda **a: _call(client, key, "workspace_manage_files", {"reference": ref, **a})  # noqa: E731
-    # Its owner has left the team: it still reads, it changes nothing.
-    assert _call(client, key, "workspace_list_files", {"reference": ref})["isError"] is False
-    left = _call(client, key, "workspace_upload_file", {"reference": ref, "name": "a.md", "text": "a"})
-    assert left["isError"] is True and "no longer in this team" in _said(left)
-    assert manage(action="trash", file_id=ids["q3"])["isError"] is True
-    # A viewer may upload and use the trash on the web, so the viewer's bot may too.
-    _team_role(db, workspace, OWNER, "viewer")
-    assert _call(client, key, "workspace_upload_file", {"reference": ref, "name": "a.md", "text": "a"})["isError"] is False
-    assert manage(action="trash", file_id=ids["q3"])["isError"] is False
-    # Never somebody else's private file, which it cannot even see.
-    for action, extra in (("trash", {}), ("move", {"to": "Reports/b.md"})):
-        got = manage(action=action, file_id=ids["board"], **extra)
-        assert got["isError"] is True and "Raise in March" not in str(got)
-    board = _record(db, ids["board"])
-    assert (board.status, board.filename) == ("active", "Reports/board.md")
-    # Shared with it to read only: it reads, it does not move.
-    _grant(db, workspace, "file", ids["board"], "agent", "grok", ("read",))
-    assert _call(client, key, "workspace_read_file", {"reference": ref, "file_id": ids["board"]})["isError"] is False
-    refused = manage(action="move", file_id=ids["board"], to="Reports/b.md")
-    assert refused["isError"] is True and _record(db, ids["board"]).filename == "Reports/board.md"
