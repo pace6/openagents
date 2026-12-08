@@ -22,3 +22,11 @@ def test_shared_order_close_reopen_and_existing_status_history(client, workspace
         assert cards(client, workspace, status, "adam")[-1]["id"] == a
     detail = client.get(url(workspace, f"/{a}"), headers=_bearer("mia", workspace)).json()["data"]
     assert [c["content"] for c in detail["comments"] if c["kind"] == "status"][-2:] == ["verifying → closed", "closed → open"]
+
+
+def test_repeated_inserts_in_same_gap(client, workspace, people):
+    ids = [make_issue(client, workspace, str(i))["id"] for i in range(15)]
+    anchor = ids[0]
+    for card in ids[2:]:
+        assert move(client, workspace, card, "open", anchor).status_code == 200
+    assert [i["id"] for i in cards(client, workspace, "open")] == [ids[1], *ids[2:], anchor]

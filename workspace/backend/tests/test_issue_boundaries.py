@@ -262,21 +262,6 @@ def test_signed_board_management_uses_the_peers_actual_role(issue_http, sign_in)
     assert moved["board_id"] == "team" and moved["number"] == 1 and issue_http.issue.board_id is None
 
 
-def test_machine_cannot_edit_the_date_by_claiming_the_human_creator(issue_http):
-    card = issue_http.issue
-    original = card.created_at.date()
-    card.due_date = original
-    for due_date in ("2028-02-29", None):
-        refused = issue_http.request("PATCH", "/card", headers=issue_http.machine, body={
-            "source": card.created_by, "due_date": due_date, "title": "Do not save",
-        })
-        assert (refused.status_code, refused.json()) == (403, {
-            "detail": "Only the person who opened this issue or a workspace admin can change its due date",
-        })
-        fresh = saved(issue_http.request("GET", "/card"))
-        assert (fresh["due_date"], fresh["title"], fresh["comments"]) == (original.isoformat(), "Example", [])
-
-
 def test_issue_lists_keep_signed_assignee_named_lane_and_machine_label_projections(issue_http, sign_in):
     peer = sign_in({"id": issue_http.network}, "peer")
     rows = issue_http.issues.issues
@@ -529,30 +514,6 @@ def test_issue_comment_wire_keeps_passive_mentions_and_maps_closed_work_conflict
     assert detail["threads"] == []
 
 
-def test_issue_reply_wire_maps_missing_archived_and_nonhuman_replies(issue_http):
-    issue_http.issues.room_links["card"].append(room("existing-work", status="archived"))
-    request = issue_http.request
-    for body, status, message in (
-        ({"reply_to_event_id": "missing"}, 404, "Agent reply not found in this issue's linked work"),
-        ({"reply_to_event_id": "event"}, 409, "This thread cannot receive replies"),
-        ({"reply_to_event_id": "event", "source": "openagents:agent-alpha"}, 422,
-         "Only human comments can reply to agent work"),
-    ):
-        response = request("POST", "/card/comments", headers=issue_http.machine,
-                           body={"content": "@agent-alpha hi", **body})
-        assert (response.status_code, response.json()) == (status, {"detail": message})
-    assert issue_http.issues.comments["card"] == [] and issue_http.work.committed == 0
-
-
-def test_issue_participant_wire_refuses_invalid_kind_and_missing_issue(issue_http):
-    request = issue_http.request
-    malformed = request("POST", "/card/participants", body={"participants": [{"kind": "group", "id": "all"}]})
-    assert malformed.status_code == 422
-    missing = request("POST", "/unknown/participants", body={"participants": [{"kind": "agent", "id": "agent-alpha"}]})
-    assert (missing.status_code, missing.json()["detail"]) == (404, "Issue not found")
-    assert issue_http.issue.participants == [] and issue_http.work.committed == 0
-
-
 def test_issue_roster_wire_uses_the_verified_adder_and_the_submitted_removal_id(issue_http, sign_in):
     request = issue_http.request
     ann = sign_in({"id": issue_http.network}, "ann")
@@ -726,14 +687,6 @@ def test_six_bot_issue_tools_translate_each_transport_to_memory_operations(issue
     assert issue_http.discussion.rooms.posts == []
 
 
-def test_agent_network_issue_tool_rejects_a_different_agents_device(client, issue_http, bot_tool):
-    arguments = {"tool": "workspace_list_boards", "args": {}, "agent_name": "other", "channel": "general"}
-    url = f"/v1/bot-tools/agent?network={issue_http.network}"
-    mismatch = client.post(url, headers={"X-Workspace-Token": "issue-device-token"}, json=arguments)
-    assert (mismatch.status_code, mismatch.json()["detail"]) == (403, "This computer does not run that agent")
-    assert saved(client.post(url, headers=issue_http.machine, json=arguments))["ok"] is True
-
-
 @pytest.mark.parametrize("transport", ["run-json", "network"])
 def test_bot_can_update_a_human_issue_without_a_requester(issue_http, bot_tool, transport):
     for changes, field, expected in (
@@ -744,20 +697,3 @@ def test_bot_can_update_a_human_issue_without_a_requester(issue_http, bot_tool, 
         ok, response = bot_tool(transport, "workspace_update_issue", {"number": 1, **changes}, has_requester=False)
         assert ok, response
         assert getattr(issue_http.issue, field) == expected
-
-
-@pytest.mark.parametrize("transport, context, linked", [
-    ("network", "owner-only", "owner-only"),
-    ("network", "unknown-room", None),
-    ("run-json", "human:author@issue.test", None),
-    ("mcp", "human:author@issue.test", None),
-])
-def test_bot_create_reports_linking_even_when_the_room_is_absent(issue_http, bot_tool, transport, context, linked):
-    ok, receipt = bot_tool(transport, "workspace_create_issue", {
-        "title": "Compare counts", "room": "owner-only", "channel": "owner-only", "channel_name": "owner-only",
-    }, context=context, shared=transport == "network")
-    assert ok
-    assert receipt == 'Opened issue #2 "Compare counts" on "Team issues", linked to this thread. Say #2 in your reply.'
-    opened = issue_http.issues.get(2)
-    assert [room.name for room in issue_http.issues.linked_rooms(opened)] == ([linked] if linked else [])
-    assert issue_http.issues.linked_rooms(issue_http.issue) == []

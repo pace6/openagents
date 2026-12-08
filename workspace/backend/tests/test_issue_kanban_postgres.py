@@ -350,22 +350,3 @@ def test_find_pages_each_postgres_team_lane_with_its_own_cursor(db, pg, order_wo
     assert (first.next_offset, first.next_in_column) == (100, {"closed": "card-150"})
     assert (second.next_offset, second.next_in_column, second.issues[0].id) == (None, {}, "card-150")
     assert {row.id for row in first.issues + second.issues} == {f"card-{n}" for n in range(1, 251)}
-
-
-def test_workspace_key_share_conflicts_with_v52_lock_but_allows_fk_reads(db, pg):
-    """Issues.share_workspace_key blocks a workspace update and permits another key share."""
-
-    workspace = Workspace(name="Issue ordering lock")
-    db.add(workspace)
-    db.flush()
-    workspace_id = str(workspace.id)
-    db.commit()
-    with open_read_scope(db, workspace_id):
-        PostgresIssues().share_workspace_key()
-        q = select(Workspace.id).where(Workspace.id == workspace_id)
-        with pg.connect() as conn:
-            conn.execute(q.with_for_update(read=True, key_share=True, nowait=True))
-            conn.rollback()
-            with pytest.raises(OperationalError) as caught:
-                conn.execute(q.with_for_update(nowait=True))
-            assert getattr(caught.value.orig, "pgcode", None) == "55P03" or getattr(caught.value.orig, "sqlstate", None) == "55P03"

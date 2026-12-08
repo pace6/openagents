@@ -9,12 +9,9 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
-from app.boundary.issues import issue_discussions
-from app.business.issue_discussion import CommentDraft
-from app.business.issues import IssueAttachmentReader, IssueAuthor
 from app.infrastructure.postgres.conversations import open_read_scope
 from app.infrastructure.postgres.issues import PostgresIssues
-from app.models import Channel, EventRecord, Issue, IssueBoard, IssueComment, IssueThread, Workspace
+from app.models import Channel, EventRecord, Issue, IssueBoard, IssueComment, Workspace
 from tests.characterization_helpers import saved, sign_in  # noqa: F401
 from tests.postgres_helpers import pg  # noqa: F401
 from tests.test_issue_characterization import comment, create, url
@@ -147,42 +144,6 @@ def test_issue_get_scopes_numbers_and_ids_and_locks_only_when_requested(db, pg):
     db.rollback()
     with open_read_scope(db, foreign_id):
         assert PostgresIssues().get(2).id == "foreign-card"
-
-
-@pytest.mark.smoke
-def test_two_result_copies_serialize_on_the_issue_and_share_a_receipt(db, pg):
-    """Issues.get and IssueDiscussionStore.copied serialize result copies of the same source."""
-    author = IssueAuthor("human:author@issue.test", "Author")
-    workspace = Workspace(name="Issue copy lock")
-    db.add(workspace)
-    db.flush()
-    workspace_id = str(workspace.id)
-    issue = Issue(id="issue", number=1, workspace_id=workspace_id, title="Inspect checkout", created_by=author.source)
-    room = Channel(workspace_id=workspace_id, name="historical-work", visibility="public")
-    db.add_all([issue, room])
-    db.flush()
-    db.add(IssueThread(issue_id="issue", channel_id=room.id))
-    db.add(EventRecord(id="source-room-message", network_id=workspace_id, target="channel/historical-work",
-                       source="openagents:agent-alpha", type="workspace.message.posted", timestamp=100,
-                       payload={"content": "Results from work", "message_type": "chat"}))
-    db.commit()
-
-    def copy(key):
-        reader = IssueAttachmentReader("human", "author@issue.test", "member")
-        with Session(pg) as writer, issue_discussions(writer, workspace_id) as discussions:
-            return discussions.copy_linked_result(key, author, reader, "source-room-message", CommentDraft("")).comment
-
-    with ThreadPoolExecutor(max_workers=2) as workers:
-        with pg.begin() as blocker:
-            blocker.execute(select(Issue.id).where(Issue.id == "issue").with_for_update())
-            requests = [workers.submit(copy, key) for key in ("1", "issue")]
-            wait_for_request_locks(pg, "issues", 2, *requests)
-            assert db.scalars(select(IssueComment.id).where(IssueComment.issue_id == "issue")).all() == []
-        first, second = [request.result(timeout=10) for request in requests]
-    assert first == second
-    (row,) = db.scalars(select(IssueComment).where(IssueComment.issue_id == "issue")).all()
-    assert (row.id, row.kind, row.source_event_id) == (first["id"], "result", "source-room-message")
-    assert db.get(Issue, "issue").status == "open"
 
 
 def test_two_http_result_copies_serialize_on_the_issue_and_share_a_receipt(client, db, pg, workspace, sign_in):

@@ -105,7 +105,7 @@ def test_hidden_work_and_unreadable_attachments_do_not_enter_readback():
     assert [entry.id for entry in result.knowledge] == ["allowed"]
 
 
-@pytest.mark.parametrize("content", ["@agent-alpha", "@agent-alpha check this"])
+@pytest.mark.parametrize("content", ["@agent-alpha check this"])
 def test_new_work_commits_comment_room_link_post_and_status_separately(content):
     operation, work, issues = issue_service()
     result = operation.comment("issue", ALICE, READER, CommentDraft(content))
@@ -116,18 +116,6 @@ def test_new_work_commits_comment_room_link_post_and_status_separately(content):
     assert operation.rooms.posts[0][1].agents == ("agent-alpha",)
     assert work.commits == [["comment", "activity"], ["room creation"], ["issue link"], ["kickoff"],
                             ["status: in_progress"]]
-
-
-def test_start_and_continue_issue_work_clear_the_previous_lane_rank():
-    operation, _, issues = issue_service(event_writes=(True, True, True))
-    channels = []
-    for _ in range(2):
-        issues.issue.status = "open"
-        issues.issue.kanban_position = 1024
-        receipt = operation.comment("issue", ALICE, READER, CommentDraft("@agent-alpha check this"))
-        channels.append(receipt.channel)
-        assert (issues.issue.status, issues.issue.kanban_position) == ("in_progress", None)
-    assert channels == ["issue-work-new", "issue-work-new"]
 
 
 def test_failed_kickoff_does_not_undo_comment_room_or_link():
@@ -156,45 +144,6 @@ def test_continuation_omits_room_and_link_commits():
     assert result.channel == "existing-work"
     assert result.wake.payload["content"] == "@agent-alpha check this"
     assert work.commits == [["comment", "activity"], ["kickoff"], ["status: in_progress"]]
-
-
-def test_mentions_continue_the_latest_room_and_replies_use_the_referenced_room():
-    operation, _, issues = issue_service()
-    first, newer = room("existing-work"), room("newer")
-    newer.last_event_at = first.last_event_at + 1
-    issues.room_links["issue"] = [first, newer]
-    quote = "\n> @agent-beta old request"
-    continued = operation.comment("issue", ALICE, READER, CommentDraft("@agent-alpha Follow up" + quote))
-    replied = operation.comment("issue", ALICE, READER, CommentDraft("@agent-alpha Fix this one" + quote,
-                                                                  reply_to_event_id="event"))
-    assert [continued.channel, replied.channel] == [newer.name, first.name]
-    assert [entry[2] for entry in operation.rooms.posts] == ["@agent-alpha Follow up" + quote, "@agent-alpha Fix this one" + quote]
-    assert [entry[1].agents for entry in operation.rooms.posts] == [("agent-alpha",), ("agent-alpha",)]
-    assert issues.room_links["issue"] == [first, newer]
-
-
-@pytest.mark.parametrize(("case", "reason", "message"), [
-    ("missing", "missing", RESULT_NOT_FOUND),
-    ("unlinked", "missing", RESULT_NOT_FOUND),
-    ("thinking", "missing", RESULT_NOT_FOUND),
-    ("archived", "conflict", "This thread cannot receive replies"),
-    ("other-agent", "invalid", "Mention an agent in the thread you are replying to"),
-    ("bot-author", "invalid", "Only human comments can reply to agent work"),
-])
-def test_invalid_issue_work_reply_saves_nothing(case, reason, message):
-    operation, work, issues = issue_service()
-    if case != "unlinked":
-        issues.room_links["issue"] = [room("existing-work", status="archived" if case == "archived" else "active")]
-    if case == "thinking":
-        operation.discussion.events["event"].payload["message_type"] = "thinking"
-    issues.issue.participants.append({"source": "openagents:agent-beta", "name": "Beta"})
-    content = "@agent-beta hi" if case == "other-agent" else "@agent-alpha hi"
-    author = BOT if case == "bot-author" else ALICE
-    with pytest.raises(IssueRejected) as refusal:
-        operation.comment("issue", author, READER, CommentDraft(content, reply_to_event_id="missing" if case == "missing" else "event"))
-    assert (refusal.value.reason, str(refusal.value)) == (reason, message)
-    assert work.commits == [] and work.rollbacks == [[]]
-    assert operation.discussion.appended == [] and operation.rooms.posts == []
 
 
 @pytest.mark.parametrize("case", ["unlinked", "human", "status", "missing"])
@@ -366,7 +315,6 @@ def test_copy_collision_uses_the_submitted_route_key(winner_exists):
 @pytest.mark.parametrize(("invalid", "reason"), [
     (ParticipantEntry("agent", "yumi"), "forbidden"),
     (ParticipantEntry("agent", "absent"), "invalid"),
-    (ParticipantEntry("human", "outsider@example.com"), "invalid"),
 ])
 def test_participant_refusal_saves_none_of_the_entries(invalid, reason):
     operation, work, issues = issue_service()

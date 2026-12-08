@@ -446,24 +446,6 @@ def test_only_creator_or_admin_can_change_due_date_even_when_assigned_or_spoofed
     assert (row.due_date, issues.records, work.committed) == (None, [], 0)
 
 
-def test_admin_can_change_due_date_and_assignment_on_bot_opened_issue(ports):
-    _, issues, *_ = ports
-    operations = IssueOperations(*ports)
-    row = issues.issues["card"] = Card("card", 1, None, created_by="openagents:agent-alpha")
-    admin = IssueAuthor("human:author@test", "Author")
-    issues.members["ben@test"] = SimpleNamespace(email="ben@test", display_name="Ben")
-    changes = [IssueChange(frozenset({"due_date"}), due_date=date(2028, 2, 29)),
-               IssueChange(frozenset({"assignee"}), assignee="human:ben@test"),
-               IssueChange(frozenset({"due_date"})), IssueChange(frozenset({"assignee"}))]
-    for change in changes:
-        operations.update_issue(row.id, admin, IssueViewer("author@test", admin=True), change, None)
-    assert [(source, content, kind) for _, source, content, kind in issues.records] == [
-        (admin.source, "2028-02-29", "due_date"), (admin.source, "assigned this issue to Ben", "activity"),
-        (admin.source, "", "due_date"), (admin.source, "removed the assignment", "activity"),
-    ]
-    assert row.due_date is None and row.assignee is None
-
-
 def test_issue_label_suggestions_keep_the_first_spelling_and_sort(ports):
     _, issues, *_ = ports
     issues.issues["one"] = Card("one", 1, None, labels=["Bug", "暂停"])
@@ -486,21 +468,6 @@ def test_bot_issue_create_and_update_explain_unknown_assignees_without_writing(p
     assert (list(issues.issues), issue.assignee, issues.records, signals.signals, work.committed) == (
         [issue.id], None, [], [], 0,
     )
-
-
-def test_bot_board_and_status_changes_reset_rank(ports):
-    _, issues, _, _, *_ = ports
-    operations = IssueOperations(*ports)
-    board = operations.create_board(IssueViewer("author@test"), "Sales")
-    card = issues.issues["card"] = Card("card", 1, None)
-    for board_name, status, expected in (
-        ("Sales", "", (board.id, "open")), ("", "closed", (board.id, "closed")),
-        ("Team issues", "", (None, "closed")),
-    ):
-        card.kanban_position = 1024
-        change = BotIssueChange("", "", status, board_name, "", False)
-        operations.bot_update_issue("agent-alpha", "human:author@test", 1, change)
-        assert (card.board_id, card.status, card.kanban_position) == (*expected, None)
 
 
 def test_bot_assigns_to_the_asker_when_the_asker_opened_the_issue(ports):

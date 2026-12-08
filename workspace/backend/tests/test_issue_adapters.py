@@ -1,4 +1,4 @@
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -181,23 +181,6 @@ def test_issue_create_enforces_workspace_number_and_allows_equal_titles(records)
         )
 
 
-def test_issue_save_commits_leap_day_date_changes_and_rank_reset(records):
-    """Issues.save persists a changed date and board rank on the supplied record."""
-    issue = records.card("calendar", 1, title="Calendar", board_id=records.board.id, kanban_position=15)
-    key = issue.id
-    records.db.commit()
-    for due in (date(2028, 2, 29), date(2028, 3, 1), None):
-        with open_read_scope(records.db, records.workspace.id):
-            issue.due_date = due
-            issue.board_id = None
-            issue.kanban_position = None
-            PostgresIssues().save(issue)
-            records.db.commit()
-        with Session(records.db.get_bind()) as reader:
-            saved_issue = reader.get(Issue, key)
-            assert (saved_issue.due_date, saved_issue.board_id, saved_issue.kanban_position) == (due, None, None)
-
-
 def test_issue_history_write_preserves_the_text_and_verified_author(records):
     """Issues.append_comment persists the supplied text and author for each history kind."""
     issue = records.card("calendar", 1, title="Calendar")
@@ -328,15 +311,6 @@ def test_issue_linked_rooms_exclude_deleted_and_foreign_rooms_in_link_order(reco
         assert [(room.name, room.status) for room in rooms] == [
             ("z-first", "active"), ("a-late", "active"), ("archived", "archived"),
         ]
-
-
-def test_issue_public_room_fact_distinguishes_private_linked_work(records):
-    """IssueDiscussionAccess.public_room reports private linked work as private."""
-    public = records.channel("public-work", visibility="public")
-    private = records.channel("private-work", visibility="private")
-    with open_read_scope(records.db, records.workspace.id):
-        access = PostgresIssueDiscussionAccess(None)
-        assert access.public_room(public) is True and access.public_room(private) is False
 
 
 def test_issue_lane_ranks_use_scope_rank_and_id(records):

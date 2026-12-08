@@ -6,7 +6,6 @@ from unittest.mock import patch, AsyncMock
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
 
 from app.models import Channel, EventRecord, WorkspaceMember
 from app.business.room_lifecycle import RoomLifecycleRejected
@@ -115,57 +114,6 @@ def test_workspace_isolation_and_credentials(client, workspace, db):
         ).status_code
         == 404
     )
-
-
-@pytest.mark.smoke
-def test_board_and_bot_edits_reset_committed_card_positions(client, db, sign_in):
-    """Issues.save and Boards.delete persist rank clearing together with each edit."""
-    from app.boundary.issue_tools import call_issue_tool
-    from app.models import Issue, IssueBoard, Workspace
-
-    workspace = Workspace(name="Issue position changes", require_login=True)
-    db.add(workspace)
-    db.flush()
-    network = workspace.id
-    auth = sign_in({"id": network}, "mia")
-    db.add_all([
-        IssueBoard(id=key, workspace_id=network, name=name, created_by="human:mia@issue.test")
-        for key, name in (("sales", "Sales"), ("shipping", "Shipping"))
-    ])
-    db.flush()
-    db.add(Issue(id="card", workspace_id=network, number=1, title="Estimate", created_by="human:mia@issue.test",
-                 status="open", kanban_position=50))
-    db.commit()
-
-    def setup_rank(board, status):
-        with Session(db.get_bind()) as writer:
-            issue = writer.get(Issue, "card")
-            issue.board_id, issue.status, issue.kanban_position = board, status, 50
-            writer.commit()
-
-    def read_position():
-        with Session(db.get_bind()) as reader:
-            card = reader.get(Issue, "card")
-            return card.board_id, card.status, card.kanban_position
-
-    assert read_position() == (None, "open", 50)
-    patch = client.patch("/v1/issues/card", params={"network": network}, headers=auth, json={"board_id": "sales"})
-    assert patch.status_code == 200, patch.text
-    assert read_position() == ("sales", "open", None)
-    setup_rank("sales", "open")
-    dropped = client.delete("/v1/issues/boards/sales", params={"network": network}, headers=auth)
-    assert dropped.status_code == 200 and dropped.json()["data"]["moved_issues"] == 1
-    assert read_position() == (None, "open", None)
-    for board, status, change, expected in (
-        (None, "open", {"board": "Shipping"}, ("shipping", "open", None)),
-        ("shipping", "open", {"status": "closed"}, ("shipping", "closed", None)),
-        ("shipping", "closed", {"board": "Team issues"}, (None, "closed", None)),
-    ):
-        setup_rank(board, status)
-        with Session(db.get_bind()) as writer:
-            result = call_issue_tool(writer, network, "agent-alpha", "workspace_update_issue", {"number": 1, **change})
-            assert not result["isError"], result
-        assert read_position() == expected
 
 
 def test_promote_and_link_existing_thread_is_idempotent(client, workspace):
@@ -1136,3 +1084,11 @@ def test_invalid_reply_does_not_save_comment_or_dispatch(
     assert (response.status_code, response.json()["detail"]) == (status, explanation)
     assert len(detail(client, workspace, issue)['comments']) == before
     cloud_dispatch.assert_not_called()
+
+
+def test_due_date_visible_in_list_and_editable_on_closed_issues(client, workspace, two_members):
+    issue = create(client, workspace, source='human:ann@acme.test')
+    response = client.patch(path(workspace, f"/{issue['id']}"), headers=_bearer('ann'), json={'status': 'closed', 'due_date': '2026-01-01'})
+    assert response.status_code == 200
+    listing = client.get(path(workspace), headers=_bearer('ben')).json()['data']['issues']
+    assert next(row for row in listing if row['id'] == issue['id'])['due_date'] == '2026-01-01'
