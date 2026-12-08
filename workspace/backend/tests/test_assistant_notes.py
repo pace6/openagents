@@ -311,8 +311,10 @@ def test_each_provider_can_read_and_finish_without_duplicate(scene, client, db, 
         if bot in ("golf", "grok"):
             fields = {"c": note["target"], "e": note["id"], "s": note["source"], "ts": note["timestamp"]}
             cfg = SimpleNamespace(workspace_id=scene.wid, agent_name=bot)
-            read = asyncio.run(call_context_tool(db, "workspace_read_thread", cfg, fields, "owner@demo.test", {}))
+            read = asyncio.run(call_context_tool(db, "workspace_read_thread", cfg, fields, "owner@demo.test",
+                                                 {"until_id": "not-in-this-thread"}))
             assert "Edited note" in read["content"][0]["text"]
+            assert "not-in-this-thread" not in read["content"][0]["text"]
             posted = asyncio.run(grokbot_agent.post_text(
                 db, cfg, fields, text if expect_reply else text + "\n", owner="owner@demo.test",
                 read_attachments=attachments_for_post,

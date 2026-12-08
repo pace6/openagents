@@ -3,13 +3,15 @@
 import asyncio
 import re
 import time
+from dataclasses import replace
 from typing import Optional
 
 from app.boundary.issue_tools import call_issue_tool
 from app.boundary.approvals import call_approval_tool
 from app.boundary.bot_change_tools import call_file_tool, call_knowledge_tool
 from app.boundary.bot_resource_access import attachments_for_post
-from app.boundary.conversations import file_context_for, knowledge_context_for
+from app.boundary.conversations import conversation_reads, file_context_for, knowledge_context_for
+from app.business.conversations import DirectHistory, RoomHistory, SnapshotHistory
 from app.models import CloudAgentConfig, WorkspaceMember
 from app.services import bot_approvals, bot_context, bot_files, bot_issues, bot_knowledge, bot_post, bot_rooms
 from app.services import dots_agent as dots
@@ -51,6 +53,8 @@ def call_run_tool(db, reference: str, name: str, args: dict) -> dict:
 
 
 def _read_thread(db, cfg, fields, args):
+    from fastapi import HTTPException
+
     from app.services.room_roster import safe_room_note
     from app.services.thread_collaboration import instructions_for
     from app.services.virtual_rooms import is_virtual_target
@@ -61,11 +65,28 @@ def _read_thread(db, cfg, fields, args):
                 f"Call workspace_post_reply with {grok.pass_back(cfg, fields)} and useful text, or exactly NO_REPLY if none is needed.")
         return bot_rooms.read_assistant_room(db, cfg, target.removeprefix("channel/"), {"cursor": args.get("cursor")}, tail=tail)
 
-    page = Page.open(args, "thread", cfg.workspace_id, cfg.agent_name, target, source, fields.get("e"),
-                     snapshot=int(time.time() * 1000) + 1)
+    until_id = args.get("until_id")
+    if until_id is not None and not isinstance(until_id, str):
+        raise HTTPException(400, "until_id must be a message id string.")
+    scope = ("thread", cfg.workspace_id, cfg.agent_name, target, source, fields.get("e"))
+    if until_id is not None:
+        scope += (until_id,)
+    page = Page.open(args, *scope, snapshot=int(time.time() * 1000) + 1)
     store = EventStore(db, cfg.workspace_id, Service())
     trigger = store.get_events(ReceiptId(fields["e"])).get(fields["e"]) if fields.get("e") else None
     reaction = fields.get("r") if isinstance(fields.get("r"), str) else ""
+    window = SnapshotHistory(page.snapshot, 0, 0, trigger.id if trigger and not reaction else None)
+    history = None
+    if target.startswith("channel/"):
+        history = RoomHistory(target.removeprefix("channel/"), window)
+    elif source and target != source:
+        history = DirectHistory(source, target, window)
+    anchor = None
+    if until_id is not None and history is not None and "\x00" not in until_id:
+        with conversation_reads(db, cfg.workspace_id) as reads:
+            anchor = reads.history_anchor(history, until_id)
+        if anchor is not None:
+            history = replace(history, window=replace(window, after=anchor))
     files = file_context_for(db, cfg, fields) if trigger is not None and not reaction else ""
     room = None
     if trigger is not None:
@@ -74,11 +95,12 @@ def _read_thread(db, cfg, fields, args):
         room = safe_room_note(db, cfg.workspace_id, target, cfg.agent_name, sender, stamp)
     room_rules = instructions_for(db, cfg.workspace_id, target, cfg.agent_name)
     knowledge = ""
-    if reaction or trigger is not None:
+    if reaction or trigger is not None or anchor is not None:
         content = (trigger.payload or {}).get("content", "") if trigger is not None else ""
-        knowledge = knowledge_context_for(db, cfg.workspace_id, cfg.agent_name, content)
+        knowledge = knowledge_context_for(db, cfg.workspace_id, cfg.agent_name, content, titles_only=anchor is not None)
     return grok.thread_text(db, cfg, fields, page, trigger, reaction=reaction, files_note=files,
-                            notes=(room, room_rules, knowledge))
+                             notes=(room, room_rules, knowledge), history=history,
+                             unknown_until_id=until_id if anchor is None else None)
 
 
 async def call_context_tool(db, name: str, cfg, fields: dict, owner: str, args: dict) -> dict:

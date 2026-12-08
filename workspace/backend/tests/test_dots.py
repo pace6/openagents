@@ -8,6 +8,8 @@ import json
 import re
 import time
 import uuid
+from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
@@ -161,6 +163,13 @@ def test_mcp_advertises_events_and_tools_for_the_right_key_only(client, workspac
     listed = {t["name"]: t for t in _mcp(client, key, "tools/list").json()["result"]["tools"]}
     assert "when you need more context" in listed["workspace_read_thread"]["description"]
     assert "data.text_truncated is true" in listed["workspace_read_thread"]["description"]
+    thread_schema = listed["workspace_read_thread"]["inputSchema"]
+    assert thread_schema["properties"]["until_id"] == {
+        "type": "string",
+        "description": "the id of the newest message you already have from an earlier read of this thread; "
+                       "pass it to get only newer messages",
+    }
+    assert "until_id" not in thread_schema["required"]
     tools = set(listed)
     # Pixel Team #67: a dot makes the folder its entry goes in.
     for tool in ("workspace_create_knowledge", "workspace_update_knowledge"):
@@ -740,6 +749,130 @@ def test_dot_pages_thread_and_room_list_with_ids(client, workspace, db, monkeypa
     rooms = list(pages("workspace_list_rooms", {"bot": "dot"}))
     listed = re.findall(r"\((extra-room-\d+)\)", "\n".join(rooms))
     assert len(rooms) > 1 and listed == [f"extra-room-{i:02}" for i in range(12)]
+
+
+@pytest.fixture(params=("room", "direct"))
+def thread_read(request, client, workspace, chatgpt, db, monkeypatch):
+    from app.models import KnowledgeBody, KnowledgeEntry
+
+    _add_dot(client, workspace)
+    key = _key(_setup(client, workspace))
+    _subscribe(client, key)
+    direct = request.param == "direct"
+    target = "openagents:dot" if direct else CHANNEL
+    if not direct:
+        _room(db, workspace)
+        _room(db, workspace, name="elsewhere")
+    visibility = "direct" if direct else "channel"
+
+    def add_message(event_id, timestamp, content, *, source=HUMAN, recipient=target):
+        db.add(EventRecord(id=event_id, network_id=workspace["id"], type="workspace.message.posted",
+                           source=source, target=recipient, visibility=visibility, timestamp=timestamp,
+                           payload={"content": content, "message_type": "chat"}))
+
+    add_message("read-older", 100, "Already know this")
+    add_message("read-anchor", 200, "Last message the bot knows")
+    add_message("read-newer", 200, "New message", source="openagents:dot", recipient=HUMAN if direct else target)
+    if direct:
+        add_message("read-elsewhere", 190, "Unrelated direct chat", source="human:someone@pace6.tech")
+    else:
+        add_message("read-elsewhere", 190, "Unrelated room", recipient="channel/elsewhere")
+
+    entry_id = str(uuid.uuid4())
+    updated = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+    db.add(KnowledgeEntry(id=entry_id, workspace_id=workspace["id"], slug="release-checklist",
+                          title="Release checklist", created_by=HUMAN, visibility="public", updated_at=updated))
+    db.flush()
+    db.add(KnowledgeBody(entry_id=entry_id, content="Confirm the staging receipt."))
+    db.commit()
+
+    uploaded = client.post("/v1/files", headers=_headers(workspace), data={"network": workspace["id"]},
+                           files={"file": ("details.txt", b"Details for this question", "text/plain")})
+    assert uploaded.status_code == 200, uploaded.text
+    file_id = uploaded.json()["data"]["id"]
+    trigger = _trigger(db, workspace, target=target, content="Check @knowledge:release-checklist")
+    row = db.get(EventRecord, trigger["id"])
+    row.payload = {**row.payload, "attachments": [{"fileId": file_id, "filename": "details.txt"}]}
+    db.commit()
+    trigger["payload"] = row.payload
+    cfg = _cfg(db)
+
+    async def answered(*args):
+        return True
+
+    monkeypatch.setattr(grok, "_wait_for_wake", answered)
+    asyncio.run(dots.invoke_dots_agent(db, workspace["id"], trigger, cfg, 0))
+    reference = chatgpt.events[-1]["data"]["reference"]
+
+    def call(**args):
+        return _call(client, key, "workspace_read_thread", {"reference": reference, **args})
+
+    def read(**args):
+        result = call(**args)
+        assert result["isError"] is False, result
+        return result["content"][0]["text"]
+
+    return SimpleNamespace(call=call, read=read, add_message=add_message, trigger=trigger["id"], file_id=file_id,
+                           wake_fields={"a": cfg.id, "e": trigger["id"]})
+
+
+def test_read_thread_without_until_id_keeps_full_page(thread_read):
+    text = thread_read.read()
+    assert re.findall(r"\(id ([^)]+)\)", text) == ["read-older", "read-anchor", "read-newer", thread_read.trigger]
+    assert "## Release checklist (@knowledge:release-checklist, named in the message)\nConfirm the staging receipt." in text
+    assert f"file_id: {thread_read.file_id}" in text
+
+
+def test_read_thread_with_until_id_starts_with_addressed_message_and_files(thread_read):
+    text = thread_read.read(until_id="read-anchor")
+    assert re.findall(r"\(id ([^)]+)\)", text) == [thread_read.trigger, "read-newer"]
+    assert text.index("The message addressed to you:") < text.index(f"file_id: {thread_read.file_id}") < text.index("New message")
+    assert grok._was_read(thread_read.wake_fields)
+
+
+def test_read_thread_with_until_id_pages_newer_messages_in_the_original_snapshot(thread_read, db):
+    page_ids = [f"read-page-{i}" for i in range(8)]
+    for i, event_id in enumerate(page_ids):
+        thread_read.add_message(event_id, 300 + i, f"Message {i}: " + "x" * 3500)
+    db.commit()
+
+    args = {"until_id": "read-anchor"}
+    first = thread_read.read(**args)
+    cursor = re.search(r"^Cursor: (\S+)$", first, re.M)
+    assert cursor, first[:500]
+    args["cursor"] = cursor.group(1)
+    assert thread_read.call(cursor=args["cursor"], until_id="read-newer")["isError"] is True
+    thread_read.add_message("read-after-snapshot", int(time.time() * 1000) + 10_000, "Outside the snapshot")
+    db.commit()
+
+    pages = [first]
+    for _ in range(4):
+        text = thread_read.read(**args)
+        pages.append(text)
+        cursor = re.search(r"^Cursor: (\S+)$", text, re.M)
+        if not cursor:
+            break
+        args["cursor"] = cursor.group(1)
+    else:
+        pytest.fail("newer-message history did not reach until_id")
+    assert all(len(text) <= config.BOT_READ_CHARS for text in pages)
+    ids = re.findall(r"\(id ([^)]+)\)", "\n".join(pages))
+    assert sorted(ids) == sorted([thread_read.trigger, "read-newer", *page_ids])
+    assert "No more older messages." in pages[-1]
+
+
+def test_read_thread_with_until_id_lists_knowledge_titles_and_times(thread_read):
+    text = thread_read.read(until_id="read-anchor")
+    assert "Release checklist" in text and "2026-01-02T03:04:05" in text
+    assert "Confirm the staging receipt." not in text
+
+
+@pytest.mark.parametrize("until_id", ["not-a-message", "read-elsewhere"])
+def test_read_thread_with_unknown_until_id_returns_full_page(thread_read, until_id):
+    full_page = thread_read.read()
+    assert thread_read.read(until_id=until_id) == (
+        f"until_id {until_id} is not a message in this thread; this is the full page.\n{full_page}"
+    )
 
 
 def test_dot_gets_a_bad_request_tool_error_for_nul_in_knowledge(client, workspace):

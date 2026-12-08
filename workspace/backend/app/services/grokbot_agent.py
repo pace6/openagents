@@ -42,7 +42,7 @@ import re
 import socket
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import urlsplit
@@ -390,6 +390,12 @@ async def _wait_for_wake(workspace_id: str, agent_name: str, fields: dict) -> bo
 # The MCP server Grok Bot's plugin talks to
 # ---------------------------------------------------------------------------
 
+THREAD_UNTIL_ID = {
+    "type": "string",
+    "description": "the id of the newest message you already have from an earlier read of this thread; "
+                   "pass it to get only newer messages",
+}
+
 _TOOLS = [
     {
         "name": "workspace_read_thread",
@@ -402,6 +408,7 @@ _TOOLS = [
             "type": "object",
             "properties": {
                 "reference": {"type": "string", "description": "The wake payload's reference, exactly as received."},
+                "until_id": THREAD_UNTIL_ID,
             },
             "required": ["reference"],
             "additionalProperties": False,
@@ -504,14 +511,14 @@ def _reference(db, link: Link, reference):
     return cfg, fields
 
 
-def thread_text(db, cfg, fields: dict, page, trigger, *, reaction: str, files_note: str, notes) -> str:
+def thread_text(db, cfg, fields: dict, page, trigger, *, reaction: str, files_note: str, notes,
+                history, unknown_until_id: str | None) -> str:
     """Render the thread history with the context supplied by the tool entry."""
     from app.boundary.conversations import conversation_reads
-    from app.business.conversations import DirectHistory, RoomHistory, SnapshotHistory
+    from app.business.conversations import RoomHistory
     from app.services.bot_paging import Document, batches
     from app.services.bot_rooms import message_line
 
-    target, source = fields["c"], fields.get("s")
     introduction = []
     if reaction:
         introduction.append(f"A reaction to your message:\n{reaction}")
@@ -528,23 +535,26 @@ def thread_text(db, cfg, fields: dict, page, trigger, *, reaction: str, files_no
              "(workspace_list_boards names the boards). If your tools have no workspace_create_issue, "
              "say that your owner has to refresh the plugin's tools (or add it again), so you get it.")
     tail += "\n\n" + reply_rule.thread_end(same, bool(reaction))
+    header = f"You are @{cfg.agent_name} in this Workspace thread. History is oldest first on this page."
+    if unknown_until_id is not None:
+        header = f"until_id {unknown_until_id} is not a message in this thread; this is the full page.\n{header}"
+    keep_first = history is not None and history.window.after is not None and bool(reaction or trigger)
 
     with conversation_reads(db, cfg.workspace_id) as reads:
         def read_batch(offset, limit):
-            window = SnapshotHistory(page.snapshot, limit, offset, trigger.id if trigger and not reaction else None)
-            if target.startswith("channel/"):
-                return reads.read_room(RoomHistory(target.removeprefix("channel/"), window)).rows
-            return reads.read_dm(DirectHistory(source, target, window)).rows
+            request = replace(history, window=replace(history.window, limit=limit, offset=offset))
+            if isinstance(request, RoomHistory):
+                return reads.read_room(request).rows
+            return reads.read_dm(request).rows
 
         def items():
             yield from introduction[page.offset:]
-            if not target.startswith("channel/") and (not source or target == source):
+            if history is None:
                 return
             for row in batches(read_batch, max(0, page.offset - len(introduction))):
                 yield message_line(row)
 
-        return page.render(items(), header=f"You are @{cfg.agent_name} in this Workspace thread. History is oldest first on this page.",
-                           remaining="older messages", reverse=True, tail=tail)
+        return page.render(items(), header=header, remaining="older messages", reverse=True, keep_first=keep_first, tail=tail)
 
 
 def pass_back(cfg, fields: dict) -> str:

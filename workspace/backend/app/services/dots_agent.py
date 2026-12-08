@@ -317,7 +317,7 @@ _TOOLS = [
             "who said what, oldest first, and the message addressed to you. Call it before deciding whether "
             "to reply when data.text_truncated is true or when you need more context."
         ),
-        "inputSchema": {"type": "object", "properties": {"reference": _REF},
+        "inputSchema": {"type": "object", "properties": {"reference": _REF, "until_id": grok.THREAD_UNTIL_ID},
                         "required": ["reference"], "additionalProperties": False},
     },
     {

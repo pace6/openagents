@@ -14,8 +14,8 @@ from sqlalchemy import event, update
 from sqlalchemy.orm import Session, SessionTransaction
 
 from app.business.conversations import (
-    AppendedMessage, AssistantHistory, AsyncEffect, GuestHistory, HistorySelection, Message, Page,
-    Poll, RoomHistory, SnapshotHistory, UnknownHistoryCursor,
+    AppendedMessage, AssistantHistory, AsyncEffect, DirectHistory, GuestHistory, HistoryAnchor, HistorySelection,
+    Message, Page, Poll, RoomHistory, SnapshotHistory, UnknownHistoryCursor,
 )
 from app.business.direct_messages import DeliveryConflict
 from app.infrastructure.direct_message_effects import DirectPostEffects
@@ -205,6 +205,10 @@ def _scope(query: Poll):
     return PollScope(query.target, query.channel, query.conversation, query.member)
 
 
+def _history_scope(request: RoomHistory | DirectHistory) -> Channel | DirectPair:
+    return Channel(request.room) if isinstance(request, RoomHistory) else DirectPair(request.sender, request.recipient)
+
+
 class PostgresMessages:
     def __init__(self, work: PostgresUnitOfWork):
         self.work = work
@@ -270,8 +274,7 @@ class PostgresMessages:
                               request.hidden_targets, request.dm_addresses)
             return _page(store.read_events(_scope(request), window, match))
 
-        scope = (Channel(request.room) if isinstance(request, RoomHistory)
-                 else DirectPair(request.sender, request.recipient))
+        scope = _history_scope(request)
         window = request.window
         if isinstance(window, GuestHistory):
             where = EventMatch(visibility=Visibility.CHANNEL_HISTORY if selection.channel_history else Visibility.ANY)
@@ -284,10 +287,17 @@ class PostgresMessages:
                 exclude_id=window.exclude_message if isinstance(window, SnapshotHistory) else None,
             )
             if isinstance(window, SnapshotHistory):
-                rows = store.read_messages(scope, BeforeTime(window.before, window.limit, window.offset), match)
+                after = Cursor(window.after.timestamp, window.after.id) if window.after is not None else None
+                rows = store.read_messages(scope, BeforeTime(window.before, window.limit, window.offset, after), match)
             else:
                 rows = store.read_messages(scope, Latest(window.limit, offset=window.offset), match)
         return Page([_message(row) for row in rows])
+
+    def history_anchor(self, request: RoomHistory | DirectHistory, message_id: str) -> HistoryAnchor | None:
+        store = _scope_state.get().store
+        lookup = MessageIds((message_id,), _history_scope(request), EventMatch(chat=ChatKind.INCLUDING_MISSING))
+        row = store.get_events(lookup).get(message_id)
+        return HistoryAnchor(row.timestamp, row.id) if row is not None else None
 
     def _guest_history(self, store, scope: Channel, query: GuestHistory, where):
         event_id = query.before or query.after

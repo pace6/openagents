@@ -90,6 +90,9 @@ def test_mcp_lists_its_tools_for_the_right_key_only(client, workspace):
     assert "no message text" in r.json()["result"]["instructions"]
     tools = {t["name"]: t for t in _mcp(client, key, "tools/list").json()["result"]["tools"]}
     assert "no message text" in tools["workspace_read_thread"]["description"]
+    thread_schema = tools["workspace_read_thread"]["inputSchema"]
+    assert thread_schema["properties"]["until_id"]["type"] == "string"
+    assert "until_id" not in thread_schema["required"]
     names = set(tools)
     assert names == {"workspace_read_thread", "workspace_post_reply", "workspace_ack", "workspace_read_file", "workspace_room_activity", "workspace_read_room", "workspace_search_rooms", "workspace_request_approval", "workspace_check_approval",
                      "workspace_search_knowledge", "workspace_read_knowledge",

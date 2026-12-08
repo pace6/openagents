@@ -56,11 +56,18 @@ class LatestHistory:
 
 
 @dataclass(frozen=True)
+class HistoryAnchor:
+    timestamp: int
+    id: str
+
+
+@dataclass(frozen=True)
 class SnapshotHistory:
     before: int
     limit: int
     offset: int
     exclude_message: str | None
+    after: HistoryAnchor | None = None
 
 
 @dataclass(frozen=True)
@@ -152,6 +159,8 @@ class Messages(Protocol):
     def page(self, request: Poll | RoomHistory | DirectHistory,
              selection: HistorySelection = HistorySelection()) -> Page: ...
 
+    def history_anchor(self, request: RoomHistory | DirectHistory, message_id: str) -> HistoryAnchor | None: ...
+
     def save_read_marker(self, person: str, markers: dict[str, int | None]) -> tuple[dict, dict]: ...
 
 
@@ -175,6 +184,8 @@ class ConversationReadPort(Protocol):
                   present: Callable[[Page], Result] | None = None) -> Page | Result | None: ...
 
     def read_dm(self, request: Poll | DirectHistory) -> Page: ...
+
+    def history_anchor(self, request: RoomHistory | DirectHistory, message_id: str) -> HistoryAnchor | None: ...
 
     def complete_assistant_read(self, room: str, agent: str, note: str) -> bool: ...
 
@@ -241,6 +252,9 @@ class ConversationReads:
         if isinstance(request, Poll):
             return self._run(self.messages.page, request)
         return self._run(self.messages.page, request, self._history_selection(request.window))
+
+    def history_anchor(self, request: RoomHistory | DirectHistory, message_id: str) -> HistoryAnchor | None:
+        return self._run(self.messages.history_anchor, request, message_id)
 
     def complete_assistant_read(self, room: str, agent: str, note: str) -> bool:
         return self._run(self.notes.complete_read, room, agent, note)

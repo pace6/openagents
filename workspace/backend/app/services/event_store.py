@@ -126,6 +126,7 @@ class BeforeTime:
     timestamp: int
     limit: int
     offset: int | None = None
+    after: Cursor | None = None
 
 
 @dataclass(frozen=True)
@@ -393,6 +394,11 @@ def substring_pattern(value: str) -> str:
     return "%" + value.replace("/", "//").replace("%", "/%").replace("_", "/_") + "%"
 
 
+def _after_cursor(cursor: Cursor):
+    e = EventRecord
+    return or_(e.timestamp > cursor.timestamp, and_(e.timestamp == cursor.timestamp, e.id > cursor.id))
+
+
 def _window(statement, window: MessageWindow):
     e = EventRecord
     match window:
@@ -408,12 +414,12 @@ def _window(statement, window: MessageWindow):
             ))
         case After(cursor, limit):
             order = Order.OLDEST
-            statement = statement.where(or_(
-                e.timestamp > cursor.timestamp, and_(e.timestamp == cursor.timestamp, e.id > cursor.id),
-            ))
-        case BeforeTime(timestamp, limit, offset):
+            statement = statement.where(_after_cursor(cursor))
+        case BeforeTime(timestamp, limit, offset, after):
             order = Order.NEWEST
             statement = statement.where(e.timestamp < timestamp)
+            if after is not None:
+                statement = statement.where(_after_cursor(after))
             if offset is not None:
                 statement = statement.offset(offset)
         case Since(timestamp, limit, order, inclusive):

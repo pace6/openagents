@@ -200,10 +200,10 @@ def file_context_for(db, cfg, fields: dict) -> str:
     return files_note(cfg, fields, message_files(db, cfg, fields))
 
 
-def knowledge_context_for(db, workspace_id: str, agent_name: str, message: str) -> str:
+def knowledge_context_for(db, workspace_id: str, agent_name: str, message: str, *, titles_only: bool = False) -> str:
     """Prepare the Knowledge that this bot may see with a message."""
     from app.boundary.bot_resource_access import wake_knowledge_reader
     from app.services.bot_knowledge import context_for
 
-    return context_for(db, workspace_id, agent_name, message,
+    return context_for(db, workspace_id, agent_name, message, titles_only=titles_only,
                        reader_for_wake=lambda: wake_knowledge_reader(db, workspace_id, agent_name))
