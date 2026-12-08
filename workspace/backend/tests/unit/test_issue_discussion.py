@@ -168,6 +168,86 @@ def test_continuation_omits_room_and_link_commits():
     assert work.commits == [["comment", "activity"], ["kickoff"], ["status: in_progress"]]
 
 
+@pytest.mark.parametrize("reply, destination", [
+    pytest.param(None, "issue-work-recent", id="latest"),
+    pytest.param("older-answer", "issue-work-old", id="referenced"),
+])
+def test_continuation_selects_the_requested_or_latest_room(reply, destination):
+    """Continuations pick the visible room by reference or recency and ignore a quoted agent."""
+    operation, _, issues = issue_service()
+    old, recent = room("issue-work-old"), room("issue-work-recent")
+    old.last_event_at, recent.last_event_at = 100, 10**13
+    issues.room_links["issue"] = [old, recent]
+    issues.issue.participants.append({"source": "openagents:agent-beta", "name": "Beta"})
+    operation.discussion.events["older-answer"] = SimpleNamespace(
+        id="older-answer", network_id="workspace", target="channel/issue-work-old", source="openagents:agent-alpha",
+        type="workspace.message.posted", payload={"content": "Earlier work", "message_type": "chat"},
+    )
+    content = "@agent-alpha review\n\n> @agent-beta shared `an example`"
+
+    receipt = operation.comment("issue", ALICE, READER, CommentDraft(content, reply_to_event_id=reply))
+
+    assert receipt.channel == destination
+    (posted,) = operation.rooms.posts
+    assert (posted[0], posted[1].agents, posted[2]) == (destination, ("agent-alpha",), content)
+    assert issues.room_links["issue"] == [old, recent]
+
+
+def test_issue_kickoff_uses_roster_order_for_reverse_mentions():
+    """The kickoff text and selected recipients use roster order for this new request."""
+    operation, _, issues = issue_service()
+    issues.issue.participants.append({"source": "openagents:agent-beta", "name": "Beta"})
+    content = "@agent-beta @agent-alpha please review"
+
+    operation.comment("issue", ALICE, READER, CommentDraft(content))
+
+    (posted,) = operation.rooms.posts
+    assert posted[1].agents == ("agent-alpha", "agent-beta")
+    assert posted[2].startswith(f"@agent-alpha @agent-beta\n\nRequested work: {content}\n\n")
+
+
+def test_issue_continuation_keeps_the_denial_warning_and_advances_for_the_allowed_agent(monkeypatch):
+    """The permitted agent keeps the continuation while the other owner's warning survives."""
+    operation, _, issues = issue_service()
+    linked = room("issue-work-existing")
+    linked.participants = [ROTATION, BETA]
+    issues.room_links["issue"] = [linked]
+    monkeypatch.setattr(operation.access, "can_request",
+                        lambda agent, _: RequestRight(False, agent.agent_name == "agent-alpha"))
+    monkeypatch.setattr(operation.access, "owner_name", lambda _: "Owner")
+    content = "Please ask @agent-alpha+ops and @agent-beta"
+
+    receipt = operation.comment("issue", ALICE, READER, CommentDraft(content))
+
+    assert receipt.channel == linked.name
+    assert receipt.dispatch_error == (
+        "Your comment was posted, but agent-beta wasn’t asked to work. "
+        "Ask Owner to enable sharing or require approval in this issue’s Details."
+    )
+    assert receipt.comment["content"] == content and issues.issue.status == "in_progress"
+    (posted,) = operation.rooms.posts
+    assert (posted[0], posted[1].agents, posted[2]) == (linked.name, ("agent-alpha",), content)
+
+
+@pytest.mark.parametrize("content, targets", [
+    pytest.param("Please ask @agent-beta+ops", ("agent-beta",), id="suffix"),
+    pytest.param("請@agent-beta", (), id="cjk"),
+])
+def test_fresh_issue_tag_uses_only_the_originally_recognized_mentions(content, targets):
+    """An Issue tag accepts the suffix form but neither routes nor wakes on the CJK prefix."""
+    operation, work, issues = issue_service()
+    issues.issue.participants = [{"source": "openagents:agent-beta", "name": "Beta"}]
+
+    receipt = operation.comment("issue", ALICE, READER, CommentDraft(content))
+
+    if targets:
+        assert receipt.channel and operation.rooms.posts[0][1].agents == targets
+    else:
+        assert receipt.channel is None and receipt.wake is None
+        assert receipt.comment["content"] == content
+        assert work.commits == [["comment", "activity"]]
+
+
 @pytest.mark.parametrize("case", ["unlinked", "human", "status", "missing"])
 def test_copy_refuses_unlinked_or_nonchat_results(case):
     operation, work, issues = issue_service()

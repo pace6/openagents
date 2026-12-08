@@ -3,6 +3,7 @@ from types import SimpleNamespace as Record
 import pytest
 
 from app.business.room_routing import (
+    HumanMentionRule,
     director_rule,
     explicit_agent_targets,
     explicit_human_mentions,
@@ -48,6 +49,26 @@ def test_human_mention_targets(content, options, targets):
     facts.update(options)
     assert human_mention_targets(
         content, ["worker", "reviewer", "private", "other-room"], {"worker", "reviewer"}, **facts,
+    ) == targets
+
+
+@pytest.mark.parametrize("content, blocked, targets", [
+    pytest.param("Please ask @agent-alpha+ops\n\n> See`x`@agent-beta", (), [], id="suffix-and-quote"),
+    pytest.param("Please ask @agent-alpha and @bots", (), ["agent-alpha", "agent-beta"], id="group-bots"),
+    pytest.param("Please ask @agent-alpha and @all", (), ["agent-alpha", "agent-beta"], id="group-all"),
+    pytest.param("@agent-alpha review with @all", (), ["agent-alpha"], id="leading-overrides-group"),
+    pytest.param("@agent-beta @agent-alpha please review", (), ["agent-beta", "agent-alpha"], id="leading-order"),
+    pytest.param("> @agent-beta old request\n\n@agent-alpha @agent-beta please review", (),
+                 ["agent-beta", "agent-alpha"], id="quoted-order"),
+    pytest.param("Please ask @agent-alpha and @agent-beta+ops", (), ["agent-alpha"], id="room-handle-suffix"),
+    pytest.param("Please ask @agent-alpha+ops and @agent-beta", ("agent-beta",), [], id="blocked-nonleading"),
+])
+def test_issue_room_leading_mentions(content, blocked, targets):
+    """Existing Issue rooms use the legacy leading-mention and group order."""
+    agents = ["agent-alpha", "agent-beta"]
+    assert human_mention_targets(
+        content, agents, set(agents), response_mode="passive", guest=False, blocked_agents=blocked,
+        people_only=False, mention_rule=HumanMentionRule.LEADING_FIRST,
     ) == targets
 
 

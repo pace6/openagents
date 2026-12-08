@@ -5,6 +5,7 @@ import pytest
 
 from app.business.room_messages import RoomAddress, RoomNotice, RoomPostMessage, WorkspaceAddress
 from app.business.room_post_rules import ActiveRoomWorkflow, PostingRoom, RoomAgent, RoomPostingIdentity, RoomPostRules
+from app.business.room_routing import human_mention_targets
 from tests.unit.test_direct_messages import message
 
 
@@ -176,6 +177,54 @@ def test_workflow_routes_to_the_step_agent(facts):
     assert plan.message.metadata["target_agents"] == ["writer"]
     assert plan.changes.agents_to_join == ("writer",)
     assert not plan.route_completion
+
+
+def test_issue_room_human_workflow_step_does_not_route_to_a_bot(facts, monkeypatch):
+    """An active human step keeps the original Issue continuation silent."""
+    monkeypatch.setattr(facts, "workflow", lambda _: ActiveRoomWorkflow(None))
+
+    plan = prepare(facts, content="@agent-alpha please review")
+
+    assert plan.message.metadata["target_agents"] == ["__no_response__"]
+
+
+@pytest.mark.parametrize("content, targets", [
+    pytest.param("@agent-alpha please review", ["__no_response__"], id="other-agent"),
+    pytest.param("> @agent-beta old request\n\n@agent-alpha please review", ["agent-beta"], id="quoted-step-agent"),
+    pytest.param("@agent-alpha explain `@bots`", ["agent-beta"], id="workflow-group-reading"),
+])
+def test_passive_issue_room_routes_only_the_active_workflow_step(facts, monkeypatch, content, targets):
+    """The passive room applies the workflow step's original mention rules."""
+    agents = (RoomAgent("agent-alpha", "Alpha", None), RoomAgent("agent-beta", "Beta", None))
+    facts.members = agents
+    facts.channel = replace(facts.channel, response_mode="passive", participants=agents)
+    facts.workflow_agent = "agent-beta"
+
+    async def conversation(message, room, candidates, identity, notices, *, blocked_agents, mention_rule):
+        return human_mention_targets(
+            message.payload["content"], candidates, {agent.agent_name for agent in room.participants},
+            response_mode=room.response_mode, guest=identity.guest, blocked_agents=blocked_agents, people_only=False,
+            mention_rule=mention_rule,
+        )
+
+    monkeypatch.setattr(facts, "conversation_targets", conversation)
+    plan = prepare(facts, content=content)
+
+    assert plan.message.metadata["target_agents"] == targets
+
+
+def test_issue_room_keeps_a_director_notice_for_a_denied_agent(facts):
+    """The non-director's denied Issue mention remains informational and silent."""
+    facts.members = (RoomAgent("agent-alpha", "Alpha", None),)
+    facts.channel = replace(facts.channel, response_mode="passive", director_email="owner@issue.test",
+                            participants=facts.members)
+    facts.blocked = ["agent-alpha"]
+
+    plan = prepare(facts, source="human:reviewer@issue.test", content="@agent-alpha please review")
+
+    assert plan.message.metadata["blocked_agents"] == ["agent-alpha"]
+    assert plan.message.metadata["informational"] is True
+    assert plan.message.metadata["target_agents"] == ["__no_response__"]
 
 
 @pytest.mark.parametrize(("status", "stopped", "will_route"), [

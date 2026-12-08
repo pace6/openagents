@@ -1,5 +1,6 @@
 """PostgreSQL checks of issue discussion and signal ports."""
 
+import asyncio
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock
@@ -8,15 +9,21 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.business.issues import IssueAuthor
 from app.business.conversations import Message
-from app.business.room_messages import RoomChanges, RoomMessageStaging, RoomNotice
+from app.business.issue_discussion import WorkRequest
+from app.business.issues import IssueAuthor
+from app.business.room_messages import RoomAddress, RoomChanges, RoomMessageReceipt, RoomMessageStaging, RoomNotice
+from app.business.room_post_rules import ActiveRoomWorkflow, RoomPostingIdentity
+from app.business.room_routing import HumanMentionRule
 from app.business.rooms import RoomLifecyclePort
-from app.infrastructure.postgres.conversations import open_read_scope
+from app.infrastructure.postgres.conversations import PostgresMessages, PostgresUnitOfWork, open_read_scope
 from app.infrastructure.postgres.issue_discussion import PostgresIssueDiscussionStore, PostgresIssueWorkRooms
 from app.infrastructure.postgres.issues import PostgresIssueBoards, PostgresIssueSignals, PostgresIssues
 from app.infrastructure.postgres.room_messages import PostgresRoomPosting, open_room_post_scope
-from app.models import Channel, EventRecord, Issue, IssueBoard, IssueComment, NotificationRecord, User, Workspace, WorkspaceMembership
+from app.models import (
+    Channel, ChannelMember, CloudAgentConfig, EventRecord, Issue, IssueBoard, IssueComment,
+    NotificationRecord, User, WorkflowRun, Workspace, WorkspaceMember, WorkspaceMembership,
+)
 from tests.postgres_helpers import pg  # noqa: F401
 
 
@@ -136,3 +143,146 @@ def test_stage_room_changes_saves_one_agent_access_notice(db, pg, member_issue):
     with Session(pg) as reader:
         (notice,) = reader.scalars(select(EventRecord).where(EventRecord.target == target)).all()
         assert (notice.source, notice.metadata_["system_notice"]) == ("system:workspace", "agent_access_required")
+
+
+def test_issue_stage_post_uses_leading_mentions_and_preserves_the_room_text(db, member_issue):
+    """IssueWorkRooms.stage_post submits the continuation's original room, author and text."""
+    source = "human:reviewer@issue.test"
+    room_name = "issue-work-existing"
+    content = "@agent-beta @agent-alpha please review"
+    request = WorkRequest("", IssueAuthor(source, "Reviewer"), ("agent-alpha", "agent-beta"), content)
+
+    class RecordingPosts:
+        async def stage_message(self, message, *, mention_rule):
+            assert mention_rule is HumanMentionRule.LEADING_FIRST
+            return RoomMessageReceipt(message)
+
+    rooms = PostgresIssueWorkRooms(Mock(spec=RoomLifecyclePort), RecordingPosts(), open_room_post_scope, None)
+    with open_read_scope(db, member_issue.workspace_id):
+        post = rooms.stage_post(room_name, request, content, [])
+
+    assert (post.source, post.target, post.payload["content"]) == (source, f"channel/{room_name}", content)
+
+
+def test_stage_does_not_join_an_unselected_agent_to_issue_rooms(db, pg, member_issue):
+    """RoomPosting.stage persists only the selected joins for an Issue continuation."""
+    workspace_id = member_issue.workspace_id
+    names = ("issue-work-old", "issue-work-recent")
+    rooms = [Channel(workspace_id=workspace_id, name=name, status="active", visibility="public")
+             for name in names]
+    db.add_all(rooms)
+    db.flush()
+    db.add_all(ChannelMember(channel_id=room.id, agent_name="agent-alpha") for room in rooms)
+    db.commit()
+    post = Message("issue-post", workspace_id, "workspace.message.posted", "human:reviewer@issue.test",
+                   f"channel/{names[1]}", 100, {"content": '@agent-alpha follow up on "@agent-beta"'},
+                   {"target_agents": ["agent-alpha"]}, "network")
+
+    with open_room_post_scope(db, workspace_id):
+        PostgresRoomPosting(Mock(), Mock(), Mock()).stage(post, RoomChanges(agents_to_join=("agent-alpha",)))
+        db.commit()
+
+    with Session(pg) as reader:
+        members = reader.execute(select(Channel.name, ChannelMember.agent_name)
+                                 .join(ChannelMember, ChannelMember.channel_id == Channel.id)
+                                 .where(Channel.workspace_id == workspace_id)
+                                 .order_by(Channel.name, ChannelMember.agent_name)).all()
+    assert members == [(name, "agent-alpha") for name in sorted(names)]
+
+
+@pytest.mark.parametrize("mode, targets", [
+    pytest.param("proactive", ["agent-beta"], id="proactive"),
+    pytest.param("passive", [], id="passive"),
+])
+def test_room_conversation_targets_keep_issue_reply_mode(db, member_issue, mode, targets):
+    """RoomRoutingFacts.conversation_targets reserves fallback for the proactive reply."""
+    workspace_id = member_issue.workspace_id
+    room = Channel(workspace_id=workspace_id, name="issue-work-existing", status="active", visibility="public",
+                   response_mode=mode)
+    db.add(room)
+    db.flush()
+    db.add_all([WorkspaceMember(workspace_id=workspace_id, agent_name="agent-beta", status="online"),
+                ChannelMember(channel_id=room.id, agent_name="agent-beta")])
+    db.commit()
+    actor = "reviewer@issue.test"
+    post = Message("reply", workspace_id, "workspace.message.posted", f"human:{actor}",
+                   RoomAddress(f"channel/{room.name}"), 100, {"content": "Please ask @agent-beta+ops"}, {}, "network")
+    posting = PostgresRoomPosting(Mock(), Mock(), Mock())
+    identity = RoomPostingIdentity(actor, "Reviewer", False, True, False, False)
+
+    with open_room_post_scope(db, workspace_id):
+        destination = posting.room(post)
+        actual = asyncio.run(posting.conversation_targets(
+            post, destination, ["agent-beta"], identity, [], blocked_agents=(),
+            mention_rule=HumanMentionRule.LEADING_FIRST,
+        ))
+
+    assert actual == targets
+
+
+@pytest.mark.parametrize("assignee, target", [
+    pytest.param({"kind": "human", "human": "reviewer@issue.test"}, None, id="human-step"),
+    pytest.param({"kind": "agent", "agent": "agent-beta"}, "agent-beta", id="agent-step"),
+])
+def test_room_reads_the_active_workflow_steps_assignee(db, member_issue, assignee, target):
+    """RoomRoutingFacts.workflow distinguishes a running human step from its agent step."""
+    workspace_id = member_issue.workspace_id
+    room = Channel(workspace_id=workspace_id, name="issue-workflow", status="active", visibility="public",
+                   orchestration_mode="workflow", workflow_id="issue-template")
+    db.add(room)
+    db.add(WorkflowRun(workspace_id=workspace_id, channel_name=room.name, workflow_id=room.workflow_id,
+                       snapshot={"steps": [{"id": "work", "assignee": assignee}]}, current_step="work", status="running"))
+    db.commit()
+    post = Message("reply", workspace_id, "workspace.message.posted", "human:reviewer@issue.test",
+                   RoomAddress(f"channel/{room.name}"), 100, {"content": "@agent-alpha please review"}, {}, "network")
+    posting = PostgresRoomPosting(Mock(), Mock(), Mock())
+
+    with open_room_post_scope(db, workspace_id):
+        workflow = posting.workflow(posting.room(post))
+
+    assert workflow == ActiveRoomWorkflow(target)
+
+
+def test_room_reads_the_personal_issue_room_fact(db, member_issue):
+    """RoomRoutingFacts.room identifies the owner's room with only the built-in assistant."""
+    workspace_id = member_issue.workspace_id
+    room = Channel(workspace_id=workspace_id, name="personal-issue-room", status="active", visibility="private",
+                   owner_email="owner@issue.test")
+    db.add_all([room, WorkspaceMember(workspace_id=workspace_id, agent_name="yumi", agent_type="cloud:openagents"),
+                CloudAgentConfig(workspace_id=workspace_id, agent_name="yumi", provider="openagents",
+                                 model="test", api_key="test")])
+    db.flush()
+    db.add(ChannelMember(channel_id=room.id, agent_name="yumi"))
+    db.commit()
+    post = Message("reply", workspace_id, "workspace.message.posted", "human:owner@issue.test",
+                   RoomAddress(f"channel/{room.name}"), 100, {"content": "@yumi please review"}, {}, "network")
+
+    with open_room_post_scope(db, workspace_id):
+        facts = PostgresRoomPosting(Mock(), Mock(), Mock()).room(post)
+
+    assert facts.personal
+
+
+def test_append_persists_issue_room_target_order_and_body(db, pg, member_issue):
+    """Messages.append saves the ordered Issue reply targets and the original body."""
+    workspace_id = member_issue.workspace_id
+    room = Channel(workspace_id=workspace_id, name="issue-work-existing", status="active", visibility="public")
+    db.add(room)
+    db.commit()
+    content = "@agent-beta @agent-alpha please review"
+    targets = ["agent-beta", "agent-alpha"]
+    post = Message("reply", workspace_id, "workspace.message.posted", "human:reviewer@issue.test",
+                   f"channel/{room.name}", 100, {"content": content, "message_type": "chat"},
+                   {"target_agents": targets}, "network")
+    work = PostgresUnitOfWork(None)
+
+    with open_read_scope(db, workspace_id):
+        work.open()
+        PostgresMessages(work).append(post)
+        work.commit()
+
+    with Session(pg) as reader:
+        saved = reader.get(EventRecord, post.id)
+        assert (saved.source, saved.target, saved.payload["content"], saved.metadata_["target_agents"]) == (
+            post.source, post.target, content, targets,
+        )
