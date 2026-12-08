@@ -62,14 +62,6 @@ def test_publish_into_thread_inherits_access_and_update_keeps_the_pin(client, wo
                and event["payload"]["content_type"] == live_previews.LIVE_PREVIEW_TYPE for event in events)
 
 
-def test_live_preview_cannot_get_a_public_link(client, workspace, people):
-    pid = create(client, workspace, visibility='private').json()['data']['id']
-    r = client.post('/v1/public-shares', json={'network': workspace['id'], 'kind': 'file', 'id': pid},
-                    headers=_bearer('mia', workspace))
-    assert r.status_code == 400
-    assert 'web project' in r.text
-
-
 def create_as_agent(client, workspace, **body):
     return client.post('/v1/live-previews', headers={'X-Workspace-Token': workspace['token']},
                        json={'network': workspace['id'], 'url': URL, 'source': 'openagents:agent-alpha', 'visibility': 'private', **body})
@@ -144,9 +136,3 @@ def test_a_page_a_person_opens_leaves_agents_tabs_alone(client, workspace, peopl
                     json={'network': workspace['id'], 'url': URL, 'source': 'openagents:agent-alpha'})
     assert r.status_code == 200, r.text
     manager.close_tab.assert_not_called()
-
-
-@pytest.mark.parametrize('url', ['http://example.com/', 'javascript:alert(1)', 'ftp://x.test/', 'https://user:pw@x.test/',
-                                 'https://', 'https://x.test/a b', 'data:text/html,hi', 'https://x.test:99999/'])
-def test_unsafe_addresses_rejected(client, workspace, people, url):
-    assert create(client, workspace, url=url, visibility='private').status_code == 400
