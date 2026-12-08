@@ -57,7 +57,7 @@ def test_run_maintenance_empty_db_ok(session_factory):
 
 
 def test_fire_due_empty_db_ok(session_factory):
-    """An empty due-job pass returns successfully."""
+    # No due timers/routines: runs the SELECTs, commits, closes — no pipeline.
     asyncio.run(main.jobs.run_due_pass())
 
 

@@ -495,8 +495,8 @@ def test_watch_room_access_distinguishes_public_private_and_missing_origins(db, 
 
 
 @pytest.mark.asyncio
-async def test_watch_stage_commits_the_excerpt_and_ordered_notes_and_ids(db, networks):
-    """WatchMessages.stage commits the supplied rendered text and ordered watch IDs unchanged."""
+async def test_watch_stage_preserves_the_excerpt_and_ordered_notes_and_ids(db, networks):
+    """WatchMessages.stage preserves the rendered text and ID order when its caller commits."""
     here, _ = networks
     room = Channel(workspace_id=here, name="origin", title="Origin", visibility="public")
     db.add_all([WorkspaceMember(workspace_id=here, agent_name="watcher", agent_type="claude"), room])
@@ -504,17 +504,17 @@ async def test_watch_stage_commits_the_excerpt_and_ordered_notes_and_ids(db, net
     db.add(ChannelMember(channel_id=room.id, agent_name="watcher"))
     db.commit()
     expected = (
-        'Watch update from "Work":\n\n' + "x" * 700 + " \n\n"
+        'Watch update from "Work":\n\n' + "x" * 700 + " …\n\n"
         "Your note when you set this watch: Second note | First note"
     )
-    ids = ["watch-b", "watch-a"]
+    expected_ids = ("watch-b", "watch-a")
     rooms, _, _, schedule = conversations._staging
     adapter = PostgresWatchMessages(rooms, open_room_post_scope, schedule)
     with open_watch_scope(db) as scope:
         scope.workspaces[here] = db.get(Workspace, here)
-        saved = await adapter.stage(Wake(here, "watcher", "origin", expected, {"ids": ids, "kind": "reply"}, 1, None))
+        saved = await adapter.stage(Wake(here, "watcher", "origin", expected, {"ids": list(expected_ids), "kind": "reply"}, 1, None))
         db.commit()
     with Session(db.get_bind()) as reader:
         row = reader.get(EventRecord, saved.id)
         assert row.payload["content"] == expected
-        assert row.metadata_["watch"]["ids"] == ids
+        assert tuple(row.metadata_["watch"]["ids"]) == expected_ids
