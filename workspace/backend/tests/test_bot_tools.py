@@ -65,20 +65,6 @@ def test_a_run_carries_a_note_with_its_own_reference(workspace, db, monkeypatch)
     assert _unsign(bot_issues.RUN_PURPOSE, reference)["a"] == cfg.id
 
 
-def test_a_run_opens_an_issue_for_the_asker_on_a_board_it_makes(client, workspace, db):
-    cfg = _team(db, workspace)
-    ref = bot_issues.run_reference(cfg, "channel/general", f"human:{ASKER}")
-    got = _post(client, {"reference": ref, "tool": "workspace_create_issue",
-                         "args": {"title": "ยอดตก", "board": "ขาย", "create_board": True, "assignee": "asker"}})
-    assert got["ok"] is True and "#1" in got["text"]
-    db.expire_all()
-    issue = db.execute(select(Issue).where(Issue.workspace_id == workspace["id"])).scalar_one()
-    board = db.execute(select(IssueBoard).where(IssueBoard.workspace_id == workspace["id"])).scalar_one()
-    assert issue.created_by == "openagents:nok" and issue.assignee == f"human:{ASKER}" and issue.board_id == board.id
-    listed = _post(client, {"reference": ref, "tool": "workspace_list_boards", "args": {}})
-    assert "ขาย" in listed["text"]
-
-
 def test_a_run_writes_to_the_knowledge_base_and_reads_it_back(client, workspace, db, monkeypatch):
     from app import cache
     from app.models import KnowledgeEntry
@@ -243,42 +229,7 @@ def test_a_connector_agent_opens_one_with_its_token(client, workspace, db):
 
 
 
-def test_a_run_moves_an_issue_to_verifying_and_it_stays_among_the_active(client, workspace, db):
-    cfg = _team(db, workspace)
-    ref = bot_issues.run_reference(cfg, "channel/general", f"human:{ASKER}")
-    _post(client, {"reference": ref, "tool": "workspace_create_issue", "args": {"title": "รูปไม่ถึงบอท"}})
-    got = _post(client, {"reference": ref, "tool": "workspace_update_issue", "args": {"number": 1, "status": "verifying"}})
-    assert got["ok"] is True and "open → verifying" in got["text"]
-    active = _post(client, {"reference": ref, "tool": "workspace_list_issues", "args": {}})["text"]
-    assert "#1 รูปไม่ถึงบอท | verifying" in active
-    assert "รูปไม่ถึงบอท" in _post(client, {"reference": ref, "tool": "workspace_list_issues",
-                                           "args": {"status": "verifying"}})["text"]
-
-
 # -- Comments and the description (Pixel Team #47) ---------------------------
-
-def test_a_run_comments_on_an_issue_and_its_people_are_told(client, workspace, db):
-    from app.models import IssueComment, NotificationRecord
-    cfg = _team(db, workspace)
-    ref = bot_issues.run_reference(cfg, "channel/general", f"human:{ASKER}")
-    _post(client, {"reference": ref, "tool": "workspace_create_issue", "args": {"title": "ยอดตก", "assignee": "asker"}})
-    got = _post(client, {"reference": ref, "tool": "workspace_comment_issue",
-                         "args": {"number": "#1", "text": "ตรวจแล้ว ยอดตกเพราะ Shopee ปิดร้าน @nok"}})
-    assert got["ok"] is True and "#1" in got["text"]
-    db.expire_all()
-    issue = db.execute(select(Issue).where(Issue.workspace_id == workspace["id"])).scalar_one()
-    (comment,) = db.execute(select(IssueComment).where(IssueComment.issue_id == issue.id,
-                                                       IssueComment.kind == "comment")).scalars()
-    assert (comment.author, comment.author_name) == ("openagents:nok", "นก") and "Shopee" in comment.content
-    told = db.execute(select(NotificationRecord).where(NotificationRecord.recipient_email == ASKER,
-                                                       NotificationRecord.kind == "issue")).scalar_one()
-    assert told.title == "นก commented on ยอดตก"
-    # A bot's @nok hands no one work: no thread is started for it.
-    assert db.execute(select(Channel).where(Channel.workspace_id == workspace["id"],
-                                            Channel.name.startswith("issue-work-"))).first() is None
-    assert _post(client, {"reference": ref, "tool": "workspace_comment_issue", "args": {"number": 1, "text": " "}})["ok"] is False
-    assert _post(client, {"reference": ref, "tool": "workspace_comment_issue", "args": {"number": 9, "text": "x"}})["ok"] is False
-
 
 def test_a_run_rewrites_a_description_and_reads_the_issue_back(client, workspace, db):
     cfg = _team(db, workspace)
@@ -298,16 +249,6 @@ def test_a_run_rewrites_a_description_and_reads_the_issue_back(client, workspace
     assert "ดูช่อง Shopee และ Lazada" in text and "- นก (" in text and "Lazada ปกติดี" in text
     assert "open → verifying" not in text      # status changes are not comments
     assert _post(client, {"reference": ref, "tool": "workspace_read_issue", "args": {"number": 2}})["ok"] is False
-
-
-def test_a_connector_agent_reads_and_comments_with_its_token(client, workspace, db):
-    _team(db, workspace)
-    h = {"X-Workspace-Token": workspace["token"]}
-    call = lambda tool, args: client.post(f"/v1/bot-tools/agent?network={workspace['id']}", headers=h, json={
-        "agent_name": "nok", "channel": "general", "requester": ASKER, "tool": tool, "args": args}).json()["data"]
-    call("workspace_create_issue", {"title": "ตรวจสต็อก"})
-    assert call("workspace_comment_issue", {"number": 1, "text": "เหลือ 3 ชิ้น"})["ok"] is True
-    assert "เหลือ 3 ชิ้น" in call("workspace_read_issue", {"number": 1})["text"]
 
 
 # -- The rooms a bot is in (Pixel Team #34) ----------------------------------

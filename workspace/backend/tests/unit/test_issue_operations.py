@@ -1,218 +1,20 @@
 """Exercise issue and board rules through the driving operations with memory ports."""
 
-from dataclasses import dataclass
+from datetime import date
 from types import SimpleNamespace
 
 import pytest
 
 from app.business.issues import (
-    CARD_GAP, TEAM_BOARD, CardMove, IssueAttachmentReader, IssueAuthor, IssueChange, IssueDraft,
-    IssueFileFact, IssueKnowledgeFact, IssueOperations, IssueRejected, IssueViewer,
+    CARD_GAP, TEAM_BOARD, BotIssueChange, BotIssueDraft, CardMove, IssueAttachmentReader, IssueAuthor, IssueChange,
+    IssueDraft, IssueFileFact, IssueKnowledgeFact, IssueOperations, IssueRejected, IssueViewer,
 )
 
 
-@dataclass
-class Board:
-    id: str
-    name: str
-    created_by: str
-
-
-@dataclass
-class Card:
-    id: str
-    number: int
-    board_id: str | None
-    status: str = "open"
-    kanban_position: int | None = None
-    created_by: str = "human:author@test"
-    title: str = "Example"
-    workspace_id: str = "workspace"
-
-
-@dataclass
-class File:
-    id: str
-    visibility: str
-
-
-class Work:
-    def __init__(self):
-        self.committed = 0
-        self.opened = 0
-        self.rolled_back = 0
-
-    def open(self):
-        self.opened += 1
-        self.wrote = False
-
-    def write(self):
-        self.wrote = True
-
-    def commit(self):
-        assert self.wrote
-        self.committed += 1
-
-    def rollback(self):
-        self.rolled_back += 1
-        self.wrote = False
-
-
-class MemoryBoards:
-    def __init__(self, calls):
-        self.boards = {}
-        self.locked = []
-        self.calls = calls
-
-    def get(self, board_id, *, lock=False):
-        if lock:
-            self.calls.append(("board", board_id))
-        return self.boards.get(board_id)
-
-    def name_in_use(self, name, *, exclude=None):
-        return any(board.name.lower() == name.lower() for board in self.boards.values() if board.id != exclude)
-
-    def create(self, name, creator):
-        row = Board(str(len(self.boards) + 1), name, creator)
-        self.boards[row.id] = row
-        return row
-
-    def lock_order(self, board):
-        self.locked.append(board)
-        self.calls.append(("order", board))
-
-    def rename(self, board, name):
-        board.name = name
-
-    def delete(self, board):
-        del self.boards[board.id]
-
-
-class MemoryIssues:
-    def __init__(self, calls):
-        self.issues = {}
-        self.saved = []
-        self.records = []
-        self.calls = calls
-        self.rooms = []
-
-    def highest_number(self):
-        return max((card.number for card in self.issues.values()), default=None)
-
-    def share_workspace_key(self):
-        self.calls.append("workspace")
-
-    def create(self, number, author, draft, assignee_name, participants):
-        card = Card(draft.title, number, draft.board)
-        self.issues[card.id] = card
-        return card
-
-    def get(self, key, *, lock=False):
-        if lock:
-            self.calls.append(("issue", key))
-        return self.issues.get(key)
-
-    def board_cards(self, board_id):
-        self.calls.append(("cards", board_id))
-        return [card for card in self.issues.values() if card.board_id == board_id]
-
-    def lane_ranks(self, issue, status):
-        return sorted(((c.id, c.kanban_position) for c in self.board_cards(issue.board_id)
-                       if c.id != issue.id and c.status == status), key=lambda pair: pair[1])
-
-    def spread_lane(self, issue, status, positions):
-        for id_, rank in positions:
-            self.issues[id_].kanban_position = rank
-
-    def append_comment(self, issue, author, text, kind):
-        self.records.append((issue.id, author.source, text, kind))
-
-    def save(self, issue):
-        self.saved.append(issue.id)
-
-    def linked_rooms(self, issue):
-        return self.rooms
-
-    def room_is_shared(self, issue, room):
-        return False
-
-    def delete(self, issue, retired_rooms, email):
-        self.calls.append(("delete", issue.id, [room.name for room in retired_rooms], email))
-        del self.issues[issue.id]
-
-
-class MemorySignals:
-    def __init__(self):
-        self.signals = []
-
-    def mentioned(self, issue, author):
-        self.signals.append((issue.id, author.source))
-
-    def status_changed(self, issue, author, status):
-        self.signals.append((issue.id, issue.status, status))
-
-
-class MemoryAttachments:
-    def __init__(self):
-        self.entries = {}
-        self.records = {}
-        self.shareable = set()
-        self.checked = []
-        self.promoted = []
-
-    def knowledge(self, ids, reader):
-        self.checked.append(("knowledge", reader))
-        return [self.entries[id_] for id_ in ids if id_ in self.entries]
-
-    def files(self, ids, reader):
-        self.checked.append(("files", reader))
-        return [self.records[id_] for id_ in ids if id_ in self.records]
-
-    def may_share_file(self, file, reader):
-        self.checked.append(("share", reader))
-        return file.id in self.shareable
-
-    def make_public(self, file):
-        self.promoted.append(file.id)
-        file.visibility = "public"
-
-
-@dataclass
-class Room:
-    name: str
-    status: str = "active"
-
-
-class MemoryRooms:
-    def __init__(self, calls):
-        self.calls = calls
-        self.by_name = {}
-
-    def room(self, name):
-        return self.by_name.get(name)
-
-    def can_view_room(self, reader, name):
-        return self.by_name[name].readable
-
-    def retire(self, room):
-        self.calls.append(("retire", room.name))
-        room.status = "deleted"
-
-
-class MemoryBridges:
-    def __init__(self, calls):
-        self.calls = calls
-
-    def cancel_workflow(self, room):
-        self.calls.append(("cancel", room.name))
-
-    def expire_room_approvals(self, workspace, rooms, when):
-        assert workspace == "workspace"
-        self.calls.append(("expire", rooms))
-
-    def dismiss_issue(self, workspace, issue, rooms):
-        assert workspace == "workspace"
-        self.calls.append(("dismiss", issue, rooms))
+from tests.fakes.issues import (
+    Board, Card, File, MemoryAttachments, MemoryBoards, MemoryBridges, MemoryIssues, MemoryRooms, MemorySignals,
+    MemoryWork, Room,
+)
 
 
 @pytest.fixture
@@ -220,7 +22,7 @@ def ports():
     calls = []
     rooms = MemoryRooms(calls)
     effects = MemoryBridges(calls)
-    return (Work(), MemoryIssues(calls), MemoryBoards(calls), MemorySignals(), MemoryAttachments(),
+    return (MemoryWork(), MemoryIssues(calls), MemoryBoards(calls), MemorySignals(), MemoryAttachments(),
             rooms, effects, rooms, effects, effects)
 
 
@@ -436,3 +238,256 @@ def test_issue_delete_refusal_rolls_back_without_staging_any_changes(ports):
     assert issues.calls == [("issue", issue.id)]
     assert room.status == "active" and issues.issues == {issue.id: issue}
     assert (work.opened, work.rolled_back, work.committed) == (1, 1, 0)
+
+
+@pytest.mark.parametrize("move", [False, True], ids=["edit", "move"])
+def test_issue_status_records_the_author_and_each_transition_including_reopen(ports, move):
+    work, issues, _, signals, *_ = ports
+    issue = issues.issues["card"] = Card("card", 1, None)
+    operations = IssueOperations(*ports)
+    author = IssueAuthor("human:bob@test", "Bob")
+    statuses = ("open", "in_progress", "paused", "verifying", "closed", "open")
+    for status in statuses[1:]:
+        if move:
+            updated = operations.move_card(issue.id, author, CardMove(TEAM_BOARD, status, None))
+        else:
+            change = IssueChange(frozenset({"status"}), status=status)
+            updated = operations.update_issue(issue.id, author, IssueViewer(), change, None)
+        assert updated.status == status
+    pairs = list(zip(statuses, statuses[1:]))
+    assert issues.records == [(issue.id, author.source, f"{old} → {status}", "status") for old, status in pairs]
+    assert signals.signals == [(issue.id, old, status) for old, status in pairs]
+    assert work.committed == len(pairs) and issue.closed_at is None
+
+
+def test_board_moves_create_activity_and_reset_rank_when_the_board_changes(ports):
+    work, issues, _, _, *_ = ports
+    operations = IssueOperations(*ports)
+    author = IssueAuthor("human:author@test", "Author")
+    issue = issues.issues["card"] = Card("card", 1, None, kanban_position=5)
+    board = operations.create_board(IssueViewer("author@test"), "Marketing")
+    for destination, label in ((board.id, "Marketing"), (TEAM_BOARD, "Team issues")):
+        issue.kanban_position = 5
+        change = IssueChange(frozenset({"board_id"}), board_id=destination)
+        assert operations.update_issue(issue.id, author, IssueViewer("author@test"), change, None) is issue
+        assert issue.board_id == (None if destination == TEAM_BOARD else destination)
+        assert issue.kanban_position is None
+        assert issues.records[-1] == (issue.id, author.source, f"moved this issue to {label}", "activity")
+    assert work.committed == 3
+
+
+def test_board_management_allows_the_creator_and_admin_only(ports):
+    _, _, boards, *_ = ports
+    operations = IssueOperations(*ports)
+    owner = IssueViewer("author@test")
+    board = operations.create_board(owner, "Shipping")
+    with pytest.raises(IssueRejected, match="Only the person who created this board or a workspace admin"):
+        operations.rename_board(IssueViewer("other@test"), board.id, "Private")
+    assert board.name == "Shipping"
+    assert operations.rename_board(owner, board.id, "Owned").name == "Owned"
+    admin = IssueViewer("other@test", admin=True)
+    assert operations.rename_board(admin, board.id, "Archived").name == "Archived"
+    operations.delete_board(admin, board.id)
+    assert boards.boards == {}
+
+
+def test_repeated_card_inserts_keep_order_and_reject_a_foreign_anchor(ports):
+    work, issues, _, _, *_ = ports
+    operations = IssueOperations(*ports)
+    author = IssueAuthor("human:author@test", "Author")
+    cards = [Card(f"card-{index}", index, None) for index in range(1, 16)]
+    issues.issues = {card.id: card for card in cards}
+    foreign = issues.issues["foreign"] = Card("foreign", 16, "other-board")
+    for card in cards[2:]:
+        operations.move_card(card.id, author, CardMove(TEAM_BOARD, "open", cards[0].id))
+    lane = issues.lane_ranks(foreign, "open")
+    assert lane == []
+    at_team = sorted(cards, key=lambda card: card.kanban_position if card.kanban_position is not None else -card.number * CARD_GAP)
+    assert at_team == [cards[1], *cards[2:], cards[0]]
+    with pytest.raises(IssueRejected, match="The destination card is no longer in this column"):
+        operations.move_card(cards[0].id, author, CardMove(TEAM_BOARD, "open", foreign.id))
+    assert work.committed == 13 and work.rolled_back == 1
+
+
+def test_issue_assignment_allows_human_handoff_and_correcting_a_legacy_agent_assignment(ports):
+    work, issues, _, signals, *_ = ports
+    operations = IssueOperations(*ports)
+    owner = IssueAuthor("human:author@test", "Author")
+    ben = IssueAuthor("human:ben@test", "Ben")
+    issue = issues.issues["card"] = Card("card", 1, None, created_by=owner.source)
+    issues.members = {"ben@test": SimpleNamespace(email="ben@test", display_name="Ben"),
+                      "author@test": SimpleNamespace(email="author@test", display_name="Author")}
+    issues.agents["agent-alpha"] = SimpleNamespace(owner_email="ben@test")
+    operations.update_issue(issue.id, owner, IssueViewer("author@test"),
+                            IssueChange(frozenset({"assignee", "labels", "status"}), assignee=ben.source,
+                                        labels=["Bug", "API"], status="paused"), None)
+    assert (issue.assignee, issue.assignee_name, issue.labels, issue.status) == (ben.source, "Ben", ["Bug", "API"], "paused")
+    assert issue.participants == [{"source": ben.source, "name": "Ben"}]
+    assert (issue.id, ben.source, owner.source) in signals.signals
+    for author in (owner, ben):
+        change = IssueChange(frozenset({"assignee"}), assignee="openagents:agent-alpha")
+        with pytest.raises(IssueRejected, match="Issue assignees must be human workspace members") as refusal:
+            operations.update_issue(issue.id, author, IssueViewer(), change, None)
+        assert refusal.value.reason == "invalid"
+    issue.assignee = "openagents:agent-alpha"
+    operations.update_issue(issue.id, ben, IssueViewer("ben@test"),
+                            IssueChange(frozenset({"assignee"}), assignee=owner.source), None)
+    assert issue.assignee == owner.source
+    with pytest.raises(IssueRejected, match="You do not have permission to reassign this issue"):
+        operations.update_issue(issue.id, ben, IssueViewer("ben@test"), IssueChange(frozenset({"assignee"})), None)
+    assert issue.assignee == owner.source and work.committed == 2
+
+
+def test_issue_create_assigns_a_person_and_deduplicates_attachments_without_starting_work(ports):
+    work, issues, _, signals, attachments, rooms, *_ = ports
+    operations = IssueOperations(*ports)
+    author = IssueAuthor("human:author@test", "Author")
+    issues.members["ben@test"] = SimpleNamespace(email="BEN@test", display_name="Ben")
+    attachments.entries["guide"] = IssueKnowledgeFact("guide", True, True)
+    attachments.records["file"] = IssueFileFact(File("file", "private"), True, True)
+    attachments.shareable.add("file")
+    reader = IssueAttachmentReader("human", "author@test")
+    issue = operations.open_issue(author, IssueDraft("Evidence", assignee="human:ben@test",
+                                                     knowledge_ids=("guide", "guide"), file_ids=("file",)), reader)
+    assert (issue.assignee, issue.assignee_name, issue.participants) == (
+        "human:ben@test", "Ben", [{"source": "human:ben@test", "name": "Ben"}],
+    )
+    assert issue.knowledge_ids == ["guide"] and issue.file_ids == ["file"] and attachments.promoted == ["file"]
+    assert rooms.by_name == {} and issues.rooms == [] and work.committed == 1
+    assert signals.signals == [(issue.id, author.source), (issue.id, issue.assignee, author.source)]
+    for assignee, message in (("openagents:agent-alpha", "Issue assignees must be human workspace members"),
+                              ("human:outside@test", "Choose a workspace member")):
+        with pytest.raises(IssueRejected, match=message):
+            operations.open_issue(author, IssueDraft("Refused", assignee=assignee), reader)
+    assert list(issues.issues) == [issue.id]
+
+
+def test_editing_files_does_not_recheck_unchanged_knowledge(ports):
+    _, issues, _, _, attachments, *_ = ports
+    row = issues.issues["card"] = Card("card", 1, None, knowledge_ids=["private"], file_ids=["previous"])
+    author = IssueAuthor("human:other@test", "Other")
+    IssueOperations(*ports).update_issue(row.id, author, IssueViewer("other@test"),
+                                        IssueChange(frozenset({"file_ids"}), file_ids=[]),
+                                        IssueAttachmentReader("human", "other@test"))
+    assert (row.knowledge_ids, row.file_ids, attachments.checked) == (["private"], [], [])
+
+
+def test_creator_sets_changes_and_clears_calendar_due_date_with_author_history(ports):
+    _, issues, *_ = ports
+    operations = IssueOperations(*ports)
+    row = issues.issues["card"] = Card("card", 1, None, status="closed")
+    author = IssueAuthor("human:author@test", "Author")
+    for value in (date(2028, 2, 29), date(2028, 3, 1), None, None):
+        edit = IssueChange(frozenset({"due_date"}), due_date=value)
+        assert operations.update_issue(row.id, author, IssueViewer("author@test"), edit, None).due_date == value
+    operations.update_issue(row.id, author, IssueViewer("author@test"),
+                            IssueChange(frozenset({"title"}), title="Renamed"), None)
+    assert [entry[1:] for entry in issues.records] == [
+        (author.source, "2028-02-29", "due_date"), (author.source, "2028-03-01", "due_date"),
+        (author.source, "", "due_date"),
+    ]
+
+
+def test_only_creator_or_admin_can_change_due_date_even_when_assigned_or_spoofed(ports):
+    work, issues, *_ = ports
+    operations = IssueOperations(*ports)
+    author = IssueAuthor("human:author@test", "Author")
+    assignee = IssueAuthor("human:ben@test", "Ben")
+    existing = date(2026, 12, 31)
+    row = issues.issues["card"] = Card("card", 1, None, assignee=assignee.source, due_date=existing)
+    for actor, identity in ((assignee, IssueViewer("ben@test")), (author, IssueViewer())):
+        for value in (None, date(2027, 1, 1)):
+            edit = IssueChange(frozenset({"due_date", "title"}), due_date=value, title="Must not save")
+            with pytest.raises(IssueRejected, match="Only the person who opened this issue or a workspace admin"):
+                operations.update_issue(row.id, actor, identity, edit, None)
+    assert (row.due_date, row.title, issues.records, work.committed) == (existing, "Example", [], 0)
+
+
+def test_admin_can_change_due_date_and_assignment_on_bot_opened_issue(ports):
+    _, issues, *_ = ports
+    operations = IssueOperations(*ports)
+    row = issues.issues["card"] = Card("card", 1, None, created_by="openagents:agent-alpha")
+    admin = IssueAuthor("human:author@test", "Author")
+    issues.members["ben@test"] = SimpleNamespace(email="ben@test", display_name="Ben")
+    changes = [IssueChange(frozenset({"due_date"}), due_date=date(2028, 2, 29)),
+               IssueChange(frozenset({"assignee"}), assignee="human:ben@test"),
+               IssueChange(frozenset({"due_date"})), IssueChange(frozenset({"assignee"}))]
+    for change in changes:
+        operations.update_issue(row.id, admin, IssueViewer("author@test", admin=True), change, None)
+    assert [(source, content, kind) for _, source, content, kind in issues.records] == [
+        (admin.source, "2028-02-29", "due_date"), (admin.source, "assigned this issue to Ben", "activity"),
+        (admin.source, "", "due_date"), (admin.source, "removed the assignment", "activity"),
+    ]
+    assert row.due_date is None and row.assignee is None
+
+
+def test_issue_label_suggestions_keep_the_first_spelling_and_sort(ports):
+    _, issues, *_ = ports
+    issues.issues["one"] = Card("one", 1, None, labels=["Bug", "暂停"])
+    issues.issues["two"] = Card("two", 2, None, labels=["bug", "API"])
+    assert IssueOperations(*ports).list_labels() == ["API", "Bug", "暂停"]
+
+
+def test_bot_issue_create_and_update_explain_unknown_assignees_without_writing(ports):
+    work, issues, _, signals, *_ = ports
+    operations = IssueOperations(*ports)
+    asker = "human:author@test"
+    issue = issues.issues["card"] = Card("card", 1, None, created_by=asker)
+    wanted = "absent@issue.test"
+    prefix = f'"{wanted}" is not a person of this team. Use "asker", a team member\'s email, '
+    with pytest.raises(IssueRejected) as create:
+        operations.bot_open_issue("agent-alpha", asker, BotIssueDraft("Refused", "", "", wanted, False, ""))
+    with pytest.raises(IssueRejected) as update:
+        operations.bot_update_issue("agent-alpha", asker, 1, BotIssueChange("", "", "", "", wanted, False))
+    assert (str(create.value), str(update.value)) == (prefix + "or leave assignee out.", prefix + 'or "none".')
+    assert (list(issues.issues), issue.assignee, issues.records, signals.signals, work.committed) == (
+        [issue.id], None, [], [], 0,
+    )
+
+
+def test_bot_board_and_status_changes_reset_rank(ports):
+    _, issues, _, _, *_ = ports
+    operations = IssueOperations(*ports)
+    board = operations.create_board(IssueViewer("author@test"), "Sales")
+    card = issues.issues["card"] = Card("card", 1, None)
+    for board_name, status, expected in (
+        ("Sales", "", (board.id, "open")), ("", "closed", (board.id, "closed")),
+        ("Team issues", "", (None, "closed")),
+    ):
+        card.kanban_position = 1024
+        change = BotIssueChange("", "", status, board_name, "", False)
+        operations.bot_update_issue("agent-alpha", "human:author@test", 1, change)
+        assert (card.board_id, card.status, card.kanban_position) == (*expected, None)
+
+
+def test_bot_assigns_to_the_asker_when_the_asker_opened_the_issue(ports):
+    work, issues, _, signals, *_ = ports
+    asker = "human:author@test"
+    issues.members["author@test"] = SimpleNamespace(email="author@test", display_name="Author")
+    card = issues.issues["card"] = Card("card", 1, None, created_by=asker)
+    operations = IssueOperations(*ports)
+    result = operations.bot_update_issue("agent-alpha", asker, 1, BotIssueChange("", "", "", "", "asker", False))
+    assert result.changes == ("given to Author",)
+    assert (card.assignee, card.assignee_name) == (asker, "Author")
+    assert issues.records == [(card.id, "openagents:agent-alpha", "assigned this issue to Author", "activity")]
+    assert work.committed == 1 and len(signals.signals) == 1
+
+
+@pytest.mark.parametrize("holds_issue", [False, True], ids=["stranger", "current-assignee"])
+def test_bot_refuses_a_stranger_but_the_current_askers_noop_writes_nothing(ports, holds_issue):
+    work, issues, _, signals, *_ = ports
+    asker = "human:author@test"
+    issues.members["author@test"] = SimpleNamespace(email="author@test", display_name="Author")
+    existing = asker if holds_issue else "human:current@test"
+    card = issues.issues["card"] = Card("card", 1, None, created_by="human:creator@test", assignee=existing)
+    original_time = card.updated_at
+    operations = IssueOperations(*ports)
+    change = BotIssueChange("", "", "", "", "asker", False)
+    if holds_issue:
+        assert operations.bot_update_issue("agent-alpha", asker, 1, change).changes == ()
+    else:
+        with pytest.raises(IssueRejected) as refused:
+            operations.bot_update_issue("agent-alpha", asker, 1, change)
+        assert str(refused.value) == "Only whoever opened #1 or has it now may give it to someone else."
+    assert (card.assignee, card.updated_at) == (existing, original_time)
+    assert (issues.saved, issues.records, signals.signals, work.committed) == ([], [], [], 0)
