@@ -370,6 +370,20 @@ def test_consent_decision_stages_the_result_and_only_approval_stages_a_grant(sta
     assert message.payload["approval"]["status"] == status
 
 
+def test_direct_consent_approval_refuses_a_requester_who_left_only_the_thread(monkeypatch):
+    memory = DecisionMemory()
+    memory.persons.remove("caller@example.test")
+    monkeypatch.setattr(memory, "member", lambda workspace, person: person == "caller@example.test")
+    operations = AgentConsent(memory, memory, memory, memory, memory, memory, memory)
+    request = decision_record(ConsentScope.DIRECT, STATUS_APPROVED)
+
+    with pytest.raises(SharingDecisionRefused, match="Ownership or thread membership changed") as refused:
+        operations.stage_consent_decision(SimpleNamespace(id="workspace"), request,
+                                          DecisionActor("owner@example.test", "Owner", "member"))
+    assert refused.value.status == 403
+    assert not memory.saved_grants
+
+
 @pytest.mark.parametrize("status,attached,mode,refused", [
     (STATUS_APPROVED, True, "approval", False),
     (STATUS_APPROVED, False, "approval", True),

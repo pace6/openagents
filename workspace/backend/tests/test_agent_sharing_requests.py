@@ -1,9 +1,16 @@
 """Direct agent sharing requires explicit consent from its current owner."""
+from contextlib import nullcontext
+
 import pytest
 from sqlalchemy import select
-from app.models import ApprovalRequest, ResourceGrant, EventRecord, Channel, ChannelHumanMember
+
+from app.boundary import sharing
+from app.business.agent_consent import AgentConsent
+from app.models import ApprovalRequest, ResourceGrant, EventRecord, Channel, ChannelHumanMember, Workspace
+from tests.characterization_helpers import sign_in  # noqa: F401
 from tests.test_visibility import people, no_push, _bearer  # noqa: F401
-from tests.test_agent_request_sharing import private_agent, decide, setting  # noqa: F401
+from tests.test_agent_request_sharing import private_agent, decide  # noqa: F401
+from tests.unit.test_sharing_operations import Agent, DecisionMemory, Room
 
 
 def request(client, ws, user='vic', channel='settings-test'):
@@ -30,32 +37,47 @@ def test_owner_only_deduplicated_one_person_one_agent(client, workspace, private
     assert next(a for a in data['agents'] if a['agent_name']=='agent-alpha')['request_access']=='yes'
 
 
-@pytest.mark.parametrize('change', ['reject', 'owner', 'membership'])
-def test_rejection_or_changed_identity_never_grants(client, workspace, private_agent, db, change):
-    result=request(client, workspace)
-    assert result.status_code==200, result.text
-    approval=db.get(ApprovalRequest,result.json()['data']['id'])
-    if change=='owner':
-        private_agent.owner_email='adam@acme.test'
-        db.commit()
-    if change=='membership':
-        channel=db.execute(select(Channel).where(Channel.name=='settings-test')).scalar_one()
-        db.delete(db.get(ChannelHumanMember,(channel.id,'vic@acme.test')))
-        db.commit()
-    response=decide(client,workspace,approval,action='reject' if change=='reject' else 'approve')
-    assert response.status_code==(200 if change=='reject' else 403),response.text
-    assert not db.execute(select(ResourceGrant).where(ResourceGrant.grantee_id=='vic@acme.test', ResourceGrant.revoked_at.is_(None))).scalars().all()
+class ConsentRequestMemory(DecisionMemory):
+    def __init__(self, mode):
+        super().__init__()
+        self.agent_row = Agent(agent_name="agent-alpha", owner_email="mia@issue.test")
+        self.room_row = Room(name="settings-test", owner_email="mia@issue.test")
+        self.persons = {"mia@issue.test", "vic@issue.test"}
+        self.mode = mode
+
+    def open(self):
+        pass
+
+    def rollback(self):
+        pass
+
+    def visible(self, workspace, room):
+        return True
+
+    def request_access(self, workspace, room, agent, person):
+        return "yes" if person == agent.owner_email else self.mode
 
 
-def test_existing_access_and_nonmembers_cannot_request(client,workspace,private_agent,db):
-    assert request(client,workspace,user='mia').status_code==400
-    assert request(client,workspace,channel='missing').status_code==404
-    response=client.post('/v1/channels/settings-test/agents/agent-alpha/sharing-requests',headers={'X-Workspace-Token':workspace['token']},json={'network':workspace['id']})
-    assert response.status_code==403
-    setting(client,workspace,'approval')
-    assert request(client,workspace).status_code==400
-    data=client.get(f"/v1/channels/settings-test/participants?network={workspace['id']}",headers=_bearer('vic',workspace)).json()['data']
-    assert next(a for a in data['agents'] if a['agent_name']=='agent-alpha')['request_access']=='approval'
+@pytest.mark.parametrize(("channel", "caller", "mode", "status"), [
+    ("settings-test", "mia", "no", 400),
+    ("missing", "vic", "no", 404),
+    ("settings-test", None, "no", 403),
+    ("settings-test", "vic", "approval", 400),
+])
+def test_consent_refusal_uses_the_room_and_requester_facts(client, db, sign_in, monkeypatch, channel, caller, mode, status):
+    row = Workspace(name="Consent boundary", password_hash="consent-test-workspace-token", require_login=True)
+    db.add(row)
+    db.commit()
+    workspace = {"id": row.id}
+    headers = sign_in(workspace, caller) if caller else {"X-Workspace-Token": row.password_hash}
+    memory = ConsentRequestMemory(mode)
+    consent = AgentConsent(memory, memory, memory, memory, memory, memory, memory)
+    monkeypatch.setattr(sharing, "_consent", consent)
+    monkeypatch.setattr(sharing, "_consent_scope", lambda *args, **kwargs: nullcontext())
+
+    response = client.post(f"/v1/channels/{channel}/agents/agent-alpha/sharing-requests",
+                           headers=headers, json={"network": row.id})
+    assert response.status_code == status, response.text
 
 
 def test_thread_access_never_grants_direct_or_other_thread_access(client, workspace, private_agent, db, monkeypatch):
