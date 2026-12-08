@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.infrastructure.postgres.agent_sharing import PostgresSharingMemberships
 from app.infrastructure.postgres.approvals import PostgresApprovals
-from app.infrastructure.postgres.conversations import open_read_scope
+from app.infrastructure.postgres.conversations import PostgresUnitOfWork, open_read_scope
 from app.models import ApprovalRequest, Channel, ChannelAgentSharing, Workspace
 from tests.postgres_helpers import pg  # noqa: F401
 
@@ -107,3 +107,28 @@ def test_approval_write_saves_status_and_resolution_reference_together(db, pg):
     with Session(pg) as reader:
         saved = reader.get(ApprovalRequest, "approval")
         assert saved.status == "approved" and saved.resolution_event_id == "message"
+
+
+def test_failed_public_link_approval_rolls_back_the_saved_decision(db, pg):
+    """UnitOfWork.rollback discards the flushed Approval decision fields."""
+    workspace = Workspace(name="Approval")
+    db.add(workspace)
+    db.flush()
+    wid = workspace.id
+    approval = ApprovalRequest(id="approval", workspace_id=wid, channel_name="general",
+                               requested_by="agent-alpha", kind="public_share_request",
+                               action="Create a public link", status="pending")
+    db.add(approval)
+    db.commit()
+    with open_read_scope(db, wid):
+        work = PostgresUnitOfWork(lambda effect: None)
+        work.open()
+        approval.status = "approved"
+        approval.resolved_by = "file-owner@issue.test"
+        approval.resolution_event_id = "message"
+        db.flush()
+        work.rollback()
+
+    with Session(pg) as reader:
+        saved = reader.get(ApprovalRequest, "approval")
+        assert (saved.status, saved.resolved_by, saved.resolution_event_id) == ("pending", None, None)

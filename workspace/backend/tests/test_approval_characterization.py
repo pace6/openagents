@@ -6,8 +6,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from fastapi.testclient import TestClient
-from sqlalchemy import delete, event, select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.models import (
@@ -158,46 +157,6 @@ def test_public_token_rechecks_the_creators_current_rights(client, db, workspace
     with Session(db.get_bind()) as reader:
         link = reader.scalar(select(PublicShare).where(PublicShare.token == token))
         assert link.revoked_at is None
-
-
-@pytest.mark.parametrize("failure", ["changed-bytes", "storage"])
-def test_public_share_failure_keeps_the_approval_pending(
-    integration_app, client, db, workspace, sign_in, monkeypatch, failure,
-):
-    owner = sign_in(workspace, "file-owner")
-    file_id = upload_public_file(client, workspace, owner)
-    approval_id = saved(ask_public(client, workspace, file_id))["id"]
-    store = get_file_store()
-    writes = []
-    save = store.save
-
-    if failure == "changed-bytes":
-        with Session(db.get_bind()) as reader:
-            storage_key = reader.get(FileRecord, file_id).storage_key
-        file_workspace, folder, filename = storage_key.split("/", 2)
-        assert store.save(file_workspace, folder, filename, b"changed report") == storage_key
-
-    def observe_store(workspace_id, folder, filename, data):
-        if folder.startswith("public-shares/"):
-            writes.append(filename)
-            if failure == "storage":
-                raise OSError("characterization object store failure")
-        return save(workspace_id, folder, filename, data)
-
-    monkeypatch.setattr(store, "save", observe_store)
-    with TestClient(integration_app, raise_server_exceptions=False) as http:
-        response = decide(http, workspace, approval_id, owner)
-    if failure == "changed-bytes":
-        assert response.status_code == 409
-        assert response.json()["detail"] == "The artifact changed after the agent asked. Reject this request and ask the agent again."
-        assert writes == []
-    else:
-        assert response.status_code == 500
-        assert len(writes) == 1
-    with Session(db.get_bind()) as reader:
-        row = reader.get(ApprovalRequest, approval_id)
-        assert (row.status, row.resolved_by, row.resolution_event_id) == ("pending", None, None)
-        assert reader.scalar(select(PublicShare.id).where(PublicShare.resource_id == file_id)) is None
 
 
 @pytest.mark.parametrize("decision", ["approve", "reject", "expire", "partial"])

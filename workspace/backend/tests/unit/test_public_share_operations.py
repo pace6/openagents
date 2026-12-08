@@ -1,4 +1,5 @@
 from dataclasses import replace
+from hashlib import sha256
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -10,6 +11,8 @@ from app.business.public_shares import (
     FileArtifact, PublicLink, PublicLinkIdentity, PublicShareOperations, PublicShareRefused, ReadPublicAsset,
     ReadPublicContent, ReadPublicMetadata, SnapshotKeys,
 )
+
+from app.business.sharing import SharingDecisionRefused
 
 
 class MemoryShares:
@@ -302,14 +305,7 @@ def test_approved_publication_stores_bytes_before_staging_links_and_flushing_app
     if not replace_expired:
         memory.existing = None
     shares = memory.operations()
-    request = PublicArtifactApproval(
-        id="approval", workspace_id="workspace", status="approved", channel_name="general", requested_by="bot",
-        kind=SpecialApprovalKind.PUBLIC_SHARE, action="Create a public link", details=None, risk="medium",
-        required_role="any", assignee_email=None,
-        policy_requirements={"share_artifact_kind": "file", "share_artifact_id": "file"},
-        note=None, resolved_by=memory.email, resolved_by_role="member", resolution_event_id=None,
-        request_event_id="request", created_at=None, resolved_at=None, expires_at=None,
-    )
+    request = publication_approval(memory)
 
     shares.stage_public_share_decision(memory.workspace_row, request, DecisionActor(memory.email, "Owner", "member"))
 
@@ -318,3 +314,51 @@ def test_approved_publication_stores_bytes_before_staging_links_and_flushing_app
     if replace_expired:
         assert memory.calls.index("write copy") < memory.calls.index("flush revocation")
     assert memory.staged_approval == request.id
+
+
+def publication_approval(memory, **policy):
+    return PublicArtifactApproval(
+        id="approval", workspace_id="workspace", status="approved", channel_name="general", requested_by="bot",
+        kind=SpecialApprovalKind.PUBLIC_SHARE, action="Create a public link", details=None, risk="medium",
+        required_role="any", assignee_email=None,
+        policy_requirements={"share_artifact_kind": "file", "share_artifact_id": "file"} | policy,
+        note=None, resolved_by=memory.email, resolved_by_role="member", resolution_event_id=None,
+        request_event_id="request", created_at=None, resolved_at=None, expires_at=None,
+    )
+
+
+def test_changed_artifact_refuses_approval_before_copying_bytes():
+    memory = MemoryShares()
+    request = publication_approval(memory, share_digest=sha256(memory.content).hexdigest())
+    memory.content = b"changed report"
+
+    with pytest.raises(SharingDecisionRefused) as refused:
+        memory.operations().stage_public_share_decision(
+            memory.workspace_row, request, DecisionActor(memory.email, "Owner", "member"),
+        )
+
+    assert refused.value.status == 409
+    assert str(refused.value) == "The artifact changed after the agent asked. Reject this request and ask the agent again."
+    assert "write copy" not in memory.calls
+    assert memory.new_link is None
+
+
+def test_failed_publication_copy_stages_no_link(monkeypatch):
+    memory = MemoryShares()
+    memory.existing = None
+    request = publication_approval(memory)
+    writes = []
+
+    def write_snapshot(link, snapshot):
+        writes.append((link.resource_id, snapshot.data))
+        raise OSError("object store failure")
+
+    monkeypatch.setattr(memory, "write_snapshot", write_snapshot)
+    with pytest.raises(OSError, match="object store failure"):
+        memory.operations().stage_public_share_decision(
+            memory.workspace_row, request, DecisionActor(memory.email, "Owner", "member"),
+        )
+
+    assert writes == [("file", b"Report")]
+    assert memory.new_link is None
+    assert "stage pointer" not in memory.calls

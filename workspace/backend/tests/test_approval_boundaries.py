@@ -5,11 +5,13 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from fastapi.testclient import TestClient
 
 from app.boundary import approvals as boundary
 from app.business.access import ApprovalCaller, WorkspaceCredentials
 from app.business.approval_policy import ApprovalRefused, PolicyRule
 from app.business.approvals import ActionApproval, ApprovalDecision, ApprovalPort, ApprovalQuery, DecisionKind
+from app.business.sharing import SharingDecisionRefused
 from app.models import CloudAgentConfig, Node, WorkspaceMember
 from app.services.bot_issues import run_reference
 from tests.characterization_helpers import machine
@@ -280,3 +282,20 @@ def test_signed_approval_tool_uses_the_original_run_context_and_requesting_bot(
     assert call(beta, "channel/general", "workspace_check_approval", approval_id="approval") == {
         "ok": False, "text": "No approval with that id that you asked for.",
     }
+
+
+@pytest.mark.parametrize(("failure", "status"), [
+    (SharingDecisionRefused(409, "The artifact changed after the agent asked. Reject this request and ask the agent again."),
+     409),
+    (OSError("object store failure"), 500),
+], ids=["changed-bytes", "storage"])
+def test_public_link_approval_maps_its_operation_failure(
+        integration_app, inbox_workspace, sign_in, approval_port, failure, status):
+    approval_port.decide_approval.side_effect = failure
+    headers = sign_in(inbox_workspace, "file-owner")
+    with TestClient(integration_app, raise_server_exceptions=False) as http:
+        response = http.post("/v1/approvals/approval/approve", headers=headers, json={"network": inbox_workspace["id"]})
+
+    assert response.status_code == status
+    if status == 409:
+        assert response.json()["detail"] == str(failure)

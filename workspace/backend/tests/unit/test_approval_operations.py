@@ -8,6 +8,7 @@ from app.business.access import ApprovalCaller, DecisionActor, WorkspaceCredenti
 from app.business.approvals import (
     ActionApproval, ApprovalDecision, ApprovalOperations, DecisionKind, HeldApprovalDraft, SpecialApprovalKind,
 )
+from app.business.sharing import SharingDecisionRefused
 from tests.fakes.approvals import MemoryApproval
 
 
@@ -646,3 +647,30 @@ def test_only_the_requesting_bot_reads_its_owned_approval(approvals, monkeypatch
         operation.decide_approval(memory.workspace_row, created["id"], outsider,
                                   ApprovalDecision(DecisionKind.APPROVE, None))
     assert memory.committed[created["id"]] == ("pending", None)
+
+
+@pytest.mark.parametrize("failure", [
+    SharingDecisionRefused(409, "The artifact changed after the agent asked."),
+    OSError("object store failure"),
+], ids=["changed-bytes", "storage"])
+def test_failed_artifact_bridge_cannot_commit_an_approval(approvals, monkeypatch, failure):
+    memory, operation = approvals
+    created = operation.request_approval(memory.workspace_row, ActionApproval(
+        "general", "agent-alpha", "external_send", "Create a public link",
+    ))
+    approval, = memory.records
+    approval.kind = SpecialApprovalKind.PUBLIC_SHARE
+    memory.calls.clear()
+
+    def refuse(workspace, row, actor):
+        raise failure
+
+    monkeypatch.setattr(memory, "artifact", refuse, raising=False)
+    with pytest.raises(type(failure)) as refused:
+        operation.decide_approval(memory.workspace_row, created["id"], ApprovalCaller("reviewer@test", None, None),
+                                  ApprovalDecision(DecisionKind.APPROVE, None))
+
+    assert refused.value is failure
+    assert memory.committed[created["id"]] == ("pending", None)
+    assert memory.calls[-1] == "rollback"
+    assert not any(isinstance(call, tuple) and call[0] == "commit" for call in memory.calls)
