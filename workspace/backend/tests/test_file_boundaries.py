@@ -17,7 +17,8 @@ from app.business.file_writes import FileWrites
 from app.business.files import FileReads, PersonReader, RightFact, RoomAudience
 from app.business.room_messages import RoomMessageReceipt
 from app.config import config
-from app.models import Channel, ChannelMember, CloudAgentConfig, Node, Workspace, WorkspaceMember
+from app.firebase_auth import mint_workspace_session
+from app.models import Channel, ChannelMember, CloudAgentConfig, EventRecord, Node, User, Workspace, WorkspaceMember, WorkspaceMembership
 from app.storage import StoredSizeMismatch
 from tests.characterization_helpers import sign_in  # noqa: F401
 from tests.fakes.files import (
@@ -892,18 +893,22 @@ def grok_files_http(file_http, db):
 
     world = file_http
     owner = "founder@pace6.tech"
+    person = User(email=owner, display_name="Founder")
+    db.add(person)
+    db.flush()
+    db.add(WorkspaceMembership(workspace_id=world.workspace, user_id=person.id, role="member"))
     agent = CloudAgentConfig(workspace_id=world.workspace, agent_name="grok", provider=grok.GROKBOT_PROVIDER,
                              model="test-model", api_key="test-key")
     db.add_all([agent, WorkspaceMember(workspace_id=world.workspace, agent_name="grok", owner_email=owner)])
     db.commit()
     world.access.roles[owner] = "member"
-    reference = grok._sign("grokbot-wake", {"a": agent.id, "c": "channel/general", "s": f"human:{owner}",
-                                          "t": int(time.time())})
+    fields = {"a": agent.id, "c": "channel/general", "s": f"human:{owner}", "t": int(time.time())}
     key = grok.connection_key(world.workspace, owner)
 
-    def call(tool, **arguments):
+    def call(tool, *, wake_event=None, **arguments):
         message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call" if tool else "tools/list"}
         if tool:
+            reference = grok._sign("grokbot-wake", {**fields, "e": wake_event})
             message["params"] = {"name": tool, "arguments": {"reference": reference, **arguments}}
         response = world.client.post("/v1/mcp/grok", headers={grok.KEY_HEADER: key}, json=message)
         assert response.status_code == 200
@@ -937,6 +942,96 @@ def test_grok_file_upload_refusal_names_the_lost_membership(grok_files_http):
 
     assert refusal["isError"] is True and "no longer in this team" in refusal["content"][0]["text"]
     assert not world.records
+
+
+def test_grok_can_read_an_attached_file_by_the_wake_senders_rights(grok_files_http, db):
+    world, call = grok_files_http
+    file = add_file(world, "salary", "Reports/salary.md", "text/markdown", b"Band C pays 80k.")
+    file.owner, file.visibility = "human:founder@pace6.tech", "private"
+    world.access.members[file.owner] = PersonReader("founder@pace6.tech", "member")
+    world.access.rights["grok", file.id, "read"] = RightFact(True, True)
+    world.access.shared.add("grok")
+    db.add(EventRecord(id="grok-wake", network_id=world.workspace, type="workspace.message.posted", source=file.owner,
+                       target="channel/general", timestamp=1000, payload={"attachments": [
+                           {"fileId": file.id, "filename": "pay.md"},
+                       ]}, metadata_={}))
+    db.commit()
+
+    attached = call("workspace_read_file", file_id=file.id, wake_event="grok-wake")
+    assert attached["isError"] is False and "Band C pays 80k." in attached["content"][0]["text"]
+    assert attached["content"][0]["text"].startswith(f"--- pay.md (text/markdown, file_id {file.id}) ---")
+    by_path = call("workspace_read_file", path=file.filename, wake_event="grok-wake")
+    assert by_path["isError"] is True and "Band C" not in str(by_path)
+
+
+def grok_reports(world):
+    salary = add_file(world, "salary", "Reports/salary.md", "text/markdown", b"pay")
+    board = add_file(world, "board", "Reports/board.md", "text/markdown", b"minutes")
+    q3 = add_file(world, "q3", "Reports/q3.md", "text/markdown", b"q3")
+    salary.owner, salary.visibility = "human:founder@pace6.tech", "private"
+    board.owner, board.visibility = "human:someone@pace6.tech", "private"
+    world.access.rights["grok", salary.id, "read"] = RightFact(True, True)
+    world.access.rights["grok", salary.id, "act"] = RightFact(True, True)
+    world.access.acts["grok"] = {q3.id}
+    world.access.acts["founder@pace6.tech"] = {q3.id, salary.id}
+    return q3, salary, board
+
+
+def test_grok_restore_refusal_and_trash_counts_use_every_files_access(grok_files_http):
+    world, call = grok_files_http
+    files = grok_reports(world)
+    entry = world.client.post("/v1/files/trash", headers=world.machine,
+                              json={"network": world.workspace, "paths": ["Reports"]}).json()["data"]["entries"][0]
+    trash_id = entry["trash_id"]
+    listed = call("workspace_list_files", trash=True)["content"][0]["text"]
+    assert "folder Reports, 2 files" in listed and trash_id in listed
+
+    denied = call("workspace_manage_files", action="restore", trash_id=trash_id)
+    assert denied["isError"] is True and "No trash entry with that trash_id that you may see." in denied["content"][0]["text"]
+    assert {file.status for file in files} == {"deleted"}
+
+    token, _ = mint_workspace_session({"email": "founder@pace6.tech", "display_name": "Founder", "email_verified": True})
+    owner = {**world.machine, "Authorization": f"Bearer {token}"}
+    world.access.credentials[owner["Authorization"]] = "member"
+    route = "/v1/files/trash/restore"
+    payload = {"network": world.workspace, "trash_ids": [trash_id]}
+    refused = world.client.post(route, headers=owner, json=payload)
+    assert (refused.status_code, refused.json()["message"]) == (403, "You cannot change 1 of the files in this trash entry")
+    assert world.client.post(route, headers=world.machine, json=payload).json()["data"]["restored_count"] == 3
+    assert [change.type for change in world.events] == ["workspace.folder.deleted", "workspace.file.restored"]
+
+
+def test_grok_refused_folder_trash_leaves_the_records_and_events_alone(grok_files_http):
+    world, call = grok_files_http
+    files = grok_reports(world)
+    before = set(world.records)
+
+    refused = call("workspace_manage_files", action="trash", path="Reports")
+
+    assert refused["isError"] is True
+    assert refused["content"][0]["text"] == "Refused: You cannot change 1 of the files in this folder"
+    assert set(world.records) == before and {file.status for file in files} == {"active"}
+    assert world.events == []
+
+
+def test_grok_file_management_records_each_change_as_the_bot_after_commit(grok_files_http, monkeypatch):
+    world, call = grok_files_http
+    q3, _salary, _board = grok_reports(world)
+
+    def record(_db, _workspace, change, token):
+        assert world.calls.count("commit") == len(world.events) + 1
+        world.events.append(change)
+
+    monkeypatch.setattr(boundary, "record_file_change", record)
+    assert call("workspace_manage_files", action="create_folder", path="Plans")["isError"] is False
+    assert call("workspace_manage_files", action="move", file_id=q3.id, to="Plans/")["isError"] is False
+    assert call("workspace_manage_files", action="trash", path="Plans")["isError"] is False
+    assert [(change.type, change.source) for change in world.events] == [
+        ("workspace.folder.created", "openagents:grok"), ("workspace.file.updated", "openagents:grok"),
+        ("workspace.folder.deleted", "openagents:grok"),
+    ]
+    (keep,) = [file for file in world.records.values() if file.filename == "Plans/.keep"]
+    assert (keep.owner, keep.uploaded_by, keep.visibility) == ("openagents:grok", "openagents:grok", "public")
 
 
 def test_grok_lists_the_files_input_on_post_reply(grok_files_http):
