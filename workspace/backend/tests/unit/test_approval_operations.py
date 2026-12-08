@@ -358,3 +358,62 @@ def test_second_decision_refuses_an_already_approved_request(approvals):
 
     with pytest.raises(ApprovalRefused, match="already approved"):
         operation.decide_approval(memory.workspace_row, initial["id"], caller, ApprovalDecision(DecisionKind.REJECT, None))
+
+def test_default_policy_view_has_empty_rules_and_includes_allow(approvals):
+    memory, operation = approvals
+    result = operation.read_policy(memory.workspace_row.id, "*")
+
+    assert result["rules"] == result["defaults"] == []
+    assert result["scope"] == "*"
+    assert "allow" in result["policies"]
+
+
+def test_workspace_policy_overrides_the_risky_default_roles(approvals):
+    memory, operation = approvals
+    memory.may_edit = True
+    result = operation.replace_policy(memory.workspace_row, "*", [
+        PolicyRule("repo_write", "admin"), PolicyRule("data_delete", "owner"),
+    ], WorkspaceCredentials("workspace-token", None))
+    rules = {row["kind"]: row for row in result["rules"]}
+    assert (rules["repo_write"]["policy"], rules["repo_write"]["source"]) == ("admin", "workspace")
+    assert rules["data_delete"]["policy"] == "owner"
+
+    for kind, action, role in (("repo_write", "Open PR #12", "admin"),
+                               ("data_delete", "Purge staging", "owner")):
+        result = operation.request_approval(memory.workspace_row, ActionApproval("general", "agent-alpha", kind, action))
+        assert (result["status"], result["required_role"]) == ("pending", role)
+
+
+@pytest.mark.parametrize(("kind", "workspace_rule", "room_rule", "room", "statuses"), [
+    ("deploy", "owner", "allow", "sandbox", ("pending", "approved")),
+    ("external_send", "allow", "block", "stricter-policy", ("approved", "rejected")),
+], ids=["room-allows", "room-blocks"])
+def test_channel_policy_overrides_its_workspace_policy(approvals, kind, workspace_rule, room_rule, room, statuses):
+    memory, operation = approvals
+    memory.may_edit = True
+    caller = WorkspaceCredentials("workspace-token", None)
+
+    assert operation.replace_policy(memory.workspace_row, "*", [PolicyRule(kind, workspace_rule)], caller)["scope"] == "*"
+    assert operation.replace_policy(memory.workspace_row, room, [PolicyRule(kind, room_rule)], caller)["scope"] == room
+    original = operation.request_approval(memory.workspace_row, ActionApproval("general", "agent-alpha", kind, "Deploy"))
+    override = operation.request_approval(memory.workspace_row, ActionApproval(room, "agent-alpha", kind, "Deploy"))
+    assert (original["status"], override["status"]) == statuses
+    view = operation.read_policy(memory.workspace_row.id, room)
+    if room_rule == "allow":
+        assert original["required_role"] == "owner"
+        assert override["resolved_by"] == "policy"
+        assert view["rules"][0]["source"] == "channel"
+        assert view["channel_rules"] == [{"kind": kind, "policy": room_rule}]
+    else:
+        assert view["scope"] == room
+
+
+def test_saved_allow_overrides_the_default_for_spend(approvals):
+    memory, operation = approvals
+    memory.rules = [{"kind": "spend", "policy": "allow"}]
+
+    result = operation.request_approval(memory.workspace_row, ActionApproval(
+        "general", "agent-alpha", "spend", "Send incident note to 38 customers",
+    ))
+
+    assert result["status"] == "approved"

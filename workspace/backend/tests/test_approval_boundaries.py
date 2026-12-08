@@ -95,3 +95,14 @@ def test_policy_route_passes_the_workspace_and_returns_the_original_refusal(
     assert scope == "*"
     assert rules == [PolicyRule("unknown", "allow")]
     assert caller == WorkspaceCredentials(None, headers["Authorization"])
+
+@pytest.mark.parametrize(("channel", "scope"), [(None, "*"), ("sandbox", "sandbox")])
+def test_read_policy_passes_the_requested_scope(client, inbox_workspace, approval_port, channel, scope):
+    approval_port.read_policy.return_value = {"scope": scope}
+    params = {"network": inbox_workspace["id"]}
+    if channel:
+        params["channel"] = channel
+    response = client.get("/v1/approval-policy", headers=machine(inbox_workspace), params=params)
+
+    assert response.json()["data"]["scope"] == scope
+    approval_port.read_policy.assert_called_once_with(inbox_workspace["id"], scope)

@@ -1216,26 +1216,3 @@ def test_consent_request_and_decision_card_payloads(
         assert decision_event.payload["message_type"] == "approval"
         assert decision_event.payload["sender_type"] == "human"
         assert decision_event.payload["approval"]["status"] == status
-
-
-def test_policy_replacement_keeps_actor_and_scope_precedence(client, db, workspace, sign_in):
-    from app.models import ApprovalPolicy
-
-    admin = sign_in(workspace, "policy-admin", "admin")
-    viewer = sign_in(workspace, "policy-viewer", "viewer")
-    body = {"network": workspace["id"], "rules": [{"kind": "external_send", "policy": "allow"}]}
-    assert_error(client.put("/v1/approval-policy", headers={**viewer, **machine(workspace)}, json=body),
-                 403, "Admin role required")
-    assert saved(client.put("/v1/approval-policy", headers=admin, json=body))["scope"] == "*"
-    channel = room(db, workspace, "stricter-policy")
-    override = {"network": workspace["id"], "channel": channel,
-                "rules": [{"kind": "external_send", "policy": "block"}]}
-    assert saved(client.put("/v1/approval-policy", headers=admin, json=override))["scope"] == channel
-    assert saved(ask(client, workspace))["status"] == "approved"
-    assert saved(ask(client, workspace, channel=channel))["status"] == "rejected"
-    assert saved(client.get("/v1/approval-policy", headers=viewer,
-                            params={"network": workspace["id"], "channel": channel}))["scope"] == channel
-    with Session(db.get_bind()) as reader:
-        rows = reader.scalars(select(ApprovalPolicy).where(ApprovalPolicy.workspace_id == workspace["id"])).all()
-        assert len(rows) == 2
-        assert {row.updated_by for row in rows} == {"policy-admin@issue.test"}

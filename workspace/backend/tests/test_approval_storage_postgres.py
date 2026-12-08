@@ -7,9 +7,9 @@ from sqlalchemy.orm import Session
 from app.business.access import ApprovalCaller
 from app.infrastructure.postgres.access import PostgresWorkspaceAccess
 from app.business.approvals import ActionApproval
-from app.infrastructure.postgres.approvals import PostgresApprovalAccess, PostgresApprovals
+from app.infrastructure.postgres.approvals import PostgresApprovalAccess, PostgresApprovalPolicies, PostgresApprovals
 from app.infrastructure.postgres.conversations import open_read_scope
-from app.models import ApprovalRequest, User, Workspace, WorkspaceMembership
+from app.models import ApprovalPolicy, ApprovalRequest, User, Workspace, WorkspaceMembership
 from tests.postgres_helpers import pg  # noqa: F401
 
 
@@ -62,3 +62,23 @@ def test_reviewer_role_resolves_only_current_workspace_members(db):
         access = PostgresApprovalAccess()
         assert access.reviewer_role(primary.id, "vic@acme.test") == "viewer"
         assert access.reviewer_role(primary.id, "missing@acme.test") is None
+
+def test_replace_persists_workspace_and_distinct_room_policy(db):
+    """ApprovalPolicies.replace preserves the committed Workspace and room scopes."""
+    workspace = Workspace(name="Approvals")
+    db.add(workspace)
+    db.commit()
+    wid = workspace.id
+    workspace_rules = [{"kind": "external_send", "policy": "allow"}]
+    room_rules = [{"kind": "external_send", "policy": "block"}]
+
+    with open_read_scope(db, wid):
+        policies = PostgresApprovalPolicies()
+        policies.replace(wid, "*", workspace_rules, "policy-admin@issue.test")
+        policies.replace(wid, "stricter-policy", room_rules, "policy-admin@issue.test")
+        db.commit()
+
+    with Session(db.get_bind()) as reader:
+        saved = reader.scalars(select(ApprovalPolicy).where(ApprovalPolicy.workspace_id == wid)).all()
+        assert {row.channel_name: row.rules for row in saved} == {"*": workspace_rules, "stricter-policy": room_rules}
+        assert {row.updated_by for row in saved} == {"policy-admin@issue.test"}

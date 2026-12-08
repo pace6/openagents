@@ -290,61 +290,6 @@ class TestKanban:
 # Policy
 # ---------------------------------------------------------------------------
 
-class TestPolicy:
-    def test_defaults(self, client, workspace):
-        resp = client.get(f"/v1/approval-policy?network={workspace['id']}", headers=_tok(workspace))
-        data = resp.json()["data"]
-        assert data["rules"] == []
-        assert data["defaults"] == []
-        assert data["scope"] == "*"
-        assert "allow" in data["policies"]
-
-    def test_workspace_override_changes_verdict(self, client, workspace):
-        put = client.put("/v1/approval-policy", json={
-            "network": workspace["id"],
-            "rules": [{"kind": "repo_write", "policy": "admin"}, {"kind": "data_delete", "policy": "owner"}],
-        }, headers=_tok(workspace))
-        assert put.status_code == 200, put.text
-        by_kind = {r["kind"]: r for r in put.json()["data"]["rules"]}
-        assert by_kind["repo_write"]["policy"] == "admin" and by_kind["repo_write"]["source"] == "workspace"
-        assert by_kind["data_delete"]["policy"] == "owner"
-
-        a = _request(client, workspace, kind="repo_write", action="Open PR #12").json()["data"]
-        assert a["status"] == "pending" and a["required_role"] == "admin"
-        b = _request(client, workspace, kind="data_delete", action="Purge staging").json()["data"]
-        assert b["status"] == "pending" and b["required_role"] == "owner"
-
-    def test_channel_override_beats_workspace(self, client, workspace):
-        client.put("/v1/approval-policy", json={
-            "network": workspace["id"], "rules": [{"kind": "deploy", "policy": "owner"}],
-        }, headers=_tok(workspace))
-        client.put("/v1/approval-policy", json={
-            "network": workspace["id"], "channel": "sandbox",
-            "rules": [{"kind": "deploy", "policy": "allow"}],
-        }, headers=_tok(workspace))
-
-        main = _request(client, workspace, kind="deploy", action="Deploy").json()["data"]
-        assert main["status"] == "pending" and main["required_role"] == "owner"
-        sandbox = _request(client, workspace, channel="sandbox", kind="deploy", action="Deploy").json()["data"]
-        assert sandbox["status"] == "approved" and sandbox["resolved_by"] == "policy"
-
-        view = client.get(f"/v1/approval-policy?network={workspace['id']}&channel=sandbox",
-                          headers=_tok(workspace)).json()["data"]
-        by_kind = {r["kind"]: r for r in view["rules"]}
-        assert by_kind["deploy"]["source"] == "channel"
-        assert view["channel_rules"] == [{"kind": "deploy", "policy": "allow"}]
-
-    def test_member_cannot_edit_policy(self, client, workspace, people):
-        resp = client.put("/v1/approval-policy", json={
-            "network": workspace["id"], "rules": [{"kind": "deploy", "policy": "allow"}],
-        }, headers=_bearer("mia"))
-        assert resp.json()["code"] != 0
-        ok = client.put("/v1/approval-policy", json={
-            "network": workspace["id"], "rules": [{"kind": "deploy", "policy": "allow"}],
-        }, headers=_bearer("adam"))
-        assert ok.status_code == 200, ok.text
-        assert ok.json()["data"]["saved"] == [{"kind": "deploy", "policy": "allow"}]
-
 class TestCustomPolicies:
     def _save(self, client, workspace, rules, role="adam", channel=None):
         return client.put('/v1/approval-policy', headers={**_tok(workspace), **_bearer(role)},
@@ -430,12 +375,6 @@ def test_policy_classifier_malformed_response_retains_safeguards(monkeypatch):
     for raw in ('not json', '[]', 'null'):
         client.chat.completions.create.return_value = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=raw))])
         assert ModelApprovalApplicability().match([{'kind': '0', 'description': 'Secrets'}], 'Read files', None) == {}
-
-
-def test_a_saved_allow_beats_the_default(client, workspace):
-    client.put('/v1/approval-policy', headers=_tok(workspace), json={
-        'network': workspace['id'], 'rules': [{'kind': 'spend', 'policy': 'allow'}]})
-    assert _request(client, workspace, kind='spend').json()['data']['status'] == 'approved'
 
 
 class TestOwnedBot:
