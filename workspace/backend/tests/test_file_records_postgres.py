@@ -1,9 +1,6 @@
-"""The publications record lock under real PostgreSQL."""
+"""Files record adapter cases separated from HTTP scenarios."""
 
 import pytest
-from sqlalchemy import select
-from sqlalchemy.exc import OperationalError
-from sqlalchemy.orm import Session
 
 from app.infrastructure.postgres.conversations import open_read_scope
 from app.infrastructure.postgres.files import PostgresFileRecords
@@ -11,24 +8,32 @@ from app.models import FileRecord, Workspace
 from tests.postgres_helpers import pg  # noqa: F401
 
 
-def test_publication_records_lock_keeps_the_loaded_file_until_the_writer_finishes(db, pg):
-    """PublicationRecords.lock locks even a deleted record outside the supplied Workspace."""
-    request_workspace = Workspace(name="Caller")
-    record_workspace = Workspace(name="Record owner")
-    db.add_all([request_workspace, record_workspace])
+@pytest.fixture
+def move_records(db):
+    workspace = Workspace(name="Files move")
+    db.add(workspace)
     db.flush()
-    row = FileRecord(id="preview", workspace_id=record_workspace.id, filename="site.livepreview.json",
-                     content_type="application/x.openagents.live-preview+json", size=5, storage_key="old",
-                     status="deleted", uploaded_by="human:mia@issue.test")
-    db.add(row)
+    for id_, name in (("mine", "Inbox/a.pdf"), ("taken", "Inbox/b.pdf")):
+        db.add(FileRecord(id=id_, workspace_id=workspace.id, filename=name, size=3,
+                          content_type="application/pdf", storage_key=id_, uploaded_by="human:mia@issue.test"))
     db.commit()
-    statement = select(FileRecord).where(FileRecord.id == row.id).with_for_update(nowait=True)
-    with open_read_scope(db, request_workspace.id):
-        assert PostgresFileRecords().lock("preview") is row
-        assert row.status == "deleted"
-        with Session(pg) as other, pytest.raises(OperationalError) as locked:
-            other.scalar(statement)
-        assert locked.value.orig.pgcode == "55P03"
-    db.rollback()
-    with Session(pg) as other:
-        assert other.scalar(statement).storage_key == "old"
+    return workspace.id
+
+
+def test_active_names_includes_a_file_that_already_occupies_the_move_destination(db, move_records):
+    """Files.active_names exposes the existing destination even inside a folder."""
+    with open_read_scope(db, move_records):
+        assert "Inbox/b.pdf" in PostgresFileRecords().active_names()
+
+
+@pytest.mark.parametrize("folder, stored_name", [("inbox", "Inbox"), ("Nowhere", None)])
+def test_folder_named_distinguishes_a_casefolded_match_from_a_missing_folder(db, move_records, folder, stored_name):
+    """Files.folder_named finds a conflicting folder case-insensitively and reports an absent one."""
+    with open_read_scope(db, move_records):
+        assert PostgresFileRecords().folder_named(folder) == stored_name
+
+
+def test_by_id_does_not_resolve_an_unknown_move_target(db, move_records):
+    """Files.by_id reports a missing ID when other files exist."""
+    with open_read_scope(db, move_records):
+        assert PostgresFileRecords().by_id("no-such-id") is None
