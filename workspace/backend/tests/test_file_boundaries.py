@@ -1172,15 +1172,19 @@ def grok_files_http(file_http, db):
     fields = {"a": agent.id, "c": "channel/general", "s": f"human:{owner}", "t": int(time.time())}
     key = grok.connection_key(world.workspace, owner)
 
-    def call(tool, *, wake_event=None, **arguments):
+    def request(tool, *, wake_event=None, **arguments):
         message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call" if tool else "tools/list"}
         if tool:
             reference = grok._sign("grokbot-wake", {**fields, "e": wake_event})
             message["params"] = {"name": tool, "arguments": {"reference": reference, **arguments}}
-        response = world.client.post("/v1/mcp/grok", headers={grok.KEY_HEADER: key}, json=message)
+        return {"headers": {grok.KEY_HEADER: key}, "json": message}
+
+    def call(tool, *, wake_event=None, **arguments):
+        response = world.client.post("/v1/mcp/grok", **request(tool, wake_event=wake_event, **arguments))
         assert response.status_code == 200
         return response.json()["result"]
 
+    world.grok_request = request
     return world, call
 
 
