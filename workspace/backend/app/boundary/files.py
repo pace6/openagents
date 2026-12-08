@@ -45,6 +45,14 @@ def file_publications(db, workspace_id):
         yield _publications
 
 
+@contextmanager
+def project_assets(db):
+    """The web project asset read, in a scope on the request's session. The request names no
+    Workspace: the asset's ticket names its record, and the record its Workspace."""
+    with _open_scope(db, None):
+        yield _publications
+
+
 def stored_live_preview(data: bytes):
     """The URL and title a live preview's stored content holds (Files' rule, no store read)."""
     return _publications.stored_live_preview(data)

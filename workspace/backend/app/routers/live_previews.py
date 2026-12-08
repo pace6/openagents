@@ -49,25 +49,6 @@ class PublishLivePreview(BaseModel):
     visibility: Literal['private', 'public', 'inherit'] = 'inherit'
 
 
-def readable(db, ctx, preview_id):
-    """The live preview the caller may read (a Files Publication)."""
-    try:
-        with file_publications(db, ctx.wid) as publications:
-            return publications.publication(file_reader(ctx.viewer), preview_id, LIVE_PREVIEW_TYPE)
-    except FileRejected as exc:
-        raise refused(exc)
-
-
-def opened_preview(db, ctx, found) -> dict:
-    """The URL and title the readable preview's stored content holds."""
-    try:
-        with file_publications(db, ctx.wid) as publications:
-            preview = publications.live_preview(found)
-    except FileRejected as exc:
-        raise refused(exc)
-    return {'url': preview.url, 'title': preview.title}
-
-
 def read_preview(row) -> dict:
     """A stored preview's URL and title, for a record found without a reader (preview_for_url)."""
     try:
@@ -172,11 +153,13 @@ async def update_live_preview(preview_id: str, body: PublishLivePreview, db: Ses
 def get_live_preview(preview_id: str, network: str = Query(...), db: Session = Depends(get_db), x_workspace_token: Optional[str] = Header(None), authorization: Optional[str] = Header(None)):
     ctx, error = _load(db, network, x_workspace_token, authorization)
     if error: return error
-    found = readable(db, ctx, preview_id)
-    preview = opened_preview(db, ctx, found)
-    with file_publications(db, ctx.wid) as publications:
-        can_update = publications.may_update(found)
-    return success_response({'id': found.record.id, **preview, 'can_update': can_update})
+    try:
+        with file_publications(db, ctx.wid) as publications:
+            preview = publications.open_live_preview(file_reader(ctx.viewer), preview_id)
+    except FileRejected as exc:
+        raise refused(exc)
+    return success_response({'id': preview.id, 'url': preview.url, 'title': preview.title,
+                             'can_update': preview.can_update})
 
 
 def frame_blocked(headers) -> bool:
@@ -216,6 +199,10 @@ async def probe(url: str) -> dict:
 async def live_preview_status(preview_id: str, network: str = Query(...), db: Session = Depends(get_db), x_workspace_token: Optional[str] = Header(None), authorization: Optional[str] = Header(None)):
     ctx, error = _load(db, network, x_workspace_token, authorization)
     if error: return error
-    url = opened_preview(db, ctx, readable(db, ctx, preview_id))['url']
+    try:
+        with file_publications(db, ctx.wid) as publications:
+            url = publications.live_preview(file_reader(ctx.viewer), preview_id).url
+    except FileRejected as exc:
+        raise refused(exc)
     db.close()
     return success_response({'url': url, **(await probe(url))})

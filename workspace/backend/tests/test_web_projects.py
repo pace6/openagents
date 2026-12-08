@@ -111,7 +111,8 @@ def test_generic_upload_cannot_bypass_bundle_validation(client,workspace,people,
     with zipfile.ZipFile(out,'w',zipfile.ZIP_DEFLATED) as z:
         z.writestr('__openagents_project__.json','{"entrypoint":"index.html"}')
         z.writestr('index.html','x'*(web_projects.MAX_BYTES+1))
-    store=web_projects.get_file_store()
+    from app.storage import get_file_store
+    store=get_file_store()
     row=FileRecord(workspace_id=workspace['id'],filename='bad.zip',content_type=web_projects.PROJECT_TYPE,
         size=len(out.getvalue()),storage_key=store.save(workspace['id'],'bad','bad.zip',out.getvalue()),
         uploaded_by='human:mia@acme.test',owner='human:mia@acme.test',visibility='private')

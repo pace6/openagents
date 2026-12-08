@@ -1,14 +1,19 @@
-"""Open and validate a saved web project archive."""
+"""Open and validate a saved web project archive.
 
-import io
-import json
+The archive rules are Files' (business/file_publications). This module keeps the names and the
+API public shares use, and forwards to Files; it is temporary until public shares read bundles
+through Files' port (owner Sharing/Workspace).
+"""
+
 import re
-import zipfile
 
+from app.business.file_publications import (
+    MANIFEST, MAX_BUNDLE_BYTES as MAX_BYTES, MAX_BUNDLE_FILES as MAX_FILES, open_bundle, valid_project_path,
+)
+from app.business.files import FileRejected
 
-MANIFEST = '__openagents_project__.json'
-MAX_BYTES = 25 * 1024 * 1024
-MAX_FILES = 500
+__all__ = ["MANIFEST", "MAX_BYTES", "MAX_FILES", "InvalidProjectArchive", "with_storage_shim", "valid_path",
+           "open_archive"]
 
 
 class InvalidProjectArchive(ValueError):
@@ -30,26 +35,13 @@ def with_storage_shim(html):
 
 
 def valid_path(path):
-    if not isinstance(path, str): return False
-    parts = path.split('/')
-    return bool(path) and len(path) <= 512 and all(p and not p.startswith('.') and p not in ('node_modules', '__pycache__') for p in parts) and not any(c in path for c in '\\:%?#\x00') and not any(ord(c) < 32 for c in path) and path != MANIFEST
+    return valid_project_path(path)
 
 
 def open_archive(data):
     """(archive, manifest) for a bundle's bytes; raise when the bundle is invalid."""
     try:
-        if len(data) > MAX_BYTES + 1024 * 1024: raise ValueError()
-        archive = zipfile.ZipFile(io.BytesIO(data))
-        infos = archive.infolist()
-        if len(infos) > MAX_FILES + 1 or sum(i.file_size for i in infos if i.filename != MANIFEST) > MAX_BYTES: raise ValueError()
-        names = [i.filename for i in infos]
-        if len(set(names)) != len(names) or MANIFEST not in names: raise ValueError()
-        if any(n != MANIFEST and not valid_path(n) for n in names): raise ValueError()
-        if archive.getinfo(MANIFEST).file_size > 65536: raise ValueError()
-        manifest = json.loads(archive.read(MANIFEST))
-        entry = manifest['entrypoint']
-        if not valid_path(entry) or not entry.lower().endswith(('.html', '.htm')) or entry not in names: raise ValueError()
-        manifest['files'] = sorted(n for n in names if n != MANIFEST)
-        return archive, manifest
-    except (ValueError, KeyError, TypeError, zipfile.BadZipFile, RuntimeError, OSError):
-        raise InvalidProjectArchive('Project bundle is unavailable or invalid.')
+        bundle = open_bundle(data)
+    except FileRejected as exc:
+        raise InvalidProjectArchive(exc.message) from exc
+    return bundle.archive, {"entrypoint": bundle.entrypoint, "files": bundle.files}

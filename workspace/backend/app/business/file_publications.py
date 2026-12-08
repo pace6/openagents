@@ -2,11 +2,12 @@
 
 A web project's content is its bundle; a live preview's content is the URL it shows and its
 title. The publication decisions are made here: which record an update acts on and who may update
-it, the refusal order, the room a new publication goes into, its owner and who sees it, the name
-it is stored under, and each commit point. FileRecords finds, locks and stages the record,
-FileContent stores, reads and drops the content, FileAccess answers the read and act rights,
-PublicationRooms says whether the caller may publish into a room, and UrlSplitter splits a live
-preview's URL into its parts.
+it, the refusal order, what a bundle may hold, the room a new publication goes into, its owner and
+who sees it, the name it is stored under, who may open a web project's preview and its assets, and
+each commit point. FileRecords finds, locks and stages the record, FileContent stores, reads and
+drops the content, FileAccess answers the read and act rights, PublicationRooms gives the facts of a
+room or a one-to-one chat, PreviewTickets keeps a web project preview's tickets and the facts that
+rebuild a ticket's reader, and UrlSplitter splits a live preview's URL into its parts.
 
 A publication runs on a worker thread, off the event loop: its storage save and its drops are
 waits on that thread (FileContent.store_now, FileContent.drop_now). Boundary records the upload
@@ -15,16 +16,21 @@ event after the operation returns.
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import io
 import json
 import uuid
-from collections.abc import Callable
+import zipfile
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
 from app.business.conversations import UnitOfWork
 from app.business.file_writes import FileRecords, FileWriter, NewFile, label_of, owner_for
-from app.business.files import FileAccess, FileContent, FileReader, FileRejected, HeldReader, StoredFile
+from app.business.files import (
+    FileAccess, FileContent, FileReader, FileRejected, HeldReader, StoredFile, reader_of,
+)
 from app.business.owned_changes import FileChange, FileChangeKind
 
 PROJECT_TYPE = "application/vnd.openagents.web-project+zip"
@@ -33,6 +39,12 @@ LIVE_PREVIEW_TYPE = "application/vnd.openagents.live-preview+json"
 LIVE_PREVIEW_SUFFIX = ".livepreview.json"
 MAX_PREVIEW_URL = 2048
 LOOPBACK = {"localhost", "127.0.0.1", "::1", "[::1]"}
+MANIFEST = "__openagents_project__.json"
+MAX_BUNDLE_BYTES = 25 * 1024 * 1024
+MAX_BUNDLE_FILES = 500
+PREVIEW_TICKET_SECONDS = 3600
+BUNDLE_UNAVAILABLE = "Project bundle is unavailable or invalid."
+PREVIEW_UNAVAILABLE = "Preview expired or unavailable. Refresh the preview to continue."
 _MISSING = {PROJECT_TYPE: "Project not available.", LIVE_PREVIEW_TYPE: "Live preview not available."}
 
 
@@ -45,10 +57,95 @@ def project_revision(record: StoredFile) -> str:
     return hashlib.sha256(record.storage_key.encode()).hexdigest()[:24]
 
 
+def valid_project_path(path) -> bool:
+    """A path a bundle may hold: relative, at most 512 characters, no hidden or dependency folder,
+    none of \\ : % ? # or a control character, and not the manifest's name."""
+    if not isinstance(path, str):
+        return False
+    parts = path.split("/")
+    return (bool(path) and len(path) <= 512
+            and all(p and not p.startswith(".") and p not in ("node_modules", "__pycache__") for p in parts)
+            and not any(c in path for c in "\\:%?#\x00") and not any(ord(c) < 32 for c in path)
+            and path != MANIFEST)
+
+
+@dataclass(frozen=True)
+class BundleFile:
+    """One file of a web project publish, its content in base64."""
+
+    path: str
+    content_base64: str
+
+
+def build_bundle(entrypoint: str, files: Sequence[BundleFile]) -> bytes:
+    """A web project's bundle: its files and a manifest naming the entry page. Refused as
+    "invalid", in order: an entry page that is not a valid HTML path; a path that is not valid or
+    is given twice; content that is not base64; more than 25 MB of files; an entry page not given."""
+    if not valid_project_path(entrypoint) or not entrypoint.lower().endswith((".html", ".htm")):
+        raise FileRejected("invalid", "Choose an HTML entry page inside the project.")
+    out = io.BytesIO()
+    total = 0
+    paths = set()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as archive:
+        for file in files:
+            if not valid_project_path(file.path) or file.path in paths:
+                raise FileRejected("invalid", "Project paths must be unique, relative, and exclude hidden files "
+                                              "and dependency folders.")
+            try:
+                data = base64.b64decode(file.content_base64, validate=True)
+            except Exception:
+                raise FileRejected("invalid", "Invalid file content.")
+            total += len(data)
+            if total > MAX_BUNDLE_BYTES:
+                raise FileRejected("invalid", "Projects may contain up to 25 MB of files.")
+            archive.writestr(file.path, data)
+            paths.add(file.path)
+        if entrypoint not in paths:
+            raise FileRejected("invalid", "The entry page was not included in the project.")
+        archive.writestr(MANIFEST, json.dumps({"entrypoint": entrypoint, "files": sorted(paths)}))
+    return out.getvalue()
+
+
+@dataclass
+class Bundle:
+    """An opened bundle: its archive, and its manifest's entry page and files."""
+
+    archive: zipfile.ZipFile
+    entrypoint: str
+    files: list[str]
+
+
+def open_bundle(data: bytes) -> Bundle:
+    """The bundle in `data`, checked as a bundle any upload could have stored. Refused as "missing"
+    when it is not a valid one."""
+    try:
+        if len(data) > MAX_BUNDLE_BYTES + 1024 * 1024:
+            raise ValueError()
+        archive = zipfile.ZipFile(io.BytesIO(data))
+        infos = archive.infolist()
+        if (len(infos) > MAX_BUNDLE_FILES + 1
+                or sum(i.file_size for i in infos if i.filename != MANIFEST) > MAX_BUNDLE_BYTES):
+            raise ValueError()
+        names = [i.filename for i in infos]
+        if len(set(names)) != len(names) or MANIFEST not in names:
+            raise ValueError()
+        if any(n != MANIFEST and not valid_project_path(n) for n in names):
+            raise ValueError()
+        if archive.getinfo(MANIFEST).file_size > 65536:
+            raise ValueError()
+        manifest = json.loads(archive.read(MANIFEST))
+        entry = manifest["entrypoint"]
+        if not valid_project_path(entry) or not entry.lower().endswith((".html", ".htm")) or entry not in names:
+            raise ValueError()
+        return Bundle(archive, entry, sorted(n for n in names if n != MANIFEST))
+    except (ValueError, KeyError, TypeError, zipfile.BadZipFile, RuntimeError, OSError):
+        raise FileRejected("missing", BUNDLE_UNAVAILABLE)
+
+
 @dataclass(frozen=True)
 class UrlParts:
-    """A URL's scheme, its host in lower case ("" when it names none), and whether it carries a user
-    name or a password."""
+    """A URL's scheme, its host name as the URL parser gives it ("" when it names none; an IPv6
+    zone keeps its case), and whether it carries a user name or a password."""
 
     scheme: str
     host: str
@@ -71,11 +168,12 @@ def live_preview_url(url: str, split: UrlSplitter) -> str:
         parts = split(url)
     except ValueError:
         raise FileRejected("invalid", "The preview address is not a valid URL.")
-    if not parts.host:
+    host = parts.host.lower()
+    if not host:
         raise FileRejected("invalid", "The preview address has no host.")
     if parts.has_credentials:
         raise FileRejected("invalid", "Remove the user name or password from the preview address.")
-    if parts.scheme == "https" or (parts.scheme == "http" and parts.host in LOOPBACK):
+    if parts.scheme == "https" or (parts.scheme == "http" and host in LOOPBACK):
         return url
     if parts.scheme == "http":
         raise FileRejected("invalid", "Use an https address. Browsers block plain http pages inside the workspace; "
@@ -95,11 +193,12 @@ class LivePreview:
 
 def live_preview_of(data: bytes, split: UrlSplitter) -> LivePreview:
     """The URL and title a live preview's stored content holds. Refused as "missing" when the
-    content is not a live preview's."""
+    content is not a live preview's, including JSON nested past the decoder's limit
+    (RecursionError, a RuntimeError)."""
     try:
         stored = json.loads(data)
         return LivePreview(live_preview_url(stored["url"], split), str(stored.get("title") or "")[:120])
-    except (FileRejected, ValueError, KeyError, TypeError):
+    except (FileRejected, ValueError, KeyError, TypeError, RuntimeError, OSError):
         raise FileRejected("missing", _MISSING[LIVE_PREVIEW_TYPE])
 
 
@@ -109,14 +208,12 @@ def live_preview_of(data: bytes, split: UrlSplitter) -> LivePreview:
 
 @dataclass(frozen=True)
 class ProjectRequest:
-    """A web project publish. `bundle` builds the project's bundle when the operation asks for it,
-    and refuses a bad project as "invalid"."""
-
     title: str
     room: str | None
     visibility: str
     expected_revision: str | None
-    bundle: Callable[[], bytes]
+    entrypoint: str
+    files: tuple[BundleFile, ...]
 
 
 @dataclass(frozen=True)
@@ -125,14 +222,6 @@ class PreviewRequest:
     title: str | None
     room: str | None
     visibility: str
-
-
-@dataclass(frozen=True)
-class Publication:
-    """A publication's record, found for the held reader that may read it."""
-
-    record: StoredFile
-    reader: HeldReader
 
 
 @dataclass
@@ -150,18 +239,88 @@ class PublishedPreview(Published):
     url: str
 
 
+@dataclass(frozen=True)
+class ProjectInfo:
+    id: str
+    revision: str
+
+
+@dataclass(frozen=True)
+class ProjectPreview:
+    """An opened web project preview: its ticket's token names the bundle the preview shows."""
+
+    id: str
+    revision: str
+    entrypoint: str
+    files: list[str]
+    can_update: bool
+    ticket: str
+    expires_in: int
+
+
+@dataclass(frozen=True)
+class LivePreviewView:
+    id: str
+    url: str
+    title: str
+    can_update: bool
+
+
 # ---------------------------------------------------------------------------
 # Driven ports
 # ---------------------------------------------------------------------------
 
-class PublicationRooms(Protocol):
-    def room(self, reader: HeldReader, name: str) -> str | None:
-        """The room `name` as the store names it, when the reader may publish into it, else None.
+@dataclass(frozen=True)
+class PublicationRoom:
+    """The facts of the room record a name names: whether it is deleted, and whether the legacy
+    Access rule lets the reader see it."""
 
-        A name that starts "dm:" names a one-to-one chat; the reader may publish into it when it is one
-        of the chat's two sides and the chat has a message. Any other name names a room; the reader
-        may publish into it when no room has that name, or the room is not deleted and the reader
-        sees it."""
+    deleted: bool
+    visible: bool
+
+
+class PublicationRooms(Protocol):
+    def room(self, reader: HeldReader, name: str) -> PublicationRoom | None:
+        """The facts of the room record named `name` in the scope's Workspace; None when no room
+        record has that name."""
+
+    def chat_has_message(self, first: str, second: str) -> bool:
+        """Whether the one-to-one chat between the addresses `first` and `second` holds a posted
+        message."""
+
+
+@dataclass(frozen=True)
+class TicketGrant:
+    """A preview ticket: the record and the stored bundle it was issued for, whether it has
+    expired, and the identity of the reader it was issued to."""
+
+    file_id: str
+    storage_key: str
+    expired: bool
+    kind: str
+    email: str | None
+    agent_name: str | None
+
+
+class PreviewTickets(Protocol):
+    def issue(self, reader: HeldReader, record: StoredFile, seconds: int) -> str:
+        """Stage a ticket for `record`'s current bundle and the reader's identity, valid for
+        `seconds`, after dropping every expired ticket; returns the ticket's token."""
+
+    def grant(self, token: str) -> TicketGrant | None:
+        """The ticket the token names, in any Workspace; None when there is none."""
+
+    def workspace_open(self, workspace_id: str) -> bool:
+        """Whether the Workspace exists and is not deleted."""
+
+    def role(self, workspace_id: str, email: str | None) -> str | None:
+        """The person's role in the Workspace, None when they have none."""
+
+    def agent_owner(self, workspace_id: str, agent_name: str | None) -> tuple[bool, str | None]:
+        """Whether the agent is a member of the Workspace, and its owner's email."""
+
+    def readable(self, workspace_id: str, reader: FileReader, record: StoredFile) -> bool:
+        """The legacy Access read right of the reader on `record`, in the Workspace `workspace_id`."""
 
 
 class PublicationRecords(FileRecords, Protocol):
@@ -171,7 +330,8 @@ class PublicationRecords(FileRecords, Protocol):
 
 
 class PublicationContent(FileContent, Protocol):
-    def store_now(self, workspace_id: str, file_id: str, name: str, data: bytes) -> str: ...
+    def store_now(self, workspace_id: str, file_id: str, name: str, data: bytes) -> str:
+        """Store content under a new name, on the calling thread; returns its storage key."""
 
     def drop_now(self, storage_key: str) -> None:
         """Drop stored content, on the calling thread."""
@@ -182,11 +342,15 @@ class PublicationContent(FileContent, Protocol):
 # ---------------------------------------------------------------------------
 
 class FilePublicationsPort(Protocol):
-    def publication(self, reader: FileReader, file_id: str, content_type: str) -> Publication: ...
+    def project_info(self, reader: FileReader, project_id: str) -> ProjectInfo: ...
 
-    def may_update(self, publication: Publication) -> bool: ...
+    def open_project_preview(self, reader: FileReader, project_id: str) -> ProjectPreview: ...
 
-    def live_preview(self, publication: Publication) -> LivePreview: ...
+    def project_asset(self, ticket: str, path: str) -> bytes: ...
+
+    def open_live_preview(self, reader: FileReader, preview_id: str) -> LivePreviewView: ...
+
+    def live_preview(self, reader: FileReader, preview_id: str) -> LivePreview: ...
 
     def stored_live_preview(self, data: bytes) -> LivePreview: ...
 
@@ -198,12 +362,13 @@ class FilePublicationsPort(Protocol):
 
 class FilePublications:
     def __init__(self, work: UnitOfWork, files: PublicationRecords, content: PublicationContent,
-                 access: FileAccess, rooms: PublicationRooms, split: UrlSplitter):
+                 access: FileAccess, rooms: PublicationRooms, tickets: PreviewTickets, split: UrlSplitter):
         self.work = work
         self.files = files
         self.content = content
         self.access = access
         self.rooms = rooms
+        self.tickets = tickets
         self.split = split
 
     # -- reads --------------------------------------------------------------------
@@ -216,15 +381,86 @@ class FilePublications:
             raise FileRejected("missing", _MISSING[content_type])
         return record
 
-    def publication(self, reader, file_id, content_type):
+    def _found(self, reader: FileReader, file_id: str, content_type: str) -> tuple[HeldReader, StoredFile]:
         held = self.access.hold(reader)
-        return Publication(self._readable(held, self.files.by_id(file_id), content_type), held)
+        return held, self._readable(held, self.files.by_id(file_id), content_type)
 
-    def may_update(self, publication):
-        return self.access.right(publication.reader, publication.record, "act").allowed
+    def project_info(self, reader, project_id):
+        _, record = self._found(reader, project_id, PROJECT_TYPE)
+        return ProjectInfo(record.id, project_revision(record))
 
-    def live_preview(self, publication):
-        return self._stored_preview(publication.record)
+    def _bundle(self, record: StoredFile) -> Bundle:
+        try:
+            data = self.content.load(record)
+        except (ValueError, KeyError, TypeError, RuntimeError, OSError):
+            raise FileRejected("missing", BUNDLE_UNAVAILABLE)
+        return open_bundle(data)
+
+    def open_project_preview(self, reader, project_id):
+        """Refuses, in order: a project the reader may not read ("missing"); a bundle that does not
+        read or is not valid ("missing"). Commits a ticket for the bundle, then answers whether the
+        reader may update the project."""
+        self.work.open()
+        held, record = self._found(reader, project_id, PROJECT_TYPE)
+        bundle = self._bundle(record)
+        bundle.archive.close()
+        token = self.tickets.issue(held, record, PREVIEW_TICKET_SECONDS)
+        self.work.write()
+        self.work.commit()
+        return ProjectPreview(record.id, project_revision(record), bundle.entrypoint, bundle.files,
+                              self.access.right(held, record, "act").allowed, token, PREVIEW_TICKET_SECONDS)
+
+    def project_asset(self, ticket, path):
+        """The content of the file `path` in the bundle a preview ticket names. Refused as "missing"
+        with the preview's message, in order: no ticket, or an expired one; a record that is not
+        active or no longer holds the ticket's bundle; a deleted Workspace; a person without a role
+        or an agent that is not a member; a reader without the read right; a path a bundle may not
+        hold. Then a bundle that does not read or is not valid is refused as "missing" with the
+        bundle's message, and a path the bundle does not hold with the preview's."""
+        denied = FileRejected("missing", PREVIEW_UNAVAILABLE)
+        grant = self.tickets.grant(ticket)
+        if grant is None or grant.expired:
+            raise denied
+        record = self.files.by_id(grant.file_id)
+        if record is None or record.status != "active" or record.storage_key != grant.storage_key:
+            raise denied
+        workspace = record.workspace_id
+        if not self.tickets.workspace_open(workspace):
+            raise denied
+        reader = self._ticket_reader(workspace, grant)
+        if reader is None or not self.tickets.readable(workspace, reader, record):
+            raise denied
+        if not valid_project_path(path):
+            raise denied
+        bundle = self._bundle(record)
+        with bundle.archive:
+            try:
+                return bundle.archive.read(path)
+            except KeyError:
+                raise denied
+
+    def _ticket_reader(self, workspace: str, grant: TicketGrant) -> FileReader | None:
+        """The ticket's reader as the Workspace knows it now: a person keeps a role, an agent stays a
+        member and takes its owner as it is now."""
+        if grant.kind == "human":
+            role = self.tickets.role(workspace, grant.email)
+            return reader_of("human", email=grant.email, role=role) if role else None
+        if grant.kind == "agent":
+            member, owner = self.tickets.agent_owner(workspace, grant.agent_name)
+            return reader_of("agent", agent_name=grant.agent_name, owner_email=owner) if member else None
+        try:
+            return reader_of(grant.kind, email=grant.email, agent_name=grant.agent_name)
+        except ValueError:
+            return None
+
+    def open_live_preview(self, reader, preview_id):
+        held, record = self._found(reader, preview_id, LIVE_PREVIEW_TYPE)
+        preview = self._stored_preview(record)
+        return LivePreviewView(record.id, preview.url, preview.title, self.access.right(held, record, "act").allowed)
+
+    def live_preview(self, reader, preview_id):
+        _, record = self._found(reader, preview_id, LIVE_PREVIEW_TYPE)
+        return self._stored_preview(record)
 
     def _stored_preview(self, record: StoredFile) -> LivePreview:
         try:
@@ -246,17 +482,37 @@ class FilePublications:
             raise FileRejected("forbidden", refused)
         return record
 
-    def _room(self, held: HeldReader, room: str) -> str:
-        found = self.rooms.room(held, room)
-        if found is None:
-            raise FileRejected("missing", "Thread not available.")
-        return found
+    def _room(self, writer: FileWriter, held: HeldReader, name: str) -> str:
+        """The room a new publication goes into, as the store names it. A name that starts "dm:"
+        names a one-to-one chat: the caller must be one of its two sides, the other side a person or
+        an agent, and the chat must hold a message; the chat is named by its two sides in sorted
+        order. Any other name is kept when no room record has it, or when the room is not deleted
+        and the caller may see it. Refused as "missing" otherwise."""
+        refused = FileRejected("missing", "Thread not available.")
+        if name.startswith("dm:"):
+            actor = label_of(writer.reader)
+            addresses = name[3:].split(",")
+            if len(addresses) == 1:
+                addresses.append(actor)
+            if len(addresses) != 2 or actor not in addresses or len(set(addresses)) != 2:
+                raise refused
+            counterpart = next(address for address in addresses if address != actor)
+            if not counterpart.startswith(("human:", "openagents:")) or not counterpart.split(":", 1)[1]:
+                raise refused
+            if not self.rooms.chat_has_message(actor, counterpart):
+                raise refused
+            return "dm:" + ",".join(sorted(addresses))
+        room = self.rooms.room(held, name)
+        if room is not None and (room.deleted or not room.visible):
+            raise refused
+        return name
 
     def publish_web_project(self, writer, project_id, request):
         """Refuses, in order: an update of a project the caller may not read ("missing"), may not act
         on ("forbidden"), or whose revision is not `expected_revision` ("conflict"); a new project in a
         room the caller may not publish into ("missing"); a new project that inherits with no room, a
         blank title, then a bad bundle ("invalid"). An update keeps its room and visibility."""
+        self.work.open()
         held = self.access.hold(writer.reader)
         record = None
         room = request.room
@@ -265,13 +521,13 @@ class FilePublications:
             if request.expected_revision != project_revision(record):
                 raise FileRejected("conflict", "The project changed. Refresh it before uploading an update.")
         elif room:
-            room = self._room(held, room)
+            room = self._room(writer, held, room)
         if record is None and request.visibility == "inherit" and not room:
             raise FileRejected("invalid", "Select a thread to inherit its sharing.")
         title = request.title.strip()
         if not title:
             raise FileRejected("invalid", "Enter a project name.")
-        data = request.bundle()
+        data = build_bundle(request.entrypoint, request.files)
         return self._publish(writer, record, room, request.visibility, title + PROJECT_SUFFIX, PROJECT_TYPE,
                              "project.zip", data)
 
@@ -279,9 +535,10 @@ class FilePublications:
         """Refuses, in order: a URL a preview may not show ("invalid"); an update of a preview the
         caller may not read ("missing") or may not act on ("forbidden"); a new preview in a room the
         caller may not publish into ("missing"), or that inherits with no room ("invalid"). An update
-        with no title keeps the stored preview's title, read from its content; an update keeps its
-        room and visibility."""
+        with no title keeps the stored preview's title, read from its content under the lock; an
+        update keeps its room and visibility."""
         url = live_preview_url(request.url, self.split)
+        self.work.open()
         held = self.access.hold(writer.reader)
         given = (request.title or "").strip()
         room = request.room
@@ -291,7 +548,7 @@ class FilePublications:
         else:
             record = None
             if room:
-                room = self._room(held, room)
+                room = self._room(writer, held, room)
             if request.visibility == "inherit" and not room:
                 raise FileRejected("invalid", "Select a thread to inherit its sharing.")
             title = given or default_preview_title(url, self.split)

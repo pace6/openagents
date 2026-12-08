@@ -9,4 +9,4 @@ def split_url(url: str) -> UrlParts:
     """Raises ValueError when `url` is not a valid URL (urlsplit refuses it, or its port is bad)."""
     parts = urlsplit(url)
     parts.port
-    return UrlParts(parts.scheme, (parts.hostname or "").lower(), bool(parts.username or parts.password))
+    return UrlParts(parts.scheme, parts.hostname or "", bool(parts.username or parts.password))

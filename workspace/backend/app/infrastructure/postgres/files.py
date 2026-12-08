@@ -1,20 +1,24 @@
 """PostgreSQL file records and the access model's file facts, in the request's scope."""
 
+import hashlib
 import logging
+import secrets
+from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import case, func, or_, select, update
+from sqlalchemy import case, delete, func, or_, select, update
 
 from app.access import verify_workspace_access
+from app.business.file_publications import PublicationRoom, TicketGrant
 from app.business.files import (
     AgentReader, FileReader, FileRejected, MachineReader, PersonReader, RightFact, RoomAudience, StorageUsage,
     reader_of,
 )
 from app.infrastructure.postgres.conversations import _scope_state
-from app.models import Channel, FileRecord, Node, User, Workspace, WorkspaceMember
+from app.models import Channel, FileRecord, Node, ProjectPreviewTicket, User, Workspace, WorkspaceMember
 from app.services.access_model import (
     Principal, _owner_principal, agent_usable_by, can_manage, can_read_file, can_view_channel,
     channel_participant_emails, explain, file_metadata_many, file_read_clause, filter_files, resource_for_channel,
-    resource_for_file, resource_meta, role_for_email,
+    resource_for_file, resource_meta, role_for_email, workspace_human_roles,
 )
 from app.services.event_store import POSTED, AddressPair, EventMatch, EventStore, Latest, Order, Projection, Service
 
@@ -356,30 +360,67 @@ class PostgresFileAccess:
 
 
 class PostgresPublicationRooms:
-    """The room a new web project or live preview goes into, checked as a browser tab's room is."""
+    """The facts of the room a new web project or live preview names."""
 
     def room(self, reader, name):
         db, workspace = _db()
-        principal = _principal(reader, workspace)
-        if name.startswith("dm:"):
-            # A one-to-one chat has no room record: the reader must be one of its two sides, and the
-            # chat must hold a message. The same check as routers/browser._browser_conversation's.
-            actor = principal.label
-            addresses = name[3:].split(",")
-            if len(addresses) == 1:
-                addresses.append(actor)
-            if len(addresses) != 2 or actor not in addresses or len(set(addresses)) != 2:
-                return None
-            counterpart = next(address for address in addresses if address != actor)
-            if not counterpart.startswith(("human:", "openagents:")) or not counterpart.split(":", 1)[1]:
-                return None
-            exists = EventStore(db, str(workspace), Service()).read_events(
-                AddressPair(actor, counterpart), Latest(1, Order.UNSORTED), EventMatch(type=POSTED), Projection.ID,
-            )
-            return "dm:" + ",".join(sorted(addresses)) if exists else None
-        # A room with no thread record (the default "general") has nothing to protect.
         room = db.execute(select(Channel).where(Channel.workspace_id == workspace, Channel.name == name)
                           ).scalar_one_or_none()
-        if room is not None and (room.status == "deleted" or not can_view_channel(db, workspace, principal, room)):
+        if room is None:
             return None
-        return name
+        deleted = room.status == "deleted"
+        return PublicationRoom(deleted, not deleted and can_view_channel(db, workspace, _principal(reader, workspace),
+                                                                          room))
+
+    def chat_has_message(self, first, second):
+        db, workspace = _db()
+        return bool(EventStore(db, str(workspace), Service()).read_events(
+            AddressPair(first, second), Latest(1, Order.UNSORTED), EventMatch(type=POSTED), Projection.ID,
+        ))
+
+
+class PostgresPreviewTickets:
+    """A web project preview's tickets, and the Workspace facts that rebuild a ticket's reader."""
+
+    def issue(self, reader, record, seconds):
+        db, workspace = _db()
+        principal = _principal(reader, workspace)
+        token = secrets.token_urlsafe(32)
+        now = datetime.now(timezone.utc)
+        db.execute(delete(ProjectPreviewTicket).where(ProjectPreviewTicket.expires_at < now))
+        db.add(ProjectPreviewTicket(
+            id=hashlib.sha256(token.encode()).hexdigest(), file_id=record.id, storage_key=record.storage_key,
+            principal={"kind": principal.kind, "email": principal.email, "agent_name": principal.agent_name},
+            expires_at=now + timedelta(seconds=seconds)))
+        return token
+
+    def grant(self, token):
+        db, _ = _db()
+        ticket = db.get(ProjectPreviewTicket, hashlib.sha256(token.encode()).hexdigest())
+        if ticket is None:
+            return None
+        p = ticket.principal
+        return TicketGrant(ticket.file_id, ticket.storage_key,
+                           ticket.expires_at.replace(tzinfo=timezone.utc) <= datetime.now(timezone.utc),
+                           p["kind"], p.get("email"), p.get("agent_name"))
+
+    def workspace_open(self, workspace_id):
+        db, _ = _db()
+        found = db.get(Workspace, workspace_id)
+        return found is not None and found.status != "deleted"
+
+    def role(self, workspace_id, email):
+        db, _ = _db()
+        return workspace_human_roles(db, db.get(Workspace, workspace_id)).get(email)
+
+    def agent_owner(self, workspace_id, agent_name):
+        db, _ = _db()
+        member = db.execute(select(WorkspaceMember).where(
+            WorkspaceMember.workspace_id == db.get(Workspace, workspace_id).id, WorkspaceMember.agent_name == agent_name,
+        )).scalar_one_or_none()
+        return (member is not None, member.owner_email if member is not None else None)
+
+    def readable(self, workspace_id, reader, record):
+        db, _ = _db()
+        workspace = str(db.get(Workspace, workspace_id).id)
+        return can_read_file(db, workspace, _principal(reader, workspace), record)

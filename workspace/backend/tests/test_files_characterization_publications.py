@@ -17,11 +17,13 @@ The requests that compete around a held storage save are pinned on PostgreSQL, w
 an update takes: test_files_characterization_publications_postgres.py.
 """
 
+import base64
 import hashlib
 import io
 import json
 import uuid
 import zipfile
+from datetime import timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -252,31 +254,72 @@ def test_a_live_preview_update_keeps_its_title_room_and_visibility(client, db, w
     assert len(committed_file_events(workspace)) == 3
 
 
+def test_a_titleless_live_previews_ipv6_zone_keeps_its_case(client, db, workspace, store, sign_in):
+    mia = sign_in(workspace, "mia")
+    url = "https://[fe80::1%25En0]/"
+    made = saved(client.post("/v1/live-previews", headers=mia, json={
+        "network": workspace["id"], "url": url, "visibility": "private"}))
+    record = observed(FileRecord, made["id"])
+    assert made["title"] == "fe80::1%25En0"
+    assert record.filename == "fe80::1%25En0.livepreview.json"
+    assert json.loads(store.read(record.storage_key)) == {"url": url, "title": "fe80::1%25En0"}
+    assert [p["filename"] for _, p in committed_file_events(workspace)] == ["fe80::1%25En0.livepreview.json"]
+
+
+def test_a_live_preview_whose_stored_json_nests_too_deep_is_missing_and_skipped_by_the_tab_check(
+        http, db, workspace, store, monkeypatch):
+    _fake_browser(monkeypatch)
+    agent = machine(workspace)
+    kept = saved(http.post("/v1/live-previews", headers=agent, json={
+        "network": workspace["id"], "url": URL, "source": "openagents:agent-alpha", "visibility": "public",
+        "title": "Kept"}))
+    deep = saved(http.post("/v1/live-previews", headers=agent, json={
+        "network": workspace["id"], "url": URL, "source": "openagents:agent-alpha", "visibility": "public",
+        "title": "Deep"}))
+    record = observed(FileRecord, deep["id"])
+    older = db.get(FileRecord, kept["id"])
+    older.created_at = record.created_at - timedelta(minutes=1)
+    db.commit()
+    # The newer record, the first the tab check reads, now holds JSON nested past the decoder's limit.
+    nested = b'{"a":' * 100000 + b"1" + b"}" * 100000
+    path = store.base_dir / record.storage_key
+    path.write_bytes(nested)
+    base = f"/v1/live-previews/{deep['id']}"
+    query = f"?network={workspace['id']}"
+    assert _refused(http.get(base + query, headers=agent)) == (404, NOT_A_PREVIEW)
+    assert _refused(http.get(base + "/status" + query, headers=agent)) == (404, NOT_A_PREVIEW)
+    assert _refused(http.put(base, headers=agent, json={
+        "network": workspace["id"], "url": URL, "source": "openagents:agent-alpha"})) == (404, NOT_A_PREVIEW)
+    opened = http.post("/v1/browser/tabs", headers=agent, json={
+        "network": workspace["id"], "url": URL, "source": "openagents:agent-alpha"})
+    assert opened.status_code == 409, opened.text
+    assert opened.json()["data"] == {"error_code": "live_preview_exists", "live_preview_id": kept["id"]}
+
+
 def test_a_live_previews_agent_tabs_are_closed_after_its_record_and_event_commit(
         client, db, workspace, store, monkeypatch):
-    from app.routers import browser
+    from app.database import SessionLocal
 
-    _fake_browser(monkeypatch)
+    manager = _fake_browser(monkeypatch)
     tab = BrowserTab(workspace_id=workspace["id"], url="https://ray-retired-actual-advocate.trycloudflare.com/blog",
                      created_by="openagents:agent-alpha")
     db.add(tab)
     db.commit()
-    real_close = browser.close_tab_now
     seen = []
 
-    async def close_tab_now(db, workspace, tab_id, token):
-        from app.database import SessionLocal
-
+    async def close_tab(*args, **kwargs):
+        # At the browser transport: what another connection sees when the tab is closed.
         with SessionLocal() as other:
             seen.append((other.scalar(select(func.count()).select_from(FileRecord)),
-                         [kind for kind, _ in committed_file_events({"id": str(workspace.id)})]))
-        return await real_close(db, workspace, tab_id, token)
+                         [kind for kind, _ in committed_file_events(workspace)]))
+        return True, None
 
-    monkeypatch.setattr(browser, "close_tab_now", close_tab_now)
+    manager.close_tab.side_effect = close_tab
     data = saved(client.post("/v1/live-previews", headers=machine(workspace), json={
         "network": workspace["id"], "url": URL, "source": "openagents:agent-alpha", "visibility": "private"}))
     assert data["closed_browser_tabs"] == [tab.id]
     assert seen == [(1, ["workspace.file.uploaded"])]
+    assert observed(BrowserTab, tab.id).status == "closed"
     record = observed(FileRecord, data["id"])
     assert (record.owner, record.uploaded_by) == ("openagents:agent-alpha", "openagents:agent-alpha")
 
@@ -362,50 +405,66 @@ class DropWatch:
         return self.store.delete(key)
 
 
-def test_a_web_project_updates_answer_and_event_carry_a_move_committed_during_the_old_contents_drop(
+def _uploads(ws):
+    return [p for kind, p in committed_file_events(ws) if kind == "workspace.file.uploaded"]
+
+
+def test_a_web_project_updates_answer_and_event_carry_a_publication_committed_during_the_old_contents_drop(
         http, db, workspace, store, sign_in, monkeypatch):
     mia = sign_in(workspace, "mia")
     made = saved(http.post("/v1/web-projects", headers=mia, json=project_body(workspace, visibility="private")))
     first_key = observed(FileRecord, made["id"]).storage_key
-    moves = []
+    others = []
 
-    def move():
-        moves.append(http.post(f"/v1/files/{made['id']}/move", headers=mia,
-                               json={"network": workspace["id"], "path": "Moved/site.webproject.zip"}))
+    def publish_another():
+        # A has committed: B reads its revision and publishes a larger bundle under another title.
+        current = saved(http.get(f"/v1/web-projects/{made['id']}?network={workspace['id']}", headers=mia))
+        bigger = project_body(workspace, title="Other", expected_revision=current["revision"])
+        bigger["files"] = bigger["files"] + [{"path": "extra.txt",
+                                              "content_base64": base64.b64encode(b"x" * 4096).decode()}]
+        others.append(http.put(f"/v1/web-projects/{made['id']}", headers=mia, json=bigger))
 
-    monkeypatch.setattr(storage, "_store", DropWatch(store, first_key, move))
-    # The move needs a folder to land in.
-    saved(http.post("/v1/files/folders", headers=mia, json={"network": workspace["id"], "path": "Moved"}))
+    monkeypatch.setattr(storage, "_store", DropWatch(store, first_key, publish_another))
     updated = saved(http.put(f"/v1/web-projects/{made['id']}", headers=mia, json=project_body(
         workspace, title="Next", expected_revision=made["revision"])))
-    (moved,) = moves
-    assert moved.status_code == 200, moved.text
+    (other,) = others
+    assert other.status_code == 200, other.text
     record = observed(FileRecord, made["id"])
-    assert record.filename == "Moved/site.webproject.zip"
-    # The update wrote "Next.webproject.zip"; its answer and its event carry the moved name.
-    assert updated["filename"] == "Moved/site.webproject.zip"
-    assert updated["revision"] == _revision(record.storage_key)
-    uploads = [p["filename"] for kind, p in committed_file_events(workspace) if kind == "workspace.file.uploaded"]
-    assert uploads == ["Dashboard.webproject.zip", "Moved/site.webproject.zip"]
+    assert record.filename == "Other.webproject.zip"
+    assert _revision(record.storage_key) == other.json()["data"]["revision"]
+    # A wrote "Next.webproject.zip"; its answer and its event carry B's committed record.
+    assert (updated["filename"], updated["revision"]) == ("Other.webproject.zip", _revision(record.storage_key))
+    assert _uploads(workspace)[-1] == {"file_id": made["id"], "filename": "Other.webproject.zip",
+                                       "content_type": PROJECT_TYPE, "size": record.size}
+    assert record.size == len(store.read(record.storage_key))
+    assert [p["filename"] for p in _uploads(workspace)] == [
+        "Dashboard.webproject.zip", "Other.webproject.zip", "Other.webproject.zip"]
 
 
-def test_a_live_preview_updates_event_carries_a_move_committed_during_the_old_contents_drop(
+def test_a_live_preview_updates_event_carries_a_publication_committed_during_the_old_contents_drop(
         http, db, workspace, store, sign_in, monkeypatch):
     mia = sign_in(workspace, "mia")
     made = saved(http.post("/v1/live-previews", headers=mia, json={
         "network": workspace["id"], "url": URL, "visibility": "private", "title": "Signup"}))
     first_key = observed(FileRecord, made["id"]).storage_key
-    moves = []
+    others = []
+    longer = "https://a-much-longer-host-name.example.test/with/a/longer/path"
 
-    def move():
-        moves.append(http.post(f"/v1/files/{made['id']}/move", headers=mia,
-                               json={"network": workspace["id"], "path": "moved.livepreview.json"}))
+    def publish_another():
+        others.append(http.put(f"/v1/live-previews/{made['id']}", headers=mia, json={
+            "network": workspace["id"], "url": longer, "title": "Other title"}))
 
-    monkeypatch.setattr(storage, "_store", DropWatch(store, first_key, move))
+    monkeypatch.setattr(storage, "_store", DropWatch(store, first_key, publish_another))
     updated = saved(http.put(f"/v1/live-previews/{made['id']}", headers=mia, json={
         "network": workspace["id"], "url": URL, "title": "Next"}))
-    (moved,) = moves
-    assert moved.status_code == 200, moved.text
-    assert updated["title"] == "Next"
-    uploads = [p["filename"] for kind, p in committed_file_events(workspace) if kind == "workspace.file.uploaded"]
-    assert uploads == ["Signup.livepreview.json", "moved.livepreview.json"]
+    (other,) = others
+    assert other.status_code == 200, other.text
+    record = observed(FileRecord, made["id"])
+    assert json.loads(store.read(record.storage_key)) == {"url": longer, "title": "Other title"}
+    assert record.size == len(store.read(record.storage_key))
+    # A's answer names what A asked for; A's event carries B's committed record.
+    assert (updated["title"], updated["url"]) == ("Next", URL)
+    assert _uploads(workspace)[-1] == {"file_id": made["id"], "filename": "Other title.livepreview.json",
+                                       "content_type": PREVIEW_TYPE, "size": record.size}
+    assert [p["filename"] for p in _uploads(workspace)] == [
+        "Signup.livepreview.json", "Other title.livepreview.json", "Other title.livepreview.json"]
