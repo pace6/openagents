@@ -21,6 +21,14 @@ def test_code_example_does_not_expand_a_named_recipient(client, workspace, threa
     assert message["metadata"]["target_agents"] == ["agent-alpha"]
 
 
+def test_group_between_rendered_code_spans_wakes_room_bots(client, workspace, thread, ann, db):
+    thread.response_mode = "passive"
+    db.commit()
+    content = "The syntax is `` ` ``. @bots please explain `x`."
+    message = post_room_message(client, workspace, thread, content, headers=ann)
+    assert set(message["metadata"]["target_agents"]) == {"agent-alpha", "agent-beta"}
+
+
 def test_double_backtick_code_alone_does_not_wake_the_named_bot(client, workspace, thread, ann, db):
     thread.response_mode = "passive"
     db.commit()
@@ -176,6 +184,7 @@ def test_code_only_denied_agent_keeps_notice(client, workspace, thread, ann, db,
     pytest.param("Please explain `@bots @agent-private`", False, id="only-denied-member"),
     pytest.param("Please ask @agent-private+ops", True, id="denied-with-suffix"),
     pytest.param("Please ask @agent-private`example`ops", True, id="denied-before-code"),
+    pytest.param(r"Please ask \`@agent-private\`.", True, id="denied-between-escaped-backticks"),
 ])
 def test_room_preserves_denial_and_saves_one_notice(client, workspace, thread, ann, db, content, allow_alpha):
     thread.response_mode = "proactive"

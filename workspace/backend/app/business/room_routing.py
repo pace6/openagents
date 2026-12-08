@@ -243,9 +243,9 @@ def _renderer_code_spans(content: str) -> Iterator[tuple[int, int]]:
 def _prose_mentions(
     content: str, known_agents: list[str], blocked_agents: Collection[str] = (), *, check_groups: bool = False,
 ) -> tuple[list[str], bool, bool]:
-    code = bytearray(len(content))
+    renderer_code = bytearray(len(content))
     for start, stop in _renderer_code_spans(content):
-        code[start:stop] = b"\x01" * (stop - start)
+        renderer_code[start:stop] = b"\x01" * (stop - start)
 
     # v81 deletes its spans before matching names. Track the source of each
     # retained character so an address can cross a deleted span as it did at v81.
@@ -254,7 +254,6 @@ def _prose_mentions(
         start, stop = match.span()
         parts.append(content[end:start])
         offsets.extend(range(end, start))
-        code[start:stop] = b"\x01" * (stop - start)
         end = stop
     if parts:
         parts.append(content[end:])
@@ -262,18 +261,17 @@ def _prose_mentions(
     source_indices = offsets if parts else range(len(content))
     mentions = list(dict.fromkeys(
         match[1] for match in _known_agent_matches("".join(parts) if parts else content, known_agents)
-        if not any(code[i] for i in source_indices[match.start():match.end()])
+        if not any(renderer_code[i] for i in source_indices[match.start():match.end()])
     ))
 
-    # Group and denial detection read literal addresses at v81. Check those
-    # matches in the same original coordinates, including their code boundaries.
+    # Group and denial detection read raw text at v81 and exclude only renderer code.
     group = check_groups and any(
-        not any(code[match.start():match.end()])
+        not any(renderer_code[match.start():match.end()])
         for pattern in (_BOTS_ALL_RE, _BOTS_ONLY_RE, _BOTS_ONLY_THAI_RE)
         for match in pattern.finditer(content)
     )
     denied = bool(blocked_agents) and any(
-        match[1] in blocked_agents and not any(code[match.start():match.end()])
+        match[1] in blocked_agents and not any(renderer_code[match.start():match.end()])
         for match in _ADDRESS_RE.finditer(content)
     )
     return mentions, group, denied
