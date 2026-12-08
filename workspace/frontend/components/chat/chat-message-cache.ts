@@ -55,14 +55,25 @@ export function normalizeAgentAddress(address: string): string {
   return address.replace(/^openagents:/, '');
 }
 
+/**
+ * Whether a message belongs to a DM `dm:<a>,<b>`: already scoped to it, or
+ * sent between its two parties, one way or the other. Its target alone is not
+ * enough: every bot's reply to a person targets that person, so matching on
+ * the target showed one bot's replies in the person's DM with another (#171).
+ */
+export function belongsToDm(msg: WorkspaceMessage, sessionId: string, dmPair: [string, string]): boolean {
+  if (msg.sessionId === sessionId) return true;
+  const key = (address: string) => normalizeAgentAddress(address).toLowerCase();
+  const [a, b] = dmPair.map(key);
+  const to = key(msg.sessionId);
+  const from = key(msg.senderAddress || '');
+  return (from === a && to === b) || (from === b && to === a);
+}
+
 export function messagesForSession(sessionId: string, msgs: WorkspaceMessage[]): WorkspaceMessage[] {
   const dmPair = parseDMSession(sessionId);
   return msgs.flatMap((msg) => {
-    const belongsToSession = dmPair
-      ? msg.sessionId === sessionId ||
-        dmPair.includes(msg.sessionId) ||
-        dmPair.map(normalizeAgentAddress).includes(normalizeAgentAddress(msg.sessionId))
-      : msg.sessionId === sessionId;
+    const belongsToSession = dmPair ? belongsToDm(msg, sessionId, dmPair) : msg.sessionId === sessionId;
     if (!belongsToSession) return [];
     return dmPair ? [{ ...msg, sessionId }] : [msg];
   });
