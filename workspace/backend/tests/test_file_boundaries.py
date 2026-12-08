@@ -5,6 +5,7 @@ import base64
 import hashlib
 import time
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from types import SimpleNamespace
@@ -68,7 +69,7 @@ def file_http(client, db, sign_in, monkeypatch):
         yield SimpleNamespace(client=client, workspace=workspace_id, machine=machine, signed=signed, viewer=viewer,
                               records=records.records, access=access, content=content.stored, events=events,
                               placement=placement, rooms=rooms, tickets=tickets, opened_content=content, calls=log,
-                              work=work)
+                              work=work, record_port=records)
     finally:
         boundary.bind_files(*original)
         boundary.bind_file_publications(original_publications)
@@ -280,6 +281,38 @@ def test_file_info_wire_uses_access_metadata_and_only_download_reaches_trashed_b
     assert [(row["id"], row["status"]) for row in listed["files"]] == [("draft", "deleted")]
     assert listed["storage"] == {"used_bytes": 6, "active_bytes": 0, "trash_bytes": 6, "limit_bytes": None}
     assert world.client.get("/v1/files", headers=world.viewer, params=params).json()["data"]["files"] == []
+
+
+@pytest.mark.parametrize("suffix, before, after", [
+    ("/info", "public", "private"), ("", "public", "private"),
+    ("/poster", "public", "deleted"), ("", "private", "public"),
+])
+def test_file_route_keeps_the_record_it_loaded_before_access(file_http, sign_in, monkeypatch, suffix, before, after):
+    world = file_http
+    file = add_file(world, "file", "Shared/plan.md", "text/markdown", b"plan")
+    file.owner, file.visibility = "human:mia@issue.test", before
+    original = world.record_port.by_id
+
+    def locate(id_):
+        located = original(id_)
+        world.records[id_] = (replace(located, status="deleted") if after == "deleted"
+                              else replace(located, visibility=after))
+        return located
+
+    monkeypatch.setattr(world.record_port, "by_id", locate)
+    headers = world.signed if after == "deleted" else sign_in({"id": world.workspace}, "ben")
+    response = world.client.get(f"/v1/files/{file.id}{suffix}", headers=headers | world.machine)
+
+    if before == "private":
+        assert response.status_code == 403
+        assert response.json()["message"] == "No access to this file"
+    elif suffix == "/info":
+        assert response.status_code == 200
+        assert response.json()["data"]["effective_visibility"] == "public"
+    elif suffix == "/poster":
+        assert (response.status_code, response.json()["data"]) == (200, {"image": None})
+    else:
+        assert (response.status_code, response.content) == (200, b"plan")
 
 
 def test_file_poster_wire_skips_inaccessible_and_nonvideo_records_and_reports_busy(file_http, monkeypatch):
@@ -1060,6 +1093,24 @@ def test_grok_file_management_records_each_change_as_the_bot_after_commit(grok_f
     ]
     (keep,) = [file for file in world.records.values() if file.filename == "Plans/.keep"]
     assert (keep.owner, keep.uploaded_by, keep.visibility) == ("openagents:grok", "openagents:grok", "public")
+
+
+def test_grok_file_listing_settles_sharing_before_looking_up_the_folder(grok_files_http, monkeypatch):
+    world, call = grok_files_http
+    _q3, salary, board = grok_reports(world)
+    world.access.shared.add("grok")
+    original = world.record_port.folder_named
+
+    def lookup(folder):
+        found = original(folder)
+        world.access.shared.clear()
+        return found
+
+    monkeypatch.setattr(world.record_port, "folder_named", lookup)
+    first = call("workspace_list_files", folder="reports")["content"][0]["text"]
+    assert "- Reports/q3.md ·" in first and salary.filename not in first and board.filename not in first
+    second = call("workspace_list_files", folder="reports")["content"][0]["text"]
+    assert "- Reports/salary.md ·" in second
 
 
 def test_grok_lists_the_files_input_on_post_reply(grok_files_http):
