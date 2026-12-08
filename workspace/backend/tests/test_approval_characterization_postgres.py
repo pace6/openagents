@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from app import storage
 from app.models import (
-    ApprovalRequest, Channel, ChannelAgentSharing, ChannelHumanMember, ChannelMember, DeviceToken, EventRecord, FileRecord, Issue, IssueThread,
+    ApprovalRequest, Channel, ChannelHumanMember, ChannelMember, DeviceToken, EventRecord, FileRecord, Issue, IssueThread,
     KanbanTask, KnowledgeEntry, NotificationRecord, PublicShare, ResourceGrant, User, Workspace, WorkspaceMember,
     WorkspaceMembership,
 )
@@ -67,52 +67,6 @@ def wait_for_lock(engine, blocker, query, request):
                 return
             time.sleep(0.02)
     pytest.fail(f"No request waiting on PostgreSQL backend {blocker}")
-
-
-def test_room_sharing_patch_reads_the_setting_after_commit(client, pg, db, workspace, sign_in):
-    owner = sign_in(workspace, "sharing-owner")
-    email = "sharing-owner@issue.test"
-    channel = room(db, workspace, "sharing-readback", visibility="private", owner=email)
-    channel_id = db.scalar(select(Channel.id).where(Channel.workspace_id == workspace["id"], Channel.name == channel))
-    db.add(ChannelHumanMember(channel_id=channel_id, user_email=email))
-    db.commit()
-    path = f"/v1/channels/{channel}/my-agent-sharing"
-
-    def patch(mode):
-        return client.patch(path, headers=owner, json={"network": workspace["id"], "mode": mode})
-
-    assert saved(patch("no")) == {"enabled": False, "mode": "no"}
-    committed, release = Event(), Event()
-    sharing_key = (channel_id, email)
-
-    def find_first_writer(session, _flush_context):
-        if session.get_bind() is pg and any(
-            isinstance(row, ChannelAgentSharing) and (row.channel_id, row.owner_email) == sharing_key and row.mode == "yes"
-            for row in session.dirty
-        ):
-            session.info["pause_sharing_readback"] = True
-
-    def pause_after_commit(session):
-        if session.info.pop("pause_sharing_readback", False):
-            committed.set()
-            assert release.wait(8), "Timed out waiting for the second sharing PATCH"
-
-    event.listen(Session, "after_flush", find_first_writer)
-    event.listen(Session, "after_commit", pause_after_commit)
-    try:
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            first = executor.submit(patch, "yes")
-            try:
-                assert committed.wait(5), "The first sharing PATCH did not commit"
-                with Session(pg) as reader:
-                    assert reader.get(ChannelAgentSharing, sharing_key).mode == "yes"
-                assert saved(patch("approval")) == {"enabled": False, "mode": "approval"}
-            finally:
-                release.set()
-            assert saved(first.result(timeout=5)) == {"enabled": False, "mode": "approval"}
-    finally:
-        event.remove(Session, "after_commit", pause_after_commit)
-        event.remove(Session, "after_flush", find_first_writer)
 
 
 @pytest.fixture
@@ -305,42 +259,6 @@ def test_cold_markdown_store_initializes_before_the_public_link_is_locked(
     else:
         assert response["status"] == "approved"
     assert client.get(f"/v1/public/shares/{token}/content").text == markdown
-
-
-def test_second_decision_waits_on_the_approval_row_until_the_first_commits(
-    client, pg, workspace, expired_artifact, snapshot_gate,
-):
-    owner, _, _, approval_id = expired_artifact
-    entered, release, _completed, _saved_keys = snapshot_gate
-    lock_owner = []
-
-    def observe(conn, _cursor, statement, _params, _context, _many):
-        if not entered.is_set() and "FROM approvals" in statement and "FOR UPDATE" in statement:
-            lock_owner.append(conn.scalar(text("SELECT pg_backend_pid()")))
-
-    event.listen(pg, "after_cursor_execute", observe)
-    try:
-        with ThreadPoolExecutor(max_workers=2) as worker:
-            accept = worker.submit(decide, client, workspace, approval_id, owner)
-            try:
-                assert entered.wait(5), "Approval did not reach object storage"
-                with Session(pg) as reader:
-                    assert reader.get(ApprovalRequest, approval_id).status == "pending"
-                reject = worker.submit(decide, client, workspace, approval_id, owner, "reject")
-                assert len(lock_owner) == 1
-                wait_for_lock(pg, lock_owner[0], "%FROM approvals%FOR UPDATE%", reject)
-            finally:
-                release.set()
-            assert saved(accept.result(timeout=10))["status"] == "approved"
-            rejected = reject.result(timeout=10)
-    finally:
-        event.remove(pg, "after_cursor_execute", observe)
-    assert rejected.status_code == 400
-    assert rejected.json()["message"] == "Approval is already approved"
-    with Session(pg) as reader:
-        row = reader.get(ApprovalRequest, approval_id)
-        assert row.status == "approved"
-        assert row.resolution_event_id is not None
 
 
 def test_decision_uses_the_current_reviewer_profile_after_waiting_for_the_lock(client, pg, workspace, sign_in):

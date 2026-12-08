@@ -576,3 +576,23 @@ def test_read_approval_returns_the_located_id_in_its_receipt(approvals, monkeypa
 
     monkeypatch.setattr(memory, "get", lookup, raising=False)
     assert operation.read_approval(row.workspace_id, row.id)["id"] == row.id
+
+def test_public_link_decision_keeps_the_original_status_until_artifact_staging_finishes(approvals, monkeypatch):
+    memory, operation = approvals
+    initial = operation.request_approval(memory.workspace_row, ActionApproval(
+        "general", "agent-alpha", "external_send", "Create a public link",
+    ))
+    approval, = memory.records
+    approval.kind = SpecialApprovalKind.PUBLIC_SHARE
+
+    def stage_artifact(workspace, row, actor):
+        assert workspace is memory.workspace_row and row.id == initial["id"]
+        assert memory.committed[row.id] == ("pending", None)
+        memory.update(row, {"resolution_event_id": "message"})
+
+    monkeypatch.setattr(memory, "artifact", stage_artifact, raising=False)
+    accepted = operation.decide_approval(memory.workspace_row, initial["id"], ApprovalCaller("reviewer@test", None, None),
+                                        ApprovalDecision(DecisionKind.APPROVE, None))
+
+    assert accepted.approval["status"] == "approved"
+    assert memory.committed[initial["id"]] == ("approved", "message")
