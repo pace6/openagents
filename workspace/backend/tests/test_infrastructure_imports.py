@@ -203,9 +203,53 @@ def module_file(module):
             return path
 
 
-def imported_modules(module, path):
+class AuditSource:
+    """Share the production source snapshot across the static audits."""
+
+    def __init__(self):
+        self.paths = {}
+        self.trees = {}
+        self.imports = {}
+        self.edges = {}
+
+    def file(self, module):
+        if module not in self.paths:
+            self.paths[module] = module_file(module)
+        return self.paths[module]
+
+    def nodes(self, path):
+        if path not in self.trees:
+            source = path.read_text(encoding="utf-8-sig")
+            self.trees[path] = tuple(ast.walk(ast.parse(source, filename=str(path))))
+        return self.trees[path]
+
+    def imports_from(self, module, path):
+        if (module, path) not in self.imports:
+            self.imports[module, path] = tuple(imported_modules(module, path, self))
+        return self.imports[module, path]
+
+    def edges_from(self, module):
+        if module not in self.edges:
+            edges = []
+            if (path := self.file(module)) is not None:
+                relative = path.relative_to(BACKEND).as_posix()
+                for line, imported in self.imports_from(module, path):
+                    if imported == "app" or imported.startswith("app."):
+                        parts = imported.split(".")
+                        parents = tuple(".".join(parts[:length]) for length in range(1, len(parts) + 1))
+                        edges.append((imported, f"{relative}:{line} -> {imported}", is_forbidden(imported), parents))
+            self.edges[module] = edges
+        return self.edges[module]
+
+
+@pytest.fixture(scope="module")
+def audit_source():
+    return AuditSource()
+
+
+def imported_modules(module, path, source):
     package = module if path.name == "__init__.py" else module.rpartition(".")[0]
-    nodes = tuple(ast.walk(ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))))
+    nodes = source.nodes(path)
     loaders = {
         "__import__": "__import__",
         "builtins.__import__": "__import__",
@@ -233,7 +277,7 @@ def imported_modules(module, path):
             else:
                 loader = None
             if loader:
-                yield from string_imports(node, loader, module, package, path)
+                yield from string_imports(node, loader, module, package, path, source)
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 yield node.lineno, alias.name
@@ -245,11 +289,11 @@ def imported_modules(module, path):
             for alias in node.names:
                 candidate = f"{base}.{alias.name}"
                 if (candidate.startswith("app.") and alias.name != "*"
-                        and (candidate in FORBIDDEN or module_file(candidate) is not None)):
+                        and (candidate in FORBIDDEN or source.file(candidate) is not None)):
                     yield node.lineno, candidate
 
 
-def string_imports(node, loader, module, package, path):
+def string_imports(node, loader, module, package, path, source):
     keywords = {keyword.arg: keyword.value for keyword in node.keywords}
     name = node.args[0] if node.args else keywords.get("name")
     location = f"{path}:{node.lineno}"
@@ -277,14 +321,14 @@ def string_imports(node, loader, module, package, path):
             for item in fromlist.elts:
                 assert isinstance(item, ast.Constant) and isinstance(item.value, str), f"{location}: non-literal import member"
                 candidate = f"{imported}.{item.value}"
-                if is_forbidden(candidate) or module_file(candidate) is not None:
+                if is_forbidden(candidate) or source.file(candidate) is not None:
                     yield node.lineno, candidate
     yield node.lineno, imported
 
 
-def forbidden_paths(root, exceptions, imports=None):
-    if imports is None:
-        imports = {}
+def forbidden_paths(root, exceptions, source=None):
+    if source is None:
+        source = AuditSource()
     pending = deque([(root, None, ())])
     visited = set()
     violations = []
@@ -295,47 +339,38 @@ def forbidden_paths(root, exceptions, imports=None):
         if state in visited or (module == root and first_import is not None):
             continue
         visited.add(state)
-        path = module_file(module)
-        if path is None:
-            continue
-        if module not in imports:
-            imports[module] = list(imported_modules(module, path))
-        for line, imported in imports[module]:
-            if imported != "app" and not imported.startswith("app."):
-                continue
-            edge = f"{path.relative_to(BACKEND).as_posix()}:{line} -> {imported}"
+        for imported, edge, forbidden, parents in source.edges_from(module):
             route = (*via, edge)
             entry = first_import or imported
             dependency = (entry, (module, imported))
-            if is_forbidden(imported):
+            if forbidden:
                 if dependency in exceptions:
                     used_exceptions.add(dependency)
                 else:
                     violations.append(route)
                 continue
-            parts = imported.split(".")
-            for length in range(1, len(parts) + 1):
-                pending.append((".".join(parts[:length]), entry, route))
+            pending.extend((parent, entry, route) for parent in parents)
     return violations, used_exceptions
 
 
-def test_infrastructure_does_not_import_boundary_or_routers():
+def test_infrastructure_does_not_import_boundary_or_routers(audit_source):
     exceptions = {**LEGACY_EDGES, **STANDING_EDGES}
     ordinary = [pair for pair in exceptions if not is_forbidden(pair[1])]
     assert not ordinary, f"Exceptions must end at a forbidden import: {ordinary}"
     assert all(edge in exceptions for _, _, edge in ADAPTER_EDGE_EXCEPTIONS)
-    violations, used = adapter_boundary_imports()
+    violations, used = adapter_boundary_imports(audit_source)
     assert_listed(used, ADAPTER_EDGE_EXCEPTIONS)
     assert not violations, "\n\n".join("\n".join(path) for path in violations)
 
 
-def adapter_boundary_imports():
+def adapter_boundary_imports(source=None):
+    if source is None:
+        source = AuditSource()
     violations = []
     used = set()
-    imports = {}
     for root, _ in sources_in("infrastructure"):
         paths, edges = forbidden_paths(
-            root, {(entry, edge) for allowed_root, entry, edge in ADAPTER_EDGE_EXCEPTIONS if allowed_root == root}, imports,
+            root, {(entry, edge) for allowed_root, entry, edge in ADAPTER_EDGE_EXCEPTIONS if allowed_root == root}, source,
         )
         violations.extend(paths)
         used.update((root, entry, edge) for entry, edge in edges)
@@ -358,12 +393,14 @@ def assert_listed(actual, exceptions):
     assert not (unlisted or stale), f"Unlisted edges: {sorted(unlisted)}\nRemove stale edges: {sorted(stale)}"
 
 
-def direct_boundary_imports():
+def direct_boundary_imports(source=None):
+    if source is None:
+        source = AuditSource()
     boundary_modules = ("app.boundary", "app.routers", "app.main", COMPOSITION)
     return {
         (module, imported)
         for module, path in sources_in()
-        for _, imported in imported_modules(module, path)
+        for _, imported in source.imports_from(module, path)
         if is_forbidden(imported) and (
             imported == COMPOSITION or imported.startswith(COMPOSITION + ".")
             or not any(module == prefix or module.startswith(prefix + ".") for prefix in boundary_modules)
@@ -371,8 +408,8 @@ def direct_boundary_imports():
     }
 
 
-def test_direct_boundary_imports_are_listed():
-    assert_listed(direct_boundary_imports(), {**LEGACY_EDGES, **STANDING_EDGES})
+def test_direct_boundary_imports_are_listed(audit_source):
+    assert_listed(direct_boundary_imports(audit_source), {**LEGACY_EDGES, **STANDING_EDGES})
 
 
 REMOVED_WORKSPACE_PIPELINE = re.compile(
@@ -437,22 +474,22 @@ def test_direct_scan_checks_a_service_callback_with_a_local_boundary_import(tmp_
         assert_listed(direct_boundary_imports(), {})
 
 
-def test_legacy_adapter_imports_are_listed():
+def test_legacy_adapter_imports_are_listed(audit_source):
     edges = {
         (module, imported)
         for package in ("routers", "boundary", "services", "mods", "main")
         for module, path in sources_in(package)
-        for _, imported in imported_modules(module, path)
+        for _, imported in audit_source.imports_from(module, path)
         if imported == "app.infrastructure" or imported.startswith("app.infrastructure.")
     }
     assert_listed(edges, LEGACY_ADAPTER_IMPORTS)
 
 
-def test_temporary_import_inventory_has_no_stale_entries():
+def test_temporary_import_inventory_has_no_stale_entries(audit_source):
     for source, module, name in TEMPORARY_IMPORTS:
-        path = module_file(source)
+        path = audit_source.file(source)
         assert path is not None, f"Remove stale temporary import: {source}"
-        imports = ast.walk(ast.parse(path.read_text(encoding="utf-8-sig")))
+        imports = audit_source.nodes(path)
         assert any(isinstance(node, ast.ImportFrom) and node.module == module and node.level == 0
                    and any(alias.name == name for alias in node.names) for node in imports), (
             f"Remove stale temporary import: {source} -> {module}.{name}"
@@ -602,8 +639,7 @@ def startup_bridges(modules):
                 roots[id(value)].append((module_name, name, receiver_root))
                 pending.append(value)
 
-    # Build the graph once. Walk backwards from each Boundary callable so
-    # aliases and cycles don't hide a path or repeat the forward traversal.
+    # Build the reverse graph once, stopping at Boundary callables.
     parents = defaultdict(set)
     objects = {}
     targets = []
@@ -620,20 +656,43 @@ def startup_bridges(modules):
             parents[id(child)].add(key)
             pending.append(child)
 
-    bridges = set()
+    # Propagate Boundary targets together. A path through a receiver counts
+    # for any root, while a path without one counts only for receiver roots.
+    receivers = {key for key, value in objects.items() if _receiver_node(value)}
+    reached = {}
+    queued = {}
+    todo = deque()
+
+    def propagate(key, through_receiver, targets_mask):
+        step = key, through_receiver or key in receivers
+        known = reached.get(step, 0)
+        added = targets_mask & ~known
+        if added:
+            reached[step] = known | added
+            if step not in queued:
+                todo.append(step)
+            queued[step] = queued.get(step, 0) | added
+
+    target_labels = list(dict.fromkeys(target for _, target in targets))
+    target_bits = {label: 1 << index for index, label in enumerate(target_labels)}
     for key, target in targets:
-        todo = [(key, False)]
-        reached = set()
-        while todo:
-            current, through_receiver = todo.pop()
-            through_receiver = through_receiver or _receiver_node(objects[current])
-            step = (current, through_receiver)
-            if step in reached:
-                continue
-            reached.add(step)
-            bridges.update((module, name, target) for module, name, receiver_root in roots.get(current, ())
-                           if receiver_root or through_receiver)
-            todo.extend((parent, through_receiver) for parent in parents.get(current, ()))
+        propagate(key, False, target_bits[target])
+    while todo:
+        step = todo.popleft()
+        current, through_receiver = step
+        added = queued.pop(step)
+        for parent in parents.get(current, ()):
+            propagate(parent, through_receiver, added)
+
+    bridges = set()
+    for key, aliases in roots.items():
+        via_receiver = reached.get((key, True), 0)
+        for module, name, receiver_root in aliases:
+            mask = via_receiver | reached.get((key, False), 0) if receiver_root else via_receiver
+            while mask:
+                lowest = mask & -mask
+                bridges.add((module, name, target_labels[lowest.bit_length() - 1]))
+                mask ^= lowest
     return bridges
 
 
@@ -892,12 +951,12 @@ def test_startup_audit_detects_a_boundary_callback_stored_on_an_object():
     }
 
 
-def test_message_staging_bridge_owners_match_its_legacy_callers():
+def test_message_staging_bridge_owners_match_its_legacy_callers(audit_source):
     callers = set()
     for module, path in (*sources_in("services"), ("app.main", BACKEND / "app" / "main.py")):
         if module == "app.services.message_staging":
             continue
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))):
+        for node in audit_source.nodes(path):
             if (isinstance(node, ast.ImportFrom) and node.module == "app.services.message_staging"
                     and any(name.name in {"stage_message", "try_stage_message", "try_stage_message_blocking"}
                             for name in node.names)):

@@ -51,11 +51,31 @@ def test_postgres_teardown_delivers_a_queued_push_before_clearing_its_row(db, mo
     assert pending_push.sent == []
 
 
-def test_finished_worker_failure_is_reported_and_the_next_case_sees_no_row(pytester, monkeypatch):
-    """Run a failing teardown and the next case in a single isolated schema."""
+@pytest.fixture
+def child_pytester(pytester, monkeypatch):
+    """Start a child with the Workspace fixtures and without third-party plugins."""
     backend = str(Path(__file__).resolve().parents[1])
     monkeypatch.setenv("PYTHONPATH", backend, prepend=os.pathsep)
-    pytester.makepyfile("""
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    pytester.makeconftest("""
+        import pytest
+        from fastapi import FastAPI
+
+        from app import models
+        from tests.conftest import bind_inactive_database
+
+        @pytest.fixture(scope="session")
+        def integration_app():
+            # These children use real fixture bindings and executors without serving HTTP.
+            bind_inactive_database()
+            return FastAPI()
+    """)
+    return pytester
+
+
+def test_finished_worker_failure_is_reported_and_the_next_case_sees_no_row(child_pytester):
+    """Run a failing teardown and the next case in a single isolated schema."""
+    child_pytester.makepyfile("""
         from sqlalchemy import select
 
         from app.database import SessionLocal
@@ -74,7 +94,8 @@ def test_finished_worker_failure_is_reported_and_the_next_case_sees_no_row(pytes
         def test_next_fixture_has_no_row(db):
             assert db.scalars(select(Workspace)).all() == []
     """)
-    result = pytester.runpytest_subprocess("-p", "tests.conftest", "--tb=short", "-q", timeout=35)
+    result = child_pytester.runpytest_subprocess("-p", "tests.conftest", "-p", "no:cacheprovider",
+                                               "--tb=short", "-q", timeout=35)
     result.assert_outcomes(passed=2, errors=1)
     result.stdout.fnmatch_lines([
         "*ERROR at teardown of test_worker_fails_after_commit*",
@@ -83,14 +104,11 @@ def test_finished_worker_failure_is_reported_and_the_next_case_sees_no_row(pytes
 
 
 @pytest.mark.parametrize("entry", ["postgres", "root"])
-def test_drain_timeout_exits_with_the_live_workers_bindings_intact(pytester, monkeypatch, pg, entry):
+def test_drain_timeout_exits_with_the_live_workers_bindings_intact(child_pytester, pg, entry):
     """The failing child run leaves SQL cleanup and binding restoration alone."""
-    backend = str(Path(__file__).resolve().parents[1])
-    monkeypatch.setenv("PYTHONPATH", backend, prepend=os.pathsep)
-    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
-    child_schema = pytester.path / "child-schema"
+    child_schema = child_pytester.path / "child-schema"
     imports = "from tests.postgres_helpers import worker_pg as pg" if entry == "postgres" else ""
-    pytester.makepyfile(f'''{imports}
+    child_pytester.makepyfile(f'''{imports}
 import atexit
 from concurrent.futures import wait
 from pathlib import Path
@@ -146,7 +164,8 @@ def test_a_later_case_is_never_started():
     print("LATER CASE STARTED")
 ''')
     try:
-        result = pytester.runpytest_subprocess("-p", "tests.conftest", "--tb=short", "-qs", timeout=35)
+        result = child_pytester.runpytest_subprocess("-p", "tests.conftest", "-p", "no:cacheprovider",
+                                                   "--tb=short", "-qs", timeout=35)
         output = result.stdout.str() + result.stderr.str()
         assert result.ret == 1, output
         assert "Exit: Workspace background work exceeded 15 seconds: notification push (test_live_worker.<locals>.live_push)" in output

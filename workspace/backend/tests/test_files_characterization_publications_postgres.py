@@ -119,18 +119,28 @@ def a_held_then_b(monkeypatch, store, pg, first, second, method="save"):
     monkeypatch.setattr(storage, "_store", held)
     lockers = RowLockers()
     event.listen(Engine, "before_cursor_execute", lockers)
+    threads = []
     try:
         a_thread, a = _sent(first)
+        threads.append(a_thread)
         assert held.entered.wait(10), f"A never reached its {method}"
         b_thread, b = _sent(second)
-        b_blocked = _seen_within(10, lambda: len(lockers.pids) == 2
-                                 and _blocked_by(pg, lockers.pids[1], lockers.pids[0]))
-        b_done = _seen_within(0 if b_blocked else 10, lambda: not b_thread.is_alive())
+        threads.append(b_thread)
+        b_blocked = b_done = False
+
+        def observed_b():
+            nonlocal b_blocked, b_done
+            b_done = not b_thread.is_alive()
+            if not b_done and len(lockers.pids) == 2:
+                b_blocked = _blocked_by(pg, lockers.pids[1], lockers.pids[0])
+            return b_done or b_blocked
+
+        _seen_within(10, observed_b)
         assert held.entered.is_set() and not held.release.is_set()
-        held.release.set()
-        a_thread.join(30)
-        b_thread.join(30)
     finally:
+        held.release.set()
+        for thread in threads:
+            thread.join(30)
         event.remove(Engine, "before_cursor_execute", lockers)
     assert not a_thread.is_alive() and not b_thread.is_alive()
     return a["response"], b["response"], b_blocked, b_done, held

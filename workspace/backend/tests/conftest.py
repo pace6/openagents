@@ -29,8 +29,7 @@ _inactive_database = None
 background_stopping = False
 
 
-@pytest.fixture(scope="session")
-def integration_app():
+def bind_inactive_database():
     from app import database
 
     # Use the SQLite shims installed by the dev server for the test engine.
@@ -39,6 +38,11 @@ def integration_app():
     database.install_sqlite_compat()
     database.engine = _inactive_database
     database.SessionLocal.configure(bind=_inactive_database)
+
+
+@pytest.fixture(scope="session")
+def integration_app():
+    bind_inactive_database()
 
     from app.main import app
 
