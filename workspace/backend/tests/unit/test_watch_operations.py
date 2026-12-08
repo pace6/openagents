@@ -41,11 +41,11 @@ def add(ports, identifier, *, watcher="watcher", origin="origin", kind="thread",
 @pytest.mark.parametrize(("caller", "fields", "status", "message"), [
     (WatchCaller(None), {"source": "bad"}, 404, "Network not found"),
     (WatchCaller("ws"), {"source": "bad"}, 401, "Invalid credentials"),
-    (WatchCaller("ws", True), {"source": "bad", "channel": ""}, 400, "source must be an agent address"),
-    (WatchCaller("ws", True), {"source": "bad", "channel": "missing"}, 400, "source must be an agent address"),
+    (WatchCaller("ws", True), {"source": "bad", "channel": ""}, 400, "source must be an agent address (openagents:<name>)"),
+    (WatchCaller("ws", True), {"source": "bad", "channel": "missing"}, 400, "source must be an agent address (openagents:<name>)"),
     (WatchCaller("ws", True), {"channel": ""}, 400, "channel (origin thread) is required"),
     (WatchCaller("ws", True), {"channel": "missing", "subject": "missing"}, 403, "No access to the thread the watch reports to"),
-    (WatchCaller("ws", True), {"subject": "origin"}, 400, "You already see your own thread"),
+    (WatchCaller("ws", True), {"subject": "origin"}, 400, "You already see your own thread — watch a different one"),
     (WatchCaller("ws", True), {"subject": "missing"}, 404, "Thread not found: missing"),
     (WatchCaller("ws", True), {"subject_kind": "agent", "subject": "watcher"}, 400, "An agent cannot watch itself"),
     (WatchCaller("ws", True), {"subject_kind": "agent", "subject": "missing"}, 404, "Agent not found in this workspace: missing"),
@@ -54,7 +54,7 @@ def test_monitor_refuses_in_order_without_writing(watch, caller, fields, status,
     operations, ports = watch
     with pytest.raises(WatchRejected) as err:
         operations.monitor(caller, monitor_request(**fields))
-    assert (err.value.status, str(err.value).startswith(message)) == (status, True)
+    assert (err.value.status, str(err.value)) == (status, message)
     assert ports.steps == []
 
 
@@ -75,7 +75,7 @@ def test_monitor_clamps_rearms_overdue_and_checks_active_cap(watch):
         add(ports, str(n), origin=f"room-{n}")
     with pytest.raises(WatchRejected, match=r"Too many active watches \(20\); stop one first") as refusal:
         operations.monitor(caller, monitor_request(channel="over-limit"))
-    assert refusal.value.status == 400
+    assert (refusal.value.status, str(refusal.value)) == (400, "Too many active watches (20); stop one first")
     started = datetime.now(timezone.utc)
     result, refreshed = operations.monitor(caller, monitor_request(note=" ", minutes=1700, max_fires=0))
     finished = datetime.now(timezone.utc)
@@ -101,7 +101,7 @@ def test_single_active_watch_cap_blocks_a_different_subject_kind(watch, monkeypa
     assert not refreshed
     with pytest.raises(WatchRejected, match=r"Too many active watches \(1\)") as refusal:
         operations.monitor(caller, monitor_request(subject_kind="agent", subject="agent-alpha"))
-    assert refusal.value.status == 400
+    assert (refusal.value.status, str(refusal.value)) == (400, "Too many active watches (1); stop one first")
     assert ports.persisted == {row.id: row}
 
 
@@ -293,7 +293,7 @@ def test_watch_describes_a_task_waiting_for_input(watch):
     operations.wake_watchers("ws", reply(target="channel/task:abc", content="Which region?"))
     wake, = ports.messages
     assert wake.watch["kind"] == 'reply; task "Ship it" is now in need input'
-    assert "Ship it" in wake.content and "Which region?" in wake.content
+    assert all(text in wake.content for text in ("Ship it", "need input", "Which region?"))
     assert wake.watch["ids"] == [row.id]
 
 
