@@ -1,152 +1,13 @@
-from copy import copy
-from dataclasses import asdict
-from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
+from datetime import timedelta
 
 import pytest
 
 from app.business.access import WorkspaceCredentials
 from app.business.notifications import (
     InboxPage, NotificationDraft, NotificationOperations, NotificationQuery, NotificationRefused, NotificationStager,
-    NotificationViewer, SIGNAL_KINDS,
+    NotificationViewer,
 )
-
-
-CUTOFF = datetime(2026, 12, 1, tzinfo=timezone.utc)
-PERSON = "reviewer@test"
-VIEWER = NotificationViewer(True, PERSON)
-CREDENTIALS = WorkspaceCredentials("workspace-token", None)
-
-
-class MemoryInbox:
-    def __init__(self):
-        self.rows = {}
-        self.workspaces = {"workspace": SimpleNamespace(id="workspace")}
-        self.calls = []
-        self.hidden = {"private"}
-        self.approval_statuses = {}
-        self.before_write = None
-        self.wrote = False
-        self.fail_write = False
-        self.effects = []
-        self.pending_effects = []
-
-    def add(self, id, *, workspace_id="workspace", recipient_email=PERSON, kind=None, channel_name="visible",
-            status="active", is_read=False, created_at=CUTOFF, action_ref=None):
-        self.rows[id] = SimpleNamespace(
-            id=id, workspace_id=workspace_id, recipient_email=recipient_email, kind=kind,
-            channel_name=channel_name, status=status, is_read=is_read, created_at=created_at,
-            read_at=None, action_ref=action_ref,
-        )
-        return self.rows[id]
-
-    def open(self):
-        assert self.before_write is None
-        self.before_write = {id: copy(row) for id, row in self.rows.items()}
-        self.calls.append("open")
-
-    def write(self):
-        assert self.before_write is not None
-        self.wrote = True
-
-    def commit(self):
-        assert self.wrote
-        self.wrote = False
-        self.before_write = None
-        self.calls.append("commit")
-        callbacks, self.pending_effects = self.pending_effects, []
-        for callback in callbacks:
-            callback()
-
-    def rollback(self):
-        self.rows = self.before_write
-        self.before_write = None
-        self.wrote = False
-        self.pending_effects.clear()
-        self.calls.append("rollback")
-
-    def hidden_rooms(self, workspace, viewer):
-        return frozenset(self.hidden)
-
-    def _visible(self, workspace, audience):
-        for row in self.rows.values():
-            if row.workspace_id != workspace or row.channel_name in audience.hidden_rooms:
-                continue
-            if audience.recipient is not None and row.recipient_email not in (None, audience.recipient):
-                continue
-            if audience.signal_recipient is not None:
-                if row.recipient_email != audience.signal_recipient:
-                    continue
-                if row.kind in SIGNAL_KINDS and row.created_at < audience.signal_cutoff:
-                    continue
-            if audience.kinds and row.kind not in audience.kinds:
-                continue
-            if not audience.kinds and row.kind in SIGNAL_KINDS:
-                continue
-            yield row
-
-    def page(self, workspace, query, audience):
-        rows = [row for row in self._visible(workspace, audience)
-                if (not query.status or row.status == query.status)
-                and (query.is_read is None or row.is_read == query.is_read)]
-        rows.sort(key=lambda row: row.created_at, reverse=True)
-        return rows[query.offset:query.offset + query.limit]
-
-    def unread_count(self, workspace, audience):
-        return sum(row.status == "active" and not row.is_read for row in self._visible(workspace, audience))
-
-    def statuses(self, workspace, ids):
-        return {id: self.approval_statuses[id] for id in ids if id in self.approval_statuses}
-
-    def locate(self, notification_id):
-        self.calls.append(("locate", notification_id))
-        row = self.rows.get(notification_id)
-        return row, self.workspaces.get(row.workspace_id) if row else None
-
-    def allowed(self, workspace, caller, *, minimum_role=None):
-        self.calls.append(("authorization", workspace.id, caller))
-        return caller == CREDENTIALS
-
-    def insert(self, draft):
-        assert self.before_write is not None
-        self.calls.append("insert")
-        if self.fail_write:
-            raise RuntimeError("Notification insert failed")
-        row = SimpleNamespace(id="notified", **asdict(draft))
-        self.rows[row.id] = row
-        return row
-
-    def schedule(self, push, after_commit):
-        assert self.before_write is not None
-        self.calls.append("register push")
-
-        def dispatch():
-            assert self.before_write is None
-            assert push.id in self.rows
-            self.effects.append(push)
-            self.calls.append("push")
-
-        (after_commit or self.pending_effects.append)(dispatch)
-
-    def mark_all_read(self, workspace, when):
-        rows = [row for row in self.rows.values() if row.workspace_id == workspace and row.status == "active"
-                and not row.is_read and row.kind not in SIGNAL_KINDS]
-        for row in rows:
-            self.mark_read(row, when)
-        return len(rows)
-
-    def mark_channel_read(self, workspace, recipient, channel, when):
-        rows = [row for row in self.rows.values() if (row.workspace_id, row.recipient_email, row.channel_name)
-                == (workspace, recipient, channel) and row.kind in SIGNAL_KINDS and not row.is_read]
-        for row in rows:
-            self.mark_read(row, when)
-        return len(rows)
-
-    def mark_read(self, row, when):
-        row.is_read, row.read_at = True, when
-
-    def dismiss(self, row):
-        row.status = "dismissed"
+from tests.fakes.notifications import CREDENTIALS, CUTOFF, PERSON, VIEWER, MemoryInbox
 
 
 @pytest.fixture
@@ -170,7 +31,7 @@ def test_personal_signals_and_approvals_share_audience_but_only_signals_have_the
     memory.add("read mention", kind="mention", is_read=True, created_at=recent)
     memory.add("dismissed approval", kind="approval", status="dismissed")
     memory.add("other workspace approval", workspace_id="other", kind="approval")
-    memory.approval_statuses["pending"] = "pending"
+    memory.approval_statuses[("workspace", "pending")] = "pending"
 
     page = operations.list_notifications("workspace", VIEWER, NotificationQuery("active", False, 1, 1, ("mention", "approval")))
 
@@ -271,3 +132,26 @@ def test_notification_refuses_invalid_priority_and_rolls_back_a_failed_insert(in
         operations.notify("workspace", NotificationDraft("system", "title", "message"))
     assert memory.calls == ["open", "insert", "rollback"]
     assert not memory.rows and not memory.effects
+
+
+@pytest.mark.parametrize(("priority", "reason", "expected"), [
+    ("normal", None, "task_completed"),
+    ("high", None, "task_completed"),
+    ("high", "approval", "approval"),
+])
+def test_notification_reason_defaults_without_inferring_it_from_priority(inbox, priority, reason, expected):
+    memory, operations = inbox
+    row = operations.notify("workspace", NotificationDraft("system:job", "Result", "Ready", priority, reason=reason))
+
+    assert memory.rows[row.id] is row
+    push, = memory.effects
+    assert (push.id, push.priority, push.reason) == (row.id, priority, expected)
+
+
+def test_quiet_notification_still_inserts_without_registering_delivery(inbox):
+    memory, operations = inbox
+    row = operations.notify("workspace", NotificationDraft("system:job", "Quiet", "Ready", push=False))
+
+    assert memory.rows[row.id] is row
+    assert memory.calls == ["open", "insert", "commit"]
+    assert memory.effects == []

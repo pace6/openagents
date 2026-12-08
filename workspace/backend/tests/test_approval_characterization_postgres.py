@@ -1016,25 +1016,22 @@ def test_approval_push_uses_committed_row_and_carries_its_action_link(
     assert saved(client.get("/v1/account/badge", headers=reviewer)) == {"count": 0}
 
 
-@pytest.mark.parametrize("producer", ["guest-share", "ordinary-high"])
-def test_guest_and_ordinary_notification_pushes_keep_their_own_links(
-    client, db, pg, workspace, sign_in, monkeypatch, drain_workspace_executors, producer,
+def test_guest_share_notification_push_keeps_its_own_link(
+    client, db, pg, workspace, sign_in, monkeypatch, drain_workspace_executors,
 ):
+    """Smoke: NotificationWrites.insert, NotificationDelivery.schedule and Notifications.locate for Sharing."""
     from app.services import push
 
     owner = sign_in(workspace, "notice-owner")
-    room_name = workspace["channel"]["name"]
-    target_workspace = workspace["id"]
-    if producer == "guest-share":
-        jam = published_share(client, headers=owner)
-        target_workspace = jam["workspaceId"]
-        room_name = jam["channel"]["name"]
-        saved(client.post("/v1/join", json={
-            "agent_name": "pr-reviewer", "token": jam["token"], "network": target_workspace,
-            "agent_type": "claude", "capabilities": ["guest_turns"],
-        }))
-        saved(client.patch(f"/v1/guest-links/{jam['link']['id']}?network={target_workspace}",
-                           json={"approval_mode": "owner"}, headers=machine(jam)))
+    jam = published_share(client, headers=owner)
+    target_workspace = jam["workspaceId"]
+    room_name = jam["channel"]["name"]
+    saved(client.post("/v1/join", json={
+        "agent_name": "pr-reviewer", "token": jam["token"], "network": target_workspace,
+        "agent_type": "claude", "capabilities": ["guest_turns"],
+    }))
+    saved(client.patch(f"/v1/guest-links/{jam['link']['id']}?network={target_workspace}",
+                       json={"approval_mode": "owner"}, headers=machine(jam)))
     db.add_all([
         DeviceToken(workspace_id=target_workspace, user_email=email, device_type="android", fcm_token=token)
         for email, token in (("notice-owner@issue.test", "owner-device"), ("other@issue.test", "other-device"))
@@ -1047,35 +1044,24 @@ def test_guest_and_ordinary_notification_pushes_keep_their_own_links(
         return len(tokens), []
 
     monkeypatch.setattr(push, "send_push", transport)
-    if producer == "guest-share":
-        token = share_token(jam)
-        guest = join_share_guest(client, token)
-        held = saved(client.post(f"/v1/guest-links/public/{token}/messages",
-                                 headers={"X-Guest-Session": guest["session"]},
-                                 json={"content": "@pr-reviewer Review the report"}))
-        assert held["metadata"]["share_request"]["status"] == "pending"
-        with Session(pg) as reader:
-            notice_id = reader.scalar(select(NotificationRecord.id).where(
-                NotificationRecord.workspace_id == target_workspace, NotificationRecord.kind == "share_request",
-            ))
-        reason, source, devices = "share_request", "system:share", {"owner-device"}
-        detail_headers = machine(jam)
-    else:
-        ordinary = saved(client.post("/v1/notifications", headers=machine(workspace), json={
-            "network": target_workspace, "source": "openagents:agent-alpha", "channel": room_name,
-            "title": "Urgent status", "message": "Read the report", "priority": "high", "link_url": "/reports/current",
-        }))
-        notice_id = ordinary["id"]
-        reason, source, devices = "task_completed", "openagents:agent-alpha", {"owner-device", "other-device"}
-        detail_headers = owner
+    token = share_token(jam)
+    guest = join_share_guest(client, token)
+    held = saved(client.post(f"/v1/guest-links/public/{token}/messages",
+                             headers={"X-Guest-Session": guest["session"]},
+                             json={"content": "@pr-reviewer Review the report"}))
+    assert held["metadata"]["share_request"]["status"] == "pending"
+    with Session(pg) as reader:
+        notice_id = reader.scalar(select(NotificationRecord.id).where(
+            NotificationRecord.workspace_id == target_workspace, NotificationRecord.kind == "share_request",
+        ))
     drain_workspace_executors()
-    assert sent == [(devices, {
-        "reason": reason, "channel": room_name, "notification_id": notice_id, "workspace_id": target_workspace,
-        "action_ref": "", "event_id": "", "event_type": "workspace.notification", "source": source,
+    assert sent == [({"owner-device"}, {
+        "reason": "share_request", "channel": room_name, "notification_id": notice_id, "workspace_id": target_workspace,
+        "action_ref": "", "event_id": "", "event_type": "workspace.notification", "source": "system:share",
     })]
-    detail = saved(client.get(f"/v1/notifications/{notice_id}", headers=detail_headers))
+    detail = saved(client.get(f"/v1/notifications/{notice_id}", headers=machine(jam)))
     assert detail["id"] == notice_id and detail["action_ref"] is None
-    assert detail["link_url"] == ("/reports/current" if producer == "ordinary-high" else None)
+    assert detail["link_url"] is None
 
 
 def test_knowledge_link_approval_and_delete_keep_the_parent_commit(
