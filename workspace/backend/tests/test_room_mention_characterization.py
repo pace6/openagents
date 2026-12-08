@@ -129,15 +129,17 @@ def test_passive_room_bot_does_not_wake_a_bot_mentioned_after_text(client, works
     assert message["metadata"]["target_agents"] == ["__no_response__"]
 
 
-@pytest.mark.parametrize(("content", "wakes_reviewer"), [
-    ("Please ask @pr-reviewer to review with @bots", True),
-    ("Please ask @bots to review", False),
+@pytest.mark.parametrize(("content", "reviewer_accepts_guests", "wakes_reviewer"), [
+    pytest.param("Please ask @pr-reviewer to review with @bots", True, True, id="named-bot"),
+    pytest.param("Please ask @bots to review", True, False, id="no-group-expansion"),
+    pytest.param("Please ask @pr-reviewer to review", False, False, id="denied-named-bot"),
 ])
-def test_guest_later_mention_wakes_the_named_bot_without_group_expansion(client, db, content, wakes_reviewer):
+def test_guest_later_mention_wakes_only_an_allowed_named_bot(client, db, content, reviewer_accepts_guests, wakes_reviewer):
     share = published_share(client)
     room = db.query(Channel).filter_by(workspace_id=share["workspaceId"], name=share["channel"]["name"]).one()
     room.response_mode = "passive"
-    db.get(WorkspaceMember, (share["workspaceId"], "pr-reviewer")).capabilities = [GUEST_CAPABILITY]
+    if reviewer_accepts_guests:
+        db.get(WorkspaceMember, (share["workspaceId"], "pr-reviewer")).capabilities = [GUEST_CAPABILITY]
     db.add(WorkspaceMember(workspace_id=share["workspaceId"], agent_name="proofreader",
                            status="online", capabilities=[GUEST_CAPABILITY]))
     db.add(ChannelMember(channel_id=room.id, agent_name="proofreader"))
@@ -151,6 +153,8 @@ def test_guest_later_mention_wakes_the_named_bot_without_group_expansion(client,
     ))
 
     stored = db.get(EventRecord, message["id"])
+    if not reviewer_accepts_guests:
+        assert "pr-reviewer" in stored.metadata_["blocked_agents"]
     assert stored.metadata_["target_agents"] == (["pr-reviewer"] if wakes_reviewer else ["__no_response__"])
     for name, addressed in (("pr-reviewer", wakes_reviewer), ("proofreader", False)):
         polled = saved(client.get("/v1/events", params={

@@ -241,7 +241,7 @@ def test_unaddressed_message_with_no_eligible_room_bot(client, workspace, thread
     ("human:alice", "chat", "@agent-alpha please review", True, ["agent-alpha"]),
     ("human:alice", "chat", "Please ask @agent-alpha", True, ["agent-alpha"]),
     ("openagents:agent-alpha", "chat", "Later I mentioned @agent-beta", ["agent-beta"], ["__no_response__"]),
-    ("human:alice", "status", "Request status", ["agent-alpha"], None),
+    ("human:alice", "status", "Request status", ["agent-alpha"], ["__no_response__"]),
 ], ids=["person-list", "person-boolean", "non-leading-person-boolean", "bot-chat", "non-chat"])
 def test_unchecked_denial_metadata_remains_on_the_wire(client, workspace, thread, db, source, kind, content,
                                                        denial, targets):

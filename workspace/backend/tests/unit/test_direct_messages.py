@@ -368,6 +368,7 @@ def test_client_controlled_private_metadata_is_stripped(ports):
 @pytest.mark.parametrize("source, kind, extra, guest_agent, guest_person, targets", [
     ("openagents:sender", "chat", {}, True, False, ["__no_response__"]),
     ("human:alice@example.test", "chat", {"share_hold": True}, False, True, ["__no_response__"]),
+    ("human:alice@example.test", "todos", {}, False, False, ["__no_response__"]),
     ("openagents:sender", "error", {}, False, False, ["__no_response__"]),
     ("openagents:sender", "chat", {"status_kind": "failed"}, False, False, ["__no_response__"]),
     *[("openagents:sender", kind, {}, False, False, None)

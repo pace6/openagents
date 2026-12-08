@@ -548,7 +548,7 @@ def test_distinct_reviewers_wait_for_the_committed_partial_vote(
     finally:
         event.remove(pg, "after_cursor_execute", observe)
 
-    assert partial == [("pending", [first_email], None, "approval", None)]
+    assert partial == [("pending", [first_email], None, "approval", ["__no_response__"])]
     with Session(pg) as reader:
         row = reader.get(ApprovalRequest, approval_id)
         assert row.status == expected_status and row.resolved_by == second_email

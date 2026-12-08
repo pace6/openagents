@@ -48,6 +48,10 @@ def _seed(client, db, workspace):
 
 def test_fork_copies_settings_agents_and_history(client, db, workspace, people):
     question = _seed(client, db, workspace)
+    original = db.get(EventRecord, question)
+    original.metadata_ = {key: value for key, value in original.metadata_.items() if key != "target_agents"}
+    db.commit()
+
     resp = _fork(client, workspace, "src", "mia")
     assert resp.status_code == 200, resp.text
     data = resp.json()["data"]
@@ -66,6 +70,7 @@ def test_fork_copies_settings_agents_and_history(client, db, workspace, people):
     assert copied[1].metadata_["reply_to"]["message_id"] == copied[0].id
     assert copied[1].metadata_["in_reply_to"] == copied[0].id
     assert copied[0].metadata_["forked_from_event_id"] == question
+    assert copied[0].metadata_["target_agents"] == ["__no_response__"]
 
     fork = db.execute(select(Channel).where(Channel.name == data["name"])).scalar_one()
     answer = next(m for m in source_messages if m.payload["content"] == "Here is the plan")

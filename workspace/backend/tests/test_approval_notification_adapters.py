@@ -5,12 +5,12 @@ from datetime import timedelta
 import pytest
 from sqlalchemy.orm import Session
 
-from app.business.approvals import ApprovalQuery
+from app.business.approvals import ApprovalMessage, ApprovalQuery
 from app.business.notifications import NotificationAudience, NotificationInsert, NotificationQuery
-from app.infrastructure.postgres.approvals import PostgresApprovals
-from app.infrastructure.postgres.conversations import open_read_scope
+from app.infrastructure.postgres.approvals import PostgresApprovalMessages, PostgresApprovals
+from app.infrastructure.postgres.conversations import PostgresMessages, PostgresUnitOfWork, open_read_scope
 from app.infrastructure.postgres.notifications import PostgresNotifications
-from app.models import ApprovalRequest, NotificationRecord, Workspace
+from app.models import ApprovalRequest, EventRecord, NotificationRecord, Workspace
 from tests.fakes.notifications import CUTOFF
 
 
@@ -43,6 +43,26 @@ def _notice(workspace, id, **changes):
         "status": "active", "is_read": False, "created_at": CUTOFF,
     }
     return NotificationRecord(**(attrs | changes))
+
+
+def test_approval_messages_prepare_persists_partial_vote_without_recipients(db, spaces):
+    """ApprovalMessages.prepare marks a partial vote notice as needing no response."""
+    workspace = db.get(Workspace, spaces[0])
+    approvals = PostgresApprovalMessages(rooms=None, open_room_scope=None, schedule=None)
+    draft = ApprovalMessage(f"human:{READER}", "engineering", {
+        "message_type": "approval", "content": "Approval recorded. Waiting for the remaining reviewers.",
+    }, "partial-approval")
+    notice = approvals.prepare(workspace, draft)
+    work = PostgresUnitOfWork(None)
+
+    with open_read_scope(db, workspace.id):
+        PostgresMessages(work).append_notice(notice)
+        work.commit()
+
+    with Session(db.get_bind()) as reader:
+        assert reader.get(EventRecord, notice.id).metadata_ == {
+            "approval_id": "partial-approval", "target_agents": ["__no_response__"],
+        }
 
 
 def test_approval_page_filters_committed_rows_then_applies_order_and_limit(db, spaces):

@@ -176,6 +176,7 @@ class DirectMessages:
         kind = payload.get("message_type", "chat")
         source, target = message.source, message.target
         agent = source.startswith("openagents:")
+        person = source.startswith("human:")
 
         if hosted_sender and target.startswith("openagents:"):
             metadata["target_agents"] = [NO_RESPONSE]
@@ -186,6 +187,8 @@ class DirectMessages:
             metadata["target_agents"] = [NO_RESPONSE]
             return message
         if kind in ("thinking", "status", "todos", "approval", "artifact"):
+            if person and not metadata.get("target_agents"):
+                metadata["target_agents"] = [NO_RESPONSE]
             return message
         if metadata.get("share_hold") and self.context.guest_person(source):
             metadata["target_agents"] = [NO_RESPONSE]
@@ -194,7 +197,7 @@ class DirectMessages:
             metadata["target_agents"] = [NO_RESPONSE]
             return message
 
-        if source.startswith("human:"):
+        if person:
             name = self.context.display_name(message)
             if name and isinstance(message.payload, dict):
                 message = replace(message, payload={**message.payload, "sender_display_name": name})

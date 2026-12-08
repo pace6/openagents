@@ -14,6 +14,7 @@ from app.business.approval_cards import STATUS_PENDING, serialize
 from app.business.approval_policy import RISKS, normalize_email
 from app.business.approvals import HeldApprovalKind, PublicArtifactApproval, SpecialApprovalKind
 from app.business.conversations import ApprovedTarget, Message
+from app.business.direct_messages import NO_RESPONSE
 from app.business.room_messages import RoomAddress, RoomMessageStaging, RoomPostMessage
 from app.infrastructure.postgres.access import PostgresSharedEventAccess
 from app.infrastructure.postgres.conversations import _scope_state
@@ -267,6 +268,8 @@ class PostgresApprovalMessages:
         metadata = {"approval_id": draft.approval_id}
         if draft.targets:
             metadata["target_agents"] = list(draft.targets)
+        else:
+            metadata["target_agents"] = [NO_RESPONSE]
         address = RoomAddress(f"channel/{draft.room}")
         event = Event(type="workspace.message.posted", source=draft.source, target=address,
                       payload=draft.payload, metadata=metadata)

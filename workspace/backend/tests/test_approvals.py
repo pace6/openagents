@@ -155,7 +155,7 @@ class TestCreate:
         assert "Approval requested" in evt.payload["content"]
         assert a["request_event_id"] == evt.id
         # Addressed to people: routing must not have targeted any agent.
-        assert not (evt.metadata_ or {}).get("target_agents")
+        assert evt.metadata_["target_agents"] == ["__no_response__"]
 
         # Filed in the inbox, high priority.
         notes = db.execute(select(NotificationRecord).where(
@@ -657,7 +657,8 @@ class TestSpecificMemberPolicy:
             assert response.json()['data']['resolution_event_id'] is None
         assert client.post(f"/v1/approvals/{a['id']}/approve", headers=_bearer('mia'), json={'network': workspace['id']}).status_code == 403
         partial = [e for e in _channel_events(db, workspace) if e.source.startswith('human:')]
-        assert all(e.payload['message_type'] == 'approval' and not (e.metadata_ or {}).get('target_agents') for e in partial)
+        assert all(e.payload['message_type'] == 'approval'
+                   and e.metadata_['target_agents'] == ['__no_response__'] for e in partial)
         response = client.post(f"/v1/approvals/{a['id']}/approve", headers=_bearer('olivia'), json={'network': workspace['id']})
         assert response.json()['data']['status'] == 'approved'
         assert set(response.json()['data']['policy_requirements']['approved_by']) == {'mia@acme.test', 'adam@acme.test', 'olivia@acme.test'}

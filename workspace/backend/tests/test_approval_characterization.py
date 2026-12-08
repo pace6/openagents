@@ -593,7 +593,7 @@ def test_hosted_decision_delivery_and_connector_poll_are_independent(
             (notice,) = [item for item in poll() if item["metadata"].get("approval_id") == approval_id
                          and item["source"] == "human:first-reviewer@issue.test"]
             assert notice["payload"]["message_type"] == "approval"
-            assert not notice["metadata"].get("target_agents")
+            assert notice["metadata"]["target_agents"] == ["__no_response__"]
             assert starts == []
             return
         assert other_events == []

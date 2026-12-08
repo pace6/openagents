@@ -50,6 +50,7 @@ def test_publish_makes_one_passive_thread_with_the_chosen_excerpts(client, db, n
     assert [m["payload"].get("sender_name") for m in msgs] == ["Alex", None, None]
     assert [m["source"] for m in msgs][1:] == ["openagents:pr-reviewer"] * 2, "excerpts look like the agent's live replies"
     assert all(m["metadata"]["share_seed"] for m in msgs)
+    assert db.get(EventRecord, msgs[0]["id"]).metadata_["target_agents"] == ["__no_response__"]
     assert msgs[-1]["metadata"]["share_seed_kind"] == "intro"
     assert msgs[1]["source"] == "openagents:pr-reviewer"
 
