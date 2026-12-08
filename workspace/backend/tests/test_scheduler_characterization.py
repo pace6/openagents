@@ -264,7 +264,9 @@ def test_routine_private_source_has_public_queue_and_full_readback_but_guest_pro
     assert set(projected[0]).isdisjoint({"message", "context", "source_channel_name", "channel_name", "latest_run"})
 
 
-@pytest.mark.parametrize("fields", [{"status": "active"}, {}], ids=["supplied", "empty"])
+@pytest.mark.parametrize("fields", [
+    {"status": "active"}, {"context": "Use the saved instructions."}, {"source_channel": "origin"}, {},
+], ids=["status", "context", "source-room", "empty"])
 def test_routine_patch_repeating_a_supplied_field_publishes_the_refresh_hint(client, db, workspace, delivery, fields):
     """Smoke: Routines.save and the shared UnitOfWork.commit propagate a refresh only for a supplied field."""
     room(db, workspace, "origin")

@@ -100,32 +100,37 @@ def setup(client, workspace):
 
 
 # ---------------------------------------------------------------------------
-# REST API
-# ---------------------------------------------------------------------------
-
-# ---------------------------------------------------------------------------
 # Watch follow-up
 # ---------------------------------------------------------------------------
 
 class TestNotify:
-    def test_thread_watch_wakes_watcher_in_origin(self, client, workspace, setup, invoked):
+    @pytest.mark.parametrize("ingress", ["follow-up", "http"])
+    def test_thread_watch_wakes_watcher_in_origin(self, client, workspace, setup, invoked, quiet_background, ingress):
         """Smoke: Watches.save, Watches.record_fire, WatchMessages.stage and WatchDelivery.dispatch persist and deliver one committed wake."""
         _create_watch(client, workspace, setup["origin"], "thread", setup["work"])
-        wake_watchers(workspace["id"], _agent_event(setup["work"], status_kind="completed"))
+        if ingress == "http":
+            event = _agent_event(setup["work"], content="All done.")
+            response = client.post("/v1/events", json={
+                key: event[key] for key in ("type", "source", "target", "payload", "metadata")
+            } | {"network": workspace["id"]}, headers=_hdr(workspace))
+            assert response.status_code == 200, response.text
+        else:
+            wake_watchers(workspace["id"], _agent_event(setup["work"], status_kind="completed"))
 
         wake = _events(client, workspace, setup["origin"])[0]
         assert wake["source"] == "system:watch"
         assert wake["metadata"]["target_agents"] == ["yumi"]
         assert wake["metadata"]["watch"]["subject_thread"] == setup["work"]
-        assert wake["metadata"]["watch"]["kind"] == "completed"
+        assert wake["metadata"]["watch"]["kind"] == ("reply" if ingress == "http" else "completed")
         assert wake["metadata"]["cloud_agent_depth"] == 1
         content = wake["payload"]["content"]
         assert content.startswith("👀 Watch update")
         assert "agent-alpha" in content and "Sales report" in content
-        assert "Report is ready." in content and "relay to Li Lei" in content
+        assert ("All done." if ingress == "http" else "Report is ready.") in content
+        assert "relay to Li Lei" in content
 
         # The assistant is invoked with the wake-up snapshot.
-        assert len(invoked) == 1 and invoked[0][1]["source"] == "system:watch"
+        assert [snapshot["id"] for _, snapshot in invoked if snapshot["source"] == "system:watch"] == [wake["id"]]
 
         db = TestingSessionLocal()
         try:

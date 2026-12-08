@@ -1,6 +1,7 @@
 """Signed and machine Workspace requests through the scheduler driving ports."""
 
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import uuid4
@@ -51,7 +52,8 @@ def scheduler_boundary(db, monkeypatch):
     routine_ops = routines.RoutineOperations(
         routine_store, routine_store, routine_store, routine_store, routine_store,
     )
-    timer_ops = scheduling.TimerOperations(MemoryWork(), timer_store, MemoryMessages())
+    scheduled = MemoryMessages()
+    timer_ops = scheduling.TimerOperations(MemoryWork(), timer_store, scheduled)
 
     @contextmanager
     def watch_scope(session):
@@ -74,7 +76,8 @@ def scheduler_boundary(db, monkeypatch):
     monkeypatch.setattr(routine_boundary, "_open_scope", routine_scope)
     for module in (watches, routines, routine_schedule, scheduling):
         monkeypatch.setattr(module, "datetime", FrozenClock)
-    return SimpleNamespace(workspace=workspace, watches=watch_store, routines=routine_store, timers=timer_store)
+    return SimpleNamespace(workspace=workspace, watches=watch_store, routines=routine_store, timers=timer_store,
+                           scheduled=scheduled)
 
 
 def assert_success(response, expected):
@@ -158,23 +161,76 @@ def test_scheduler_routes_map_missing_deleted_and_legacy_open_workspaces(client,
 
 def test_watch_route_envelopes_and_list_filters(client, scheduler_boundary):
     workspace = scheduler_boundary.workspace
-    created = new_watch(client, workspace, minutes=30, note="Watch this")
+    assert_refusal(new_watch(client, workspace, headers={}, source="openagents:yumi"),
+                   401, "Invalid credentials")
+    created = new_watch(client, workspace, minutes=30, source="openagents:yumi", note="Watch this")
     identifier = created.json()["data"]["watch"]["id"]
     payload = {
-        "id": identifier, "watcher": "watcher", "origin_channel": "origin", "subject_kind": "thread",
+        "id": identifier, "watcher": "yumi", "origin_channel": "origin", "subject_kind": "thread",
         "subject": "work", "note": "Watch this", "expires_at": (NOW + timedelta(minutes=30)).isoformat(),
         "max_fires": 10, "fires": 0, "status": "active", "last_fired_at": None, "created_at": NOW.isoformat(),
     }
     assert_success(created, {"watch": payload, "refreshed": False})
-    assert_success(new_watch(client, workspace, minutes=30), {"watch": payload, "refreshed": True})
-    assert new_watch(client, workspace, channel="other").status_code == 200
+    assert_success(client.get(route(workspace, "watches") + "&source=openagents:yumi", headers=machine(workspace)),
+                   {"watches": [payload]})
+    for minutes in (5, 60):
+        payload["expires_at"] = (NOW + timedelta(minutes=minutes)).isoformat()
+        assert_success(new_watch(client, workspace, source="openagents:yumi", minutes=minutes),
+                       {"watch": payload, "refreshed": True})
+    assert_success(client.get(route(workspace, "watches"), headers=machine(workspace)), {"watches": [payload]})
+    other_room = new_watch(client, workspace, channel="other", source="openagents:yumi")
+    assert other_room.status_code == 200
     assert new_watch(client, workspace, source="openagents:other").status_code == 200
-    assert_success(client.get(route(workspace, "watches") + "&source=openagents:watcher&channel=origin",
+    source_only = client.get(route(workspace, "watches") + "&source=openagents:yumi", headers=machine(workspace))
+    assert source_only.status_code == 200
+    assert {row["id"] for row in source_only.json()["data"]["watches"]} == {
+        identifier, other_room.json()["data"]["watch"]["id"],
+    }
+    assert_success(client.get(route(workspace, "watches") + "&source=openagents:yumi&channel=origin",
                               headers=machine(workspace)), {"watches": [payload]})
     assert_success(client.delete(f"/v1/watches/{identifier}?network=ignored", headers=machine(workspace)),
                    {"id": identifier, "status": "stopped"})
     assert_refusal(client.delete(f"/v1/watches/{identifier}", headers=machine(workspace)), 400, "Watch is already stopped")
     assert_refusal(client.delete("/v1/watches/missing", headers=machine(workspace)), 404, "Watch not found")
+    remaining = client.get(route(workspace, "watches"), headers=machine(workspace)).json()["data"]["watches"]
+    assert len(remaining) == 2 and all(row["id"] != identifier for row in remaining)
+    for row in remaining:
+        assert_success(client.delete(route(workspace, f"watches/{row['id']}"), headers=machine(workspace)),
+                       {"id": row["id"], "status": "stopped"})
+    assert_success(client.get(route(workspace, "watches"), headers=machine(workspace)), {"watches": []})
+
+
+def test_signed_viewer_can_stop_the_readable_watch_and_cannot_see_hidden_origins(client, scheduler_boundary, sign_in):
+    binding = scheduler_boundary
+    workspace = binding.workspace
+    viewer = sign_in(workspace, "observer", "viewer")
+    member = sign_in(workspace, "mia", "member")
+    binding.watches.rooms["private"] = watches.RoomRead(True, False)
+    assert_refusal(new_watch(client, workspace, headers=member, source="openagents:yumi", subject="private"),
+                   403, "No access to the thread to watch")
+    assert_refusal(new_watch(client, workspace, headers=member, source="openagents:yumi", subject="nope"),
+                   404, "Thread not found: nope")
+    assert_refusal(new_watch(client, workspace, headers={}, source="bad"), 401, "Invalid credentials")
+    assert_refusal(new_watch(client, workspace, headers=viewer, source="bad", channel="missing"),
+                   400, "source must be an agent address (openagents:<name>)")
+    assert_refusal(new_watch(client, workspace, headers=viewer, channel="private", subject="missing"),
+                   403, "No access to the thread the watch reports to")
+    hidden = [new_watch(client, workspace, channel=channel, subject="origin").json()["data"]["watch"]["id"]
+              for channel in ("private", "missing")]
+    readable = new_watch(client, workspace, headers=viewer, subject_kind="agent", subject="agent-alpha")
+    assert readable.status_code == 200
+    watch = readable.json()["data"]["watch"]
+    assert_success(client.get(route(workspace, "watches"), headers=viewer), {"watches": [watch]})
+    for identifier in hidden:
+        assert_refusal(client.delete(route(workspace, f"watches/{identifier}"), headers=viewer),
+                       403, "No access to this watch")
+    identifier = watch["id"]
+    assert_success(client.delete(f"/v1/watches/{identifier}?network=ignored", headers=viewer),
+                   {"id": identifier, "status": "stopped"})
+    assert_refusal(client.delete(route(workspace, f"watches/{identifier}"), headers=viewer),
+                   400, "Watch is already stopped")
+    assert binding.watches.persisted[identifier].status == "stopped"
+    assert binding.watches.messages == []
 
 
 def test_timer_route_envelopes_and_list_filter(client, scheduler_boundary):
@@ -188,19 +244,25 @@ def test_timer_route_envelopes_and_list_filter(client, scheduler_boundary):
     }
     assert_success(response, payload)
     assert new_timer(client, workspace).status_code == 200
+    overdue = NOW - timedelta(seconds=1)
+    rows = scheduler_boundary.timers.rows
+    rows[identifier] = replace(rows[identifier], fires_at=overdue)
+    payload["fires_at"] = overdue.isoformat()
     assert_success(client.get(route(workspace, "timers") + "&channel=nonexistent",
                               headers=machine(workspace)), {"timers": [payload]})
     assert_success(client.delete(f"/v1/timers/{identifier}?network=ignored", headers=machine(workspace)),
                    {"id": identifier, "status": "cancelled"})
     assert_refusal(client.delete("/v1/timers/missing", headers=machine(workspace)), 404, "Timer not found")
     assert_refusal(client.delete(f"/v1/timers/{identifier}", headers=machine(workspace)), 400, "Timer is already cancelled")
-    assert_refusal(new_timer(client, workspace, delay=0), 400, "delay must be between 1 and 86400 seconds")
+    for invalid in (0, 86_401):
+        assert_refusal(new_timer(client, workspace, delay=invalid), 400, "delay must be between 1 and 86400 seconds")
+    assert rows[identifier].status == "cancelled" and scheduler_boundary.scheduled.posts == []
 
 
 def test_routine_route_envelopes_and_history(client, scheduler_boundary):
     binding = scheduler_boundary
     workspace = binding.workspace
-    created = new_routine(client, workspace, source_channel="origin", thread_id="thread")
+    created = new_routine(client, workspace, source_channel="", channel="origin", thread_id="thread")
     identifier = created.json()["data"]["id"]
     payload = {
         "id": identifier, "name": "Queue check", "message": "Inspect the queue", "context": "Use the saved instructions.",
@@ -210,7 +272,17 @@ def test_routine_route_envelopes_and_history(client, scheduler_boundary):
         "source_channel_name": "origin", "created_at": NOW.isoformat(),
     }
     assert_success(created, payload)
-    assert new_routine(client, workspace, name="Unlinked").status_code == 200
+    assert_refusal(client.patch(f"/v1/routines/{identifier}", headers=machine(workspace), json={
+        "network": workspace["id"], "source_channel": "",
+    }), 400, "Source conversation not found")
+    assert binding.routines.rows[identifier].source_channel_name == "origin"
+    unlinked = new_routine(client, workspace, name="Unlinked", interval_minutes=30)
+    unlinked_id = unlinked.json()["data"]["id"]
+    unlinked_payload = {
+        **payload, "id": unlinked_id, "name": "Unlinked", "schedule_interval_minutes": 30,
+        "next_fires_at": (NOW + timedelta(minutes=30)).isoformat(), "source_channel_name": None, "thread_id": None,
+    }
+    assert_success(unlinked, unlinked_payload)
     queued = f"routines/{identifier}"
     timestamp = int(NOW.timestamp() * 1000)
     binding.routines.fires[(workspace["id"], identifier)] = [
@@ -224,6 +296,15 @@ def test_routine_route_envelopes_and_history(client, scheduler_boundary):
     assert_success(client.get(route(workspace, f"{queued}/runs") + "&limit=1", headers=machine(workspace)),
                    {"runs": [latest]})
     assert_success(client.post(route(workspace, f"{queued}/run"), headers=machine(workspace)), {"status": "queued"})
+    assert_success(client.get(route(workspace, "routines"), headers=machine(workspace)), {"routines": [
+        {**payload, "next_fires_at": NOW.isoformat(), "latest_run": latest},
+        {**unlinked_payload, "latest_run": None},
+    ]})
+    assert_success(client.get(route(workspace, "routines") + "&channel=routines:agent-alpha",
+                              headers=machine(workspace)), {"routines": [
+        {**payload, "next_fires_at": NOW.isoformat(), "latest_run": latest},
+        {**unlinked_payload, "latest_run": None},
+    ]})
     patched = client.patch(f"/v1/{queued}", headers=machine(workspace),
                            json={"network": workspace["id"], "status": "paused", "name": "Paused"})
     assert_success(patched, {**payload, "status": "paused", "name": "Paused", "next_fires_at": NOW.isoformat()})
@@ -232,6 +313,21 @@ def test_routine_route_envelopes_and_history(client, scheduler_boundary):
     assert_success(client.delete(f"/v1/{queued}", headers=machine(workspace)),
                    {"id": identifier, "status": "cancelled"})
     assert_refusal(client.delete(f"/v1/{queued}", headers=machine(workspace)), 400, "Routine is already cancelled")
+    assert_success(client.get(route(workspace, "routines"), headers=machine(workspace)),
+                   {"routines": [{**unlinked_payload, "latest_run": None}]})
+    for schedule, fields, next_fire in (
+        ({"hour": 8, "minute": 30}, (8, 30, None), NOW.replace(hour=8, minute=30)),
+        ({"interval_minutes": 15}, (None, None, 15), NOW + timedelta(minutes=15)),
+        ({"interval_minutes": 3}, (None, None, 3), NOW + timedelta(minutes=3)),
+    ):
+        response = client.post("/v1/routines", headers=machine(workspace), json={
+            "network": workspace["id"], "name": "Probe", "message": "ping",
+            "channel": "origin", "source": "openagents:agent-alpha", **schedule,
+        })
+        assert response.status_code == 200, response.text
+        row = response.json()["data"]
+        assert (row["schedule_hour"], row["schedule_minute"], row["schedule_interval_minutes"]) == fields
+        assert row["next_fires_at"] == next_fire.isoformat()
 
 
 def test_routine_detail_routes_reject_missing_and_foreign_workspace_credentials(client, db, scheduler_boundary):
@@ -255,6 +351,8 @@ def test_routine_detail_routes_reject_missing_and_foreign_workspace_credentials(
     assert_refusal(client.delete("/v1/routines/missing", headers=machine(workspace)), 404, "Routine not found")
     assert_refusal(client.get(f"/v1/routines/{identifier}/runs?network=missing", headers=machine(workspace)),
                    401, "Invalid credentials")
+    assert_success(client.get(route(workspace, "routines"), headers=machine(workspace)),
+                   {"routines": [{**created.json()["data"], "latest_run": None}]})
     personal = new_routine(client, workspace, source="yumi")
     assert personal.status_code == 403
     assert personal.json() == {"detail": "Yumi is your personal assistant. Open a direct conversation with Yumi instead."}
@@ -264,19 +362,22 @@ def test_signed_daily_routine_wire_preserves_the_phone_and_web_schedule(client, 
     workspace = scheduler_boundary.workspace
     headers = sign_in(workspace, "routine-member")
     when = NOW.replace(hour=9, minute=15)
-    created = new_routine(client, workspace, headers=headers, interval_minutes=None, hour=9, minute=15,
-                          days=[0, 1, 2, 3, 4], channel="origin")
+    created = client.post("/v1/routines", params={"network": workspace["id"]}, headers=headers, json={
+        "network": workspace["id"], "name": "Weekday report", "message": "Read the overnight report",
+        "source": "openagents:agent-alpha", "channel": "origin", "hour": 9, "minute": 15, "days": [0, 1, 2, 3, 4],
+    })
     identifier = created.json()["data"]["id"]
     expect = {
-        "id": identifier, "name": "Queue check", "message": "Inspect the queue", "context": "Use the saved instructions.",
-        "schedule_hour": 9, "schedule_minute": 15, "schedule_days": [0, 1, 2, 3, 4],
+        "id": identifier, "name": "Weekday report", "message": "Read the overnight report",
+        "context": "Instructions for Read the overnight report", "schedule_hour": 9, "schedule_minute": 15, "schedule_days": [0, 1, 2, 3, 4],
         "schedule_interval_minutes": None, "timezone": "UTC", "next_fires_at": when.isoformat(),
         "last_fired_at": None, "status": "active", "created_by": "agent-alpha", "channel_name": "routines:agent-alpha",
         "thread_id": None, "source_channel_name": "origin", "created_at": NOW.isoformat(),
     }
     assert_success(created, expect)
     edited = client.patch(f"/v1/routines/{identifier}", headers=headers, json={
-        "network": workspace["id"], "name": "Report", "source": "agent-alpha", "source_channel": "origin",
+        "network": workspace["id"], "name": "Report", "message": "Read the overnight report",
+        "source": "agent-alpha", "source_channel": "origin",
         "hour": 9, "minute": 15, "days": [0, 1, 2, 3, 4], "context": "Report only new items",
     })
     updated = {**expect, "name": "Report", "context": "Report only new items"}
