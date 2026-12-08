@@ -209,12 +209,6 @@ class TestList:
         everything = client.get(f"/v1/approvals?network={workspace['id']}", headers=_tok(workspace)).json()["data"]
         assert len(everything["approvals"]) == 3
 
-    def test_get_one(self, client, workspace):
-        a = _request(client, workspace).json()["data"]
-        resp = client.get(f"/v1/approvals/{a['id']}?network={workspace['id']}", headers=_tok(workspace))
-        assert resp.json()["data"]["id"] == a["id"]
-
-
 # ---------------------------------------------------------------------------
 # Kanban parking
 # ---------------------------------------------------------------------------

@@ -139,3 +139,12 @@ def test_tool_cannot_check_an_unknown_approval(approval_port):
 
     assert result["isError"]
     approval_port.read_approval.assert_called_once_with("workspace", "nope", "agent-alpha")
+
+def test_approval_detail_passes_the_original_id_and_returns_it(client, inbox_workspace, approval_port):
+    approval_port.read_approval.return_value = {"id": "approval"}
+
+    response = client.get("/v1/approvals/approval", headers=machine(inbox_workspace),
+                          params={"network": inbox_workspace["id"]})
+
+    assert response.json()["data"]["id"] == "approval"
+    approval_port.read_approval.assert_called_once_with(inbox_workspace["id"], "approval")

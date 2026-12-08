@@ -82,3 +82,23 @@ def test_replace_persists_workspace_and_distinct_room_policy(db):
         saved = reader.scalars(select(ApprovalPolicy).where(ApprovalPolicy.workspace_id == wid)).all()
         assert {row.channel_name: row.rules for row in saved} == {"*": workspace_rules, "stricter-policy": room_rules}
         assert {row.updated_by for row in saved} == {"policy-admin@issue.test"}
+
+def test_get_returns_the_requested_approval_in_its_workspace(db):
+    """Approvals.get uses the original Workspace and requested approval id."""
+    workspace = Workspace(name="Review")
+    elsewhere = Workspace(name="Elsewhere")
+    db.add_all([workspace, elsewhere])
+    db.flush()
+    attributes = {
+        "channel_name": "general", "requested_by": "agent-alpha", "kind": "external_send",
+        "action": "Send incident note to 38 customers", "status": "pending",
+    }
+    db.add_all([
+        ApprovalRequest(id="approval", workspace_id=workspace.id, **attributes),
+        ApprovalRequest(id="elsewhere", workspace_id=elsewhere.id, **attributes),
+    ])
+    db.commit()
+
+    with open_read_scope(db, workspace.id):
+        row = PostgresApprovals().get(workspace.id, "approval")
+        assert row.id == "approval"

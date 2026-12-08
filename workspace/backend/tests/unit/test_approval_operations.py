@@ -562,3 +562,17 @@ def test_owned_bot_allow_rule_requires_owners_decision_for_a_teammate(approvals)
         "general", "agent-alpha", "data_delete", "Drop table", requester_email="mia@acme.test",
     ))
     assert blocked["status"] == "rejected"
+
+def test_read_approval_returns_the_located_id_in_its_receipt(approvals, monkeypatch):
+    memory, operation = approvals
+    created = operation.request_approval(memory.workspace_row, ActionApproval(
+        "general", "agent-alpha", "external_send", "Send incident note to 38 customers",
+    ))
+    row, = memory.records
+
+    def lookup(workspace, approval_id, agent):
+        assert (workspace, approval_id, agent) == (memory.workspace_row.id, created["id"], None)
+        return row
+
+    monkeypatch.setattr(memory, "get", lookup, raising=False)
+    assert operation.read_approval(row.workspace_id, row.id)["id"] == row.id
