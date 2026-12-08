@@ -362,8 +362,10 @@ web and the phone. Two places mask keys in them now:
   and `Bearer` values, `NAME=value` where the name says key, token, secret or
   password, `key: value`, a password in a URL, `?api_key=`, and long runs of
   hex or base64. A bot's answer (`chat`) is stored as written: it is what the
-  bot chose to say. Progress stored before this keeps what it had; the
-  phone app masks it when it shows it.
+  bot chose to say. Migration `e109` ran the same rules once over the
+  progress stored before (founder, 2026-12-08), writing only the rows they
+  change; the phone app masks steps on display too, for a server not yet
+  past it.
 
 ## Send to assistant
 
