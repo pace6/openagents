@@ -10,7 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.business.conversations import Message
-from app.business.issue_discussion import WorkRequest
+from app.business.issue_discussion import FileView, WorkRequest
 from app.business.issues import IssueAuthor
 from app.business.room_messages import RoomAddress, RoomChanges, RoomMessageReceipt, RoomMessageStaging, RoomNotice
 from app.business.room_post_rules import ActiveRoomWorkflow, RoomPostingIdentity
@@ -19,10 +19,11 @@ from app.business.rooms import RoomLifecyclePort
 from app.infrastructure.postgres.conversations import PostgresMessages, PostgresUnitOfWork, open_read_scope
 from app.infrastructure.postgres.issue_discussion import PostgresIssueDiscussionStore, PostgresIssueWorkRooms
 from app.infrastructure.postgres.issues import PostgresIssueBoards, PostgresIssueSignals, PostgresIssues
+from app.infrastructure.postgres.notifications import PostgresNotifications
 from app.infrastructure.postgres.room_messages import PostgresRoomPosting, open_room_post_scope
 from app.models import (
-    Channel, ChannelMember, CloudAgentConfig, EventRecord, Issue, IssueBoard, IssueComment,
-    NotificationRecord, User, WorkflowRun, Workspace, WorkspaceMember, WorkspaceMembership,
+    Channel, ChannelMember, CloudAgentConfig, EventRecord, Issue, IssueBoard, IssueComment, IssueThread,
+    KanbanTask, NotificationRecord, User, WorkflowRun, Workspace, WorkspaceMember, WorkspaceMembership,
 )
 from tests.postgres_helpers import pg  # noqa: F401
 
@@ -124,6 +125,74 @@ def test_delete_removes_the_board_row_on_commit(db, pg, member_issue):
         assert reader.get(IssueBoard, "shipping") is None
 
 
+def test_issue_delete_clears_comments_and_room_links_but_keeps_the_task(db, pg, member_issue):
+    """Issues.delete applies the issue foreign keys when the caller commits."""
+    workspace_id, issue_id = member_issue.workspace_id, member_issue.id
+    room = Channel(workspace_id=workspace_id, name="issue-work-existing", status="active")
+    db.add(room)
+    db.flush()
+    note = IssueComment(issue_id=issue_id, author="human:alice", content="A comment")
+    db.add_all([
+        note,
+        IssueThread(issue_id=issue_id, channel_id=room.id),
+        KanbanTask(id="card", issue_id=issue_id, workspace_id=workspace_id,
+                   title="Card", created_by="human:alice"),
+    ])
+    db.flush()
+    note_id, room_id = note.id, room.id
+    db.commit()
+
+    with open_read_scope(db, workspace_id):
+        PostgresIssues().delete(member_issue, [], "alice@issue.test")
+        db.commit()
+
+    with Session(pg) as reader:
+        assert reader.get(Issue, issue_id) is None
+        assert reader.get(IssueComment, note_id) is None
+        assert reader.get(IssueThread, (issue_id, room_id)) is None
+        assert reader.get(KanbanTask, "card").issue_id is None
+
+
+def test_dismiss_issue_clears_its_signal_and_its_completion_notice(db, pg, member_issue):
+    """NotificationWrites.dismiss_issue dismisses both notice sources for the retired card."""
+    workspace, issue_id = member_issue.workspace_id, member_issue.id
+    for key, channel, kind, ref in [
+        ("signal", f"issue:{issue_id}", "issue", None),
+        ("done", "issue-work-existing", "issue_completed", f"event:{issue_id}"),
+    ]:
+        db.add(NotificationRecord(
+            id=key, workspace_id=workspace, channel_name=channel, kind=kind, action_ref=ref,
+            title="t", message="m", recipient_email="reviewer@issue.test", created_by="human:alice",
+        ))
+    db.commit()
+
+    with open_read_scope(db, workspace):
+        PostgresNotifications().dismiss_issue(workspace, issue_id, ["issue-work-existing"])
+        db.commit()
+
+    with Session(pg) as reader:
+        assert reader.get(NotificationRecord, "signal").status == "dismissed"
+        assert reader.get(NotificationRecord, "done").status == "dismissed"
+
+
+def test_link_room_does_not_insert_a_second_link(db, pg, member_issue):
+    """Issues.link_room accepts an existing link without inserting it again."""
+    workspace, issue_id = member_issue.workspace_id, member_issue.id
+    channel = Channel(workspace_id=workspace, name="general", status="active", is_channel=True)
+    db.add(channel)
+    db.flush()
+    channel_id = channel.id
+    with open_read_scope(db, workspace):
+        issues = PostgresIssues()
+        issues.link_room(member_issue, channel_id)
+        db.flush()
+        issues.link_room(member_issue, channel_id)
+        db.commit()
+    with Session(pg) as reader:
+        (link,) = reader.scalars(select(IssueThread)).all()
+        assert (link.issue_id, link.channel_id) == (issue_id, channel_id)
+
+
 def test_stage_room_changes_saves_one_agent_access_notice(db, pg, member_issue):
     """RoomPosting.stage saves the notice accompanying a held-back Issue request."""
     workspace_id = member_issue.workspace_id
@@ -188,6 +257,28 @@ def test_stage_does_not_join_an_unselected_agent_to_issue_rooms(db, pg, member_i
                                  .where(Channel.workspace_id == workspace_id)
                                  .order_by(Channel.name, ChannelMember.agent_name)).all()
     assert members == [(name, "agent-alpha") for name in sorted(names)]
+
+
+def test_issue_stage_post_passes_the_selected_file_to_the_room(db, pg, member_issue):
+    """IssueWorkRooms.stage_post sends the attachment in the room message payload."""
+    sent = []
+
+    class RecordingPosts:
+        async def stage_message(self, message, *, mention_rule):
+            sent.append(message)
+            return RoomMessageReceipt(message)
+
+    request = WorkRequest("Review evidence", IssueAuthor("human:alice", "Alice"), ("agent-alpha",),
+                          "@agent-alpha see the clip")
+    clip = FileView("clip", "bug.mp4", "video/mp4", 9)
+    rooms = PostgresIssueWorkRooms(Mock(spec=RoomLifecyclePort), RecordingPosts(), open_room_post_scope, None)
+    with open_read_scope(db, member_issue.workspace_id):
+        rooms.stage_post("issue-work-existing", request, request.instruction, [clip])
+
+    (post,) = sent
+    assert post.payload["attachments"] == [
+        {"file_id": "clip", "filename": "bug.mp4", "content_type": "video/mp4", "size": 9},
+    ]
 
 
 @pytest.mark.parametrize("mode, targets", [

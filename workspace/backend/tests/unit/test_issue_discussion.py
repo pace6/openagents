@@ -75,6 +75,19 @@ def test_only_agents_on_the_roster_start_work_and_closed_issues_refuse_the_reque
     assert operation.rooms.posts == []
 
 
+def test_link_existing_issue_room_does_not_start_agent_work():
+    operation, work, issues = issue_service()
+    channel = room("existing-work")
+    issues.room_catalog[channel.name] = channel
+
+    operation.link_room("issue", READER, channel.name)
+    operation.link_room("issue", READER, channel.name)
+
+    assert issues.room_links["issue"] == [channel]
+    assert operation.rooms.posts == []
+    assert work.commits == [["issue link"], []]
+
+
 @pytest.mark.parametrize("status,personal,grant,has_roster,setting,expected", [
     ("active", False, False, True, "approval", "approval"),
     ("active", False, False, True, "yes", "yes"),
@@ -261,6 +274,37 @@ def test_copy_refuses_unlinked_or_nonchat_results(case):
         operation.copy_linked_result("issue", ALICE, READER, "missing" if case == "missing" else "event", CommentDraft(""))
     assert (refusal.value.reason, str(refusal.value)) == ("missing", RESULT_NOT_FOUND)
     assert work.commits == [] and operation.discussion.appended == []
+
+
+@pytest.mark.parametrize("reason, error, message", [
+    ("missing", "missing", RESULT_NOT_FOUND),
+    ("unlinked", "missing", RESULT_NOT_FOUND),
+    ("thinking", "missing", RESULT_NOT_FOUND),
+    ("archived", "conflict", "This thread cannot receive replies"),
+    ("other-agent", "invalid", "Mention an agent in the thread you are replying to"),
+    ("bot-author", "invalid", "Only human comments can reply to agent work"),
+])
+def test_invalid_issue_reply_has_no_comment_or_dispatch(reason, error, message):
+    operation, work, issues = issue_service()
+    linked = room("existing-work")
+    if reason != "unlinked":
+        issues.room_links["issue"] = [linked]
+    if reason == "thinking":
+        operation.discussion.events["event"].payload["message_type"] = "thinking"
+    if reason == "archived":
+        linked.status = "archived"
+    if reason == "other-agent":
+        issues.issue.participants.append({"source": "openagents:agent-beta", "name": "Beta"})
+    author = BOT if reason == "bot-author" else ALICE
+    content = "@agent-beta hi" if reason == "other-agent" else "@agent-alpha hi"
+    reference = "missing" if reason == "missing" else "event"
+
+    with pytest.raises(IssueRejected) as refusal:
+        operation.comment("issue", author, READER, CommentDraft(content, reply_to_event_id=reference))
+
+    assert (refusal.value.reason, str(refusal.value)) == (error, message)
+    assert operation.discussion.appended == [] and operation.rooms.posts == []
+    assert work.commits == []
 
 
 def test_kickoff_keeps_issue_and_comment_context_and_excludes_private_room_posts():

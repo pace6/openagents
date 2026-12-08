@@ -6,13 +6,14 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy import delete, select
 
 from app.boundary import issues as boundary
-from app.business.issue_discussion import WORK_FAILED, CommentReceipt, FileView, ParticipantFact
+from app.business.issue_discussion import RESULT_NOT_FOUND, WORK_FAILED, CommentReceipt, FileView, ParticipantFact
 from app.business.issues import (
     IssueAttachmentReader, IssueAuthor, IssueFileFact, IssueKnowledgeFact, IssueLaneQuery, IssueListQuery,
-    IssueOperations, TEAM_BOARD,
+    IssueOperations, IssueRejected, TEAM_BOARD,
 )
 from app.models import CloudAgentConfig, Node, User, Workspace, WorkspaceMember, WorkspaceMembership
 from app.services import bot_issues
@@ -426,6 +427,17 @@ def test_issue_detail_number_and_patch_wire(issue_http):
     ]
 
 
+def test_issue_patch_accepts_status_and_due_date_together_and_lists_the_date(issue_http):
+    result = issue_http.request("PATCH", "/card", body={"status": "closed", "due_date": "2026-01-01"})
+    assert result.status_code == 200
+    (card,) = saved(issue_http.request("GET", headers=issue_http.viewer))["issues"]
+    assert card["due_date"] == "2026-01-01"
+
+
+def test_issue_patch_rejects_blank_labels(issue_http):
+    assert issue_http.request("PATCH", "/card", body={"labels": [" "]}).status_code == 422
+
+
 def test_issue_read_and_update_map_missing_and_invalid_inputs(issue_http):
     assert issue_http.request("GET", "/2").status_code == 404
     change = issue_http.request("PATCH", "/unknown", body={"title": "Renamed"})
@@ -547,6 +559,85 @@ def test_issue_comment_with_source_event_returns_the_copy_receipt(issue_http):
         response = issue_http.request("POST", "/1/comments", body={"content": "", "source_event_id": event_id})
 
     assert saved(response) == receipt
+
+
+def test_empty_source_event_reaches_the_comment_write_unchanged(issue_http, client):
+    """An explicit empty source event follows the ordinary append and surfaces its failure."""
+    comment = issue_http.discussion.comment
+
+    def append(key, author, reader, draft):
+        if draft.source_event_id == "":
+            raise RuntimeError("The comment foreign key rejected the empty event")
+        return comment(key, author, reader, draft)
+
+    with patch.object(issue_http.discussion, "comment", side_effect=append):
+        result = TestClient(client.app, raise_server_exceptions=False).post(
+            "/v1/issues/card/comments", params={"network": issue_http.network}, headers=issue_http.machine,
+            json={"content": "A plain comment", "source_event_id": ""},
+        )
+
+    assert result.status_code == 500
+    assert issue_http.issues.comments["card"] == []
+
+
+@pytest.mark.parametrize("route, body", [
+    ("tasks", {"title": "Old issue task"}),
+    ("threads", {"agents": ["agent-alpha"], "instruction": "Legacy"}),
+])
+def test_removed_issue_work_routes_return_not_found(issue_http, route, body):
+    assert issue_http.request("POST", f"/card/{route}", headers=issue_http.machine, body=body).status_code == 404
+
+
+@pytest.mark.parametrize("method, suffix, body", [
+    ("GET", "/card", None),
+    ("PATCH", "/card", {"status": "closed"}),
+    ("POST", "/card/comments", {"content": "no"}),
+    ("POST", "/card/participants", {"participants": [{"kind": "agent", "id": "agent-alpha"}]}),
+    ("POST", "", {"title": "Cross workspace", "channel_name": "general"}),
+])
+def test_issue_routes_enter_the_requested_workspace_scope(issue_http, client, db, method, suffix, body):
+    other = Workspace(name="Other Issues", password_hash="other-issue-device")
+    db.add(other)
+    db.flush()
+    network = str(other.id)
+    db.commit()
+    error = "Issue not found" if suffix else "Thread not found"
+
+    def open_scope(_db, workspace):
+        if str(workspace) == network:
+            raise IssueRejected("missing", error)
+        return nullcontext()
+
+    with patch.object(boundary, "_open_scope", side_effect=open_scope) as scope:
+        result = client.request(method, f"/v1/issues{suffix}", params={"network": network},
+                                headers={"X-Workspace-Token": "other-issue-device"}, json=body)
+
+    assert (result.status_code, result.json()) == (404, {"detail": error})
+    assert str(scope.call_args.args[1]) == network
+
+
+@pytest.mark.parametrize("reason, status, message", [
+    ("missing", 404, RESULT_NOT_FOUND),
+    ("conflict", 409, "This thread cannot receive replies"),
+    ("invalid", 422, "Only human comments can reply to agent work"),
+])
+def test_issue_reply_refusals_keep_the_wire_status_and_body(issue_http, reason, status, message):
+    with patch.object(issue_http.discussion, "comment", side_effect=IssueRejected(reason, message)):
+        result = issue_http.request("POST", "/card/comments", headers=issue_http.machine,
+                                    body={"content": "@agent-alpha hi", "reply_to_event_id": "answer",
+                                          "source": "openagents:agent-alpha" if reason == "invalid" else "human:alice"})
+    assert (result.status_code, result.json()) == (status, {"detail": message})
+
+
+def test_issue_roster_wire_refuses_a_group_without_any_participant_write(issue_http):
+    with patch.object(issue_http.discussion, "add_participants",
+                      wraps=issue_http.discussion.add_participants) as add:
+        result = issue_http.request("POST", "/card/participants", body={"participants": [
+            {"kind": "human", "id": "new@example.net"}, {"kind": "group", "id": "all"},
+        ]})
+    assert result.status_code == 422
+    add.assert_not_called()
+    assert issue_http.issues.saved_rosters == []
 
 
 def test_issue_work_comment_returns_the_linked_room(issue_http):

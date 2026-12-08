@@ -255,10 +255,10 @@ def test_issue_delete_keeps_a_shared_work_room_by_channel_id(ports):
     issues.room_links[keeping.id] = [
         SimpleNamespace(id=room.id, name="different snapshot", status="active", workspace_id="workspace"),
     ]
-    IssueOperations(*ports).delete_issue(retiring.id, IssueViewer("author@test"))
+    IssueOperations(*ports).delete_issue(retiring.id, IssueViewer("admin@test", admin=True))
     assert room.status == "active"
     assert issues.calls == [
-        ("issue", retiring.id), ("dismiss", retiring.id, []), ("delete", retiring.id, [], "author@test"),
+        ("issue", retiring.id), ("dismiss", retiring.id, []), ("delete", retiring.id, [], "admin@test"),
     ]
     assert work.committed == 1
 
