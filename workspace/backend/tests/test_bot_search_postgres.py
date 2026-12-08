@@ -2,23 +2,13 @@
 
 import re
 
-import pytest
 from sqlalchemy import insert, text
-from sqlalchemy.orm import sessionmaker
 
 from app.boundary.bot_resource_access import knowledge_reader
 from app.models import EventRecord, KnowledgeBody, KnowledgeEntry
 from app.services import bot_knowledge, bot_rooms
-from tests import conftest
+from tests.postgres_helpers import pg  # noqa: F401
 from tests.test_bot_tools import ASKER, _rooms_world
-
-
-@pytest.fixture(autouse=True)
-def use_postgres(postgres_scratch, setup_database, monkeypatch):
-    engine, _ = postgres_scratch
-    with monkeypatch.context() as patch:
-        patch.setattr(conftest, "TestingSessionLocal", sessionmaker(bind=engine, autoflush=False))
-        yield
 
 
 def test_bot_searches_room_text_and_knowledge_bodies_in_thai_and_english(db, workspace):

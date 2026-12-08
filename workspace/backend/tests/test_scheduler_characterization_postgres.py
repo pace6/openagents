@@ -15,26 +15,16 @@ from sqlalchemy import event, select, text, update
 from sqlalchemy.exc import DBAPIError, PendingRollbackError
 from sqlalchemy.orm import Session
 
-from app.database import SessionLocal
 from app.business import watches as watch_rules
 from app.models import (
     AgentWatch, Channel, ChannelMember, EventRecord, RoutineRecord, TimerRecord, Workspace, WorkspaceMember,
 )
 from app.services import poll_queries, router_model
 from tests.characterization_helpers import machine, saved
-from tests.postgres_helpers import pg  # noqa: F401
+from tests.postgres_helpers import worker_pg as pg  # noqa: F401
 from tests.scheduler_helpers import (
     committed_messages, delivery, make_due, new_routine, new_timer, new_watch, room, route, run_due_pass,
 )
-
-
-@pytest.fixture(autouse=True)
-def scheduler_database(pg, setup_database, monkeypatch):
-    # The timer uses its own session factory. Undo the override before
-    # setup_database clears the SQLite binding.
-    with monkeypatch.context() as patch:
-        patch.setitem(SessionLocal.kw, "bind", pg)
-        yield
 
 
 @contextmanager

@@ -98,6 +98,8 @@ def postgres_test_schema(uri, *, statement_timeout_ms=None):
     assert admin.dialect.name == "postgresql"
     try:
         with admin.begin() as conn:
+            # Concurrent workers can both try to create the database-wide extension.
+            conn.execute(text("SELECT pg_advisory_xact_lock(hashtext('workspace-test-pg-trgm'))"))
             conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public"))
             conn.execute(text(f"CREATE SCHEMA {schema}"))
         try:

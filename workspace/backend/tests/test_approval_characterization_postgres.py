@@ -13,7 +13,6 @@ from sqlalchemy import delete, event, select, text, update
 from sqlalchemy.orm import Session
 
 from app import storage
-from app.database import SessionLocal
 from app.models import (
     ApprovalRequest, Channel, ChannelAgentSharing, ChannelHumanMember, ChannelMember, DeviceToken, EventRecord, FileRecord, Issue, IssueThread,
     KanbanTask, KnowledgeEntry, NotificationRecord, PublicShare, ResourceGrant, User, Workspace, WorkspaceMember,
@@ -22,16 +21,8 @@ from app.models import (
 from app.storage import get_file_store
 from tests.approval_helpers import ask, ask_public, decide, publish_file, upload_public_file
 from tests.characterization_helpers import join_share_guest, machine, published_share, saved, share_token, sign_in  # noqa: F401
-from tests.postgres_helpers import pg  # noqa: F401
+from tests.postgres_helpers import worker_pg as pg  # noqa: F401
 from tests.scheduler_helpers import room, route, run_due_pass
-
-
-@pytest.fixture(autouse=True)
-def worker_database(pg, setup_database, monkeypatch):
-    # The timer and notification workers open their own application sessions.
-    with monkeypatch.context() as patch:
-        patch.setitem(SessionLocal.kw, "bind", pg)
-        yield
 
 
 @contextmanager

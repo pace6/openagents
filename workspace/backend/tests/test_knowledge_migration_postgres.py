@@ -16,6 +16,12 @@ from app.config import config
 from app.models import EventRecord, KnowledgeEntry, Workspace
 from app.services import knowledge_body
 
+
+def _drop_legacy_objects(db, schema):
+    db.exec_driver_sql(f'DROP INDEX IF EXISTS "{schema}".idx_events_chat_text_trgm')
+    db.exec_driver_sql(f'DROP TABLE IF EXISTS "{schema}".knowledge_bodies')
+
+
 @pytest.fixture
 def legacy(postgres_scratch, tmp_path, monkeypatch):
     engine, schema = postgres_scratch
@@ -27,8 +33,7 @@ def legacy(postgres_scratch, tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "_store", None)
     wid = str(uuid4())
     with engine.begin() as db:
-        db.exec_driver_sql(f'DROP INDEX IF EXISTS "{schema}".idx_events_chat_text_trgm')
-        db.exec_driver_sql(f'DROP TABLE IF EXISTS "{schema}".knowledge_bodies')
+        _drop_legacy_objects(db, schema)
         db.execute(text("DELETE FROM knowledge_entries"))
         db.execute(text("DELETE FROM events"))
         db.execute(Workspace.__table__.insert(), {"id": wid, "name": "e108 fixture"})
@@ -127,9 +132,10 @@ def test_e108_refuses_an_absent_or_wrong_file_store(legacy, present):
     assert path.exists() == present
 
 
-def test_e108_logs_missing_files_and_downgrade_skips_only_their_unedited_empty_bodies(legacy, caplog):
+def test_e108_logs_missing_files_and_downgrade_skips_only_their_unedited_empty_bodies(legacy, postgres_scratch, caplog):
     """Migration smoke test for the rehearsal's namespace, upgrade and downgrade."""
     engine, migration, path, wid = legacy
+    _, schema = postgres_scratch
     keys = _entries(legacy, "valid", "still-missing", "reappeared", "edited")
     store = storage.get_file_store()
     store.save(wid, "valid", "valid.md", b"old content")
@@ -139,6 +145,8 @@ def test_e108_logs_missing_files_and_downgrade_skips_only_their_unedited_empty_b
         db.exec_driver_sql("CREATE TABLE public.knowledge_bodies (entry_id text)")
         db.exec_driver_sql("CREATE INDEX idx_events_chat_text_trgm ON public.knowledge_bodies (entry_id)")
         db.exec_driver_sql("CREATE INDEX idx_knowledge_body_trgm ON public.knowledge_bodies (entry_id)")
+        # The private names are absent, so an unqualified drop would reach a decoy.
+        _drop_legacy_objects(db, schema)
         message = (
             "e108 rehearsal would reach public objects: "
             "idx_events_chat_text_trgm, idx_knowledge_body_trgm, knowledge_bodies"
