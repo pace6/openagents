@@ -27,9 +27,11 @@ from tests.scheduler_helpers import room, route, run_due_pass
 
 
 @pytest.fixture(autouse=True)
-def worker_database(pg, monkeypatch):
+def worker_database(pg, setup_database, monkeypatch):
     # The timer and notification workers open their own application sessions.
-    monkeypatch.setitem(SessionLocal.kw, "bind", pg)
+    with monkeypatch.context() as patch:
+        patch.setitem(SessionLocal.kw, "bind", pg)
+        yield
 
 
 @contextmanager

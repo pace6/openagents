@@ -14,9 +14,11 @@ from tests.test_bot_tools import ASKER, _rooms_world
 
 
 @pytest.fixture(autouse=True)
-def use_postgres(postgres_scratch, monkeypatch):
+def use_postgres(postgres_scratch, setup_database, monkeypatch):
     engine, _ = postgres_scratch
-    monkeypatch.setattr(conftest, "TestingSessionLocal", sessionmaker(bind=engine, autoflush=False))
+    with monkeypatch.context() as patch:
+        patch.setattr(conftest, "TestingSessionLocal", sessionmaker(bind=engine, autoflush=False))
+        yield
 
 
 def test_bot_searches_room_text_and_knowledge_bodies_in_thai_and_english(db, workspace):

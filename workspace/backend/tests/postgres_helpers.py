@@ -9,12 +9,13 @@ from tests import conftest
 
 
 @pytest.fixture(autouse=True)
-def pg(postgres_scratch, monkeypatch):
+def pg(postgres_scratch, setup_database, monkeypatch):
     engine, schema = postgres_scratch
-    monkeypatch.setattr(conftest, "TestingSessionLocal", sessionmaker(bind=engine, autoflush=False))
-    yield engine
-    # Every table is qualified with this suite's random schema. TRUNCATE
-    # without CASCADE cannot follow a reference into another schema.
-    tables = ", ".join(f'"{schema}"."{t.name}"' for t in Base.metadata.tables.values())
-    with engine.begin() as conn:
-        conn.execute(text(f"TRUNCATE {tables}"))
+    with monkeypatch.context() as patch:
+        patch.setattr(conftest, "TestingSessionLocal", sessionmaker(bind=engine, autoflush=False))
+        yield engine
+        # Every table is qualified with this suite's random schema. TRUNCATE
+        # without CASCADE cannot follow a reference into another schema.
+        tables = ", ".join(f'"{schema}"."{t.name}"' for t in Base.metadata.tables.values())
+        with engine.begin() as conn:
+            conn.execute(text(f"TRUNCATE {tables}"))

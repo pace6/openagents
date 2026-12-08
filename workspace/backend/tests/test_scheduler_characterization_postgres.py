@@ -29,10 +29,12 @@ from tests.scheduler_helpers import (
 
 
 @pytest.fixture(autouse=True)
-def scheduler_database(pg, monkeypatch):
-    # pg binds the HTTP dependency and db fixture. The actual timer entry opens
-    # its own application session, so bind that factory to the same scratch schema.
-    monkeypatch.setitem(SessionLocal.kw, "bind", pg)
+def scheduler_database(pg, setup_database, monkeypatch):
+    # The timer uses its own session factory. Undo the override before
+    # setup_database clears the SQLite binding.
+    with monkeypatch.context() as patch:
+        patch.setitem(SessionLocal.kw, "bind", pg)
+        yield
 
 
 @contextmanager
