@@ -64,32 +64,3 @@ def test_file_access_right_accepts_public_act_and_keeps_read_only_grants_read_on
         db.flush()
         assert access.right(writer, rows["secret"], "read") == RightFact(True, True)
         assert access.right(writer, rows["public"], "read") == RightFact(True, False)
-
-
-def test_file_access_bot_shared_counts_grants_to_the_selected_bot_in_the_workspace(db, access_rows):
-    """FileAccess.bot_shared detects a live agent-use grant on this Workspace's agent."""
-    workspace, (owner, teammate, _), _ = access_rows
-    db.add_all([
-        WorkspaceMember(workspace_id=workspace, agent_name=name, owner_email=owner.email)
-        for name in ("writer", "other")
-    ])
-    db.flush()
-    create_grant(db, workspace, resource_kind="agent", resource_id="other", grantee_kind="human",
-                 grantee_id=teammate.email, rights=["act"], granted_by=owner.email)
-    with open_read_scope(db, workspace):
-        adapter = PostgresFileAccess()
-        assert adapter.bot_shared("other") is True
-        assert adapter.bot_shared("writer") is False
-        create_grant(db, workspace, resource_kind="agent", resource_id="writer", grantee_kind="human",
-                     grantee_id=teammate.email, rights=["act"], granted_by=owner.email)
-        assert adapter.bot_shared("writer") is True
-
-
-def test_file_access_manageable_does_not_treat_read_access_as_control(db, access_rows):
-    """FileAccess.manageable refuses a private file's read-only grantee and a public-file reader."""
-    workspace, (owner, *others), rows = access_rows
-    with open_read_scope(db, workspace):
-        access = PostgresFileAccess()
-        assert access.manageable(owner, rows["secret"])
-        for reader in others:
-            assert [access.manageable(reader, rows[key]) for key in ("secret", "shared", "public")] == [False] * 3

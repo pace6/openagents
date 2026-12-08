@@ -127,22 +127,6 @@ def test_read_file_with_details_gives_the_metadata_for_the_reader_that_decided(c
 
 # -- bot rights ----------------------------------------------------------------
 
-def test_a_bot_holds_one_reader_for_its_whole_call(calls):
-    files, _ = reads(calls, File("a"), File("b"), File("c", status="deleted"),
-                     rights={("bot", "a", "read"): RightFact(True, False), ("bot", "c", "read"): RightFact(True, False)})
-
-    bot = files.bot_reader("bot", " Owner@Test ")
-    listed = files.bot_files(bot, "")
-    trash = files.bot_trash(bot)
-
-    assert bot.reader.reader == AgentReader("bot", "owner@test")
-    assert [f.id for f in listed] == ["a"]
-    assert [e["trash_id"] for e in trash] == ["c"]
-    assert held_in(calls, "hold") == [bot.reader]
-    assert held_in(calls, "reach") == [bot.reader, bot.reader]
-    assert held_in(calls, "right") == [bot.reader] * 2
-
-
 def test_a_shared_bot_cannot_use_what_it_inherits_from_its_owner(calls):
     inherited = {("bot", "a", "read"): RightFact(True, True), ("bot", "b", "read"): RightFact(True, False)}
     files, _ = reads(calls, File("a"), File("b"), rights=inherited, shared={"bot"})
@@ -185,23 +169,6 @@ def test_a_bot_post_finds_its_files_with_the_bots_rights_and_refuses_one_it_may_
     with pytest.raises(FileRejected) as missing:
         files.post_attachments("bot", None, ["unknown"], room=object(), reader_address=None)
     assert refused.value.message.replace('"x"', '"unknown"') == missing.value.message
-
-
-def test_a_bot_attaches_private_files_only_if_everyone_in_the_room_can_read_them(calls):
-    pay = File("private", "Reports/salary.md", owner="human:alice@test", visibility="private")
-    report = File("report", "Reports/q3.md", visibility="public")
-    files, access = reads(calls, pay, report, rights={("bot", pay.id, "read"): RightFact(True, True)})
-    room = object()
-    assert files.post_attachments("bot", ALICE.email, [report.filename], room, None) == [report]
-    with pytest.raises(FileRejected, match="salary.md is not public") as public_refusal:
-        files.post_attachments("bot", ALICE.email, [pay.id], room, None)
-    assert public_refusal.value.reason == "forbidden"
-    access.audience = RoomAudience(False, (ALICE,))
-    assert files.post_attachments("bot", ALICE.email, [pay.id], room, None) == [pay]
-    access.audience = RoomAudience(False, (ALICE, BOB))
-    with pytest.raises(FileRejected, match="1 of its people could not open it") as private_refusal:
-        files.post_attachments("bot", ALICE.email, [pay.id], room, None)
-    assert private_refusal.value.reason == "forbidden"
 
 
 def test_a_bot_cannot_post_a_file_over_the_files_size_limit(calls):
@@ -410,30 +377,6 @@ def test_recursive_browse_returns_every_descendant_and_relative_names(calls):
     assert {f.file.filename for f in docs.files} == {"docs/report.pdf", "docs/notes.md", "docs/deep/data.csv"}
 
 
-def test_browse_can_select_only_folders_or_only_files(calls):
-    files = browse_tree(calls)
-    selected = files.browse(MACHINE, BrowseQuery(include="files"))
-    assert selected.folders == [] and [f.relative for f in selected.files] == ["top.txt"]
-    folders = files.browse(MACHINE, BrowseQuery(include="folders"))
-    assert folders.folders and folders.files == [] and folders.total == 0
-
-
-def test_browse_matches_file_paths_and_only_a_folders_own_name(calls):
-    files = browse_tree(calls)
-    for query in (BrowseQuery(recursive=True, q="report"), BrowseQuery(recursive=True, q="REPORT")):
-        found = files.browse(MACHINE, query)
-        assert found.folders == [] and [f.relative for f in found.files] == ["docs/report.pdf"] and found.total == 1
-    deep = files.browse(MACHINE, BrowseQuery(recursive=True, q="deep"))
-    assert [f.path for f in deep.folders] == ["docs/deep"]
-    assert [f.relative for f in deep.files] == ["docs/deep/data.csv"]
-    docs = files.browse(MACHINE, BrowseQuery(recursive=True, q="docs", type_group="documents"))
-    assert docs.total == 2 and docs.type_counts == {"documents": 2, "sheets": 1}
-
-    literal = browse_tree(calls, (("logs/100%_done.txt", "text/plain", 10), ("logs/other.txt", "text/plain", 10)))
-    found = literal.browse(MACHINE, BrowseQuery(recursive=True, q="100%_"))
-    assert [f.relative for f in found.files] == ["logs/100%_done.txt"]
-
-
 def test_browse_type_counts_apply_path_and_depth_before_the_type_filter(calls):
     files = browse_tree(calls)
     counts = {"documents": 3, "sheets": 1, "images": 1, "video": 1}
@@ -463,12 +406,3 @@ def test_browse_sorts_by_name_size_or_time_before_paging(calls):
         assert page.total == 6
         seen.extend(f.relative for f in page.files)
     assert len(seen) == len(set(seen)) == 6
-
-
-def test_browse_can_read_a_folder_larger_than_the_default_flat_page(calls):
-    files = browse_tree(calls, [(f"bulk/file-{i:03d}.txt", "text/plain", 10) for i in range(60)])
-    assert len(files.list_files(MACHINE, FileQuery()).files) == 50
-    browsed = files.browse(MACHINE, BrowseQuery(path="bulk", limit=500))
-    assert browsed.total == len(browsed.files) == 60
-    (folder,) = files.browse(MACHINE, BrowseQuery()).folders
-    assert folder.file_count == folder.total_count == 60

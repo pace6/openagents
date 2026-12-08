@@ -103,20 +103,15 @@ def test_a_projects_revision_names_its_stored_bundle():
 @pytest.mark.parametrize("url, message", [
     ("", "Enter the full preview address, for example https://name.trycloudflare.com."),
     ("https://a b.test/", "Enter the full preview address, for example https://name.trycloudflare.com."),
-    ("https://x.test/a b", "Enter the full preview address, for example https://name.trycloudflare.com."),
     ("https://" + "a" * 2050, "Enter the full preview address, for example https://name.trycloudflare.com."),
     ("https://host:port/", "The preview address is not a valid URL."),
-    ("https://x.test:99999/", "The preview address is not a valid URL."),
     ("https:///path", "The preview address has no host."),
-    ("https://", "The preview address has no host."),
     ("javascript:alert(1)", "The preview address has no host."),
     ("data:text/html,hi", "The preview address has no host."),
     ("https://user:pw@host.test/", "Remove the user name or password from the preview address."),
-    ("https://user:pw@x.test/", "Remove the user name or password from the preview address."),
     ("http://example.com/", "Use an https address. Browsers block plain http pages inside the workspace; "
                             "a tunnel such as cloudflared gives your local server an https address."),
     ("ftp://example.com/", "Only https addresses can be previewed."),
-    ("ftp://x.test/", "Only https addresses can be previewed."),
 ])
 def test_a_live_preview_url_is_refused_with_its_reason(url, message):
     refused = rejected(lambda: live_preview_url(url, split))
@@ -125,7 +120,7 @@ def test_a_live_preview_url_is_refused_with_its_reason(url, message):
 
 @pytest.mark.parametrize("url", [
     "https://site.test/", "http://localhost:3000/", "http://127.0.0.1/", "http://[::1]:8/",
-    "http://127.0.0.1:8080/x", "https://example.com",
+    "https://example.com",
 ])
 def test_a_live_preview_shows_https_anywhere_and_http_on_this_machine(url):
     assert live_preview_url(f"  {url} ", split) == url

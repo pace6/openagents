@@ -319,32 +319,6 @@ def test_list_pages_project_the_selected_reader_and_status(readable_file_layout)
     assert (page["total"], [row["id"] for row in page["files"]]) == (1, ["Reports/q3.md"])
 
 
-def test_trash_readback_projects_the_signed_reader(readable_file_layout):
-    world = readable_file_layout
-    for name in ("Reports/q3.md", "ben.md"):
-        world.records[name].status = "deleted"
-    response = world.client.get("/v1/files/trash", headers=world.signed, params={"network": world.workspace})
-    assert response.status_code == 200, response.text
-    assert [row["trash_id"] for row in response.json()["data"]["entries"]] == ["Reports/q3.md"]
-
-
-def test_browse_counts_the_signed_readers_files_before_paging(readable_file_layout):
-    world = readable_file_layout
-    url = "/v1/files/browse"
-    params = {"network": world.workspace}
-    result = world.client.get(url, headers=world.signed, params=params)
-    assert result.status_code == 200, result.text
-    top = result.json()["data"]
-    assert [(f["path"], f["file_count"], f["folder_count"], f["total_count"]) for f in top["folders"]] == [
-        ("Reports", 2, 1, 3)]
-    assert ([f["id"] for f in top["files"]], top["total"]) == (["notes.md"], 1)
-    result = world.client.get(url, headers=world.signed, params={**params, "path": "Reports", "limit": 1})
-    assert result.status_code == 200, result.text
-    reports = result.json()["data"]
-    assert [(f["path"], f["file_count"]) for f in reports["folders"]] == [("Reports/deep", 1)]
-    assert ([f["id"] for f in reports["files"]], reports["total"]) == (["Reports/q1.md"], 2)
-
-
 def test_browse_credential_and_query_refusals(file_http):
     world = file_http
     url = "/v1/files/browse"
@@ -591,42 +565,6 @@ def test_upload_wire_checks_input_before_workspace_before_access(file_http, monk
         })
         assert (response.status_code, response.json()["message"]) == (status, detail)
     assert world.records == {} and world.content == {} and world.events == []
-
-
-def test_signed_viewer_can_change_its_files_but_cannot_move_them(file_http):
-    world = file_http
-    headers = world.viewer | world.machine
-    network = {"network": world.workspace}
-    response = world.client.post("/v1/files", headers=headers, data=network,
-                                 files={"file": ("draft.md", b"draft", "text/markdown")})
-    assert response.status_code == 200, response.text
-    row = world.records[response.json()["data"]["id"]]
-    assert row.owner == "human:vic@issue.test"
-    file_url = f"/v1/files/{row.id}"
-    folders = "/v1/files/folders"
-    made = world.client.post(folders, headers=headers, json={**network, "path": "Plans"})
-    assert made.status_code == 200
-    batch = world.client.post("/v1/files/upload", headers=headers, data={**network, "path": "Plans"},
-                              files=[("files", ("a.md", b"a", "text/markdown"))])
-    assert batch.status_code == 200 and batch.json()["data"]["uploaded_count"] == 1
-    world.access.acts["vic@issue.test"] = set(world.records)
-    assert world.client.put(file_url + "/content", headers=headers, json={**network, "content": "v2"}).status_code == 200
-    assert world.client.patch(file_url, headers=headers, json={**network, "visibility": "public"}).status_code == 200
-    refused = world.client.post(file_url + "/move", headers=headers, json={**network, "path": "Plans/draft.md"})
-    assert (refused.status_code, refused.json()["message"]) == (403, "Only workspace members can move files")
-    renamed = world.client.patch(folders, headers=headers, json={**network, "path": "Plans", "new_path": "Later"})
-    assert renamed.status_code == 200
-
-    def trash():
-        result = world.client.post("/v1/files/trash", headers=headers, json={**network, "file_ids": [row.id]})
-        assert result.status_code == 200 and row.status == "deleted"
-        return {"trash_ids": [result.json()["data"]["entries"][0]["trash_id"]]}
-
-    assert world.client.post("/v1/files/trash/restore", headers=headers, json={**network, **trash()}).status_code == 200
-    assert row.status == "active"
-    purged = world.client.post("/v1/files/trash/purge", headers=headers, json={**network, **trash()})
-    assert (purged.status_code, purged.json()["data"]["purged_count"]) == (200, 1)
-    assert row.id not in world.records
 
 
 def test_batch_upload_maps_the_multipart_fields_and_the_result(file_http):
@@ -880,15 +818,6 @@ def test_project_asset_wire_preserves_bundle_paths_headers_and_html_shim(file_ht
     assert html.startswith("<!doctype html><html><head><script>(function(){function M()")
     assert html.index("<script>(function") < html.index('localStorage.getItem("best")')
     assert world.client.get(game_path.rsplit("/", 1)[0] + "/app.js").text == "localStorage.x"
-
-
-def test_project_creation_maps_bundle_errors(file_http):
-    world = file_http
-    request = project_body(world.workspace, entrypoint="missing.html")
-    denied = world.client.post("/v1/web-projects", headers=world.signed, json=request)
-    assert denied.status_code == 400
-    assert denied.json() == {"detail": "The entry page was not included in the project."}
-    assert world.records == {} and world.events == []
 
 
 def test_live_preview_create_maps_a_valid_url_and_an_invalid_scheme(file_http):

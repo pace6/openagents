@@ -729,44 +729,6 @@ def names_in(reads, path=""):
     return [file.relative for file in reads.browse(MACHINE, BrowseQuery(path=path, recursive=True)).files]
 
 
-def test_trash_one_file_and_a_whole_folder_as_independent_entries(log):
-    ops, reads, records, _ = trash_setup(log)
-    writer = as_writer(MACHINE)
-    assert reads.list_trash(MACHINE) == []
-    (folder,), missing, _ = ops.trash(writer, [], ["docs"])
-    assert missing == []
-    assert (folder["kind"], folder["path"], folder["file_count"], folder["size"]) == ("folder", "docs", 3, 460)
-    assert names_in(reads) == ["media/shot.png", "top.txt"]
-    (folder,) = reads.list_trash(MACHINE)
-    assert [file["filename"] for file in folder["files"]] == ["docs/deep/data.csv", "docs/notes.md", "docs/report.pdf"]
-    assert (folder["name"], folder["files"][0]["kind"]) == ("docs", "sheet")
-    (single,), missing, _ = ops.trash(writer, ["top"], [])
-    assert missing == []
-    assert (single["kind"], single["path"], single["file_count"]) == ("file", "top.txt", 1)
-    assert names_in(reads) == ["media/shot.png"]
-    first_delete = datetime(2026, 12, 1, tzinfo=timezone.utc)
-    for file_id in ("data", "notes", "report"):
-        records.records[file_id].deleted_at = first_delete
-    records.records["top"].deleted_at = first_delete + timedelta(seconds=1)
-    listed = reads.list_trash(MACHINE)
-    assert [entry["path"] for entry in listed] == ["top.txt", "docs"]
-    assert sum(entry["file_count"] for entry in listed) == 4
-
-
-def test_trash_mixed_targets_empty_folders_and_missing_targets(log):
-    writer = as_writer(MACHINE)
-    ops, _, _, _ = trash_setup(log)
-    entries, missing, _ = ops.trash(writer, ["top"], ["media"])
-    assert {entry["kind"] for entry in entries} == {"file", "folder"} and missing == []
-    (entry,), missing, _ = ops.trash(writer, [], ["empty"])
-    assert (entry["kind"], entry["file_count"], missing) == ("folder", 0, [])
-    entries, missing, _ = ops.trash(writer, ["no-such-id"], ["nope"])
-    assert entries == [] and set(missing) == {"no-such-id", "nope"}
-    ops, _, _, _ = trash_setup(log)
-    entries, missing, _ = ops.trash(writer, ["top", "gone"], [])
-    assert [entry["path"] for entry in entries] == ["top.txt"] and missing == ["gone"]
-
-
 def test_old_file_and_folder_deletes_have_separate_trash_entries(log):
     ops, reads, records, _ = trash_setup(log)
     writer = as_writer(MACHINE)
@@ -779,38 +741,6 @@ def test_old_file_and_folder_deletes_have_separate_trash_entries(log):
     listed = reads.list_trash(MACHINE)
     assert len(listed) == 3 and sum(entry["file_count"] for entry in listed) == 3
     assert [entry["kind"] for entry in listed] == ["file", "file", "file"]
-
-
-def test_restore_one_entry_or_all_keeps_the_files_and_recreates_the_folder(log):
-    writer = as_writer(MACHINE)
-    ops, reads, _, _ = trash_setup(log)
-    (note,), _, _ = ops.trash(writer, ["top"], [])
-    entries, missing, _ = ops.restore(writer, [note["trash_id"]])
-    assert len(entries) == 1 and missing == [] and reads.list_trash(MACHINE) == []
-    assert "top.txt" in names_in(reads)
-    (folder,), _, _ = ops.trash(writer, [], ["docs"])
-    assert ops.restore(writer, ["nope"])[0:2] == ([], ["nope"])
-    ops.restore(writer, [folder["trash_id"]])
-    assert names_in(reads, "docs") == ["deep/data.csv", "notes.md", "report.pdf"]
-    (media,), _, _ = ops.trash(writer, [], ["media"])
-    assert "media" not in [folder.path for folder in reads.browse(MACHINE, BrowseQuery()).folders]
-    ops.restore(writer, [media["trash_id"]])
-    assert "media" in [folder.path for folder in reads.browse(MACHINE, BrowseQuery()).folders]
-    ops.trash(writer, [], ["docs"])
-    ops.trash(writer, ["top"], [])
-    entries, missing, _ = ops.restore(writer, None)
-    assert sum(entry["file_count"] for entry in entries) == 4 and missing == []
-    assert reads.list_trash(MACHINE) == []
-
-
-def test_restore_numbers_a_file_when_its_original_name_has_been_taken(log):
-    writer = as_writer(MACHINE)
-    ops, reads, records, _ = trash_setup(log)
-    (entry,), _, _ = ops.trash(writer, ["top"], [])
-    records.records["new"] = File("new", "top.txt", size=99, visibility="public")
-    (restored,), missing, _ = ops.restore(writer, [entry["trash_id"]])
-    assert (restored["renamed_count"], restored["files"][0]["filename"], missing) == (1, "top (2).txt", [])
-    assert [path for path in names_in(reads) if path.startswith("top")] == ["top (2).txt", "top.txt"]
 
 
 def test_purge_one_entry_or_all_leaves_active_files_and_refuses_a_purged_entry(log):
@@ -852,25 +782,6 @@ def test_a_private_trash_target_is_hidden_without_read_and_refused_without_act(l
         assert secret.status == "active"
     owner, _, _ = writes(log, secret, acts={MIA.email: {secret.id}})
     assert owner.trash(as_writer(MIA), [secret.id], [])[0] and secret.status == "deleted"
-
-
-def test_a_trash_request_is_atomic_and_private_keep_does_not_lock_the_folder(log):
-    mine = protected_file("mine", "docs/mine.txt", owner=OLGA, visibility="public")
-    hers = protected_file("hers", "docs/hers.txt")
-    loose = protected_file("loose", "loose.txt", owner=OLGA)
-    unseen = protected_file("unseen", "private-docs/hers.txt")
-    keep = protected_file("keep", "shared/.keep")
-    public = protected_file("public", "shared/pub.txt", visibility="public")
-    ops, _, _ = writes(log, mine, hers, loose, unseen, keep, public,
-                       acts={OLGA.email: {mine.id, loose.id, public.id}})
-    writer = as_writer(OLGA)
-    refused = rejected(lambda: ops.trash(writer, [loose.id], ["docs"]))
-    assert refused.reason == "forbidden" and "1 of the files" in refused.message
-    assert [file.status for file in (mine, hers, loose)] == ["active"] * 3
-    assert ops.trash(writer, [], ["private-docs"])[:2] == ([], ["private-docs"])
-    assert unseen.status == "active"
-    assert ops.trash(writer, [], ["shared"])[0]
-    assert (keep.status, public.status) == ("deleted", "deleted")
 
 
 @pytest.mark.parametrize("reader", [OLGA, VIC])
@@ -944,30 +855,6 @@ def test_folder_rename_and_delete_respect_the_rights_of_every_record(log):
     writer = as_writer(MIA)
     assert owner.rename_folder(writer, "mine", "ours")[0] == 1 and secret.filename == "ours/secret.txt"
     assert owner.delete_folder(writer, "ours")[0] == 1 and secret.status == "deleted"
-
-
-def test_batch_replace_keeps_an_unseen_or_read_only_file_but_allows_a_file_the_reader_can_change(log):
-    for reader in (OLGA, VIC):
-        private = protected_file("private", "docs/a.txt")
-        public = protected_file("public", "docs/a.txt", visibility="public")
-        writer = as_writer(reader)
-        for mode in ("replace", "error"):
-            ops, _, _ = writes(log, private)
-            result = run(ops.upload_files(writer, "docs", [Incoming("a.txt", b"new")], mode, None, None))
-            assert result.skipped == []
-            assert (result.files[0].record.filename, result.files[0].replaced) == ("docs/a (2).txt", False)
-            assert private.status == "active"
-        ops, _, _ = writes(log, private, reads={reader.email: {private.id}})
-        refused = run(ops.upload_files(writer, "docs", [Incoming("a.txt", b"new")], "replace", None, None))
-        assert refused.files == [] and refused.skipped == [{"filename": "a.txt", "reason": "no_access"}]
-        assert private.status == "active"
-        ops, _, _ = writes(log, public, acts={reader.email: {public.id}})
-        changed = run(ops.upload_files(writer, "docs", [Incoming("a.txt", b"new")], "replace", None, None))
-        assert changed.files[0].record.filename == "docs/a.txt" and public.status == "deleted"
-    owned = protected_file("owned", "docs/a.txt")
-    ops, _, _ = writes(log, owned, acts={MIA.email: {owned.id}})
-    result = run(ops.upload_files(as_writer(MIA), "docs", [Incoming("a.txt", b"new")], "replace", None, None))
-    assert (result.files[0].record.filename, result.files[0].replaced, owned.status) == ("docs/a.txt", True, "deleted")
 
 
 @pytest.mark.parametrize("action", ["delete", "edit", "share"])

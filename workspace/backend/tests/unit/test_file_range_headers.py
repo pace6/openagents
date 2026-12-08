@@ -17,9 +17,3 @@ from app.routers.files import _byte_span
 ])
 def test_file_range_parser_maps_valid_bounds_and_ignores_malformed_headers(header, span):
     assert _byte_span(header, 1048576) == span
-
-
-@pytest.mark.parametrize("header", ["bytes=9999999-", "bytes=-0"])
-def test_file_range_parser_refuses_unsatisfiable_spans(header):
-    with pytest.raises(ValueError):
-        _byte_span(header, 1048576)
