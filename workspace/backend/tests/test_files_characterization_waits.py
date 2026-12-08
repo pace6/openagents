@@ -1,47 +1,25 @@
-"""Characterizations of Files writes around their waits (#139 track B, push 3, and push 4's
-first commit).
-
-Each pin runs production requests through the app and pins what the base does while one
-request waits:
-
-- a save that holds the event loop: request A enters its save, and an independent thread then
-  submits request B for the same name to A's event loop, with its own database session, while
-  A's save is still held. The base starts B only after A's save returned and A wrote its record
-  (REST folder creation, the bot's create_folder and the bot's upload, through the Grok MCP door
-  and the async context tool);
-- the shared Workspace credential read again for each event of a bearer-only batch,
-  trash or restore, when it is rotated after an earlier event's commit;
-- a single upload's reply carrying the upload's own name and size, when the file's content is
-  replaced and the file is moved at the push transport of the upload's assistant-note post,
-  after the post committed.
-"""
+"""Files request timing with memory ports and the assistant-note delivery seam."""
 
 import asyncio
 import base64
 import threading
-import uuid
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from sqlalchemy import event, func, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy import select
 
 from app import storage
+from app.boundary import files as file_boundary, owned_change_recording
 from app.models import DeviceToken, EventRecord, FileRecord, Workspace
-from app.services import grokbot_agent as grok
 from app.services import notify, push
 from tests.characterization_helpers import saved, sign_in  # noqa: F401
-from tests.files_helpers import FILE_EVENTS, outside_world, store  # noqa: F401
 from tests.test_assistant_notes import _agent, _inbox, _note, local_files, scene  # noqa: F401
 from tests.test_files_characterization_doors import live_scene  # noqa: F401
-from tests.test_files_characterization_postgres import _setup_files
+from tests.test_file_boundaries import add_file, file_http, grok_files_http  # noqa: F401
 from tests.test_grokbot import quiet_side_effects, session_secret  # noqa: F401
-
-pytestmark = pytest.mark.smoke
-
 
 # -- A in its save, then B -------------------------------------------------------------
 
@@ -56,8 +34,8 @@ class HeldStore:
     as soon as B has its reply, else after two more seconds. B records, when the loop starts
     it, whether A's save was still held."""
 
-    def __init__(self, store):
-        self.store = store
+    def __init__(self, save):
+        self.original_save = save
         self.saves = 0
         self.released = threading.Event()
         self.submit = None                      # submits B to A's loop; returns B's future
@@ -67,9 +45,6 @@ class HeldStore:
         self.b_started_while_a_held = None
         self.b_done = threading.Event()
         self._lock = threading.Lock()
-
-    def __getattr__(self, name):
-        return getattr(self.store, name)
 
     def _release(self):
         self.b = self.submit()
@@ -86,15 +61,15 @@ class HeldStore:
             threading.Thread(target=self._release, name="release-held-save", daemon=True).start()
             if not self.released.wait(10):
                 raise RuntimeError("the held save was never released")
-        return self.store.save(*args, **kwargs)
+        return self.original_save(*args, **kwargs)
 
 
 @pytest.fixture
 def hold(monkeypatch):
-    """Hold the next first save: wraps the store in place from that point on."""
-    def held():
-        wrapped = HeldStore(storage.get_file_store())
-        monkeypatch.setattr(storage, "_store", wrapped)
+    """Hold the content port's first synchronous save."""
+    def held(world):
+        wrapped = HeldStore(world.opened_content.store_now)
+        monkeypatch.setattr(world.opened_content, "store_now", wrapped.save)
         return wrapped
     return held
 
@@ -128,38 +103,26 @@ def assert_b_waited_for_a(held):
     assert held.b_started_while_a_held is False
 
 
-def active(db, ws, filename):
-    db.expire_all()
-    return db.scalars(select(FileRecord).where(
-        FileRecord.workspace_id == ws["id"], FileRecord.filename == filename, FileRecord.status == "active")).all()
-
-
-def events_of(db, ws, kind):
-    db.expire_all()
-    return db.scalars(select(EventRecord).where(EventRecord.network_id == ws["id"], EventRecord.type == kind)).all()
-
-
-def test_two_requests_for_one_new_folder_make_it_once(integration_app, db, workspace, store, hold, sign_in):
-    mia = sign_in(workspace, "mia")
-    held = hold()
+def test_rest_folder_creation_keeps_the_loop_during_its_save(file_http, integration_app, hold):
+    world = file_http
+    held = hold(world)
 
     def make(http):
-        return http.post("/v1/files/folders", headers=mia, json={"network": workspace["id"], "path": "Race"})
+        return http.post("/v1/files/folders", headers=world.signed, json={"network": world.workspace, "path": "Race"})
 
     a, b = a_then_b(integration_app, held, make, make)
     assert (a.status_code, b.status_code) == (200, 400), (a.text, b.text)
     assert b.json()["message"] == 'Folder "Race" already exists'
     assert held.saves == 1
-    (keep,) = active(db, workspace, "Race/.keep")
-    assert keep.owner == "human:mia@issue.test"
-    assert [e.payload["path"] for e in events_of(db, workspace, "workspace.folder.created")] == ["Race"]
+    (keep,) = world.records.values()
+    assert (keep.filename, keep.status, keep.owner) == ("Race/.keep", "active", "human:mia@issue.test")
+    assert [(e.type, e.payload["path"]) for e in world.events] == [("workspace.folder.created", "Race")]
     assert_b_waited_for_a(held)
 
 
-def _tool(key, name, arguments):
+def _tool(world, name, arguments):
     async def call(http):
-        reply = await http.post("/v1/mcp/grok", headers={grok.KEY_HEADER: key}, json={
-            "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}})
+        reply = await http.post("/v1/mcp/grok", **world.grok_request(name, **arguments))
         assert reply.status_code == 200, reply.text
         return reply.json()["result"]
     return call
@@ -169,18 +132,18 @@ def _said(result):
     return result["content"][0]["text"]
 
 
-def test_two_bot_calls_for_one_new_folder_make_it_once(integration_app, client, db, workspace, monkeypatch, hold):
-    # Woken through the real wake check: the webhook reads the thread through the MCP door.
-    _, ref, key = _setup_files(client, workspace, db, monkeypatch)
-    held = hold()
-    make = _tool(key, "workspace_manage_files", {"reference": ref, "action": "create_folder", "path": "Plans"})
+def test_grok_folder_creation_keeps_the_loop_during_its_save(grok_files_http, integration_app, hold):
+    world, _ = grok_files_http
+    held = hold(world)
+    make = _tool(world, "workspace_manage_files", {"action": "create_folder", "path": "Plans"})
 
     a, b = a_then_b(integration_app, held, make, make)
     assert (a["isError"], _said(a)) == (False, "Made the folder Plans.")
     assert (b["isError"], _said(b)) == (True, 'Refused: Folder "Plans" already exists')
     assert held.saves == 1
-    assert len(active(db, workspace, "Plans/.keep")) == 1
-    assert [e.payload["path"] for e in events_of(db, workspace, "workspace.folder.created")] == ["Plans"]
+    (keep,) = world.records.values()
+    assert (keep.filename, keep.status) == ("Plans/.keep", "active")
+    assert [(e.type, e.payload["path"]) for e in world.events] == [("workspace.folder.created", "Plans")]
     assert_b_waited_for_a(held)
 
 
@@ -188,13 +151,13 @@ def _file_id(answer):
     return _said(answer).split("file_id ", 1)[1].split(".", 1)[0]
 
 
-def test_two_bot_uploads_of_one_name_take_two_free_names(integration_app, client, db, workspace, monkeypatch, hold):
-    _, ref, key = _setup_files(client, workspace, db, monkeypatch)
-    held = hold()
+def test_grok_upload_keeps_the_loop_and_numbers_the_next_upload(grok_files_http, integration_app, hold):
+    world, _ = grok_files_http
+    add_file(world, "q3", "Reports/q3.md", "text/markdown", b"Revenue up 12%.")
+    held = hold(world)
 
     def upload(text):
-        return _tool(key, "workspace_upload_file", {"reference": ref, "folder": "Reports", "name": "race.md",
-                                                     "text": text})
+        return _tool(world, "workspace_upload_file", {"folder": "Reports", "name": "race.md", "text": text})
 
     a, b = a_then_b(integration_app, held, upload("from A"), upload("from B!"))
     assert (a["isError"], b["isError"]) == (False, False), (a, b)
@@ -204,73 +167,48 @@ def test_two_bot_uploads_of_one_name_take_two_free_names(integration_app, client
     a_id, b_id = _file_id(a), _file_id(b)
     # Each reply names its own row, holding its own bytes, and its own event.
     for file_id, path, data in ((a_id, "Reports/race.md", b"from A"), (b_id, "Reports/race (2).md", b"from B!")):
-        (row,) = active(db, workspace, path)
-        assert (row.id, storage.get_file_store().read(row.storage_key)) == (file_id, data)
+        row = world.records[file_id]
+        assert (row.filename, row.status, world.content[row.storage_key]) == (path, "active", data)
     # Every upload event, counted: one each, no repeat.
     uploaded = sorted((e.payload["file_id"], e.payload["filename"])
-                      for e in events_of(db, workspace, "workspace.file.uploaded"))
+                      for e in world.events if e.type == "workspace.file.uploaded")
     assert uploaded == sorted([(a_id, "Reports/race.md"), (b_id, "Reports/race (2).md")])
     assert_b_waited_for_a(held)
 
 
 # -- the shared Workspace credential, rotated between events --------------------------
 
-@contextmanager
-def rotated_after_each_event(ws):
-    """After each commit that added a file event, another connection gives the Workspace a
-    new shared credential. Yields the credentials it set, oldest first."""
-    from app.database import SessionLocal
+def test_file_batch_trash_and_restore_reread_the_shared_credential_for_every_receipt(file_http, monkeypatch):
+    world = file_http
+    mia = world.signed
+    ws = world.workspace
 
-    engine = SessionLocal.kw["bind"]
-    rotations = []
-    seen = [None]
+    @contextmanager
+    def rotate_after_record(db, workspace_id):
+        workspace = db.get(Workspace, workspace_id)
+        yield
+        workspace.password_hash = f"receipt-rotation-{len(world.events)}"
 
-    def count():
-        with engine.connect() as other:
-            return other.scalar(select(func.count()).select_from(EventRecord).where(
-                EventRecord.network_id == ws["id"], EventRecord.type.in_(FILE_EVENTS)))
-
-    def rotate(session):
-        now = count()
-        if seen[0] is not None and now > seen[0]:
-            token = f"rotated-{uuid.uuid4().hex}"
-            with engine.begin() as other:
-                other.execute(update(Workspace).where(Workspace.id == ws["id"]).values(password_hash=token))
-            rotations.append(token)
-        seen[0] = now
-
-    seen[0] = count()
-    event.listen(Session, "after_commit", rotate)
-    try:
-        yield rotations
-    finally:
-        event.remove(Session, "after_commit", rotate)
-
-
-def test_a_bearer_only_batch_trash_and_restore_record_every_event_across_a_rotation(
-        client, db, workspace, store, sign_in):
-    mia = sign_in(workspace, "mia")
-    ws = workspace["id"]
-
-    with rotated_after_each_event(workspace) as rotations:
-        batch = client.post("/v1/files/upload", headers=mia, data={"network": ws, "path": ""},
-                            files=[("files", ("a.md", b"a", "text/markdown")), ("files", ("b.md", b"b", "text/markdown"))])
+    monkeypatch.setattr(file_boundary, "record_file_change", owned_change_recording.record_file_change)
+    monkeypatch.setattr(owned_change_recording, "_files", SimpleNamespace(record_file_change=world.events.append))
+    monkeypatch.setattr(owned_change_recording, "_open_scope", rotate_after_record)
+    batch = world.client.post("/v1/files/upload", headers=mia, data={"network": ws, "path": ""},
+                              files=[("files", ("a.md", b"a", "text/markdown")), ("files", ("b.md", b"b", "text/markdown"))])
     assert batch.status_code == 200, batch.text
-    assert len(rotations) == 2
-    uploaded = events_of(db, workspace, "workspace.file.uploaded")
+    uploaded = [event for event in world.events if event.type == "workspace.file.uploaded"]
     assert sorted(e.payload["filename"] for e in uploaded) == ["a.md", "b.md"]
     ids = [e.payload["file_id"] for e in uploaded]
-
-    with rotated_after_each_event(workspace) as rotations:
-        trashed = saved(client.post("/v1/files/trash", headers=mia, json={"network": ws, "file_ids": ids}))
-    assert len(rotations) == 2 and len(trashed["entries"]) == 2
-    assert len(events_of(db, workspace, "workspace.file.deleted")) == 2
-
-    with rotated_after_each_event(workspace) as rotations:
-        restored = saved(client.post("/v1/files/trash/restore", headers=mia, json={
-            "network": ws, "trash_ids": [e["trash_id"] for e in trashed["entries"]]}))
-    assert len(rotations) == 2 and len(restored["entries"]) == 2
-    assert len(events_of(db, workspace, "workspace.file.restored")) == 2
+    world.access.acts["mia@issue.test"] = set(ids)
+    trashed = saved(world.client.post("/v1/files/trash", headers=mia, json={"network": ws, "file_ids": ids}))
+    assert len(trashed["entries"]) == 2
+    restored = saved(world.client.post("/v1/files/trash/restore", headers=mia, json={
+        "network": ws, "trash_ids": [e["trash_id"] for e in trashed["entries"]]}))
+    assert len(restored["entries"]) == 2
+    assert [event.type for event in world.events] == [
+        "workspace.file.uploaded", "workspace.file.uploaded",
+        "workspace.file.deleted", "workspace.file.deleted",
+        "workspace.file.restored", "workspace.file.restored",
+    ]
 
 
 # -- a single upload's reply, while its post waits ------------------------------------
@@ -303,6 +241,7 @@ class _InlineThread:
         self._run()
 
 
+@pytest.mark.smoke
 @pytest.mark.parametrize("transport", ["base64", "from_url"])
 def test_a_single_uploads_reply_keeps_its_own_name_and_size_when_the_file_moves_during_the_post(
         live_scene, client, db, local_files, monkeypatch, transport):

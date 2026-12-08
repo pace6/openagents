@@ -1,7 +1,7 @@
 """Files and Issue attachment adapter cases against the real PostgreSQL schema."""
 
-import asyncio
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import event, select, text
@@ -14,44 +14,10 @@ from app.infrastructure.postgres.conversations import open_read_scope
 from app.infrastructure.postgres.files import PostgresFileAccess, PostgresFileRecords
 from app.infrastructure.postgres.issues import PostgresIssueAttachments
 from app.models import FileRecord, SecurityGroup, SecurityGroupMember, User, Workspace, WorkspaceMember, WorkspaceMembership
-from app.services import grokbot_agent
 from app.services.access_model import create_grant
 from tests.postgres_helpers import pg  # noqa: F401
-from tests.test_bot_files import SOMEONE, _file, _said
-from tests.test_grokbot import OWNER, _add_grok, _call, _route, _setup, _team_role, _trigger, session_secret  # noqa: F401
-
-from datetime import datetime, timedelta, timezone
-
-def _setup_files(client, ws, db, monkeypatch):
-    """Grok, owned by a member, woken in the room, with Reports/q3.md (public),
-    Reports/salary.md (the owner's private) and Reports/board.md (someone else's private).
-
-    The wake goes through the real wake check: the replaced webhook reads the
-    thread through the MCP door, which acknowledges the wake.
-    """
-    _add_grok(client, ws)
-    member = db.execute(select(WorkspaceMember).where(WorkspaceMember.agent_name == "grok")).scalar_one()
-    member.owner_email = OWNER
-    db.commit()
-    _team_role(db, ws, OWNER, "member")
-    ids = {
-        "q3": _file(db, ws, "Reports/q3.md", "Revenue up 12%."),
-        "salary": _file(db, ws, "Reports/salary.md", "Band C pays 80k.", f"human:{OWNER}", "private"),
-        "board": _file(db, ws, "Reports/board.md", "Raise in March.", SOMEONE, "private"),
-        "keep": _file(db, ws, "Empty/.keep", "", SOMEONE, "public", "text/plain"),
-    }
-    key = _setup(client, ws)["connectionKey"]
-    sent = []
-
-    async def webhook_that_reads_the_thread(url, webhook_key, body):
-        sent.append(body)
-        read = await asyncio.to_thread(_call, client, key, "workspace_read_thread", {"reference": body["reference"]})
-        assert read["isError"] is False, read
-
-    monkeypatch.setattr(grokbot_agent, "_wake", webhook_that_reads_the_thread)
-    asyncio.run(grokbot_agent.invoke_grokbot_agent(db, ws["id"], _trigger(db, ws), _route(db, "grok"), 0))
-    (wake,) = sent
-    return ids, wake["reference"], key
+from tests.test_bot_files import SOMEONE
+from tests.test_grokbot import OWNER
 
 @contextmanager
 def after_first(engine, matches, change):
