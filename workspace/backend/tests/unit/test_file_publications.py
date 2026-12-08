@@ -307,9 +307,13 @@ def test_stored_live_preview_json_nested_past_the_decoders_limit_is_missing():
 
 
 def test_an_ipv6_zone_keeps_its_case_in_a_default_title(log):
-    ops, _, _ = publications(log)
-    published = ops.publish_live_preview(writer(), None, preview(url="https://[fe80::1%25En0]/"))
+    ops, _, content = publications(log)
+    url = "https://[fe80::1%25En0]/"
+    published = ops.publish_live_preview(writer(), None, preview(url=url))
     assert published.title == "fe80::1%25En0"
+    assert published.record.filename == "fe80::1%25En0.livepreview.json"
+    assert json.loads(content.stored[published.record.storage_key]) == {"url": url, "title": "fe80::1%25En0"}
+    assert published.change.payload["filename"] == "fe80::1%25En0.livepreview.json"
 
 
 # -- web projects -------------------------------------------------------------------------
