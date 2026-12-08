@@ -7,7 +7,7 @@ from app.business.access import DecisionActor, SharedMessageCredential, Workspac
 from app.business.approvals import PublicArtifactApproval, SpecialApprovalKind
 from app.business.conversations import Message
 from app.business.public_shares import (
-    FileArtifact, PublicLink, PublicLinkIdentity, PublicShareOperations, PublicShareRefused, ReadPublicAsset,
+    LIVE_PREVIEW_TYPE, FileArtifact, PublicLink, PublicLinkIdentity, PublicShareOperations, PublicShareRefused, ReadPublicAsset,
     ReadPublicContent, ReadPublicMetadata, SnapshotKeys,
 )
 
@@ -92,7 +92,7 @@ class MemoryShares:
     def stage_snapshot(self, link, snapshot, keys, **change):
         assert self.copy_bytes[keys.content] == snapshot.data
         assert snapshot.title == "report.md"
-        assert snapshot.content_type == "text/markdown"
+        assert snapshot.content_type == self.artifact_row.content_type
         if not isinstance(link, PublicLink):
             assert self.existing.revoked_at is not None
             self.new_link = replace(self.link(link.token), storage_key=keys.content)
@@ -227,3 +227,15 @@ def test_artifact_read_permission_precedes_publication_management_and_expiry():
         shares.publish_public_share(artifact, memory.existing.expires_at)
     assert error.value.status == 403
     assert memory.calls == ["rollback"]
+
+
+def test_live_preview_cannot_be_published_as_a_public_link():
+    memory = MemoryShares()
+    memory.artifact_row = replace(memory.artifact_row, content_type=LIVE_PREVIEW_TYPE)
+    shares = memory.operations()
+    artifact = shares.locate("workspace", "file", "file")
+
+    with pytest.raises(PublicShareRefused, match="web project") as refusal:
+        shares.publish_public_share(artifact, None)
+
+    assert refusal.value.status == 400
