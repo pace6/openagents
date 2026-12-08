@@ -185,6 +185,33 @@ def test_a_web_project_update_keeps_its_room_and_visibility_and_takes_its_new_ti
         ("workspace.file.uploaded", "human:ben@issue.test", "core", "Next.webproject.zip")]
 
 
+def _zip(*files, entrypoint="index.html", compression=zipfile.ZIP_STORED):
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", compression) as archive:
+        for path, data in files:
+            archive.writestr(path, data)
+        archive.writestr("__openagents_project__.json", json.dumps({"entrypoint": entrypoint}))
+    return out.getvalue()
+
+
+def test_a_public_share_refuses_a_web_project_whose_stored_bundle_is_not_valid(client, db, workspace, store, sign_in):
+    # Public shares open a web project's bundle by the archive rules: not a zip, more than 25 MB
+    # of files, or an entry page the bundle does not hold is a bundle that is not valid.
+    mia = sign_in(workspace, "mia")
+    made = saved(client.post("/v1/web-projects", headers=mia, json=project_body(workspace, visibility="private")))
+    path = store.base_dir / observed(FileRecord, made["id"]).storage_key
+    oversized = _zip(("index.html", b"x" * (25 * 1024 * 1024 + 1)), compression=zipfile.ZIP_DEFLATED)
+    for data in (b"not a zip", oversized, _zip(("index.html", b"x"), entrypoint="other.html")):
+        path.write_bytes(data)
+        refused = client.post("/v1/public-shares", headers=mia, json={
+            "network": workspace["id"], "kind": "file", "id": made["id"]})
+        assert refused.status_code == 400 and "This web project's bundle is invalid" in refused.text, refused.text
+    path.write_bytes(_zip(("index.html", b"<p>ok</p>")))
+    shared = client.post("/v1/public-shares", headers=mia, json={
+        "network": workspace["id"], "kind": "file", "id": made["id"]})
+    assert shared.status_code == 200, shared.text
+
+
 # -- live previews -----------------------------------------------------------------------
 
 def test_a_live_preview_publish_stores_its_url_and_title_record_and_event(client, db, workspace, store, sign_in):

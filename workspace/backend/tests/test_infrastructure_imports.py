@@ -151,6 +151,12 @@ TEMPORARY_IMPORTS = {
     ("app.infrastructure.postgres.files", "app.models", "WorkspaceMember"):
         "Access: the PreviewTickets adapter reads an agent's membership itself, to rebuild a "
         "preview ticket's reader (PreviewTickets.agent_owner).",
+    ("app.services.web_project_archive", "app.business.file_publications", "open_bundle"):
+        "Sharing/Workspace: public shares open a web project's bundle through this forwarding module "
+        "until they read bundles through Files' port.",
+    ("app.services.web_project_archive", "app.business.file_publications", "valid_project_path"):
+        "Sharing/Workspace: public shares check a bundle path through this forwarding module "
+        "until they read bundles through Files' port.",
 }
 BRIDGE_RECEIVERS = ("app.services", "app.infrastructure", "app.business", "app.mods")
 MESSAGE_STAGING_OWNERS = {

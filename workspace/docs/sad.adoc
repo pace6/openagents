@@ -762,6 +762,7 @@ Files decides which files go with a message. Only the first five attachment item
 * The FileEvents adapter and `FileAccess.credential++_++holds` apply the existing Access rule (`app.access.verify++_++workspace++_++access`) to the request's credentials. Owner: Sharing/Workspace push 2.
 * Files' one-to-one chat rule for a publication's room repeats the one-to-one chat check of a browser tab's room check. Owner: Browser.
 * The PreviewTickets adapter reads a person's Workspace role and an agent's membership itself, to rebuild a ticket's reader. Owner: Access.
+* Public shares open a web project's bundle through `services/web++_++project++_++archive`, which forwards to Files' bundle rules, until public shares read bundles through Files' port. Owner: Sharing/Workspace.
 
 *The poster of a video file.* Files decides who owns the poster slot (`poster++_++owner`): a signed-in person by user id, else the unscoped connection that a credential other than the shared Workspace credential names, else the Workspace. Boundary closes the request's session before the poster job runs, because the job can take long.
 
