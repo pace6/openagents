@@ -1,28 +1,16 @@
-from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
 
-from app.business.conversations import Message
 from app.business.issue_discussion import (
-    WORK_FAILED, CommentDraft, FileView, IssueCopyCollision, IssueDiscussions, KnowledgeView,
+    RESULT_NOT_FOUND, WORK_FAILED, CommentDraft, FileView, IssueCopyCollision, KnowledgeView,
     ParticipantEntry, ParticipantFact, RequestRight,
     effective_roster, mentioned_issue_agents, request_access_from_facts,
 )
-from app.business.issues import IssueAttachmentReader, IssueAuthor, IssueRejected
+from app.business.issues import IssueAttachmentReader, IssueAuthor, IssueFileFact, IssueKnowledgeFact, IssueRejected
 
 
-ALICE = IssueAuthor("human:alice@example.net", "Alice")
-BOT = IssueAuthor("openagents:agent-alpha", "Alpha")
-READER = IssueAttachmentReader("human", "alice@example.net")
-ROTATION = SimpleNamespace(agent_name="agent-alpha", status="active", owner_email="owner@example.net")
-BETA = SimpleNamespace(agent_name="agent-beta", status="active", owner_email="beta-owner@example.net")
-
-
-def room(name, *, service=None, status="active"):
-    return SimpleNamespace(id=name, name=name, status=status, service_id=service,
-                           last_event_at=1, created_at=datetime.now(timezone.utc),
-                           participants=[ROTATION])
+from tests.fakes.issues import ALICE, BETA, BOT, READER, ROTATION, File, MemoryAttachments, issue_service, room
 
 
 def test_effective_roster_precedence_and_tombstone():
@@ -54,6 +42,39 @@ def test_exact_mentions_match_once_in_candidate_order():
                                   ["agent-alpha", "agent-beta"]) == ["agent-alpha", "agent-beta"]
 
 
+@pytest.mark.parametrize(("text", "author"), [
+    ("Ordinary discussion", ALICE),
+    ("Email agent-alpha@example.com or help@agent-alpha.test.", ALICE),
+    ("@agent-alpha-longer investigate", ALICE),
+    ("`@agent-alpha` is a handle", ALICE),
+    ("Examples use `@agent-alpha` as a handle.", ALICE),
+    ("```text\n@agent-alpha\n```", ALICE),
+    ("> @agent-alpha quoted request", ALICE),
+    ("Here are my findings.", BOT),
+    ("@agent-alpha investigate", IssueAuthor("openagents:agent-beta", "Beta")),
+])
+def test_passive_comments_keep_the_author_and_text_without_starting_work(text, author):
+    operation, work, issues = issue_service()
+    receipt = operation.comment("issue", author, READER, CommentDraft(text))
+    assert receipt.comment == {"content": text}
+    assert (receipt.channel, receipt.dispatch_error, receipt.wake) == (None, None, None)
+    assert operation.discussion.appended == [(author, text, [], None)]
+    assert work.commits == [["comment", "activity"] if author.source.startswith("human:") else ["comment"]]
+    assert issues.issue.status == "open" and issues.rooms == [] and operation.rooms.posts == []
+
+
+def test_only_agents_on_the_roster_start_work_and_closed_issues_refuse_the_request():
+    operation, work, issues = issue_service()
+    passive = operation.comment("issue", ALICE, READER, CommentDraft("@agent-beta investigate"))
+    assert passive.channel is None and passive.wake is None
+    issues.issue.status = "closed"
+    with pytest.raises(IssueRejected, match="Reopen the issue before asking an agent to work") as refusal:
+        operation.comment("issue", ALICE, READER, CommentDraft("@agent-alpha investigate"))
+    assert refusal.value.reason == "conflict"
+    assert work.commits == [["comment", "activity"]] and work.rollbacks == [[]]
+    assert operation.rooms.posts == []
+
+
 @pytest.mark.parametrize("status,personal,grant,has_roster,setting,expected", [
     ("active", False, False, True, "approval", "approval"),
     ("active", False, False, True, "yes", "yes"),
@@ -66,220 +87,6 @@ def test_issue_request_permission(status, personal, grant, has_roster, setting, 
     agent = SimpleNamespace(agent_name=ROTATION.agent_name, status=status, owner_email=ROTATION.owner_email)
     sources = {ALICE.source, f"human:{ROTATION.owner_email}", BOT.source} if has_roster else {ALICE.source, BOT.source}
     assert request_access_from_facts(agent, READER.email, RequestRight(personal, grant), sources, setting) == expected
-
-
-class MemoryWork:
-    def __init__(self):
-        self.pending = []
-        self.commits = []
-        self.rollbacks = []
-        self.written = False
-        self.copy_collision = False
-
-    def open(self):
-        assert not self.pending
-        self.written = False
-
-    def write(self):
-        self.written = True
-
-    def stage(self, value):
-        self.pending.append(value)
-
-    def commit(self):
-        assert self.written, "The operation did not mark the transaction for commit"
-        self.commits.append(self.pending[:])
-        self.pending.clear()
-
-    def rollback(self):
-        self.rollbacks.append(self.pending[:])
-        self.pending.clear()
-
-    def commit_copy(self):
-        if self.copy_collision:
-            raise IssueCopyCollision()
-        self.commit()
-
-
-class MemoryIssues:
-    def __init__(self, work):
-        self.work = work
-        self.issue = SimpleNamespace(id="issue", workspace_id="workspace", title="Review", description="Check the evidence",
-                                     status="open", created_by=ALICE.source, created_by_name=ALICE.name,
-                                     assignee=None, participants=[{"source": BOT.source, "name": BOT.name}],
-                                     file_ids=[], knowledge_ids=[], closed_at=None)
-        self.rooms = []
-        self.agents = {ROTATION.agent_name: ROTATION, BETA.agent_name: BETA}
-        self.saved_rosters = []
-
-    def get(self, key, *, lock=False):
-        assert key in (self.issue.id, "12")
-        return self.issue
-
-    def linked_rooms(self, issue):
-        return self.rooms[:]
-
-    def agent(self, name):
-        return self.agents.get(name)
-
-    def link_room(self, issue, room_id):
-        self.rooms.append(room(room_id))
-        self.work.stage("issue link")
-
-    def save(self, issue):
-        self.work.stage(f"status: {issue.status}")
-        self.saved_rosters.append(issue.participants[:])
-
-    def touch(self, issue):
-        self.work.stage("activity time")
-
-
-class MemoryDiscussion:
-    def __init__(self, work, issues):
-        self.work = work
-        self.issues = issues
-        self.sharing_reads = []
-        self.copies = {}
-        self.copy_lookups = []
-
-    def room(self, name):
-        return room(name)
-
-    def authors(self, issue):
-        return []
-
-    def active_agents(self):
-        return list(self.issues.agents.values())
-
-    def event(self, event_id):
-        return SimpleNamespace(id=event_id, network_id="workspace", target="channel/existing-work",
-                               type="workspace.message.posted", source=BOT.source, payload={"content": "Found it"})
-
-    def copied(self, issue_id, event_id):
-        self.copy_lookups.append((issue_id, event_id))
-        return self.copies.get((issue_id, event_id))
-
-    def append(self, issue, author, text, file_ids, source_event_id):
-        self.work.stage("comment")
-        return {"content": text}
-
-    def comment_receipt(self, comment):
-        return comment
-
-    def latest(self, rooms):
-        return {room.name: {"content": room.name} for room in rooms}
-
-    def discussion(self, issue, rooms, limit=None):
-        return [{"content": room.name, "file_ids": ["visible", "hidden"], "author": BOT.source,
-                 "author_name": BOT.name} for room in rooms]
-
-    def sharing(self, issue, email):
-        self.sharing_reads.append((issue.id, email))
-        return "approval" if email == ROTATION.owner_email else "no"
-
-    def save_sharing(self, issue, email, mode):
-        self.work.stage(("sharing", issue.id, email, mode))
-
-    def issue_by_id(self, key):
-        return self.issues.get(key)
-
-    def ordered_files(self, ids):
-        assert not ids
-        return []
-
-    def knowledge_references(self, ids):
-        assert not ids
-        return []
-
-
-class MemoryAccess:
-    def __init__(self, work, allowed):
-        self.work = work
-        self.allowed = allowed
-        self.commits_before_request_check = []
-        self.participants = {
-            ("human", ALICE.source.removeprefix("human:")): ParticipantFact(ALICE.name),
-            ("agent", "yumi"): ParticipantFact("Yumi", personal_assistant=True),
-        }
-
-    def participant(self, kind, key):
-        return self.participants.get((kind, key))
-
-    def can_view_room(self, reader, name):
-        return name != "private"
-
-    def can_request(self, agent, email):
-        self.commits_before_request_check.append(len(self.work.commits))
-        return RequestRight(False, self.allowed)
-
-    def public_room(self, room):
-        return room.name != "private"
-
-    def owner_name(self, email):
-        return "Beta owner" if email == BETA.owner_email else "The agent owner"
-
-    def file_facts(self, ids, reader):
-        return [(FileView(id_, f"{id_}.txt", "text/plain", 5), id_ == "visible") for id_ in ids]
-
-    def knowledge_facts(self, ids, reader):
-        return [(KnowledgeView(id_, id_, id_), id_ == "allowed") for id_ in ids]
-
-
-class MemorySignals:
-    def __init__(self, work):
-        self.work = work
-
-    def activity(self, *_):
-        self.work.stage("activity")
-
-    def participants_added(self, issue, author, recipients):
-        self.work.stage(("participants added", recipients))
-
-    def result_shared(self, *_):
-        self.work.stage("result shared")
-
-
-class MemoryBridges:
-    def discussion_approvals(self, workspace, rooms):
-        assert workspace == "workspace"
-        return rooms
-
-    def discussion_receipt(self, approval):
-        return approval
-
-
-class MemoryRooms:
-    def __init__(self, work, failure, event_writes):
-        self.work = work
-        self.failure = failure
-        self.event_writes = iter(event_writes)
-        self.commits_before_authorization = []
-
-    def workspace_id(self):
-        return "workspace"
-
-    def event_write_allowed(self):
-        self.commits_before_authorization.append(len(self.work.commits))
-        return next(self.event_writes)
-
-    def stage_room(self, request):
-        self.work.stage("room creation")
-        return "issue-work-new"
-
-    def stage_post(self, room, request, text, files):
-        self.work.stage("kickoff")
-        if self.failure:
-            raise IssueRejected("invalid", "Could not save kickoff")
-        return Message("msg", "workspace", "workspace.message.posted", request.author.source,
-                       f"channel/{room}", 23, {"content": text}, {}, "network")
-
-
-def issue_service(*, allowed=True, failure=False, event_writes=(True, True)):
-    work = MemoryWork()
-    issues = MemoryIssues(work)
-    operation = IssueDiscussions(work, issues, MemoryDiscussion(work, issues), MemoryAccess(work, allowed),
-                                 None, MemorySignals(work), MemoryBridges(), MemoryRooms(work, failure, event_writes))
-    return operation, work, issues
 
 
 def test_hidden_work_and_unreadable_attachments_do_not_enter_readback():
@@ -297,13 +104,29 @@ def test_hidden_work_and_unreadable_attachments_do_not_enter_readback():
     assert [entry.id for entry in result.knowledge] == ["allowed"]
 
 
-def test_new_work_commits_comment_room_link_post_and_status_separately():
-    operation, work, _ = issue_service()
-    result = operation.comment("issue", ALICE, READER, CommentDraft("@agent-alpha check this"))
+@pytest.mark.parametrize("content", ["@agent-alpha", "@agent-alpha check this"])
+def test_new_work_commits_comment_room_link_post_and_status_separately(content):
+    operation, work, issues = issue_service()
+    result = operation.comment("issue", ALICE, READER, CommentDraft(content))
     assert result.dispatch_error is None
     assert result.channel == "issue-work-new" and result.wake.target == "channel/issue-work-new"
+    assert result.comment == {"content": content}
+    assert (issues.issue.status, issues.issue.assignee) == ("in_progress", None)
+    assert operation.rooms.posts[0][1].agents == ("agent-alpha",)
     assert work.commits == [["comment", "activity"], ["room creation"], ["issue link"], ["kickoff"],
                             ["status: in_progress"]]
+
+
+def test_start_and_continue_issue_work_clear_the_previous_lane_rank():
+    operation, _, issues = issue_service(event_writes=(True, True, True))
+    channels = []
+    for _ in range(2):
+        issues.issue.status = "open"
+        issues.issue.kanban_position = 1024
+        receipt = operation.comment("issue", ALICE, READER, CommentDraft("@agent-alpha check this"))
+        channels.append(receipt.channel)
+        assert (issues.issue.status, issues.issue.kanban_position) == ("in_progress", None)
+    assert channels == ["issue-work-new", "issue-work-new"]
 
 
 def test_failed_kickoff_does_not_undo_comment_room_or_link():
@@ -316,6 +139,15 @@ def test_failed_kickoff_does_not_undo_comment_room_or_link():
     assert work.rollbacks == [["kickoff"]]
 
 
+def test_failed_creation_keeps_the_saved_comment_and_does_not_start_work():
+    operation, work, issues = issue_service(failure="room")
+    receipt = operation.comment("issue", ALICE, READER, CommentDraft("@agent-alpha check this"))
+    assert receipt.comment == {"content": "@agent-alpha check this"}
+    assert (receipt.dispatch_error, receipt.channel, receipt.wake) == (WORK_FAILED, None, None)
+    assert issues.issue.status == "open" and issues.rooms == []
+    assert work.commits == [["comment", "activity"]] and work.rollbacks == [[]]
+
+
 def test_continuation_omits_room_and_link_commits():
     operation, work, issues = issue_service()
     issues.rooms = [room("existing-work"), room("private")]
@@ -323,6 +155,112 @@ def test_continuation_omits_room_and_link_commits():
     assert result.channel == "existing-work"
     assert result.wake.payload["content"] == "@agent-alpha check this"
     assert work.commits == [["comment", "activity"], ["kickoff"], ["status: in_progress"]]
+
+
+def test_mentions_continue_the_latest_room_and_replies_use_the_referenced_room():
+    operation, _, issues = issue_service()
+    first, newer = room("existing-work"), room("newer")
+    newer.last_event_at = first.last_event_at + 1
+    issues.rooms = [first, newer]
+    quote = "\n> @agent-beta old request"
+    continued = operation.comment("issue", ALICE, READER, CommentDraft("@agent-alpha Follow up" + quote))
+    replied = operation.comment("issue", ALICE, READER, CommentDraft("@agent-alpha Fix this one" + quote,
+                                                                  reply_to_event_id="event"))
+    assert [continued.channel, replied.channel] == [newer.name, first.name]
+    assert [entry[2] for entry in operation.rooms.posts] == ["@agent-alpha Follow up" + quote, "@agent-alpha Fix this one" + quote]
+    assert [entry[1].agents for entry in operation.rooms.posts] == [("agent-alpha",), ("agent-alpha",)]
+    assert issues.rooms == [first, newer]
+
+
+@pytest.mark.parametrize(("case", "reason", "message"), [
+    ("missing", "missing", RESULT_NOT_FOUND),
+    ("unlinked", "missing", RESULT_NOT_FOUND),
+    ("thinking", "missing", RESULT_NOT_FOUND),
+    ("archived", "conflict", "This thread cannot receive replies"),
+    ("other-agent", "invalid", "Mention an agent in the thread you are replying to"),
+    ("bot-author", "invalid", "Only human comments can reply to agent work"),
+])
+def test_invalid_issue_work_reply_saves_nothing(case, reason, message):
+    operation, work, issues = issue_service()
+    if case != "unlinked":
+        issues.rooms = [room("existing-work", status="archived" if case == "archived" else "active")]
+    if case == "thinking":
+        operation.discussion.events["event"].payload["message_type"] = "thinking"
+    issues.issue.participants.append({"source": "openagents:agent-beta", "name": "Beta"})
+    content = "@agent-beta hi" if case == "other-agent" else "@agent-alpha hi"
+    author = BOT if case == "bot-author" else ALICE
+    with pytest.raises(IssueRejected) as refusal:
+        operation.comment("issue", author, READER, CommentDraft(content, reply_to_event_id="missing" if case == "missing" else "event"))
+    assert (refusal.value.reason, str(refusal.value)) == (reason, message)
+    assert work.commits == [] and work.rollbacks == [[]]
+    assert operation.discussion.appended == [] and operation.rooms.posts == []
+
+
+@pytest.mark.parametrize("case", ["unlinked", "human", "status", "missing"])
+def test_copy_refuses_unlinked_or_nonchat_results(case):
+    operation, work, issues = issue_service()
+    if case != "unlinked":
+        issues.rooms = [room("existing-work")]
+    if case == "human":
+        operation.discussion.events["event"].source = ALICE.source
+    elif case == "status":
+        operation.discussion.events["event"].payload["message_type"] = "status"
+    with pytest.raises(IssueRejected) as refusal:
+        operation.copy_linked_result("issue", ALICE, READER, "missing" if case == "missing" else "event", CommentDraft(""))
+    assert (refusal.value.reason, str(refusal.value)) == ("missing", RESULT_NOT_FOUND)
+    assert work.commits == [] and operation.discussion.appended == []
+
+
+def test_kickoff_keeps_issue_and_comment_context_and_excludes_private_room_posts():
+    operation, work, issues = issue_service()
+    operation.attachments = MemoryAttachments()
+    operation.attachments.entries["request"] = IssueKnowledgeFact("request", True, True)
+    operation.discussion.knowledge = {
+        "request": KnowledgeView("request", "Runtime guide @agent-beta", "runtime-guide"),
+        "issue-guide": KnowledgeView("issue-guide", "Issue guide", "issue-guide"),
+    }
+    evidence = FileView("evidence", "evidence.txt", "text/plain", 5)
+    operation.attachments.records["evidence"] = IssueFileFact(File("evidence", "private"), True, True)
+    operation.attachments.shareable.add("evidence")
+    operation.discussion.files["evidence"] = evidence
+    issues.issue.file_ids = ["evidence"]
+    issues.issue.knowledge_ids = ["issue-guide"]
+    issues.issue.description = "Earlier context mentions @agent-beta"
+    public, private = room("public"), room("private")
+    public.participants = private.participants = [BETA]
+    issues.rooms = [public, private]
+    receipt = operation.comment("issue", ALICE, READER, CommentDraft(
+        "@agent-alpha investigate", file_ids=("evidence",), knowledge_ids=("request", "request"),
+    ))
+    assert receipt.channel == "issue-work-new" and receipt.dispatch_error is None
+    assert receipt.comment["content"].count("@knowledge:runtime-guide") == 1
+    (_, request, content, files), = operation.rooms.posts
+    assert request.agents == ("agent-alpha",)
+    assert "Earlier context mentions @agent-beta" in content and "@knowledge:issue-guide" in content
+    assert "@knowledge:runtime-guide" in content and "openagents:agent-alpha): public" in content
+    assert "openagents:agent-alpha): private" not in content and files == [evidence]
+    assert issues.issue.knowledge_ids == ["issue-guide"] and issues.issue.assignee is None
+    assert operation.attachments.promoted == ["evidence"] and work.committed == 5
+
+
+@pytest.mark.parametrize(("kind", "availability"), [
+    ("knowledge", "private"), ("knowledge", "foreign"), ("knowledge", "missing"), ("knowledge", "deleted"),
+    ("file", "private"), ("file", "foreign"),
+])
+def test_comment_checks_attachment_access_before_saving_or_dispatching(kind, availability):
+    operation, work, _ = issue_service()
+    operation.attachments = MemoryAttachments()
+    if availability in {"private", "deleted"}:
+        active = availability == "private"
+        operation.attachments.entries["unavailable"] = IssueKnowledgeFact("unavailable", active, False)
+        operation.attachments.records["unavailable"] = IssueFileFact(File("unavailable", "private"), active, False)
+    field = "file_ids" if kind == "file" else "knowledge_ids"
+    draft = CommentDraft("@agent-alpha investigate", **{field: ("unavailable",)})
+    with pytest.raises(IssueRejected, match=f"Selected {kind} is unavailable") as refusal:
+        operation.comment("issue", ALICE, READER, draft)
+    assert refusal.value.reason == "missing"
+    assert work.commits == [] and work.rollbacks == [[]]
+    assert operation.rooms.posts == [] and operation.discussion.appended == [] and operation.attachments.promoted == []
 
 
 def test_request_refusal_keeps_the_comment_and_does_not_start_work():
@@ -397,11 +335,15 @@ def test_copy_collision_uses_the_submitted_route_key(winner_exists):
     assert work.rollbacks[0] == ["comment", "result shared"] and work.commits == []
 
 
-@pytest.mark.parametrize(("agent", "reason"), [("yumi", "forbidden"), ("absent", "invalid")])
-def test_participant_refusal_saves_none_of_the_entries(agent, reason):
+@pytest.mark.parametrize(("invalid", "reason"), [
+    (ParticipantEntry("agent", "yumi"), "forbidden"),
+    (ParticipantEntry("agent", "absent"), "invalid"),
+    (ParticipantEntry("human", "outsider@example.com"), "invalid"),
+])
+def test_participant_refusal_saves_none_of_the_entries(invalid, reason):
     operation, work, issues = issue_service()
     previous = issues.issue.participants[:]
-    entries = [ParticipantEntry("human", ALICE.source.removeprefix("human:")), ParticipantEntry("agent", agent)]
+    entries = [ParticipantEntry("human", ALICE.source.removeprefix("human:")), invalid]
     with pytest.raises(IssueRejected) as error:
         operation.add_participants("issue", ALICE, entries)
     assert error.value.reason == reason
@@ -418,11 +360,49 @@ def test_add_participants_writes_the_roster_before_signalling():
     assert work.commits == [["activity time", "status: open", ("participants added", {"reader@example.net"})]]
 
 
+def test_adding_a_person_and_agent_twice_does_not_duplicate_the_roster_or_start_work():
+    operation, work, issues = issue_service()
+    issues.issue.participants = []
+    operation.access.participants[("agent", "agent-alpha")] = ParticipantFact(BOT.name)
+    contents = [ParticipantEntry("human", ALICE.source.removeprefix("human:").upper()),
+                ParticipantEntry("agent", "agent-alpha")]
+    expected = [{"source": ALICE.source, "name": ALICE.name}, {"source": BOT.source, "name": BOT.name}]
+    for _ in range(2):
+        assert operation.add_participants("issue", ALICE, contents) == expected
+    assert issues.issue.participants == expected
+    assert issues.issue.status == "open" and issues.rooms == [] and operation.rooms.posts == []
+    assert all(not isinstance(effect, tuple) or effect[1] == set() for effect in work.commits[-1])
+
+
 def test_remove_agent_persists_the_tombstone():
     operation, work, issues = issue_service()
     operation.remove_agent("issue", ParticipantEntry("agent", " agent-alpha "))
     assert issues.saved_rosters == [[{"source": BOT.source, "name": "agent-alpha", "removed": True}]]
     assert work.commits == [["activity time", "status: open"]]
+
+
+def test_tombstone_blocks_an_inferred_agent_until_it_is_added_again():
+    operation, work, issues = issue_service()
+    linked = room("existing-work")
+    issues.rooms = [linked]
+    issues.issue.participants = []
+    operation.access.participants[("agent", "agent-alpha")] = ParticipantFact(BOT.name)
+    participants = operation.read_discussion("issue", READER).participants
+    assert next(entry for entry in participants if entry["source"] == BOT.source)["request_access"] == "yes"
+
+    entry = ParticipantEntry("agent", "agent-alpha")
+    operation.remove_agent("issue", entry)
+    read = operation.read_discussion("issue", READER)
+    assert read.rooms == [linked] and BOT.source not in {person["source"] for person in read.participants}
+    passive = operation.comment("issue", ALICE, READER, CommentDraft("@agent-alpha Follow up"))
+    assert passive.channel is None and passive.wake is None and passive.dispatch_error is None
+    assert work.commits[-1] == ["comment", "activity"] and operation.rooms.posts == []
+    assert issues.issue.participants == [{"source": BOT.source, "name": "agent-alpha", "removed": True}]
+
+    operation.add_participants("issue", ALICE, [entry])
+    active = operation.comment("issue", ALICE, READER, CommentDraft("@agent-alpha Follow up"))
+    assert active.channel == linked.name and active.wake is not None
+    assert issues.rooms == [linked]
 
 
 def test_set_agent_sharing_persists_the_preference_and_roster_without_touching_activity():
