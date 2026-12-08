@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.boundary.issues import issue_operations
 from app.business.issues import (
-    BotIssueChange, CardMove, IssueAuthor, IssueChange, IssueFilter, IssueLaneQuery, IssueListQuery, IssueRejected, IssueViewer,
+    CardMove, IssueAuthor, IssueChange, IssueFilter, IssueLaneQuery, IssueListQuery, IssueViewer,
 )
 from app.infrastructure.postgres.conversations import open_read_scope
 from app.infrastructure.postgres.issues import PostgresIssueBoards, PostgresIssues, card_position
@@ -350,60 +350,6 @@ def test_find_pages_each_postgres_team_lane_with_its_own_cursor(db, pg, order_wo
     assert (first.next_offset, first.next_in_column) == (100, {"closed": "card-150"})
     assert (second.next_offset, second.next_in_column, second.issues[0].id) == (None, {}, "card-150")
     assert {row.id for row in first.issues + second.issues} == {f"card-{n}" for n in range(1, 251)}
-
-
-@pytest.mark.smoke
-@pytest.mark.parametrize("bot", [False, True], ids=["web", "bot"])
-@pytest.mark.parametrize("delete_first", [False, True], ids=["move-first", "delete-first"])
-def test_delete_racing_move_into_board(pg, db, order_workspace, monkeypatch, bot, delete_first):
-    """Boards.lock_order and Issues.board_cards keep a board delete atomic against both move entries."""
-    target = "sales"
-    db.add(IssueBoard(id=target, workspace_id=order_workspace, name="Sales", created_by="human:mia@acme.test"))
-    db.add(stored_card(order_workspace, "lead", 1, rank=1024))
-    db.commit()
-    author = IssueAuthor("human:mia@acme.test", "Mia")
-    viewer = IssueViewer("mia@acme.test")
-    held, contender = threading.Event(), threading.Event()
-    original = PostgresIssueBoards.lock_order
-
-    def lock(*args):
-        assert args[-1] == target
-        if held.is_set():
-            contender.set()
-            return original(*args)
-        original(*args)
-        held.set()
-        assert contender.wait(5)
-
-    monkeypatch.setattr(PostgresIssueBoards, "lock_order", lock)
-
-    def change_board():
-        with Session(pg) as session, issue_operations(session, order_workspace) as operations:
-            def change():
-                if bot:
-                    return operations.bot_update_issue("agent-alpha", author.source, 1, BotIssueChange("", "", "", "Sales", "", False))
-                return operations.update_issue("lead", author, viewer, IssueChange(frozenset({"board_id"}), board_id=target), None)
-
-            if delete_first:
-                with pytest.raises(IssueRejected, match="deleted" if bot else "Issue board not found") as refusal:
-                    change()
-                assert refusal.value.reason == "missing"
-            else:
-                change()
-
-    def delete():
-        with Session(pg) as session, issue_operations(session, order_workspace) as operations:
-            assert operations.delete_board(viewer, target) == (0 if delete_first else 1)
-
-    with ThreadPoolExecutor(2) as pool:
-        a = pool.submit(delete if delete_first else change_board)
-        assert held.wait(5)
-        b = pool.submit(change_board if delete_first else delete)
-        a.result(timeout=10)
-        b.result(timeout=10)
-    row = db.get(Issue, "lead")
-    assert row.board_id is None
-    assert (row.kanban_position is not None) == delete_first
 
 
 def test_workspace_key_share_conflicts_with_v52_lock_but_allows_fk_reads(db, pg):

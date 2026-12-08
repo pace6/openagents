@@ -548,3 +548,17 @@ def test_a_guest_asking_learns_nothing_of_the_rooms(client, workspace, db):
 def test_the_run_note_names_the_room_tools():
     note = bot_issues.run_note("ref", tool_only=True)
     assert "workspace_room_activity" in note and "workspace_search_knowledge" in note
+
+
+def test_a_run_opens_an_issue_for_the_asker_on_a_board_it_makes(client, workspace, db):
+    cfg = _team(db, workspace)
+    ref = bot_issues.run_reference(cfg, "channel/general", f"human:{ASKER}")
+    got = _post(client, {"reference": ref, "tool": "workspace_create_issue",
+                         "args": {"title": "ยอดตก", "board": "ขาย", "create_board": True, "assignee": "asker"}})
+    assert got["ok"] is True and "#1" in got["text"]
+    db.expire_all()
+    issue = db.execute(select(Issue).where(Issue.workspace_id == workspace["id"])).scalar_one()
+    board = db.execute(select(IssueBoard).where(IssueBoard.workspace_id == workspace["id"])).scalar_one()
+    assert issue.created_by == "openagents:nok" and issue.assignee == f"human:{ASKER}" and issue.board_id == board.id
+    listed = _post(client, {"reference": ref, "tool": "workspace_list_boards", "args": {}})
+    assert "ขาย" in listed["text"]
