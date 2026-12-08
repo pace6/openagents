@@ -6,6 +6,8 @@ are in test_files_characterization_doors.py. The attachment pins below call the
 shared reads directly, for the rules each caller inherits.
 """
 
+import pytest
+
 import time
 
 from sqlalchemy import select
@@ -17,6 +19,8 @@ from tests.characterization_helpers import machine, saved, sign_in  # noqa: F401
 from tests.files_helpers import add_file, event_types, outside_world, row, store  # noqa: F401
 from tests.test_bot_files import _said, _setup_files
 from tests.test_grokbot import OWNER, _call, _grant, session_secret  # noqa: F401
+
+pytestmark = pytest.mark.smoke
 
 
 def _person(email):

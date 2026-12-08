@@ -1,0 +1,960 @@
+"""File routes and their wire contracts with memory Files ports."""
+
+import base64
+import hashlib
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import pytest
+
+from app.boundary import files as boundary
+from app.business.file_publications import FilePublications, PublicationRoom
+from app.business.file_writes import FileWrites
+from app.business.files import FileReads, RightFact
+from app.config import config
+from app.models import CloudAgentConfig, Node, Workspace, WorkspaceMember
+from app.storage import StoredSizeMismatch
+from tests.characterization_helpers import sign_in  # noqa: F401
+from tests.fakes.files import (
+    File, MemoryAccess, MemoryContent, MemoryDownloads, MemoryEvents, MemoryLinks, MemoryNotes,
+    MemoryPlacement, MemoryRecords, MemoryRooms, MemoryTickets, MemoryWork, split,
+)
+from tests.files_helpers import FILE_LAYOUT
+
+
+@pytest.fixture
+def file_http(client, db, sign_in, monkeypatch):
+    workspace = Workspace(name="Files wire", require_login=True, password_hash="files-wire-token")
+    db.add(workspace)
+    db.commit()
+    workspace_id = workspace.id
+    signed = sign_in({"id": workspace_id}, "mia")
+    viewer = sign_in({"id": workspace_id}, "vic", "viewer")
+    machine = {"X-Workspace-Token": workspace.password_hash}
+    log = []
+    access = MemoryAccess(log, credentials={signed["Authorization"]: "member", viewer["Authorization"]: "viewer",
+                                             workspace.password_hash: "owner"})
+    records = MemoryRecords(log, workspace=workspace_id, access=access)
+    content = MemoryContent(log)
+    work = MemoryWork(log)
+    reads = FileReads(records, content, access, lambda: 4096)
+    placement = MemoryPlacement(log)
+    writes = FileWrites(work, records, content, access, MemoryLinks(log), placement,
+                        MemoryNotes(log), MemoryDownloads(log), MemoryEvents(log), lambda: 4096, reads.bot_reader)
+    rooms = MemoryRooms(log)
+    tickets = MemoryTickets(log, open_workspaces=[workspace_id], roles={"mia@issue.test": "member", "vic@issue.test": "viewer"},
+                            access=access)
+    publications = FilePublications(work, records, content, access, rooms, tickets, split)
+
+    @contextmanager
+    def scope(_db, opened_workspace):
+        assert opened_workspace is None or str(opened_workspace) == workspace_id
+        yield
+
+    original = boundary._operations, boundary._writes, boundary._open_scope, boundary._room_folder
+    original_publications = boundary._publications
+    events = []
+    monkeypatch.setattr(boundary, "record_file_change", lambda db, ws, change, token: events.append(change))
+    boundary.bind_files(reads, writes, scope, boundary._room_folder)
+    boundary.bind_file_publications(publications)
+    try:
+        yield SimpleNamespace(client=client, workspace=workspace_id, machine=machine, signed=signed, viewer=viewer,
+                              records=records.records, access=access, content=content.stored, events=events,
+                              placement=placement, rooms=rooms, tickets=tickets, opened_content=content, calls=log)
+    finally:
+        boundary.bind_files(*original)
+        boundary.bind_file_publications(original_publications)
+
+
+def add_file(world, file_id, name, content_type, data):
+    file = File(file_id, name, workspace_id=world.workspace, content_type=content_type, size=len(data),
+                visibility="public")
+    world.records[file.id] = file
+    world.content[file.storage_key] = data
+    return file
+
+
+def test_file_download_wire_streams_video_ranges_and_only_compresses_full_text(file_http):
+    world = file_http
+    data = bytes(range(256)) * 4096
+    video = add_file(world, "clip", "clip.mp4", "video/mp4", data)
+    video.visibility, video.owner = "private", "human:mia@issue.test"
+    url = f"/v1/files/{video.id}"
+    compressed = {**world.signed, "Accept-Encoding": "gzip"}
+    part = world.client.get(url, headers={**compressed, "Range": "bytes=-7"})
+    assert (part.status_code, part.content) == (206, data[-7:])
+    assert part.headers["content-range"] == "bytes 1048569-1048575/1048576"
+    assert part.headers["content-length"] == "7" and part.headers["accept-ranges"] == "bytes"
+    assert part.headers["content-type"] == "video/mp4" and part.headers["x-content-type-options"] == "nosniff"
+    assert part.headers["content-disposition"].startswith("attachment;") and "content-encoding" not in part.headers
+    assert ("open", video.id, (len(data) - 7, len(data) - 1)) in world.calls
+    stale = world.client.get(url, headers={**compressed, "Range": "bytes=0-1", "If-Range": '"stale"'})
+    assert stale.status_code == 200 and stale.content == data and "content-encoding" not in stale.headers
+    assert world.client.get(url, headers=compressed).content == data
+    assert ("open", video.id, None) in world.calls and ("load", video.id) not in world.calls
+
+    world.calls.clear()
+    unsatisfiable = {"Range": "bytes=9999999-"}
+    refused = world.client.get(url, headers={**world.signed, **unsatisfiable})
+    assert refused.status_code == 416 and refused.headers["content-range"] == "bytes */1048576"
+    for headers in ({}, world.viewer):
+        denied = world.client.get(url, headers={**headers, **unsatisfiable})
+        assert denied.status_code in {401, 403} and "content-range" not in denied.headers
+    assert not {"open", "load"} & {call[0] for call in world.calls if isinstance(call, tuple)}
+
+    video.content_type, video.filename = "text/markdown", "report.md"
+    assert world.client.get(url, headers=compressed).headers["content-encoding"] == "gzip"
+    text_range = world.client.get(url, headers={**compressed, "Range": "bytes=0-2047"})
+    assert (text_range.status_code, text_range.content) == (206, data[:2048])
+    assert "content-encoding" not in text_range.headers
+
+
+def test_file_download_wire_serves_html_as_attachment_and_maps_an_inconsistent_object(file_http, monkeypatch):
+    world = file_http
+    file = add_file(world, "document", "document.html", "text/html", b"<p>hello</p>")
+    url = f"/v1/files/{file.id}"
+    headers = {**world.signed, "Range": "bytes=0-1"}
+    served = world.client.get(url, headers=headers)
+    assert (served.status_code, served.content) == (206, b"<p")
+    assert served.headers["content-type"].startswith("text/html")
+    assert served.headers["content-disposition"].startswith("attachment;")
+
+    def shorter(*_):
+        raise StoredSizeMismatch("Stored content was shorter than the record")
+
+    monkeypatch.setattr(world.opened_content, "open", shorter)
+    refused = world.client.get(url, headers=headers)
+    assert (refused.status_code, refused.json()) == (
+        500, {"code": 500, "message": "Stored file size does not match its record", "data": None},
+    )
+
+
+def test_file_download_uses_the_query_readers_credential_and_refuses_a_scoped_connection(file_http, db):
+    world = file_http
+    private = add_file(world, "photo", "mine.png", "image/png", b"png")
+    private.owner, private.visibility = "human:mia@issue.test", "private"
+    url = f"/v1/files/{private.id}"
+    token = world.machine["X-Workspace-Token"]
+    owner = world.signed["Authorization"].removeprefix("Bearer ")
+    nonowner = world.viewer["Authorization"].removeprefix("Bearer ")
+    direct = world.client.get(url, params={"token": token, "access_token": owner})
+    assert direct.status_code == 200 and direct.content == b"png"
+    assert direct.headers["content-disposition"].startswith("inline;")
+    assert world.client.get(url, params={"token": token}).status_code == 200
+    trailing = world.client.get(url, params={"token": token}, headers={"Range": "bytes=1-"})
+    assert (trailing.status_code, trailing.content, trailing.headers["content-range"]) == (206, b"ng", "bytes 1-2/3")
+    assert world.client.get(url, params={"token": token, "access_token": nonowner}).status_code == 403
+
+    db.add(Node(workspace_id=world.workspace, node_key="scoped-files", token="scoped-files-token",
+                scope_channel="invite-room", scope_agent="only-agent"))
+    db.commit()
+    for credential in ({"params": {"token": "scoped-files-token"}},
+                       {"headers": {"X-Workspace-Token": "scoped-files-token"}}):
+        refused = world.client.get(url, **credential)
+        assert (refused.status_code, refused.json()) == (
+            401, {"code": 401, "message": "Invalid workspace credentials", "data": None},
+        )
+
+
+def test_file_info_wire_uses_access_metadata_and_only_download_reaches_trashed_bytes(file_http):
+    world = file_http
+    note = add_file(world, "draft", "draft.md", "text/markdown", b"secret")
+    note.owner, note.visibility = "human:mia@issue.test", "private"
+    url = f"/v1/files/{note.id}"
+    info = world.client.get(url + "/info", headers=world.signed)
+    assert info.status_code == 200
+    assert info.json()["data"] == {
+        "id": "draft", "filename": "draft.md", "size": 6, "content_type": "text/markdown",
+        "uploaded_by": None, "channel_name": None, "created_at": None, "owner": "human:mia@issue.test",
+        "owner_label": "mia@issue.test", "visibility": "private", "effective_visibility": "private", "can_manage": True,
+    }
+    denied = world.client.get(url + "/info", headers=world.viewer)
+    assert (denied.status_code, denied.json()["message"]) == (403, "No access to this file")
+    note.status = "deleted"
+    owner = world.client.get(url, headers=world.signed)
+    assert (owner.status_code, owner.content) == (200, b"secret")
+    assert world.client.get(url, headers=world.viewer).status_code == 403
+    for view in ("/info", "/poster"):
+        hidden = world.client.get(url + view, headers=world.signed)
+        assert hidden.status_code == 404
+    params = {"network": world.workspace, "status": "deleted"}
+    listed = world.client.get("/v1/files", headers=world.signed, params=params).json()["data"]
+    assert [(row["id"], row["status"]) for row in listed["files"]] == [("draft", "deleted")]
+    assert listed["storage"] == {"used_bytes": 6, "active_bytes": 0, "trash_bytes": 6, "limit_bytes": None}
+    assert world.client.get("/v1/files", headers=world.viewer, params=params).json()["data"]["files"] == []
+
+
+def test_file_poster_wire_skips_inaccessible_and_nonvideo_records_and_reports_busy(file_http, monkeypatch):
+    from app.services.video_poster import PosterBusy
+
+    world = file_http
+    poster = world.opened_content
+    poster.poster_result = "image from store"
+    video = add_file(world, "clip", "clip.mp4", "video/mp4", b"video")
+    video.owner, video.visibility = "human:mia@issue.test", "private"
+    text = add_file(world, "plain", "note.txt", "text/plain", b"note")
+    world.access.user_ids["mia@issue.test"] = "owner-id"
+    assert world.client.get(f"/v1/files/{video.id}/poster", headers=world.viewer).status_code == 403
+    absent = world.client.get(f"/v1/files/{text.id}/poster", headers=world.signed)
+    assert absent.json() == {"code": 0, "message": "ok", "data": {"image": None}}
+    assert not any(call[0] == "poster" for call in world.calls if isinstance(call, tuple))
+
+    shown = world.client.get(f"/v1/files/{video.id}/poster", headers=world.signed | world.machine)
+    assert shown.json() == {"code": 0, "message": "ok", "data": {"image": "image from store"}}
+    assert ("poster", video.id, video.storage_key, video.size, ("user", "owner-id")) in world.calls
+
+    def busy(*_):
+        raise PosterBusy()
+
+    monkeypatch.setattr(poster, "poster", busy)
+    refused = world.client.get(f"/v1/files/{video.id}/poster", headers=world.signed)
+    assert (refused.status_code, refused.headers["Retry-After"], refused.json()) == (
+        429, "1", {"code": 429, "message": "Poster worker busy", "data": None},
+    )
+
+
+@pytest.fixture
+def readable_file_layout(file_http):
+    start = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    for i, (name, owner, visibility) in enumerate(FILE_LAYOUT):
+        record = add_file(file_http, name, name, "text/markdown", b"abc")
+        record.owner, record.visibility = owner, visibility
+        record.created_at = start + timedelta(minutes=i)
+    file_http.access.reads["mia@issue.test"] = {"Reports/deep/q4.md"}
+    return file_http
+
+
+def test_list_storage_is_unfiltered_and_only_appears_on_the_first_page(file_http):
+    world = file_http
+    url = "/v1/files"
+    params = {"network": world.workspace}
+    empty = world.client.get(url, headers=world.machine, params=params)
+    assert empty.status_code == 200, empty.text
+    assert empty.json()["data"]["storage"]["used_bytes"] == 0
+    visible = add_file(world, "one", "a.txt", "text/plain", b"a" * 120)
+    visible.channel_name = "channel-a"
+    private = add_file(world, "private", "private.txt", "text/plain", b"p" * 300)
+    private.owner, private.visibility = "human:someone@example.com", "private"
+    add_file(world, "deleted", "deleted.txt", "text/plain", b"x" * 80).status = "deleted"
+    first = world.client.get(url, headers=world.machine, params={**params, "channel_name": "channel-a", "limit": 1})
+    assert first.status_code == 200, first.text
+    assert first.json()["data"] == {"total": 1, "storage": {
+        "used_bytes": 500, "active_bytes": 420, "trash_bytes": 80, "limit_bytes": None,
+    }, "files": [{
+        "id": visible.id, "filename": "a.txt", "content_type": "text/plain", "size": 120, "uploaded_by": None,
+        "channel_name": "channel-a", "status": "active", "created_at": None, "owner": None, "owner_label": None,
+        "visibility": "public", "effective_visibility": "public", "can_manage": True,
+    }]}
+    later = world.client.get(url, headers=world.machine, params={**params, "offset": 1})
+    assert later.status_code == 200, later.text
+    assert "storage" not in later.json()["data"]
+    denied = world.client.get(url, headers={"X-Workspace-Token": "wrong-token"}, params=params)
+    assert denied.status_code == 401
+    assert denied.json() == {"code": 401, "message": "Invalid workspace credentials", "data": None}
+
+
+def test_browse_reads_folder_paths_kind_filter_and_continuation_on_the_wire(file_http):
+    world = file_http
+    for key, name, kind in (
+        ("report", "docs/report.pdf", "application/pdf"),
+        ("notes", "docs/notes.md", "text/markdown"),
+        ("data", "docs/deep/data.csv", "text/csv"),
+        ("literal", "logs/100%_done.txt", "text/plain"),
+        ("wildcard", "logs/100XYdone.txt", "text/plain"),
+    ):
+        add_file(world, key, name, kind, b"x")
+    url = "/v1/files/browse"
+    root = {"network": world.workspace, "recursive": "true"}
+
+    def browse(**params):
+        response = world.client.get(url, headers=world.machine, params={**root, **params})
+        assert response.status_code == 200, response.text
+        return response.json()["data"]
+
+    deep = {"name": "deep", "path": "docs/deep", "relative_path": "deep", "depth": 0,
+            "file_count": 1, "folder_count": 0, "total_count": 1}
+    assert browse(path="docs")["folders"] == [deep]
+    folders = {folder["path"]: folder for folder in browse()["folders"]}
+    assert folders["docs/deep"] == {**deep, "relative_path": "docs/deep", "depth": 1}
+    first = browse(path="docs", type="documents", limit=1)
+    assert first == {
+        "path": "docs", "recursive": True, "folders": [deep], "folder_total": 1,
+        "total": 2, "scope_total": 3, "type_counts": {"documents": 2, "sheets": 1}, "limit": 1, "offset": 0,
+        "files": [{
+            "id": "notes", "filename": "docs/notes.md", "relative_name": "notes.md", "name": "notes.md",
+            "content_type": "text/markdown", "size": 1, "uploaded_by": None, "channel_name": None,
+            "status": "active", "created_at": None, "kind": "markdown", "type_group": "documents",
+            "owner": None, "owner_label": None, "visibility": "public", "effective_visibility": "public",
+            "can_manage": True,
+        }],
+    }
+    later = browse(path="docs", type="documents", limit=1, offset=1)
+    assert (later["total"], later["offset"], [file["id"] for file in later["files"]]) == (2, 1, ["report"])
+    assert [file["name"] for file in browse(q="100%_")["files"]] == ["100%_done.txt"]
+
+
+def test_list_pages_project_the_selected_reader_and_status(readable_file_layout):
+    world = readable_file_layout
+    url = "/v1/files"
+    params = {"network": world.workspace}
+    pages = [world.client.get(url, headers=world.signed, params={**params, "limit": 2, "offset": offset})
+             for offset in (0, 2, 4)]
+    assert [page.status_code for page in pages] == [200, 200, 200]
+    data = [page.json()["data"] for page in pages]
+    assert [page["total"] for page in data] == [5, 5, 5]
+    assert [[row["id"] for row in page["files"]] for page in data] == [
+        ["notes.md", "Reports/deep/.keep"], ["Reports/deep/q4.md", "Reports/q3.md"], ["Reports/q1.md"],
+    ]
+    assert data[0]["storage"]["active_bytes"] == 3 * len(FILE_LAYOUT)
+    assert "storage" not in data[1]
+    all_files = world.client.get(url, headers=world.machine, params={**params, "limit": 200})
+    assert all_files.status_code == 200 and all_files.json()["data"]["total"] == len(FILE_LAYOUT)
+
+    for name in ("Reports/q3.md", "ben.md"):
+        world.records[name].status = "deleted"
+    deleted = world.client.get(url, headers=world.signed, params={**params, "status": "deleted"})
+    assert deleted.status_code == 200
+    page = deleted.json()["data"]
+    assert (page["total"], [row["id"] for row in page["files"]]) == (1, ["Reports/q3.md"])
+
+
+def test_trash_readback_projects_the_signed_reader(readable_file_layout):
+    world = readable_file_layout
+    for name in ("Reports/q3.md", "ben.md"):
+        world.records[name].status = "deleted"
+    response = world.client.get("/v1/files/trash", headers=world.signed, params={"network": world.workspace})
+    assert response.status_code == 200, response.text
+    assert [row["trash_id"] for row in response.json()["data"]["entries"]] == ["Reports/q3.md"]
+
+
+def test_browse_counts_the_signed_readers_files_before_paging(readable_file_layout):
+    world = readable_file_layout
+    url = "/v1/files/browse"
+    params = {"network": world.workspace}
+    result = world.client.get(url, headers=world.signed, params=params)
+    assert result.status_code == 200, result.text
+    top = result.json()["data"]
+    assert [(f["path"], f["file_count"], f["folder_count"], f["total_count"]) for f in top["folders"]] == [
+        ("Reports", 2, 1, 3)]
+    assert ([f["id"] for f in top["files"]], top["total"]) == (["notes.md"], 1)
+    result = world.client.get(url, headers=world.signed, params={**params, "path": "Reports", "limit": 1})
+    assert result.status_code == 200, result.text
+    reports = result.json()["data"]
+    assert [(f["path"], f["file_count"]) for f in reports["folders"]] == [("Reports/deep", 1)]
+    assert ([f["id"] for f in reports["files"]], reports["total"]) == (["Reports/q1.md"], 2)
+
+
+def test_browse_credential_and_query_refusals(file_http):
+    world = file_http
+    url = "/v1/files/browse"
+    params = {"network": world.workspace}
+    denied = world.client.get(url, params=params)
+    assert denied.status_code == 401
+    assert denied.json() == {"code": 401, "message": "Invalid workspace credentials", "data": None}
+    for invalid in ({"path": "../etc"}, {"include": "everything"}, {"type": "spreadsheets"}, {"sort": "colour"}):
+        response = world.client.get(url, headers=world.machine, params={**params, **invalid})
+        assert response.status_code == 400 and response.json()["code"] == 400
+
+
+def test_trash_routes_serialize_entries_totals_and_id_or_all_actions(file_http):
+    world = file_http
+    url = "/v1/files/trash"
+    params = {"network": world.workspace}
+
+    def post(path="", **body):
+        response = world.client.post(url + path, headers=world.machine, json={**params, **body})
+        assert response.status_code == 200, response.text
+        return response.json()["data"]
+
+    def listed():
+        response = world.client.get(url, headers=world.machine, params=params)
+        assert response.status_code == 200, response.text
+        return response.json()["data"]
+
+    assert listed() == {"entries": [], "total": 0, "file_total": 0, "size_total": 0, "limit": 100, "offset": 0}
+    add_file(world, "top", "top.txt", "text/plain", b"top")
+    for name in ("docs/report.pdf", "docs/notes.md", "docs/deep/data.csv"):
+        add_file(world, name, name, "text/plain", b"doc")
+    removed = post(file_ids=["top", "gone"], paths=["docs"])
+    assert (removed["trashed_count"], removed["not_found"]) == (4, ["gone"])
+    entries = {entry["kind"]: entry for entry in removed["entries"]}
+    assert (entries["file"]["path"], entries["file"]["file_count"]) == ("top.txt", 1)
+    assert (entries["folder"]["path"], entries["folder"]["file_count"]) == ("docs", 3)
+    trash = listed()
+    assert (trash["total"], trash["file_total"]) == (2, 4)
+    folder = next(entry for entry in trash["entries"] if entry["kind"] == "folder")
+    assert [file["filename"] for file in folder["files"]] == ["docs/deep/data.csv", "docs/notes.md", "docs/report.pdf"]
+    restored = post("/restore", trash_ids=[entries["file"]["trash_id"]])
+    assert restored["restored_count"] == 1 and restored["not_found"] == []
+    assert post("/restore", all=True)["restored_count"] == 3
+    assert listed()["total"] == 0
+    post(paths=["docs"], file_ids=["top"])
+    assert post("/purge", trash_ids=["nope"]) == {
+        "purged_count": 0, "entry_count": 0, "storage_errors": 0, "not_found": ["nope"],
+    }
+    assert post("/purge", all=True) == {"purged_count": 4, "entry_count": 2, "storage_errors": 0, "not_found": []}
+    assert listed()["total"] == 0
+
+
+def test_trash_routes_refuse_missing_credentials_and_missing_targets(file_http):
+    world = file_http
+    url = "/v1/files/trash"
+    body = {"network": world.workspace}
+    cannot_list = world.client.get(url, params=body)
+    assert cannot_list.status_code == 401
+    for path, target, message in (
+        ("", {"paths": ["docs"]}, "Nothing to delete: pass file_ids or paths"),
+        ("/restore", {"all": True}, "Pass trash_ids or all=true"),
+        ("/purge", {"all": True}, "Pass trash_ids or all=true"),
+    ):
+        no_credential = world.client.post(url + path, json={**body, **target})
+        assert no_credential.status_code == 401 and no_credential.json()["code"] == 401
+        no_target = world.client.post(url + path, headers=world.machine, json=body)
+        assert no_target.status_code == 400
+        assert no_target.json() == {"code": 400, "message": message, "data": None}
+
+
+def test_folder_create_rename_and_delete_map_paths_and_counts(file_http):
+    world = file_http
+    url = "/v1/files/folders"
+    params = {"network": world.workspace}
+    made = world.client.post(url, headers=world.machine, json={**params, "path": "mine"})
+    assert made.status_code == 200, made.text
+    assert made.json()["data"]["path"] == "mine"
+    row = add_file(world, "mine", "mine/secret.txt", "text/plain", b"x")
+    row.owner, row.visibility = "human:mia@issue.test", "private"
+    world.access.acts["mia@issue.test"] = {row.id}
+    renamed = world.client.patch(url, headers=world.signed, json={**params, "path": "mine", "new_path": "ours"})
+    assert renamed.status_code == 200, renamed.text
+    assert row.filename == "ours/secret.txt"
+    deleted = world.client.delete(url, headers=world.signed, params={**params, "path": "ours"})
+    assert deleted.status_code == 200, deleted.text
+    assert row.status == "deleted"
+    assert len(world.events) == 3
+
+
+def test_folder_and_trash_writes_map_private_and_read_only_refusals(file_http):
+    world = file_http
+    home = "/v1/files/folders"
+    request = {"network": world.workspace}
+    hidden = add_file(world, "secret", "mine/secret.txt", "text/plain", b"abc")
+    hidden.visibility = "private"
+    assert world.client.patch(home, headers=world.viewer,
+                              json={**request, "path": "mine", "new_path": "taken"}).status_code == 404
+    assert world.client.delete(home, headers=world.viewer, params={**request, "path": "mine"}).status_code == 404
+    world.access.reads["vic@issue.test"] = {hidden.id}
+    assert world.client.patch(home, headers=world.viewer,
+                              json={**request, "path": "mine", "new_path": "taken"}).status_code == 403
+    assert world.client.delete(home, headers=world.viewer, params={**request, "path": "mine"}).status_code == 403
+    denied = world.client.post("/v1/files/trash", headers=world.viewer, json={**request, "file_ids": [hidden.id]})
+    assert (denied.status_code, denied.json()["code"]) == (403, 403)
+    assert hidden.status == "active" and hidden.filename == "mine/secret.txt"
+
+    hidden.status, hidden.trash_id = "deleted", "target"
+    for action in ("restore", "purge"):
+        denied = world.client.post(f"/v1/files/trash/{action}", headers=world.viewer,
+                                   json={**request, "trash_ids": ["target"]})
+        assert (denied.status_code, denied.json()["code"]) == (403, 403)
+        assert hidden.status == "deleted" and "secret" in world.records
+
+
+def test_single_file_delete_and_visibility_refuse_read_only_while_accepting_owner(file_http, sign_in):
+    world = file_http
+    row = add_file(world, "mine", "a.md", "text/markdown", b"one")
+    row.owner, row.visibility = "human:mia@issue.test", "private"
+    world.access.acts["mia@issue.test"] = {row.id}
+    base = f"/v1/files/{row.id}"
+    body = {"network": world.workspace, "visibility": "public"}
+    member = sign_in({"id": world.workspace}, "olga")
+    for reader, headers in (("olga@issue.test", member), ("vic@issue.test", world.viewer)):
+        for can_read, status in ((False, 404), (True, 403)):
+            if can_read:
+                world.access.reads[reader] = {row.id}
+            downloaded = world.client.get(base, headers=headers)
+            assert downloaded.status_code == (200 if can_read else 403)
+            if can_read:
+                assert downloaded.content == b"one"
+            refused_share = world.client.patch(base, headers=headers, json=body)
+            assert (refused_share.status_code, refused_share.json()["code"]) == (status, status)
+            refused_delete = world.client.delete(base, headers=headers)
+            assert (refused_delete.status_code, refused_delete.json()["code"]) == (status, status)
+            refused_edit = world.client.put(base + "/content", headers=headers,
+                                            json={"network": world.workspace, "content": "# new"})
+            assert (refused_edit.status_code, refused_edit.json()["code"]) == (status, status)
+            assert (row.status, row.visibility) == ("active", "private")
+
+    shared = world.client.patch(base, headers=world.signed, json=body)
+    assert shared.status_code == 200, shared.text
+    assert shared.json()["data"]["visibility"] == "public"
+    deleted = world.client.delete(base, headers=world.signed)
+    assert deleted.status_code == 200, deleted.text
+    assert row.status == "deleted"
+
+
+def test_move_file_serializes_previous_name_and_reports_a_move_in_place(file_http):
+    world = file_http
+    quote = add_file(world, "quote", "Inbox/quote.pdf", "application/pdf", b"quote")
+    quote.owner = "human:mia@issue.test"
+    world.access.acts["mia@issue.test"] = {quote.id}
+    url = f"/v1/files/{quote.id}/move"
+    body = {"network": world.workspace, "path": "Inbox/quote-v2.pdf"}
+    response = world.client.post(url, headers=world.signed, json=body)
+    assert response.status_code == 200, response.text
+    assert response.json() == {"code": 0, "message": "ok", "data": {
+        "id": quote.id, "filename": "Inbox/quote-v2.pdf", "previous_filename": "Inbox/quote.pdf",
+        "content_type": "application/pdf", "size": 5, "owner": "human:mia@issue.test", "owner_label": "mia@issue.test",
+        "visibility": "public", "effective_visibility": "public", "can_manage": True,
+    }}
+    assert world.client.post(url, headers=world.signed, json=body).status_code == 200
+    assert len(world.events) == 1
+
+
+def test_move_file_translates_refusals_without_changing_names(file_http):
+    world = file_http
+    mine = add_file(world, "mine", "Inbox/a.pdf", "application/pdf", b"mine")
+    add_file(world, "taken", "Inbox/b.pdf", "application/pdf", b"taken")
+    private = add_file(world, "private", "Inbox/olga.pdf", "application/pdf", b"private")
+    shared = add_file(world, "shared", "Inbox/shared.pdf", "application/pdf", b"shared")
+    private.visibility = shared.visibility = "private"
+    world.access.acts["mia@issue.test"] = {mine.id}
+    world.access.acts["vic@issue.test"] = {mine.id}
+    world.access.reads["mia@issue.test"] = {shared.id}
+    for file_id, headers, target, status in (
+        (mine.id, world.signed, "Inbox/b.pdf", 409),
+        (mine.id, world.signed, "Nowhere/a.pdf", 404),
+        (mine.id, world.signed, "Inbox/", 400),
+        (mine.id, world.signed, "inbox", 409),
+        (mine.id, world.viewer, "Inbox/c.pdf", 403),
+        (private.id, world.signed, "Inbox/mine.pdf", 404),
+        (shared.id, world.signed, "Inbox/mine.pdf", 403),
+        ("no-such-id", world.signed, "x.pdf", 404),
+    ):
+        response = world.client.post(f"/v1/files/{file_id}/move", headers=headers,
+                                    json={"network": world.workspace, "path": target})
+        assert (response.status_code, response.json()["code"]) == (status, status), response.text
+        if headers == world.viewer:
+            assert response.json() == {"code": 403, "message": "Only workspace members can move files", "data": None}
+    assert (mine.filename, shared.filename, world.events) == ("Inbox/a.pdf", "Inbox/shared.pdf", [])
+
+
+def test_base64_upload_uses_placement_for_a_bare_name_and_keeps_an_explicit_path(file_http, sign_in):
+    world = file_http
+    maya = sign_in({"id": world.workspace}, "maya")
+    world.placement.default = "people/maya@issue.test/2026-12-08"
+    for filename, expected in (
+        ("photo.png", "people/maya@issue.test/2026-12-08/photo.png"),
+        ("Reports/photo.png", "Reports/photo.png"),
+    ):
+        result = world.client.post("/v1/files/base64", headers=maya, json={
+            "network": world.workspace, "filename": filename, "channel_name": "general",
+            "content_base64": base64.b64encode(b"photo").decode(),
+        })
+        assert result.status_code == 200, result.text
+        saved = result.json()["data"]
+        assert saved["filename"] == expected
+        assert world.records[saved["id"]].owner == "human:maya@issue.test"
+
+
+def test_multipart_upload_identifies_the_signed_person_even_with_another_source(file_http, sign_in):
+    world = file_http
+    maya = sign_in({"id": world.workspace}, "maya")
+    world.placement.default = "people/maya@issue.test/2026-12-08"
+    response = world.client.post("/v1/files", headers=maya | world.machine,
+                                 data={"network": world.workspace, "source": "human:someone-else@example.com"},
+                                 files={"file": ("photo.png", b"photo", "image/png")})
+    assert response.status_code == 200, response.text
+    saved = response.json()["data"]
+    record = world.records[saved["id"]]
+    assert (saved["filename"], record.owner, record.visibility) == (
+        "people/maya@issue.test/2026-12-08/photo.png", "human:maya@issue.test", "private")
+
+
+def test_upload_wire_checks_input_before_workspace_before_access(file_http, monkeypatch):
+    world = file_http
+    monkeypatch.setattr(config, "MAX_FILE_SIZE", 3)
+    forged = {"network": "no-such-workspace"}
+    big = world.client.post("/v1/files", data=forged, files={"file": ("a.txt", b"four", "text/plain")})
+    assert (big.status_code, big.json()) == (400, {
+        "code": 400, "message": "File too large. Maximum size: 0MB",
+        "data": None,
+    })
+    missing = world.client.post("/v1/files", data=forged, files={"file": ("a.txt", b"ok", "text/plain")})
+    assert (missing.status_code, missing.json()["message"]) == (404, "Network not found")
+    denied = world.client.post("/v1/files", data={"network": world.workspace},
+                               files={"file": ("a.txt", b"ok", "text/plain")},
+                               headers={"X-Workspace-Token": "wrong"})
+    assert (denied.status_code, denied.json()["message"]) == (401, "Invalid workspace credentials")
+    for content, status, detail in (("abc", 400, "Invalid base64 content"), ("%%%", 404, "Network not found")):
+        response = world.client.post("/v1/files/base64", json={
+            **forged, "filename": "a.txt", "content_base64": content,
+        })
+        assert (response.status_code, response.json()["message"]) == (status, detail)
+    assert world.records == {} and world.content == {} and world.events == []
+
+
+def test_signed_viewer_can_change_its_files_but_cannot_move_them(file_http):
+    world = file_http
+    headers = world.viewer | world.machine
+    network = {"network": world.workspace}
+    response = world.client.post("/v1/files", headers=headers, data=network,
+                                 files={"file": ("draft.md", b"draft", "text/markdown")})
+    assert response.status_code == 200, response.text
+    row = world.records[response.json()["data"]["id"]]
+    assert row.owner == "human:vic@issue.test"
+    file_url = f"/v1/files/{row.id}"
+    folders = "/v1/files/folders"
+    made = world.client.post(folders, headers=headers, json={**network, "path": "Plans"})
+    assert made.status_code == 200
+    batch = world.client.post("/v1/files/upload", headers=headers, data={**network, "path": "Plans"},
+                              files=[("files", ("a.md", b"a", "text/markdown"))])
+    assert batch.status_code == 200 and batch.json()["data"]["uploaded_count"] == 1
+    world.access.acts["vic@issue.test"] = set(world.records)
+    assert world.client.put(file_url + "/content", headers=headers, json={**network, "content": "v2"}).status_code == 200
+    assert world.client.patch(file_url, headers=headers, json={**network, "visibility": "public"}).status_code == 200
+    refused = world.client.post(file_url + "/move", headers=headers, json={**network, "path": "Plans/draft.md"})
+    assert (refused.status_code, refused.json()["message"]) == (403, "Only workspace members can move files")
+    renamed = world.client.patch(folders, headers=headers, json={**network, "path": "Plans", "new_path": "Later"})
+    assert renamed.status_code == 200
+
+    def trash():
+        result = world.client.post("/v1/files/trash", headers=headers, json={**network, "file_ids": [row.id]})
+        assert result.status_code == 200 and row.status == "deleted"
+        return {"trash_ids": [result.json()["data"]["entries"][0]["trash_id"]]}
+
+    assert world.client.post("/v1/files/trash/restore", headers=headers, json={**network, **trash()}).status_code == 200
+    assert row.status == "active"
+    purged = world.client.post("/v1/files/trash/purge", headers=headers, json={**network, **trash()})
+    assert (purged.status_code, purged.json()["data"]["purged_count"]) == (200, 1)
+    assert row.id not in world.records
+
+
+def test_batch_upload_maps_the_multipart_fields_and_the_result(file_http):
+    world = file_http
+    url = "/v1/files/upload"
+
+    def upload(files, **form):
+        response = world.client.post(url, data={"network": world.workspace, **form},
+                                     headers=world.machine, files=[("files", file) for file in files])
+        assert response.status_code == 200, response.text
+        return response.json()["data"]
+
+    original = upload([("report.pdf", b"v1", "application/pdf")], path="docs")
+    assert original["uploaded_count"] == 1
+    (first,) = original["files"]
+    assert (first["filename"], first["name"], first["kind"], first["type_group"]) == (
+        "docs/report.pdf", "report.pdf", "pdf", "documents")
+    renamed = upload([("report.pdf", b"v2", "application/pdf")], path="docs")
+    (file,) = renamed["files"]
+    assert (file["filename"], file["renamed_from"], file["replaced"]) == ("docs/report (2).pdf", "report.pdf", False)
+    replacement = upload([("report.pdf", b"v3", "application/pdf")], path="docs", on_conflict="replace")
+    (replaced,) = replacement["files"]
+    assert (replaced["filename"], replaced["replaced"]) == ("docs/report.pdf", True) and replaced["id"] != first["id"]
+    partial = upload([(".keep", b"", "text/plain"), ("real.txt", b"x", "text/plain")], path="docs")
+    assert (partial["path"], partial["uploaded_count"], partial["skipped_count"]) == ("docs", 1, 1)
+    assert partial["skipped"] == [{"filename": ".keep", "reason": "invalid_name"}]
+    assert [record["name"] for record in partial["files"]] == ["real.txt"]
+
+
+def test_batch_upload_refuses_invalid_form_fields_and_missing_credentials(file_http):
+    world = file_http
+    for data, headers, status in (
+        ({"path": "../escape"}, world.machine, 400),
+        ({"on_conflict": "merge"}, world.machine, 400),
+        ({}, {}, 401),
+    ):
+        response = world.client.post("/v1/files/upload", data={"network": world.workspace, **data}, headers=headers,
+                                     files=[("files", ("a.txt", b"a", "text/plain"))])
+        assert (response.status_code, response.json()["code"]) == (status, status), response.text
+    assert world.records == {} and world.events == []
+
+
+def test_content_save_serializes_the_replaced_record_and_hash(file_http):
+    world = file_http
+    original = b"# Notes\n\nfirst draft\n"
+    file = add_file(world, "markdown", "notes.md", "text/markdown", original)
+    text = "# Notes\n\nsecond draft — 编辑\n"
+    data = text.encode("utf8")
+    replaced = world.client.put(f"/v1/files/{file.id}/content", headers=world.machine, json={
+        "network": world.workspace, "content": text, "base_sha256": hashlib.sha256(original).hexdigest(),
+    })
+    assert replaced.status_code == 200, replaced.text
+    assert replaced.json() == {"code": 0, "message": "ok", "data": {
+        "id": file.id, "filename": "notes.md", "content_type": "text/markdown", "size": len(data),
+        "uploaded_by": None, "channel_name": None, "created_at": None, "sha256": hashlib.sha256(data).hexdigest(),
+        "owner": None, "owner_label": None, "visibility": "public", "effective_visibility": "public",
+        "can_manage": True,
+    }}
+    (event,) = world.events
+    assert event.target == "core"
+    assert event.payload == {"file_id": file.id, "filename": "notes.md", "content_type": "text/markdown",
+                             "size": len(data)}
+
+
+def test_content_save_maps_bad_type_stale_text_foreign_credentials_and_unknown_id(file_http):
+    world = file_http
+    original = b"v1\n"
+    markdown = add_file(world, "markdown", "doc.md", "text/markdown", original)
+    text = add_file(world, "plain", "data.txt", "text/plain", b"plain")
+    world.content[markdown.storage_key] = b"v2\n"
+    cases = [
+        (text.id, world.machine, {"content": "changed"}, 400, "Only markdown files can be edited"),
+        (markdown.id, world.machine, {"content": "v2 from someone else\n", "base_sha256": hashlib.sha256(original).hexdigest()},
+         409, "This file changed since you opened it. Reload it to see the latest version."),
+        (markdown.id, {"X-Workspace-Token": "wrong"}, {"content": "b"}, 401, "Invalid workspace credentials"),
+        ("does-not-exist", world.machine, {"content": "x"}, 404, "File not found"),
+    ]
+    for file_id, headers, body, status, message in cases:
+        response = world.client.put(f"/v1/files/{file_id}/content", headers=headers,
+                                    json={"network": world.workspace, **body})
+        assert response.status_code == status and response.json() == {"code": status, "message": message, "data": None}
+    assert world.content[markdown.storage_key] == b"v2\n" and world.events == []
+
+
+@pytest.fixture
+def file_bot_http(file_http, db):
+    from app.services import bot_issues
+
+    world = file_http
+    owner = "mia@issue.test"
+    cfg = CloudAgentConfig(workspace_id=world.workspace, agent_name="grok", provider="openai",
+                            model="test-model", api_key="test-key")
+    db.add_all([cfg, WorkspaceMember(workspace_id=world.workspace, agent_name="grok", owner_email=owner)])
+    db.commit()
+    reference = bot_issues.run_reference(cfg, "channel/general", f"human:{owner}")
+    world.access.roles[owner] = "member"
+    return world, reference
+
+
+def test_file_tools_route_a_signed_run_and_preserve_the_text_only_reply(file_bot_http):
+    from app.services import bot_issues
+
+    world, reference = file_bot_http
+    setup_note = bot_issues.run_note(reference, tool_only=True)
+    assert "workspace_manage_files" in setup_note and "never say you sent or attached a file" in setup_note
+    add_file(world, "q3", "Reports/q3.md", "text/markdown", b"Revenue up 12%.")
+
+    def call(tool, **args):
+        response = world.client.post("/v1/bot-tools", json={"reference": reference, "tool": tool, "args": args})
+        assert response.status_code == 200, response.text
+        return response.json()["data"]
+
+    listed = call("workspace_list_files", folder="Reports")
+    assert listed["ok"] is True and "Reports/q3.md" in listed["text"]
+    saved = call("workspace_upload_file", folder="Notes", create_folder=True, name="n.md", text="hi")
+    assert saved["ok"] is True, saved
+    (written,) = [file for file in world.records.values() if file.filename == "Notes/n.md"]
+    assert written.owner == "openagents:grok"
+    world.access.reads["grok"] = {written.id}
+    world.access.acts["grok"] = {written.id}
+    assert "hi" in call("workspace_read_file", path="Notes/n.md")["text"]
+    photo = add_file(world, "photo", "Notes/p.png", "image/png", b"png")
+    shown = call("workspace_read_file", file_id=photo.id)
+    assert shown["ok"] is False and "text only" in shown["text"]
+    world.access.acts["grok"].add(photo.id)
+    assert call("workspace_manage_files", action="trash", path="Notes")["ok"] is True
+    assert written.status == "deleted"
+
+
+def test_file_bot_wire_keeps_by_id_by_path_and_shared_owner_denials(file_bot_http):
+    world, reference = file_bot_http
+    q3 = add_file(world, "q3", "Reports/q3.md", "text/markdown", b"Revenue up 12%.")
+    salary = add_file(world, "salary", "Reports/salary.md", "text/markdown", b"Band C pays 80k.")
+    salary.owner, salary.visibility = "human:mia@issue.test", "private"
+    board = add_file(world, "board", "Reports/board.md", "text/markdown", b"Raise in March.")
+    board.visibility = "private"
+    add_file(world, "keep", "Empty/.keep", "text/plain", b"")
+    for action in ("read", "act"):
+        world.access.rights[("grok", salary.id, action)] = RightFact(True, True)
+
+    def call(tool, **args):
+        response = world.client.post("/v1/bot-tools", json={"reference": reference, "tool": tool, "args": args})
+        assert response.status_code == 200, response.text
+        return response.json()["data"]
+
+    folders = call("workspace_list_files")
+    assert "Reports/ (2 files)" in folders["text"] and "Empty/ (0 files)" in folders["text"]
+    lower = call("workspace_list_files", folder="reports")
+    assert "Reports/q3.md · text/markdown" in lower["text"] and salary.id in lower["text"] and board.id not in lower["text"]
+    assert "Revenue up 12%." in call("workspace_read_file", path=q3.filename)["text"]
+    assert "Band C pays 80k." in call("workspace_read_file", file_id=salary.id)["text"]
+    refused = call("workspace_read_file", file_id=board.id)
+    assert refused["ok"] is False and "Raise in March" not in refused["text"]
+
+    world.access.shared.add("grok")
+    shared = call("workspace_list_files", folder="Reports")
+    assert q3.filename in shared["text"] and salary.filename not in shared["text"]
+    assert call("workspace_read_file", file_id=salary.id)["ok"] is False
+    assert call("workspace_manage_files", action="trash", file_id=salary.id)["ok"] is False
+    assert salary.status == "active"
+
+
+def project_body(workspace, **fields):
+    files = {
+        "index.html": '<!doctype html><html><head><title>Game</title></head><body>'
+                      '<img src="assets/chart.svg"><script>localStorage.getItem("best")</script></body></html>',
+        "assets/chart.svg": '<svg xmlns="http://www.w3.org/2000/svg"/>',
+        "assets/site.css": "body{color:blue}",
+        "assets/app.js": 'fetch("./data.json").then(r=>r.json())',
+        "data.json": '{"count":12}',
+    }
+    return {"network": workspace, "title": "Dashboard", "entrypoint": "index.html",
+            "files": [{"path": path, "content_base64": base64.b64encode(content.encode()).decode()}
+                      for path, content in files.items()], **fields}
+
+
+def test_project_wire_publishes_reads_and_updates_the_same_id(file_http):
+    world = file_http
+    world.rooms.rooms["settings-test"] = PublicationRoom(False, True)
+    created = world.client.post("/v1/web-projects", headers=world.signed,
+                                json=project_body(world.workspace, channel_name="settings-test", visibility="inherit"))
+    assert created.status_code == 200, created.text
+    old = created.json()["data"]
+    proj = world.records[old["id"]]
+    assert old == {"id": proj.id, "filename": "Dashboard.webproject.zip", "revision": old["revision"],
+                   "entrypoint": "index.html", "file_count": 5}
+    assert old["revision"]
+    world.access.acts["mia@issue.test"] = {proj.id}
+    world.access.acts["vic@issue.test"] = {proj.id}
+    world.access.reads["vic@issue.test"] = {proj.id}
+    url = f"/v1/web-projects/{proj.id}"
+    info = world.client.get(url, headers=world.signed, params={"network": world.workspace})
+    assert info.status_code == 200, info.text
+    assert info.json()["data"] == {"id": proj.id, "revision": old["revision"]}
+    previewed = world.client.post(url + "/preview", headers=world.viewer, params={"network": world.workspace})
+    assert previewed.status_code == 200, previewed.text
+    assert previewed.json()["data"] == {"id": proj.id, "revision": old["revision"], "entrypoint": "index.html",
+                                       "files": ["assets/app.js", "assets/chart.svg", "assets/site.css",
+                                                 "data.json", "index.html"],
+                                       "can_update": True, "expires_in": 3600,
+                                       "preview_path": "/v1/project-preview/ticket-1/index.html"}
+
+    update = project_body(world.workspace, title="Updated dashboard", expected_revision=old["revision"])
+    changed = world.client.put(url, headers=world.signed, json=update)
+    assert changed.status_code == 200, changed.text
+    new = changed.json()["data"]
+    assert (new["id"], new["filename"]) == (proj.id, "Updated dashboard.webproject.zip")
+    assert new["revision"] != old["revision"] and (proj.channel_name, proj.visibility) == ("settings-test", None)
+    expired = world.client.get("/v1/project-preview/ticket-1/index.html")
+    assert expired.status_code == 404
+    stale = world.client.put(url, headers=world.signed, json=update)
+    assert stale.status_code == 409
+
+
+def test_project_asset_wire_preserves_bundle_paths_headers_and_html_shim(file_http):
+    world = file_http
+    created = world.client.post("/v1/web-projects", headers=world.signed, json=project_body(world.workspace))
+    project = created.json()["data"]
+    response = world.client.post(f"/v1/web-projects/{project['id']}/preview",
+                                 headers=world.signed, params={"network": world.workspace})
+    preview = response.json()["data"]["preview_path"]
+    base = preview.rsplit("/", 1)[0]
+    page = world.client.get(preview)
+    assert page.status_code == 200 and 'src="assets/chart.svg"' in page.text
+    assert page.text.startswith("<!doctype html><html><head><script>(function(){function M()")
+    policy = page.headers["content-security-policy"]
+    assert "sandbox allow-scripts;" in policy and "connect-src testserver/v1/project-preview/" in policy
+    assert "allow-same-origin" not in policy
+    assert page.headers["cache-control"] == "no-store" and page.headers["access-control-allow-origin"] == "*"
+    for path, mime in (
+        ("assets/chart.svg", "image/svg+xml"), ("assets/site.css", "text/css"),
+        ("assets/app.js", "text/javascript"), ("data.json", "application/json"),
+    ):
+        asset = world.client.get(f"{base}/{path}")
+        assert asset.status_code == 200 and asset.headers["content-type"].startswith(mime)
+    assert world.client.get(f"{base}/__openagents_project__.json").status_code == 404
+    assert world.client.get(f"{base}/%2E%2E/secret").status_code == 404
+
+    game = '<!doctype html><html><head><title>Game</title></head><body><script>localStorage.getItem("best")</script></body></html>'
+    request = project_body(world.workspace, files=[
+        {"path": path, "content_base64": base64.b64encode(data.encode()).decode()}
+        for path, data in (("index.html", game), ("app.js", "localStorage.x"))
+    ])
+    posted = world.client.post("/v1/web-projects", headers=world.signed, json=request)
+    assert posted.status_code == 200, posted.text
+    project_id = posted.json()["data"]["id"]
+    response = world.client.post(f"/v1/web-projects/{project_id}/preview", headers=world.signed,
+                                 params={"network": world.workspace})
+    game_path = response.json()["data"]["preview_path"]
+    html = world.client.get(game_path).text
+    assert html.startswith("<!doctype html><html><head><script>(function(){function M()")
+    assert html.index("<script>(function") < html.index('localStorage.getItem("best")')
+    assert world.client.get(game_path.rsplit("/", 1)[0] + "/app.js").text == "localStorage.x"
+
+
+def test_project_creation_maps_bundle_errors(file_http):
+    world = file_http
+    request = project_body(world.workspace, entrypoint="missing.html")
+    denied = world.client.post("/v1/web-projects", headers=world.signed, json=request)
+    assert denied.status_code == 400
+    assert denied.json() == {"detail": "The entry page was not included in the project."}
+    assert world.records == {} and world.events == []
+
+
+def test_live_preview_create_maps_a_valid_url_and_an_invalid_scheme(file_http):
+    world = file_http
+    url = "http://localhost:3000/"
+    request = {"network": world.workspace, "visibility": "private", "url": url}
+    response = world.client.post("/v1/live-previews", headers=world.signed, json=request)
+    assert response.status_code == 200, response.text
+    (file_id,) = world.records
+    assert response.json() == {"code": 0, "message": "ok", "data": {
+        "id": file_id, "url": url, "title": "localhost", "closed_browser_tabs": [],
+    }}
+    for changes, message in (
+        ({"url": "ftp://x.test/"}, "Only https addresses can be previewed."),
+        ({"visibility": "inherit"}, "Select a thread to inherit its sharing."),
+    ):
+        refused = world.client.post("/v1/live-previews", headers=world.signed, json={**request, **changes})
+        assert refused.status_code == 400
+        assert refused.json() == {"detail": message}
+
+
+def test_private_live_preview_read_and_update_hide_the_record_from_other_members(file_http, sign_in):
+    world = file_http
+    other = sign_in({"id": world.workspace}, "olga")
+    original = "https://ray-retired-actual-advocate.trycloudflare.com/signup-preview/index.html"
+    request = {"network": world.workspace, "url": original, "title": "Signup preview", "visibility": "private"}
+    response = world.client.post("/v1/live-previews", headers=world.signed, json=request)
+    assert response.status_code == 200, response.text
+    preview = response.json()["data"]
+    route = f"/v1/live-previews/{preview['id']}"
+    world.access.acts["mia@issue.test"] = {preview["id"]}
+    params = {"network": world.workspace}
+    read = world.client.get(route, headers=world.signed, params=params)
+    assert read.json()["data"] == {"id": preview["id"], "url": original, "title": "Signup preview", "can_update": True}
+    denied_read = world.client.get(route, headers=other, params=params)
+    assert denied_read.status_code == 404 and denied_read.json() == {"detail": "Live preview not available."}
+    denied_update = world.client.put(route, headers=other, json={**params, "url": original})
+    assert denied_update.status_code == 404 and denied_update.json() == denied_read.json()
+    moved = "https://other-name.trycloudflare.com/"
+    updated = world.client.put(route, headers=world.signed, json={**params, "url": moved})
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["data"] == {
+        "id": preview["id"], "url": moved, "title": "Signup preview", "closed_browser_tabs": [],
+    }
+
+
+def test_live_preview_status_reads_the_stored_url_and_maps_the_probe(file_http, monkeypatch):
+    import httpx
+
+    from app.business.file_publications import LIVE_PREVIEW_TYPE
+    from app.net_security import SafeFetchResult
+    from app.routers import live_previews
+
+    url = "https://ray-retired-actual-advocate.trycloudflare.com/signup-preview/index.html"
+    preview = add_file(file_http, "preview", "site.livepreview.json", LIVE_PREVIEW_TYPE,
+                       ('{"url": "' + url + '", "title": "Site"}').encode())
+
+    async def fetch(address, **kwargs):
+        assert address == url
+        return SafeFetchResult(content=b"", status_code=200, headers=httpx.Headers({"X-Frame-Options": "DENY"}),
+                               final_url=url, truncated=False)
+
+    monkeypatch.setattr(live_previews, "safe_fetch", fetch)
+    response = file_http.client.get(f"/v1/live-previews/{preview.id}/status", headers=file_http.signed,
+                                   params={"network": file_http.workspace})
+    assert response.status_code == 200, response.text
+    assert response.json() == {"code": 0, "message": "ok", "data": {
+        "url": url, "state": "up", "status_code": 200, "embeddable": False,
+    }}

@@ -3,30 +3,41 @@
 import asyncio
 import threading
 import time
+from contextlib import nullcontext
 
 import httpx
+import pytest
 from fastapi import FastAPI
 
+from app.boundary import files as boundary
+from app.business.files import FileReads
 from app.database import get_db
 from app.routers.files import router
+from tests.fakes.files import MemoryAccess, MemoryContent, MemoryRecords
 
 
-def test_slow_download_lookup_does_not_block_other_requests():
+@pytest.fixture
+def setup_database():
+    """The route is bound to the memory Files ports."""
+
+
+def test_slow_download_lookup_does_not_block_other_requests(monkeypatch):
     started = threading.Event()
     release = threading.Event()
 
-    class SlowDB:
-        def execute(self, statement):
-            started.set()
-            assert release.wait(3), "test lookup was not released"
-            return self
+    records = MemoryRecords([])
 
-        def scalar_one_or_none(self):
-            return None
+    def locate(_file_id):
+        started.set()
+        assert release.wait(3), "test lookup was not released"
+        return None
+
+    monkeypatch.setattr(records, "by_id", locate)
+    reads = FileReads(records, MemoryContent([]), MemoryAccess([]), lambda: 4096)
 
     app = FastAPI()
     app.include_router(router)
-    app.dependency_overrides[get_db] = lambda: SlowDB()
+    app.dependency_overrides[get_db] = lambda: None
 
     @app.get("/ping")
     async def ping():
@@ -54,4 +65,7 @@ def test_slow_download_lookup_does_not_block_other_requests():
                 response = await download
             assert response.status_code == 404
 
+    for name in ("_operations", "_writes", "_open_scope", "_room_folder"):
+        monkeypatch.setattr(boundary, name, getattr(boundary, name, None), raising=False)
+    boundary.bind_files(reads, boundary._writes, lambda *_: nullcontext(), boundary._room_folder)
     asyncio.run(check())

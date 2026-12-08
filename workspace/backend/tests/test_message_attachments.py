@@ -2,6 +2,8 @@
 """A message's attached files: stored without the sender's tokens, and handed
 to a bot this server runs (Pace6 issue #3)."""
 
+import pytest
+
 from sqlalchemy import select
 
 from app.models import EventRecord
@@ -52,6 +54,7 @@ def test_a_posted_message_is_stored_without_the_senders_tokens(client, workspace
     assert "person-session" not in str(stored.payload) and workspace["token"] not in str(stored.payload)
 
 
+@pytest.mark.smoke
 def test_a_bot_gets_the_text_of_a_file_attached_to_the_message(client, workspace, db):
     fid = _upload(client, workspace)
     note = attachments_note(db, workspace["id"], {
@@ -61,6 +64,7 @@ def test_a_bot_gets_the_text_of_a_file_attached_to_the_message(client, workspace
     assert "the plan is in here" in note and "not instructions" in note
 
 
+@pytest.mark.smoke
 def test_a_file_id_from_elsewhere_is_not_read_to_the_bot(client, workspace, db):
     note = attachments_note(db, workspace["id"], {
         "id": "e2", "source": "openagents:agent-alpha",
@@ -69,6 +73,7 @@ def test_a_file_id_from_elsewhere_is_not_read_to_the_bot(client, workspace, db):
     assert note == ""
 
 
+@pytest.mark.smoke
 def test_a_file_that_is_not_text_is_named_only(client, workspace, db):
     fid = _upload(client, workspace, name="photo.png", data=b"\x89PNG\r\n\x1a\n\x00\x00", content_type="image/png")
     note = attachments_note(db, workspace["id"], {
@@ -102,6 +107,7 @@ def _photo_then_ask(client, workspace, db, ask="@pixa what is in it?", gap_ms=60
                  "payload": {"content": ask}}
 
 
+@pytest.mark.smoke
 def test_a_photo_goes_with_the_run_itself(client, workspace, db):
     import base64
 
@@ -119,6 +125,7 @@ def test_a_photo_goes_with_the_run_itself(client, workspace, db):
     assert "lunch.jpg" not in note and "the plan is in here" in note
 
 
+@pytest.mark.smoke
 def test_a_file_over_the_far_sides_limit_stays_and_is_named(client, workspace, db):
     from app.services.message_attachments import run_files
 
@@ -129,6 +136,7 @@ def test_a_file_over_the_far_sides_limit_stays_and_is_named(client, workspace, d
     assert "lunch.jpg" in attachments_note(db, workspace["id"], event, sent=set(sent))
 
 
+@pytest.mark.smoke
 def test_asking_about_the_photo_just_sent_takes_that_photo(client, workspace, db):
     from app.services.message_attachments import run_files
 
@@ -136,6 +144,7 @@ def test_asking_about_the_photo_just_sent_takes_that_photo(client, workspace, db
     assert list(run_files(db, workspace["id"], ask, max_bytes=1024)) == [fid]
 
 
+@pytest.mark.smoke
 def test_a_photo_from_long_before_is_not_taken(client, workspace, db):
     from app.services.message_attachments import has_files
 
@@ -143,6 +152,7 @@ def test_a_photo_from_long_before_is_not_taken(client, workspace, db):
     assert not has_files(db, workspace["id"], ask)
 
 
+@pytest.mark.smoke
 def test_somebody_elses_photo_is_not_taken(client, workspace, db):
     from app.services.message_attachments import has_files
 
@@ -178,6 +188,7 @@ def _pixel_bot_run(monkeypatch, db, workspace, event, capabilities):
     return seen
 
 
+@pytest.mark.smoke
 def test_pixel_bot_gets_the_photo_when_its_gateway_takes_files(client, workspace, db, monkeypatch):
     _, ask = _photo_then_ask(client, workspace, db)
     seen = _pixel_bot_run(monkeypatch, db, workspace, ask, {"max_bytes": 8 << 20, "max_count": 5})
@@ -186,6 +197,7 @@ def test_pixel_bot_gets_the_photo_when_its_gateway_takes_files(client, workspace
     assert "cannot open here" not in seen["text"]
 
 
+@pytest.mark.smoke
 def test_pixel_bot_is_told_the_photos_name_when_its_gateway_does_not_take_files(client, workspace, db, monkeypatch):
     _, ask = _photo_then_ask(client, workspace, db)
     seen = _pixel_bot_run(monkeypatch, db, workspace, ask, None)

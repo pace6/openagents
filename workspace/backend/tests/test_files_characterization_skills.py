@@ -13,6 +13,8 @@ from app.models import FileRecord
 from tests.files_helpers import event_types, outside_world, store  # noqa: F401
 from tests.test_skill_registry import _headers, _publish, _upload_and_register
 
+pytestmark = pytest.mark.smoke
+
 
 @pytest.fixture
 def signed(monkeypatch):

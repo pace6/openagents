@@ -32,6 +32,8 @@ from tests.postgres_helpers import pg  # noqa: F401
 from tests.test_live_previews import URL
 from tests.test_web_projects import body as project_body
 
+pytestmark = pytest.mark.smoke
+
 
 @pytest.fixture
 def http(integration_app):

@@ -40,6 +40,8 @@ from tests.test_files_characterization_doors import live_scene  # noqa: F401
 from tests.test_files_characterization_postgres import _setup_files
 from tests.test_grokbot import quiet_side_effects, session_secret  # noqa: F401
 
+pytestmark = pytest.mark.smoke
+
 
 # -- A in its save, then B -------------------------------------------------------------
 

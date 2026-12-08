@@ -37,6 +37,8 @@ from tests.files_helpers import committed_file_events, file_events, observed, ou
 from tests.test_live_previews import URL, _fake_browser
 from tests.test_web_projects import body as project_body
 
+pytestmark = pytest.mark.smoke
+
 PROJECT_TYPE = "application/vnd.openagents.web-project+zip"
 PREVIEW_TYPE = "application/vnd.openagents.live-preview+json"
 NOT_A_PROJECT = "Project not available."
