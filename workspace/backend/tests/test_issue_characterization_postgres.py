@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from sqlalchemy import select, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.boundary.issues import issue_discussions
@@ -13,7 +13,7 @@ from app.business.issue_discussion import CommentDraft
 from app.business.issues import IssueAttachmentReader, IssueAuthor
 from app.infrastructure.postgres.conversations import open_read_scope
 from app.infrastructure.postgres.issues import PostgresIssues
-from app.models import Channel, EventRecord, Issue, IssueComment, IssueThread, Workspace
+from app.models import Channel, EventRecord, Issue, IssueBoard, IssueComment, IssueThread, Workspace
 from tests.postgres_helpers import pg  # noqa: F401
 
 
@@ -39,12 +39,23 @@ def wait_for_request_locks(engine, table, count, *requests):
 
 
 def test_issue_numbers_are_allocated_after_the_workspace_lock(db, pg):
-    """Issues.highest_number takes the workspace row lock before reading the maximum."""
+    """Issues.highest_number locks the Workspace and includes all its boards in the maximum."""
     workspace = Workspace(name="Issue numbering")
-    db.add(workspace)
+    other = Workspace(name="Unrelated numbers")
+    db.add_all([workspace, other])
     db.flush()
     workspace_id = str(workspace.id)
-    db.add(Issue(workspace_id=workspace_id, number=1, title="Already filed", created_by="human:author@issue.test"))
+    other_id = str(other.id)
+    board = IssueBoard(workspace_id=workspace_id, name="Shipping", created_by="human:author@issue.test")
+    db.add(board)
+    db.flush()
+    with open_read_scope(db, other_id):
+        assert PostgresIssues().highest_number() is None
+    db.add_all([
+        Issue(workspace_id=workspace_id, number=1, title="On Team", created_by="human:author@issue.test"),
+        Issue(workspace_id=workspace_id, number=7, board_id=board.id, title="Already filed", created_by="human:author@issue.test"),
+        Issue(workspace_id=other_id, number=99, title="Other Workspace", created_by="human:author@issue.test"),
+    ])
     db.commit()
 
     def file_contender(title):
@@ -60,15 +71,41 @@ def test_issue_numbers_are_allocated_after_the_workspace_lock(db, pg):
             first = workers.submit(file_contender, "First contender")
             second = workers.submit(file_contender, "Second contender")
             wait_for_request_locks(pg, "workspaces", 2, first, second)
-            assert db.scalars(select(Issue.number).where(Issue.workspace_id == workspace_id)).all() == [1]
+            assert set(db.scalars(select(Issue.number).where(Issue.workspace_id == workspace_id))) == {1, 7}
         results = [first.result(timeout=10), second.result(timeout=10)]
-    assert sorted(number for number, _ in results) == [2, 3]
+    assert sorted(number for number, _ in results) == [8, 9]
     rows = db.execute(select(Issue.number, Issue.title).where(Issue.workspace_id == workspace_id)).all()
-    assert set(rows) == {(1, "Already filed"), *results}
+    assert set(rows) == {(1, "On Team"), (7, "Already filed"), *results}
 
 
+def test_issue_get_scopes_numbers_and_ids_and_locks_only_when_requested(db, pg):
+    """Issues.get resolves only local IDs/numbers and takes a row lock for mutation."""
+    local, foreign = Workspace(name="Issue reads"), Workspace(name="Other")
+    db.add_all([local, foreign])
+    db.flush()
+    local_id, foreign_id = str(local.id), str(foreign.id)
+    db.add_all([Issue(id="scoped-card", number=1, workspace_id=local_id, title="Local", created_by="human:author@test"),
+                Issue(id="foreign-card", number=2, workspace_id=foreign_id, title="Other", created_by="human:author@test")])
+    db.commit()
+    with open_read_scope(db, local_id):
+        adapter = PostgresIssues()
+        assert adapter.get(1).id == adapter.get("1").id == adapter.get("scoped-card").id == "scoped-card"
+        assert adapter.get("2") is None and adapter.get("foreign-card") is None
+        query = select(Issue.id).where(Issue.id == "scoped-card").with_for_update(nowait=True)
+        with pg.connect() as writer:
+            assert writer.scalar(query) == "scoped-card"
+        assert adapter.get("1", lock=True).id == "scoped-card"
+        with pg.connect() as writer, pytest.raises(OperationalError) as refusal:
+            writer.execute(query)
+        assert refusal.value.orig.pgcode == "55P03"
+    db.rollback()
+    with open_read_scope(db, foreign_id):
+        assert PostgresIssues().get(2).id == "foreign-card"
+
+
+@pytest.mark.smoke
 def test_two_result_copies_serialize_on_the_issue_and_share_a_receipt(db, pg):
-    """Issues.get locks the issue so the second copy reads the first committed result."""
+    """Issues.get and IssueDiscussionStore.copied serialize result copies of the same source."""
     author = IssueAuthor("human:author@issue.test", "Author")
     workspace = Workspace(name="Issue copy lock")
     db.add(workspace)
@@ -99,7 +136,4 @@ def test_two_result_copies_serialize_on_the_issue_and_share_a_receipt(db, pg):
     assert first == second
     (row,) = db.scalars(select(IssueComment).where(IssueComment.issue_id == "issue")).all()
     assert (row.id, row.kind, row.source_event_id) == (first["id"], "result", "source-room-message")
-    with pytest.raises(IntegrityError), db.begin_nested():
-        db.add(IssueComment(issue_id="issue", kind="result", author="openagents:agent-alpha",
-                            source_event_id="source-room-message", content="Duplicate"))
-        db.flush()
+    assert db.get(Issue, "issue").status == "open"

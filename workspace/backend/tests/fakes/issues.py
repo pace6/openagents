@@ -1,14 +1,16 @@
 """Memory implementations of the Issues and issue discussion ports."""
 
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from types import SimpleNamespace
+from uuid import uuid4
 
 from app.business.conversations import Message
 from app.business.issue_discussion import (
     FileView, IssueCopyCollision, IssueDiscussions, KnowledgeView, ParticipantFact, RequestRight,
 )
-from app.business.issues import CARD_GAP, IssueAttachmentReader, IssueAuthor, IssuePage, IssueRejected
+from app.business.issues import ACTIVE_STATUSES, CARD_GAP, IssueAttachmentReader, IssueAuthor, IssueLaneQuery, IssuePage, IssueRejected
 from app.business.room_lifecycle import RoomLifecycleRejected
 
 
@@ -19,10 +21,10 @@ ROTATION = SimpleNamespace(agent_name="agent-alpha", status="active", owner_emai
 BETA = SimpleNamespace(agent_name="agent-beta", status="active", owner_email="beta-owner@example.net")
 
 
-def room(name, *, service=None, status="active"):
-    return SimpleNamespace(id=name, name=name, status=status, service_id=service,
+def room(name, *, service=None, status="active", is_channel=False):
+    return SimpleNamespace(id=name, name=name, title=name, status=status, service_id=service,
                            last_event_at=1, created_at=datetime.now(timezone.utc),
-                           participants=[ROTATION])
+                           participants=[ROTATION], is_channel=is_channel)
 
 
 @dataclass
@@ -112,13 +114,12 @@ class MemoryIssues:
         self.saved = []
         self.records = []
         self.calls = calls
-        self.rooms = []
-        self.bot_linkable_rooms = None
-        self.shared_rooms = set()
+        self.room_links = defaultdict(list)
+        self.room_catalog = {}
         self.agents = {agent.agent_name: agent for agent in (ROTATION, BETA)}
         self.members = {}
         self.saved_rosters = []
-        self.comments = []
+        self.comments = defaultdict(list)
         self.last_query = None
 
     @property
@@ -132,7 +133,7 @@ class MemoryIssues:
         self.calls.append("workspace")
 
     def create(self, number, author, draft, assignee_name, participants):
-        card = Card(draft.title, number, draft.board, title=draft.title, created_by=author.source,
+        card = Card(str(uuid4()), number, draft.board, title=draft.title, created_by=author.source,
                     created_by_name=author.name, description=draft.description, assignee=draft.assignee,
                     assignee_name=assignee_name, participants=participants, knowledge_ids=list(draft.knowledge_ids),
                     file_ids=list(draft.file_ids))
@@ -146,22 +147,53 @@ class MemoryIssues:
             return next((issue for issue in self.issues.values() if issue.number == int(key)), None)
         return self.issues.get(key)
 
+    def _filtered(self, filters, board_id):
+        return [
+            card for card in self.issues.values()
+            if (filters.board is None or card.board_id == board_id)
+            and (not filters.unassigned or not card.assignee)
+            and all((card.assignee or "").lower() == assignee for assignee in filters.assignees)
+            and (card.status == filters.status if filters.status else not filters.active or card.status in ACTIVE_STATUSES)
+            and (filters.text.lower() in card.title.lower() or filters.text.lower() in card.description.lower())
+        ]
+
+    @staticmethod
+    def _rank(card):
+        return card.kanban_position if card.kanban_position is not None else -card.number * CARD_GAP
+
     def find(self, query, board_id):
         self.last_query = (query, board_id)
-        cards = list(self.issues.values())
-        return IssuePage(cards[query.offset:query.offset + query.limit], None, {})
+        cards = self._filtered(query.filters, board_id)
+        offset, limit = query.offset, query.limit
+        end = offset + limit
+        if isinstance(query, IssueLaneQuery):
+            lanes = defaultdict(list)
+            for card in sorted(cards, key=lambda card: (card.status, self._rank(card), card.id)):
+                lanes[card.status].append(card)
+            page = [card for lane in lanes.values() for card in lane[offset:end]]
+            next_cards = {status: lane[end].id for status, lane in lanes.items() if len(lane) > end}
+            return IssuePage(page, end if next_cards else None, next_cards)
+        if query.kanban:
+            cards.sort(key=lambda card: (card.board_id or "", card.status, self._rank(card), card.id))
+        else:
+            cards.sort(key=lambda card: card.id, reverse=query.bot_order)
+            cards.sort(key=lambda card: card.updated_at, reverse=True)
+        return IssuePage(cards[offset:end], end if len(cards) > end else None, {})
 
     def count(self, filters, board_id):
-        return len(self.issues)
+        return len(self._filtered(filters, board_id))
 
     def list_details(self, issue_ids):
-        return {}, [(issue, linked.name) for issue in issue_ids for linked in self.rooms]
+        counts = {key: sum(note.kind != "status" for note in self.comments[key]) for key in issue_ids}
+        links = [(key, linked.name) for key in issue_ids for linked in self.linked_rooms(self.issues[key])]
+        return counts, links
 
     def stored_comments(self, issue, offset, limit):
-        return self.comments[offset:offset + limit]
+        comments = [note for note in self.comments[issue.id] if note.kind in ("comment", "result")]
+        return comments[offset:offset + limit]
 
     def active_counts(self):
-        return {None: len(self.issues)}
+        return dict(Counter(card.board_id for card in self.issues.values() if card.status in ACTIVE_STATUSES))
 
     def board_version(self, board_id):
         cards = [card for card in self.issues.values() if card.board_id == board_id]
@@ -176,8 +208,8 @@ class MemoryIssues:
 
     def lane_ranks(self, issue, status):
         return sorted(
-            ((c.id, c.kanban_position if c.kanban_position is not None else -c.number * CARD_GAP)
-             for c in self.board_cards(issue.board_id) if c.id != issue.id and c.status == status),
+            ((card.id, self._rank(card)) for card in self.issues.values()
+             if card.board_id == issue.board_id and card.id != issue.id and card.status == status),
             key=lambda pair: (pair[1], pair[0]),
         )
 
@@ -187,6 +219,14 @@ class MemoryIssues:
 
     def append_comment(self, issue, author, text, kind):
         self.records.append((issue.id, author.source, text, kind))
+        self.add_comment(issue, author, text, kind, [], None)
+
+    def add_comment(self, issue, author, text, kind, file_ids, source_event_id):
+        note = SimpleNamespace(id=str(uuid4()), author=author.source, author_name=author.name,
+                               content=text, kind=kind, file_ids=file_ids, source_event_id=source_event_id,
+                               created_at=datetime.now(timezone.utc))
+        self.comments[issue.id].insert(0, note)
+        return note
 
     def save(self, issue):
         self.saved.append(issue.id)
@@ -195,10 +235,10 @@ class MemoryIssues:
             self.work.stage(f"status: {issue.status}")
 
     def linked_rooms(self, issue):
-        return self.rooms[:]
+        return [linked for linked in self.room_links[issue.id] if linked.status != "deleted"]
 
     def room_is_shared(self, issue, room):
-        return room.name in self.shared_rooms
+        return any(key != issue.id and room in rooms for key, rooms in self.room_links.items())
 
     def participant(self, email):
         return self.members.get(email.lower())
@@ -212,10 +252,14 @@ class MemoryIssues:
         return IssueAuthor(f"openagents:{agent}", getattr(self.agents.get(agent), "display_name", None) or agent)
 
     def link_room(self, issue, room_id, *, bot=False):
-        if bot and self.bot_linkable_rooms is not None and room_id not in self.bot_linkable_rooms:
+        channel = self.room_catalog.get(room_id) if bot else next(
+            (candidate for candidate in self.room_catalog.values() if candidate.id == room_id), None,
+        )
+        if channel is None:
             return
-        if all(linked.name != room_id for linked in self.rooms):
-            self.rooms.append(room(room_id))
+        linked = self.room_links[issue.id]
+        if channel not in linked:
+            linked.append(channel)
             if self.work:
                 self.work.stage("issue link")
 
@@ -302,6 +346,7 @@ class MemoryRooms:
 class MemoryBridges:
     def __init__(self, calls):
         self.calls = calls
+        self.approval_rows = {}
 
     def cancel_workflow(self, room):
         self.calls.append(("cancel", room.name))
@@ -316,7 +361,7 @@ class MemoryBridges:
 
     def discussion_approvals(self, workspace, rooms):
         assert workspace == "workspace"
-        return rooms
+        return [row for name in rooms for row in self.approval_rows.get(name, ())]
 
     def discussion_receipt(self, approval):
         return approval
@@ -381,7 +426,8 @@ class MemoryDiscussion:
         self.knowledge = {}
 
     def room(self, name):
-        return room(name)
+        channel = self.issues.room_catalog.get(name)
+        return channel if channel is not None and channel.status != "deleted" else None
 
     def authors(self, issue):
         return []
@@ -399,21 +445,23 @@ class MemoryDiscussion:
     def append(self, issue, author, text, file_ids, source_event_id):
         self.work.stage("comment")
         self.appended.append((author, text, file_ids, source_event_id))
-        self.issues.comments.insert(0, SimpleNamespace(
-            id=f"note-{len(self.appended)}", author=author.source, author_name=author.name,
-            content=text, created_at=datetime.now(timezone.utc),
-        ))
-        return {"content": text}
+        return self.issues.add_comment(issue, author, text, "result" if source_event_id else "comment", file_ids, source_event_id)
 
     def comment_receipt(self, comment):
-        return comment
+        return {**vars(comment), "created_at": comment.created_at.isoformat()}
 
     def latest(self, rooms):
         return {room.name: {"content": room.name} for room in rooms}
 
     def discussion(self, issue, rooms, limit=None):
-        return [{"content": room.name, "file_ids": ["visible", "hidden"], "author": BOT.source,
-                 "author_name": BOT.name} for room in rooms]
+        comments = [self.comment_receipt(note) for note in reversed(self.issues.comments[issue.id])
+                    if not limit or note.kind in ("comment", "result")]
+        comments.extend({
+            "id": f"reply-{linked.id}", "content": linked.name, "file_ids": ["visible", "hidden"],
+            "author": BOT.source, "author_name": BOT.name, "kind": "result", "source_event_id": f"reply-{linked.id}",
+            "created_at": linked.created_at.isoformat(),
+        } for linked in rooms if not linked.is_channel)
+        return comments[-limit:] if limit else comments
 
     def sharing(self, issue, email):
         self.sharing_reads.append((issue.id, email))
@@ -437,6 +485,7 @@ class MemoryAccess:
         self.work = work
         self.allowed = allowed
         self.commits_before_request_check = []
+        self.readable_files = {"visible": FileView("visible", "visible.txt", "text/plain", 5)}
         self.participants = {
             ("human", ALICE.source.removeprefix("human:")): ParticipantFact(ALICE.name),
             ("agent", "yumi"): ParticipantFact("Yumi", personal_assistant=True),
@@ -459,15 +508,17 @@ class MemoryAccess:
         return "Beta owner" if email == BETA.owner_email else "The agent owner"
 
     def file_facts(self, ids, reader):
-        return [(FileView(id_, f"{id_}.txt", "text/plain", 5), id_ == "visible") for id_ in ids]
+        return [(self.readable_files.get(id_) or FileView(id_, f"{id_}.txt", "text/plain", 5),
+                 id_ in self.readable_files) for id_ in ids]
 
     def knowledge_facts(self, ids, reader):
         return [(KnowledgeView(id_, id_, id_), id_ == "allowed") for id_ in ids]
 
 
 class MemoryWorkRooms:
-    def __init__(self, work, failure, event_writes):
+    def __init__(self, work, issues, failure, event_writes):
         self.work = work
+        self.issues = issues
         self.failure = failure
         self.event_writes = iter(event_writes)
         self.commits_before_authorization = []
@@ -484,7 +535,9 @@ class MemoryWorkRooms:
         if self.failure == "room":
             raise RoomLifecycleRejected("reserved_channel_forbidden")
         self.work.stage("room creation")
-        return "issue-work-new"
+        name = "issue-work-new"
+        self.issues.room_catalog[name] = room(name)
+        return name
 
     def stage_post(self, room, request, text, files):
         self.work.stage("kickoff")
@@ -504,5 +557,5 @@ def issue_service(*, allowed=True, failure=False, event_writes=(True, True), iss
     work = issues.work
     operation = IssueDiscussions(work, issues, MemoryDiscussion(work, issues), MemoryAccess(work, allowed),
                                  None, MemorySignals(work), MemoryBridges(issues.calls),
-                                 MemoryWorkRooms(work, failure, event_writes))
+                                 MemoryWorkRooms(work, issues, failure, event_writes))
     return operation, work, issues

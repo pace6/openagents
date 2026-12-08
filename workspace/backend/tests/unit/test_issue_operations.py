@@ -48,11 +48,12 @@ def test_numbering_uses_the_highest_issue_across_boards(ports):
     first = operations.open_issue(author, IssueDraft("First"), reader)
     assert first.number == 1
     issues.issues["latest"] = Card("latest", 7, "another-board")
-    next_issue = operations.open_issue(author, IssueDraft("Next", board=TEAM_BOARD), reader)
+    next_issue = operations.open_issue(author, IssueDraft("First", board=TEAM_BOARD), reader)
     assert next_issue.number == 8
     assert next_issue.board_id is None
     assert work.committed == 2
-    assert signals.signals == [("First", author.source), ("Next", author.source)]
+    assert first.id != next_issue.id
+    assert signals.signals == [(first.id, author.source), (next_issue.id, author.source)]
 
 
 def test_board_names_are_normalized_and_team_issues_is_reserved(ports):
@@ -116,7 +117,7 @@ def test_move_changes_lane_and_creates_a_gap_when_neighbors_are_adjacent(ports):
     assert issues.records == [(moving.id, author.source, "open → verifying", "status")]
     assert signals.signals == [(moving.id, "open", "verifying")]
     assert boards.locked == [TEAM_BOARD] and work.opened == work.committed == 1
-    assert issues.calls == ["workspace", ("order", TEAM_BOARD), ("issue", moving.id), ("cards", None)]
+    assert issues.calls == ["workspace", ("order", TEAM_BOARD), ("issue", moving.id)]
 
 
 @pytest.mark.parametrize("kind", ["knowledge", "file"])
@@ -201,7 +202,7 @@ def test_issue_delete_locks_and_stages_room_and_bridge_writes_in_one_call(ports)
     work, issues, _, _, *_ = ports
     issue = issues.issues["issue"] = Card("issue", 1, None)
     work_room, other_room = Room("issue-work-1"), Room("other")
-    issues.rooms = [work_room, other_room]
+    issues.room_links[issue.id] = [work_room, other_room]
     IssueOperations(*ports).delete_issue(issue.id, IssueViewer("author@test"))
     assert issues.calls == [
         ("issue", issue.id), ("retire", work_room.name), ("cancel", work_room.name),
@@ -216,7 +217,7 @@ def test_issue_delete_without_retired_rooms_dismisses_notifications_but_does_not
     work, issues, _, _, *_ = ports
     issue = issues.issues["issue"] = Card("issue", 1, None)
     room = Room("ordinary-room")
-    issues.rooms = [room]
+    issues.room_links[issue.id] = [room]
 
     IssueOperations(*ports).delete_issue(issue.id, IssueViewer("author@test"))
 
@@ -229,7 +230,7 @@ def test_issue_delete_refusal_rolls_back_without_staging_any_changes(ports):
     work, issues, _, _, *_ = ports
     issue = issues.issues["issue"] = Card("issue", 1, None)
     room = Room("issue-work-1")
-    issues.rooms = [room]
+    issues.room_links[issue.id] = [room]
 
     with pytest.raises(IssueRejected, match="^Only the person who opened this issue or a workspace admin can delete it$") as error:
         IssueOperations(*ports).delete_issue(issue.id, IssueViewer("other@test"))
@@ -246,7 +247,7 @@ def test_issue_status_records_the_author_and_each_transition_including_reopen(po
     issue = issues.issues["card"] = Card("card", 1, None)
     operations = IssueOperations(*ports)
     author = IssueAuthor("human:bob@test", "Bob")
-    statuses = ("open", "in_progress", "paused", "verifying", "closed", "open")
+    statuses = ("open", "in_progress", "closed", "open", "paused", "verifying")
     for status in statuses[1:]:
         if move:
             updated = operations.move_card(issue.id, author, CardMove(TEAM_BOARD, status, None))
@@ -297,16 +298,29 @@ def test_repeated_card_inserts_keep_order_and_reject_a_foreign_anchor(ports):
     author = IssueAuthor("human:author@test", "Author")
     cards = [Card(f"card-{index}", index, None) for index in range(1, 16)]
     issues.issues = {card.id: card for card in cards}
-    foreign = issues.issues["foreign"] = Card("foreign", 16, "other-board")
+    foreign = issues.issues["foreign"] = Card("foreign", 16, "other-board", "verifying")
     for card in cards[2:]:
         operations.move_card(card.id, author, CardMove(TEAM_BOARD, "open", cards[0].id))
-    lane = issues.lane_ranks(foreign, "open")
-    assert lane == []
     at_team = sorted(cards, key=lambda card: card.kanban_position if card.kanban_position is not None else -card.number * CARD_GAP)
     assert at_team == [cards[1], *cards[2:], cards[0]]
+    prior = (cards[0].board_id, cards[0].status, cards[0].kanban_position)
     with pytest.raises(IssueRejected, match="The destination card is no longer in this column"):
-        operations.move_card(cards[0].id, author, CardMove(TEAM_BOARD, "open", foreign.id))
+        operations.move_card(cards[0].id, author, CardMove(TEAM_BOARD, "verifying", foreign.id))
+    assert (cards[0].board_id, cards[0].status, cards[0].kanban_position) == prior
     assert work.committed == 13 and work.rolled_back == 1
+
+
+def test_reopened_card_appends_after_existing_open_cards(ports):
+    work, issues, _, _, *_ = ports
+    left = Card("first", 1, None, "open", 100)
+    right = Card("last", 2, None, "open", 125)
+    reopening = Card("closed", 3, None, "closed", -50)
+    issues.issues = {card.id: card for card in (left, right, reopening)}
+    IssueOperations(*ports).move_card(reopening.id, IssueAuthor("human:author@test", "Author"),
+                                      CardMove(TEAM_BOARD, "open", None))
+    assert reopening.status == "open"
+    assert (left.kanban_position, right.kanban_position, reopening.kanban_position) == (100, 125, 125 + CARD_GAP)
+    assert work.committed == 1
 
 
 def test_issue_assignment_allows_human_handoff_and_correcting_a_legacy_agent_assignment(ports):
@@ -347,13 +361,13 @@ def test_issue_create_assigns_a_person_and_deduplicates_attachments_without_star
     attachments.records["file"] = IssueFileFact(File("file", "private"), True, True)
     attachments.shareable.add("file")
     reader = IssueAttachmentReader("human", "author@test")
-    issue = operations.open_issue(author, IssueDraft("Evidence", assignee="human:ben@test",
+    issue = operations.open_issue(author, IssueDraft("Evidence", "Ask @ben@test first", assignee="human:ben@test",
                                                      knowledge_ids=("guide", "guide"), file_ids=("file",)), reader)
     assert (issue.assignee, issue.assignee_name, issue.participants) == (
         "human:ben@test", "Ben", [{"source": "human:ben@test", "name": "Ben"}],
     )
     assert issue.knowledge_ids == ["guide"] and issue.file_ids == ["file"] and attachments.promoted == ["file"]
-    assert rooms.by_name == {} and issues.rooms == [] and work.committed == 1
+    assert rooms.by_name == {} and issues.room_links[issue.id] == [] and work.committed == 1
     assert signals.signals == [(issue.id, author.source), (issue.id, issue.assignee, author.source)]
     for assignee, message in (("openagents:agent-alpha", "Issue assignees must be human workspace members"),
                               ("human:outside@test", "Choose a workspace member")):

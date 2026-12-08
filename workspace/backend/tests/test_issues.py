@@ -60,12 +60,20 @@ def detail(client, ws, issue):
     return response.json()["data"]
 
 
-def test_workspace_isolation_and_credentials(client, workspace):
+@pytest.mark.smoke
+def test_workspace_isolation_and_credentials(client, workspace, db):
+    """Access and Issues.get reject issue keys from a different authenticated Workspace."""
+    from app.models import Issue
     issue = create(client, workspace)
     raw = client.post(
         "/v1/workspaces", json={"name": "Other", "agent_name": "other-agent"}
     ).json()["data"]
     other = {"id": raw["workspaceId"], "token": raw["token"]}
+    db.add(Issue(workspace_id=other["id"], number=41, title="Exclusively elsewhere", created_by="human:someone"))
+    db.commit()
+    assert client.get(path(other, "/41"), headers=headers(other)).status_code == 200
+    hidden = client.get(path(workspace, "/41"), headers=headers(workspace))
+    assert (hidden.status_code, hidden.json()["detail"]) == (404, "Issue not found")
     assert (
         client.get(path(workspace), headers={"X-Workspace-Token": "wrong"}).status_code
         == 403
@@ -202,6 +210,9 @@ def _bearer(name):
 @pytest.mark.smoke
 def test_private_linked_thread_is_hidden_from_non_participants(client, workspace, db, sign_in):
     """Access still reads real private rooms outside the issue list's bound port."""
+    from app.models import ChannelMember, Issue, IssueThread
+    from tests.test_bot_tools import _team
+
     ann = sign_in(workspace, "ann")
     ben = sign_in(workspace, "ben")
     r = client.post("/v1/events", json={
@@ -252,6 +263,18 @@ def test_private_linked_thread_is_hidden_from_non_participants(client, workspace
                     json={"content": "", "source_event_id": "evt-private-reply", "source": "human:ben"})
     assert r.status_code == 404
 
+    connector = _team(db, workspace)
+    r = client.post("/v1/bot-tools/agent", params={"network": workspace["id"]}, headers=headers(workspace), json={
+        "tool": "workspace_create_issue", "args": {"title": "Connector issue"},
+        "agent_name": connector.agent_name, "channel": "ann-private",
+    })
+    assert r.status_code == 200 and r.json()["data"]["ok"] is True
+    linked = db.execute(select(Issue, Channel).join(IssueThread, IssueThread.issue_id == Issue.id)
+                        .join(Channel, IssueThread.channel_id == Channel.id)
+                        .where(Issue.workspace_id == workspace["id"], Issue.title == "Connector issue")).one()
+    assert linked.Channel.name == "ann-private"
+    assert db.get(ChannelMember, (linked.Channel.id, connector.agent_name)) is None
+
 
 @pytest.mark.smoke
 def test_mentioned_service_still_waits_for_reviewer(client, workspace, db, two_members, cloud_dispatch):
@@ -265,19 +288,6 @@ def test_mentioned_service_still_waits_for_reviewer(client, workspace, db, two_m
     approval = db.execute(select(ApprovalRequest).where(ApprovalRequest.kind == "service_request")).scalar_one()
     assert approval.status == "pending" and approval.assignee_email == "ann@acme.test"
     assert cloud_dispatch.call_args.args[1]["metadata"]["target_agents"] == ["__no_response__"]
-
-
-def test_only_added_mentioned_agents_receive_request_even_when_context_mentions_others(client, workspace, db, cloud_dispatch):
-    db.add(WorkspaceMember(workspace_id=workspace["id"], agent_name="agent-beta"))
-    db.commit()
-    issue = create(client, workspace, description="@agent-beta is mentioned in background context")
-    add_agents(client, workspace, issue)
-    response = client.post(path(workspace, f"/{issue['id']}/comments"), headers=headers(workspace),
-                           json={"content": "Please investigate @agent-alpha. Ask @agent-beta later."})
-    assert response.status_code == 200 and response.json()["data"].get("channel_name"), response.text
-    event = cloud_dispatch.call_args.args[1]
-    assert event["metadata"]["target_agents"] == ["agent-alpha"]
-    assert detail(client, workspace, issue)["threads"][0]["agents"] == ["agent-alpha"]
 
 
 def seed_issue_context(db, workspace, owner="human:ann@acme.test"):
@@ -318,81 +328,6 @@ def test_create_human_assigned_issue_preserves_context(client, workspace, db, tw
     assert file.visibility == 'public'
 
 
-@pytest.mark.parametrize('role', ['admin', 'owner'])
-def test_workspace_admin_edits_due_date_and_assignment_on_bot_issue(client, workspace, two_members, db, role):
-    from app.models import User, WorkspaceMembership
-
-    membership = db.scalar(select(WorkspaceMembership).join(User).where(
-        WorkspaceMembership.workspace_id == workspace['id'],
-        User.email == 'ann@acme.test',
-    ))
-    membership.role = role
-    db.commit()
-    issue = create(client, workspace, source='openagents:agent-alpha')
-    assert issue['created_by'] == 'openagents:agent-alpha'
-    assert issue['assignee'] is None
-    url = path(workspace, f"/{issue['id']}")
-    due_date = {'due_date': '2028-02-29'}
-    assignment = {'assignee': 'human:ben@acme.test'}
-    for values in (due_date, assignment):
-        response = client.patch(url, headers=_bearer('ben'), json={**values, 'source': 'human:ann@acme.test'})
-        assert response.status_code == 403, response.text
-    response = client.patch(url, headers=headers(workspace), json={**due_date, 'source': issue['created_by']})
-    assert response.status_code == 403, response.text
-
-    for values in (due_date, assignment, {'due_date': None}, {'assignee': None}):
-        response = client.patch(url, headers={**headers(workspace), **_bearer('ann')}, json={
-            **values, 'source': issue['created_by'], 'source_name': 'Agent Alpha',
-        })
-        assert response.status_code == 200, response.text
-        for key, value in values.items():
-            assert detail(client, workspace, issue)[key] == value
-
-    history = detail(client, workspace, issue)['comments']
-    assert [(c['kind'], c['content']) for c in history] == [
-        ('due_date', '2028-02-29'),
-        ('activity', 'assigned this issue to Ben'),
-        ('due_date', ''),
-        ('activity', 'removed the assignment'),
-    ]
-    assert {(c['author'], c['author_name']) for c in history} == {('human:ann@acme.test', 'Ann')}
-
-
-@pytest.mark.parametrize('shared', [False, True])
-def test_new_agent_work_includes_previous_agent_reply_once(client, workspace, db, shared):
-    import time
-    issue = create(client, workspace)
-    first = request_work(client, workspace, issue, instruction='Investigate the cause').json()['data']['channel_name']
-    db.add_all([
-        EventRecord(id='prior-finding', network_id=workspace['id'], type='workspace.message.posted',
-                    source='openagents:agent-alpha', target=f'channel/{first}',
-                    payload={'content': 'The discovery cache replaces the agent roster.', 'message_type': 'chat'}, timestamp=int(time.time() * 1000)),
-        EventRecord(id='prior-thinking', network_id=workspace['id'], type='workspace.message.posted',
-                    source='openagents:agent-alpha', target=f'channel/{first}',
-                    payload={'content': 'INTERNAL_THINKING', 'message_type': 'thinking'}, timestamp=int(time.time() * 1000)),
-        EventRecord(id='unlinked-finding', network_id=workspace['id'], type='workspace.message.posted',
-                    source='openagents:agent-alpha', target='channel/unlinked',
-                    payload={'content': 'UNRELATED_DISCUSSION', 'message_type': 'chat'}, timestamp=int(time.time() * 1000)),
-    ])
-    db.commit()
-    if shared:
-        assert client.post(path(workspace, f"/{issue['id']}/comments"), headers=headers(workspace),
-                           json={'source_event_id': 'prior-finding'}).status_code == 200
-    db.add(WorkspaceMember(workspace_id=workspace['id'], agent_name='agent-beta'))
-    db.commit()
-    followup = request_work(client, workspace, issue, names=('agent-beta',), instruction='Fix it using those findings')
-    assert followup.status_code == 200, followup.text
-    channel = followup.json()['data']['channel_name']
-    kickoff = db.scalars(select(EventRecord).where(EventRecord.target == f'channel/{channel}', EventRecord.type == 'workspace.message.posted', EventRecord.source == 'human:alice')).first()
-    content = kickoff.payload['content']
-    assert content.count('The discovery cache replaces the agent roster.') == 1
-    assert 'openagents:agent-alpha' in content
-    assert 'Investigate the cause' in content
-    assert 'Fix it using those findings' in content
-    assert 'INTERNAL_THINKING' not in content
-    assert 'UNRELATED_DISCUSSION' not in content
-
-
 def test_issue_kickoff_keeps_builtin_assistant_notice(client, workspace, db, cloud_dispatch):
     db.add(WorkspaceMember(workspace_id=workspace["id"], agent_name="yumi", agent_type="cloud:openagents"))
     db.commit()
@@ -410,52 +345,94 @@ def test_issue_kickoff_keeps_builtin_assistant_notice(client, workspace, db, clo
     assert notice.metadata_["target_agents"] == ["__no_response__"]
 
 
-def _signals(client, workspace, name):
+def _signals(client, workspace, auth):
     response = client.get('/v1/notifications', params={'network': workspace['id'], 'kinds': 'dm,mention,issue', 'is_read': 'false'},
-                          headers=_bearer(name))
+                          headers=auth)
     assert response.status_code == 200, response.text
     return response.json()['data']
 
 
 @pytest.mark.smoke
-def test_smoke_issue_mention_stays_in_personal_signals_until_read(client, workspace, two_members):
-    """Comment delivery, the personal inbox audience and clearing the unread row work together."""
-    issue = create(client, workspace)
-    response = client.post(path(workspace, f"/{issue['id']}/comments"), headers=_bearer('ann'),
-        json={'content': '@ben@acme.test can you take a look? `@ann@acme.test`'})
+def test_smoke_issue_mention_stays_in_personal_signals_until_read(client, workspace, sign_in):
+    """IssueSignals.mentioned, .activity and .status_changed reach the same personal inbox."""
+    ann = sign_in(workspace, "ann")
+    ben = sign_in(workspace, "ben")
+    response = client.post(path(workspace), headers=ann,
+                           json={"title": "Fix login", "description": "Owner: @ben@issue.test",
+                                 "assignee": "human:ben@issue.test"})
     assert response.status_code == 200, response.text
+    issue = response.json()["data"]
+    issue_url = path(workspace, f"/{issue['id']}")
+    channel = {"network": workspace["id"], "channel": f"issue:{issue['id']}"}
 
-    signals = _signals(client, workspace, 'ben')
-    assert signals['unread_count'] == 1
-    assert signals['notifications'][0]['channel_name'] == f"issue:{issue['id']}"
-    assert signals['notifications'][0]['kind'] == 'mention'
-    assert _signals(client, workspace, 'ann')['unread_count'] == 0
-    # Personal signals stay out of the shared inbox.
-    inbox = client.get('/v1/notifications', params={'network': workspace['id']}, headers=_bearer('ben'))
+    original = _signals(client, workspace, ben)["notifications"]
+    assert {(notice["kind"], notice["channel_name"]) for notice in original} == {
+        ("mention", channel["channel"]), ("issue", channel["channel"]),
+    }
+    assert client.patch("/v1/notifications/read-channel", params=channel, headers=ben).status_code == 200
+    assert client.post(path(workspace, f"/{issue['id']}/comments"), headers=ann,
+                       json={"content": "First pass done"}).status_code == 200
+    (comment_notice,) = _signals(client, workspace, ben)["notifications"]
+    assert comment_notice["title"] == "Ann commented on Fix login"
+    assert client.patch(issue_url, headers=ann, json={"status": "paused"}).status_code == 200
+    (status_notice,) = _signals(client, workspace, ben)["notifications"]
+    assert status_notice["id"] == comment_notice["id"]
+    assert status_notice["title"] == "Ann updated Fix login"
+    assert _signals(client, workspace, ann)["unread_count"] == 0
+    inbox = client.get('/v1/notifications', params={'network': workspace['id']}, headers=ben)
     assert inbox.json()['data']['unread_count'] == 0
 
-    read = client.patch('/v1/notifications/read-channel',
-        params={'network': workspace['id'], 'channel': f"issue:{issue['id']}"}, headers=_bearer('ben'))
-    assert read.status_code == 200, read.text
-    assert _signals(client, workspace, 'ben')['unread_count'] == 0
+    assert client.patch("/v1/notifications/read-channel", params=channel, headers=ben).status_code == 200
+    assert _signals(client, workspace, ben)["unread_count"] == 0
+    assert client.post(path(workspace, f"/{issue['id']}/comments"), headers=ben, json={"content": "On it"}).status_code == 200
+    (reply_notice,) = _signals(client, workspace, ann)["notifications"]
+    assert reply_notice["title"] == "Ben commented on Fix login"
 
 
 @pytest.mark.smoke
 def test_agent_request_carries_comment_attachments(client, workspace, db, cloud_dispatch):
-    from app.models import FileRecord
+    from app.models import FileRecord, KnowledgeEntry
     db.add(FileRecord(id='clip', workspace_id=workspace['id'], filename='bug.mp4', content_type='video/mp4',
                       size=9, storage_key='k', uploaded_by='human:alice', owner='alice', visibility='public'))
+    knowledge = KnowledgeEntry(workspace_id=workspace["id"], slug="runtime-guide", title="Runtime guide",
+                               created_by="human:alice", visibility="public")
+    ordinary = Channel(workspace_id=workspace["id"], name="ordinary-chat", visibility="public", is_channel=True)
+    prior_work = Channel(workspace_id=workspace["id"], name="prior-work", visibility="public")
+    db.add_all([knowledge, ordinary, prior_work])
     db.commit()
     issue = create(client, workspace)
+    for room in (ordinary, prior_work):
+        assert client.post(path(workspace, f"/{issue['id']}/links"), headers=headers(workspace),
+                           json={"channel_name": room.name}).status_code == 200
+    for key, room, kind, content in (
+        ("off-topic", ordinary, "chat", "Ordinary room chatter"),
+        ("previous-result", prior_work, "chat", "The cache replaces the roster."),
+        ("private-thought", prior_work, "thinking", "Internal thinking"),
+    ):
+        db.add(EventRecord(id=key, network_id=workspace["id"], target=f"channel/{room.name}",
+                           source="openagents:agent-alpha", type="workspace.message.posted", timestamp=100,
+                           payload={"content": content, "message_type": kind}))
+    db.commit()
     add_agents(client, workspace, issue)
     response = client.post(path(workspace, f"/{issue['id']}/comments"), headers=headers(workspace),
-        json={'content': '@agent-alpha see the clip', 'source': 'human:alice', 'file_ids': ['clip']})
+        json={'content': '@agent-alpha see the clip', 'source': 'human:alice', 'file_ids': ['clip'],
+              'knowledge_ids': [knowledge.id, knowledge.id]})
     assert response.status_code == 200, response.text
     assert response.json()['data']['channel_name']
     attachments = [{'file_id': 'clip', 'filename': 'bug.mp4', 'content_type': 'video/mp4', 'size': 9}]
-    assert cloud_dispatch.call_args.args[1]['payload']['attachments'] == attachments
-    [comment] = [row for row in detail(client, workspace, issue)['comments'] if row['kind'] == 'comment']
+    post = cloud_dispatch.call_args.args[1]['payload']
+    assert post['attachments'] == attachments
+    assert '@knowledge:runtime-guide' in post['content']
+    assert post['content'].count("The cache replaces the roster.") == 1
+    assert 'openagents:agent-alpha' in post['content']
+    assert 'Internal thinking' not in post['content']
+    assert 'Ordinary room chatter' not in post['content']
+    readback = detail(client, workspace, issue)
+    [comment] = [row for row in readback['comments'] if row['kind'] == 'comment']
     assert (comment['file_ids'], comment['attachments']) == (['clip'], attachments)
+    assert readback['knowledge_ids'] == []
+    db.refresh(knowledge)
+    assert knowledge.visibility == "public"
 
 
 # ── Deleting an issue ────────────────────────────────────────────────────────

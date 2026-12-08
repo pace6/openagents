@@ -2,13 +2,15 @@
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.boundary.issues import issue_operations
-from app.business.issues import BotIssueChange, CardMove, IssueAuthor, IssueChange, IssueFilter, IssueLaneQuery, IssueRejected, IssueViewer
+from app.business.issues import BotIssueChange, CardMove, IssueAuthor, IssueChange, IssueRejected, IssueViewer
 from app.infrastructure.postgres.conversations import open_read_scope
 from app.infrastructure.postgres.issues import PostgresIssueBoards, PostgresIssues, card_position
 from app.models import Issue, IssueBoard, NotificationRecord, User, Workspace, WorkspaceMembership
@@ -30,25 +32,83 @@ def stored_card(workspace_id, key, number, *, rank=None):
                  created_by="human:mia@acme.test", status="open", kanban_position=rank)
 
 
-def test_ranked_cards_use_lanes_fallback_ranks_and_offsets(db):
-    """Issues.find pages each lane by rank and falls back to the issue number."""
-    workspace = Workspace(name="Issue ranks")
-    db.add(workspace)
+def test_board_get_scopes_lookup_and_takes_an_update_lock(db, pg, order_workspace):
+    """Boards.get scopes the record and only locks it when requested."""
+    other = Workspace(name="Another Workspace")
+    db.add(other)
     db.flush()
-    ws = workspace.id
-    db.add_all([Issue(id=f"card-{n}", workspace_id=ws, number=n, title=str(n), created_by="human:mia@acme.test",
-                      status="open" if n <= 50 else "closed", kanban_position=1 if n == 5 else None)
-                for n in range(1, 251)])
+    db.add_all([
+        IssueBoard(id="mine", workspace_id=order_workspace, name="Mine", created_by="human:mia@acme.test"),
+        IssueBoard(id="other", workspace_id=other.id, name="Other", created_by="human:mia@acme.test"),
+    ])
+    db.commit()
+    lock = select(IssueBoard.id).where(IssueBoard.id == "mine").with_for_update(nowait=True)
+    with open_read_scope(db, order_workspace):
+        boards = PostgresIssueBoards()
+        assert boards.get("other", lock=True) is None
+        assert boards.get("mine").name == "Mine"
+        with pg.connect() as writer:
+            assert writer.scalar(lock) == "mine"
+        assert boards.get("mine", lock=True).name == "Mine"
+        with pg.connect() as writer, pytest.raises(OperationalError) as busy:
+            writer.execute(lock)
+        assert busy.value.orig.pgcode == "55P03"
+
+
+def test_board_order_lock_is_scoped_to_workspace_and_board(db, pg, order_workspace):
+    """Boards.lock_order excludes a concurrent holder of the same board order."""
+    with open_read_scope(db, order_workspace):
+        PostgresIssueBoards().lock_order("board")
+        with Session(pg) as contender, open_read_scope(contender, order_workspace):
+            contender.execute(text("SET LOCAL lock_timeout = '200ms'"))
+            PostgresIssueBoards().lock_order("other-board")
+            with pytest.raises(OperationalError) as busy:
+                PostgresIssueBoards().lock_order("board")
+            assert busy.value.orig.pgcode == "55P03"
+        with Session(pg) as unrelated, open_read_scope(unrelated, "another-workspace"):
+            unrelated.execute(text("SET LOCAL lock_timeout = '200ms'"))
+            PostgresIssueBoards().lock_order("board")
+    db.rollback()
+    with Session(pg) as successor, open_read_scope(successor, order_workspace):
+        successor.execute(text("SET LOCAL lock_timeout = '200ms'"))
+        PostgresIssueBoards().lock_order("board")
+
+
+def test_board_destination_holds_a_key_share_lock(db, pg, order_workspace):
+    """Boards.keep_destination blocks deletion while permitting non-key edits."""
+    db.add(IssueBoard(id="destination", workspace_id=order_workspace, name="Shipping", created_by="human:mia@acme.test"))
+    db.commit()
+    with open_read_scope(db, order_workspace):
+        assert PostgresIssueBoards().keep_destination("destination") == "Shipping"
+        query = select(IssueBoard.id).where(IssueBoard.id == "destination")
+        with pg.connect() as writer:
+            assert writer.scalar(query.with_for_update(key_share=True, nowait=True)) == "destination"
+            writer.rollback()
+            with pytest.raises(OperationalError) as busy:
+                writer.execute(query.with_for_update(nowait=True))
+            assert busy.value.orig.pgcode == "55P03"
+    db.rollback()
+    with open_read_scope(db, str(uuid4())):
+        assert PostgresIssueBoards().keep_destination("destination") is None
+
+
+def test_issue_board_cards_lock_only_destination_cards_in_id_order(db, pg, order_workspace):
+    """Issues.board_cards returns and locks a board's cards in ID order."""
+    db.add(IssueBoard(id="board", workspace_id=order_workspace, name="Board", created_by="human:mia@acme.test"))
     db.flush()
-    with open_read_scope(db, ws):
-        issues = PostgresIssues()
-        first = issues.find(IssueLaneQuery(IssueFilter(board="team"), 0, 100), None)
-        second = issues.find(IssueLaneQuery(IssueFilter(board="team"), 100, 100), None)
-    opened = [i.id for i in first.issues if i.status == "open"]
-    assert len(opened) == 50 and opened[0] == "card-50" and opened[-1] == "card-5"
-    assert first.next_offset == 100 and first.next_in_column == {"closed": "card-150"}
-    assert second.next_offset is None and second.issues[0].id == "card-150"
-    assert len({i.id for i in first.issues + second.issues}) == 250
+    z, a, team = [stored_card(order_workspace, key, n) for key, n in (("z", 1), ("a", 2), ("team", 3))]
+    z.board_id = a.board_id = "board"
+    db.add_all([z, a, team])
+    db.commit()
+    with open_read_scope(db, order_workspace):
+        assert [card.id for card in PostgresIssues().board_cards("board")] == ["a", "z"]
+        with pg.connect() as writer:
+            query = select(Issue.id).with_for_update(nowait=True)
+            assert writer.scalar(query.where(Issue.id == "team")) == "team"
+        for key in ("a", "z"):
+            with pg.connect() as writer, pytest.raises(OperationalError) as busy:
+                writer.execute(query.where(Issue.id == key))
+            assert busy.value.orig.pgcode == "55P03"
 
 
 @pytest.mark.smoke
@@ -75,8 +135,9 @@ def test_smoke_issue_move_publishes_issue_topic(client, db, sign_in, monkeypatch
     assert (agent_stream.ui_wake_channel(ws), {"topics": ["issues"]}) in wakes
 
 
+@pytest.mark.smoke
 def test_two_overlapping_moves_preserve_both_insertions(pg, db, order_workspace, monkeypatch):
-    """Boards.lock_order serializes moves in the same board before either assigns a rank."""
+    """Boards.lock_order and Issues.lane_ranks preserve both committed insertions."""
     a, b, anchor = "A", "B", "C"
     db.add_all([stored_card(order_workspace, key, number) for number, key in enumerate((a, b, anchor), 1)])
     db.commit()
@@ -108,8 +169,9 @@ def test_two_overlapping_moves_preserve_both_insertions(pg, db, order_workspace,
     assert len(set(r[1] for r in rows)) == 3
 
 
+@pytest.mark.smoke
 def test_patch_holding_card_can_insert_notification_while_move_waits(pg, db, order_workspace, monkeypatch):
-    """Issues.get locks the card while concurrent key shares permit the notification insert."""
+    """Issues.get and Issues.share_workspace_key let a status notification commit before the move."""
     card = "X"
     owner = User(email="mia@acme.test", display_name="Mia")
     db.add(owner)
@@ -178,10 +240,11 @@ def test_spread_does_not_write_rank_to_a_departed_card(pg, db, leave):
         assert saved.get(Issue, "anchor").kanban_position == 2048
 
 
+@pytest.mark.smoke
 @pytest.mark.parametrize("bot", [False, True], ids=["web", "bot"])
 @pytest.mark.parametrize("delete_first", [False, True], ids=["move-first", "delete-first"])
 def test_delete_racing_move_into_board(pg, db, order_workspace, monkeypatch, bot, delete_first):
-    """Boards.lock_order serializes deletion against both bot and person board moves."""
+    """Boards.lock_order and Issues.board_cards keep a board delete atomic against both move entries."""
     target = "sales"
     db.add(IssueBoard(id=target, workspace_id=order_workspace, name="Sales", created_by="human:mia@acme.test"))
     db.add(stored_card(order_workspace, "lead", 1, rank=1024))
@@ -233,7 +296,6 @@ def test_delete_racing_move_into_board(pg, db, order_workspace, monkeypatch, bot
 
 def test_workspace_key_share_conflicts_with_v52_lock_but_allows_fk_reads(db, pg):
     """Issues.share_workspace_key blocks a workspace update and permits another key share."""
-    from sqlalchemy.exc import OperationalError
 
     workspace = Workspace(name="Issue ordering lock")
     db.add(workspace)
