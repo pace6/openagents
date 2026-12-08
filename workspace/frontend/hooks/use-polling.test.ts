@@ -233,4 +233,13 @@ it('uses the workspace live stream instead of its own stream or polling, for thr
   await send({ id: 'e3', type: 'workspace.message.posted', source: 'openagents:bot', target: 'human:me@example.com',
     visibility: 'direct', timestamp: 3, payload: { content: 'dm via live' } });
   expect(host.textContent).toContain('dm via live');
+  // Another bot's reply to the same person, and the person's message to
+  // another bot, belong to other DMs (#171).
+  await send({ id: 'e4', type: 'workspace.message.posted', source: 'openagents:bot-two', target: 'human:me@example.com',
+    visibility: 'direct', timestamp: 4, payload: { content: 'other bot' } });
+  await send({ id: 'e5', type: 'workspace.message.posted', source: 'human:me@example.com', target: 'openagents:bot-two',
+    visibility: 'direct', timestamp: 5, payload: { content: 'to other bot' } });
+  await send({ id: 'e6', type: 'workspace.message.posted', source: 'human:me@example.com', target: 'openagents:bot',
+    visibility: 'direct', timestamp: 6, payload: { content: 'to this bot' } });
+  expect(host.textContent).toBe('dm via live,to this bot');
 });
