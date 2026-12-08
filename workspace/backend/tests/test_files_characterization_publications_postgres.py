@@ -4,8 +4,9 @@ storage save waits (#139 track B, push 4).
 A web project or live preview update locks its record (SELECT ... FOR UPDATE) before it reads
 its stored title or stores the new content, and holds the lock until its commit. Request A's save,
 or A's read of its stored title, is held in the store; request B is sent from another thread
-while it is held, and is seen from another connection waiting on a lock in its SELECT ... FOR
-UPDATE of the record while A is still held. Each update pin fails with the lock removed. These
+while it is held. The backend of each SELECT ... FOR UPDATE of a file record is recorded, A's
+first, and another connection sees pg_blocking_pids of B's backend name A's while A is still
+held. Each update pin fails with the lock removed. These
 pins read what was committed from another connection, and pin what 83434bd9 does:
 
 - a competing update waits for A's commit, then reads the record A committed: a web project's
@@ -19,7 +20,8 @@ import time
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select, text
+from sqlalchemy import event, select, text
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from app import storage
@@ -80,13 +82,22 @@ def _sent(call):
     return thread, out
 
 
-def _row_lock_waits(pg):
-    """The other connections that wait on a lock in a SELECT ... FOR UPDATE of a file record."""
+class RowLockers:
+    """The backend PID of each connection that sends a SELECT ... FOR UPDATE of a file record, in
+    the order sent: A's first, then B's."""
+
+    def __init__(self):
+        self.pids = []
+
+    def __call__(self, conn, cursor, statement, parameters, context, executemany):
+        if "FOR UPDATE" in statement and "FROM files" in statement:
+            self.pids.append(cursor.connection.get_backend_pid())
+
+
+def _blocked_by(pg, blocked, blocker):
+    """Whether the backend `blocked` waits on a lock that the backend `blocker` holds."""
     with pg.connect() as other:
-        return other.execute(text(
-            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()"
-            " AND wait_event_type = 'Lock' AND query ILIKE '%FROM files%' AND query ILIKE '%FOR UPDATE%'"
-        )).scalar()
+        return blocker in other.execute(text("SELECT pg_blocking_pids(:pid)"), {"pid": blocked}).scalar()
 
 
 def _seen_within(seconds, check):
@@ -100,19 +111,25 @@ def _seen_within(seconds, check):
 
 def a_held_then_b(monkeypatch, store, pg, first, second, method="save"):
     """A is sent and held in its first `method` call; then B is sent. Returns (A's reply, B's
-    reply, whether B was seen waiting on a file record's row lock while A was held, whether B
+    reply, whether B's backend was seen blocked by A's backend while A was held, whether B
     finished while A was held, and the held store)."""
     held = Held(store, method)
     monkeypatch.setattr(storage, "_store", held)
-    a_thread, a = _sent(first)
-    assert held.entered.wait(10), f"A never reached its {method}"
-    b_thread, b = _sent(second)
-    b_blocked = _seen_within(10, lambda: _row_lock_waits(pg) == 1)
-    b_done = _seen_within(0 if b_blocked else 10, lambda: not b_thread.is_alive())
-    assert held.entered.is_set() and not held.release.is_set()
-    held.release.set()
-    a_thread.join(30)
-    b_thread.join(30)
+    lockers = RowLockers()
+    event.listen(Engine, "before_cursor_execute", lockers)
+    try:
+        a_thread, a = _sent(first)
+        assert held.entered.wait(10), f"A never reached its {method}"
+        b_thread, b = _sent(second)
+        b_blocked = _seen_within(10, lambda: len(lockers.pids) == 2
+                                 and _blocked_by(pg, lockers.pids[1], lockers.pids[0]))
+        b_done = _seen_within(0 if b_blocked else 10, lambda: not b_thread.is_alive())
+        assert held.entered.is_set() and not held.release.is_set()
+        held.release.set()
+        a_thread.join(30)
+        b_thread.join(30)
+    finally:
+        event.remove(Engine, "before_cursor_execute", lockers)
     assert not a_thread.is_alive() and not b_thread.is_alive()
     return a["response"], b["response"], b_blocked, b_done, held
 

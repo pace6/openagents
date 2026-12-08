@@ -419,7 +419,7 @@ def test_a_new_project_refuses_its_room_then_inherit_without_a_room_then_a_blank
     assert not content.stored and commits(log) == 0
 
 
-@pytest.mark.parametrize("room", [PublicationRoom(True, True), PublicationRoom(False, False)])
+@pytest.mark.parametrize("room", [PublicationRoom(True, None), PublicationRoom(False, False)])
 def test_a_deleted_or_unseen_room_is_refused_and_a_name_with_no_room_record_is_kept(log, room):
     ops, _, _ = publications(log, rooms={"r1": room})
     assert rejected(lambda: ops.publish_web_project(writer(), None, project(room="r1"))).message == \

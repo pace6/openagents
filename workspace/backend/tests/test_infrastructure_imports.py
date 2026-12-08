@@ -145,6 +145,12 @@ TEMPORARY_IMPORTS = {
     ("app.infrastructure.postgres.files", "app.access", "verify_workspace_access"):
         "Sharing/Workspace push 2: the Access facts for a file event's credential (FileEvents) "
         "and a file move's member check (FileAccess.credential_holds).",
+    ("app.infrastructure.postgres.files", "app.services.access_model", "workspace_human_roles"):
+        "Access: the PreviewTickets adapter reads a person's Workspace role itself, to rebuild a "
+        "preview ticket's reader (PreviewTickets.role).",
+    ("app.infrastructure.postgres.files", "app.models", "WorkspaceMember"):
+        "Access: the PreviewTickets adapter reads an agent's membership itself, to rebuild a "
+        "preview ticket's reader (PreviewTickets.agent_owner).",
 }
 BRIDGE_RECEIVERS = ("app.services", "app.infrastructure", "app.business", "app.mods")
 MESSAGE_STAGING_OWNERS = {

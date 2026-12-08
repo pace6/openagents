@@ -272,17 +272,18 @@ class LivePreviewView:
 
 @dataclass(frozen=True)
 class PublicationRoom:
-    """The facts of the room record a name names: whether it is deleted, and whether the legacy
-    Access rule lets the reader see it."""
+    """The facts of the room record a name names: whether it is deleted, and, for a room that is
+    not deleted only, whether the legacy Access rule lets the reader see it (None for a deleted
+    room: Access is not asked)."""
 
     deleted: bool
-    visible: bool
+    visible: bool | None
 
 
 class PublicationRooms(Protocol):
     def room(self, reader: HeldReader, name: str) -> PublicationRoom | None:
         """The facts of the room record named `name` in the scope's Workspace; None when no room
-        record has that name."""
+        record has that name. A deleted room has no visibility fact."""
 
     def chat_has_message(self, first: str, second: str) -> bool:
         """Whether the one-to-one chat between the addresses `first` and `second` holds a posted

@@ -368,9 +368,10 @@ class PostgresPublicationRooms:
                           ).scalar_one_or_none()
         if room is None:
             return None
-        deleted = room.status == "deleted"
-        return PublicationRoom(deleted, not deleted and can_view_channel(db, workspace, _principal(reader, workspace),
-                                                                          room))
+        if room.status == "deleted":
+            # A deleted room has no visibility fact: Access is not asked, as before.
+            return PublicationRoom(True, None)
+        return PublicationRoom(False, can_view_channel(db, workspace, _principal(reader, workspace), room))
 
     def chat_has_message(self, first, second):
         db, workspace = _db()

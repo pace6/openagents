@@ -18,7 +18,8 @@ class StoredFileContent:
         return await asyncio.get_running_loop().run_in_executor(None, store.save, str(workspace_id), file_id, name, data)
 
     def store_now(self, workspace_id, file_id, name, data):
-        # On the calling thread: the event loop waits for the save.
+        # On the calling thread: called on the event loop (a Files write), the loop waits for the
+        # save; called on a worker thread (a publication), that thread waits.
         return storage.get_file_store().save(str(workspace_id), file_id, name, data)
 
     async def read_key(self, storage_key):
