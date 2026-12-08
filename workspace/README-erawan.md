@@ -907,6 +907,27 @@ a notification shows text as it is, so markdown's `**`, backticks, `#`,
 `>`, fences and a link's URL are taken out, a list's dash becomes `• `, and
 only then is it cut to 240 characters.
 
+## Quiet hours
+
+`services/quiet_hours.py` (pixel-team #176): a device may keep a quiet
+window in its `prefs`, sent with each registration:
+
+    "quiet": {"on": true, "from": "22:00", "to": "07:00",
+              "days": [0, 1, 2, 3, 4] | null, "timezone": "Asia/Bangkok",
+              "except": ["mention", "approval"]}
+
+`days` are the days a window starts on (0 = Monday, null = every day), so
+22:00 Friday to 07:00 Saturday is Friday's. A push whose reason is not in
+`except` (`mention` covers an @ and a DM to the person, `approval` a
+request waiting on them) and that falls in the window on the zone's clock is still sent,
+but quietly: on iPhone `interruption-level: passive` and no sound, on
+Android normal priority, no sound and a low notification priority. It
+carries `quiet: "1"` in its data, so an app in the foreground shows no
+banner either. It stays in the notification centre and the badge counts
+it; nothing is dropped. Anything malformed in `quiet` means not quiet.
+The iPhone app sets it on its page การแจ้งเตือน and sends the whole
+`prefs` again on each change, to every team.
+
 ## Deploys and bot runs
 
 Erawan swaps the server only once the new one is ready, so requests keep

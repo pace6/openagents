@@ -85,7 +85,12 @@ def build_payload(alert: PushAlert, data: dict, badge: Optional[int] = None) -> 
     body = " ".join((alert.body or "").split())
     if len(body) > _BODY_MAX:
         body = body[: _BODY_MAX - 1] + "…"
-    aps: dict = {"alert": {"title": alert.title, "body": body}, "sound": "default"}
+    aps: dict = {"alert": {"title": alert.title, "body": body}}
+    if getattr(alert, "quiet", False):
+        # Quiet hours: into the notification centre, no sound, no banner (iOS 15+).
+        aps["interruption-level"] = "passive"
+    else:
+        aps["sound"] = "default"
     if alert.thread_id:
         aps["thread-id"] = alert.thread_id
     if (data or {}).get("sender_kind"):

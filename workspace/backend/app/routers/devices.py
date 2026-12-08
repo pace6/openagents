@@ -9,7 +9,8 @@ POST   /v1/devices/test-push   Send one push to one device, for diagnosis
 Both iOS and Android register the same way: the token is an FCM registration
 token, not a raw APNs device token, and `services/fcm_client.py` is the only
 sender. Registrations may carry the user's notification switches (`prefs`),
-which the fan-out honors before it sends.
+which the fan-out honors before it sends, and its quiet hours
+(`prefs.quiet`, services/quiet_hours.py), which make a push arrive silently.
 
 Auth: `X-Workspace-Token` header (or a Firebase bearer for workspace
 owners/collaborators) — reuses the existing `_verify_workspace_access`

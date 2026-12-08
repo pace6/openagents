@@ -59,6 +59,9 @@ class PushAlert:
     title: str
     body: str
     thread_id: Optional[str] = None
+    # In the person's quiet hours (services/quiet_hours.py): delivered with no
+    # sound and no banner, to the notification centre only.
+    quiet: bool = False
 
 
 @dataclass(frozen=True)
@@ -147,10 +150,11 @@ def _build_message(alert: PushAlert, data: dict[str, str], tokens: list[str]):
         notification=messaging.Notification(title=alert.title, body=alert.body),
         data=data,
         android=messaging.AndroidConfig(
-            priority="high",
+            priority="normal" if alert.quiet else "high",
             notification=messaging.AndroidNotification(
                 channel_id=ANDROID_CHANNEL_ID,
-                sound="default",
+                sound=None if alert.quiet else "default",
+                priority="low" if alert.quiet else None,
                 tag=alert.thread_id or None,
             ),
         ),
@@ -159,7 +163,8 @@ def _build_message(alert: PushAlert, data: dict[str, str], tokens: list[str]):
             payload=messaging.APNSPayload(
                 aps=messaging.Aps(
                     alert=aps_alert,
-                    sound="default",
+                    sound=None if alert.quiet else "default",
+                    custom_data={"interruption-level": "passive"} if alert.quiet else None,
                     thread_id=alert.thread_id or None,
                     # Wakes the app's notification-service extension so it
                     # can enrich the banner, and lets a foregrounded app

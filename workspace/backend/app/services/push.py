@@ -57,7 +57,25 @@ def send_to_devices(devices: list[DeviceToken], alert: PushAlert, data: dict, db
     """Send to each device through its own transport; return the dead tokens.
 
     With `db`, an iPhone gets the number for its app icon too: what waits for
-    the person the device belongs to (services/badge.py)."""
+    the person the device belongs to (services/badge.py). A device in its
+    quiet hours (services/quiet_hours.py) gets the same push silently, with
+    `quiet: "1"` in its data so an open app does not ring either."""
+    from dataclasses import replace
+
+    from app.services.quiet_hours import quiet_now
+
+    reason = (data or {}).get("reason")
+    quiet = [d for d in devices if quiet_now(getattr(d, "prefs", None), reason)]
+    loud = [d for d in devices if d not in quiet]
+    dead: list[str] = []
+    if loud:
+        dead += _send_to_devices(loud, alert, data, db)
+    if quiet:
+        dead += _send_to_devices(quiet, replace(alert, quiet=True), {**(data or {}), "quiet": "1"}, db)
+    return dead
+
+
+def _send_to_devices(devices: list[DeviceToken], alert: PushAlert, data: dict, db=None) -> list[str]:
     apns = [d for d in devices if (d.device_type or "") == APNS_DEVICE_TYPE]
     fcm = [d.fcm_token for d in devices if (d.device_type or "") != APNS_DEVICE_TYPE]
     dead: list[str] = []
