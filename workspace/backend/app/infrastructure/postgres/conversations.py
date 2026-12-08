@@ -17,7 +17,7 @@ from app.business.conversations import (
     AppendedMessage, AssistantHistory, AsyncEffect, DirectHistory, GuestHistory, HistoryAnchor, HistorySelection,
     Message, Page, Poll, RoomHistory, SnapshotHistory, UnknownHistoryCursor,
 )
-from app.business.direct_messages import NO_RESPONSE, DeliveryConflict
+from app.business.direct_messages import DeliveryConflict
 from app.infrastructure.direct_message_effects import DirectPostEffects
 from app.models import ApprovalRequest, Channel as ChannelRecord, EventRecord, PublicShare, TimerRecord, Workspace
 from app.services import read_state
@@ -271,9 +271,6 @@ class PostgresMessages:
         return AppendedMessage(_message(row), tuple(_message(notice) for notice in notices))
 
     def append_history(self, message: Message) -> None:
-        metadata = message.metadata or {}
-        if message.source.startswith("human:") and not metadata.get("target_agents"):
-            message = replace(message, metadata={**metadata, "target_agents": [NO_RESPONSE]})
         store = _scope_state.get().store
         store.db.add(_event_row(message, store.workspace_id, message.timestamp))
         self.work.write()

@@ -12,7 +12,7 @@ from app.models import (
 )
 from tests.characterization_helpers import (
     join_share_guest as _guest, publish_share as _publish, published_share as _published,
-    share_key as _key, share_token as _token,
+    share_key as _key, share_token as _token, sign_in,  # noqa: F401
 )
 from tests.test_visibility import no_push  # noqa: F401
 
@@ -32,7 +32,7 @@ def _messages(client, token, after=None):
     return r.json()["data"]["messages"]
 
 
-def test_publish_makes_one_passive_thread_with_the_chosen_excerpts(client, db, no_push):
+def test_publish_makes_one_passive_thread_with_the_chosen_excerpts(client, db, workspace, sign_in, no_push):
     data = _published(client)
     assert data["created"] is True
     assert data["guestUrl"].startswith("https://") and "/jam/" in data["guestUrl"]
@@ -50,9 +50,31 @@ def test_publish_makes_one_passive_thread_with_the_chosen_excerpts(client, db, n
     assert [m["payload"].get("sender_name") for m in msgs] == ["Alex", None, None]
     assert [m["source"] for m in msgs][1:] == ["openagents:pr-reviewer"] * 2, "excerpts look like the agent's live replies"
     assert all(m["metadata"]["share_seed"] for m in msgs)
-    assert db.get(EventRecord, msgs[0]["id"]).metadata_["target_agents"] == ["__no_response__"]
     assert msgs[-1]["metadata"]["share_seed_kind"] == "intro"
     assert msgs[1]["source"] == "openagents:pr-reviewer"
+
+    publisher = sign_in(workspace, "alex")
+    shared = _published(client, headers=publisher)
+    shared_id = shared["workspaceId"]
+    excerpt = _messages(client, _token(shared))[0]
+    stored = db.get(EventRecord, excerpt["id"])
+    assert stored.source == "human:alex@issue.test"
+    targets_present = "target_agents" in stored.metadata_
+
+    url = f"/v1/events/{stored.id}"
+    recalled = client.post(f"{url}/recall", params={"network": shared_id}, headers=publisher)
+    reassigned = client.post(f"{url}/routing", params={"network": shared_id}, headers=publisher,
+                             json={"agent": "pr-reviewer", "reclassify": True})
+
+    assert {
+        "has_targets": targets_present,
+        "recall": (recalled.status_code, recalled.json().get("detail")),
+        "reassign": (reassigned.status_code, reassigned.json().get("detail")),
+    } == {
+        "has_targets": False,
+        "recall": (409, "Messages assigned to an agent cannot be recalled"),
+        "reassign": (409, "Only human-directed messages can be reassigned"),
+    }
 
 
 def test_publish_retry_returns_the_same_workspace_and_link(client, db, no_push):

@@ -198,7 +198,7 @@ class RoomPostRules:
                 room = replace(room, title=title)
 
         def planned(targets=None, *, joins=(), drop_sentinel=False, complete=False, task=False):
-            if targets is not None or (person and not metadata.get("target_agents")):
+            if targets is not None:
                 metadata["target_agents"] = targets or [NO_RESPONSE]
             return PreparedRoomPost(message, replace(changes, notices=tuple(notices),
                                         agents_to_join=tuple(joins), drop_no_response_member=drop_sentinel),

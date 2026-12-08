@@ -134,12 +134,9 @@ def test_bare_or_incomplete_message_target_is_refused_before_routing(facts, targ
     assert not facts.trace
 
 
-@pytest.mark.parametrize(("kind", "has_room"), [("todos", True), ("chat", False)])
-def test_unaddressed_human_post_without_routing_gets_the_no_response_sentinel(facts, kind, has_room):
-    if not has_room:
-        facts.channel = None
+def test_unaddressed_human_todo_gets_the_no_response_sentinel(facts):
     event = RoomPostMessage(**vars(message(target=RoomAddress("channel/room"),
-                                           payload={"message_type": kind})))
+                                           payload={"message_type": "todos"})))
 
     plan = asyncio.run(RoomPostRules(facts).prepare(event))
 

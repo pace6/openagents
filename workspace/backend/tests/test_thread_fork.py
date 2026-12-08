@@ -4,6 +4,9 @@ import uuid
 
 from sqlalchemy import select
 
+from app import access
+from app.config import config
+from app.firebase_auth import mint_workspace_session, verify_identity_claims
 from app.models import Channel, ChannelHumanMember, ChannelMember, EventRecord
 from tests.test_visibility import _bearer, _create_thread, _post, people, no_push  # noqa: F401
 
@@ -46,7 +49,7 @@ def _seed(client, db, workspace):
     return question
 
 
-def test_fork_copies_settings_agents_and_history(client, db, workspace, people):
+def test_fork_copies_settings_agents_and_history(client, db, workspace, people, monkeypatch):
     question = _seed(client, db, workspace)
     original = db.get(EventRecord, question)
     original.metadata_ = {key: value for key, value in original.metadata_.items() if key != "target_agents"}
@@ -70,13 +73,37 @@ def test_fork_copies_settings_agents_and_history(client, db, workspace, people):
     assert copied[1].metadata_["reply_to"]["message_id"] == copied[0].id
     assert copied[1].metadata_["in_reply_to"] == copied[0].id
     assert copied[0].metadata_["forked_from_event_id"] == question
-    assert copied[0].metadata_["target_agents"] == ["__no_response__"]
 
     fork = db.execute(select(Channel).where(Channel.name == data["name"])).scalar_one()
     answer = next(m for m in source_messages if m.payload["content"] == "Here is the plan")
     assert fork.forked_at_event_id == answer.id
     humans = db.execute(select(ChannelHumanMember.user_email).where(ChannelHumanMember.channel_id == fork.id)).scalars().all()
     assert humans == ["mia@acme.test"]
+
+    human_copy = copied[0]
+    assert human_copy.source == "human:mia@acme.test"
+    targets_present = "target_agents" in human_copy.metadata_
+    # The source-room setup uses the people fixture. Verify the permission checks with a signed session.
+    monkeypatch.setattr(access, "verify_identity_claims", verify_identity_claims)
+    monkeypatch.setattr(config, "WORKSPACE_SESSION_SECRET", "fork-copy-test-secret-at-least-32-bytes")
+    token, _ = mint_workspace_session({"email": "mia@acme.test", "display_name": "Mia", "email_verified": True})
+    sender = {"Authorization": f"Bearer {token}"}
+    params = {"network": workspace["id"]}
+    url = f"/v1/events/{human_copy.id}"
+
+    recalled = client.post(f"{url}/recall", params=params, headers=sender)
+    reassigned = client.post(f"{url}/routing", params=params, headers=sender,
+                             json={"agent": "agent-alpha", "reclassify": True})
+
+    assert {
+        "has_targets": targets_present,
+        "recall": (recalled.status_code, recalled.json().get("detail")),
+        "reassign": (reassigned.status_code, reassigned.json().get("detail")),
+    } == {
+        "has_targets": False,
+        "recall": (409, "Messages assigned to an agent cannot be recalled"),
+        "reassign": (409, "Only human-directed messages can be reassigned"),
+    }
 
 
 def test_fork_and_original_diverge(client, db, workspace, people):
