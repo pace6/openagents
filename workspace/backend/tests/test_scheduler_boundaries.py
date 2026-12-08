@@ -397,3 +397,17 @@ def test_routine_patch_decodes_changed_values_without_resending_the_task(client,
         }), 400, "Source conversation not found")
         assert received.pop() == EditRoutine(identifier, routine_schedule.RoutineScheduleInput(), source_channel=invalid)
         assert binding.routines.rows[identifier].source_channel_name == "new-source"
+
+
+
+def test_routine_create_refuses_an_explicit_source_outside_the_workspace(client, scheduler_boundary):
+    workspace = scheduler_boundary.workspace
+    response = new_routine(client, workspace, interval_minutes=60, source_channel="other-private-thread")
+    assert response.status_code == 400
+
+
+
+def test_watch_create_refuses_the_current_thread(client, scheduler_boundary):
+    workspace = scheduler_boundary.workspace
+    response = new_watch(client, workspace, channel="origin", subject="origin")
+    assert response.status_code == 400
