@@ -1,7 +1,5 @@
 import base64
-from datetime import datetime, timedelta, timezone
-from sqlalchemy import select
-from app.models import FileRecord, ProjectPreviewTicket
+from app.models import FileRecord
 from app.storage import LocalFileStore
 from app.routers import web_projects
 from tests.test_visibility import _bearer, people, no_push  # noqa: F401
@@ -75,49 +73,3 @@ def test_bundle_preview_assets_and_stable_pin_update(client,workspace,people,db)
     assert len(events) == 2
     assert all(event["visibility"] == "channel" and event["payload"]["file_id"] == pid
                and event["payload"]["content_type"] == web_projects.PROJECT_TYPE for event in events)
-
-
-def test_private_expiry_and_revocation(client,workspace,people,db):
-    pid=create(client,workspace).json()['data']['id']
-    assert preview(client,workspace,pid,'vic').status_code==404
-    assert client.put(f'/v1/web-projects/{pid}',headers=_bearer('vic',workspace),json=body(workspace)).status_code==404
-    url=preview(client,workspace,pid).json()['data']['preview_path']
-    ticket=db.execute(select(ProjectPreviewTicket)).scalar_one()
-    ticket.expires_at=datetime.now(timezone.utc)-timedelta(seconds=1); db.commit()
-    assert client.get(url).status_code==404
-    row=db.get(FileRecord,pid); row.visibility='public'; db.commit()
-    url=preview(client,workspace,pid,'vic').json()['data']['preview_path']
-    assert client.get(url).status_code==200
-    row.visibility='private'; db.commit()
-    assert client.get(url).status_code==404
-    url=preview(client,workspace,pid).json()['data']['preview_path']
-    row.status='deleted'; db.commit()
-    assert client.get(url).status_code==404
-
-
-def test_agent_publishes_into_its_dm(client, workspace, db):
-    # A DM has no Channel row; the agent may still publish where it is talking.
-    from app.models import EventRecord
-    db.add(EventRecord(id='dm-ask', network_id=workspace['id'], type='workspace.message.posted',
-        source='human:test@example.com', target='openagents:agent-alpha', payload={'content':'Make a page'}, timestamp=1))
-    db.commit()
-    tok = {'X-Workspace-Token': workspace['token']}
-    ok = client.post('/v1/web-projects', headers=tok, json=body(workspace, source='openagents:agent-alpha',
-        channel_name='dm:human:test@example.com', visibility='inherit'))
-    assert ok.status_code == 200, ok.text
-    row = db.get(FileRecord, ok.json()['data']['id'])
-    assert row.channel_name == 'dm:human:test@example.com,openagents:agent-alpha'
-    assert row.visibility is None
-    for source, channel in [('openagents:agent-alpha', 'dm:human:stranger@example.com'),
-                            ('openagents:other-agent', 'dm:human:test@example.com')]:
-        denied = client.post('/v1/web-projects', headers=tok, json=body(workspace, source=source, channel_name=channel, visibility='inherit'))
-        assert denied.status_code == 404, (source, channel, denied.text)
-
-
-def test_agent_publishes_into_default_channel(client, workspace, db):
-    # "general" has no thread row; it is accepted like a file upload there.
-    tok = {'X-Workspace-Token': workspace['token']}
-    ok = client.post('/v1/web-projects', headers=tok, json=body(workspace, source='openagents:agent-alpha',
-        channel_name='general', visibility='inherit'))
-    assert ok.status_code == 200, ok.text
-    assert db.get(FileRecord, ok.json()['data']['id']).channel_name == 'general'

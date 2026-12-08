@@ -4,10 +4,11 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.business.files import MachineReader
+from app.business.file_publications import PROJECT_TYPE
+from app.business.files import MachineReader, PersonReader
 from app.infrastructure.postgres.conversations import open_read_scope
-from app.infrastructure.postgres.files import PostgresFileRecords
-from app.models import FileRecord, Workspace
+from app.infrastructure.postgres.files import PostgresFileRecords, PostgresPreviewTickets, PostgresPublicationRooms
+from app.models import EventRecord, FileRecord, Workspace
 from tests.postgres_helpers import pg  # noqa: F401
 
 
@@ -86,3 +87,42 @@ def test_remove_purges_the_selected_folder_rows_from_storage(db, pg):
         names = reader.scalars(select(FileRecord.filename).where(FileRecord.workspace_id == workspace_id)
                                .order_by(FileRecord.filename)).all()
     assert names == ["media/shot.png", "top.txt"]
+
+
+@pytest.mark.parametrize("agent, email, exists", [
+    ("agent-alpha", "test@example.com", True),
+    ("agent-alpha", "stranger@example.com", False),
+    ("other-agent", "test@example.com", False),
+])
+def test_publication_chat_requires_a_message_between_both_addresses(db, agent, email, exists):
+    """PublicationRooms.chat_has_message reads a message addressed from the other side."""
+    workspace = Workspace(name="Files project DM")
+    db.add(workspace)
+    db.flush()
+    db.add(EventRecord(id="dm-ask", network_id=workspace.id, type="workspace.message.posted",
+                       source="human:test@example.com", target="openagents:agent-alpha",
+                       payload={"content": "Make a page"}, timestamp=1))
+    db.commit()
+
+    with open_read_scope(db, workspace.id):
+        assert PostgresPublicationRooms().chat_has_message(f"openagents:{agent}", f"human:{email}") is exists
+
+
+def test_preview_ticket_readability_follows_the_projects_current_visibility(db):
+    """PreviewTickets.readable checks the file's visibility when a ticket is used."""
+    workspace = Workspace(name="Files project preview")
+    db.add(workspace)
+    db.flush()
+    project = FileRecord(id="project", workspace_id=workspace.id, filename="Dashboard.webproject.zip", size=12,
+                         content_type=PROJECT_TYPE, storage_key="bundle",
+                         uploaded_by="human:mia@issue.test", owner="human:mia@issue.test", visibility="public")
+    db.add(project)
+    db.flush()
+    viewer = PersonReader("vic@issue.test", "viewer")
+    tickets = PostgresPreviewTickets()
+
+    with open_read_scope(db, workspace.id):
+        assert tickets.readable(workspace.id, viewer, project)
+        project.visibility = "private"
+        db.flush()
+        assert not tickets.readable(workspace.id, viewer, project)
