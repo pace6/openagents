@@ -1,3 +1,5 @@
+import os
+from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 
@@ -6,6 +8,9 @@ import pytest
 from app.models import Workspace
 from app.services import notify, push
 from tests.postgres_helpers import worker_pg as pg  # noqa: F401
+
+
+pytest_plugins = ("pytester",)
 
 
 @pytest.fixture
@@ -43,3 +48,34 @@ def test_postgres_teardown_delivers_a_queued_push_before_clearing_its_row(db, mo
     pending_push.id = record.id
     db.commit()
     assert pending_push.sent == []
+
+
+def test_finished_worker_failure_is_reported_and_the_next_case_sees_no_row(pytester, monkeypatch):
+    """Run a failing teardown and the next case in a single isolated schema."""
+    backend = str(Path(__file__).resolve().parents[1])
+    monkeypatch.setenv("PYTHONPATH", backend, prepend=os.pathsep)
+    pytester.makepyfile("""
+        from sqlalchemy import select
+
+        from app.database import SessionLocal
+        from app.models import Workspace
+        from tests.postgres_helpers import worker_pg as pg
+
+        def test_worker_fails_after_commit(inline_conversation_effects):
+            def write_then_fail():
+                with SessionLocal() as session:
+                    session.add(Workspace(name="Committed before failure"))
+                    session.commit()
+                raise RuntimeError("worker failure after committing a row")
+
+            inline_conversation_effects(write_then_fail)
+
+        def test_next_fixture_has_no_row(db):
+            assert db.scalars(select(Workspace)).all() == []
+    """)
+    result = pytester.runpytest_subprocess("-p", "tests.conftest", "--tb=short", "-q", timeout=35)
+    result.assert_outcomes(passed=2, errors=1)
+    result.stdout.fnmatch_lines([
+        "*ERROR at teardown of test_worker_fails_after_commit*",
+        "*RuntimeError: worker failure after committing a row*",
+    ])

@@ -19,6 +19,7 @@ import warnings
 
 import pytest
 from sqlalchemy import URL, create_engine, event, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import sessionmaker
 
 
@@ -89,17 +90,25 @@ def sqlite_schema_template(tmp_path_factory, integration_app):
 
 
 TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False)
+_POSTGRES_TIMEOUT_MS = 10_000
 
 
 @contextmanager
 def postgres_test_schema(uri, *, statement_timeout_ms=None):
+    """Open a private schema with bounded waits on the administrative connection."""
     schema = "workspace_test_" + uuid.uuid4().hex
-    admin = create_engine(uri)
+    admin_options = f"-clock_timeout={_POSTGRES_TIMEOUT_MS} -cstatement_timeout={_POSTGRES_TIMEOUT_MS}"
+    admin = create_engine(uri, connect_args={"options": admin_options})
     assert admin.dialect.name == "postgresql"
     try:
         with admin.begin() as conn:
             # Concurrent workers can both try to create the database-wide extension.
-            conn.execute(text("SELECT pg_advisory_xact_lock(hashtext('workspace-test-pg-trgm'))"))
+            try:
+                conn.execute(text("SELECT pg_advisory_xact_lock(hashtext('workspace-test-pg-trgm'))"))
+            except DBAPIError as error:
+                if getattr(error.orig, "pgcode", None) in {"55P03", "57014"}:
+                    raise RuntimeError("Timed out after 10 seconds waiting for the PostgreSQL test pg_trgm setup lock") from error
+                raise
             conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public"))
             conn.execute(text(f"CREATE SCHEMA {schema}"))
         try:
@@ -125,7 +134,7 @@ def postgres_scratch(integration_app):
     uri = os.getenv("OPENAGENTS_TEST_POSTGRES_SCRATCH_URL")
     if not uri:
         pytest.skip("set OPENAGENTS_TEST_POSTGRES_SCRATCH_URL to run PostgreSQL checks")
-    with postgres_test_schema(uri, statement_timeout_ms=10_000) as (scratch, schema):
+    with postgres_test_schema(uri, statement_timeout_ms=_POSTGRES_TIMEOUT_MS) as (scratch, schema):
         Base.metadata.create_all(scratch, checkfirst=False)
         yield scratch, schema
 
@@ -145,6 +154,11 @@ def _background_errors(jobs):
             error.add_note(f"Workspace background job: {label} ({name})")
             failures.append(error)
     return BaseExceptionGroup("Workspace background work failed", failures) if failures else None
+
+
+def overdue_background_work_is_running():
+    """Return whether a worker that outlasted a drain can still be using its database."""
+    return any(not future.done() for future in _overdue_jobs)
 
 
 def _wait_for_overdue_jobs():
