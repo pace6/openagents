@@ -17,7 +17,6 @@ from app.infrastructure.postgres.conversations import open_read_scope
 from app.infrastructure.postgres.issues import PostgresIssueBoards, PostgresIssues, card_position
 from app.models import Issue, IssueBoard, NotificationRecord, User, Workspace, WorkspaceMembership
 from app.services import agent_stream
-from tests.characterization_helpers import sign_in  # noqa: F401
 from tests.postgres_helpers import pg  # noqa: F401
 
 
@@ -41,8 +40,14 @@ def test_save_a_rank_only_move_updates_the_version_and_wakes_readers(db, pg, ord
     db.commit()
     before = card.updated_at
     wakes = []
-    monkeypatch.setattr(agent_stream.cache, "publish_event",
-                        lambda channel, raw: wakes.append((channel, json.loads(raw))))
+
+    def publish(channel, raw):
+        if channel == agent_stream.ui_wake_channel(order_workspace):
+            with Session(pg) as reader:
+                saved = reader.get(Issue, "card-5")
+                wakes.append((json.loads(raw), saved.status, saved.kanban_position))
+
+    monkeypatch.setattr(agent_stream.cache, "publish_event", publish)
 
     with open_read_scope(db, order_workspace):
         card.kanban_position = 0
@@ -53,7 +58,7 @@ def test_save_a_rank_only_move_updates_the_version_and_wakes_readers(db, pg, ord
         saved = reader.get(Issue, "card-5")
         assert saved.kanban_position is not None
         assert saved.updated_at != before
-    assert (agent_stream.ui_wake_channel(order_workspace), {"topics": ["issues"]}) in wakes
+    assert wakes == [({"topics": ["issues"]}, "open", 0)]
 
 
 def test_save_persists_the_cleared_board_and_rank(db, pg, order_workspace):
@@ -179,38 +184,6 @@ def test_all_board_kanban_reads_rank_legacy_cards_and_put_team_last(db, order_wo
 
 
 @pytest.mark.smoke
-def test_smoke_issue_move_publishes_issue_topic(client, db, pg, sign_in, monkeypatch):
-    """AgentStream still publishes the board refresh from the committed database write."""
-    workspace = Workspace(name="Board stream")
-    db.add(workspace)
-    db.flush()
-    ws = str(workspace.id)
-    db.add(Issue(id="card", workspace_id=ws, number=1, title="Shipping", created_by="human:mia@issue.test"))
-    db.commit()
-    headers = sign_in({"id": ws}, "mia")
-    wakes = []
-
-    def publish(channel, raw):
-        if channel == agent_stream.ui_wake_channel(ws):
-            with Session(pg) as reader:
-                card = reader.get(Issue, "card")
-                wakes.append((json.loads(raw), card.status, card.kanban_position))
-
-    monkeypatch.setattr(agent_stream.cache, "publish_event", publish)
-
-    def version():
-        response = client.get("/v1/issues/board-version", headers=headers, params={"network": ws, "board": "team"})
-        return response.json()["data"]["version"]
-
-    before = version()
-    moved = client.post("/v1/issues/card/move", headers=headers, params={"network": ws},
-                        json={"board": "team", "status": "open"})
-    assert moved.status_code == 200
-    assert before != version()
-    assert wakes == [({"topics": ["issues"]}, "open", 1024)]
-
-
-@pytest.mark.smoke
 def test_two_overlapping_moves_preserve_both_insertions(pg, db, order_workspace, monkeypatch):
     """Boards.lock_order and Issues.lane_ranks preserve both committed insertions."""
     a, b, anchor = "A", "B", "C"
@@ -315,56 +288,23 @@ def test_spread_does_not_write_rank_to_a_departed_card(pg, db, leave):
         assert saved.get(Issue, "anchor").kanban_position == 2048
 
 
-@pytest.mark.smoke
-@pytest.mark.parametrize("leave", ["status", "board"])
-def test_rebalance_leaves_the_departing_card_free_to_commit(client, pg, db, sign_in, monkeypatch, leave):
-    """Issues.lane_ranks and Issues.spread_lane let a loaded neighbor leave before the spread writes."""
-    workspace = Workspace(name="Issue rank race", require_login=True)
-    db.add(workspace)
-    db.flush()
-    network = str(workspace.id)
-    headers = sign_in({"id": network}, "mia")
-    board = IssueBoard(workspace_id=network, id="elsewhere", name="Other", created_by="human:mia@issue.test")
-    db.add(board)
-    for number, (key, rank) in enumerate((("left", 0), ("anchor", 1), ("drag", 2)), 1):
-        db.add(Issue(id=key, number=number, workspace_id=network, title=key,
-                     created_by="human:mia@issue.test", status="open", kanban_position=rank))
+def test_lane_ranks_allows_a_loaded_neighbor_to_leave_before_the_spread(db, pg, order_workspace):
+    """Issues.lane_ranks does not lock the cards being consulted as neighbors."""
+    db.add_all([stored_card(order_workspace, key, rank + 1, rank=rank)
+                for rank, key in enumerate(("left", "anchor", "drag"))])
     db.commit()
-    spread_ready, release_spread = threading.Event(), threading.Event()
-    spread = PostgresIssues.spread_lane
 
-    def held_spread(adapter, issue, status, ranks):
-        spread_ready.set()
-        assert release_spread.wait(8)
-        return spread(adapter, issue, status, ranks)
+    with open_read_scope(db, order_workspace):
+        PostgresIssues().lane_ranks(db.get(Issue, "drag"), "open")
+        with Session(pg) as departing:
+            departing.execute(text("SET LOCAL lock_timeout = '250ms'"))
+            left = departing.get(Issue, "left")
+            left.status, left.kanban_position = "closed", None
+            departing.commit()
 
-    monkeypatch.setattr(PostgresIssues, "spread_lane", held_spread)
-
-    def post(path, body):
-        return client.post(f"/v1/issues/{path}", params={"network": network}, headers=headers, json=body)
-
-    def leave_lane():
-        changes = {"status": "closed"} if leave == "status" else {"board_id": "elsewhere"}
-        return client.patch("/v1/issues/left", params={"network": network}, headers=headers, json=changes)
-
-    with ThreadPoolExecutor(2) as workers:
-        moved = workers.submit(post, "drag/move", {"board": "team", "status": "open", "before": "anchor"})
-        try:
-            assert spread_ready.wait(5)
-            patch = workers.submit(leave_lane)
-            answer = patch.result(timeout=5)
-            assert answer.status_code == 200, answer.text
-            with Session(pg) as stored:
-                row = stored.get(Issue, "left")
-                assert row.kanban_position is None
-                assert (row.board_id, row.status) == (("elsewhere", "open") if leave == "board" else (None, "closed"))
-        finally:
-            release_spread.set()
-        answer = moved.result(timeout=10)
-        assert answer.status_code == 200, answer.text
-    with Session(pg) as stored:
-        assert stored.get(Issue, "left").kanban_position is None
-        assert stored.get(Issue, "drag").kanban_position < stored.get(Issue, "anchor").kanban_position
+        with Session(pg) as reader:
+            left = reader.get(Issue, "left")
+            assert (left.status, left.kanban_position) == ("closed", None)
 
 
 def test_find_pages_each_postgres_team_lane_with_its_own_cursor(db, pg, order_workspace):

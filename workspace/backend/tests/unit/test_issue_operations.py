@@ -368,7 +368,7 @@ def test_move_into_an_empty_lane_gives_the_card_a_rank(ports):
 
     IssueOperations(*ports).move_card(card.id, author, CardMove(TEAM_BOARD, "open", None))
 
-    assert card.kanban_position is not None
+    assert card.kanban_position == CARD_GAP
 
 
 def test_changing_labels_adds_one_issue_history_row(ports):
