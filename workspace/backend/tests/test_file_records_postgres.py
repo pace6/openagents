@@ -7,8 +7,8 @@ from sqlalchemy.orm import Session
 from app.business.file_publications import PROJECT_TYPE
 from app.business.files import MachineReader, PersonReader
 from app.infrastructure.postgres.conversations import open_read_scope
-from app.infrastructure.postgres.files import PostgresFileRecords, PostgresPreviewTickets, PostgresPublicationRooms
-from app.models import EventRecord, FileRecord, Workspace
+from app.infrastructure.postgres.files import PostgresFileAccess, PostgresFileRecords, PostgresPreviewTickets, PostgresPublicationRooms
+from app.models import Channel, EventRecord, FileRecord, Node, User, Workspace, WorkspaceMembership
 from tests.postgres_helpers import pg  # noqa: F401
 
 
@@ -43,6 +43,52 @@ def test_by_id_does_not_resolve_an_unknown_move_target(db, move_records):
         assert PostgresFileRecords().by_id("no-such-id") is None
 
 
+def test_file_access_readable_keeps_hidden_room_video_private(db):
+    """FileAccess.readable inherits the room restriction for a file with default visibility."""
+    workspace = Workspace(name="Private video")
+    owner, member = [User(email=f"{name}@acme.test") for name in ("adam", "mia")]
+    db.add_all([workspace, owner, member])
+    db.flush()
+    for user in (owner, member):
+        db.add(WorkspaceMembership(workspace_id=workspace.id, user_id=user.id, role="member"))
+    db.add(Channel(workspace_id=workspace.id, name="hidden", visibility="private", created_by=f"human:{owner.email}"))
+    video = FileRecord(id="hidden-video", workspace_id=workspace.id, filename="internal.mp4", size=3,
+                       storage_key="hidden-video", content_type="video/mp4", channel_name="hidden",
+                       visibility=None, uploaded_by=f"human:{owner.email}")
+    db.add(video)
+    db.flush()
+    with open_read_scope(db, workspace.id):
+        access = PostgresFileAccess()
+        assert access.readable(PersonReader(owner.email, "member"), video)
+        assert not access.readable(PersonReader(member.email, "member"), video)
+
+
+def test_file_access_connection_resolves_the_node_but_not_the_workspace_token(db):
+    """FileAccess.connection reports the node ID for a poster's verified credential."""
+    workspace = Workspace(name="Poster credentials", password_hash="shared-token")
+    db.add(workspace)
+    db.flush()
+    node = Node(workspace_id=workspace.id, node_key="one", token="fixture-device")
+    db.add(node)
+    db.flush()
+    with open_read_scope(db, workspace.id):
+        access = PostgresFileAccess()
+        assert access.connection(node.token) == node.id
+        assert access.connection(workspace.password_hash) is None
+
+
+def test_file_access_user_id_is_the_same_across_workspaces(db):
+    """FileAccess.user_id resolves the signed person's account independently of the Workspace."""
+    person = User(email="mia@acme.test")
+    db.add_all([User(email="vic@acme.test"), person])
+    workspaces = [Workspace(name=name) for name in ("First", "Other")]
+    db.add_all(workspaces)
+    db.flush()
+    for workspace in workspaces:
+        with open_read_scope(db, workspace.id):
+            assert PostgresFileAccess().user_id(person.email) == person.id
+
+
 def test_under_does_not_apply_the_flat_list_page_size(db):
     """Files.under retrieves all 60 original folder rows for browse to count."""
     workspace = Workspace(name="Files browse")
@@ -55,6 +101,21 @@ def test_under_does_not_apply_the_flat_list_page_size(db):
 
     with open_read_scope(db, workspace.id):
         assert len(PostgresFileRecords().under(MachineReader(), "bulk")) == 60
+
+
+def test_replace_content_commits_a_new_key_even_when_the_size_is_unchanged(db, pg, move_records):
+    """Files.replace_content gives a same-size edit a new committed storage key."""
+    with open_read_scope(db, move_records):
+        size = 1048576
+        db.get(FileRecord, "mine").size = size
+        db.flush()
+        records = PostgresFileRecords()
+        file = records.by_id("mine")
+        assert records.replace_content(file, "mine", "revision", size)
+        db.commit()
+    with Session(pg) as reader:
+        observed = reader.get(FileRecord, "mine")
+        assert (observed.storage_key, observed.size) == ("revision", size)
 
 
 def test_remove_purges_the_selected_folder_rows_from_storage(db, pg):

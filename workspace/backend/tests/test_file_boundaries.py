@@ -1,9 +1,11 @@
 """File routes and their wire contracts with memory Files ports."""
 
+import asyncio
 import base64
 import hashlib
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from types import SimpleNamespace
 
 import pytest
@@ -110,6 +112,69 @@ def test_file_download_wire_streams_video_ranges_and_only_compresses_full_text(f
     assert "content-encoding" not in text_range.headers
 
 
+def test_opaque_video_download_uses_filename_for_mime(file_http):
+    world = file_http
+    video = add_file(world, "clip", "clip.mp4", "application/octet-stream", b"abc")
+    response = world.client.get(f"/v1/files/{video.id}", headers={**world.signed, "Range": "bytes=0-1"})
+
+    assert response.status_code == 206 and response.headers["content-type"] == "video/mp4"
+    assert response.headers["content-disposition"].startswith("attachment;")
+
+
+def test_file_download_closes_stream_when_client_disconnects(file_http, monkeypatch):
+    world = file_http
+    data = bytes(range(256)) * 4096
+    video = add_file(world, "clip", "clip.mp4", "video/mp4", data)
+    body = BytesIO(data)
+    monkeypatch.setattr(world.opened_content, "open", lambda _file, _span: body)
+
+    async def run():
+        delivered = asyncio.Event()
+
+        async def receive():
+            await delivered.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(event):
+            if event["type"] == "http.response.start":
+                assert event["status"] == 206
+            elif event.get("body"):
+                assert len(event["body"]) < len(data)
+                delivered.set()
+                await asyncio.Event().wait()
+
+        headers = [(key.lower().encode(), value.encode()) for key, value in world.signed.items()]
+        scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"},
+                 "method": "GET", "scheme": "http", "http_version": "1.1", "server": ("testserver", 80),
+                 "client": ("test", 123), "root_path": "", "path": f"/v1/files/{video.id}", "query_string": b"",
+                 "headers": [*headers, (b"range", b"bytes=0-")]}
+        await asyncio.wait_for(world.client.app(scope, receive, send), 5)
+        assert delivered.is_set()
+
+    asyncio.run(run())
+    assert body.closed
+
+
+@pytest.mark.parametrize("value", ["bytes=8-2", "bytes=abc"])
+def test_video_download_returns_full_bytes_when_range_is_ignored(file_http, value):
+    world = file_http
+    data = bytes(range(256)) * 4096
+    video = add_file(world, "clip", "clip.mp4", "video/mp4", data)
+    response = world.client.get(f"/v1/files/{video.id}", headers={**world.signed, "Range": value})
+
+    assert (response.status_code, response.content) == (200, data)
+
+
+def test_video_download_refuses_an_empty_suffix_without_opening_storage(file_http):
+    world = file_http
+    data = bytes(range(256)) * 4096
+    video = add_file(world, "clip", "clip.mp4", "video/mp4", data)
+    response = world.client.get(f"/v1/files/{video.id}", headers={**world.signed, "Range": "bytes=-0"})
+
+    assert response.status_code == 416 and response.headers["content-range"] == f"bytes */{len(data)}"
+    assert not {"open", "load"} & {call[0] for call in world.calls if isinstance(call, tuple)}
+
+
 def test_file_download_wire_serves_html_as_attachment_and_maps_an_inconsistent_object(file_http, monkeypatch):
     world = file_http
     file = add_file(world, "document", "document.html", "text/html", b"<p>hello</p>")
@@ -212,6 +277,48 @@ def test_file_poster_wire_skips_inaccessible_and_nonvideo_records_and_reports_bu
     assert (refused.status_code, refused.headers["Retry-After"], refused.json()) == (
         429, "1", {"code": 429, "message": "Poster worker busy", "data": None},
     )
+
+
+def test_poster_refuses_a_credential_from_another_workspace(file_http, db):
+    world = file_http
+    foreign = Workspace(name="Other", require_login=True, password_hash="foreign-poster-token")
+    db.add(foreign)
+    db.commit()
+    video = add_file(world, "clip", "foreign.mp4", "video/mp4", b"video")
+    video.workspace_id = foreign.id
+
+    response = world.client.get(f"/v1/files/{video.id}/poster", headers=world.machine)
+
+    assert response.status_code == 401
+    assert not any(call[0] == "poster" for call in world.calls if isinstance(call, tuple))
+
+
+@pytest.mark.parametrize("connection", [False, True], ids=["workspace", "node"])
+def test_poster_busy_slot_ignores_the_agent_name_header(file_http, db, monkeypatch, connection):
+    from app.services.video_poster import PosterBusy
+
+    world = file_http
+    video = add_file(world, "clip", "shared.mp4", "video/mp4", b"video")
+    headers = world.machine
+    expected = ("workspace", world.workspace)
+    if connection:
+        node = Node(workspace_id=world.workspace, node_key="one", token="fixture-device")
+        db.add(node)
+        db.commit()
+        world.access.connections[node.token] = node.id
+        headers, expected = {"X-Workspace-Token": node.token}, ("node", node.id)
+
+    seen = []
+
+    def busy(_file, _key, _size, requester):
+        seen.append(requester)
+        raise PosterBusy()
+
+    monkeypatch.setattr(world.opened_content, "poster", busy)
+    for label in ({}, {"X-Agent-Name": "agent-alpha"}):
+        response = world.client.get(f"/v1/files/{video.id}/poster", headers=headers | label)
+        assert response.status_code == 429 and response.headers["Retry-After"] == "1"
+    assert seen == [expected, expected]
 
 
 @pytest.fixture

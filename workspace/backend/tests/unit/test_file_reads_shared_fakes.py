@@ -32,6 +32,25 @@ def held_in(calls, op):
     return [c[1] for c in calls if c[0] == op]
 
 
+@pytest.mark.parametrize("credential, expected", [
+    ("shared-token", ("workspace", "first")), ("device-token", ("node", "one")),
+])
+def test_machine_poster_slot_follows_the_verified_credential(calls, credential, expected):
+    access = MemoryAccess(calls, connections={"device-token": "one"})
+    records = MemoryRecords(calls, workspace="first", access=access)
+    files = FileReads(records, MemoryContent(calls), access, lambda: 100)
+    assert files.poster_owner(MACHINE, credential) == expected
+
+
+def test_a_signed_person_has_one_poster_slot_across_workspaces(calls):
+    person = PersonReader("mia@acme.test", "member")
+    access = MemoryAccess(calls, user_ids={person.email: "mia-id"})
+    for workspace in ("first", "other"):
+        records = MemoryRecords(calls, workspace=workspace, access=access)
+        files = FileReads(records, MemoryContent(calls), access, lambda: 100)
+        assert files.poster_owner(person, None) == ("user", "mia-id")
+
+
 # -- visibility metadata -------------------------------------------------------
 
 def test_a_page_carries_the_access_metadata_of_its_rows_for_the_reader_it_was_read_for(calls):
