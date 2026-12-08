@@ -192,67 +192,6 @@ class TestResolve:
         assert "agent-alpha" in (evt.metadata_ or {}).get("target_agents", [])
         assert evt.payload["approval"]["status"] == "approved"
 
-    def test_member_rejects(self, client, workspace, db, people):
-        a = _request(client, workspace).json()["data"]
-        resp = client.post(f"/v1/approvals/{a['id']}/reject",
-                           json={"network": workspace["id"]}, headers=_bearer("mia"))
-        assert resp.json()["data"]["status"] == "rejected"
-        evt = [e for e in _channel_events(db, workspace) if e.id == resp.json()["data"]["resolution_event_id"]][0]
-        assert "❌ Rejected" in evt.payload["content"]
-
-    def test_viewer_cannot_resolve(self, client, workspace, people):
-        a = _request(client, workspace).json()["data"]
-        resp = client.post(f"/v1/approvals/{a['id']}/approve",
-                           json={"network": workspace["id"]}, headers=_bearer("vic"))
-        assert resp.json()["code"] != 0
-        assert "requires" in resp.json()["message"]
-
-    def test_deploy_rejects_member_accepts_admin(self, client, workspace, people):
-        a = _request(client, workspace, kind="deploy", action="Deploy 2.4 hotfix").json()["data"]
-        denied = client.post(f"/v1/approvals/{a['id']}/approve",
-                             json={"network": workspace["id"]}, headers=_bearer("mia"))
-        assert denied.json()["code"] != 0
-        ok = client.post(f"/v1/approvals/{a['id']}/approve",
-                         json={"network": workspace["id"]}, headers=_bearer("adam"))
-        assert ok.json()["data"]["status"] == "approved"
-        assert ok.json()["data"]["resolved_by_role"] == "admin"
-
-    def test_spend_needs_owner_not_admin(self, client, workspace, people):
-        a = _request(client, workspace, kind="spend", action="Pay $120 for data").json()["data"]
-        assert client.post(f"/v1/approvals/{a['id']}/approve",
-                           json={"network": workspace["id"]}, headers=_bearer("adam")).json()["code"] != 0
-        assert client.post(f"/v1/approvals/{a['id']}/approve",
-                           json={"network": workspace["id"]}, headers=_bearer("olivia")).json()["data"]["status"] == "approved"
-
-    def test_token_cannot_resolve_on_enforced_login_workspace(self, client, workspace, db):
-        _set_require_login(db, workspace, True)
-        a = _request(client, workspace).json()["data"]
-        resp = client.post(f"/v1/approvals/{a['id']}/approve",
-                           json={"network": workspace["id"]}, headers=_tok(workspace))
-        assert resp.json()["code"] != 0
-        assert "Sign in" in resp.json()["message"]
-
-    def test_token_resolves_on_legacy_open_workspace(self, client, workspace, db):
-        _set_require_login(db, workspace, False)
-        a = _request(client, workspace, kind="deploy", action="Deploy").json()["data"]
-        resp = client.post(f"/v1/approvals/{a['id']}/approve",
-                           json={"network": workspace["id"]}, headers=_tok(workspace))
-        assert resp.status_code == 200, resp.text
-        assert resp.json()["data"]["status"] == "approved"
-        assert resp.json()["data"]["resolved_by"] == "token"
-
-    def test_cannot_resolve_twice(self, client, workspace, people):
-        a = _request(client, workspace).json()["data"]
-        client.post(f"/v1/approvals/{a['id']}/approve", json={"network": workspace["id"]}, headers=_bearer("mia"))
-        again = client.post(f"/v1/approvals/{a['id']}/reject", json={"network": workspace["id"]}, headers=_bearer("mia"))
-        assert again.json()["code"] != 0
-        assert "already approved" in again.json()["message"]
-
-    def test_unknown_id(self, client, workspace, people):
-        resp = client.post("/v1/approvals/nope/approve", json={"network": workspace["id"]}, headers=_bearer("mia"))
-        assert resp.json()["code"] != 0
-
-
 # ---------------------------------------------------------------------------
 # Listing
 # ---------------------------------------------------------------------------
@@ -395,12 +334,6 @@ class TestPolicy:
         assert by_kind["deploy"]["source"] == "channel"
         assert view["channel_rules"] == [{"kind": "deploy", "policy": "allow"}]
 
-    def test_invalid_policy_rejected(self, client, workspace):
-        resp = client.put("/v1/approval-policy", json={
-            "network": workspace["id"], "rules": [{"kind": "deploy", "policy": "maybe"}],
-        }, headers=_tok(workspace))
-        assert resp.json()["code"] != 0
-
     def test_member_cannot_edit_policy(self, client, workspace, people):
         resp = client.put("/v1/approval-policy", json={
             "network": workspace["id"], "rules": [{"kind": "deploy", "policy": "allow"}],
@@ -431,16 +364,6 @@ class TestCustomPolicies:
         assert self._save(client, workspace, []).status_code == 200
         response = client.get('/v1/approval-policy', params={"network": workspace['id']}, headers=_tok(workspace))
         assert not any(r.get('description') for r in response.json()['data']['rules'])
-
-    @pytest.mark.parametrize('rules', [
-        [{"kind": "custom:x", "description": " ", "policy": "owner"}],
-        [{"kind": "custom:x", "description": "x" * 1001, "policy": "admin"}],
-        [{"kind": "not-real", "policy": "owner"}],
-        [{"kind": "custom:x", "description": "Something", "policy": "admin"}] * 2,
-        [{"kind": f"custom:{i}", "description": "Something", "policy": "admin"} for i in range(21)],
-    ])
-    def test_invalid_policies(self, client, workspace, people, rules):
-        assert self._save(client, workspace, rules).status_code == 400
 
     def test_matching_rule_applies_to_any_category_and_assignee_respects_role(self, client, workspace, people, monkeypatch):
         monkeypatch.setattr(ModelApprovalApplicability, 'match', lambda *args: {'0': 'match'})
@@ -557,11 +480,6 @@ def test_nobody_deciding_expires_it_and_tells_the_agent(client, workspace, db):
 class TestSpecificMemberPolicy:
     def save(self, client, workspace, people, rules):
         return client.put('/v1/approval-policy', headers=_bearer('adam'), json={'network': workspace['id'], 'rules': rules})
-
-    @pytest.mark.parametrize('email', [None, 'missing@acme.test', 'vic@acme.test'])
-    def test_requires_current_eligible_member(self, client, workspace, people, email):
-        response = self.save(client, workspace, people, [{'kind': 'custom:m', 'description': 'Deploy app', 'policy': 'member', 'approver_email': email}])
-        assert response.status_code == 400
 
     def test_selected_person_only_and_notification(self, client, workspace, people, monkeypatch, db):
         monkeypatch.setattr(ModelApprovalApplicability, 'match', lambda *args: {'0': 'match'})

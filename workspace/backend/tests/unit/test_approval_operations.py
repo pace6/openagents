@@ -193,6 +193,7 @@ def test_policy_refuses_the_first_invalid_rule_before_looking_up_later_members()
     pytest.param([PolicyRule("custom:blank", "owner", " ")], "Custom policies need a description", id="blank"),
     pytest.param([PolicyRule("custom:long", "admin", "x" * 1001)], "Custom policies need a description", id="too-long"),
     pytest.param([PolicyRule("not-real", "owner")], "Unknown action kind", id="unknown-kind"),
+    pytest.param([PolicyRule("deploy", "maybe")], "policy must be one of", id="unknown-policy"),
     pytest.param([PolicyRule("custom:duplicate", "admin", "Something")] * 2,
                  "Policy identifiers must be unique", id="duplicate"),
     pytest.param([PolicyRule(f"custom:{i}", "admin", "Something") for i in range(21)],
@@ -299,3 +300,61 @@ def test_read_without_a_saved_rule_is_approved_by_policy(approvals):
     ))
 
     assert (result["status"], result["resolved_by"]) == ("approved", "policy")
+
+@pytest.mark.parametrize(("kind", "action", "required", "denied", "allowed"), [
+    ("external_send", "Send incident note to 38 customers", "any", "viewer", None),
+    ("deploy", "Deploy 2.4 hotfix", "admin", "member", "admin"),
+    ("spend", "Pay $120 for data", "owner", "admin", "owner"),
+], ids=["member", "admin", "owner"])
+def test_decision_requires_the_saved_role(approvals, kind, action, required, denied, allowed):
+    memory, operation = approvals
+    memory.rules = [{"kind": kind, "policy": required}]
+    initial = operation.request_approval(memory.workspace_row, ActionApproval("general", "agent-alpha", kind, action))
+    memory.actor = DecisionActor("reviewer@test", "Reviewer", denied)
+    caller = ApprovalCaller("reviewer@test", None, None)
+    decision = ApprovalDecision(DecisionKind.APPROVE, None)
+
+    with pytest.raises(ApprovalRefused, match=f"requires {required} approval"):
+        operation.decide_approval(memory.workspace_row, initial["id"], caller, decision)
+
+    if allowed:
+        memory.actor = DecisionActor("reviewer@test", "Reviewer", allowed)
+        result = operation.decide_approval(memory.workspace_row, initial["id"], caller, decision)
+        assert result.approval["status"] == "approved"
+        if allowed == "admin":
+            assert result.approval["resolved_by_role"] == "admin"
+
+
+def test_member_rejection_prepares_a_rejection_message(approvals):
+    memory, operation = approvals
+    memory.rules = [{"kind": "external_send", "policy": "any"}]
+    initial = operation.request_approval(memory.workspace_row, ActionApproval(
+        "general", "agent-alpha", "external_send", "Send incident note to 38 customers",
+    ))
+    memory.actor = DecisionActor("mia@acme.test", "Mia", "member")
+    receipt = operation.decide_approval(memory.workspace_row, initial["id"], ApprovalCaller("mia@acme.test", None, None),
+                                        ApprovalDecision(DecisionKind.REJECT, None))
+
+    assert receipt.approval["status"] == "rejected"
+    assert "\u274c Rejected" in memory.prepared_messages[-1].payload["content"]
+
+
+def test_unknown_approval_cannot_be_resolved(approvals):
+    memory, operation = approvals
+    with pytest.raises(ApprovalRefused, match="Approval not found") as failure:
+        operation.decide_approval(memory.workspace_row, "nope", ApprovalCaller("mia@acme.test", None, None),
+                                  ApprovalDecision(DecisionKind.APPROVE, None))
+    assert failure.value.status == 404
+
+
+def test_second_decision_refuses_an_already_approved_request(approvals):
+    memory, operation = approvals
+    memory.rules = [{"kind": "external_send", "policy": "any"}]
+    initial = operation.request_approval(memory.workspace_row, ActionApproval(
+        "general", "agent-alpha", "external_send", "Send incident note to 38 customers",
+    ))
+    caller = ApprovalCaller("mia@acme.test", None, None)
+    operation.decide_approval(memory.workspace_row, initial["id"], caller, ApprovalDecision(DecisionKind.APPROVE, None))
+
+    with pytest.raises(ApprovalRefused, match="already approved"):
+        operation.decide_approval(memory.workspace_row, initial["id"], caller, ApprovalDecision(DecisionKind.REJECT, None))
