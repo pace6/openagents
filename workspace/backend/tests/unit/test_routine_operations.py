@@ -380,3 +380,19 @@ async def test_a_routine_without_a_timezone_is_utc_and_a_bad_one_is_refused(rout
     with pytest.raises(RoutineRejected, match="IANA"):
         await operations.agree_routine(CALLER, CreateRoutine(
             "Name", "Task", "one", RoutineScheduleInput(9, 0), timezone="Bangkok"))
+
+
+
+@pytest.mark.asyncio
+async def test_two_interval_routines_share_the_agents_existing_queue(routines):
+    operations, ports = routines
+    request = CreateRoutine("Test routine", "ping", "openagents:one", RoutineScheduleInput(interval_minutes=5))
+    first = await operations.agree_routine(CALLER, request)
+    ports.events.clear()
+    second = await operations.agree_routine(
+        CALLER, replace(request, schedule=RoutineScheduleInput(interval_minutes=6)),
+    )
+
+    assert first.id != second.id
+    assert first.channel_name == second.channel_name == "routines:one"
+    assert "queue" not in ports.events
