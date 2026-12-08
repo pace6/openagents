@@ -10,6 +10,7 @@ from app.boundary import approvals as boundary
 from app.business.access import ApprovalCaller, WorkspaceCredentials
 from app.business.approval_policy import ApprovalRefused, PolicyRule
 from app.business.approvals import ApprovalDecision, ApprovalPort, DecisionKind
+from app.models import Node, WorkspaceMember
 from tests.characterization_helpers import machine
 from tests.test_notification_boundaries import inbox_workspace, sign_in  # noqa: F401
 
@@ -148,3 +149,73 @@ def test_approval_detail_passes_the_original_id_and_returns_it(client, inbox_wor
 
     assert response.json()["data"]["id"] == "approval"
     approval_port.read_approval.assert_called_once_with(inbox_workspace["id"], "approval")
+
+def test_create_approval_reports_the_first_failed_gate(client, inbox_workspace, approval_port):
+    base = {"network": inbox_workspace["id"], "kind": "invalid", "action": "", "channel": ""}
+    cases = [
+        (base | {"network": "absent"}, {}, 404, "Network not found"),
+        (base, {}, 401, "Invalid credentials"),
+        (base, machine(inbox_workspace), 400, "Unsupported approval kind"),
+        (base | {"kind": "external_send"}, machine(inbox_workspace), 400, "action is required"),
+        (base | {"kind": "external_send", "action": "Send"}, machine(inbox_workspace), 400, "channel is required"),
+    ]
+    for body, headers, status, detail in cases:
+        response = client.post("/v1/approvals", json=body, headers=headers)
+        assert response.status_code == status
+        assert response.json()["message"] == detail
+    approval_port.request_approval.assert_not_called()
+
+
+def test_approval_routes_keep_the_original_scoped_and_unscoped_node_gates(
+        client, db, inbox_workspace, approval_port):
+    wid = inbox_workspace["id"]
+    db.add_all([
+        Node(workspace_id=wid, node_key="approval-unscoped", token="approval-unscoped-token"),
+        Node(workspace_id=wid, node_key="approval-scoped", token="approval-scoped-token",
+             scope_channel="general", scope_agent="agent-alpha"),
+        WorkspaceMember(workspace_id=wid, agent_name="agent-alpha"),
+    ])
+    db.commit()
+    scoped = {"X-Workspace-Token": "approval-scoped-token"}
+    unscoped = {"X-Workspace-Token": "approval-unscoped-token"}
+    body = {"network": wid, "kind": "external_send", "channel": "general", "action": "Send"}
+    approval_port.request_approval.return_value = approval_port.read_approval.return_value = {"id": "approval"}
+    approval_port.decide_approval.side_effect = ApprovalRefused(403, "Sign in as a workspace member to resolve approvals")
+
+    assert client.post("/v1/approvals", json=body, headers=scoped).json()["message"] == "Invalid credentials"
+    assert client.get("/v1/approvals", params={"network": wid}, headers=scoped).status_code == 401
+    assert client.get("/v1/approvals/approval", params={"network": wid}, headers=scoped).status_code == 401
+    assert client.post("/v1/approvals", json=body, headers=unscoped).json()["data"]["id"] == "approval"
+    detail = client.get("/v1/approvals/approval", params={"network": wid}, headers=unscoped)
+    assert detail.json()["data"]["id"] == "approval"
+    refusal = client.post("/v1/approvals/approval/approve", json={"network": wid}, headers=unscoped)
+    assert refusal.status_code == 403
+    assert refusal.json()["message"] == "Sign in as a workspace member to resolve approvals"
+
+    tool = client.post("/v1/bot-tools/agent", params={"network": wid}, headers=machine(inbox_workspace),
+                       json={"agent_name": "agent-alpha", "channel": "general", "tool": "workspace_check_approval",
+                             "args": {"approval_id": "approval"}})
+    assert tool.status_code == 422 and tool.json() == {"detail": "Unknown tool"}
+
+
+def test_guest_session_is_not_an_approval_or_inbox_credential(client, inbox_workspace, approval_port):
+    wid = inbox_workspace["id"]
+    guest = {"X-Guest-Session": "guest-session"}
+    approval_port.list_approvals.return_value = {"approvals": [], "pending_by_agent": {}}
+    result = client.get("/v1/approvals", params={"network": wid}, headers=machine(inbox_workspace))
+    assert result.json()["data"]["approvals"] == []
+    for response in (
+        client.get("/v1/approvals", params={"network": wid}, headers=guest),
+        client.post("/v1/approvals", json={"network": wid, "channel": "general", "action": "Send"}, headers=guest),
+        client.get("/v1/notifications", params={"network": wid}, headers=guest),
+    ):
+        assert response.status_code == 401 and response.json()["message"] == "Invalid credentials"
+
+
+def test_legacy_token_approval_receipt_is_forwarded(client, inbox_workspace, approval_port):
+    receipt = {"status": "approved", "resolved_by": "token", "resolved_by_role": "owner"}
+    approval_port.decide_approval.return_value = SimpleNamespace(approval=receipt, wake=None)
+    result = client.post("/v1/approvals/approval/approve", headers=machine(inbox_workspace),
+                         json={"network": inbox_workspace["id"]})
+
+    assert result.json()["data"] == receipt

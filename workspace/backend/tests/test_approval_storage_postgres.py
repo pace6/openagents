@@ -4,12 +4,12 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.business.access import ApprovalCaller
-from app.infrastructure.postgres.access import PostgresWorkspaceAccess
+from app.business.access import ApprovalCaller, WorkspaceCredentials
+from app.infrastructure.postgres.access import PostgresSharedEventAccess, PostgresWorkspaceAccess
 from app.business.approvals import ActionApproval
 from app.infrastructure.postgres.approvals import PostgresApprovalAccess, PostgresApprovalPolicies, PostgresApprovals
 from app.infrastructure.postgres.conversations import open_read_scope
-from app.models import ApprovalPolicy, ApprovalRequest, User, Workspace, WorkspaceMembership
+from app.models import ApprovalPolicy, ApprovalRequest, Node, User, Workspace, WorkspaceMembership
 from tests.postgres_helpers import pg  # noqa: F401
 
 
@@ -102,3 +102,45 @@ def test_get_returns_the_requested_approval_in_its_workspace(db):
     with open_read_scope(db, workspace.id):
         row = PostgresApprovals().get(workspace.id, "approval")
         assert row.id == "approval"
+
+def test_node_credentials_are_workspace_wide_only_when_unscoped(db):
+    """WorkspaceAccess.allowed distinguishes room-scoped nodes from unscoped nodes."""
+    workspace = Workspace(name="Approval", password_hash="workspace-token")
+    db.add(workspace)
+    db.flush()
+    wid = workspace.id
+    db.add_all([
+        Node(workspace_id=wid, node_key="approval-unscoped", token="approval-unscoped-token"),
+        Node(workspace_id=wid, node_key="approval-scoped", token="approval-scoped-token",
+             scope_channel="general", scope_agent="agent-alpha"),
+    ])
+    db.commit()
+
+    with open_read_scope(db, wid):
+        access = PostgresWorkspaceAccess()
+        assert access.allowed(workspace, WorkspaceCredentials("approval-unscoped-token", None))
+        assert not access.allowed(workspace, WorkspaceCredentials("approval-scoped-token", None))
+
+
+def test_unscoped_node_cannot_become_approval_decision_actor(db):
+    """LockedDecisionAccess.decision_actor accepts a real reviewer or legacy Workspace token, not a Node."""
+    workspace = Workspace(name="Approval", password_hash="workspace-token")
+    db.add(workspace)
+    db.flush()
+    wid = workspace.id
+    db.add(Node(workspace_id=wid, node_key="approval-unscoped", token="approval-unscoped-token"))
+    db.commit()
+
+    with open_read_scope(db, wid):
+        actor = PostgresWorkspaceAccess().decision_actor(workspace, ApprovalCaller(None, None, "approval-unscoped-token"))
+        assert actor is None
+
+
+def test_enforced_workspace_with_no_token_has_no_approval_message_credential(db):
+    """SharedEventAccess.message_credential cannot create a card credential without a valid secret."""
+    workspace = Workspace(name="Approval", password_hash=None, require_login=True)
+    db.add(workspace)
+    db.commit()
+
+    with open_read_scope(db, workspace.id):
+        assert PostgresSharedEventAccess().message_credential(workspace) is None

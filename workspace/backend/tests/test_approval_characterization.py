@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.models import (
     AgentPin, ApprovalRequest, Channel, ChannelAgentSharing, ChannelHumanMember, ChannelMember, CloudAgentConfig, EventRecord,
-    FileRecord, Node, NotificationRecord, PublicShare, ResourceGrant, User, Workspace, WorkspaceInvite,
+    FileRecord, NotificationRecord, PublicShare, ResourceGrant, User, Workspace, WorkspaceInvite,
     WorkspaceMember, WorkspaceMembership,
 )
 from app.services.bot_issues import run_reference
@@ -104,88 +104,6 @@ def test_notification_list_checks_private_room_even_for_its_named_recipient(
     with Session(db.get_bind()) as reader:
         signal = reader.get(NotificationRecord, signal_id)
         assert signal.is_read and signal.read_at is not None
-
-
-def test_approval_gate_and_payload_refusals_precede_lookup_and_actor_checks(client, db, workspace, sign_in):
-    viewer = sign_in(workspace, "viewer", "viewer")
-    with Session(db.get_bind()) as writer:
-        writer.get(Workspace, workspace["id"]).require_login = True
-        writer.commit()
-    assert_error(ask(client, {**workspace, "id": str(uuid.uuid4())}, kind="invalid", headers={}),
-                 404, "Network not found")
-    assert_error(ask(client, workspace, kind="invalid", headers={}), 401, "Invalid credentials")
-    assert_error(ask(client, workspace, kind="invalid", action="", channel=""), 400, "Unsupported approval kind")
-    assert_error(ask(client, workspace, action="", channel=""), 400, "action is required")
-    assert_error(ask(client, workspace, channel=""), 400, "channel is required")
-
-    approval = saved(ask(client, workspace, source="openagents:declared-agent"))
-    assert_error(decide(client, workspace, "absent", viewer), 404, "Approval not found")
-    assert_error(decide(client, workspace, approval["id"], machine(workspace)),
-                 403, "Sign in as a workspace member to resolve approvals")
-    assert_error(decide(client, workspace, approval["id"], {**machine(workspace), **viewer}),
-                 403, "This action requires admin approval; your role is viewer")
-    with Session(db.get_bind()) as writer:
-        writer.get(Workspace, workspace["id"]).require_login = False
-        writer.commit()
-    resolved = saved(decide(client, workspace, approval["id"], machine(workspace)))
-    assert (resolved["status"], resolved["resolved_by"], resolved["resolved_by_role"]) == ("approved", "token", "owner")
-    assert_error(decide(client, workspace, approval["id"], viewer), 400, "Approval is already approved")
-
-
-def test_approval_routes_accept_unscoped_nodes_but_refuse_room_scoped_ones(client, db, workspace):
-    db.add_all([
-        Node(workspace_id=workspace["id"], node_key="approval-unscoped", token="approval-unscoped-token"),
-        Node(workspace_id=workspace["id"], node_key="approval-scoped", token="approval-scoped-token",
-             scope_channel=workspace["channel"]["name"], scope_agent="agent-alpha"),
-    ])
-    db.commit()
-    scoped = {"X-Workspace-Token": "approval-scoped-token"}
-    unscoped = {"X-Workspace-Token": "approval-unscoped-token"}
-    assert_error(ask(client, workspace, headers=scoped), 401, "Invalid credentials")
-    assert_error(client.get(route(workspace, "approvals"), headers=scoped), 401, "Invalid credentials")
-    approval = saved(ask(client, workspace, headers=unscoped))
-    detail = route(workspace, f"approvals/{approval['id']}")
-    assert saved(client.get(detail, headers=unscoped))["id"] == approval["id"]
-    assert_error(client.get(detail, headers=scoped), 401, "Invalid credentials")
-    assert_error(decide(client, workspace, approval["id"], unscoped),
-                 403, "Sign in as a workspace member to resolve approvals")
-    network_tool = client.post(route(workspace, "bot-tools/agent"), headers=machine(workspace),
-                               json={"agent_name": "agent-alpha", "channel": workspace["channel"]["name"],
-                                     "tool": "workspace_check_approval",
-                                     "args": {"approval_id": approval["id"]}})
-    assert network_tool.status_code == 422
-    assert network_tool.json() == {"detail": "Unknown tool"}
-
-
-def test_a_guest_link_grants_no_workspace_approval_credentials(client):
-    published = published_share(client)
-    jam = {**published, "id": published["workspaceId"]}
-    token = share_token(jam)
-    guest = join_share_guest(client, token)
-    headers = {"X-Guest-Session": guest["session"]}
-    assert client.get(f"/v1/guest-links/public/{token}", headers=headers).status_code == 200
-    assert saved(client.get(route(jam, "approvals"), headers=machine(jam)))["approvals"] == []
-    assert_error(client.get(route(jam, "approvals"), headers=headers), 401, "Invalid credentials")
-    assert_error(ask(client, jam, headers=headers), 401, "Invalid credentials")
-    assert_error(client.get(route(jam, "notifications"), headers=headers), 401, "Invalid credentials")
-
-
-def test_refused_unpinned_card_leaves_the_approval_and_notification_saved(client, db, workspace, sign_in):
-    reviewer = sign_in(workspace, "reviewer", "admin")
-    with Session(db.get_bind()) as writer:
-        ws = writer.get(Workspace, workspace["id"])
-        ws.password_hash = None
-        ws.require_login = True
-        writer.commit()
-    approval = saved(ask(client, workspace, headers=reviewer, source="openagents:declared-agent",
-                         assignee_email="reviewer@issue.test"))
-    with Session(db.get_bind()) as reader:
-        record = reader.get(ApprovalRequest, approval["id"])
-        assert record.status == "pending"
-        assert record.request_event_id is not None
-        assert reader.get(EventRecord, record.request_event_id) is None
-        assert reader.scalar(select(NotificationRecord.recipient_email).where(
-            NotificationRecord.action_ref == record.id)) == "reviewer@issue.test"
 
 
 def test_signed_tool_derives_the_requester_rejects_dm_context_and_checks_only_its_own_requests(

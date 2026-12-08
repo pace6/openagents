@@ -596,3 +596,17 @@ def test_public_link_decision_keeps_the_original_status_until_artifact_staging_f
 
     assert accepted.approval["status"] == "approved"
     assert memory.committed[initial["id"]] == ("approved", "message")
+
+def test_unpinned_request_without_a_message_credential_keeps_its_approval_and_notice(approvals):
+    memory, operation = approvals
+    memory.accepted = False
+
+    result = operation.request_approval(memory.workspace_row, ActionApproval(
+        "general", "declared-agent", "external_send", "Send", assignee_email="reviewer@issue.test",
+    ))
+
+    assert result["status"] == "pending"
+    assert result["request_event_id"] is not None
+    assert memory.committed[result["id"]] == ("pending", None)
+    assert not any(isinstance(call, tuple) and call[0] == "stage" for call in memory.calls)
+    assert ("notification", "reviewer@issue.test") in memory.calls
