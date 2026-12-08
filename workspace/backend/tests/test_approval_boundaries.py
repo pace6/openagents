@@ -9,7 +9,7 @@ import pytest
 from app.boundary import approvals as boundary
 from app.business.access import ApprovalCaller, WorkspaceCredentials
 from app.business.approval_policy import ApprovalRefused, PolicyRule
-from app.business.approvals import ApprovalDecision, ApprovalPort, DecisionKind
+from app.business.approvals import ApprovalDecision, ApprovalPort, ApprovalQuery, DecisionKind
 from app.models import Node, WorkspaceMember
 from tests.characterization_helpers import machine
 from tests.test_notification_boundaries import inbox_workspace, sign_in  # noqa: F401
@@ -219,3 +219,19 @@ def test_legacy_token_approval_receipt_is_forwarded(client, inbox_workspace, app
                          json={"network": inbox_workspace["id"]})
 
     assert result.json()["data"] == receipt
+
+def test_approval_list_and_detail_wire_accept_a_signed_viewer(
+        client, inbox_workspace, approval_port, sign_in):
+    wid = inbox_workspace["id"]
+    headers = sign_in(inbox_workspace, "outsider", "viewer")
+    approval_port.list_approvals.return_value = {"approvals": [{"id": "approval"}],
+                                                 "pending_by_agent": {"declared-agent": 1}}
+    approval_port.read_approval.return_value = {"id": "approval"}
+
+    listed = client.get("/v1/approvals", params={"network": wid}, headers=headers)
+    detail = client.get("/v1/approvals/approval", params={"network": wid}, headers=headers)
+
+    assert listed.json()["data"] == {"approvals": [{"id": "approval"}], "pending_by_agent": {"declared-agent": 1}}
+    assert detail.json()["data"]["id"] == "approval"
+    approval_port.list_approvals.assert_called_once_with(wid, ApprovalQuery(None, None, None, None, 50))
+    approval_port.read_approval.assert_called_once_with(wid, "approval")

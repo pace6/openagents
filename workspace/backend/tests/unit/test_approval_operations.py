@@ -610,3 +610,16 @@ def test_unpinned_request_without_a_message_credential_keeps_its_approval_and_no
     assert memory.committed[result["id"]] == ("pending", None)
     assert not any(isinstance(call, tuple) and call[0] == "stage" for call in memory.calls)
     assert ("notification", "reviewer@issue.test") in memory.calls
+
+def test_request_preserves_the_declared_bot_and_requester_and_notifies_the_assignee(approvals):
+    memory, operation = approvals
+
+    result = operation.request_approval(memory.workspace_row, ActionApproval(
+        "restricted-review", "declared-agent", "external_send", "Send",
+        requester_email="named-reader@issue.test", assignee_email="reviewer@issue.test",
+    ))
+
+    assert result["requested_by"] == "declared-agent"
+    assert result["assignee_email"] == "reviewer@issue.test"
+    assert memory.prepared_messages[0].payload["requester_email"] == "named-reader@issue.test"
+    assert ("notification", "reviewer@issue.test") in memory.calls

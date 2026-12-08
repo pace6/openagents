@@ -175,3 +175,29 @@ def test_approval_list_passes_normalized_filters_and_keeps_its_counts(
                                   params={"network": inbox_workspace["id"]})
     assert default_response.status_code == 200, default_response.text
     port.list_approvals.assert_called_once_with(inbox_workspace["id"], ApprovalQuery(None, None, None, None, 50))
+
+def test_read_all_wire_passes_the_workspace_and_returns_the_original_count(
+        client, inbox_workspace, sign_in, notice_port):
+    port, _ = notice_port
+    port.mark_all_read.return_value = 2
+    response = client.patch("/v1/notifications/read-all", params={"network": inbox_workspace["id"]},
+                            headers=sign_in(inbox_workspace, "reviewer"))
+
+    assert response.json()["data"] == {"updated_count": 2}
+    port.mark_all_read.assert_called_once_with(inbox_workspace["id"])
+
+
+@pytest.mark.parametrize(("method", "suffix", "operation", "payload"), [
+    ("PATCH", "/read", "mark_read", {"id": "note-42", "is_read": True}),
+    ("DELETE", "", "dismiss", {"id": "note-42", "status": "dismissed"}),
+], ids=["read", "dismiss"])
+def test_inbox_id_write_returns_the_original_wire_fields(
+        client, inbox_workspace, sign_in, notice_port, method, suffix, operation, payload):
+    port, _ = notice_port
+    write = getattr(port, operation)
+    write.return_value = "note-42"
+    headers = sign_in(inbox_workspace, "room-owner" if method == "PATCH" else "outsider")
+    response = client.request(method, f"/v1/notifications/note-42{suffix}", headers=headers)
+
+    assert response.json()["data"] == payload
+    write.assert_called_once_with("note-42", WorkspaceCredentials(None, headers["Authorization"]))
