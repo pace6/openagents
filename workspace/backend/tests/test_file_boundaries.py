@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import hashlib
+import json
 import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
@@ -12,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.boundary import conversations, files as boundary
+from app.boundary import conversations, files as boundary, owned_change_recording
 from app.business.conversations import ThreadHistory
 from app.business.file_publications import FilePublications, PublicationRoom
 from app.business.file_writes import FileWrites
@@ -1630,6 +1631,15 @@ def test_project_wire_publishes_reads_and_updates_the_same_id(file_http):
     assert old == {"id": proj.id, "filename": "Dashboard.webproject.zip", "revision": old["revision"],
                    "entrypoint": "index.html", "file_count": 5}
     assert old["revision"]
+    assert (proj.owner, proj.uploaded_by, proj.status, proj.size) == (
+        "human:mia@issue.test", "human:mia@issue.test", "active", len(world.content[proj.storage_key]),
+    )
+    assert proj.id not in proj.storage_key
+    (event,) = world.events
+    assert (event.type, event.source, event.target, event.payload) == (
+        "workspace.file.uploaded", "human:mia@issue.test", "channel/settings-test",
+        {"file_id": proj.id, "filename": proj.filename, "content_type": proj.content_type, "size": proj.size},
+    )
     world.access.acts["mia@issue.test"] = {proj.id}
     world.access.acts["vic@issue.test"] = {proj.id}
     world.access.reads["vic@issue.test"] = {proj.id}
@@ -1657,6 +1667,87 @@ def test_project_wire_publishes_reads_and_updates_the_same_id(file_http):
     assert (stale.status_code, stale.json()["detail"]) == (
         409, "The project changed. Refresh it before uploading an update.",
     )
+
+
+@pytest.mark.parametrize("kind", ["web_project", "live_preview"])
+@pytest.mark.parametrize("with_shared_token", [False, True], ids=["current_shared", "supplied_token"])
+def test_publication_receipt_uses_the_request_token_or_the_shared_token_after_commit(
+        file_http, monkeypatch, kind, with_shared_token):
+    world = file_http
+    opened = []
+    original_scope = boundary._open_scope
+
+    @contextmanager
+    def scope(db, workspace_id):
+        opened.append(db.get(Workspace, workspace_id))
+        with original_scope(db, workspace_id):
+            yield
+
+    commit = world.work.commit
+
+    def rotate_after_commit():
+        commit()
+        opened[-1].password_hash = "rotated-publication-test-token"
+
+    monkeypatch.setattr(world.work, "commit", rotate_after_commit)
+    monkeypatch.setattr(boundary, "record_file_change", owned_change_recording.record_file_change)
+    monkeypatch.setattr(owned_change_recording, "_open_scope", lambda *args: nullcontext())
+    monkeypatch.setattr(owned_change_recording, "_files", SimpleNamespace(record_file_change=world.events.append))
+    headers = world.signed | (world.machine if with_shared_token else {})
+    if kind == "web_project":
+        route = "/v1/web-projects"
+        body = project_body(world.workspace, visibility="private")
+    else:
+        route = "/v1/live-previews"
+        body = {"network": world.workspace, "url": "https://example.test/", "visibility": "private"}
+    with monkeypatch.context() as local:
+        local.setattr(boundary, "_open_scope", scope)
+        made = world.client.post(route, headers=headers, json=body)
+    assert made.status_code == 200, made.text
+    file_id = made.json()["data"]["id"]
+    assert world.records[file_id].status == "active"
+    assert [event.payload["file_id"] for event in world.events] == ([] if with_shared_token else [file_id])
+
+
+@pytest.mark.parametrize("kind", ["web_project", "live_preview"])
+def test_a_publication_response_and_receipt_read_their_own_facts_after_the_old_drop(file_http, kind):
+    world = file_http
+    project = kind == "web_project"
+    path = "/v1/web-projects" if project else "/v1/live-previews"
+    url = "https://example.test/signup-preview/index.html"
+    original = project_body(world.workspace, visibility="private") if project else {
+        "network": world.workspace, "url": url, "visibility": "private", "title": "Signup",
+    }
+    first = world.client.post(path, headers=world.signed, json=original)
+    assert first.status_code == 200, first.text
+    previous = first.json()["data"]
+    file = world.records[previous["id"]]
+    world.access.acts["mia@issue.test"] = {file.id}
+    old_key = file.storage_key
+    larger = b"the bytes committed by B"
+    other_name = "Other.webproject.zip" if project else "Other title.livepreview.json"
+
+    def committed_during_drop(key):
+        assert key == old_key and world.calls.count("commit") == 2
+        file.filename, file.storage_key, file.size = other_name, "competing-version", len(larger)
+        world.content[file.storage_key] = larger
+
+    world.opened_content.during_drop = committed_during_drop
+    request = {**original, "title": "Next"}
+    if project:
+        request["expected_revision"] = previous["revision"]
+    answer = world.client.put(f"{path}/{file.id}", headers=world.signed, json=request)
+    assert answer.status_code == 200, answer.text
+    after = answer.json()["data"]
+    if project:
+        assert (after["filename"], after["revision"]) == (
+            other_name, hashlib.sha256(b"competing-version").hexdigest()[:24],
+        )
+    else:
+        assert (after["title"], after["url"]) == ("Next", url)
+    assert world.events[-1].payload == {
+        "file_id": file.id, "filename": other_name, "content_type": file.content_type, "size": len(larger),
+    }
 
 
 @pytest.mark.parametrize("method, suffix", [("POST", "/preview"), ("PUT", "")])
@@ -1809,6 +1900,150 @@ def test_private_live_preview_read_and_update_hide_the_record_from_other_members
     assert updated.json()["data"] == {
         "id": preview["id"], "url": moved, "title": "Signup preview", "closed_browser_tabs": [],
     }
+
+
+def test_project_create_maps_the_first_refusal_and_keeps_ghost_and_empty_rooms(file_http):
+    world = file_http
+    world.rooms.rooms.update(secret=PublicationRoom(False, False), gone=PublicationRoom(True, True))
+    route = "/v1/web-projects"
+    blank = {"title": "  ", "entrypoint": "missing.html"}
+    for request, status, reason in (
+        ({**blank, "channel_name": "secret", "visibility": "inherit"}, 404, "Thread not available."),
+        ({**blank, "channel_name": "gone", "visibility": "inherit"}, 404, "Thread not available."),
+        ({**blank, "channel_name": "dm:human:ben@issue.test", "visibility": "inherit"}, 404, "Thread not available."),
+        ({**blank, "visibility": "inherit"}, 400, "Select a thread to inherit its sharing."),
+        ({**blank, "visibility": "private"}, 400, "Enter a project name."),
+        ({"entrypoint": "missing.html", "visibility": "private"}, 400,
+         "The entry page was not included in the project."),
+    ):
+        response = world.client.post(route, headers=world.signed, json=project_body(world.workspace, **request))
+        assert (response.status_code, response.json()["detail"]) == (status, reason)
+    assert not world.events and not world.records and not world.content
+    for name, visibility in (("ghost", "inherit"), ("", "private")):
+        saved = world.client.post(route, headers=world.signed,
+                                  json=project_body(world.workspace, channel_name=name, visibility=visibility)).json()["data"]
+        assert world.records[saved["id"]].channel_name == name
+    assert [event.target for event in world.events] == ["channel/ghost", "core"]
+
+
+def test_project_update_maps_revision_and_permissions_before_parsing_the_bundle(file_http, sign_in):
+    world = file_http
+    other = sign_in({"id": world.workspace}, "ben")
+    first = world.client.post("/v1/web-projects", headers=world.signed,
+                              json=project_body(world.workspace, visibility="private")).json()["data"]
+    file = world.records[first["id"]]
+    world.access.acts["mia@issue.test"] = {file.id}
+    original = file.storage_key
+    url = f"/v1/web-projects/{file.id}"
+    stale = project_body(world.workspace, title="  ", entrypoint="missing.html", expected_revision="stale")
+
+    def refuse(headers, body, code, detail):
+        response = world.client.put(url, headers=headers, json=body)
+        assert (response.status_code, response.json()["detail"]) == (code, detail)
+
+    refuse(other, stale, 404, "Project not available.")
+    world.access.reads["ben@issue.test"] = {file.id}
+    refuse(other, stale, 403, "You cannot update this project.")
+    refuse(world.signed, stale, 409, "The project changed. Refresh it before uploading an update.")
+    matching = {**stale, "expected_revision": first["revision"]}
+    refuse(world.signed, matching, 400, "Enter a project name.")
+    refuse(world.signed, {**matching, "title": "Dashboard"}, 400, "The entry page was not included in the project.")
+    mime = file.content_type
+    file.content_type = "application/zip"
+    refuse(world.signed, {**matching, "title": "Dashboard"}, 404, "Project not available.")
+    file.content_type = mime
+    assert (file.storage_key, file.filename) == (original, "Dashboard.webproject.zip")
+    assert list(world.content) == [original] and len(world.events) == 1
+
+    world.access.acts["ben@issue.test"] = {file.id}
+    updated = world.client.put(url, headers=other, json=project_body(
+        world.workspace, title="  Next  ", channel_name="nowhere", visibility="public", expected_revision=first["revision"],
+    ))
+    assert updated.status_code == 200, updated.text
+    assert (file.filename, file.channel_name, file.visibility, file.owner, file.uploaded_by) == (
+        "Next.webproject.zip", None, "private", "human:mia@issue.test", "human:mia@issue.test",
+    )
+    assert file.storage_key != original and list(world.content) == [file.storage_key]
+    assert updated.json()["data"] == {"id": file.id, "filename": file.filename,
+                                      "revision": hashlib.sha256(file.storage_key.encode()).hexdigest()[:24],
+                                      "entrypoint": "index.html", "file_count": 5}
+    assert [(e.type, e.source, e.target, e.payload["filename"]) for e in world.events] == [
+        ("workspace.file.uploaded", "human:mia@issue.test", "core", "Dashboard.webproject.zip"),
+        ("workspace.file.uploaded", "human:ben@issue.test", "core", "Next.webproject.zip"),
+    ]
+
+
+def test_live_preview_commit_keeps_the_room_and_stored_title_on_an_inherited_update(file_http):
+    world = file_http
+    world.rooms.rooms["r1"] = PublicationRoom(False, True)
+    home = "/v1/live-previews"
+    original = "https://ray-retired-actual-advocate.trycloudflare.com/signup-preview/index.html"
+    request = {"network": world.workspace}
+    created = world.client.post(home, headers=world.signed, json={
+        **request, "url": f"  {original}  ", "channel_name": "r1",
+    }).json()["data"]
+    file = world.records[created["id"]]
+    host = "ray-retired-actual-advocate.trycloudflare.com"
+    assert created == {"id": file.id, "title": host, "url": original, "closed_browser_tabs": []}
+    assert (file.owner, file.uploaded_by, file.channel_name, file.visibility, file.filename, file.content_type) == (
+        "human:mia@issue.test", "human:mia@issue.test", "r1", None, f"{host}.livepreview.json",
+        "application/vnd.openagents.live-preview+json",
+    )
+    first = file.storage_key
+    assert json.loads(world.content[first]) == {"url": original, "title": host}
+    (event,) = world.events
+    assert (event.type, event.payload) == ("workspace.file.uploaded", {
+        "file_id": file.id, "filename": file.filename, "content_type": file.content_type, "size": file.size,
+    })
+    world.access.reads["mia@issue.test"] = {file.id}
+    world.access.acts["mia@issue.test"] = {file.id}
+    route = f"{home}/{file.id}"
+    assert world.client.get(route, headers=world.signed, params=request).json()["data"] == {
+        "id": file.id, "title": host, "url": original, "can_update": True,
+    }
+    other = "https://other.example.test/"
+    kept = world.client.put(route, headers=world.signed, json={
+        **request, "url": other, "title": "   ", "channel_name": "nowhere", "visibility": "public",
+    }).json()["data"]
+    assert kept == {"id": file.id, "title": host, "url": other, "closed_browser_tabs": []}
+    assert (file.filename, file.channel_name, file.visibility) == (f"{host}.livepreview.json", "r1", None)
+    assert file.storage_key != first and list(world.content) == [file.storage_key]
+    assert json.loads(world.content.pop(file.storage_key)) == {"url": other, "title": host}
+    missing = world.client.put(route, headers=world.signed, json={**request, "url": original})
+    assert (missing.status_code, missing.json()["detail"]) == (404, "Live preview not available.")
+    named = world.client.put(route, headers=world.signed, json={**request, "url": original, "title": "Again"})
+    assert named.json()["data"]["title"] == "Again" and file.filename == "Again.livepreview.json"
+    assert len(world.events) == 3
+
+
+def test_live_preview_checks_the_url_before_the_room_or_update_permissions(file_http, sign_in):
+    world = file_http
+    world.rooms.rooms["secret"] = PublicationRoom(False, False)
+    other = sign_in({"id": world.workspace}, "ben")
+    route = "/v1/live-previews"
+    bad = {"network": world.workspace, "url": "http://example.com/"}
+    valid = {**bad, "url": "https://ray-retired-actual-advocate.trycloudflare.com/signup-preview/index.html"}
+    use_https = ("Use an https address. Browsers block plain http pages inside the workspace; "
+                 "a tunnel such as cloudflared gives your local server an https address.")
+    for body, code, detail in (
+        ({**bad, "channel_name": "secret"}, 400, use_https),
+        ({**valid, "channel_name": "secret"}, 404, "Thread not available."),
+        (valid, 400, "Select a thread to inherit its sharing."),
+    ):
+        refused = world.client.post(route, headers=world.signed, json=body)
+        assert (refused.status_code, refused.json()["detail"]) == (code, detail)
+    saved = world.client.post(route, headers=world.signed, json={**valid, "title": "Signup", "visibility": "private"})
+    file_id = saved.json()["data"]["id"]
+    for body, has_read, code, detail in (
+        (bad, False, 400, use_https),
+        (valid, False, 404, "Live preview not available."),
+        (valid, True, 403, "You cannot update this live preview."),
+    ):
+        if has_read:
+            world.access.reads["ben@issue.test"] = {file_id}
+        denied = world.client.put(f"{route}/{file_id}", headers=other, json=body)
+        assert (denied.status_code, denied.json()["detail"]) == (code, detail)
+    assert [event.type for event in world.events] == ["workspace.file.uploaded"]
 
 
 def test_live_preview_status_reads_the_stored_url_and_maps_the_probe(file_http, monkeypatch):

@@ -111,6 +111,9 @@ class MemoryShares:
     def read_artifact(self, located):
         return self.content
 
+    def entrypoint(self, data):
+        return None
+
     def prepare_images(self):
         self.calls.append("initialize store")
         return self
@@ -238,4 +241,14 @@ def test_live_preview_cannot_be_published_as_a_public_link():
     with pytest.raises(PublicShareRefused, match="web project") as refusal:
         shares.publish_public_share(artifact, None)
 
+    assert refusal.value.status == 400
+
+
+def test_a_project_with_an_invalid_archive_cannot_be_published_as_a_public_link():
+    memory = MemoryShares()
+    memory.artifact_row = replace(memory.artifact_row, content_type="application/vnd.openagents.web-project+zip")
+    shares = memory.operations()
+    artifact = shares.locate("workspace", "file", "file")
+    with pytest.raises(PublicShareRefused, match="This web project's bundle is invalid") as refusal:
+        shares.publish_public_share(artifact, None)
     assert refusal.value.status == 400
