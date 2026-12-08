@@ -3,10 +3,11 @@ from dataclasses import replace
 
 import pytest
 
-from app.business.room_messages import RoomAddress, RoomNotice, RoomPostMessage, WorkspaceAddress
+from app.business.room_messages import RoomAddress, RoomNotice, RoomPostMessage, RoomWriteState, WorkspaceAddress
 from app.business.room_post_rules import ActiveRoomWorkflow, PostingRoom, RoomAgent, RoomPostingIdentity, RoomPostRules
-from app.business.room_routing import human_mention_targets
+from app.business.room_routing import HumanMentionRule, human_mention_targets
 from tests.unit.test_direct_messages import message
+from tests.unit.test_room_messages import room_posts  # noqa: F401
 
 
 class MemoryRoomFacts:
@@ -158,6 +159,44 @@ def test_a_denied_mention_does_not_wake_the_other_room_agent(facts):
     assert plan.message.metadata["blocked_agents"] == ["writer"]
     assert plan.changes.notices == (RoomNotice("writer", "agent_access_required"),)
     assert not plan.changes.agents_to_join
+
+
+@pytest.mark.parametrize(("content", "beta_in_room"), [
+    pytest.param('@agent-alpha follow up on "@agent-beta"', False, id="quoted-beta"),
+    pytest.param("@agent-alpha review with @all", True, id="leading-before-group"),
+])
+def test_issue_room_staging_prepares_only_the_leading_agent(facts, room_posts, monkeypatch, content, beta_in_room):
+    posts, work, _, context = room_posts
+    alpha = RoomAgent("agent-alpha", "Alpha", None)
+    beta = RoomAgent("agent-beta", "Beta", None)
+    facts.members = (alpha, beta)
+    participants = (alpha, beta) if beta_in_room else (alpha,)
+    room_names = ("issue-work-old", "issue-work-recent")
+    rooms = {name: replace(facts.channel, id=name, name=name, master_agent=alpha.agent_name,
+                           response_mode="passive", participants=participants) for name in room_names}
+
+    async def select_targets(message, room, candidates, identity, notices, *, blocked_agents, mention_rule):
+        return human_mention_targets(
+            message.payload["content"], candidates, {agent.agent_name for agent in room.participants},
+            response_mode=room.response_mode, guest=identity.guest, blocked_agents=blocked_agents,
+            people_only=False, mention_rule=mention_rule,
+        )
+
+    monkeypatch.setattr(facts, "room", lambda message: rooms[message.target.removeprefix("channel/")])
+    monkeypatch.setattr(facts, "conversation_targets", select_targets)
+    monkeypatch.setattr(context, "lock_room", lambda _: RoomWriteState("active", None, False), raising=False)
+    monkeypatch.setattr(posts, "preparation", RoomPostRules(facts))
+    for destination in room_names:
+        request = RoomPostMessage(**vars(message(
+            target=RoomAddress(f"channel/{destination}"), visibility="channel", payload={"content": content},
+        )))
+        work.open()
+        saved = asyncio.run(posts.stage_message(request, mention_rule=HumanMentionRule.LEADING_FIRST)).message
+        assert (saved.target, saved.payload["content"], saved.metadata["target_agents"]) == (
+            f"channel/{destination}", content, ["agent-alpha"],
+        )
+        work.rollback()
+    assert [plan.agents_to_join for plan in context.staged] == [("agent-alpha",), ("agent-alpha",)]
 
 
 def test_a_non_director_interjection_only_notifies_the_room(facts):

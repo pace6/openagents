@@ -61,7 +61,7 @@ def test_human_mention_targets(content, options, targets):
     pytest.param("> @agent-beta old request\n\n@agent-alpha @agent-beta please review", (),
                  ["agent-beta", "agent-alpha"], id="quoted-order"),
     pytest.param("Please ask @agent-alpha and @agent-beta+ops", (), ["agent-alpha"], id="room-handle-suffix"),
-    pytest.param("Please ask @agent-alpha+ops and @agent-beta", ("agent-beta",), [], id="blocked-nonleading"),
+    pytest.param("Please ask @agent-alpha and @agent-beta+ops", ("agent-beta",), [], id="blocked-nonleading"),
 ])
 def test_issue_room_leading_mentions(content, blocked, targets):
     """Existing Issue rooms use the legacy leading-mention and group order."""

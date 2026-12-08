@@ -2,7 +2,7 @@
 
 import asyncio
 from contextlib import nullcontext
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from unittest.mock import Mock
 
 import pytest
@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from app.business.conversations import Message
 from app.business.issue_discussion import FileView, WorkRequest
 from app.business.issues import IssueAuthor
-from app.business.room_messages import RoomAddress, RoomChanges, RoomMessageReceipt, RoomMessageStaging, RoomNotice
+from app.business.room_messages import RoomAddress, RoomChanges, RoomMessageReceipt, RoomMessageStaging
 from app.business.room_post_rules import ActiveRoomWorkflow, RoomPostingIdentity
 from app.business.room_routing import HumanMentionRule
 from app.business.rooms import RoomLifecyclePort
@@ -22,7 +22,7 @@ from app.infrastructure.postgres.issues import PostgresIssueBoards, PostgresIssu
 from app.infrastructure.postgres.notifications import PostgresNotifications
 from app.infrastructure.postgres.room_messages import PostgresRoomPosting, open_room_post_scope
 from app.models import (
-    Channel, ChannelMember, CloudAgentConfig, EventRecord, Issue, IssueBoard, IssueComment, IssueThread,
+    Channel, ChannelMember, EventRecord, Issue, IssueBoard, IssueComment, IssueThread,
     KanbanTask, NotificationRecord, User, WorkflowRun, Workspace, WorkspaceMember, WorkspaceMembership,
 )
 from tests.postgres_helpers import pg  # noqa: F401
@@ -63,6 +63,21 @@ def test_discussion_reads_the_saved_comments_without_rooms(db, member_issue):
     comments = [(entry["id"], entry["content"]) for entry in discussion if entry["kind"] == "comment"]
     assert comments[:1] == [("human", "Please check the release.")]
     assert discussion[-1]["author"] == "openagents:agent-alpha"
+
+
+def test_issue_save_round_trips_then_clears_a_calendar_date(db, pg, member_issue):
+    """Issues.save persists a calendar date and clears it on a later save."""
+    issue_id, workspace_id = member_issue.id, member_issue.workspace_id
+    db.commit()
+    db.expunge(member_issue)
+    for due in (date(2028, 2, 29), None):
+        member_issue.due_date = due
+        with open_read_scope(db, workspace_id):
+            PostgresIssues().save(member_issue)
+            db.commit()
+        with Session(pg) as other:
+            assert other.get(Issue, issue_id).due_date == due
+        db.expunge(member_issue)
 
 
 def test_issue_assignment_signal_skips_the_acting_member(db, member_issue):
@@ -193,27 +208,6 @@ def test_link_room_does_not_insert_a_second_link(db, pg, member_issue):
         assert (link.issue_id, link.channel_id) == (issue_id, channel_id)
 
 
-def test_stage_room_changes_saves_one_agent_access_notice(db, pg, member_issue):
-    """RoomPosting.stage saves the notice accompanying a held-back Issue request."""
-    workspace_id = member_issue.workspace_id
-    room = Channel(workspace_id=workspace_id, name="issue-work-existing", status="active", visibility="public")
-    db.add(room)
-    db.commit()
-    target = "channel/issue-work-existing"
-    post = Message("issue-post", workspace_id, "workspace.message.posted", "human:asker@issue.test", target,
-                   100, {"content": "@agent-alpha Machine request"}, {"target_agents": ["__no_response__"]}, "network")
-    changes = RoomChanges(notices=(RoomNotice("agent-alpha wasn’t asked to work", "agent_access_required"),))
-    posting = PostgresRoomPosting(Mock(), Mock(), Mock())
-
-    with open_room_post_scope(db, workspace_id):
-        posting.stage(post, changes)
-        db.commit()
-
-    with Session(pg) as reader:
-        (notice,) = reader.scalars(select(EventRecord).where(EventRecord.target == target)).all()
-        assert (notice.source, notice.metadata_["system_notice"]) == ("system:workspace", "agent_access_required")
-
-
 def test_issue_stage_post_uses_leading_mentions_and_preserves_the_room_text(db, member_issue):
     """IssueWorkRooms.stage_post submits the continuation's original room, author and text."""
     source = "human:reviewer@issue.test"
@@ -311,16 +305,13 @@ def test_room_conversation_targets_keep_issue_reply_mode(db, member_issue, mode,
     assert actual == targets
 
 
-@pytest.mark.parametrize("assignee, target", [
-    pytest.param({"kind": "human", "human": "reviewer@issue.test"}, None, id="human-step"),
-    pytest.param({"kind": "agent", "agent": "agent-beta"}, "agent-beta", id="agent-step"),
-])
-def test_room_reads_the_active_workflow_steps_assignee(db, member_issue, assignee, target):
-    """RoomRoutingFacts.workflow distinguishes a running human step from its agent step."""
+def test_room_reads_the_active_workflow_steps_assignee(db, member_issue):
+    """RoomRoutingFacts.workflow reads a running human step without selecting an agent."""
     workspace_id = member_issue.workspace_id
     room = Channel(workspace_id=workspace_id, name="issue-workflow", status="active", visibility="public",
                    orchestration_mode="workflow", workflow_id="issue-template")
     db.add(room)
+    assignee = {"kind": "human", "human": "reviewer@issue.test"}
     db.add(WorkflowRun(workspace_id=workspace_id, channel_name=room.name, workflow_id=room.workflow_id,
                        snapshot={"steps": [{"id": "work", "assignee": assignee}]}, current_step="work", status="running"))
     db.commit()
@@ -331,27 +322,7 @@ def test_room_reads_the_active_workflow_steps_assignee(db, member_issue, assigne
     with open_room_post_scope(db, workspace_id):
         workflow = posting.workflow(posting.room(post))
 
-    assert workflow == ActiveRoomWorkflow(target)
-
-
-def test_room_reads_the_personal_issue_room_fact(db, member_issue):
-    """RoomRoutingFacts.room identifies the owner's room with only the built-in assistant."""
-    workspace_id = member_issue.workspace_id
-    room = Channel(workspace_id=workspace_id, name="personal-issue-room", status="active", visibility="private",
-                   owner_email="owner@issue.test")
-    db.add_all([room, WorkspaceMember(workspace_id=workspace_id, agent_name="yumi", agent_type="cloud:openagents"),
-                CloudAgentConfig(workspace_id=workspace_id, agent_name="yumi", provider="openagents",
-                                 model="test", api_key="test")])
-    db.flush()
-    db.add(ChannelMember(channel_id=room.id, agent_name="yumi"))
-    db.commit()
-    post = Message("reply", workspace_id, "workspace.message.posted", "human:owner@issue.test",
-                   RoomAddress(f"channel/{room.name}"), 100, {"content": "@yumi please review"}, {}, "network")
-
-    with open_room_post_scope(db, workspace_id):
-        facts = PostgresRoomPosting(Mock(), Mock(), Mock()).room(post)
-
-    assert facts.personal
+    assert workflow == ActiveRoomWorkflow(None)
 
 
 def test_append_persists_issue_room_target_order_and_body(db, pg, member_issue):

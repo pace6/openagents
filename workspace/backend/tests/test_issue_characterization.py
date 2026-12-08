@@ -17,7 +17,6 @@ from app.models import (
     ChannelMember,
     EventRecord,
     Issue,
-    IssueAgentSharing,
     IssueComment,
     IssueThread,
     KanbanTask,
@@ -57,7 +56,7 @@ class WorkState(NamedTuple):
 
 
 @contextmanager
-def committed_work(db, ws, issue_id, on_change=None):
+def committed_work(db, ws, issue_id):
     """Read committed domain data on a separate connection at each request commit."""
     engine = db.get_bind()
     states = []
@@ -81,8 +80,6 @@ def committed_work(db, ws, issue_id, on_change=None):
             )
         if not states or states[-1] != state:
             states.append(state)
-            if on_change is not None:
-                on_change(state)
 
     event.listen(Session, "after_commit", record)
     try:
@@ -105,11 +102,6 @@ def make_agent_private(db, ws):
         ResourceGrant.resource_id == "agent-alpha",
     ))
     db.commit()
-
-
-def request_access(client, ws, issue_id, headers):
-    view = saved(client.get(url(ws, f"/{issue_id}"), headers=headers))
-    return next(p["request_access"] for p in view["participants"] if p["source"] == "openagents:agent-alpha")
 
 
 @pytest.mark.smoke
@@ -184,7 +176,8 @@ def test_new_work_saves_comment_room_link_kickoff_and_progress_separately(
     assert db.get(EventRecord, wake.await_args.args[1]["id"]).payload["content"] == "@agent-alpha Continue here"
 
 
-def test_denied_request_keeps_comment_and_approval_is_a_separate_room_effect(
+@pytest.mark.smoke
+def test_issue_agent_request_waits_for_its_owner_to_approve_and_release(
     client, db, workspace, sign_in, monkeypatch
 ):
     owner = sign_in(workspace, "owner")
@@ -196,44 +189,16 @@ def test_denied_request_keeps_comment_and_approval_is_a_separate_room_effect(
     saved(client.post(url(workspace, f"/{iid}/participants"), headers=owner,
                       json={"participants": [{"kind": "human", "id": "asker@issue.test"}]}))
     sharing_url = url(workspace, f"/{iid}/my-agent-sharing")
-    saved(client.patch(sharing_url, headers=owner, json={"mode": "yes"}))
-    assert request_access(client, workspace, iid, asker) == "yes"
     approved = AsyncMock()
     monkeypatch.setattr(cloud_agent, "invoke_cloud_agents", approved)
-    engine = db.get_bind()
-    seen = []
-
-    def revoke_sharing_after_the_comment_is_visible(state):
-        if not state.comments or seen:
-            return
-        with engine.begin() as other:
-            seen.extend(other.scalars(select(IssueComment.content).where(IssueComment.issue_id == iid)))
-            changed = other.execute(IssueAgentSharing.__table__.update().where(
-                IssueAgentSharing.issue_id == iid,
-                IssueAgentSharing.owner_email == "owner@issue.test",
-                IssueAgentSharing.mode == "yes",
-            ).values(mode="no"))
-            assert changed.rowcount == 1
-
-    with committed_work(db, workspace, iid, on_change=revoke_sharing_after_the_comment_is_visible) as denied:
-        response = saved(comment(client, workspace, iid, asker, "@agent-alpha Is this reproducible?"))
-    assert seen == ["@agent-alpha Is this reproducible?"]
-    assert denied == [WorkState("open", 1, 0, 0, 0)]
-    assert request_access(client, workspace, iid, asker) == "no"
-    assert response["dispatch_error"] == (
-        "Your comment was posted, but agent-alpha wasn’t asked to work. "
-        "Ask Owner to enable sharing or require approval in this issue’s Details."
-    )
-    assert "channel_name" not in response
-    approved.assert_not_awaited()
 
     assert saved(client.patch(sharing_url, headers=owner, json={"mode": "approval"})) == {"mode": "approval"}
     with committed_work(db, workspace, iid) as held:
         result = saved(comment(client, workspace, iid, asker, "@agent-alpha Please investigate"))
-    assert held[0] == WorkState("open", 2, 0, 0, 0)
-    assert held[1] == WorkState("open", 2, 1, 0, 0)
-    assert held[2] == WorkState("open", 2, 1, 1, 0)
-    assert held[3:] == [WorkState("open", 2, 1, 1, 2), WorkState("in_progress", 2, 1, 1, 2)]
+    assert held[0] == WorkState("open", 1, 0, 0, 0)
+    assert held[1] == WorkState("open", 1, 1, 0, 0)
+    assert held[2] == WorkState("open", 1, 1, 1, 0)
+    assert held[3:] == [WorkState("open", 1, 1, 1, 2), WorkState("in_progress", 1, 1, 1, 2)]
     db.expire_all()
     card = db.scalar(select(ApprovalRequest).where(ApprovalRequest.workspace_id == workspace["id"]))
     assert (card.kind, card.status, card.assignee_email, card.channel_name) == (

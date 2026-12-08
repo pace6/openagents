@@ -427,6 +427,7 @@ class MemoryDiscussion:
         self.work = work
         self.issues = issues
         self.sharing_reads = []
+        self.sharing_modes = {ROTATION.owner_email: "approval"}
         self.copies = {}
         self.copy_lookups = []
         self.events = {"event": SimpleNamespace(
@@ -478,7 +479,7 @@ class MemoryDiscussion:
 
     def sharing(self, issue, email):
         self.sharing_reads.append((issue.id, email))
-        return "approval" if email == ROTATION.owner_email else "no"
+        return self.sharing_modes.get(email, "no")
 
     def save_sharing(self, issue, email, mode):
         self.work.stage(("sharing", issue.id, email, mode))
@@ -498,6 +499,7 @@ class MemoryAccess:
         self.work = work
         self.allowed = allowed
         self.commits_before_request_check = []
+        self.private_room_readers = set()
         self.readable_files = {"visible": FileView("visible", "visible.txt", "text/plain", 5)}
         self.participants = {
             ("human", ALICE.source.removeprefix("human:")): ParticipantFact(ALICE.name),
@@ -508,7 +510,7 @@ class MemoryAccess:
         return self.participants.get((kind, key))
 
     def can_view_room(self, reader, name):
-        return name != "private"
+        return name != "private" or reader.email in self.private_room_readers
 
     def can_request(self, agent, email):
         self.commits_before_request_check.append(len(self.work.commits))

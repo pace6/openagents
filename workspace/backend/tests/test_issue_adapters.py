@@ -666,7 +666,8 @@ def test_discussion_participant_checks_local_human_and_agent(records):
 
 def test_discussion_file_facts_check_scope_active_state_and_readability(records):
     """IssueDiscussionAccess.file_facts returns active, local file facts with the real Files read decision."""
-    records.file("public", visibility="public")
+    public = records.file("public", visibility="public")
+    public.size = len(b"release evidence")
     records.file("private", visibility="private")
     records.file("deleted", visibility="public", status="deleted")
     records.file("foreign", workspace=records.other, visibility="public")
@@ -674,6 +675,7 @@ def test_discussion_file_facts_check_scope_active_state_and_readability(records)
     with open_read_scope(records.db, records.workspace.id):
         facts = PostgresIssueDiscussionAccess(PostgresFileAccess()).file_facts(["public", "private", "deleted", "foreign"], reader)
     assert {file.file_id: readable for file, readable in facts} == {"public": True, "private": False}
+    assert {file.file_id: file.size for file, _ in facts} == {"public": 16, "private": 1}
 
 
 def test_discussion_knowledge_facts_check_scope_active_state_and_readability(records):

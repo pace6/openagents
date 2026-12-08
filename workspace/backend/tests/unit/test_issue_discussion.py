@@ -328,6 +328,10 @@ def test_kickoff_keeps_issue_and_comment_context_and_excludes_private_room_posts
     ordinary_chat = room("shipping-chat", is_channel=True)
     ordinary_chat.participants = [BETA]
     issues.room_links["issue"] = [public, private, ordinary_chat]
+    operation.access.private_room_readers.add(READER.email)
+    detail = operation.read_discussion("issue", READER)
+    assert any(comment["source_event_id"] == f"reply-{private.id}" and comment["content"] == "private"
+               for comment in detail.comments)
     issues.add_comment(issues.issue, ALICE, "@agent-beta Investigate the cause", "comment", [], None)
     receipt = operation.comment("issue", ALICE, READER, CommentDraft(
         "@agent-alpha investigate", file_ids=("evidence",), knowledge_ids=("request", "request"),
@@ -393,6 +397,36 @@ def test_request_refusal_keeps_the_comment_and_does_not_start_work():
     assert result.channel is None and result.wake is None
     assert work.commits == [["comment", "activity"]]
     assert operation.access.commits_before_request_check == [1]
+
+
+def test_comment_checks_issue_sharing_again_after_a_concurrent_revocation(monkeypatch):
+    operation, work, issues = issue_service(allowed=False)
+    owner = ROTATION.owner_email
+    issues.issue.participants.append({"source": f"human:{owner}", "name": "Owner"})
+    operation.discussion.sharing_modes[owner] = "yes"
+    monkeypatch.setattr(operation.access, "owner_name", lambda email: "Owner" if email == owner else None)
+    assert operation.request_access(issues.issue, ROTATION, READER.email) == "yes"
+    commit = work.commit
+
+    def revoke_after_comment():
+        commit()
+        assert work.commits == [["comment", "activity"]]
+        operation.discussion.sharing_modes[owner] = "no"
+
+    monkeypatch.setattr(work, "commit", revoke_after_comment)
+    content = "@agent-alpha Is this reproducible?"
+    receipt = operation.comment("issue", ALICE, READER, CommentDraft(content))
+
+    assert operation.access.commits_before_request_check == [0, 1]
+    assert receipt.comment["content"] == content
+    assert receipt.channel is None and receipt.wake is None
+    assert receipt.dispatch_error == (
+        "Your comment was posted, but agent-alpha wasn’t asked to work. "
+        "Ask Owner to enable sharing or require approval in this issue’s Details."
+    )
+    assert issues.issue.status == "open" and not issues.room_links["issue"]
+    assert work.commits == [["comment", "activity"]] and operation.rooms.posts == []
+    assert operation.discussion.sharing_reads == [("issue", owner), ("issue", owner)]
 
 
 def test_last_denied_agent_supplies_the_warning():

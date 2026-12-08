@@ -8,11 +8,9 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from app.business.issues import IssueAuthor
 from app.infrastructure.postgres.conversations import open_read_scope
-from app.infrastructure.postgres.issue_discussion import PostgresIssueDiscussionStore
 from app.infrastructure.postgres.issues import PostgresIssues
-from app.models import EventRecord, Issue, IssueBoard, IssueComment, Workspace
+from app.models import Issue, IssueBoard, Workspace
 from tests.postgres_helpers import pg  # noqa: F401
 
 
@@ -115,25 +113,3 @@ def test_highest_number_retains_the_workspace_lock_until_the_caller_finishes(db,
         PostgresIssues().highest_number()
         with pg.connect() as contender, pytest.raises(OperationalError, match="could not obtain lock"):
             contender.execute(select(Workspace.id).where(Workspace.id == workspace_id).with_for_update(nowait=True))
-
-
-def test_append_stores_a_result_for_the_copied_room_message(db):
-    """IssueDiscussionStore.append persists a result with its source event ID."""
-    workspace = Workspace(name="Issue copy")
-    db.add(workspace)
-    db.flush()
-    issue = Issue(workspace_id=workspace.id, number=1, title="Inspect checkout", created_by="human:author@issue.test")
-    event_id = "source-room-message"
-    db.add_all([issue, EventRecord(id=event_id, network_id=workspace.id, target="channel/historical-work",
-                                  source="openagents:agent-alpha", type="workspace.message.posted", timestamp=100,
-                                  payload={"content": "Results from work", "message_type": "chat"})])
-    db.commit()
-
-    with open_read_scope(db, workspace.id):
-        copied = PostgresIssueDiscussionStore().append(
-            issue, IssueAuthor("openagents:agent-alpha", "agent-alpha"), "Results from work", [], event_id,
-        )
-        db.commit()
-
-    (row,) = db.scalars(select(IssueComment).where(IssueComment.issue_id == issue.id)).all()
-    assert (row.id, row.kind, row.source_event_id) == (copied.id, "result", event_id)

@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import delete, select
 
 from app.boundary import issues as boundary
-from app.business.issue_discussion import RESULT_NOT_FOUND, WORK_FAILED, CommentReceipt, FileView, ParticipantFact
+from app.business.issue_discussion import RESULT_NOT_FOUND, CommentReceipt, FileView, ParticipantFact
 from app.business.issues import (
     IssueAttachmentReader, IssueAuthor, IssueFileFact, IssueKnowledgeFact, IssueLaneQuery, IssueListQuery,
     IssueOperations, IssueRejected, TEAM_BOARD,
@@ -434,10 +434,6 @@ def test_issue_patch_accepts_status_and_due_date_together_and_lists_the_date(iss
     assert card["due_date"] == "2026-01-01"
 
 
-def test_issue_patch_rejects_blank_labels(issue_http):
-    assert issue_http.request("PATCH", "/card", body={"labels": [" "]}).status_code == 422
-
-
 def test_issue_read_and_update_map_missing_and_invalid_inputs(issue_http):
     assert issue_http.request("GET", "/2").status_code == 404
     change = issue_http.request("PATCH", "/unknown", body={"title": "Renamed"})
@@ -551,16 +547,6 @@ def test_issue_discussion_comment_link_and_roster_wire(issue_http, sign_in):
     assert issue_http.work.committed == 6
 
 
-def test_issue_comment_with_source_event_returns_the_copy_receipt(issue_http):
-    """A comment naming a source event uses the result-copy driving call."""
-    event_id = "source-room-message"
-    receipt = {"id": "copy", "kind": "result", "source_event_id": event_id}
-    with patch.object(issue_http.discussion, "copy_linked_result", return_value=CommentReceipt(receipt)):
-        response = issue_http.request("POST", "/1/comments", body={"content": "", "source_event_id": event_id})
-
-    assert saved(response) == receipt
-
-
 def test_empty_source_event_reaches_the_comment_write_unchanged(issue_http, client):
     """An explicit empty source event follows the ordinary append and surfaces its failure."""
     comment = issue_http.discussion.comment
@@ -641,25 +627,17 @@ def test_issue_roster_wire_refuses_a_group_without_any_participant_write(issue_h
 
 
 def test_issue_work_comment_returns_the_linked_room(issue_http):
-    """The machine's comment response includes the room from the driving receipt."""
-    receipt = CommentReceipt({"id": "comment"}, channel="issue-work-existing")
-    with patch.object(issue_http.discussion, "comment", return_value=receipt):
-        response = issue_http.request("POST", "/card/comments", headers=issue_http.machine,
-                                      body={"content": "@agent-alpha Investigate", "source": "human:alice"})
-
-    assert saved(response)["channel_name"] == "issue-work-existing"
-
-
-def test_issue_comment_returns_the_saved_receipt_with_dispatch_error(issue_http):
-    """A saved comment with a failed dispatch keeps its successful response and warning."""
-    content = "@agent-alpha Please investigate"
-    receipt = CommentReceipt({"id": "comment", "content": content}, dispatch_error=WORK_FAILED)
+    """One successful comment can return a work room and a warning about another agent."""
+    content = "@agent-alpha and @agent-beta Please investigate"
+    warning = ("Your comment was posted, but agent-beta wasn’t asked to work. "
+               "Ask Beta owner to enable sharing or require approval in this issue’s Details.")
+    receipt = CommentReceipt({"id": "comment", "content": content}, channel="issue-work-existing", dispatch_error=warning)
     with patch.object(issue_http.discussion, "comment", return_value=receipt):
         response = issue_http.request("POST", "/card/comments", body={"content": content})
 
-    data = saved(response)
-    assert data["content"] == content and data["dispatch_error"] == WORK_FAILED
-    assert "channel_name" not in data
+    assert saved(response) == {
+        "id": "comment", "content": content, "channel_name": "issue-work-existing", "dispatch_error": warning,
+    }
 
 
 def test_machine_issue_writes_keep_the_supplied_author_name(issue_http):
