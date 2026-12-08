@@ -446,3 +446,30 @@ def test_routine_patch_returns_the_reassigned_agent_and_queue(client, scheduler_
 
     row = response.json()["data"]
     assert (row["created_by"], row["channel_name"]) == ("agent-beta", "routines:agent-beta")
+
+
+
+def test_routine_list_and_guest_summary_show_both_stored_schedule_fields(client, db, scheduler_boundary):
+    from dataclasses import replace
+
+    from app.boundary.routines import shared_routine_summaries
+    from app.business.routine_schedule import StoredSchedule
+
+    workspace = scheduler_boundary.workspace
+    headers = machine(workspace)
+    identified = new_routine(client, workspace, interval_minutes=15, source_channel="origin").json()["data"]
+    routine_id = identified["id"]
+    rows = scheduler_boundary.routines.rows
+    rows[routine_id] = replace(rows[routine_id], stored_schedule=StoredSchedule(None, 30, None, 15))
+
+    full, = client.get(route(workspace, "routines"), headers=headers).json()["data"]["routines"]
+    assert tuple(full[field] for field in ("schedule_hour", "schedule_minute", "schedule_days",
+                                           "schedule_interval_minutes")) == (None, 30, None, 15)
+    guest, = shared_routine_summaries(db, workspace["id"], "origin")
+    assert tuple(guest[field] for field in ("scheduleHour", "scheduleMinute", "scheduleDays",
+                                            "scheduleIntervalMinutes")) == (None, 30, None, 15)
+
+    run = f"/v1/routines/{routine_id}/run?network={workspace['id']}"
+    runs = f"/v1/routines/{routine_id}/runs?network={workspace['id']}"
+    assert_success(client.get(runs, headers=headers), {"runs": []})
+    assert_success(client.post(run, headers=headers), {"status": "queued"})
