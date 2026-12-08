@@ -396,3 +396,81 @@ async def test_two_interval_routines_share_the_agents_existing_queue(routines):
     assert first.id != second.id
     assert first.channel_name == second.channel_name == "routines:one"
     assert "queue" not in ports.events
+
+
+
+@pytest.mark.asyncio
+async def test_routine_edit_returns_the_status_read_after_a_concurrent_cancel(routines, monkeypatch):
+    operations, ports = routines
+    created = await operations.agree_routine(
+        CALLER, CreateRoutine("Queue check", "Old task", "one", RoutineScheduleInput(interval_minutes=60)),
+    )
+    commit = ports.commit
+
+    def commit_with_concurrent_cancel():
+        commit()
+        ports.rows[created.id] = replace(ports.rows[created.id], status="cancelled")
+
+    monkeypatch.setattr(ports, "commit", commit_with_concurrent_cancel)
+    edited = await operations.agree_routine(
+        CALLER, EditRoutine(created.id, RoutineScheduleInput(), message="New task", status="active"),
+    )
+    assert (edited.status, edited.message) == ("cancelled", "New task")
+
+
+@pytest.mark.asyncio
+async def test_mixed_routine_resumes_and_keeps_the_minute_until_its_interval_changes(routines):
+    operations, ports = routines
+    created = await operations.agree_routine(
+        CALLER, CreateRoutine("Queue check", "New task", "one", RoutineScheduleInput(interval_minutes=15)),
+    )
+    mixed = StoredSchedule(None, 30, None, 15)
+    ports.rows[created.id] = replace(created, stored_schedule=mixed)
+
+    edit = EditRoutine(created.id, RoutineScheduleInput())
+    paused = await operations.agree_routine(CALLER, replace(edit, status="paused"))
+    assert paused.status == "paused"
+    starting = datetime.now(timezone.utc)
+    resumed = await operations.agree_routine(CALLER, replace(edit, status="active"))
+    ended = datetime.now(timezone.utc)
+    assert starting + timedelta(minutes=15) <= resumed.next_fires_at <= ended + timedelta(minutes=15)
+    assert resumed.schedule_fields == mixed
+
+    equal = await operations.agree_routine(CALLER, replace(edit, schedule=RoutineScheduleInput(interval_minutes=15)))
+    assert equal.schedule_fields.minute == 30
+    repaired = await operations.agree_routine(CALLER, replace(edit, schedule=RoutineScheduleInput(interval_minutes=20)))
+    assert repaired.schedule_fields == IntervalSchedule(20)
+
+
+def test_routine_cancellations_use_the_active_rows_already_read(routines):
+    operations, ports = routines
+    routine = Routine("routine", "ws", "Queue check", "Inspect the queue", None, IntervalSchedule(60),
+                      "one", "routines:one", datetime.now(timezone.utc))
+    ports.rows[routine.id] = routine
+    first = CancelRoutine(operations.routine_for_cancel(routine.id))
+    second = CancelRoutine(operations.routine_for_cancel(routine.id))
+    operations.control_routine(CALLER, first)
+    operations.control_routine(CALLER, second)
+    assert ports.rows[routine.id].status == "cancelled"
+    with pytest.raises(RoutineRejected, match="Routine is already cancelled") as refusal:
+        operations.control_routine(CALLER, CancelRoutine(operations.routine_for_cancel(routine.id)))
+    assert refusal.value.status == 400
+
+
+
+@pytest.mark.asyncio
+async def test_daily_minute_edit_rearms_at_nine_thirty_without_repeating_the_hour(routines):
+    operations, _ = routines
+    created = await operations.agree_routine(
+        CALLER, CreateRoutine("Queue check", "Old task", "one", RoutineScheduleInput(9, 0)),
+    )
+    before = datetime.now(timezone.utc)
+    edited = await operations.agree_routine(
+        CALLER, EditRoutine(created.id, RoutineScheduleInput(minute=30), message="New task"),
+    )
+    after = datetime.now(timezone.utc)
+    candidates = [at.replace(hour=9, minute=30, second=0, microsecond=0) for at in (before, after)]
+    expected = {due if due > at else due + timedelta(days=1) for due, at in zip(candidates, (before, after))}
+
+    assert edited.next_fires_at in expected
+    assert edited.message == "New task"
