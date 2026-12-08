@@ -5,11 +5,15 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.business.file_publications import PROJECT_TYPE
-from app.business.files import EARLIER_ATTACHMENTS_MS, MachineReader, PersonReader
+from app.business.files import EARLIER_ATTACHMENTS_MS, AgentReader, MachineReader, PersonReader, RightFact
 from app.infrastructure.postgres.conversations import open_read_scope
-from app.infrastructure.postgres.files import PostgresFileAccess, PostgresFileRecords, PostgresPreviewTickets, PostgresPublicationRooms
+from app.infrastructure.postgres.files import (
+    PostgresFileAccess, PostgresFilePlacement, PostgresFileRecords, PostgresPreviewTickets, PostgresPublicationRooms,
+)
 from app.models import Channel, EventRecord, FileRecord, Node, User, Workspace, WorkspaceMembership
 from app.services.message_attachments import _earlier
+from app.services.access_model import create_grant
+from app.services.chat_files import day
 from tests.postgres_helpers import pg  # noqa: F401
 
 
@@ -94,6 +98,41 @@ def test_file_access_user_id_is_the_same_across_workspaces(db):
     for workspace in workspaces:
         with open_read_scope(db, workspace.id):
             assert PostgresFileAccess().user_id(person.email) == person.id
+
+
+def test_file_access_person_reports_the_new_viewer_membership(db):
+    """FileAccess.person supplies the owner fact used before a bot's Files write."""
+    workspace = Workspace(name="Bot owner")
+    owner = User(email="founder@pace6.tech")
+    db.add_all([workspace, owner])
+    db.flush()
+    with open_read_scope(db, workspace.id):
+        access = PostgresFileAccess()
+        assert access.person(owner.email).role is None
+        db.add(WorkspaceMembership(workspace_id=workspace.id, user_id=owner.id, role="viewer"))
+        db.flush()
+        assert access.person(owner.email).role == "viewer"
+
+
+def test_file_access_right_does_not_let_a_bot_act_on_a_read_grant(db, move_records):
+    """FileAccess.right permits the bot to read a private file with its explicit read grant."""
+    record = db.get(FileRecord, "mine")
+    record.visibility = "private"
+    create_grant(db, move_records, resource_kind="file", resource_id=record.id, grantee_kind="agent",
+                 grantee_id="grok", rights=["read"], granted_by="founder@pace6.tech")
+    db.flush()
+    with open_read_scope(db, move_records):
+        rights = PostgresFileAccess()
+        bot = AgentReader("grok", "founder@pace6.tech")
+        assert rights.right(bot, record, "read") == RightFact(True, False)
+        assert rights.right(bot, record, "act") == RightFact(False, False)
+
+
+def test_file_placement_folder_defaults_bare_bot_uploads_to_the_owners_day(db, move_records):
+    """FilePlacement.folder uses the owner's daily folder when a wake supplies no named room."""
+    with open_read_scope(db, move_records):
+        folder = PostgresFilePlacement().folder(AgentReader("grok", "founder@pace6.tech"), "general", None)
+        assert folder == f"people/founder@pace6.tech/{day()}"
 
 
 @pytest.mark.parametrize("gap_ms, asking_agent, takes_photo", [

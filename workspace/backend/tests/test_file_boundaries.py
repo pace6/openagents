@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import hashlib
+import time
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
@@ -882,6 +883,59 @@ def file_bot_http(file_http, db):
     reference = bot_issues.run_reference(cfg, "channel/general", f"human:{owner}")
     world.access.roles[owner] = "member"
     return world, reference
+
+
+@pytest.fixture
+def grok_files_http(file_http, db):
+    from app.services import grokbot_agent as grok
+
+    world = file_http
+    owner = "founder@pace6.tech"
+    agent = CloudAgentConfig(workspace_id=world.workspace, agent_name="grok", provider=grok.GROKBOT_PROVIDER,
+                             model="test-model", api_key="test-key")
+    db.add_all([agent, WorkspaceMember(workspace_id=world.workspace, agent_name="grok", owner_email=owner)])
+    db.commit()
+    world.access.roles[owner] = "member"
+    reference = grok._sign("grokbot-wake", {"a": agent.id, "c": "channel/general", "s": f"human:{owner}",
+                                          "t": int(time.time())})
+    key = grok.connection_key(world.workspace, owner)
+
+    def call(tool, **arguments):
+        response = world.client.post("/v1/mcp/grok", headers={grok.KEY_HEADER: key}, json={
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": tool, "arguments": {"reference": reference, **arguments}},
+        })
+        assert response.status_code == 200
+        return response.json()["result"]
+
+    return world, call
+
+
+def test_grok_file_upload_returns_the_base64_refusal_without_saving(grok_files_http):
+    world, call = grok_files_http
+    refusal = call("workspace_upload_file", name="b.bin", base64="not base64!")
+
+    assert refusal["isError"] is True and "Invalid base64" in refusal["content"][0]["text"]
+    assert not world.records and not world.events
+
+
+def test_grok_file_upload_without_a_folder_carries_the_wake_room(grok_files_http):
+    world, call = grok_files_http
+    saved = call("workspace_upload_file", name="build.log", text="ok")
+
+    assert saved["isError"] is False
+    assert ("placement", "general", None) in world.calls
+    (file,) = world.records.values()
+    assert world.content[file.storage_key] == b"ok"
+
+
+def test_grok_file_upload_refusal_names_the_lost_membership(grok_files_http):
+    world, call = grok_files_http
+    world.access.roles.pop("founder@pace6.tech")
+    refusal = call("workspace_upload_file", name="a.md", text="a")
+
+    assert refusal["isError"] is True and "no longer in this team" in refusal["content"][0]["text"]
+    assert not world.records
 
 
 def test_file_tools_route_a_signed_run_and_preserve_the_text_only_reply(file_bot_http):
