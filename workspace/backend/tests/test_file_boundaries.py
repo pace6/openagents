@@ -544,6 +544,19 @@ def test_multipart_upload_identifies_the_signed_person_even_with_another_source(
         "people/maya@issue.test/2026-12-08/photo.png", "human:maya@issue.test", "private")
 
 
+def test_multipart_dm_upload_keeps_the_other_person_for_placement(file_http):
+    world = file_http
+    world.placement.default = "chat/บี กับ มายา/2026-12-08"
+    response = world.client.post("/v1/files", headers=world.signed, data={
+        "network": world.workspace, "dm_with": "bee@example.com",
+    }, files={"file": ("a.png", b"x", "text/plain")})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["filename"] == f"{world.placement.default}/a.png"
+    (destination,) = [call[1:] for call in world.calls if isinstance(call, tuple) and call[0] == "placement"]
+    assert destination == (None, "bee@example.com")
+
+
 def test_upload_wire_checks_input_before_workspace_before_access(file_http, monkeypatch):
     world = file_http
     monkeypatch.setattr(config, "MAX_FILE_SIZE", 3)
