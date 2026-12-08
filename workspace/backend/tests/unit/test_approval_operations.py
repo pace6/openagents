@@ -4,136 +4,12 @@ from types import SimpleNamespace
 import pytest
 
 from app.business.approval_policy import ApprovalRefused, PolicyRule, validate_rules
-from app.business.access import ApprovalCaller, DecisionActor, SharedMessageCredential, WorkspaceCredentials
+from app.business.access import ApprovalCaller, DecisionActor, WorkspaceCredentials
 from app.business.approvals import (
     ActionApproval, ApprovalDecision, ApprovalOperations, DecisionKind, HeldApprovalDraft, SpecialApprovalKind,
 )
+from tests.fakes.approvals import MemoryApproval
 
-
-class MemoryApproval:
-    def __init__(self):
-        self.calls = []
-        self.records = []
-        self.workspace_row = SimpleNamespace(id="workspace")
-        self.actor = DecisionActor("reviewer@test", "Current Name", "owner")
-        self.owner = None
-        self.rules = []
-        self.matches = {}
-        self.task_row = SimpleNamespace(status="in_progress")
-        self.accepted = True
-        self.staged = False
-        self.committed = {}
-        self.may_edit = False
-        self.wake = None
-
-    def open(self):
-        self.calls.append("open")
-
-    def write(self):
-        self.staged = True
-
-    def commit(self):
-        assert self.staged
-        self.staged = False
-        self.committed = {row.id: (row.status, row.resolution_event_id) for row in self.records}
-        self.calls.append(("commit", tuple(row.status for row in self.records)))
-
-    def rollback(self):
-        self.staged = False
-        self.calls.append("rollback")
-
-    def read(self, workspace, scope):
-        return SimpleNamespace(rules=self.rules if scope == "*" else [])
-
-    def allowed(self, workspace, caller, *, minimum_role=None):
-        self.calls.append(("workspace access", workspace.id, minimum_role))
-        return self.may_edit and minimum_role == "admin"
-
-    def reviewer_role(self, workspace, email):
-        return dict(self.reviewers(workspace)).get(email)
-
-    def policy_editor(self, caller):
-        return "editor@test"
-
-    def replace(self, workspace, scope, rules, editor):
-        self.rules = rules
-        self.calls.append(("policy", workspace, scope, editor))
-        return self.read(workspace, scope)
-
-    def match(self, conditions, action, details):
-        return self.matches
-
-    def agent_owner(self, workspace, agent):
-        return self.owner
-
-    def reviewers(self, workspace):
-        return [("reviewer@test", "owner"), ("member@test", "member")]
-
-    def create(self, workspace, request, values):
-        fields = dict(id=f"approval-{len(self.records)}", workspace_id=workspace, channel_name=request.room,
-                      requested_by=request.agent, kind=request.kind, action=request.action, details=request.details,
-                      risk=request.risk, resolved_by=None, resolved_by_role=None, resolution_event_id=None,
-                      request_event_id=None, resolved_at=None, expires_at=None, created_at=None)
-        row = SimpleNamespace(**{**fields, **values})
-        self.records.append(row)
-        self.calls.append("request")
-        return row
-
-    def update(self, row, change):
-        vars(row).update(change)
-
-    def flush(self):
-        self.calls.append("flush")
-
-    def prepare(self, workspace, draft):
-        assert workspace is self.workspace_row
-        return SimpleNamespace(id="message", payload=draft.payload)
-
-    def message_credential(self, workspace):
-        assert workspace is self.workspace_row
-        self.calls.append("event credential")
-        return SharedMessageCredential() if self.accepted else None
-
-    async def stage(self, workspace, message, *, pinned):
-        self.calls.append(("stage", pinned, message.payload.get("sender_name")))
-        return True
-
-    def refused(self, workspace):
-        self.calls.append("refused")
-
-    def task(self, workspace, room):
-        return self.task_row
-
-    def park(self, task):
-        task.status = "need_input"
-        self.calls.append("park")
-
-    def unpark(self, task):
-        task.status = "in_progress"
-        self.calls.append("resume")
-
-    def notify(self, workspace, draft):
-        self.calls.append(("notification", draft.recipient_email))
-
-    def lock(self, workspace, approval_id):
-        self.calls.append("lock")
-        return next((row for row in self.records if row.id == approval_id), None)
-
-    def decision_actor(self, workspace, caller):
-        self.calls.append("actor")
-        return self.actor
-
-    def decision_delivery(self, approval, hosted_only):
-        self.calls.append(("delivery", hosted_only))
-        assert self.committed.get(approval.id) == (approval.status, approval.resolution_event_id)
-        return self.wake
-
-    def due(self, cutoff):
-        return [row for row in self.records if row.expires_at is not None
-                and row.expires_at <= cutoff and row.status == "pending"]
-
-    def workspace(self, workspace):
-        return self.workspace_row
 
 
 @pytest.fixture
@@ -311,3 +187,71 @@ def test_policy_refuses_the_first_invalid_rule_before_looking_up_later_members()
     with pytest.raises(ApprovalRefused, match="description of 1–1000 characters"):
         validate_rules(rules, reads.append)
     assert reads == []
+
+
+@pytest.mark.parametrize(("rules", "message"), [
+    pytest.param([PolicyRule("custom:blank", "owner", " ")], "Custom policies need a description", id="blank"),
+    pytest.param([PolicyRule("custom:long", "admin", "x" * 1001)], "Custom policies need a description", id="too-long"),
+    pytest.param([PolicyRule("not-real", "owner")], "Unknown action kind", id="unknown-kind"),
+    pytest.param([PolicyRule("custom:duplicate", "admin", "Something")] * 2,
+                 "Policy identifiers must be unique", id="duplicate"),
+    pytest.param([PolicyRule(f"custom:{i}", "admin", "Something") for i in range(21)],
+                 "At most 20 custom policies are supported", id="twenty-one"),
+])
+def test_policy_replacement_refuses_invalid_rules_without_saving(approvals, rules, message):
+    memory, operation = approvals
+    memory.may_edit = True
+    previous = [{"kind": "deploy", "policy": "admin"}]
+    memory.rules = previous
+
+    with pytest.raises(ApprovalRefused, match=message) as error:
+        operation.replace_policy(memory.workspace_row, "*", rules, WorkspaceCredentials(None, None))
+
+    assert error.value.status == 400
+    assert memory.rules == previous
+    assert not any(call[0] == "policy" for call in memory.calls if isinstance(call, tuple))
+
+
+@pytest.mark.parametrize(("email", "role"), [(None, None), ("missing@test", None), ("viewer@test", "viewer")])
+def test_specific_member_policy_requires_an_eligible_workspace_member(approvals, email, role, monkeypatch):
+    memory, operation = approvals
+    memory.may_edit = True
+    lookup = []
+
+    def reviewer_role(workspace, selected):
+        lookup.append((workspace, selected))
+        return role
+
+    monkeypatch.setattr(memory, "reviewer_role", reviewer_role)
+    rule = PolicyRule("custom:review", "member", "Deploy app", email)
+    with pytest.raises(ApprovalRefused, match="Choose a current workspace member who can approve") as error:
+        operation.replace_policy(memory.workspace_row, "*", [rule], WorkspaceCredentials(None, None))
+    assert error.value.status == 400
+    assert lookup == [("workspace", email)]
+    assert memory.rules == []
+
+
+@pytest.mark.parametrize(("policy", "matches", "expected", "retains_safeguard"), [
+    pytest.param("block", {}, "rejected", True, id="missing"),
+    pytest.param("block", {"0": "uncertain"}, "rejected", True, id="uncertain"),
+    pytest.param("block", {"0": "invalid"}, "rejected", True, id="invalid"),
+    pytest.param("block", {"0": "no_match"}, "approved", False, id="block-does-not-match"),
+    pytest.param("allow", {"0": "match"}, "approved", False, id="allow-matches"),
+    pytest.param("allow", {"0": "uncertain"}, "approved", True, id="allow-uncertain"),
+    pytest.param("allow", {"0": "no_match"}, "approved", False, id="allow-does-not-match"),
+])
+def test_custom_policy_only_applies_a_possible_match(approvals, policy, matches, expected, retains_safeguard):
+    memory, operation = approvals
+    memory.may_edit = True
+    condition = "Sharing customer data"
+    rule = PolicyRule("custom:sensitive", policy, condition)
+    saved = operation.replace_policy(memory.workspace_row, "*", [rule], WorkspaceCredentials(None, None))
+    assert saved["saved"] == [{"kind": rule.kind, "policy": policy, "description": condition}]
+    memory.matches = matches
+
+    result = operation.request_approval(
+        memory.workspace_row, ActionApproval("task:review", "agent", "repo_read", "Read documentation"),
+    )
+
+    assert result["status"] == expected
+    assert ("safeguard retained" in (result["note"] or "")) is retains_safeguard

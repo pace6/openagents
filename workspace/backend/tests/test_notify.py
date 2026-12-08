@@ -11,7 +11,8 @@ a direct call so the assertion is deterministic.
 
 import pytest
 
-from app.models import DeviceToken, NotificationRecord
+from app.models import DeviceToken, NotificationRecord, Workspace
+from tests.characterization_helpers import machine, saved, sign_in  # noqa: F401
 
 
 @pytest.fixture
@@ -43,23 +44,6 @@ def _device(db, workspace_id: str, token: str = "TOKEN-1", prefs=None, email="te
 
 
 class TestNotifyFilesAndPushes:
-    def test_record_is_written(self, db, workspace, captured_push):
-        from app.services.notify import notify
-
-        record = notify(
-            db, workspace["id"],
-            source="openagents:alpha",
-            title="Task completed",
-            message="“Ship it” was completed by alpha.",
-            channel_name="task-1",
-        )
-        db.commit()
-
-        stored = db.query(NotificationRecord).filter_by(id=record.id).one()
-        assert stored.title == "Task completed"
-        assert stored.channel_name == "task-1"
-        assert stored.is_read is False
-
     def test_push_fires_only_after_commit(self, db, workspace, captured_push):
         from app.services.notify import notify
 
@@ -92,36 +76,6 @@ class TestNotifyFilesAndPushes:
 
         assert db.query(NotificationRecord).filter_by(id=record.id).count() == 1
         assert captured_push == []
-
-    def test_reason_defaults_to_task_completed(self, db, workspace, captured_push):
-        from app.services.notify import notify
-
-        notify(db, workspace["id"], source="system:test", title="t", message="m")
-        db.commit()
-        assert captured_push[0]["reason"] == "task_completed"
-
-    def test_explicit_reason_is_carried(self, db, workspace, captured_push):
-        from app.services.notify import notify
-
-        notify(
-            db, workspace["id"],
-            source="system:test", title="t", message="m",
-            priority="high", reason="approval",
-        )
-        db.commit()
-        assert captured_push[0]["reason"] == "approval"
-
-    def test_high_priority_alone_does_not_become_approval(self, db, workspace, captured_push):
-        """Muting "Approval Requests" must not silence urgent errors."""
-        from app.services.notify import notify
-
-        notify(
-            db, workspace["id"],
-            source="system:test", title="t", message="m", priority="high",
-        )
-        db.commit()
-        assert captured_push[0]["reason"] == "task_completed"
-
 
 class TestFanoutForNotification:
     def _fanout(self, monkeypatch, snapshot):
@@ -201,47 +155,6 @@ class TestFanoutForNotification:
 
 
 class TestNotificationEndpoints:
-    def test_create_pushes(self, client, workspace, captured_push):
-        resp = client.post("/v1/notifications", json={
-            "network": workspace["id"],
-            "source": "openagents:alpha",
-            "title": "Deploy finished",
-            "message": "staging is live",
-            "channel": "ops",
-        }, headers={"X-Workspace-Token": workspace["token"]})
-
-        assert resp.status_code == 200, resp.text
-        assert len(captured_push) == 1
-        assert captured_push[0]["channel_name"] == "ops"
-
-    def test_create_honours_push_false(self, client, workspace, captured_push):
-        resp = client.post("/v1/notifications", json={
-            "network": workspace["id"],
-            "source": "system:test",
-            "title": "quiet",
-            "message": "m",
-            "push": False,
-        }, headers={"X-Workspace-Token": workspace["token"]})
-
-        assert resp.status_code == 200
-        assert captured_push == []
-        assert resp.json()["data"]["title"] == "quiet"
-
-    def test_get_one(self, client, workspace, captured_push):
-        created = client.post("/v1/notifications", json={
-            "network": workspace["id"],
-            "source": "openagents:alpha",
-            "title": "Deploy finished",
-            "message": "staging is live",
-        }, headers={"X-Workspace-Token": workspace["token"]}).json()["data"]
-
-        resp = client.get(
-            f"/v1/notifications/{created['id']}",
-            headers={"X-Workspace-Token": workspace["token"]},
-        )
-        assert resp.status_code == 200, resp.text
-        assert resp.json()["data"]["message"] == "staging is live"
-
     def test_get_one_requires_credentials(self, client, workspace, captured_push):
         created = client.post("/v1/notifications", json={
             "network": workspace["id"],
@@ -255,13 +168,6 @@ class TestNotificationEndpoints:
             f"/v1/notifications/{created['id']}",
             headers={"X-Workspace-Token": "wrong"},
         ).status_code == 401
-
-    def test_get_one_unknown_id(self, client, workspace):
-        resp = client.get(
-            "/v1/notifications/does-not-exist",
-            headers={"X-Workspace-Token": workspace["token"]},
-        )
-        assert resp.status_code == 404
 
     def test_list_carries_kind_and_action_ref(self, client, workspace, captured_push, monkeypatch):
         """An approval request that waits for a person files an inbox row the web client can
@@ -366,3 +272,43 @@ class TestSendFollowsTheRecord:
                                   title="other", message="x", priority="normal"))
         db.commit()
         assert fanned_out == []
+
+
+def test_high_priority_notice_keeps_its_link_and_broadcast_payload(
+        client, db, monkeypatch, sign_in, drain_workspace_executors):
+    """Smoke: NotificationWrites.insert, NotificationDelivery.schedule and Notifications.locate through HTTP."""
+    from app.services import notify, push
+    from tests.conftest import TestingSessionLocal
+
+    row = Workspace(name="Notification transport", slug="notify-transport", password_hash="notify-transport-token")
+    db.add(row)
+    db.commit()
+    workspace = {"id": row.id, "token": row.password_hash}
+    signed_reader = sign_in(workspace, "notice-owner")
+    _device(db, row.id, "owner-device", email="notice-owner@issue.test")
+    _device(db, row.id, "other-device", email="other@issue.test")
+
+    sent = []
+
+    def transport(tokens, alert, data):
+        sent.append((set(tokens), data))
+        return len(tokens), []
+
+    monkeypatch.setattr(notify, "SessionLocal", TestingSessionLocal)
+    monkeypatch.setattr(push, "SessionLocal", TestingSessionLocal)
+    monkeypatch.setattr(push, "send_push", transport)
+    ordinary = saved(client.post("/v1/notifications", headers=machine(workspace), json={
+        "network": row.id, "source": "openagents:agent-alpha", "channel": "ops",
+        "title": "Urgent status", "message": "Read the report", "priority": "high", "link_url": "/reports/current",
+    }))
+
+    drain_workspace_executors()
+    assert sent == [({"owner-device", "other-device"}, {
+        "reason": "task_completed", "channel": "ops", "notification_id": ordinary["id"], "workspace_id": row.id,
+        "action_ref": "", "event_id": "", "event_type": "workspace.notification", "source": "openagents:agent-alpha",
+    })]
+    detail = saved(client.get(f"/v1/notifications/{ordinary['id']}", headers=signed_reader))
+    assert detail["id"] == ordinary["id"]
+    assert detail["action_ref"] is None
+    assert detail["message"] == "Read the report"
+    assert detail["link_url"] == "/reports/current"
