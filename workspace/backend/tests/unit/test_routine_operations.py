@@ -474,3 +474,21 @@ async def test_daily_minute_edit_rearms_at_nine_thirty_without_repeating_the_hou
 
     assert edited.next_fires_at in expected
     assert edited.message == "New task"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("fields", "supplied"), [
+    ({"status": "active"}, ("status",)),
+    ({"context": "Use the saved instructions."}, ("context",)),
+    ({"source_channel": "origin"}, ("source_channel_name",)),
+    ({}, ()),
+], ids=["status", "context", "source-room", "empty"])
+async def test_routine_edit_preserves_advertised_fields_on_an_unchanged_patch(routines, fields, supplied):
+    operations, ports = routines
+    original = await operations.agree_routine(CALLER, CreateRoutine(
+        "Queue check", "Inspect the queue", "one", RoutineScheduleInput(interval_minutes=60),
+        context="Use the saved instructions.", channel="origin",
+    ))
+    edited = await operations.agree_routine(CALLER, EditRoutine(original.id, RoutineScheduleInput(), **fields))
+    assert edited == original
+    assert ports.supplied_fields[-1] == supplied

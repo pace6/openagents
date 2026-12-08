@@ -3,12 +3,13 @@
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
+import pytest
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.business.routine_schedule import DailySchedule
 from app.infrastructure.postgres.routines import PostgresRoutines, open_routine_scope
-from app.models import RoutineRecord
+from app.models import RoutineRecord, TimerRecord
 from app.services.agent_stream import ui_wake_channel
 from tests.postgres_helpers import pg  # noqa: F401
 from tests.scheduler_helpers import delivery  # noqa: F401
@@ -97,3 +98,40 @@ def test_get_preserves_the_mixed_schedule_saved_by_racing_edits(db, networks):
     assert routine.next_fires_at == next_fire
     assert (routine.schedule_fields.hour, routine.schedule_fields.minute,
             routine.schedule_fields.days, routine.schedule_fields.interval_minutes) == (None, 30, None, 15)
+
+
+@pytest.mark.parametrize("supplied", [("status",), ()], ids=["supplied-status", "empty"])
+def test_noop_routine_save_refreshes_only_when_an_unchanged_field_was_supplied(db, networks, delivery, supplied):
+    """Routines.save dirties a no-op edit only when an unchanged field was explicitly supplied."""
+    here, _ = networks
+    db.add(routine_row(here, "routine"))
+    db.commit()
+    delivery.events.clear()
+
+    with open_routine_scope(db, here):
+        routines = PostgresRoutines()
+        original = routines.get("routine")
+        routines.save(original, previous=original, supplied=supplied)
+        db.commit()
+
+    hints = [payload for channel, payload in delivery.events if channel == ui_wake_channel(here)]
+    assert hints == ([{"topics": ["routines"]}] if supplied else [])
+
+
+def test_timer_cancel_persists_the_status_of_the_selected_row(db, networks):
+    """Timers.set_status persists a cancellation for the returned timer record."""
+    from app.infrastructure.postgres.timers import PostgresTimers
+    from tests.test_scheduler_adapters import timer_row
+
+    here, _ = networks
+    db.add(timer_row(here, "timer", channel_name="nonexistent", created_by="unverified", delay_seconds=86_400))
+    db.commit()
+
+    with open_routine_scope(db, here):
+        timers = PostgresTimers()
+        timer = timers.cancellation_target("timer")
+        timers.set_status(timer, "cancelled")
+        db.commit()
+
+    with Session(db.get_bind()) as reader:
+        assert reader.get(TimerRecord, "timer").status == "cancelled"
