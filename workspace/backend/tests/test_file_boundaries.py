@@ -294,6 +294,37 @@ def test_browse_reads_folder_paths_kind_filter_and_continuation_on_the_wire(file
     assert [file["name"] for file in browse(q="100%_")["files"]] == ["100%_done.txt"]
 
 
+def test_browse_wire_forwards_include_and_explicit_sort_direction(file_http, monkeypatch):
+    queries = []
+    browse = boundary._operations.browse
+
+    def record_query(reader, query):
+        queries.append(query)
+        return browse(reader, query)
+
+    monkeypatch.setattr(boundary._operations, "browse", record_query)
+    for parameters in ({"include": "files"}, {"recursive": "true", "sort": "size", "order": "asc"}):
+        response = file_http.client.get("/v1/files/browse", headers=file_http.machine,
+                                        params={"network": file_http.workspace, **parameters})
+        assert response.status_code == 200
+    files, sorted_files = queries
+    assert files.include == "files"
+    assert (sorted_files.sort, sorted_files.order) == ("size", "asc")
+
+
+def test_flat_listing_defaults_to_50_and_browse_accepts_500(file_http):
+    for i in range(60):
+        add_file(file_http, str(i), f"bulk/file-{i:03d}.txt", "text/plain", b"0123456789")
+    params = {"network": file_http.workspace}
+    flat = file_http.client.get("/v1/files", headers=file_http.machine, params=params)
+    browsed = file_http.client.get("/v1/files/browse", headers=file_http.machine,
+                                   params={**params, "path": "bulk", "limit": 500})
+
+    assert len(flat.json()["data"]["files"]) == 50
+    assert browsed.status_code == 200
+    assert browsed.json()["data"]["limit"] == 500
+
+
 def test_list_pages_project_the_selected_reader_and_status(readable_file_layout):
     world = readable_file_layout
     url = "/v1/files"
@@ -605,6 +636,26 @@ def test_batch_upload_maps_the_multipart_fields_and_the_result(file_http):
     assert (partial["path"], partial["uploaded_count"], partial["skipped_count"]) == ("docs", 1, 1)
     assert partial["skipped"] == [{"filename": ".keep", "reason": "invalid_name"}]
     assert [record["name"] for record in partial["files"]] == ["real.txt"]
+
+
+def test_batch_upload_without_a_path_returns_a_root_filename(file_http):
+    response = file_http.client.post("/v1/files/upload", headers=file_http.machine,
+                                     data={"network": file_http.workspace},
+                                     files=[("files", ("top.txt", b"x", "text/plain"))])
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["files"][0]["filename"] == "top.txt"
+
+
+def test_batch_upload_error_mode_reports_the_collision_and_accepts_the_other_file(file_http):
+    add_file(file_http, "existing", "docs/r.txt", "text/plain", b"v1")
+    response = file_http.client.post("/v1/files/upload", headers=file_http.machine,
+                                     data={"network": file_http.workspace, "path": "docs", "on_conflict": "error"},
+                                     files=[("files", ("r.txt", b"v2", "text/plain")),
+                                            ("files", ("new.txt", b"x", "text/plain"))])
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["skipped"] == [{"filename": "r.txt", "reason": "exists"}]
+    assert [f["name"] for f in data["files"]] == ["new.txt"]
 
 
 def test_batch_upload_refuses_invalid_form_fields_and_missing_credentials(file_http):

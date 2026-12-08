@@ -377,6 +377,42 @@ def test_recursive_browse_returns_every_descendant_and_relative_names(calls):
     assert {f.file.filename for f in docs.files} == {"docs/report.pdf", "docs/notes.md", "docs/deep/data.csv"}
 
 
+@pytest.mark.parametrize("include", ["files", "folders"])
+def test_browse_include_can_select_one_kind_of_entry(calls, include):
+    result = browse_tree(calls).browse(MACHINE, BrowseQuery(include=include))
+
+    assert bool(result.files) == (include == "files")
+    assert bool(result.folders) == (include == "folders")
+    if include == "folders":
+        assert result.total == 0
+
+
+@pytest.mark.parametrize("text, kind, names, folders, counts", [
+    ("REPORT", None, ["docs/report.pdf"], [], None),
+    ("deep", None, ["docs/deep/data.csv"], ["docs/deep"], None),
+    ("docs", "documents", ["docs/notes.md", "docs/report.pdf"], None, {"documents": 2, "sheets": 1}),
+])
+def test_browse_searches_file_paths_and_folder_names(calls, text, kind, names, folders, counts):
+    files = browse_tree(calls)
+    found = files.browse(MACHINE, BrowseQuery(recursive=True, q=text, type_group=kind))
+
+    assert found.total == len(names)
+    assert sorted(f.relative for f in found.files) == names
+    if folders is not None:
+        assert [f.path for f in found.folders] == folders
+    if counts is not None:
+        assert found.type_counts == counts
+
+
+def test_browse_counts_all_files_in_a_folder_beyond_the_flat_page(calls):
+    files = browse_tree(calls, [(f"bulk/file-{i:03d}.txt", "text/plain", 10) for i in range(60)])
+
+    selected = files.browse(MACHINE, BrowseQuery(path="bulk", limit=500))
+    assert selected.total == len(selected.files) == 60
+    (folder,) = files.browse(MACHINE, BrowseQuery()).folders
+    assert (folder.file_count, folder.total_count) == (60, 60)
+
+
 def test_browse_type_counts_apply_path_and_depth_before_the_type_filter(calls):
     files = browse_tree(calls)
     counts = {"documents": 3, "sheets": 1, "images": 1, "video": 1}

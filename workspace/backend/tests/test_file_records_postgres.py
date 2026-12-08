@@ -2,6 +2,7 @@
 
 import pytest
 
+from app.business.files import MachineReader
 from app.infrastructure.postgres.conversations import open_read_scope
 from app.infrastructure.postgres.files import PostgresFileRecords
 from app.models import FileRecord, Workspace
@@ -37,3 +38,17 @@ def test_by_id_does_not_resolve_an_unknown_move_target(db, move_records):
     """Files.by_id reports a missing ID when other files exist."""
     with open_read_scope(db, move_records):
         assert PostgresFileRecords().by_id("no-such-id") is None
+
+
+def test_under_does_not_apply_the_flat_list_page_size(db):
+    """Files.under retrieves all 60 original folder rows for browse to count."""
+    workspace = Workspace(name="Files browse")
+    db.add(workspace)
+    db.flush()
+    db.add_all(FileRecord(id=f"file-{i:03d}", workspace_id=workspace.id, filename=f"bulk/file-{i:03d}.txt",
+                          size=10, content_type="text/plain", storage_key=f"obj-{i}", uploaded_by="human:user")
+               for i in range(60))
+    db.commit()
+
+    with open_read_scope(db, workspace.id):
+        assert len(PostgresFileRecords().under(MachineReader(), "bulk")) == 60
