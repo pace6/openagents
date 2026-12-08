@@ -115,15 +115,16 @@ def test_due_candidate_uses_the_interval_when_the_stored_row_also_has_a_daily_mi
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("age,answered,healthy,fires", [
-    (10, True, False, False), (29, False, False, False), (29, True, False, False), (30, True, False, True),
-    (31, True, False, True), (10, True, True, True),
+@pytest.mark.parametrize("age,answered,healthy,error_type,fires", [
+    (10, True, False, "chat", False), (29, False, False, "error", False),
+    (29, True, False, "error", False), (30, True, False, "error", True),
+    (31, True, False, "chat", True), (10, True, True, "chat", True),
 ])
-async def test_queue_wide_busy_and_failure_windows_only_apply_after_the_claim(age, answered, healthy, fires):
+async def test_queue_wide_busy_and_failure_windows_only_apply_after_the_claim(age, answered, healthy, error_type, fires):
     work, messages = MemoryWork(), MemoryMessages()
     last = MILLISECONDS - age * MINUTE
     prior = last - 10 * MINUTE
-    failed = RoutineReply("error", "", "quota exhausted")
+    failed = RoutineReply(error_type, "error" if error_type == "chat" else "", "quota exhausted")
     latest_reply = RoutineReply("chat", "completed", "Ready") if healthy else failed
     history = QueueHistory((last, prior), (TimedReply(prior + 1, failed), TimedReply(last + 1, latest_reply)))
     queue = MemoryQueue(work, NOW, last_fire=last, answered=answered, history=history)
@@ -157,11 +158,12 @@ def test_backoff_doubles_only_after_two_failures_and_caps():
 def test_backoff_counts_consecutive_failures_only(outcomes, expected):
     fires = tuple(100 + 10 * i for i in range(len(outcomes)))
     failed = RoutineReply("chat", "error", "Provider refused")
-    ok = RoutineReply("chat", "", "Ready")
+    completed = RoutineReply("chat", "completed", "Ready")
+    plain = RoutineReply("chat", "", "Ready")
     replies = []
     for fired, outcome in zip(fires, outcomes):
         if outcome in ("failed", "failed-and-ok"):
             replies.append(TimedReply(fired + 1, failed))
         if outcome in ("ok", "failed-and-ok"):
-            replies.append(TimedReply(fired + 2, ok))
+            replies.append(TimedReply(fired + 2, completed if outcome == "ok" else plain))
     assert consecutive_failed_runs(QueueHistory(fires[::-1], tuple(replies))) == (expected, fires[-1])

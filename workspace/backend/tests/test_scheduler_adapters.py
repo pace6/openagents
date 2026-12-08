@@ -10,14 +10,16 @@ from sqlalchemy.orm import Session
 from app.business.routine_schedule import IntervalSchedule
 from app.business.routines import Routine, RoutineReply, SourceRoom, TimedReply
 from app.business.scheduling import Timer, TimerCancellation
-from app.business.watches import AgentUse, WatchEnrollment, WatchSubject
+from app.business.watches import AgentUse, SubjectTask, WatchEnrollment, WatchSubject
 from app.infrastructure.postgres.conversations import open_read_scope
 from app.infrastructure.postgres.routines import PostgresRoutineAccess, PostgresRoutines, open_routine_scope
 from app.infrastructure.postgres.timers import PostgresTimers
-from app.infrastructure.postgres.watches import PostgresRelaySource, PostgresWatchAccess, PostgresWatches, open_watch_scope
+from app.infrastructure.postgres.watches import (
+    PostgresRelaySource, PostgresWatchAccess, PostgresWatchSubjects, PostgresWatches, open_watch_scope,
+)
 from app.infrastructure.routine_context import RoutineContextPreparation
 from app.models import (
-    AgentWatch, Channel, ChannelHumanMember, CloudAgentConfig, EventRecord, RoutineRecord, TimerRecord,
+    AgentWatch, Channel, ChannelHumanMember, CloudAgentConfig, EventRecord, KanbanTask, RoutineRecord, TimerRecord,
     Workspace, WorkspaceMember,
 )
 from app.services.access_model import Principal, create_grant
@@ -134,7 +136,8 @@ def test_routine_due_includes_exact_aware_cutoff_across_workspaces(db, networks)
     ])
     db.commit()
     with open_routine_scope(db, here):
-        assert {row.id for row in PostgresRoutines().due(NOW)} == {"due", "also-due"}
+        non_utc = NOW.astimezone(timezone(timedelta(hours=8)))
+        assert {row.id for row in PostgresRoutines().due(non_utc)} == {"due", "also-due"}
 
 
 def test_routine_source_room_does_not_use_foreign_room_with_same_name(db, networks):
@@ -208,6 +211,9 @@ def test_routine_runs_filters_fire_identity_and_uses_the_fired_agent_until_the_n
         assert (first.id, first.next_fire, first.channel_name) == ("first", 300, QUEUE)
         assert first.replies == [RoutineReply("chat", "", "First result")]
         assert store.runs(routine, 1) == [latest]
+        other_run, = store.runs(Routine("other", here, "Other", "Task", None, IntervalSchedule(60), "agent-alpha", QUEUE, NOW), 50)
+        assert other_run.id == "other-routine"
+        assert other_run.replies == [RoutineReply("chat", "", "Other result")]
 
 
 def test_routine_recent_runs_keeps_only_the_eight_newest_queue_fires_and_replies(db, networks):
@@ -351,6 +357,37 @@ def test_watch_agent_use_reads_the_sharing_grant_in_its_workspace(db, networks):
         db.commit()
         assert access.agent(here, "private-agent") == AgentUse(True, True)
         assert access.agent(here, "missing") == AgentUse(False)
+
+
+def test_watch_task_reads_only_the_subject_card_in_its_workspace(db, networks):
+    """WatchSubjects.task returns the card title and column for the watched task room."""
+    primary, other = networks
+    db.add_all([
+        KanbanTask(workspace_id=workspace, channel_name=room, title=title, status=status,
+                   assignee="agent-alpha", created_by="human:raphael")
+        for workspace, room, title, status in [
+            (primary, "task:abc", "Ship it", "need_input"),
+            (primary, "task:other", "Same Workspace", "done"),
+            (other, "task:abc", "Same room name", "done"),
+        ]
+    ])
+    db.commit()
+    with open_watch_scope(db):
+        assert PostgresWatchSubjects().task(primary, "task:abc") == SubjectTask("Ship it", "need_input")
+
+
+def test_timer_add_persists_an_unverified_source_and_nonexistent_room(db, networks):
+    """Timers.add stores the caller's unverified source and room exactly as given."""
+    here, _ = networks
+    timer = Timer("timer", here, "nonexistent", None, "unverified", "Task", 86_400, FUTURE)
+    with open_read_scope(db, here):
+        PostgresTimers().add(timer)
+        db.commit()
+    with Session(db.get_bind()) as reader:
+        row = reader.get(TimerRecord, timer.id)
+        assert (row.workspace_id, row.channel_name, row.created_by, row.status, row.delay_seconds) == (
+            here, "nonexistent", "unverified", "active", 86_400,
+        )
 
 
 def test_timer_list_reads_active_due_and_future_rows_in_order(db, networks):

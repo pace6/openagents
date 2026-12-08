@@ -3,9 +3,11 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from app.business import watches as rules
+
 from app.business.watches import (
     AgentUse, MonitorRequest, OriginReaders, RoomRead, SubjectTask, WakeRefused,
-    WatchCaller, WatchEnrollment, WatchItem, WatchOperations, WatchRecord, WatchRejected, WatchSubject,
+    WatchCaller, WatchEnrollment, WatchItem, WatchOperations, WatchRecord, expire_watch_batch, WatchRejected, WatchSubject,
 )
 from tests.fakes.watches import MemoryWatchPorts
 
@@ -40,6 +42,7 @@ def add(ports, identifier, *, watcher="watcher", origin="origin", kind="thread",
     (WatchCaller(None), {"source": "bad"}, 404, "Network not found"),
     (WatchCaller("ws"), {"source": "bad"}, 401, "Invalid credentials"),
     (WatchCaller("ws", True), {"source": "bad", "channel": ""}, 400, "source must be an agent address"),
+    (WatchCaller("ws", True), {"source": "bad", "channel": "missing"}, 400, "source must be an agent address"),
     (WatchCaller("ws", True), {"channel": ""}, 400, "channel (origin thread) is required"),
     (WatchCaller("ws", True), {"channel": "missing", "subject": "missing"}, 403, "No access to the thread the watch reports to"),
     (WatchCaller("ws", True), {"subject": "origin"}, 400, "You already see your own thread"),
@@ -57,20 +60,49 @@ def test_monitor_refuses_in_order_without_writing(watch, caller, fields, status,
 
 def test_monitor_clamps_rearms_overdue_and_checks_active_cap(watch):
     operations, ports = watch
-    old = add(ports, "overdue", fires=1, note="keep me", overdue=True)
-    for n in range(19):
-        add(ports, str(n), origin=f"room-{n}")
     caller = WatchCaller("ws", True, True)
     started = datetime.now(timezone.utc)
-    result, refreshed = operations.monitor(caller, monitor_request(note=" ", minutes=-1, max_fires=500))
+    first, refreshed = operations.monitor(caller, monitor_request(minutes=0, max_fires=99, note="  Remember this  "))
     finished = datetime.now(timezone.utc)
-    assert refreshed and result == ports.persisted[old.id]
-    assert result.fires == 0 and result.last_fired_at == old.last_fired_at and result.created_at == old.created_at
-    assert result.enrollment.note == "keep me" and result.enrollment.max_fires == 50
-    assert started + timedelta(minutes=1) <= result.enrollment.expires_at <= finished + timedelta(minutes=1)
-    with pytest.raises(WatchRejected, match="Too many active watches"):
-        operations.monitor(caller, monitor_request(channel="unknown-origin"))
-    assert ports.steps == ["begin", "save", "commit"]
+    assert not refreshed and first.enrollment.max_fires == 50
+    assert started + timedelta(minutes=1) <= first.enrollment.expires_at <= finished + timedelta(minutes=1)
+    last_fire = started - timedelta(minutes=3)
+    overdue = replace(first, enrollment=replace(first.enrollment, expires_at=started - timedelta(seconds=1)),
+                      fires=3, last_fired_at=last_fire)
+    ports.rows[first.id] = ports.persisted[first.id] = overdue
+    assert [row.id for row in operations.list_watches(caller, None, None)] == [first.id]
+    for n in range(19):
+        add(ports, str(n), origin=f"room-{n}")
+    with pytest.raises(WatchRejected, match=r"Too many active watches \(20\); stop one first") as refusal:
+        operations.monitor(caller, monitor_request(channel="over-limit"))
+    assert refusal.value.status == 400
+    started = datetime.now(timezone.utc)
+    result, refreshed = operations.monitor(caller, monitor_request(note=" ", minutes=1700, max_fires=0))
+    finished = datetime.now(timezone.utc)
+    assert refreshed and result == ports.persisted[first.id]
+    assert result.id == first.id and result.status == "active"
+    assert result.fires == 0 and result.last_fired_at == last_fire and result.created_at == first.created_at
+    assert result.enrollment.note == "Remember this" and result.enrollment.max_fires == 1
+    assert started + timedelta(days=1) <= result.enrollment.expires_at <= finished + timedelta(days=1)
+    assert ports.steps == ["begin", "save", "commit"] * 2
+
+    started = datetime.now(timezone.utc)
+    again, refreshed = operations.monitor(caller, monitor_request(note=" ", minutes=-1, max_fires=500))
+    assert refreshed and again.id == first.id
+    assert again.enrollment.note == "Remember this" and again.enrollment.max_fires == 50
+    assert started + timedelta(minutes=1) <= again.enrollment.expires_at <= datetime.now(timezone.utc) + timedelta(minutes=1)
+
+
+def test_single_active_watch_cap_blocks_a_different_subject_kind(watch, monkeypatch):
+    operations, ports = watch
+    monkeypatch.setattr(rules, "MAX_ACTIVE_PER_WATCHER", 1)
+    caller = WatchCaller("ws", True, True)
+    row, refreshed = operations.monitor(caller, monitor_request())
+    assert not refreshed
+    with pytest.raises(WatchRejected, match=r"Too many active watches \(1\)") as refusal:
+        operations.monitor(caller, monitor_request(subject_kind="agent", subject="agent-alpha"))
+    assert refusal.value.status == 400
+    assert ports.persisted == {row.id: row}
 
 
 def test_monitor_normalizes_new_watch_and_clamps_both_ends(watch):
@@ -166,13 +198,15 @@ def test_wake_groups_matches_and_records_each_fire_before_delivery(watch):
 
 @pytest.mark.parametrize("changes", [
     {"source": "human:a"}, {"target": "human:a"}, {"message_type": "thinking"}, {"message_type": "status"},
-    {"content": ""}, {"watch_update": True}, {"type": "other"},
+    {"content": ""}, {"watch_update": True}, {"type": "other"}, {"type": "network.channel.join"},
 ])
 def test_nonreply_candidates_never_stage_or_commit_a_wake(watch, changes):
     operations, ports = watch
-    add(ports, "watch")
+    thread = add(ports, "thread")
+    agent = add(ports, "agent", kind="agent", subject="agent-alpha")
     operations.wake_watchers("ws", reply(**changes))
-    assert ports.steps == []
+    assert ports.steps == [] and ports.messages == []
+    assert ports.persisted == {thread.id: thread, agent.id: agent}
 
 
 @pytest.mark.parametrize("guard", ["watcher", "origin", "expired", "guest"])
@@ -189,21 +223,28 @@ def test_wake_ignores_self_origin_overdue_and_guest_matches(watch, guard):
     assert not ports.messages and ports.persisted[row.id] == row
 
 
-def test_agent_watch_fires_in_another_thread_and_stops_at_the_fire_cap(watch):
+@pytest.mark.parametrize(("kind", "target", "content", "status", "expected"), [
+    ("agent", "other", "done elsewhere", "", "reply"),
+    ("thread", "work", "boom", "error", "error"),
+])
+def test_matching_watch_in_another_thread_and_thread_watch_at_fire_cap(watch, kind, target, content, status, expected):
     operations, ports = watch
-    row = add(ports, "agent", kind="agent", subject="agent-alpha")
-    ports.titles["other"] = "Sales report"
+    subject = "agent-alpha" if kind == "agent" else "work"
+    row = add(ports, "watch", kind=kind, subject=subject)
+    ports.titles[target] = "Sales report"
     ports.audience["origin"] = OriginReaders(frozenset({"owner@example.test"}), "owner@example.test", True)
-    operations.wake_watchers("ws", reply(target="channel/other", content="Report is ready.", status_kind="error"))
-    operations.wake_watchers("ws", reply(target="channel/other", id="second"))
-    operations.wake_watchers("ws", reply(target="channel/other", id="third"))
+    source = f"channel/{target}"
+    operations.wake_watchers("ws", reply(target=source, content=content, status_kind=status))
+    operations.wake_watchers("ws", reply(target=source, id="second"))
+    operations.wake_watchers("ws", reply(target=source, id="third"))
     first, second = ports.messages
-    assert [wake.watch["kind"] for wake in (first, second)] == ["error", "reply"]
-    assert first.watch["subject_thread"] == "other" and first.depth == 1
+    assert [wake.watch["kind"] for wake in (first, second)] == [expected, "reply"]
+    assert first.watch["subject_thread"] == target and first.depth == 1
     assert first.content.startswith("👀 Watch update")
-    assert all(piece in first.content for piece in ("agent-alpha", "Sales report", "Report is ready."))
+    assert all(piece in first.content for piece in ("agent-alpha", "Sales report", content))
     assert ports.persisted[row.id].fires == 2 and ports.persisted[row.id].status == "exhausted"
     assert ports.persisted[row.id].last_fired_at is not None
+    assert ports.steps.count("await hosted") == 2
 
 
 @pytest.mark.parametrize(("message_type", "metadata", "content", "kind"), [
@@ -246,13 +287,14 @@ def test_watch_formats_the_bounded_excerpt_and_grouped_notes_in_match_order(watc
 
 def test_watch_describes_a_task_waiting_for_input(watch):
     operations, ports = watch
-    add(ports, "watch", subject="task:abc")
+    row = add(ports, "watch", subject="task:abc")
     ports.rooms["task:abc"] = RoomRead(True, True)
     ports.tasks["task:abc"] = SubjectTask("Ship it", "need_input")
     operations.wake_watchers("ws", reply(target="channel/task:abc", content="Which region?"))
     wake, = ports.messages
     assert wake.watch["kind"] == 'reply; task "Ship it" is now in need input'
-    assert "Which region?" in wake.content
+    assert "Ship it" in wake.content and "Which region?" in wake.content
+    assert wake.watch["ids"] == [row.id]
 
 
 def test_only_readable_private_audiences_get_the_excerpt(watch):
@@ -338,8 +380,8 @@ async def test_expiry_selects_due_watches_and_only_the_silent_one_wakes(watch):
     now = datetime.now(timezone.utc)
     assert operations.expired_watches(now, 1) == ["quiet"]
     assert ports.steps == []
-    for watch_id in operations.expired_watches(now, 50):
-        await operations.expire_watch(watch_id)
+    assert await expire_watch_batch(operations, now, 1) == 1
+    assert await expire_watch_batch(operations, now, 1) == 1
     assert {key: row.status for key, row in ports.persisted.items()} == {
         "quiet": "expired", "silent": "expired", "later": "active",
     }
@@ -348,4 +390,4 @@ async def test_expiry_selects_due_watches_and_only_the_silent_one_wakes(watch):
     assert wake.content.startswith("⌛ Watch expired")
     assert "remember" in wake.content
     assert ports.steps == ["expired", "commit", "expired", "stage", "commit", "publish", "schedule hosted", "commit"]
-    assert operations.expired_watches(now, 50) == []
+    assert await expire_watch_batch(operations, now, 50) == 0
