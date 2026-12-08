@@ -69,6 +69,51 @@ def newly_committed_room_posts(session, workspace, earlier_ids):
     )).all()
 
 
+@pytest.mark.smoke
+def test_existing_work_continues_latest_or_referenced_room_without_joining_a_quoted_agent(
+    client, db, workspace, sign_in, monkeypatch,
+):
+    member = sign_in(workspace, "reviewer")
+    alpha = db.get(WorkspaceMember, (workspace["id"], "agent-alpha"))
+    alpha.owner_email = "reviewer@issue.test"
+    db.add(WorkspaceMember(workspace_id=workspace["id"], agent_name="agent-beta",
+                           owner_email="reviewer@issue.test", status="online"))
+    db.commit()
+    iid = create(client, workspace, member)["id"]
+    saved(client.post(url(workspace, f"/{iid}/participants"), headers=member, json={
+        "participants": [{"kind": "agent", "id": name} for name in ("agent-alpha", "agent-beta")],
+    }))
+    rooms = [
+        Channel(workspace_id=workspace["id"], name=name, status="active", visibility="public", last_event_at=stamp)
+        for name, stamp in (("issue-work-old", 100), ("issue-work-recent", 10**13))
+    ]
+    db.add_all(rooms)
+    db.flush()
+    for room in rooms:
+        db.add(IssueThread(issue_id=iid, channel_id=room.id))
+        db.add(ChannelMember(channel_id=room.id, agent_name="agent-alpha"))
+    db.add(EventRecord(id="older-answer", network_id=workspace["id"], type="workspace.message.posted",
+                       source="openagents:agent-alpha", target="channel/issue-work-old", timestamp=100,
+                       payload={"content": "Earlier work", "message_type": "chat"}))
+    db.commit()
+    before = set(db.scalars(select(Channel.id).where(Channel.workspace_id == workspace["id"])))
+    wake = AsyncMock()
+    monkeypatch.setattr(cloud_agent, "invoke_cloud_agents", wake)
+    for ref, expected in (({}, "issue-work-recent"), ({"reply_to_event_id": "older-answer"}, "issue-work-old")):
+        _, earlier = saved_comment_and_post_ids(db, workspace, iid)
+        result = saved(comment(client, workspace, iid, member, QUOTED_MENTION_AND_CODE, **ref))
+        assert result["channel_name"] == expected
+        with Session(db.get_bind()) as reader:
+            (post,) = newly_committed_room_posts(reader, workspace, earlier)
+            assert (post.target, post.payload["content"], post.metadata_["target_agents"]) == (
+                f"channel/{expected}", QUOTED_MENTION_AND_CODE, ["agent-alpha"],
+            )
+            room_ids = select(IssueThread.channel_id).where(IssueThread.issue_id == iid)
+            assert list(reader.scalars(select(ChannelMember.agent_name)
+                                       .where(ChannelMember.channel_id.in_(room_ids)))) == ["agent-alpha"] * 2
+            assert set(reader.scalars(select(Channel.id).where(Channel.workspace_id == workspace["id"]))) == before
+
+
 @pytest.mark.parametrize("explicit_reply", [True, False], ids=["reply", "continuation"])
 @pytest.mark.parametrize(("content", "targets"), [
     pytest.param("Please ask @agent-alpha+ops\n\n> See`x`@agent-beta", ["__no_response__"], id="suffix-and-quote"),

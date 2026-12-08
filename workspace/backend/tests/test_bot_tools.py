@@ -231,6 +231,32 @@ def test_a_connector_agent_opens_one_with_its_token(client, workspace, db):
 
 # -- Comments and the description (Pixel Team #47) ---------------------------
 
+@pytest.mark.smoke
+def test_a_run_comments_on_an_issue_and_its_people_are_told(client, workspace, db):
+    """The signed bot comment persists one row with its configured display name and commits its notice."""
+    from app.database import SessionLocal
+    from app.models import IssueComment, NotificationRecord
+
+    cfg = _team(db, workspace)
+    ref = bot_issues.run_reference(cfg, "channel/general", f"human:{ASKER}")
+    _post(client, {"reference": ref, "tool": "workspace_create_issue", "args": {"title": "ยอดตก", "assignee": "asker"}})
+    text = "ตรวจแล้ว ยอดตกเพราะ Shopee ปิดร้าน @nok"
+    got = _post(client, {"reference": ref, "tool": "workspace_comment_issue",
+                         "args": {"number": "#1", "text": text}})
+    assert got["ok"] is True and "#1" in got["text"]
+    with SessionLocal() as reader:
+        issue = reader.execute(select(Issue).where(Issue.workspace_id == workspace["id"])).scalar_one()
+        (comment,) = reader.execute(select(IssueComment).where(IssueComment.issue_id == issue.id,
+                                                           IssueComment.kind == "comment")).scalars()
+        assert (comment.author, comment.author_name, comment.content) == ("openagents:nok", "นก", text)
+        told = reader.execute(select(NotificationRecord).where(NotificationRecord.recipient_email == ASKER,
+                                                           NotificationRecord.kind == "issue")).scalar_one()
+        assert told.title == "นก commented on ยอดตก"
+        # A bot's @nok hands no one work: no thread is started for it.
+        assert reader.execute(select(Channel).where(Channel.workspace_id == workspace["id"],
+                                                Channel.name.startswith("issue-work-"))).first() is None
+
+
 def test_a_run_rewrites_a_description_and_reads_the_issue_back(client, workspace, db):
     cfg = _team(db, workspace)
     ref = bot_issues.run_reference(cfg, "channel/general", f"human:{ASKER}")
