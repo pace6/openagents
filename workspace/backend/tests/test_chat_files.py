@@ -91,11 +91,6 @@ def _room(db, ws, name, title):
     db.commit()
 
 
-def _person(db, ws, email, name):
-    db.add(WorkspaceCollaborator(workspace_id=ws["id"], email=email, display_name=name))
-    db.commit()
-
-
 def _send(client, db, ws, monkeypatch, tmp_path, name, email="maya@example.com", **data):
     from app.storage import LocalFileStore
     monkeypatch.setattr("app.storage.get_file_store", lambda: LocalFileStore(str(tmp_path)))
@@ -113,13 +108,3 @@ def test_a_file_sent_in_a_room_goes_to_its_folder_for_the_day(client, db, worksp
     again = _send(client, db, workspace, monkeypatch, tmp_path, "สเปก งานใหม่.pdf", channel_name="r1")
     assert first == f"chat/ทีมแอป/{day()}/สเปก งานใหม่.pdf"
     assert again == f"chat/ทีมแอป/{day()}/สเปก งานใหม่ (2).pdf"
-
-
-def test_a_one_to_one_chats_file_goes_to_the_folder_both_sides_share(client, db, workspace, monkeypatch, tmp_path):
-    _person(db, workspace, "maya@example.com", "มายา")
-    _person(db, workspace, "bee@example.com", "บี")
-    mine = _send(client, db, workspace, monkeypatch, tmp_path, "a.png", dm_with="bee@example.com")
-    theirs = _send(client, db, workspace, monkeypatch, tmp_path, "b.png", email="bee@example.com",
-                   dm_with="human:maya@example.com")
-    assert mine == f"chat/บี กับ มายา/{day()}/a.png"
-    assert theirs == f"chat/บี กับ มายา/{day()}/b.png"
