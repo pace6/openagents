@@ -10,12 +10,12 @@ from app.boundary.approvals import call_approval_tool
 from app.boundary.bot_change_tools import call_file_tool, call_knowledge_tool
 from app.boundary.bot_resource_access import attachments_for_post
 from app.boundary.conversations import conversation_reads, file_context_for, knowledge_context_for
-from app.business.conversations import HistoryAnchor
+from app.business.conversations import HistoryAnchor, UnknownHistoryCursor
 from app.models import CloudAgentConfig, WorkspaceMember
 from app.services import bot_approvals, bot_context, bot_files, bot_issues, bot_knowledge, bot_post, bot_rooms
 from app.services import dots_agent as dots
 from app.services import grokbot_agent as grok
-from app.services.bot_paging import InvalidCursor, Page
+from app.services.bot_paging import CURSOR_ITEM_CHANGED, InvalidCursor, Page
 from app.services.event_store import EventStore, ReceiptId, Service
 
 _PROTOCOL_VERSION = "2025-06-18"
@@ -75,8 +75,13 @@ def _read_thread(db, cfg, fields, args):
     trigger = store.get_events(ReceiptId(fields["e"])).get(fields["e"]) if fields.get("e") else None
     reaction = fields.get("r") if isinstance(fields.get("r"), str) else ""
     addressed = HistoryAnchor(trigger.timestamp, trigger.id) if trigger is not None and not reaction else None
-    with conversation_reads(db, cfg.workspace_id) as reads:
-        history = reads.plan_thread_history(target, source, page.snapshot, addressed, until_id)
+    try:
+        with conversation_reads(db, cfg.workspace_id) as reads:
+            history = reads.plan_thread_history(
+                target, source, page.snapshot, addressed, until_id, continuing=args.get("cursor") is not None,
+            )
+    except UnknownHistoryCursor:
+        raise InvalidCursor(CURSOR_ITEM_CHANGED) from None
     files = file_context_for(db, cfg, fields) if trigger is not None and not reaction else ""
     room = None
     if trigger is not None:

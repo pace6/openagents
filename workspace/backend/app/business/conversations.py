@@ -199,7 +199,8 @@ class ConversationReadPort(Protocol):
     def read_dm(self, request: Poll | DirectHistory) -> Page: ...
 
     def plan_thread_history(self, target: str, source: str | None, snapshot: int,
-                            addressed: HistoryAnchor | None, until_id: str | None) -> ThreadHistory: ...
+                            addressed: HistoryAnchor | None, until_id: str | None, *,
+                            continuing: bool = False) -> ThreadHistory: ...
 
     def complete_assistant_read(self, room: str, agent: str, note: str) -> bool: ...
 
@@ -268,7 +269,8 @@ class ConversationReads:
         return self._run(self.messages.page, request, self._history_selection(request.window))
 
     def plan_thread_history(self, target: str, source: str | None, snapshot: int,
-                            addressed: HistoryAnchor | None, until_id: str | None) -> ThreadHistory:
+                            addressed: HistoryAnchor | None, until_id: str | None, *,
+                            continuing: bool = False) -> ThreadHistory:
         window = SnapshotHistory(snapshot, 0, 0, addressed.id if addressed is not None else None)
         request = None
         if target.startswith("channel/"):
@@ -284,7 +286,10 @@ class ConversationReads:
                 anchor = self._run(self.messages.history_anchor, request, until_id, self._history_selection(window))
                 if anchor is not None and anchor.timestamp < snapshot:
                     after = anchor
-        return ThreadHistory(request, after, missing_until_id=until_id is not None and after is None)
+        missing_until_id = until_id is not None and after is None
+        if continuing and missing_until_id:
+            raise UnknownHistoryCursor("The thread history cutoff is no longer visible.")
+        return ThreadHistory(request, after, missing_until_id)
 
     def complete_assistant_read(self, room: str, agent: str, note: str) -> bool:
         return self._run(self.notes.complete_read, room, agent, note)

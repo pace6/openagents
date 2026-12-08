@@ -9,6 +9,9 @@ from dataclasses import dataclass
 from app.config import config
 
 
+CURSOR_ITEM_CHANGED = "This item has changed. Start the read again without a cursor."
+
+
 class InvalidCursor(ValueError):
     pass
 
@@ -74,7 +77,7 @@ class Page:
         for index, item in enumerate(items, self.offset):
             position = self.position if index == self.offset else 0
             if position and not isinstance(item, (Document, Group)):
-                raise InvalidCursor("This item has changed. Start the read again without a cursor.")
+                raise InvalidCursor(CURSOR_ITEM_CHANGED)
             body = (item.text[position:] if isinstance(item, Document) else
                     "\n".join((item.heading, *item.records[position:])) if isinstance(item, Group) else item)
             next_footer = self._footer(index, position, remaining)

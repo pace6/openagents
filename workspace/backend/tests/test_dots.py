@@ -22,6 +22,7 @@ from app.services import cloud_agent
 from app.services import dots_agent as dots
 from app.services import grokbot_agent as grok
 from app.services.hermes_agent import AgentRunError
+from tests.characterization_helpers import sign_in  # noqa: F401
 
 CALLBACK = "https://chatgpt.com/backend-api/mcp-events/callback_123"
 SECRET = "whsec_" + base64.b64encode(b"k" * 32).decode()
@@ -330,8 +331,8 @@ def test_signed_dot_thread_read_translates_the_dm_port_page(client, workspace, c
     operations, open_scope = conversations._binding
 
     class ReadPort:
-        def plan_thread_history(self, *args):
-            return operations.plan_thread_history(*args)
+        def plan_thread_history(self, *args, **kwargs):
+            return operations.plan_thread_history(*args, **kwargs)
 
         def read_dm(self, request):
             calls.append(request)
@@ -809,7 +810,8 @@ def thread_read(request, client, workspace, chatgpt, db, monkeypatch):
         assert result["isError"] is False, result
         return result["content"][0]["text"]
 
-    return SimpleNamespace(call=call, read=read, add_message=add_message, trigger=trigger["id"], file_id=file_id,
+    return SimpleNamespace(call=call, read=read, add_message=add_message, target=target,
+                           trigger=trigger["id"], file_id=file_id,
                            wake_fields={"a": cfg.id, "e": trigger["id"]})
 
 
@@ -893,6 +895,48 @@ def test_read_thread_with_recalled_or_long_id_returns_full_page(thread_read, db)
     assert text.splitlines()[0] == notice
     assert len(text) <= config.BOT_READ_CHARS
     assert text == f"{notice}\n{full_page}"
+
+
+@pytest.mark.parametrize("thread_read", ["room"], indirect=True)
+def test_read_thread_refuses_a_cursor_after_the_anchor_is_recalled(sign_in, thread_read, client, workspace, db, monkeypatch):
+    sender = sign_in(workspace, "thread-reader")
+    anchor = db.get(EventRecord, "read-anchor")
+    anchor.source = "human:thread-reader@issue.test"
+    anchor.metadata_ = {"target_agents": ["__no_response__"]}
+    for index in range(5):
+        thread_read.add_message(f"read-page-{index}", 300 + index, "x" * 400)
+    db.commit()
+
+    with monkeypatch.context() as paging:
+        paging.setattr(config, "BOT_READ_CHARS", 1600)
+        first = thread_read.read(until_id="read-anchor")
+        cursor = re.search(r"^Cursor: (\S+)$", first, re.M)
+        assert cursor and "Already know this" not in first
+
+        recalled = client.post(f"/v1/events/read-anchor/recall?network={workspace['id']}", headers=sender)
+        assert recalled.status_code == 200, recalled.text
+        result = thread_read.call(until_id="read-anchor", cursor=cursor.group(1))
+        assert result["isError"] is True
+        assert result["content"][0]["text"] == "This item has changed. Start the read again without a cursor."
+
+    full_page = thread_read.read()
+    assert "Already know this" in full_page and "read-anchor" not in full_page
+    notice = "until_id is not a message in this thread; this is the full page."
+    assert thread_read.read(until_id="read-anchor") == f"{notice}\n{full_page}"
+
+
+def test_read_thread_with_an_id_from_another_thread_returns_full_page(thread_read, workspace, db):
+    if thread_read.target == CHANNEL:
+        _room(db, workspace, name="other-room")
+        thread_read.add_message("read-foreign", 200, "Elsewhere", recipient="channel/other-room")
+    else:
+        thread_read.add_message("read-foreign", 200, "Elsewhere", source="human:other@example.test")
+    db.commit()
+
+    full_page = thread_read.read()
+    assert "Already know this" in full_page and "read-foreign" not in full_page
+    notice = "until_id is not a message in this thread; this is the full page."
+    assert thread_read.read(until_id="read-foreign") == f"{notice}\n{full_page}"
 
 
 def test_dot_gets_a_bad_request_tool_error_for_nul_in_knowledge(client, workspace):

@@ -6,7 +6,7 @@ import pytest
 from app.boundary.conversations import conversation_reads
 from app.business.conversations import (
     AssistantHistory, AssistantTimeline, ConversationReads, DirectHistory, HistoryAnchor, HistorySelection,
-    LatestHistory, Message, Page, Poll, RoomHistory, SnapshotHistory,
+    LatestHistory, Message, Page, Poll, RoomHistory, SnapshotHistory, UnknownHistoryCursor,
 )
 from app.models import EventRecord
 from app.services.read_state import stored_markers
@@ -93,6 +93,9 @@ def test_thread_history_falls_back_when_no_anchor_is_visible_in_its_snapshot(unt
     plan = operations.plan_thread_history("channel/work", None, 300, None, until_id)
     assert plan.missing_until_id and plan.after is None
     assert plan.batch(0, 32) == full.batch(0, 32)
+
+    with pytest.raises(UnknownHistoryCursor):
+        operations.plan_thread_history("channel/work", None, 300, None, until_id, continuing=True)
 
 
 def test_thread_history_accepts_the_addressed_message_excluded_from_the_page():
