@@ -175,6 +175,26 @@ def test_issue_attachment_refusals_check_knowledge_then_file_readability_then_sh
     assert attachments.promoted == [] and issues.issues == {} and work.committed == 0
 
 
+def test_issue_insert_failure_rolls_back_the_staged_attachment_publication(ports, monkeypatch):
+    work, issues, _, _, attachments, *_ = ports
+    file = File("spec", "private")
+    attachments.records["spec"] = IssueFileFact(file, True, True)
+    attachments.shareable.add("spec")
+    monkeypatch.setattr(attachments, "make_public", lambda selected: work.stage((selected, "public")))
+
+    def refuse_insert(*_):
+        raise RuntimeError("refused issue insert")
+
+    monkeypatch.setattr(issues, "create", refuse_insert)
+    reader = IssueAttachmentReader("human", "mia@issue.test", "member")
+    author = IssueAuthor("human:mia@issue.test", "Mia")
+
+    with pytest.raises(RuntimeError, match="refused issue insert"):
+        IssueOperations(*ports).open_issue(author, IssueDraft("Spec review", file_ids=("spec",)), reader)
+
+    assert work.rollbacks == [[(file, "public")]] and work.commits == [] and issues.issues == {}
+
+
 @pytest.mark.parametrize("visible", ["public", "workspace", "team"])
 def test_issue_update_stages_private_file_sharing_and_leaves_visible_file_alone(ports, visible):
     work, issues, _, _, attachments, *_ = ports

@@ -65,7 +65,8 @@ def file_http(client, db, sign_in, monkeypatch):
     try:
         yield SimpleNamespace(client=client, workspace=workspace_id, machine=machine, signed=signed, viewer=viewer,
                               records=records.records, access=access, content=content.stored, events=events,
-                              placement=placement, rooms=rooms, tickets=tickets, opened_content=content, calls=log)
+                              placement=placement, rooms=rooms, tickets=tickets, opened_content=content, calls=log,
+                              work=work)
     finally:
         boundary.bind_files(*original)
         boundary.bind_file_publications(original_publications)
@@ -1065,6 +1066,32 @@ def test_private_project_is_missing_to_the_viewer_for_preview_and_update(file_ht
     assert result.status_code == 404
 
 
+def test_project_replacement_maps_denied_act_and_a_failed_database_write(file_http, sign_in, monkeypatch):
+    world = file_http
+    mia = world.signed | world.machine
+    ben = sign_in({"id": world.workspace}, "ben") | world.machine
+    response = world.client.post("/v1/web-projects", headers=mia, json=project_body(world.workspace, visibility="private"))
+    assert response.status_code == 200
+    made = response.json()["data"]
+    (file,) = world.records.values()
+    assert (file.owner, file.visibility, file.filename) == ("human:mia@issue.test", "private", "Dashboard.webproject.zip")
+    world.access.reads["ben@issue.test"] = {file.id}
+    world.access.acts["mia@issue.test"] = {file.id}
+    endpoint = f"/v1/web-projects/{made['id']}"
+    update = project_body(world.workspace, title="Next", expected_revision=made["revision"])
+
+    refused = world.client.put(endpoint, headers=ben, json=update)
+    assert (refused.status_code, refused.json()["detail"]) == (403, "You cannot update this project.")
+
+    def refuse_write():
+        raise RuntimeError("refused file update")
+
+    monkeypatch.setattr(world.client._transport, "raise_server_exceptions", False)
+    monkeypatch.setattr(world.work, "write", refuse_write)
+    assert world.client.put(endpoint, headers=mia, json=update).status_code == 500
+    assert [change.type for change in world.events] == ["workspace.file.uploaded"]
+
+
 @pytest.mark.parametrize("agent, channel, expected", [
     ("agent-alpha", "dm:human:test@example.com", "dm:human:test@example.com,openagents:agent-alpha"),
     ("agent-alpha", "dm:human:stranger@example.com", None),
@@ -1152,21 +1179,25 @@ def test_live_preview_create_maps_a_valid_url_and_an_invalid_scheme(file_http):
 
 def test_private_live_preview_read_and_update_hide_the_record_from_other_members(file_http, sign_in):
     world = file_http
-    other = sign_in({"id": world.workspace}, "olga")
+    other = sign_in({"id": world.workspace}, "ben") | world.machine
+    mia = world.signed | world.machine
     original = "https://ray-retired-actual-advocate.trycloudflare.com/signup-preview/index.html"
     request = {"network": world.workspace, "url": original, "title": "Signup preview", "visibility": "private"}
-    response = world.client.post("/v1/live-previews", headers=world.signed, json=request)
+    response = world.client.post("/v1/live-previews", headers=mia, json=request)
     assert response.status_code == 200, response.text
     preview = response.json()["data"]
+    stored = world.records[preview["id"]]
+    assert (stored.owner, stored.visibility) == ("human:mia@issue.test", "private")
     route = f"/v1/live-previews/{preview['id']}"
     world.access.acts["mia@issue.test"] = {preview["id"]}
     params = {"network": world.workspace}
-    read = world.client.get(route, headers=world.signed, params=params)
+    read = world.client.get(route, headers=mia, params=params)
     assert read.json()["data"] == {"id": preview["id"], "url": original, "title": "Signup preview", "can_update": True}
     denied_read = world.client.get(route, headers=other, params=params)
     assert denied_read.status_code == 404 and denied_read.json() == {"detail": "Live preview not available."}
     denied_update = world.client.put(route, headers=other, json={**params, "url": original})
     assert denied_update.status_code == 404 and denied_update.json() == denied_read.json()
+    assert [change.type for change in world.events] == ["workspace.file.uploaded"]
     moved = "https://other-name.trycloudflare.com/"
     updated = world.client.put(route, headers=world.signed, json={**params, "url": moved})
     assert updated.status_code == 200, updated.text
