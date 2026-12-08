@@ -818,26 +818,31 @@ def thread_read(request, client, workspace, chatgpt, db, monkeypatch):
 
 def test_read_thread_without_until_id_keeps_full_page(thread_read):
     text = thread_read.read()
-    assert re.findall(r"\(id ([^)]+)\)", text) == ["read-older", "read-anchor", "read-newer", thread_read.trigger]
+    assert re.findall(r"\(id ([^)]+)\)", text) == [thread_read.trigger, "read-older", "read-anchor", "read-newer"]
     assert "## Release checklist (@knowledge:release-checklist, named in the message)\nConfirm the staging receipt." in text
-    assert f"file_id: {thread_read.file_id}" in text
+    assert (text.index("The message addressed to you:")
+            < text.index(f"file_id: {thread_read.file_id}") < text.index("Already know this"))
 
 
 def test_read_thread_with_until_id_starts_with_addressed_message_and_files(thread_read):
     text = thread_read.read(until_id="read-anchor")
     assert re.findall(r"\(id ([^)]+)\)", text) == [thread_read.trigger, "read-newer"]
-    assert text.index("The message addressed to you:") < text.index(f"file_id: {thread_read.file_id}") < text.index("New message")
+    assert (text.index("The message addressed to you:")
+            < text.index(f"file_id: {thread_read.file_id}") < text.index("New message"))
     assert grok._was_read(thread_read.wake_fields)
 
 
-def test_read_thread_with_until_id_pages_newer_messages_in_the_original_snapshot(thread_read, db):
+@pytest.mark.parametrize("until_id", [None, "read-anchor"], ids=["full", "newer"])
+def test_read_thread_pages_the_original_snapshot_without_repeating_the_addressed_message(thread_read, db, until_id):
     page_ids = [f"read-page-{i}" for i in range(8)]
     for i, event_id in enumerate(page_ids):
         thread_read.add_message(event_id, 300 + i, f"Message {i}: " + "x" * 3500)
     db.commit()
 
-    args = {"until_id": "read-anchor"}
+    args = {"until_id": until_id} if until_id is not None else {}
     first = thread_read.read(**args)
+    assert re.findall(r"\(id ([^)]+)\)", first)[0] == thread_read.trigger
+    assert f"file_id: {thread_read.file_id}" in first
     cursor = re.search(r"^Cursor: (\S+)$", first, re.M)
     assert cursor, first[:500]
     args["cursor"] = cursor.group(1)
@@ -848,6 +853,8 @@ def test_read_thread_with_until_id_pages_newer_messages_in_the_original_snapshot
     pages = [first]
     for _ in range(4):
         text = thread_read.read(**args)
+        assert "The message addressed to you:" not in text
+        assert f"file_id: {thread_read.file_id}" not in text
         pages.append(text)
         cursor = re.search(r"^Cursor: (\S+)$", text, re.M)
         if not cursor:
@@ -857,7 +864,10 @@ def test_read_thread_with_until_id_pages_newer_messages_in_the_original_snapshot
         pytest.fail("newer-message history did not reach until_id")
     assert all(len(text) <= config.BOT_READ_CHARS for text in pages)
     ids = re.findall(r"\(id ([^)]+)\)", "\n".join(pages))
-    assert sorted(ids) == sorted([thread_read.trigger, "read-newer", *page_ids])
+    expected = [thread_read.trigger, "read-newer", *page_ids]
+    if until_id is None:
+        expected.extend(("read-older", "read-anchor"))
+    assert sorted(ids) == sorted(expected)
     assert "No more older messages." in pages[-1]
 
 

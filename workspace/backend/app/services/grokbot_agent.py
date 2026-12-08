@@ -520,11 +520,14 @@ def thread_text(db, cfg, fields: dict, page, trigger, *, reaction: str, files_no
     from app.services.bot_rooms import message_line
 
     introduction = []
+    keep_first = False
     if reaction:
         introduction.append(f"A reaction to your message:\n{reaction}")
+        keep_first = history is not None and history.window.after is not None
     elif trigger is not None:
         introduction.append("The message addressed to you:\n" + message_line(trigger)
                             + ("\n\n" + files_note if files_note else ""))
+        keep_first = True
     extras = [note for note in notes if note]
     if extras:
         introduction.append(Document("\n\n".join(extras)))
@@ -538,7 +541,6 @@ def thread_text(db, cfg, fields: dict, page, trigger, *, reaction: str, files_no
     header = f"You are @{cfg.agent_name} in this Workspace thread. History is oldest first on this page."
     if unknown_until_id is not None:
         header = f"until_id {unknown_until_id} is not a message in this thread; this is the full page.\n{header}"
-    keep_first = history is not None and history.window.after is not None and bool(reaction or trigger)
 
     with conversation_reads(db, cfg.workspace_id) as reads:
         def read_batch(offset, limit):
