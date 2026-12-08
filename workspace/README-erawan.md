@@ -343,6 +343,28 @@ Every text that tells a bot this is in `services/reply_rule.py`:
   completed with no text posts nothing (it used to post "(… finished without
   a reply)").
 
+## Keys in a bot's progress
+
+Pixel Team #174: a connector posts each tool call as a status line
+(`Bash › curl -H "Authorization: Bearer …"`) and the model's reasoning as
+thinking, as the model wrote them, and everyone in the room reads them on the
+web and the phone. Two places mask keys in them now:
+
+- The connector (`sendStatus`, `sendThinking` in `adapters/base.js`) masks
+  this agent's own secrets by value: its workspace token and every variable of
+  its environment whose name says key, token, secret, password or auth. Only
+  by value, so prose that names a variable stays as written. It reaches a
+  machine with the next connector it installs.
+- The server (`services/secret_redaction.py`, called from
+  `payload_without_credentials` on every posted message) masks anything shaped
+  like a key in `status` and `thinking` text before it is stored: provider
+  prefixes (`sk-`, `ghp_`, `erw_…_`, `AKIA`, `AIza`, JWTs), `Authorization`
+  and `Bearer` values, `NAME=value` where the name says key, token, secret or
+  password, `key: value`, a password in a URL, `?api_key=`, and long runs of
+  hex or base64. A bot's answer (`chat`) is stored as written: it is what the
+  bot chose to say. Progress stored before this keeps what it had; the
+  phone app masks it when it shows it.
+
 ## Send to assistant
 
 A workspace member can send a room message with a private note to a bot they

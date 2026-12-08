@@ -31,7 +31,7 @@ function isGuestMessage(msg) {
 
 const crypto = require('crypto');
 const { WorkspaceClient, SessionRevokedError } = require('../workspace-client');
-const { generateSessionTitle, SESSION_DEFAULT_RE, redactSecrets, secretValues } = require('./utils');
+const { generateSessionTitle, SESSION_DEFAULT_RE, redactSecrets, maskSecretValues, secretValues } = require('./utils');
 const { defaultAgentWorkdir } = require('../paths');
 const { configuredModel } = require('../agent-model');
 const { buildThreadHistory } = require('./thread-history');
@@ -378,6 +378,15 @@ class BaseAdapter {
    */
   _redact(text) {
     return redactSecrets(text, this._knownSecrets());
+  }
+
+  /**
+   * Progress text (a tool call's command, the model's thinking) with this
+   * agent's own secrets masked by value. Only by value: the shape rules would
+   * rewrite prose, and the Workspace masks key-shaped text in progress itself.
+   */
+  _maskKnown(text) {
+    return typeof text === 'string' ? maskSecretValues(text, this._knownSecrets()) : text;
   }
 
   // ------------------------------------------------------------------
@@ -2216,7 +2225,7 @@ class BaseAdapter {
   async sendStatus(channel, content, extraMeta) {
     if (this._isMuted(channel)) return;
     try {
-      await this.client.sendMessage(this.workspaceId, channel, this.token, content, {
+      await this.client.sendMessage(this.workspaceId, channel, this.token, this._maskKnown(content), {
         senderType: 'agent',
         senderName: this.agentName,
         messageType: 'status',
@@ -2233,7 +2242,7 @@ class BaseAdapter {
     if (!content || !content.trim()) return;
     if (this._isMuted(channel)) return;
     try {
-      await this.client.sendMessage(this.workspaceId, channel, this.token, content, {
+      await this.client.sendMessage(this.workspaceId, channel, this.token, this._maskKnown(content), {
         senderType: 'agent',
         senderName: this.agentName,
         messageType: 'thinking',
