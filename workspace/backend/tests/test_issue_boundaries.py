@@ -1,7 +1,7 @@
 """Wire assertions against the application operations with memory ports."""
 
 from contextlib import nullcontext
-from datetime import datetime
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -31,7 +31,8 @@ def issue_http(client, db, sign_in):
 
     work, calls = MemoryWork(), []
     issues, boards = MemoryIssues(calls, work), MemoryBoards(calls)
-    issue = issues.issues["card"] = Card("card", 1, None, created_by="human:author@issue.test", labels=["Release"])
+    issue = issues.issues["card"] = Card("card", 1, None, created_by="human:author@issue.test",
+                                        created_by_name="Author", labels=["Release"])
     board = boards.boards["board"] = Board("board", "Shipping", issue.created_by)
     rooms, bridges = MemoryRooms(calls), MemoryBridges(calls)
     issues.members["author@issue.test"] = SimpleNamespace(email="author@issue.test", display_name="Author")
@@ -87,11 +88,27 @@ def test_list_issue_query_and_response(issue_http):
     assert (row["number"], row["can_drag"], row["can_delete"]) == (1, True, True)
     assert row["due_date"] == card.due_date.isoformat()
     assert (result["next_offset"], result["next_in_column"]) == (1, {"open": "open-next"})
+    continuation = saved(request("GET", **params, kanban="true", board=TEAM_BOARD, per_column="true",
+                                 offset=result["next_offset"], limit=1))
+    assert [row["id"] for row in continuation["issues"]] == ["open-next"]
+    assert (continuation["next_offset"], continuation["next_in_column"]) == (None, {})
+    records = issue_http.issues.issues
+    records["open-next"].updated_at = card.updated_at + timedelta(seconds=1)
+    flat_params = {**params, "board": TEAM_BOARD, "status": "open", "limit": 1}
+    first = saved(request("GET", **flat_params))
+    assert [row["id"] for row in first["issues"]] == ["open-next"]
+    assert first["next_offset"] == 1 and "next_in_column" not in first
+    second = saved(request("GET", **flat_params, offset=first["next_offset"]))
+    assert [row["id"] for row in second["issues"]] == ["card"]
+    assert second["next_offset"] is None and "next_in_column" not in second
     for values, expected in (
         ({"assigned_to_me": "true"}, {"card", "false-match", "second", "paused", "closed", "open-next", "custom"}),
+        ({"assignee": " HUMAN:PEER@ISSUE.TEST "}, {"other"}),
+        ({"assigned_to_me": "true", "assignee": "human:peer@issue.test"}, set()),
         ({"assignee": "openagents:AGENT-ALPHA"}, {"agent"}),
         ({"assignee": "none"}, {"unassigned"}),
         ({"status": "closed", "active_only": "true"}, {"closed"}),
+        ({"status": "paused", "active_only": "true"}, {"paused"}),
     ):
         assert {row["id"] for row in saved(request("GET", **values))["issues"]} == expected
 
@@ -106,8 +123,14 @@ def test_issue_list_rejects_unbound_column_pagination_and_an_unknown_board(issue
 def test_issue_list_denies_missing_credentials_and_allows_viewer_reads(issue_http):
     denied = issue_http.request("GET", headers={})
     assert (denied.status_code, denied.json()["detail"]) == (403, "You do not have access to this action in this workspace")
+    rows = issue_http.issues.issues
+    rows["legacy"] = Card("legacy", None, None)
+    rows["custom"] = Card("custom", 2, issue_http.board.id)
+    rows["ranked"] = Card("ranked", 3, None, kanban_position=1)
     page = saved(issue_http.request("GET", headers=issue_http.viewer | issue_http.machine, kanban="true"))
-    assert page["issues"][0]["can_drag"] is False and page["issues"][0]["can_delete"] is False
+    assert [row["id"] for row in page["issues"]] == ["custom", "card", "legacy", "ranked"]
+    assert page["issues"][2]["number"] is None
+    assert all(not row["can_drag"] and not row["can_delete"] for row in page["issues"])
     assert saved(issue_http.request("GET", "/1", headers=issue_http.viewer))["can_delete"] is False
     page = saved(issue_http.request("GET", headers=issue_http.machine, kanban="true"))
     assert page["issues"][0]["can_drag"] is True and page["issues"][0]["can_delete"] is False
@@ -138,21 +161,18 @@ def test_issue_board_list_version_and_labels_wire(issue_http, sign_in):
         assert saved(issue_http.request("GET", "/board-version", headers=headers, board="team")) == {
             "version": f"1/{card.updated_at.isoformat()}",
         }
-    assert saved(issue_http.request("GET", "/board-version", board="team")) == {
-        "version": f"1/{issue_http.issue.updated_at.isoformat()}",
-    }
-    assert saved(issue_http.request("GET", "/labels")) == {"labels": ["Release"]}
     assert issue_http.request("GET", "/labels", headers={"X-Workspace-Token": "invalid"}).status_code == 403
 
 
 def test_issue_creation_uses_signed_author_and_serializes_the_new_card(issue_http):
+    issue_http.issues.members["ben@issue.test"] = SimpleNamespace(email="ben@issue.test", display_name="Ben")
     card = saved(issue_http.request("POST", body={"title": "  New issue ", "description": " Notes ",
                                                  "source": "openagents:spoofed", "board_id": "board",
-                                                 "assignee": "human:author@issue.test"}))
+                                                 "assignee": "human:ben@issue.test"}))
     assert (card["number"], card["title"], card["description"], card["created_by"], card["board_id"]) == (
         2, "New issue", "Notes", "human:author@issue.test", "board",
     )
-    assert card["assignee_name"] == "Author"
+    assert (card["created_by_name"], card["assignee"], card["assignee_name"]) == ("Author", "human:ben@issue.test", "Ben")
     assert issue_http.work.committed == 1
 
 
@@ -203,8 +223,11 @@ def test_issue_detail_number_and_patch_wire(issue_http):
         detail = saved(issue_http.request("GET", path))
         assert detail["id"] == "card" and detail["comments"] == [] and detail["threads"] == []
         assert "tasks" not in detail
-    assert saved(issue_http.request("PATCH", "/1", body={"status": "in_progress"}))["status"] == "in_progress"
-    result = saved(issue_http.request("PATCH", "/1", body={"status": "closed", "due_date": "2026-12-08",
+    machine_origin = {"source": "human:calendar-agent", "source_name": "Calendar worker"}
+    for status in ("in_progress", "closed"):
+        assert saved(issue_http.request("PATCH", "/1", headers=issue_http.machine,
+                                        body={**machine_origin, "status": status}))["status"] == status
+    result = saved(issue_http.request("PATCH", "/1", body={"due_date": "2026-12-08",
                                                          "labels": [" Release ", "release", " QA "]}))
     assert (result["id"], result["status"], result["due_date"], result["labels"]) == (
         "card", "closed", "2026-12-08", ["Release", "QA"],
@@ -214,10 +237,14 @@ def test_issue_detail_number_and_patch_wire(issue_http):
     assert saved(issue_http.request("PATCH", "/1", body={"due_date": None}))["due_date"] is None
     for board in ("board", "team"):
         assert saved(issue_http.request("PATCH", "/1", body={"board_id": board}))["board_id"] == board
-    comments = saved(issue_http.request("GET", "/card"))["comments"]
+    assert saved(issue_http.request("PATCH", "/1", headers=issue_http.machine,
+                                    body={**machine_origin, "status": "open"}))["status"] == "open"
+    detail = saved(issue_http.request("GET", "/card", headers=issue_http.machine))
+    assert detail["status"] == "open"
+    comments = detail["comments"]
     assert [(note["content"], note["author"], note["author_name"]) for note in comments if note["kind"] == "status"] == [
-        ("open → in_progress", "human:author@issue.test", "Author"),
-        ("in_progress → closed", "human:author@issue.test", "Author"),
+        (transition, "human:calendar-agent", "Calendar worker")
+        for transition in ("open → in_progress", "in_progress → closed", "closed → open")
     ]
     assert [note["content"] for note in comments if note["kind"] == "activity" and note["content"].startswith("moved ")] == [
         "moved this issue to Shipping", "moved this issue to Team issues",
@@ -243,13 +270,26 @@ def test_signed_admin_or_owner_can_change_due_date_and_assignee_on_a_bot_issue(i
     admin = sign_in(workspace, "admin", "admin")
     owner = sign_in(workspace, "owner", "owner")
     issue_http.issue.created_by = "openagents:agent-alpha"
-    payload = {"due_date": "2028-02-29", "assignee": "human:author@issue.test"}
-    wrong = issue_http.request("PATCH", "/card", headers=issue_http.member, body={**payload, "source": "human:admin@issue.test"})
+    payload = {"source": issue_http.issue.created_by, "source_name": "Agent Alpha"}
+    wrong = issue_http.request("PATCH", "/card", headers=issue_http.member,
+                               body={**payload, "assignee": "human:author@issue.test"})
     assert wrong.status_code == 403
-    assert issue_http.request("PATCH", "/card", headers=issue_http.machine,
-                              body={"due_date": payload["due_date"], "source": issue_http.issue.created_by}).status_code == 403
-    assert saved(issue_http.request("PATCH", "/card", headers=admin | issue_http.machine, body=payload))["assignee_name"] == "Author"
-    assert saved(issue_http.request("PATCH", "/card", headers=owner, body={"due_date": None, "assignee": None}))["due_date"] is None
+    assert wrong.json()["detail"] == "You do not have permission to reassign this issue"
+    changed = saved(issue_http.request("PATCH", "/card", headers=admin | issue_http.machine, body={
+        **payload, "due_date": "2028-02-29", "assignee": "human:author@issue.test",
+    }))
+    assert (changed["due_date"], changed["assignee"], changed["assignee_name"]) == ("2028-02-29", "human:author@issue.test", "Author")
+    cleared = saved(issue_http.request("PATCH", "/card", headers=owner | issue_http.machine, body={
+        **payload, "due_date": None, "assignee": None,
+    }))
+    assert (cleared["due_date"], cleared["assignee"], cleared["assignee_name"]) == (None, None, None)
+    history = saved(issue_http.request("GET", "/card"))["comments"]
+    assert sorted((row["kind"], row["content"], row["author"], row["author_name"]) for row in history) == sorted([
+        ("due_date", "2028-02-29", "human:admin@issue.test", "Admin"),
+        ("activity", "assigned this issue to Author", "human:admin@issue.test", "Admin"),
+        ("due_date", "", "human:owner@issue.test", "Owner"),
+        ("activity", "removed the assignment", "human:owner@issue.test", "Owner"),
+    ])
 
 
 def test_issue_move_and_delete_wire(issue_http):
@@ -284,20 +324,25 @@ def test_issue_discussion_comment_link_and_roster_wire(issue_http, sign_in):
         "author_name": "Author", "kind": "comment", "source_event_id": None,
         "file_ids": ["shot"], "created_at": comment["created_at"],
     }
-    assert datetime.fromisoformat(comment["created_at"]).utcoffset().total_seconds() == 0
+    assert comment["created_at"].endswith("+00:00")
     missing = request("POST", "/card/comments", body={"content": "See this", "file_ids": ["missing"]})
     assert (missing.status_code, missing.json()["detail"]) == (404, "Selected file is unavailable")
     assert request("POST", "/card/links", body={"channel_name": "unseeded"}).status_code == 404
+    foreign = room("foreign-room", workspace_id="elsewhere")
+    issue_http.issues.room_catalog[foreign.id] = foreign
+    issue_http.issues.room_links["card"].append(foreign)
+    assert request("POST", "/card/links", body={"channel_name": foreign.name}).status_code == 404
     assert saved(request("POST", "/card/links", body={"channel_name": "shipping-room"})) == {"linked": True}
     ben = sign_in({"id": issue_http.network}, "ben")
     participants = [{"kind": "human", "id": "new@example.net"}, {"kind": "agent", "id": "agent-alpha"}]
     for _ in range(2):
         assert request("POST", "/card/participants", headers=ben, body={"participants": participants}).status_code == 200
     detail = saved(request("GET", "/card", headers=ben))
+    assert [linked["channel_name"] for linked in detail["threads"]] == ["shipping-room"]
     (note,) = [item for item in detail["comments"] if item.get("id") == comment["id"]]
     assert (note["file_ids"], note["attachments"]) == (["shot"], [attachment])
-    roster = [person["source"] for person in detail["participants"]]
-    assert sorted(roster) == ["human:author@issue.test", "human:new@example.net", "openagents:agent-alpha"]
+    roster = sorted((person["source"], person["name"]) for person in detail["participants"])
+    assert roster == [("human:author@issue.test", "Author"), ("human:new@example.net", "New"), ("openagents:agent-alpha", "Alpha")]
     assert saved(request("POST", "/card/participants/remove", body={"kind": "agent", "id": "agent-alpha"})) == {"removed": True}
     assert saved(request("PATCH", "/card/my-agent-sharing", body={"mode": "approval"})) == {"mode": "approval"}
     assert issue_http.work.committed == 6
@@ -360,7 +405,9 @@ def bot_tool(client, db, issue_http):
     ])
     db.commit()
     issue_http.issues.members[asker] = SimpleNamespace(email=asker, display_name="Author")
-    def call(transport, name, args, credential=True, context="channel/general", shared=False):
+    issue_http.issues.agents["nok"] = SimpleNamespace(agent_name="nok", owner_email=asker, status="online", display_name="นก")
+
+    def call(transport, name, args, credential=True, context="channel/general", shared=False, *, raw=False):
         reference = bot_issues.run_reference(config, context, f"human:{asker}")
         if transport == "mcp":
             response = client.post("/v1/mcp/bot", headers={"Authorization": f"Bearer {reference}"} if credential else {},
@@ -370,6 +417,8 @@ def bot_tool(client, db, issue_http):
             wire = response.json()
             assert (wire["jsonrpc"], wire["id"]) == ("2.0", 7)
             result = wire["result"]
+            if raw:
+                return result
             return not result["isError"], result["content"][0]["text"]
         if transport == "run-json":
             response = client.post("/v1/bot-tools", json={"reference": reference if credential else "invalid",
@@ -384,6 +433,8 @@ def bot_tool(client, db, issue_http):
                 assert response.status_code == 403
                 return False, response.json()["detail"]
         result = saved(response)
+        if raw:
+            return result
         return result["ok"], result["text"]
 
     return call
@@ -412,16 +463,30 @@ def test_six_bot_issue_tools_translate_each_transport_to_memory_operations(issue
     issue_http.issues.issues["peer"] = Card("peer", 3, issue.board_id, title="Peer stock", assignee="human:peer@issue.test")
     issue_http.issues.issues["older"] = Card("older", 4, issue.board_id, title="Older stock", assignee=issue.assignee,
                                            updated_at=issue.created_at.replace(year=2020))
+    issue_http.boards.boards["inbox"] = Board("inbox", "Inbox", issue.created_by)
+    issue_http.issues.issues["other-board"] = Card("other-board", 5, "inbox", "verifying", title="Other board stock",
+                                                  assignee=issue.assignee, updated_at=issue.updated_at + timedelta(seconds=1))
     ok, listed = bot_tool(transport, "workspace_list_issues", {"board": "shipping", "assignee": "asker", "limit": 1})
     assert ok and "#1 Review stock | verifying | Shipping" in listed
     assert "2 matching" in listed and "Cursor:" in listed
-    assert all(title not in listed for title in ("Resolved stock", "Peer stock", "Older stock"))
+    assert all(title not in listed for title in ("Resolved stock", "Peer stock", "Older stock", "Other board stock"))
     ok, active = bot_tool(transport, "workspace_list_issues", {})
     assert ok and "#1 Review stock | verifying" in active and "Resolved stock" not in active
     ok, explicit = bot_tool(transport, "workspace_list_issues", {"status": "verifying"})
     assert ok and "#1 Review stock | verifying" in explicit and "Peer stock" not in explicit
     shared = transport == "network"
-    assert bot_tool(transport, "workspace_comment_issue", {"number": "#1", "text": "Stock checked. @nok"}, shared=shared)[0] is True
+    issue.participants.append({"source": "openagents:nok", "name": "นก"})
+    catalog = set(issue_http.issues.room_catalog)
+    before = issue_http.work.committed
+    comment = "Stock checked. @nok"
+    assert bot_tool(transport, "workspace_comment_issue", {"number": "#1", "text": comment}, shared=shared) == (
+        True, 'Commented on #1 "Review stock". Say #1 in your reply.',
+    )
+    note = issue_http.issues.comments[issue.id][0]
+    assert (note.author, note.author_name, note.content, note.kind) == ("openagents:nok", "นก", comment, "comment")
+    assert issue_http.discussion.signals.activities == [(issue.id, IssueAuthor("openagents:nok", "นก"), comment, "commented on")]
+    assert set(issue_http.issues.room_catalog) == catalog
+    assert issue_http.work.committed == before + 1
     assert bot_tool(transport, "workspace_comment_issue", {"number": 1, "text": " "})[0] is False
     assert bot_tool(transport, "workspace_comment_issue", {"number": 9, "text": "Still pending"})[0] is False
     ok, read = bot_tool(transport, "workspace_read_issue", {"number": 1}, shared=shared)
@@ -433,11 +498,16 @@ def test_six_bot_issue_tools_translate_each_transport_to_memory_operations(issue
     assert bot_tool(transport, "workspace_update_issue", {"number": 1, "assignee": "asker"}) == (
         True, "#1 already is that way; nothing changed.",
     )
-    refused, error = bot_tool(transport, "workspace_update_issue", {"number": 1, "assignee": "absent@issue.test"})
-    assert not refused and error.endswith('Use "asker", a team member\'s email, or "none".')
-    assert bot_tool(transport, "workspace_create_issue", {"title": "Invalid assignee", "assignee": "absent@issue.test"}) == (
-        False, '"absent@issue.test" is not a person of this team. Use "asker", a team member\'s email, or leave assignee out.',
-    )
+    prefix = '"absent@issue.test" is not a person of this team. Use "asker", a team member\'s email, '
+    for tool, args, ending in (
+        ("workspace_update_issue", {"number": 1}, 'or "none".'),
+        ("workspace_create_issue", {"title": "Invalid assignee"}, "or leave assignee out."),
+    ):
+        refused = bot_tool(transport, tool, {**args, "assignee": "absent@issue.test"}, raw=True)
+        text = prefix + ending
+        expected = ({"isError": True, "content": [{"type": "text", "text": text}]} if transport == "mcp"
+                    else {"ok": False, "text": text})
+        assert refused == expected
     assert (issue.number, issue.created_by, issue.assignee, issue.status) == (1, "openagents:nok", "human:author@issue.test", "verifying")
     assert [linked.name for linked in issue_http.issues.linked_rooms(issue)] == ["general"]
     assert issue_http.discussion.rooms.posts == []

@@ -102,6 +102,12 @@ def test_find_filters_the_workspace_before_selecting_the_page(records):
         assert [item.id for item in issues.find(IssueListQuery(IssueFilter(status="paused"), 0, 10), None).issues] == ["team-paused"]
         assert issues.find(IssueListQuery(IssueFilter(status="verifying"), 0, 10), None).issues == [b]
         assert issues.find(IssueListQuery(IssueFilter(text="not here"), 0, 10), None).issues == []
+        flat = issues.find(IssueListQuery(IssueFilter(), 0, 20), None)
+        assert {row.id for row in flat.issues} == {
+            "team-open", "ship-verifying", "team-unassigned", "team-null-assignee",
+            "team-paused", "team-closed", "team-bot", "team-progress", "peer",
+        }
+        assert flat.next_offset is None
         a.kanban_position = 5
         c.kanban_position = 1
         records.db.flush()
@@ -290,7 +296,7 @@ def test_issue_room_sharing_requires_a_link_from_a_different_issue(records):
     """Issues.room_is_shared excludes the requesting issue's own link."""
     first = records.card("first", 1, title="First")
     second = records.card("second", 2, title="Second")
-    room = records.channel("work-room")
+    room = records.channel("00000000-0000-0000-0000-000000000001")
     unrelated = records.channel("other-room")
     records.db.add_all([IssueThread(issue_id=first.id, channel_id=room.id),
                         IssueThread(issue_id=second.id, channel_id=unrelated.id)])
@@ -299,7 +305,8 @@ def test_issue_room_sharing_requires_a_link_from_a_different_issue(records):
         assert PostgresIssues().room_is_shared(first, room) is False
         records.db.add(IssueThread(issue_id=second.id, channel_id=room.id))
         records.db.flush()
-        assert PostgresIssues().room_is_shared(first, room) is True
+        different_snapshot = SimpleNamespace(id=room.id, name=room.name)
+        assert PostgresIssues().room_is_shared(first, different_snapshot) is True
 
 
 def test_stored_comments_exclude_status_and_keep_newest_first(records):
@@ -337,6 +344,22 @@ def test_append_keeps_comment_attribution_and_attachment_ids(records):
         "human:bob-id", "Bob", "", "comment", ["shot"],
     )
     assert comment.created_at is not None
+
+
+def test_discussion_comment_receipt_keeps_literal_utc_offset(records):
+    """IssueDiscussionStore.comment_receipt encodes the stored time with +00:00."""
+    issue = records.card("card", 1, title="Review")
+    note = IssueComment(id="note", issue_id=issue.id, author="human:writer@example.test", author_name="Writer",
+                        kind="comment", content="", file_ids=["shot"], created_at=datetime(2026, 12, 8, 8, 30))
+    records.db.add(note)
+    records.db.flush()
+    records.db.refresh(note)
+    receipt = PostgresIssueDiscussionStore().comment_receipt(note)
+    assert receipt == {
+        "id": "note", "author": "human:writer@example.test", "author_name": "Writer",
+        "content": "", "kind": "comment", "source_event_id": None, "file_ids": ["shot"],
+        "created_at": "2026-12-08T08:30:00+00:00",
+    }
 
 
 def test_discussion_omits_chat_rooms_and_projects_each_work_reply_once(records):
@@ -443,15 +466,19 @@ def test_discussion_commit_copy_translates_a_real_unique_collision(records):
 def test_discussion_save_sharing_keeps_one_setting_per_owner(records):
     """IssueDiscussionStore.save_sharing inserts and replaces one issue owner's preference."""
     issue = records.card("card", 1, title="Review")
+    other_issue = records.card("other-card", 2, title="Other")
     with open_read_scope(records.db, records.workspace.id):
         store = PostgresIssueDiscussionStore()
+        store.save_sharing(other_issue, "a@example.test", "approval")
+        records.db.flush()
         store.save_sharing(issue, "a@example.test", "yes")
         store.save_sharing(issue, "b@example.test", "approval")
         records.db.flush()
         store.save_sharing(issue, "a@example.test", "no")
         records.db.commit()
-    assert {(row.owner_email, row.mode) for row in records.db.scalars(select(IssueAgentSharing))} == {
-        ("a@example.test", "no"), ("b@example.test", "approval"),
+    assert {(row.issue_id, row.owner_email, row.mode) for row in records.db.scalars(select(IssueAgentSharing))} == {
+        (issue.id, "a@example.test", "no"), (issue.id, "b@example.test", "approval"),
+        (other_issue.id, "a@example.test", "approval"),
     }
 
 
@@ -533,11 +560,17 @@ def test_discussion_task_context_reads_ten_latest_nonstatus_comments(records):
     """IssueDiscussionStore.task_context returns up to ten recent nonstatus notes for Tasks."""
     issue = records.card("local", 1, title="Local")
     foreign = records.card("foreign", 1, workspace=records.other, title="Foreign")
+    sibling = records.card("sibling", 2, title="Local sibling")
     at = datetime(2026, 12, 8, tzinfo=timezone.utc)
     for n in range(13):
         records.db.add(IssueComment(id=f"note-{n}", issue_id=issue.id, author=issue.created_by,
                                     kind="status" if n == 12 else "comment", content=f"Note {n}",
                                     created_at=at + timedelta(seconds=n)))
+    records.db.add_all([
+        IssueComment(id=card.id, issue_id=card.id, author=issue.created_by, kind="comment",
+                     content="Unrelated", created_at=at + timedelta(days=1))
+        for card in (sibling, foreign)
+    ])
     records.db.flush()
     with open_read_scope(records.db, records.workspace.id):
         store = PostgresIssueDiscussionStore()

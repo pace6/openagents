@@ -260,7 +260,9 @@ def test_kickoff_inherits_issue_files_when_the_comment_has_none():
 def test_only_direct_mentions_of_roster_agents_receive_kickoff():
     operation, _, issues = issue_service()
     issues.issue.description = "@agent-beta is mentioned in background context"
-    operation.comment("issue", ALICE, READER, CommentDraft("Please investigate @agent-alpha. Ask @agent-beta later."))
+    issues.issue.participants.append({"source": "openagents:agent-beta", "name": "Beta"})
+    issues.agents["agent-gamma"] = SimpleNamespace(agent_name="agent-gamma", status="active", owner_email=None)
+    operation.comment("issue", ALICE, READER, CommentDraft("Please investigate @agent-alpha. Ask @agent-gamma later."))
     _, request, content, _ = operation.rooms.posts[0]
     assert request.agents == ("agent-alpha",)
     assert "@agent-beta is mentioned in background context" in content
