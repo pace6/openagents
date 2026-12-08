@@ -226,6 +226,24 @@ def test_issue_delete_without_retired_rooms_dismisses_notifications_but_does_not
     assert work.opened == work.committed == 1
 
 
+def test_issue_delete_keeps_a_shared_work_room_by_channel_id(ports):
+    work, issues, _, _, *_ = ports
+    retiring = Card("retiring", 1, None)
+    keeping = Card("keeping", 2, None)
+    issues.issues = {row.id: row for row in (retiring, keeping)}
+    room = Room("issue-work-shared")
+    issues.room_links[retiring.id] = [room]
+    issues.room_links[keeping.id] = [
+        SimpleNamespace(id=room.id, name="different snapshot", status="active", workspace_id="workspace"),
+    ]
+    IssueOperations(*ports).delete_issue(retiring.id, IssueViewer("author@test"))
+    assert room.status == "active"
+    assert issues.calls == [
+        ("issue", retiring.id), ("dismiss", retiring.id, []), ("delete", retiring.id, [], "author@test"),
+    ]
+    assert work.committed == 1
+
+
 def test_issue_delete_refusal_rolls_back_without_staging_any_changes(ports):
     work, issues, _, _, *_ = ports
     issue = issues.issues["issue"] = Card("issue", 1, None)

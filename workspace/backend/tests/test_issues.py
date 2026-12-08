@@ -371,11 +371,17 @@ def test_smoke_issue_mention_stays_in_personal_signals_until_read(client, worksp
     }
     assert client.patch("/v1/notifications/read-channel", params=channel, headers=ben).status_code == 200
     assert client.post(path(workspace, f"/{issue['id']}/comments"), headers=ann,
-                       json={"content": "First pass done"}).status_code == 200
+                       json={"content": "@ben@issue.test First pass done. `@ann@issue.test`"}).status_code == 200
+    (mention,) = _signals(client, workspace, ben)["notifications"]
+    assert (mention["kind"], mention["title"]) == ("mention", "Ann mentioned you in Fix login")
+    assert "First pass done" in mention["message"]
+    assert client.patch("/v1/notifications/read-channel", params=channel, headers=ben).status_code == 200
+    assert client.post(path(workspace, f"/{issue['id']}/comments"), headers=ann,
+                       json={"content": "Follow-up after the mention"}).status_code == 200
     (comment_notice,) = _signals(client, workspace, ben)["notifications"]
     assert comment_notice["title"] == "Ann commented on Fix login"
     assert client.patch(issue_url, headers=ann, json={"status": "paused"}).status_code == 200
-    (status_notice,) = _signals(client, workspace, ben)["notifications"]
+    (status_notice,) = [row for row in _signals(client, workspace, ben)["notifications"] if row["kind"] == "issue"]
     assert status_notice["id"] == comment_notice["id"]
     assert status_notice["title"] == "Ann updated Fix login"
     assert _signals(client, workspace, ann)["unread_count"] == 0

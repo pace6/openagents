@@ -10,7 +10,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.boundary.issues import issue_operations
-from app.business.issues import BotIssueChange, CardMove, IssueAuthor, IssueChange, IssueRejected, IssueViewer
+from app.business.issues import BotIssueChange, CardMove, IssueAuthor, IssueChange, IssueFilter, IssueListQuery, IssueRejected, IssueViewer
 from app.infrastructure.postgres.conversations import open_read_scope
 from app.infrastructure.postgres.issues import PostgresIssueBoards, PostgresIssues, card_position
 from app.models import Issue, IssueBoard, NotificationRecord, User, Workspace, WorkspaceMembership
@@ -94,25 +94,42 @@ def test_board_destination_holds_a_key_share_lock(db, pg, order_workspace):
 
 def test_issue_board_cards_lock_only_destination_cards_in_id_order(db, pg, order_workspace):
     """Issues.board_cards returns and locks a board's cards in ID order."""
-    db.add(IssueBoard(id="board", workspace_id=order_workspace, name="Board", created_by="human:mia@acme.test"))
+    other = Workspace(name="Another Workspace")
+    db.add_all([other, IssueBoard(id="board", workspace_id=order_workspace, name="Board", created_by="human:mia@acme.test")])
     db.flush()
     z, a, team = [stored_card(order_workspace, key, n) for key, n in (("z", 1), ("a", 2), ("team", 3))]
-    z.board_id = a.board_id = "board"
-    db.add_all([z, a, team])
+    foreign = stored_card(other.id, "foreign", 1)
+    z.board_id = a.board_id = foreign.board_id = "board"
+    db.add_all([z, a, team, foreign])
     db.commit()
     with open_read_scope(db, order_workspace):
         assert [card.id for card in PostgresIssues().board_cards("board")] == ["a", "z"]
         with pg.connect() as writer:
             query = select(Issue.id).with_for_update(nowait=True)
             assert writer.scalar(query.where(Issue.id == "team")) == "team"
+            assert writer.scalar(query.where(Issue.id == "foreign")) == "foreign"
         for key in ("a", "z"):
             with pg.connect() as writer, pytest.raises(OperationalError) as busy:
                 writer.execute(query.where(Issue.id == key))
             assert busy.value.orig.pgcode == "55P03"
 
 
+def test_all_board_kanban_reads_rank_legacy_cards_and_put_team_last(db, order_workspace):
+    """Issues.find uses PostgreSQL's NULL-last board ordering and rank zero for unnumbered Team cards."""
+    db.add(IssueBoard(id="board", workspace_id=order_workspace, name="Board", created_by="human:mia@acme.test"))
+    db.flush()
+    custom = stored_card(order_workspace, "custom", 2)
+    custom.board_id = "board"
+    db.add_all([custom, stored_card(order_workspace, "numbered", 1),
+                stored_card(order_workspace, "legacy", None), stored_card(order_workspace, "ranked", 3, rank=1)])
+    db.flush()
+    with open_read_scope(db, order_workspace):
+        found = PostgresIssues().find(IssueListQuery(IssueFilter(), 0, 20, kanban=True), None)
+    assert [card.id for card in found.issues] == ["custom", "numbered", "legacy", "ranked"]
+
+
 @pytest.mark.smoke
-def test_smoke_issue_move_publishes_issue_topic(client, db, sign_in, monkeypatch):
+def test_smoke_issue_move_publishes_issue_topic(client, db, pg, sign_in, monkeypatch):
     """AgentStream still publishes the board refresh from the committed database write."""
     workspace = Workspace(name="Board stream")
     db.add(workspace)
@@ -122,17 +139,25 @@ def test_smoke_issue_move_publishes_issue_topic(client, db, sign_in, monkeypatch
     db.commit()
     headers = sign_in({"id": ws}, "mia")
     wakes = []
-    monkeypatch.setattr(agent_stream.cache, "publish_event", lambda channel, raw: wakes.append((channel, json.loads(raw))))
+
+    def publish(channel, raw):
+        if channel == agent_stream.ui_wake_channel(ws) and "issues" in json.loads(raw)["topics"]:
+            with Session(pg) as reader:
+                card = reader.get(Issue, "card")
+                wakes.append((card.status, card.kanban_position))
+
+    monkeypatch.setattr(agent_stream.cache, "publish_event", publish)
 
     def version():
         response = client.get("/v1/issues/board-version", headers=headers, params={"network": ws, "board": "team"})
         return response.json()["data"]["version"]
 
     before = version()
-    moved = client.post("/v1/issues/card/move", headers=headers, params={"network": ws}, json={"board": "team", "status": "open"})
+    moved = client.post("/v1/issues/card/move", headers=headers, params={"network": ws},
+                        json={"board": "team", "status": "verifying"})
     assert moved.status_code == 200
     assert before != version()
-    assert (agent_stream.ui_wake_channel(ws), {"topics": ["issues"]}) in wakes
+    assert wakes == [("verifying", 1024)]
 
 
 @pytest.mark.smoke

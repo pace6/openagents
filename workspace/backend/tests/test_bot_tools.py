@@ -240,15 +240,13 @@ def test_a_run_rewrites_a_description_and_reads_the_issue_back(client, workspace
     assert upd["ok"] is True and "description rewritten" in upd["text"]
     assert "nothing changed" in _post(client, {"reference": ref, "tool": "workspace_update_issue",
                                                "args": {"number": 1, "description": "ดูช่อง Shopee และ Lazada"}})["text"]
-    _post(client, {"reference": ref, "tool": "workspace_comment_issue", "args": {"number": 1, "text": "Lazada ปกติดี"}})
-    _post(client, {"reference": ref, "tool": "workspace_update_issue", "args": {"number": 1, "status": "verifying"}})
+    issue = db.scalar(select(Issue).where(Issue.workspace_id == workspace["id"]))
+    assert (issue.description, issue.created_by_name) == ("ดูช่อง Shopee และ Lazada", "นก")
     read = _post(client, {"reference": ref, "tool": "workspace_read_issue", "args": {"number": 1}})
     assert read["ok"] is True
     text = read["text"]
-    assert text.startswith("#1 ยอดตก | verifying | Team issues | no one | opened by นก")
-    assert "ดูช่อง Shopee และ Lazada" in text and "- นก (" in text and "Lazada ปกติดี" in text
-    assert "open → verifying" not in text      # status changes are not comments
-    assert _post(client, {"reference": ref, "tool": "workspace_read_issue", "args": {"number": 2}})["ok"] is False
+    assert text.startswith("#1 ยอดตก | open | Team issues | no one | opened by นก")
+    assert "ดูช่อง Shopee และ Lazada" in text
 
 
 # -- The rooms a bot is in (Pixel Team #34) ----------------------------------

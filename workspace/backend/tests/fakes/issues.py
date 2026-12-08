@@ -21,10 +21,10 @@ ROTATION = SimpleNamespace(agent_name="agent-alpha", status="active", owner_emai
 BETA = SimpleNamespace(agent_name="agent-beta", status="active", owner_email="beta-owner@example.net")
 
 
-def room(name, *, service=None, status="active", is_channel=False):
+def room(name, *, service=None, status="active", is_channel=False, workspace_id="workspace"):
     return SimpleNamespace(id=name, name=name, title=name, status=status, service_id=service,
                            last_event_at=1, created_at=datetime.now(timezone.utc),
-                           participants=[ROTATION], is_channel=is_channel)
+                           participants=[ROTATION], is_channel=is_channel, workspace_id=workspace_id)
 
 
 @dataclass
@@ -37,7 +37,7 @@ class Board:
 @dataclass
 class Card:
     id: str
-    number: int
+    number: int | None
     board_id: str | None
     status: str = "open"
     kanban_position: int | None = None
@@ -108,8 +108,9 @@ class MemoryBoards:
 
 
 class MemoryIssues:
-    def __init__(self, calls, work=None):
+    def __init__(self, calls, work=None, *, workspace_id="workspace"):
         self.work = work
+        self.workspace_id = workspace_id
         self.issues = {}
         self.saved = []
         self.records = []
@@ -127,7 +128,7 @@ class MemoryIssues:
         return self.issues["issue"]
 
     def highest_number(self):
-        return max((card.number for card in self.issues.values()), default=None)
+        return max((card.number for card in self.issues.values() if card.number is not None), default=None)
 
     def share_workspace_key(self):
         self.calls.append("workspace")
@@ -159,7 +160,7 @@ class MemoryIssues:
 
     @staticmethod
     def _rank(card):
-        return card.kanban_position if card.kanban_position is not None else -card.number * CARD_GAP
+        return card.kanban_position if card.kanban_position is not None else -(card.number or 0) * CARD_GAP
 
     def find(self, query, board_id):
         self.last_query = (query, board_id)
@@ -174,7 +175,7 @@ class MemoryIssues:
             next_cards = {status: lane[end].id for status, lane in lanes.items() if len(lane) > end}
             return IssuePage(page, end if next_cards else None, next_cards)
         if query.kanban:
-            cards.sort(key=lambda card: (card.board_id or "", card.status, self._rank(card), card.id))
+            cards.sort(key=lambda card: (card.board_id is None, card.board_id or "", card.status, self._rank(card), card.id))
         else:
             cards.sort(key=lambda card: card.id, reverse=query.bot_order)
             cards.sort(key=lambda card: card.updated_at, reverse=True)
@@ -235,10 +236,12 @@ class MemoryIssues:
             self.work.stage(f"status: {issue.status}")
 
     def linked_rooms(self, issue):
-        return [linked for linked in self.room_links[issue.id] if linked.status != "deleted"]
+        return [linked for linked in self.room_links[issue.id]
+                if linked.workspace_id == issue.workspace_id and linked.status != "deleted"]
 
     def room_is_shared(self, issue, room):
-        return any(key != issue.id and room in rooms for key, rooms in self.room_links.items())
+        return any(key != issue.id and any(linked.id == room.id for linked in rooms)
+                   for key, rooms in self.room_links.items())
 
     def participant(self, email):
         return self.members.get(email.lower())
@@ -252,13 +255,15 @@ class MemoryIssues:
         return IssueAuthor(f"openagents:{agent}", getattr(self.agents.get(agent), "display_name", None) or agent)
 
     def link_room(self, issue, room_id, *, bot=False):
-        channel = self.room_catalog.get(room_id) if bot else next(
-            (candidate for candidate in self.room_catalog.values() if candidate.id == room_id), None,
+        channel = next(
+            (candidate for candidate in self.room_catalog.values()
+             if candidate.workspace_id == self.workspace_id and (candidate.name if bot else candidate.id) == room_id),
+            None,
         )
         if channel is None:
             return
         linked = self.room_links[issue.id]
-        if channel not in linked:
+        if all(existing.id != channel.id for existing in linked):
             linked.append(channel)
             if self.work:
                 self.work.stage("issue link")
@@ -275,6 +280,7 @@ class MemoryIssues:
 class MemorySignals:
     def __init__(self, work=None):
         self.signals = []
+        self.activities = []
         self.work = work
 
     def mentioned(self, issue, author):
@@ -286,7 +292,8 @@ class MemorySignals:
     def assigned(self, issue, author):
         self.signals.append((issue.id, issue.assignee, author.source))
 
-    def activity(self, *_):
+    def activity(self, issue, author, content, activity=None):
+        self.activities.append((issue.id, author, content, activity))
         self.work.stage("activity")
 
     def participants_added(self, issue, author, recipients):
@@ -325,6 +332,11 @@ class MemoryAttachments:
 class Room:
     name: str
     status: str = "active"
+    workspace_id: str = "workspace"
+
+    @property
+    def id(self):
+        return self.name
 
 
 class MemoryRooms:
@@ -426,8 +438,9 @@ class MemoryDiscussion:
         self.knowledge = {}
 
     def room(self, name):
-        channel = self.issues.room_catalog.get(name)
-        return channel if channel is not None and channel.status != "deleted" else None
+        return next((room for room in self.issues.room_catalog.values()
+                     if room.name == name and room.workspace_id == self.issues.workspace_id
+                     and room.status != "deleted"), None)
 
     def authors(self, issue):
         return []
@@ -536,7 +549,7 @@ class MemoryWorkRooms:
             raise RoomLifecycleRejected("reserved_channel_forbidden")
         self.work.stage("room creation")
         name = "issue-work-new"
-        self.issues.room_catalog[name] = room(name)
+        self.issues.room_catalog[name] = room(name, workspace_id=self.issues.workspace_id)
         return name
 
     def stage_post(self, room, request, text, files):
