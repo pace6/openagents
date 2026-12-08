@@ -1,10 +1,12 @@
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
 
 from app.business.access import DecisionActor, ScopedMessageCredential, SharedMessageCredential, authorized_message
 from app.business.agent_consent import AgentConsent, ConsentScope
+from app.business.agent_sharing import SharingRefused, grant_budget, grant_expiry
 from app.business.approval_cards import STATUS_APPROVED, STATUS_PENDING, STATUS_REJECTED
 from app.business.conversations import Message
 from app.business.room_approval import THREAD_KIND, RequestReviewer
@@ -412,3 +414,16 @@ def test_scoped_message_credential_only_allows_own_room_and_strips_borrowed_iden
     allowed = authorized_message(message, ScopedMessageCredential("guest", "general"))
     assert allowed.payload == {"content": "Reply"}
     assert allowed.metadata == {"target_agents": ["__no_response__"], "agent_mode": "answer"}
+
+
+def test_grant_expiry_interprets_an_offsetless_time_as_utc():
+    expires = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(days=1)
+
+    assert grant_expiry(expires.replace(tzinfo=None).isoformat()) == expires
+
+
+def test_grant_budget_refuses_a_negative_amount():
+    with pytest.raises(SharingRefused, match="budget must be >= 0") as error:
+        grant_budget(-0.01)
+
+    assert error.value.status == 400
