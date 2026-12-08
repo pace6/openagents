@@ -6,6 +6,8 @@ from app.infrastructure.postgres.files import PostgresFilePlacement
 from app.models import Channel, EventRecord, FileRecord, Workspace, WorkspaceCollaborator, WorkspaceMember
 from app.services.chat_files import day
 
+from app.services.access_model import Principal
+
 
 def test_file_placement_folder_uses_room_chat_requester_and_owner_in_scope(db):
     """FilePlacement.folder materializes distinct room folders and reads only scoped chat facts."""
@@ -82,3 +84,42 @@ def test_file_placement_free_path_only_counts_active_names_in_the_workspace(db):
     db.flush()
     with open_read_scope(db, workspace.id):
         assert PostgresFilePlacement().free_path(folder, "สเปก งานใหม่.pdf") == f"{folder}/สเปก งานใหม่ (2).pdf"
+
+
+def _room(db, ws, name, title):
+    db.add(Channel(workspace_id=ws["id"], name=name, title=title, visibility="public", status="active"))
+    db.commit()
+
+
+def _person(db, ws, email, name):
+    db.add(WorkspaceCollaborator(workspace_id=ws["id"], email=email, display_name=name))
+    db.commit()
+
+
+def _send(client, db, ws, monkeypatch, tmp_path, name, email="maya@example.com", **data):
+    from app.storage import LocalFileStore
+    monkeypatch.setattr("app.storage.get_file_store", lambda: LocalFileStore(str(tmp_path)))
+    monkeypatch.setattr("app.routers.files._viewer_for",
+                        lambda *a: Principal("human", email=email, workspace_id=ws["id"]))
+    r = client.post("/v1/files", headers={"X-Workspace-Token": ws["token"]},
+                    data={"network": ws["id"], **data}, files={"file": (name, b"x", "text/plain")})
+    assert r.status_code == 200, r.text
+    return r.json()["data"]["filename"]
+
+
+def test_a_file_sent_in_a_room_goes_to_its_folder_for_the_day(client, db, workspace, monkeypatch, tmp_path):
+    _room(db, workspace, "r1", "ทีมแอป")
+    first = _send(client, db, workspace, monkeypatch, tmp_path, "สเปก งานใหม่.pdf", channel_name="r1")
+    again = _send(client, db, workspace, monkeypatch, tmp_path, "สเปก งานใหม่.pdf", channel_name="r1")
+    assert first == f"chat/ทีมแอป/{day()}/สเปก งานใหม่.pdf"
+    assert again == f"chat/ทีมแอป/{day()}/สเปก งานใหม่ (2).pdf"
+
+
+def test_a_one_to_one_chats_file_goes_to_the_folder_both_sides_share(client, db, workspace, monkeypatch, tmp_path):
+    _person(db, workspace, "maya@example.com", "มายา")
+    _person(db, workspace, "bee@example.com", "บี")
+    mine = _send(client, db, workspace, monkeypatch, tmp_path, "a.png", dm_with="bee@example.com")
+    theirs = _send(client, db, workspace, monkeypatch, tmp_path, "b.png", email="bee@example.com",
+                   dm_with="human:maya@example.com")
+    assert mine == f"chat/บี กับ มายา/{day()}/a.png"
+    assert theirs == f"chat/บี กับ มายา/{day()}/b.png"
