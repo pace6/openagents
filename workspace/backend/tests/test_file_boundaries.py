@@ -1051,7 +1051,9 @@ def test_project_wire_publishes_reads_and_updates_the_same_id(file_http):
     expired = world.client.get("/v1/project-preview/ticket-1/index.html")
     assert expired.status_code == 404
     stale = world.client.put(url, headers=world.signed, json=update)
-    assert stale.status_code == 409
+    assert (stale.status_code, stale.json()["detail"]) == (
+        409, "The project changed. Refresh it before uploading an update.",
+    )
 
 
 @pytest.mark.parametrize("method, suffix", [("POST", "/preview"), ("PUT", "")])

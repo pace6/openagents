@@ -455,6 +455,66 @@ def test_a_failed_project_update_keeps_the_old_bundle_and_drops_only_the_new_one
     assert content.stored == {"key-p": b"old"}
 
 
+def test_project_update_checks_the_revision_from_the_lock_before_saving(log):
+    old = a_project(visibility="private")
+    revision = project_revision(old)
+    ops, _, content = publications(log, old, stored={"key-p": b"old"}, reads={"alice@test": {"p"}},
+                                   acts={"alice@test": {"p"}})
+
+    first = ops.publish_web_project(writer(), "p", project(title="From A", expected_revision=revision))
+    refused = rejected(lambda: ops.publish_web_project(writer(), "p", project(title="From B", expected_revision=revision)))
+
+    assert refused.message == "The project changed. Refresh it before uploading an update."
+    assert first.record.filename == first.change.payload["filename"] == "From A.webproject.zip"
+    assert log.index(("lock", "p")) < log.index(("store_now", "project.zip"))
+    assert log.count(("store_now", "project.zip")) == 1 and set(content.stored) == {first.record.storage_key}
+
+
+@pytest.mark.parametrize("title_a, title_b, published_a, published_b", [
+    ("From A", None, "From A", "From A"),
+    (None, "From B", "Signup", "From B"),
+], ids=["second-uses-committed-title", "first-uses-old-title"])
+def test_live_preview_reads_a_title_only_after_locking_its_record(log, title_a, title_b, published_a, published_b):
+    old = a_preview(visibility="private")
+    data = json.dumps({"url": URL, "title": "Signup"}).encode()
+    ops, _, content = publications(log, old, stored={"key-v": data}, reads={"alice@test": {"v"}},
+                                   acts={"alice@test": {"v"}})
+    start = 0
+    for url, title, expected in (("https://a.example.test/", title_a, published_a),
+                                 ("https://b.example.test/", title_b, published_b)):
+        updated = ops.publish_live_preview(writer(), "v", preview(url=url, title=title))
+        calls = log[start:]
+        start = len(log)
+        filename = f"{expected}.livepreview.json"
+        assert (updated.url, updated.title, updated.record.filename, updated.change.payload["filename"]) == (
+            url, expected, filename, filename,
+        )
+        assert json.loads(content.stored[updated.record.storage_key]) == {"url": url, "title": expected}
+        assert calls.index(("lock", "v")) < calls.index(("store_now", "live-preview.json"))
+        if title is None:
+            assert calls.index(("lock", "v")) < calls.index(("load", "v"))
+        else:
+            assert ("load", "v") not in calls
+    assert set(content.stored) == {old.storage_key}
+
+
+def test_project_create_allows_a_same_title_create_during_the_first_save(log, monkeypatch):
+    ops, records, content = publications(log)
+    original_save = content.store_now
+
+    def competing_save(*args):
+        monkeypatch.setattr(content, "store_now", original_save)
+        second = ops.publish_web_project(writer(), None, project(title="Dashboard"))
+        assert commits(log) == 1 and second.record.id in records.records
+        return original_save(*args)
+
+    monkeypatch.setattr(content, "store_now", competing_save)
+    ops.publish_web_project(writer(), None, project(title="Dashboard"))
+
+    assert [file.filename for file in records.records.values()] == ["Dashboard.webproject.zip"] * 2
+    assert len(content.stored) == 2 and not any(isinstance(call, tuple) and call[0] == "lock" for call in log)
+
+
 def test_the_event_carries_the_record_as_it_is_after_the_old_contents_drop(log):
     old = a_project()
     ops, _, content = publications(log, old, reads={"alice@test": {"p"}}, acts={"alice@test": {"p"}})
