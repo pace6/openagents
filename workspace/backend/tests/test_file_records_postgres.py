@@ -188,7 +188,9 @@ def test_save_leaves_a_project_replacement_pending_until_the_caller_finishes(db,
     (60_000, "agent-alpha", True),
     (60 * 60 * 1000, "agent-alpha", False),
     (60_000, "agent-beta", False),
-], ids=["recent", "too-old", "other-sender"])
+    (15 * 60 * 1000, "agent-alpha", True),
+    (15 * 60 * 1000 + 1, "agent-alpha", False),
+], ids=["recent", "too-old", "other-sender", "at-cutoff", "before-cutoff"])
 def test_earlier_attachment_query_reads_only_the_recent_photo_of_the_sender(db, gap_ms, asking_agent, takes_photo):
     """EventStore.read_messages selects the sender's earlier attachment in the room and time window."""
     workspace = Workspace(name="Photo in a room")
@@ -206,6 +208,15 @@ def test_earlier_attachment_query_reads_only_the_recent_photo_of_the_sender(db, 
     earlier = _earlier(db, workspace.id, ask)
 
     assert list(earlier(EARLIER_ATTACHMENTS_MS)) == ([[attachment]] if takes_photo else [])
+
+
+def test_file_access_participant_refuses_unknown_agent_and_an_unqualified_person(db, move_records):
+    """FileAccess.participant resolves the human address and rejects both original invalid senders."""
+    with open_read_scope(db, move_records):
+        access = PostgresFileAccess()
+        assert access.participant("human:mia@issue.test").email == "mia@issue.test"
+        assert access.participant("human:user") is None
+        assert access.participant("openagents:nobody") is None
 
 
 def test_under_does_not_apply_the_flat_list_page_size(db):

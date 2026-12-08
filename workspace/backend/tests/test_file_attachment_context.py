@@ -7,7 +7,7 @@ import pytest
 
 from app.boundary import files as boundary
 from app.business.files import AgentReader, FileReads
-from app.services.message_attachments import attachments_note, run_files
+from app.services.message_attachments import attachments_note, readable_attachments, run_files
 from tests.fakes.files import File, MemoryAccess, MemoryContent, MemoryRecords
 
 
@@ -36,6 +36,7 @@ def attachments(monkeypatch):
         content.stored[file.storage_key] = data
     monkeypatch.setattr(boundary, "_operations", reads, raising=False)
     monkeypatch.setattr(boundary, "_open_scope", lambda *_: nullcontext(), raising=False)
+    return reads
 
 
 def event(event_id, *entries):
@@ -66,3 +67,35 @@ def test_photo_too_large_for_the_run_is_named_in_the_note(attachments):
     sent = run_files(None, "test", message, max_bytes=4)
     assert sent == {}
     assert "lunch.jpg" in attachments_note(None, "test", message, sent=set(sent))
+
+
+def test_agent_note_names_the_first_five_attachments_in_message_order(attachments):
+    ids = [f"n{i}" for i in reversed(range(6))]
+    for file_id in ids:
+        file = File(file_id, f"{file_id}.md", workspace_id="test", visibility="public", content_type="text/markdown")
+        attachments.files.records[file.id] = file
+        attachments.stored.stored[file.storage_key] = b"text"
+    message = event("m-reversed", *({"fileId": file_id, "filename": f"name-{i}.md"} for i, file_id in enumerate(ids)))
+
+    found = readable_attachments(None, "test", message)
+    assert [(record.id, name) for record, name in found] == [(file_id, f"name-{i}.md") for i, file_id in enumerate(ids[:5])]
+    assert [line for line in attachments_note(None, "test", message).splitlines() if line.startswith("---")] == [
+        f"--- name-{i}.md (text/markdown) ---" for i in range(5)
+    ]
+
+
+def test_a_named_reader_does_not_use_earlier_attachments(attachments, monkeypatch):
+    earlier_lookups = []
+    original = attachments.attached_items
+
+    def read_items(items, earlier):
+        earlier_lookups.append(earlier)
+        previous = None if earlier is None else lambda _: [[{"fileId": "photo"}]]
+        return original(items, previous)
+
+    monkeypatch.setattr(attachments, "attached_items", read_items)
+    ask = {"id": "ask-1", "source": "openagents:agent-alpha", "target": "channel/general",
+           "timestamp": 1_700_000_000_000, "payload": {"content": "what is in it?"}}
+
+    assert readable_attachments(None, "test", ask, reader_address="openagents:agent-alpha") == []
+    assert earlier_lookups == [None]
