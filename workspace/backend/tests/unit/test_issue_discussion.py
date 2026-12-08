@@ -56,11 +56,11 @@ def test_exact_mentions_match_once_in_candidate_order():
 def test_passive_comments_keep_the_author_and_text_without_starting_work(text, author):
     operation, work, issues = issue_service()
     receipt = operation.comment("issue", author, READER, CommentDraft(text))
-    assert receipt.comment == {"content": text}
+    assert receipt.comment["content"] == text
     assert (receipt.channel, receipt.dispatch_error, receipt.wake) == (None, None, None)
     assert operation.discussion.appended == [(author, text, [], None)]
     assert work.commits == [["comment", "activity"] if author.source.startswith("human:") else ["comment"]]
-    assert issues.issue.status == "open" and issues.rooms == [] and operation.rooms.posts == []
+    assert issues.issue.status == "open" and issues.room_links["issue"] == [] and operation.rooms.posts == []
 
 
 def test_only_agents_on_the_roster_start_work_and_closed_issues_refuse_the_request():
@@ -91,7 +91,8 @@ def test_issue_request_permission(status, personal, grant, has_roster, setting, 
 
 def test_hidden_work_and_unreadable_attachments_do_not_enter_readback():
     operation, _, issues = issue_service()
-    issues.rooms = [room("public"), room("private")]
+    issues.room_links["issue"] = [room("public"), room("private")]
+    operation.approvals.approval_rows.update(public=["public"], private=["private"])
     issues.issue.file_ids = ["visible", "hidden"]
     issues.issue.knowledge_ids = ["allowed", "other"]
     result = operation.read_discussion("issue", READER)
@@ -110,7 +111,7 @@ def test_new_work_commits_comment_room_link_post_and_status_separately(content):
     result = operation.comment("issue", ALICE, READER, CommentDraft(content))
     assert result.dispatch_error is None
     assert result.channel == "issue-work-new" and result.wake.target == "channel/issue-work-new"
-    assert result.comment == {"content": content}
+    assert result.comment["content"] == content
     assert (issues.issue.status, issues.issue.assignee) == ("in_progress", None)
     assert operation.rooms.posts[0][1].agents == ("agent-alpha",)
     assert work.commits == [["comment", "activity"], ["room creation"], ["issue link"], ["kickoff"],
@@ -133,7 +134,7 @@ def test_failed_kickoff_does_not_undo_comment_room_or_link():
     operation, work, issues = issue_service(failure=True)
     result = operation.comment("issue", ALICE, READER, CommentDraft("@agent-alpha check this"))
     assert result.dispatch_error == WORK_FAILED and result.wake is None
-    assert result.comment == {"content": "@agent-alpha check this"}
+    assert result.comment["content"] == "@agent-alpha check this"
     assert issues.issue.status == "open"
     assert work.commits == [["comment", "activity"], ["room creation"], ["issue link"]]
     assert work.rollbacks == [["kickoff"]]
@@ -142,15 +143,15 @@ def test_failed_kickoff_does_not_undo_comment_room_or_link():
 def test_failed_creation_keeps_the_saved_comment_and_does_not_start_work():
     operation, work, issues = issue_service(failure="room")
     receipt = operation.comment("issue", ALICE, READER, CommentDraft("@agent-alpha check this"))
-    assert receipt.comment == {"content": "@agent-alpha check this"}
+    assert receipt.comment["content"] == "@agent-alpha check this"
     assert (receipt.dispatch_error, receipt.channel, receipt.wake) == (WORK_FAILED, None, None)
-    assert issues.issue.status == "open" and issues.rooms == []
+    assert issues.issue.status == "open" and issues.room_links["issue"] == []
     assert work.commits == [["comment", "activity"]] and work.rollbacks == [[]]
 
 
 def test_continuation_omits_room_and_link_commits():
     operation, work, issues = issue_service()
-    issues.rooms = [room("existing-work"), room("private")]
+    issues.room_links["issue"] = [room("existing-work"), room("private")]
     result = operation.comment("issue", ALICE, READER, CommentDraft("@agent-alpha check this"))
     assert result.channel == "existing-work"
     assert result.wake.payload["content"] == "@agent-alpha check this"
@@ -161,7 +162,7 @@ def test_mentions_continue_the_latest_room_and_replies_use_the_referenced_room()
     operation, _, issues = issue_service()
     first, newer = room("existing-work"), room("newer")
     newer.last_event_at = first.last_event_at + 1
-    issues.rooms = [first, newer]
+    issues.room_links["issue"] = [first, newer]
     quote = "\n> @agent-beta old request"
     continued = operation.comment("issue", ALICE, READER, CommentDraft("@agent-alpha Follow up" + quote))
     replied = operation.comment("issue", ALICE, READER, CommentDraft("@agent-alpha Fix this one" + quote,
@@ -169,7 +170,7 @@ def test_mentions_continue_the_latest_room_and_replies_use_the_referenced_room()
     assert [continued.channel, replied.channel] == [newer.name, first.name]
     assert [entry[2] for entry in operation.rooms.posts] == ["@agent-alpha Follow up" + quote, "@agent-alpha Fix this one" + quote]
     assert [entry[1].agents for entry in operation.rooms.posts] == [("agent-alpha",), ("agent-alpha",)]
-    assert issues.rooms == [first, newer]
+    assert issues.room_links["issue"] == [first, newer]
 
 
 @pytest.mark.parametrize(("case", "reason", "message"), [
@@ -183,7 +184,7 @@ def test_mentions_continue_the_latest_room_and_replies_use_the_referenced_room()
 def test_invalid_issue_work_reply_saves_nothing(case, reason, message):
     operation, work, issues = issue_service()
     if case != "unlinked":
-        issues.rooms = [room("existing-work", status="archived" if case == "archived" else "active")]
+        issues.room_links["issue"] = [room("existing-work", status="archived" if case == "archived" else "active")]
     if case == "thinking":
         operation.discussion.events["event"].payload["message_type"] = "thinking"
     issues.issue.participants.append({"source": "openagents:agent-beta", "name": "Beta"})
@@ -200,7 +201,7 @@ def test_invalid_issue_work_reply_saves_nothing(case, reason, message):
 def test_copy_refuses_unlinked_or_nonchat_results(case):
     operation, work, issues = issue_service()
     if case != "unlinked":
-        issues.rooms = [room("existing-work")]
+        issues.room_links["issue"] = [room("existing-work")]
     if case == "human":
         operation.discussion.events["event"].source = ALICE.source
     elif case == "status":
@@ -222,13 +223,16 @@ def test_kickoff_keeps_issue_and_comment_context_and_excludes_private_room_posts
     evidence = FileView("evidence", "evidence.txt", "text/plain", 5)
     operation.attachments.records["evidence"] = IssueFileFact(File("evidence", "private"), True, True)
     operation.attachments.shareable.add("evidence")
-    operation.discussion.files["evidence"] = evidence
-    issues.issue.file_ids = ["evidence"]
+    issue_file = FileView("existing-file", "manual.txt", "text/plain", 10)
+    operation.discussion.files.update({"evidence": evidence, "existing-file": issue_file})
+    issues.issue.file_ids = ["existing-file"]
     issues.issue.knowledge_ids = ["issue-guide"]
     issues.issue.description = "Earlier context mentions @agent-beta"
     public, private = room("public"), room("private")
     public.participants = private.participants = [BETA]
-    issues.rooms = [public, private]
+    ordinary_chat = room("shipping-chat", is_channel=True)
+    ordinary_chat.participants = [BETA]
+    issues.room_links["issue"] = [public, private, ordinary_chat]
     receipt = operation.comment("issue", ALICE, READER, CommentDraft(
         "@agent-alpha investigate", file_ids=("evidence",), knowledge_ids=("request", "request"),
     ))
@@ -238,9 +242,28 @@ def test_kickoff_keeps_issue_and_comment_context_and_excludes_private_room_posts
     assert request.agents == ("agent-alpha",)
     assert "Earlier context mentions @agent-beta" in content and "@knowledge:issue-guide" in content
     assert "@knowledge:runtime-guide" in content and "openagents:agent-alpha): public" in content
-    assert "openagents:agent-alpha): private" not in content and files == [evidence]
+    assert "openagents:agent-alpha): private" not in content and "shipping-chat" not in content
+    assert files == [issue_file, evidence]
     assert issues.issue.knowledge_ids == ["issue-guide"] and issues.issue.assignee is None
     assert operation.attachments.promoted == ["evidence"] and work.committed == 5
+
+
+def test_kickoff_inherits_issue_files_when_the_comment_has_none():
+    operation, _, issues = issue_service()
+    source = FileView("guide", "guide.pdf", "application/pdf", 46)
+    issues.issue.file_ids = [source.file_id]
+    operation.discussion.files[source.file_id] = source
+    operation.comment("issue", ALICE, READER, CommentDraft("@agent-alpha review the guide"))
+    assert operation.rooms.posts[0][3] == [source]
+
+
+def test_only_direct_mentions_of_roster_agents_receive_kickoff():
+    operation, _, issues = issue_service()
+    issues.issue.description = "@agent-beta is mentioned in background context"
+    operation.comment("issue", ALICE, READER, CommentDraft("Please investigate @agent-alpha. Ask @agent-beta later."))
+    _, request, content, _ = operation.rooms.posts[0]
+    assert request.agents == ("agent-alpha",)
+    assert "@agent-beta is mentioned in background context" in content
 
 
 @pytest.mark.parametrize(("kind", "availability"), [
@@ -303,13 +326,13 @@ def test_room_effect_rechecks_access_before_its_own_write(event_writes, prior_co
     assert receipt.dispatch_error == WORK_FAILED and receipt.wake is None and receipt.channel is None
     assert issues.issue.status == "open"
     assert work.commits == [["comment", "activity"], *prior_commits]
-    assert [linked.name for linked in issues.rooms] == (["issue-work-new"] if prior_commits else [])
+    assert [linked.name for linked in issues.room_links["issue"]] == (["issue-work-new"] if prior_commits else [])
     assert operation.rooms.commits_before_authorization == checks
 
 
 def test_copy_returns_a_stored_receipt_and_releases_the_issue_lock():
     operation, work, issues = issue_service()
-    issues.rooms = [room("existing-work")]
+    issues.room_links["issue"] = [room("existing-work")]
     stored = {"id": "copied", "source_event_id": "event"}
     operation.discussion.copies[("issue", "event")] = stored
     receipt = operation.copy_linked_result("12", ALICE, READER, "event", CommentDraft("", file_ids=("bad",)))
@@ -321,7 +344,7 @@ def test_copy_returns_a_stored_receipt_and_releases_the_issue_lock():
 @pytest.mark.parametrize("winner_exists", [True, False], ids=["found-by-route-key", "numeric-route-miss"])
 def test_copy_collision_uses_the_submitted_route_key(winner_exists):
     operation, work, issues = issue_service()
-    issues.rooms = [room("existing-work")]
+    issues.room_links["issue"] = [room("existing-work")]
     work.copy_collision = True
     winner = {"id": "winner", "source_event_id": "event"}
     if winner_exists:
@@ -364,13 +387,18 @@ def test_adding_a_person_and_agent_twice_does_not_duplicate_the_roster_or_start_
     operation, work, issues = issue_service()
     issues.issue.participants = []
     operation.access.participants[("agent", "agent-alpha")] = ParticipantFact(BOT.name)
-    contents = [ParticipantEntry("human", ALICE.source.removeprefix("human:").upper()),
+    operation.access.participants[("human", "reader@example.net")] = ParticipantFact("Reader")
+    ben = IssueAuthor("human:ben@example.net", "Ben")
+    contents = [ParticipantEntry("human", "READER@example.net"),
                 ParticipantEntry("agent", "agent-alpha")]
-    expected = [{"source": ALICE.source, "name": ALICE.name}, {"source": BOT.source, "name": BOT.name}]
+    expected = [{"source": "human:reader@example.net", "name": "Reader"}, {"source": BOT.source, "name": BOT.name}]
     for _ in range(2):
-        assert operation.add_participants("issue", ALICE, contents) == expected
+        assert operation.add_participants("issue", ben, contents) == expected
     assert issues.issue.participants == expected
-    assert issues.issue.status == "open" and issues.rooms == [] and operation.rooms.posts == []
+    assert {entry["source"] for entry in operation.read_discussion("issue", READER).participants} == {
+        ALICE.source, "human:reader@example.net", BOT.source,
+    }
+    assert issues.issue.status == "open" and issues.room_links["issue"] == [] and operation.rooms.posts == []
     assert all(not isinstance(effect, tuple) or effect[1] == set() for effect in work.commits[-1])
 
 
@@ -384,7 +412,7 @@ def test_remove_agent_persists_the_tombstone():
 def test_tombstone_blocks_an_inferred_agent_until_it_is_added_again():
     operation, work, issues = issue_service()
     linked = room("existing-work")
-    issues.rooms = [linked]
+    issues.room_links["issue"] = [linked]
     issues.issue.participants = []
     operation.access.participants[("agent", "agent-alpha")] = ParticipantFact(BOT.name)
     participants = operation.read_discussion("issue", READER).participants
@@ -402,7 +430,7 @@ def test_tombstone_blocks_an_inferred_agent_until_it_is_added_again():
     operation.add_participants("issue", ALICE, [entry])
     active = operation.comment("issue", ALICE, READER, CommentDraft("@agent-alpha Follow up"))
     assert active.channel == linked.name and active.wake is not None
-    assert issues.rooms == [linked]
+    assert issues.room_links["issue"] == [linked]
 
 
 def test_set_agent_sharing_persists_the_preference_and_roster_without_touching_activity():

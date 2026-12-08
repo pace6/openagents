@@ -20,6 +20,7 @@ from app.models import (
     IssueAgentSharing,
     IssueComment,
     IssueThread,
+    KanbanTask,
     Node,
     ResourceGrant,
     User,
@@ -203,6 +204,7 @@ def test_new_work_saves_comment_room_link_kickoff_and_progress_separately(
     issue = create(client, workspace, member, description="Diagnostic context")
     iid = issue["id"]
     add_agent(client, workspace, iid, member)
+    add_agent(client, workspace, iid, member)
     wake = AsyncMock()
     published = []
     monkeypatch.setattr(cloud_agent, "invoke_cloud_agents", wake)
@@ -246,6 +248,7 @@ def test_new_work_saves_comment_room_link_kickoff_and_progress_separately(
     assert "Requested work: @agent-alpha Check the receipt" in stored_post.payload["content"]
     assert "Diagnostic context" in stored_post.payload["content"]
     assert db.get(Issue, iid).status == "in_progress"
+    assert db.scalars(select(KanbanTask).where(KanbanTask.issue_id == iid)).all() == []
     poll = {"network": workspace["id"], "type": "workspace.message.posted"}
     agent_page = saved(client.get("/v1/events", headers=machine(workspace),
                                   params=poll | {"target_agents": "agent-alpha"}))
@@ -455,6 +458,7 @@ def test_issue_read_merges_history_by_time_then_id_and_copies_a_result_once(clie
         IssueComment.issue_id == iid, IssueComment.source_event_id == "a-reply"
     )).all() == [first["id"]]
     reread = saved(client.get(url(workspace, f"/{iid}"), headers=member))
+    assert reread["status"] == "open"
     assert [(c["id"], c["kind"]) for c in reread["comments"]] == [
         ("b-comment", "comment"), ("c-approval", "approval"), (first["id"], "result"),
     ]

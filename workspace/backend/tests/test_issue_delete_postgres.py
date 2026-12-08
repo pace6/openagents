@@ -3,11 +3,14 @@
 import logging
 from types import SimpleNamespace
 
+import pytest
 from sqlalchemy import event, select
+from sqlalchemy.orm import Session
 
 from app.infrastructure.postgres.conversations import open_read_scope
-from app.infrastructure.postgres.issues import PostgresIssueBridges, PostgresIssues
-from app.models import Issue, WorkflowRun, Workspace
+from app.infrastructure.postgres.issues import PostgresIssueBridges
+from app.models import Channel, Issue, IssueThread, WorkflowRun, Workspace
+from tests.characterization_helpers import saved, sign_in  # noqa: F401
 from tests.postgres_helpers import pg  # noqa: F401
 
 
@@ -38,30 +41,50 @@ def test_cancel_workflow_updates_only_live_runs_of_the_retired_room(db):
     }
 
 
-def test_delete_logs_the_issue_and_retired_room_before_commit(db, pg, caplog):
-    """Issues.delete publishes its audit line in the issue's deletion transaction."""
+@pytest.mark.smoke
+def test_delete_request_cancels_and_audits_in_one_transaction(client, db, pg, sign_in, caplog):
+    """Issues.delete and IssueBridges.cancel_workflow share the signed delete request's commit."""
     workspace = Workspace(name="Issue delete audit")
     db.add(workspace)
     db.flush()
     workspace_id = str(workspace.id)
     issue = Issue(id="issue", number=1, workspace_id=workspace_id, title="Retire workflow",
                   created_by="human:author@issue.test")
-    db.add(issue)
+    retired = Channel(workspace_id=workspace_id, name="issue-work-cancel", status="active")
+    kept = Channel(workspace_id=workspace_id, name="kept-room", status="active")
+    db.add_all([issue, retired, kept])
+    db.flush()
+    db.add_all([IssueThread(issue_id=issue.id, channel_id=room.id) for room in (retired, kept)])
+    original = {"running": "running", "paused": "paused", "completed": "completed", "unrelated": "running"}
+    for key, status in original.items():
+        room = kept if key == "unrelated" else retired
+        db.add(WorkflowRun(id=key, workspace_id=workspace_id, channel_name=room.name, status=status, snapshot={}))
     db.commit()
-    retired = SimpleNamespace(name="issue-work-cancel")
+    auth = sign_in({"id": workspace_id}, "author")
     audit = (f"issue deleted ws={workspace_id} id=issue title='Retire workflow' "
              "by=author@issue.test retired=['issue-work-cancel']")
-    audits_at_commit = []
+    before_commit = []
 
     def capture_at_commit(_connection):
-        audits_at_commit.append([record.getMessage() for record in caplog.records if record.name == "app.routers.issues"])
+        logs = [record.getMessage() for record in caplog.records if record.name == "app.routers.issues"]
+        with Session(pg) as reader:
+            before_commit.append((reader.get(Issue, "issue") is not None,
+                                  dict(reader.execute(select(WorkflowRun.id, WorkflowRun.status)).all()), logs))
 
     event.listen(pg, "commit", capture_at_commit)
     try:
-        with caplog.at_level(logging.INFO, logger="app.routers.issues"), open_read_scope(db, workspace_id):
-            PostgresIssues().delete(issue, [retired], "author@issue.test")
-            db.commit()
+        with caplog.at_level(logging.INFO, logger="app.routers.issues"):
+            assert saved(client.delete("/v1/issues/issue", params={"network": workspace_id}, headers=auth)) == {
+                "id": "issue", "deleted": True,
+            }
     finally:
         event.remove(pg, "commit", capture_at_commit)
-    assert audits_at_commit == [[audit]]
-    assert db.get(Issue, "issue") is None
+    assert before_commit == [(True, original, [audit])]
+    with Session(pg) as reader:
+        assert reader.get(Issue, "issue") is None
+        assert dict(reader.execute(select(WorkflowRun.id, WorkflowRun.status)).all()) == {
+            **original, "running": "cancelled", "paused": "cancelled",
+        }
+        assert dict(reader.execute(select(Channel.name, Channel.status)).all()) == {
+            "issue-work-cancel": "deleted", "kept-room": "active",
+        }
