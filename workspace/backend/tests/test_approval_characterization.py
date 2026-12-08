@@ -572,10 +572,13 @@ def test_hosted_decision_delivery_and_connector_poll_are_independent(
                                "reject" if decision == "reject" else "approve"))
         assert resolved["status"] == {"approve": "approved", "reject": "rejected", "partial": "pending"}[decision]
 
-    def poll(target):
-        return saved(client.get("/v1/events", headers=machine(workspace), params={
-            "network": ws_id, "type": "workspace.message.posted", "target_agents": target,
-        }))["events"]
+    def poll(target=None):
+        params = {"network": ws_id, "type": "workspace.message.posted"}
+        if target is None:
+            params["channel"] = channel
+        else:
+            params["target_agents"] = target
+        return saved(client.get("/v1/events", headers=machine(workspace), params=params))["events"]
 
     agent_events = [item for item in poll("agent-alpha") if item["metadata"].get("approval_id") == approval_id]
     other_events = [item for item in poll("agent-beta") if item["metadata"].get("approval_id") == approval_id]
@@ -586,9 +589,9 @@ def test_hosted_decision_delivery_and_connector_poll_are_independent(
         if decision == "partial":
             assert approval.resolution_event_id is None
             assert approval.policy_requirements["approved_by"] == ["first-reviewer@issue.test"]
-            assert len(agent_events) == len(other_events) == 1
-            (notice,) = agent_events
-            assert notice["id"] == other_events[0]["id"]
+            assert agent_events == other_events == []
+            (notice,) = [item for item in poll() if item["metadata"].get("approval_id") == approval_id
+                         and item["source"] == "human:first-reviewer@issue.test"]
             assert notice["payload"]["message_type"] == "approval"
             assert not notice["metadata"].get("target_agents")
             assert starts == []

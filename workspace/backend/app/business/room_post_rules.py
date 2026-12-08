@@ -16,6 +16,18 @@ from app.business.room_routing import (
     title_from_message,
 )
 
+
+class InvalidMessageTarget(ValueError):
+    pass
+
+
+def require_message_target(target: str) -> None:
+    for prefix in ("channel/", "human:", "openagents:"):
+        if target.startswith(prefix) and target[len(prefix):].strip():
+            return
+    raise InvalidMessageTarget("target must be a room (channel/…), a person (human:…) or a bot (openagents:…)")
+
+
 @dataclass(frozen=True)
 class RoomAgent:
     agent_name: str
@@ -118,6 +130,7 @@ class RoomPostRules:
 
     async def prepare(self, request: RoomPostMessage, *,
                       mention_rule: HumanMentionRule = HumanMentionRule.ANYWHERE) -> PreparedRoomPost:
+        require_message_target(request.target)
         message = replace(request, payload=dict(request.payload or {}),
                           metadata={key: value for key, value in (request.metadata or {}).items()
                                     if key not in PRIVATE_METADATA})

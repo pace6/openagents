@@ -137,6 +137,7 @@ def test_guest_later_mention_wakes_the_named_bot_without_group_expansion(client,
     share = published_share(client)
     room = db.query(Channel).filter_by(workspace_id=share["workspaceId"], name=share["channel"]["name"]).one()
     room.response_mode = "passive"
+    db.get(WorkspaceMember, (share["workspaceId"], "pr-reviewer")).capabilities = [GUEST_CAPABILITY]
     db.add(WorkspaceMember(workspace_id=share["workspaceId"], agent_name="proofreader",
                            status="online", capabilities=[GUEST_CAPABILITY]))
     db.add(ChannelMember(channel_id=room.id, agent_name="proofreader"))
@@ -149,6 +150,8 @@ def test_guest_later_mention_wakes_the_named_bot_without_group_expansion(client,
         headers={"X-Guest-Session": guest["session"]},
     ))
 
+    stored = db.get(EventRecord, message["id"])
+    assert stored.metadata_["target_agents"] == (["pr-reviewer"] if wakes_reviewer else ["__no_response__"])
     for name, addressed in (("pr-reviewer", wakes_reviewer), ("proofreader", False)):
         polled = saved(client.get("/v1/events", params={
             "network": share["workspaceId"], "channel": room.name,

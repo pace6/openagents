@@ -91,24 +91,6 @@ def test_raw_reserved_kind_is_rejected_without_a_record(client, db, workspace, k
     assert db.scalars(select(EventRecord).where(EventRecord.network_id == workspace['id'], EventRecord.type == kind)).all() == []
 
 
-def test_raw_legacy_broadcast_reaches_both_inboxes(client, workspace):
-    response = client.post('/v1/join', headers={'X-Workspace-Token': workspace['token']}, json={
-        'agent_name': 'agent-beta', 'token': workspace['token'], 'network': workspace['id'],
-    })
-    assert response.status_code == 200
-    body = {'type': 'workspace.message.posted', 'source': 'human:sender', 'target': 'core',
-            'visibility': 'network', 'payload': {'content': 'Compatibility broadcast'}}
-    result = post(client, workspace, body)
-    assert result.status_code == 200
-    saved = result.json()['data']
-    assert saved['target'] == 'core'
-    assert 'target_agents' not in saved['metadata']
-    for agent in ('agent-alpha', 'agent-beta'):
-        page = poll(client, workspace, type=body['type'], target_agents=agent)
-        assert page['events'] == [{**saved, 'visibility': 'network'}]
-        assert page['next_cursor'] == saved['id']
-
-
 def test_raw_room_message_bypasses_the_opaque_event_port(client, db, workspace, monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import Mock

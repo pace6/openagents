@@ -122,19 +122,16 @@ def prepare(facts, source="human:alice@example.test", content="Review OAuth", **
     return asyncio.run(RoomPostRules(facts).prepare(event))
 
 
-def test_workspace_address_stamps_identity_without_room_routing(facts):
-    event = RoomPostMessage(**vars(message(target=WorkspaceAddress("core"), visibility="network",
-                                           payload={"content": "@writer review this"})))
+@pytest.mark.parametrize("target", ["core", "channel/", "human:", "openagents:"])
+def test_bare_or_incomplete_message_target_is_refused_before_routing(facts, target):
+    address = RoomAddress(target) if target.startswith("channel/") else WorkspaceAddress(target)
+    event = RoomPostMessage(**vars(message(target=address, visibility="direct")))
 
-    plan = asyncio.run(RoomPostRules(facts).prepare(event))
+    with pytest.raises(ValueError) as refused:
+        asyncio.run(RoomPostRules(facts).prepare(event))
 
-    assert plan.message.target == "core"
-    assert plan.message.visibility == "network"
-    assert plan.message.payload["sender_display_name"] == "Alice"
-    assert "target_agents" not in plan.message.metadata
-    assert not plan.changes.agents_to_join and not plan.changes.notices
-    assert not plan.check_archive and not plan.check_title and not plan.route_completion
-    assert facts.trace == ["read_agents", ("citation", None)]
+    assert str(refused.value) == "target must be a room (channel/…), a person (human:…) or a bot (openagents:…)"
+    assert not facts.trace
 
 
 def test_first_human_post_routes_with_the_projected_title_and_active_state(facts):

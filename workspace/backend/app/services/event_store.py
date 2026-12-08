@@ -1254,47 +1254,15 @@ class EventStore:
                 )
 
         if target_agents:
-            # Return only events routed to this agent — mirrors the adapter's
-            # client-side `target_agents` filter so agents stop pulling the whole
-            # network's traffic and discarding ~(N-1)/N of it.
-            #
-            # The set matches exactly what the adapter keeps (verified against live
-            # traffic — this filter == the client filter for every agent):
-            #   • events whose metadata.target_agents contains this agent, PLUS
-            #   • *untargeted human* messages (no target_agents key) — the adapter
-            #     broadcasts those.
-            # Untargeted *agent/system* messages are the bulk of a busy workspace's
-            # traffic (agent-to-agent chatter) and the adapter always discards them
-            # when they carry no target list, so returning them was the difference
-            # between "filter is correct" and "filter actually reduces load". They
-            # are excluded here. Events targeted at *other* agents and the
-            # `["__no_response__"]` sentinel are excluded too.
             if db.bind.dialect.name == "postgresql":
-                # `@>` array containment (GIN-friendly); `? 'target_agents'` detects
-                # the untargeted case, scoped to human senders.
-                query = query.where(
-                    or_(
-                        EventRecord.metadata_.contains({"target_agents": [target_agents]}),
-                        and_(
-                            EventRecord.source.startswith("human:"),
-                            ~EventRecord.metadata_.has_key("target_agents"),
-                        ),
-                    )
-                )
+                query = query.where(EventRecord.metadata_.contains({"target_agents": [target_agents]}))
             else:
-                # SQLite (tests): no JSONB operators — fall back to a text match.
-                # Over-inclusive on the containment side but safe; the adapter
-                # re-filters client-side.
-                meta_text = cast(EventRecord.metadata_, Text)
-                query = query.where(
-                    or_(
-                        meta_text.like(f'%"{target_agents}"%'),
-                        and_(
-                            EventRecord.source.startswith("human:"),
-                            meta_text.notlike('%target_agents%'),
-                        ),
-                    )
-                )
+                path = "$.target_agents"
+                recipients = func.json_each(EventRecord.metadata_, path).table_valued("value", "type")
+                has_recipient = select(1).select_from(recipients).where(
+                    recipients.c.type == "text", recipients.c.value == target_agents,
+                ).exists()
+                query = query.where(func.json_type(EventRecord.metadata_, path) == "array", has_recipient)
 
         if search:
             # Search within payload JSON for content field (works with both JSONB and JSON)

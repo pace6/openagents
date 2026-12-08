@@ -567,6 +567,7 @@ def pass_back(cfg, fields: dict) -> str:
 async def post_text(db, cfg, fields: dict, text, files=None, owner: Optional[str] = None, *, read_attachments) -> dict:
     """Post a bot's answer, with any files from Files, where a wake points (Grok Bot, ChatGPT dots)."""
     from app.business.files import FileRejected
+    from app.business.room_post_rules import InvalidMessageTarget
     from app.services.cloud_agent import _post_response
 
     text = (text or "").strip() if isinstance(text, str) else ""
@@ -615,6 +616,8 @@ async def post_text(db, cfg, fields: dict, text, files=None, owner: Optional[str
             explicit_targets=called, dispatch_room_mentions=channel is not None,
             in_reply_to=fields.get("e"), trigger_source=fields.get("s") or None,
         )
+    except InvalidMessageTarget as exc:
+        return _tool_text(str(exc), error=True)
     except HTTPException as exc:
         return _tool_text(str(exc.detail), error=True)
     if virtual and reply_rule.is_no_reply(text) and not attached:

@@ -105,7 +105,7 @@ def test_thread_history_accepts_the_addressed_message_excluded_from_the_page():
     assert messages.lookups == []
 
 
-def test_take_inbox_uses_the_agents_cursor_and_keeps_broadcasts(db, workspace):
+def test_take_inbox_uses_the_agents_cursor_and_excludes_untargeted_rows(db, workspace):
     wid = workspace["id"]
     items = []
     for timestamp, recipients in enumerate((["agent"], ["agent"], None, ["someone-else"]), 1):
@@ -119,7 +119,7 @@ def test_take_inbox_uses_the_agents_cursor_and_keeps_broadcasts(db, workspace):
 
     with conversation_reads(db, wid, head=lambda: None) as operations:
         page = operations.take_inbox("agent", inbox_poll(items[0]))
-    assert [row.id for row in page.rows] == items[1:3]
+    assert [row.id for row in page.rows] == [items[1]]
 
 
 def test_take_inbox_rolls_back_if_it_cannot_return_the_page():

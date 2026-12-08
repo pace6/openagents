@@ -43,6 +43,7 @@ from app.boundary.network_events import is_room_stopped, poll_network_events, po
 from app.business.conversations import AppendedMessage, AssistantHistory, AssistantTimeline, Poll
 from app.business.network_events import CONTROL_EVENT, CommandSessionRevoked
 from app.business.room_messages import AppendedRoomMessage, RoomMessageRejected, RoutingAssignment
+from app.business.room_post_rules import InvalidMessageTarget
 from app.database import SessionLocal, get_db
 from app.models import Channel, ChannelMember, EventRecord, Node, Workspace
 from app.response import ResponseCode, json_response, success_response
@@ -384,6 +385,8 @@ def _post_http_direct_message(event, context, background_tasks, key):
         ))
     except DeliveryConflict as exc:
         return json_response(ResponseCode.CONFLICT, str(exc))
+    except InvalidMessageTarget as exc:
+        return json_response(ResponseCode.UNPROCESSABLE_ENTITY, str(exc))
     except DirectMessageRejected as exc:
         return json_response(ResponseCode.UNAUTHORIZED, str(exc))
     except EventRejected as exc:
@@ -416,6 +419,8 @@ def _post_http_room_message(event, context, background_tasks, key, preview_url):
         ))
     except DeliveryConflict as exc:
         return json_response(ResponseCode.CONFLICT, str(exc))
+    except InvalidMessageTarget as exc:
+        return json_response(ResponseCode.UNPROCESSABLE_ENTITY, str(exc))
     except RoomMessageRejected as exc:
         return json_response(ResponseCode.UNAUTHORIZED, str(exc))
     except EventRejected as exc:
@@ -770,7 +775,7 @@ def poll_events(
     target: Optional[str] = Query(None, description="Filter by target address"),
     channel: Optional[str] = Query(None, description="Filter by channel name"),
     type: Optional[str] = Query(None, description="Filter by event type prefix"),
-    target_agents: Optional[str] = Query(None, description="Filter to events routed to this agent (metadata.target_agents contains it, plus untargeted events). Server-side counterpart of the adapter's client-side target filter."),
+    target_agents: Optional[str] = Query(None, description="Filter to events whose metadata.target_agents includes this agent."),
     conversation: Optional[str] = Query(None, description="Filter to DM conversation between two agents (comma-separated addresses)"),
     search: Optional[str] = Query(None, description="Search message content (case-insensitive)"),
     member: Optional[str] = Query(None, description="Filter to channels where this agent is a member"),
@@ -806,7 +811,7 @@ def _poll_events_impl(
     target: Optional[str] = Query(None, description="Filter by target address"),
     channel: Optional[str] = Query(None, description="Filter by channel name"),
     type: Optional[str] = Query(None, description="Filter by event type prefix"),
-    target_agents: Optional[str] = Query(None, description="Filter to events routed to this agent (metadata.target_agents contains it, plus untargeted events). Server-side counterpart of the adapter's client-side target filter."),
+    target_agents: Optional[str] = Query(None, description="Filter to events whose metadata.target_agents includes this agent."),
     conversation: Optional[str] = Query(None, description="Filter to DM conversation between two agents (comma-separated addresses)"),
     search: Optional[str] = Query(None, description="Search message content (case-insensitive)"),
     member: Optional[str] = Query(None, description="Filter to channels where this agent is a member"),

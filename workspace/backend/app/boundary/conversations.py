@@ -13,6 +13,7 @@ from app.business.direct_messages import DirectMessagePort, DirectMessageStaging
 from app.business.room_messages import (
     RecordedNotice, RoomAddress, RoomFollowUps, RoomMessagePort, RoomMessageStaging, RoomPostMessage, WorkspaceAddress,
 )
+from app.business.room_post_rules import require_message_target
 from app.business.room_routing import HumanMentionRule
 
 
@@ -45,7 +46,15 @@ def bind_message_staging(rooms: RoomMessageStaging, direct: DirectMessageStaging
     _staging = rooms, direct, direct_scope, schedule
 
 
+def _direct_message(event) -> Message:
+    require_message_target(event.target)
+    return Message(event.id, event.network, event.type, event.source, event.target,
+                   event.timestamp, event.payload, event.metadata, event.visibility)
+
+
 def _room_post(event) -> RoomPostMessage:
+    # Refuse even if the operation would return a receipt or stage a preapproved post.
+    require_message_target(event.target)
     address = RoomAddress(event.target) if event.target.startswith("channel/") else WorkspaceAddress(event.target)
     return RoomPostMessage(event.id, event.network, event.type, event.source, address,
                            event.timestamp, event.payload, event.metadata, event.visibility)
@@ -66,8 +75,7 @@ async def stage_produced_message(event, workspace, db, *, token=None, bearer=Non
         raise EventRejected("auth", "rejected by guard")
     rooms, direct, direct_scope, schedule = _staging
     if event.target.startswith(("human:", "openagents:")):
-        message = Message(event.id, event.network, event.type, event.source, event.target,
-                          event.timestamp, event.payload, event.metadata, event.visibility)
+        message = _direct_message(event)
         with direct_scope(db, event.network, parent_owns_commit=True, schedule=schedule):
             posted = await direct.stage_message(message, item=item,
                                                 approved=pinned if isinstance(pinned, ApprovedTarget) else None)
@@ -128,8 +136,7 @@ async def _invoke_direct_post(operations: DirectMessagePort, open_scope, event, 
 
     if authorize_event(event, context) is None:
         raise EventRejected("auth", "rejected by guard")
-    message = Message(event.id, event.network, event.type, event.source, event.target,
-                      event.timestamp, event.payload, event.metadata, event.visibility)
+    message = _direct_message(event)
     key = str(key) if key else None
     with open_scope(context.extra["db"], event.network, **scope):
         if item:
