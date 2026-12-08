@@ -343,6 +343,20 @@ Every text that tells a bot this is in `services/reply_rule.py`:
   completed with no text posts nothing (it used to post "(… finished without
   a reply)").
 
+## A routine's clock
+
+Pixel Team #175 (founder, 2026-12-08: routines on Bangkok time): a daily
+routine's `hour`, `minute` and `days` are on its own timezone's clock,
+`routines.timezone`, an IANA name that create and edit (`POST`/`PATCH
+/v1/routines`) take as `timezone`. Left out it is UTC, as every routine was
+before, so a caller that does not know about it is unchanged. The next fire
+is worked out on that clock and stored in UTC (`compute_next_fires_at`): 06:00
+Monday in Asia/Bangkok is 23:00 Sunday UTC. The phone app sends
+`Asia/Bangkok`; the connector's `workspace_create_routine` and
+`workspace_update_routine` take a `timezone` and tell the model to pass the
+team's; the web and the connector's lists show the routine's timezone
+instead of "UTC".
+
 ## Keys in a bot's progress
 
 Pixel Team #174: a connector posts each tool call as a status line

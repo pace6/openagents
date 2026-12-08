@@ -50,6 +50,7 @@ def _fields(routine):
         "created_by": routine.created_by, "channel_name": routine.channel_name,
         "source_channel_name": routine.source_channel_name, "thread_id": routine.thread_id,
         "status": routine.status, "next_fires_at": routine.next_fires_at,
+        "timezone": routine.timezone or "UTC",
     }
 
 

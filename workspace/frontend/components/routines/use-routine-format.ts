@@ -16,7 +16,7 @@ export function useRoutineFormat() {
   const { weekdayLabels } = useFormatters();
   const dayNames = useMemo(() => weekdayLabels(), [weekdayLabels]);
 
-  /** "Daily at 09:00 UTC" / "每天 09:00 UTC" */
+  /** "Daily at 09:00 Asia/Bangkok" / "每天 09:00 UTC": on the routine's own clock. */
   const formatSchedule = useCallback(
     (routine: RoutineItem): string => {
       if (routine.scheduleIntervalMinutes) {
@@ -31,7 +31,7 @@ export function useRoutineFormat() {
 
       const time = `${String(routine.scheduleHour).padStart(2, '0')}:${String(
         routine.scheduleMinute,
-      ).padStart(2, '0')} UTC`;
+      ).padStart(2, '0')} ${routine.timezone || 'UTC'}`;
       const days = routine.scheduleDays;
 
       if (!days || days.length === 7) return t('routines.dailyAt', { time });

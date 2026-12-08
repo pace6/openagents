@@ -1115,7 +1115,7 @@ class WorkspaceClient {
 
   // ── Routines ──
 
-  async createRoutine(workspaceId, channelName, token, { name, message, context, hour, minute, days, interval_minutes, source } = {}) {
+  async createRoutine(workspaceId, channelName, token, { name, message, context, hour, minute, days, interval_minutes, timezone, source } = {}) {
     const body = {
       name,
       message,
@@ -1125,6 +1125,7 @@ class WorkspaceClient {
       source_channel: channelName && !/^routines?:/.test(channelName) ? channelName : undefined,
       source: source || 'openagents:unknown',
     };
+    if (timezone) body.timezone = timezone;
     if (interval_minutes != null) {
       body.interval_minutes = interval_minutes;
     } else {
@@ -1149,13 +1150,14 @@ class WorkspaceClient {
    * `hour`/`minute`/`days`). `status` is 'active' | 'paused' — cancelling
    * still goes through `cancelRoutine`.
    */
-  async updateRoutine(workspaceId, token, routineId, { name, message, context, hour, minute, days, interval_minutes, source, status } = {}) {
+  async updateRoutine(workspaceId, token, routineId, { name, message, context, hour, minute, days, interval_minutes, timezone, source, status } = {}) {
     const body = { network: workspaceId };
     if (name != null) body.name = name;
     if (message != null) body.message = message;
     if (context != null) body.context = context;
     if (source != null) body.source = source;
     if (status != null) body.status = status;
+    if (timezone) body.timezone = timezone;
     if (interval_minutes != null) {
       body.interval_minutes = interval_minutes;
     } else {

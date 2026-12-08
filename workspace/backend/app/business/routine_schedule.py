@@ -1,8 +1,16 @@
-"""Schedule validation and UTC calendar rules shared by routine editors and the scheduler."""
+"""Schedule validation and calendar rules shared by routine editors and the scheduler.
+
+A daily routine's hour and minute are on its own timezone's clock (IANA name,
+`routines.timezone`); UTC when none was given, as every routine was before
+Pixel Team #175. Its next fire is stored in UTC.
+"""
 
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import ClassVar
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+DEFAULT_TIMEZONE = "UTC"
 
 
 @dataclass(frozen=True)
@@ -111,29 +119,45 @@ def _weekdays(days: list[int] | None) -> set[int]:
     return set(range(7) if days is None else days)
 
 
+def validate_timezone(name: str | None) -> str | None:
+    """An IANA timezone name as given, or None when none was; refuses one Python does not know."""
+    if name is None:
+        return None
+    name = name.strip()
+    try:
+        ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise ScheduleRejected(f"timezone must be an IANA name such as Asia/Bangkok, not '{name}'") from exc
+    return name
+
+
 def compute_next_fires_at(hour: int | None, minute: int | None, days: list[int] | None,
-                          interval_minutes: int | None = None, *, now: datetime | None = None) -> datetime:
+                          interval_minutes: int | None = None, *, now: datetime | None = None,
+                          tz: str | None = None) -> datetime:
     now = now if now is not None else datetime.now(timezone.utc)
     if interval_minutes is not None:
         return now + timedelta(minutes=interval_minutes)
-    today = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-    if days is None:
-        return today if today > now else today + timedelta(days=1)
+    # The day and the weekday are the routine's own: 06:00 Monday in Bangkok
+    # is 23:00 Sunday in UTC.
+    zone = ZoneInfo(tz or DEFAULT_TIMEZONE)
+    local = now.astimezone(zone)
     for offset in range(8):
-        candidate = today + timedelta(days=offset)
-        if (now.weekday() + offset) % 7 in days and candidate > now:
+        day = (local + timedelta(days=offset)).date()
+        candidate = datetime(day.year, day.month, day.day, hour, minute, tzinfo=zone).astimezone(timezone.utc)
+        if (days is None or day.weekday() in days) and candidate > now:
             return candidate
-    return today + timedelta(days=1)
+    day = (local + timedelta(days=1)).date()
+    return datetime(day.year, day.month, day.day, hour, minute, tzinfo=zone).astimezone(timezone.utc)
 
 
-def describe_schedule(schedule: RoutineSchedule) -> str:
+def describe_schedule(schedule: RoutineSchedule, tz: str | None = None) -> str:
     interval = schedule.interval_minutes
     if interval is not None:
         if interval >= 60:
             hours, minutes = divmod(interval, 60)
             return f"Every {hours}h{f' {minutes}m' if minutes else ''}"
         return f"Every {interval} minutes"
-    time = f"{schedule.hour:02d}:{schedule.minute:02d} UTC"
+    time = f"{schedule.hour:02d}:{schedule.minute:02d} {tz or DEFAULT_TIMEZONE}"
     if schedule.days is None:
         return f"Every day at {time}"
     names = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")

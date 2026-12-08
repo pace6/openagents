@@ -423,7 +423,8 @@ function buildToolDefs(disabledModules) {
             name: { type: 'string', description: 'Human-readable label for the routine (e.g. "Daily PR Review")' },
             message: { type: 'string', description: 'Short trigger message posted each time the routine fires' },
             context: { type: 'string', description: 'Comprehensive context for the routine: what it should do, background info, goals, relevant details from the current conversation. These instructions are included in every background run. Include the agreed task details. Update these instructions with workspace_update_routine when the team corrects the routine in its source conversation.' },
-            hour: { type: 'integer', description: 'Daily mode: hour in UTC (0-23). Omit if using interval_minutes.' },
+            hour: { type: 'integer', description: 'Daily mode: hour (0-23) on the timezone\'s clock. Omit if using interval_minutes.' },
+            timezone: { type: 'string', description: 'IANA timezone the hour and minute are on, e.g. Asia/Bangkok. Pass the timezone of the people who asked (Asia/Bangkok for a team in Thailand) and give hour/minute on their clock. Omitted: UTC.' },
             minute: { type: 'integer', description: 'Daily mode: minute (0-59). Omit if using interval_minutes.' },
             days: {
               type: 'array',
@@ -453,7 +454,8 @@ function buildToolDefs(disabledModules) {
             name: { type: 'string', description: 'New human-readable label' },
             message: { type: 'string', description: 'New trigger message. Changing it regenerates the routine context unless you also pass context.' },
             context: { type: 'string', description: 'New comprehensive context posted each time the routine fires. Pass this whenever you change what the routine is for.' },
-            hour: { type: 'integer', description: 'Daily mode: hour in UTC (0-23). Omit if using interval_minutes.' },
+            hour: { type: 'integer', description: 'Daily mode: hour (0-23) on the timezone\'s clock. Omit if using interval_minutes.' },
+            timezone: { type: 'string', description: 'IANA timezone the hour and minute are on, e.g. Asia/Bangkok. Pass the timezone of the people who asked (Asia/Bangkok for a team in Thailand) and give hour/minute on their clock. Omitted: UTC.' },
             minute: { type: 'integer', description: 'Daily mode: minute (0-59). Omit if using interval_minutes.' },
             days: {
               type: 'array',
@@ -1212,6 +1214,7 @@ class McpServer {
             minute: args.minute,
             days: args.days,
             interval_minutes: args.interval_minutes,
+            timezone: args.timezone,
             source: `openagents:${this.agentName}`,
           },
         );
@@ -1220,7 +1223,7 @@ class McpServer {
           scheduleStr = `every ${args.interval_minutes} min`;
         } else {
           const daysStr = args.days ? `days [${args.days.join(',')}]` : 'every day';
-          scheduleStr = `at ${String(args.hour).padStart(2,'0')}:${String(args.minute).padStart(2,'0')} UTC, ${daysStr}`;
+          scheduleStr = `at ${String(args.hour).padStart(2,'0')}:${String(args.minute).padStart(2,'0')} ${(result && result.timezone) || args.timezone || 'UTC'}, ${daysStr}`;
         }
         const channel = (result && result.channel_name) || `routine:${result.id}`;
         return text(
@@ -1237,7 +1240,7 @@ class McpServer {
           if (r.schedule_interval_minutes != null) {
             when = `every ${r.schedule_interval_minutes} min`;
           } else {
-            when = `at ${String(r.schedule_hour).padStart(2,'0')}:${String(r.schedule_minute).padStart(2,'0')} UTC` +
+            when = `at ${String(r.schedule_hour).padStart(2,'0')}:${String(r.schedule_minute).padStart(2,'0')} ${r.timezone || 'UTC'}` +
               (r.schedule_days ? ` [days: ${r.schedule_days.join(',')}]` : ' (daily)');
           }
           const state = r.status && r.status !== 'active' ? ` [${r.status}]` : '';
@@ -1259,6 +1262,7 @@ class McpServer {
             minute: args.minute,
             days: args.days,
             interval_minutes: args.interval_minutes,
+            timezone: args.timezone,
             status: args.status,
           },
         );
@@ -1267,7 +1271,7 @@ class McpServer {
           when = `every ${updated.schedule_interval_minutes} min`;
         } else {
           const daysStr = updated.schedule_days ? `days [${updated.schedule_days.join(',')}]` : 'every day';
-          when = `at ${String(updated.schedule_hour).padStart(2,'0')}:${String(updated.schedule_minute).padStart(2,'0')} UTC, ${daysStr}`;
+          when = `at ${String(updated.schedule_hour).padStart(2,'0')}:${String(updated.schedule_minute).padStart(2,'0')} ${updated.timezone || 'UTC'}, ${daysStr}`;
         }
         return text(
           `Routine updated: "${updated.name}" ${when} — status ${updated.status}, next: ${updated.next_fires_at} (id: ${updated.id})`,

@@ -28,6 +28,8 @@ class CreateRoutineRequest(BaseModel):
     channel: str | None = None
     thread_id: str | None = None
     source_channel: str | None = None
+    # IANA name of the clock hour and minute are on (Asia/Bangkok); UTC when left out.
+    timezone: str | None = None
 
 
 class UpdateRoutineRequest(BaseModel):
@@ -51,6 +53,7 @@ class UpdateRoutineRequest(BaseModel):
     source: str | None = None
     source_channel: str | None = None
     status: str | None = None
+    timezone: str | None = None
 
 
 def _schedule(body: CreateRoutineRequest | UpdateRoutineRequest) -> RoutineScheduleInput:
@@ -65,7 +68,7 @@ async def create_routine(
     """Create a recurring scheduled routine."""
     agreement = CreateRoutine(body.name, body.message, body.source, _schedule(body),
                               body.context, body.conversation_history, body.source_channel,
-                              body.channel, body.thread_id)
+                              body.channel, body.thread_id, body.timezone)
     try:
         with routine_request(db, body.network, x_workspace_token, authorization) as (operations, caller):
             routine = await operations.agree_routine(caller, agreement)
@@ -104,7 +107,8 @@ async def update_routine(
     `last_fired_at` history along with it.
     """
     agreement = EditRoutine(routine_id, _schedule(body), body.name, body.message, body.context,
-                            body.conversation_history, body.source, body.source_channel, body.status)
+                            body.conversation_history, body.source, body.source_channel, body.status,
+                            body.timezone)
     try:
         with routine_request(db, body.network, x_workspace_token, authorization) as (operations, caller):
             routine = await operations.agree_routine(caller, agreement)

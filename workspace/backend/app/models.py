@@ -1325,7 +1325,7 @@ class RoutineRecord(Base):
     context = Column(Text, nullable=True)                    # comprehensive background for the routine
     # Daily schedule mode: hour + minute (+ optional days). One of the two
     # modes must be set when the row is created (enforced in the router).
-    schedule_hour = Column(Integer, nullable=True)          # 0-23 UTC
+    schedule_hour = Column(Integer, nullable=True)          # 0-23 on `timezone`'s clock
     schedule_minute = Column(Integer, nullable=True)        # 0-59
     schedule_days = Column(JSONB, nullable=True)            # null=every day, or [0..6] (0=Mon)
     # Interval mode: fire every N minutes. Mutually exclusive with hour/minute.

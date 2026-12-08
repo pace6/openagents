@@ -285,7 +285,8 @@ class RoutineScheduling:
             if schedule is None:
                 # v80's daily-time computation rejects a missing hour or minute.
                 raise TypeError("Due routine has no complete schedule")
-            next_fire = compute_next_fires_at(schedule.hour, schedule.minute, schedule.days, schedule.interval_minutes)
+            next_fire = compute_next_fires_at(schedule.hour, schedule.minute, schedule.days, schedule.interval_minutes,
+                                              tz=row.timezone)
             candidates.append(DueRoutine(row, next_fire))
         return candidates
 

@@ -1406,7 +1406,7 @@ class BaseAdapter {
       const rows = routines.map((r) => {
         const schedule = (r.schedule_interval_minutes != null)
           ? `every ${r.schedule_interval_minutes} min`
-          : `${String(r.schedule_hour ?? 0).padStart(2, '0')}:${String(r.schedule_minute ?? 0).padStart(2, '0')} UTC` +
+          : `${String(r.schedule_hour ?? 0).padStart(2, '0')}:${String(r.schedule_minute ?? 0).padStart(2, '0')} ${r.timezone || 'UTC'}` +
             (r.schedule_days ? ` (days [${r.schedule_days.join(',')}])` : ' daily');
         // A paused routine keeps its last next_fires_at, which is stale (often
         // in the past) — show that it's paused instead of a time it won't fire.

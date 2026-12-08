@@ -12,8 +12,8 @@ from app.business.conversations import UnitOfWork
 from app.business.room_names import PERSONAL_ONLY
 from app.business.rooms import RoomDraft, Rooms
 from app.business.routine_schedule import (
-    RoutineSchedule, RoutineScheduleInput, ScheduleRejected, StoredSchedule, compute_next_fires_at, describe_schedule,
-    revise_schedule, validate_schedule,
+    IntervalSchedule, RoutineSchedule, RoutineScheduleInput, ScheduleRejected, StoredSchedule, compute_next_fires_at, describe_schedule,
+    revise_schedule, validate_schedule, validate_timezone,
 )
 
 
@@ -64,6 +64,8 @@ class CreateRoutine:
     source_channel: str | None = None
     channel: str | None = None
     thread_id: str | None = None
+    # IANA name for the clock hour and minute are on; None = UTC.
+    timezone: str | None = None
 
 
 @dataclass(frozen=True)
@@ -77,6 +79,7 @@ class EditRoutine:
     source: str | None = None
     source_channel: str | None = None
     status: str | None = None
+    timezone: str | None = None
 
 
 @dataclass(frozen=True)
@@ -237,8 +240,8 @@ def run_outcome(replies: list[RoutineReply]) -> str | None:
     return "failed" if all(reply.message_type == "error" or reply.status in _FAILED for reply in answers) else "ok"
 
 
-def _next_fire(schedule: RoutineSchedule) -> datetime:
-    return compute_next_fires_at(schedule.hour, schedule.minute, schedule.days, schedule.interval_minutes)
+def _next_fire(schedule: RoutineSchedule, tz: str | None) -> datetime:
+    return compute_next_fires_at(schedule.hour, schedule.minute, schedule.days, schedule.interval_minutes, tz=tz)
 
 
 class RoutineOperations:
@@ -311,16 +314,17 @@ class RoutineOperations:
 
     async def _create(self, workspace: str, request: CreateRoutine) -> Routine:
         schedule = validate_schedule(request.schedule)
+        tz = validate_timezone(request.timezone) or "UTC"
         agent = self._require_agent(request.source)
         source_room = self._source_room(request.source_channel or request.channel, required=bool(request.source_channel))
         context = request.context or await self.context.prepare(
-            request.name, request.message, describe_schedule(schedule), request.conversation_history,
+            request.name, request.message, describe_schedule(schedule, tz), request.conversation_history,
         )
         queue_name, queue = self._find_queue(agent)
         self.work.write()
         self._stage_queue(queue, agent)
         routine = Routine(str(uuid4()), workspace, request.name, request.message, context, schedule, agent,
-                          queue_name, _next_fire(schedule), source_room, request.thread_id)
+                          queue_name, _next_fire(schedule, tz), source_room, request.thread_id, timezone=tz)
         self.routines.save(routine)
         return routine
 
@@ -329,6 +333,7 @@ class RoutineOperations:
         if current.status == "cancelled":
             raise RoutineRejected(400, "Routine is cancelled")
         schedule = revise_schedule(current.schedule, request.schedule, current.schedule_fields)
+        tz = validate_timezone(request.timezone) or current.timezone or "UTC"
         if request.status is not None and request.status not in ("active", "paused"):
             raise RoutineRejected(400, "status must be 'active' or 'paused' (use DELETE to cancel)")
         agent = self._require_agent(request.source) if request.source is not None else current.created_by
@@ -336,11 +341,14 @@ class RoutineOperations:
                        if request.source_channel is not None else current.source_channel_name)
         if current.schedule is None or schedule is None:
             raise TypeError("A daily schedule requires an hour and minute")
-        previous_fallback = fallback_context(current.name, current.message, describe_schedule(current.schedule))
+        previous_fallback = fallback_context(current.name, current.message,
+                                             describe_schedule(current.schedule, current.timezone))
         name = (request.name or "").strip() or current.name
         message = (request.message or "").strip() or current.message
         queue_name, queue = self._find_queue(agent) if agent != current.created_by else (current.channel_name, None)
         schedule_changed = schedule is not current.schedule
+        # The same hour on another clock is another time.
+        clock_changed = tz != (current.timezone or "UTC") and not isinstance(schedule, IntervalSchedule)
         regenerate = request.context is None and message != current.message
         edited_task = replace(current, name=name, message=message, source_channel_name=source_room)
         assigned_source = ("source_channel_name",) if request.source_channel is not None else ()
@@ -352,26 +360,30 @@ class RoutineOperations:
             self._stage_queue(queue, agent)
             previous = edited_task
             assigned_source = ()
-        context = await self._edit_context(current, request, name, message, schedule, previous_fallback, regenerate)
+        context = await self._edit_context(current, request, name, message, schedule, tz,
+                                           previous_fallback, regenerate)
         resumed = request.status == "active" and current.status != "active"
         self.work.write()
         edited = replace(edited_task, context=context, schedule=schedule,
                          stored_schedule=None if schedule_changed else current.stored_schedule,
                          created_by=agent, channel_name=queue_name,
-                         status=request.status or current.status,
-                         next_fires_at=_next_fire(schedule) if schedule_changed or resumed else current.next_fires_at)
+                         status=request.status or current.status, timezone=tz,
+                         next_fires_at=(_next_fire(schedule, tz) if schedule_changed or clock_changed or resumed
+                                        else current.next_fires_at))
         supplied = assigned_source + tuple(field for field in ("context", "status") if getattr(request, field) is not None)
         self.routines.save(edited, previous=previous, supplied=supplied)
         return edited
 
     async def _edit_context(self, current: Routine, request: EditRoutine, name: str, message: str,
-                            schedule: RoutineSchedule, previous_fallback: str, regenerate: bool) -> str | None:
-        schedule_text = describe_schedule(schedule)
+                            schedule: RoutineSchedule, tz: str, previous_fallback: str,
+                            regenerate: bool) -> str | None:
+        schedule_text = describe_schedule(schedule, tz)
         if request.context is not None:
             return request.context
         if regenerate:
             return await self.context.prepare(name, message, schedule_text, request.conversation_history)
-        if (name != current.name or schedule is not current.schedule) and current.context == previous_fallback:
+        moved = schedule is not current.schedule or tz != (current.timezone or "UTC")
+        if (name != current.name or moved) and current.context == previous_fallback:
             return fallback_context(name, message, schedule_text)
         return current.context
 

@@ -344,3 +344,39 @@ def test_routine_port_projects_guest_summary_without_task_or_context(routines):
         "id": "r", "name": "Daily", "status": "active", "schedule": {"hour": 9, "minute": 0, "days": None},
         "timezone": "UTC", "next_fires_at": now, "last_fired_at": now - timedelta(days=1),
     }
+
+
+def test_a_daily_time_is_on_the_routines_own_clock():
+    # 23:30 UTC on Sunday is 06:30 on Monday in Bangkok.
+    sunday_night = datetime(2026, 12, 6, 23, 30, tzinfo=timezone.utc)
+    nine_bkk = compute_next_fires_at(9, 0, None, now=sunday_night, tz="Asia/Bangkok")
+    assert nine_bkk == datetime(2026, 12, 7, 2, 0, tzinfo=timezone.utc)
+    # Weekdays are Bangkok's: 06:00 Monday there is 23:00 Sunday in UTC.
+    saturday = datetime(2026, 12, 5, 12, tzinfo=timezone.utc)
+    assert compute_next_fires_at(6, 0, [0], now=saturday, tz="Asia/Bangkok") == datetime(2026, 12, 6, 23, tzinfo=timezone.utc)
+    assert compute_next_fires_at(6, 0, [0], now=saturday) == datetime(2026, 12, 7, 6, tzinfo=timezone.utc)
+    # An interval does not care about clocks.
+    assert compute_next_fires_at(None, None, None, 30, now=saturday, tz="Asia/Bangkok") == saturday + timedelta(minutes=30)
+
+
+@pytest.mark.asyncio
+async def test_create_and_edit_keep_the_timezone_and_move_the_next_fire(routines):
+    operations, ports = routines
+    row = await operations.agree_routine(CALLER, CreateRoutine(
+        "Name", "Task", "one", RoutineScheduleInput(9, 0), timezone="Asia/Bangkok"))
+    assert row.timezone == "Asia/Bangkok"
+    assert row.next_fires_at.astimezone(timezone(timedelta(hours=7))).hour == 9
+    utc = await operations.agree_routine(CALLER, EditRoutine(row.id, RoutineScheduleInput(), timezone="UTC"))
+    assert utc.timezone == "UTC" and utc.next_fires_at.hour == 9
+    kept = await operations.agree_routine(CALLER, EditRoutine(row.id, RoutineScheduleInput(hour=10)))
+    assert kept.timezone == "UTC" and kept.next_fires_at.hour == 10
+
+
+@pytest.mark.asyncio
+async def test_a_routine_without_a_timezone_is_utc_and_a_bad_one_is_refused(routines):
+    operations, _ = routines
+    row = await operations.agree_routine(CALLER, CreateRoutine("Name", "Task", "one", RoutineScheduleInput(9, 0)))
+    assert row.timezone == "UTC" and row.next_fires_at.hour == 9
+    with pytest.raises(RoutineRejected, match="IANA"):
+        await operations.agree_routine(CALLER, CreateRoutine(
+            "Name", "Task", "one", RoutineScheduleInput(9, 0), timezone="Bangkok"))
