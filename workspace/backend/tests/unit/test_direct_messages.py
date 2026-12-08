@@ -12,6 +12,7 @@ from app.business.direct_messages import (
     DirectMessageReceipt,
     DirectMessageRejected,
     DirectMessages,
+    reply_citation,
 )
 
 
@@ -210,6 +211,15 @@ def test_send_cites_the_stored_reverse_dm(ports):
         "content": "Stored text", "recalled": False,
         "thread_id": "dm:human:alice@example.test,human:bob@example.test",
     }
+
+
+def test_reply_citation_keeps_only_the_first_500_characters():
+    excerpt = "0123456789" * 50
+    original = message(payload={"content": excerpt + " omitted"})
+
+    citation = reply_citation(original, "dm:human:alice@example.test,human:bob@example.test")
+
+    assert citation["content"] == excerpt
 
 
 def test_send_refuses_a_citation_from_another_dm(ports):
