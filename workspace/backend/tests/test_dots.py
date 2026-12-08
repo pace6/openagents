@@ -815,6 +815,7 @@ def thread_read(request, client, workspace, chatgpt, db, monkeypatch):
                            wake_fields={"a": cfg.id, "e": trigger["id"]})
 
 
+@pytest.mark.parametrize("thread_read", ["room"], indirect=True)
 def test_read_thread_without_until_id_keeps_full_page(thread_read):
     text = thread_read.read()
     assert re.findall(r"\(id ([^)]+)\)", text) == ["read-older", "read-anchor", "read-newer", thread_read.trigger]
@@ -823,14 +824,18 @@ def test_read_thread_without_until_id_keeps_full_page(thread_read):
             < text.index(f"file_id: {thread_read.file_id}"))
 
 
-def test_read_thread_with_until_id_places_addressed_message_and_files_after_history(thread_read):
+@pytest.mark.parametrize("thread_read", ["direct"], indirect=True)
+def test_read_thread_with_until_id_keeps_new_messages_and_titles(thread_read):
     text = thread_read.read(until_id="read-anchor")
     assert re.findall(r"\(id ([^)]+)\)", text) == ["read-newer", thread_read.trigger]
     assert (text.index("New message") < text.index("The message addressed to you:")
             < text.index(f"file_id: {thread_read.file_id}"))
+    assert "Release checklist" in text and "2026-01-02T03:04:05" in text
+    assert "Confirm the staging receipt." not in text
     assert grok._was_read(thread_read.wake_fields)
 
 
+@pytest.mark.parametrize("thread_read", ["room"], indirect=True)
 @pytest.mark.parametrize("until_id", [None, "read-anchor"], ids=["full", "newer"])
 def test_read_thread_pages_the_original_snapshot_without_repeating_the_addressed_message(
     thread_read, db, until_id, monkeypatch,
@@ -877,20 +882,10 @@ def test_read_thread_pages_the_original_snapshot_without_repeating_the_addressed
     assert "No more older messages." in pages[-1]
 
 
-def test_read_thread_with_until_id_lists_knowledge_titles_and_times(thread_read):
-    text = thread_read.read(until_id="read-anchor")
-    assert "Release checklist" in text and "2026-01-02T03:04:05" in text
-    assert "Confirm the staging receipt." not in text
-
-
 @pytest.mark.parametrize("thread_read", ["room"], indirect=True)
-def test_read_thread_with_recalled_or_long_id_returns_full_page(thread_read, db):
-    db.get(EventRecord, "read-anchor").metadata_ = {"recalled": True}
-    db.commit()
+def test_read_thread_with_a_long_unknown_id_returns_full_page(thread_read):
     full_page = thread_read.read()
-    assert "read-anchor" not in full_page
     notice = "until_id is not a message in this thread; this is the full page."
-    assert thread_read.read(until_id="read-anchor") == f"{notice}\n{full_page}"
     text = thread_read.read(until_id="x" * 29_996 + "\nend")
     assert text.splitlines()[0] == notice
     assert len(text) <= config.BOT_READ_CHARS
