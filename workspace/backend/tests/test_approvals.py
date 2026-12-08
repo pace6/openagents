@@ -275,17 +275,6 @@ class TestKanban:
         db.refresh(row)
         assert row.status == "in_progress"
 
-    def test_auto_allowed_request_does_not_park(self, client, workspace, db):
-        task = client.post("/v1/tasks", json={"network": workspace["id"], "title": "Read the repo"},
-                           headers=_tok(workspace)).json()["data"]
-        client.post(f"/v1/tasks/{task['id']}/assign",
-                    json={"network": workspace["id"], "agent": "agent-alpha"}, headers=_tok(workspace))
-        _request(client, workspace, channel=f"task:{task['id']}", kind="repo_read", action="Clone")
-        row = db.execute(select(KanbanTask).where(KanbanTask.id == task["id"])).scalar_one()
-        db.refresh(row)
-        assert row.status == "in_progress"
-
-
 # ---------------------------------------------------------------------------
 # Policy
 # ---------------------------------------------------------------------------
@@ -309,28 +298,6 @@ class TestCustomPolicies:
         assert self._save(client, workspace, []).status_code == 200
         response = client.get('/v1/approval-policy', params={"network": workspace['id']}, headers=_tok(workspace))
         assert not any(r.get('description') for r in response.json()['data']['rules'])
-
-    def test_matching_rule_applies_to_any_category_and_assignee_respects_role(self, client, workspace, people, monkeypatch):
-        monkeypatch.setattr(ModelApprovalApplicability, 'match', lambda *args: {'0': 'match'})
-        self._save(client, workspace, [{"kind": "custom:secrets", "description": "Reading production secrets", "policy": "owner"}])
-        a = _request(client, workspace, kind='repo_read', action='Read production credentials', assignee_email='mia@acme.test').json()['data']
-        assert a['status'] == 'pending'
-        assert a['required_role'] == 'owner'
-        assert 'Reading production secrets' in a['note']
-        for role in ('mia', 'adam'):
-            assert client.post(f"/v1/approvals/{a['id']}/approve", json={"network": workspace['id']}, headers=_bearer(role)).status_code == 403
-        assert client.post(f"/v1/approvals/{a['id']}/approve", json={"network": workspace['id']}, headers=_bearer('olivia')).status_code == 200
-
-    def test_workspace_and_channel_conditions_combine_strictest(self, client, workspace, people, monkeypatch):
-        monkeypatch.setattr(ModelApprovalApplicability, 'match', lambda *args: {'0': 'match', '1': 'match'})
-        self._save(client, workspace, [{"kind": "custom:same-id", "description": "Read sensitive files", "policy": "owner"}])
-        self._save(client, workspace, [{"kind": "custom:same-id", "description": "Read files", "policy": "any"}], channel=_chan(workspace))
-        a = _request(client, workspace, kind='repo_read').json()['data']
-        assert a['required_role'] == 'owner'
-        assert 'Read sensitive files' in a['note'] and 'Read files' in a['note']
-        # No hidden built-in delete block overrides the selected policies.
-        a = _request(client, workspace, kind='data_delete').json()['data']
-        assert a['status'] == 'pending' and a['required_role'] == 'owner'
 
     def test_no_custom_rules_does_not_call_model(self, monkeypatch):
         def fail(*args):
@@ -393,49 +360,9 @@ class TestOwnedBot:
         ok = client.post(f"/v1/approvals/{a['id']}/approve", headers=_bearer('mia'), json={'network': workspace['id']})
         assert ok.json()['data']['status'] == 'approved'
 
-    def test_a_team_rule_still_goes_to_the_owner(self, client, workspace, people, db, configured_legacy_policies):
-        _set_owner(db, workspace, "mia@acme.test")
-        a = _request(client, workspace, kind='deploy').json()['data']  # saved rule: admin
-        assert a['status'] == 'pending'
-        assert client.post(f"/v1/approvals/{a['id']}/approve", headers=_bearer('adam'), json={'network': workspace['id']}).status_code == 403
-        assert client.post(f"/v1/approvals/{a['id']}/approve", headers=_bearer('mia'), json={'network': workspace['id']}).status_code == 200
-
-
-def test_nobody_deciding_expires_it_and_tells_the_agent(client, workspace, db):
-    from datetime import datetime, timedelta, timezone
-    a = _request(client, workspace, kind='spend').json()['data']
-    row = db.get(ApprovalRequest, a['id'])
-    row.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
-    db.commit()
-    with approval_operations(db, workspace['id']) as operations:
-        assert operations.expire_approvals() == [a['id']]
-    db.commit()
-    assert db.get(ApprovalRequest, a['id']).status == 'expired'
-    told = [e for e in _channel_events(db, workspace) if e.source == 'system:approvals']
-    assert told and '@agent-alpha' in told[-1].payload['content']
-    assert (told[-1].metadata_ or {}).get('target_agents') == ['agent-alpha']
-
-
 class TestSpecificMemberPolicy:
     def save(self, client, workspace, people, rules):
         return client.put('/v1/approval-policy', headers=_bearer('adam'), json={'network': workspace['id'], 'rules': rules})
-
-    def test_selected_person_only_and_notification(self, client, workspace, people, monkeypatch, db):
-        monkeypatch.setattr(ModelApprovalApplicability, 'match', lambda *args: {'0': 'match'})
-        rule = {'kind': 'custom:m', 'description': 'Deploy app', 'policy': 'member', 'approver_email': ' MIA@acme.test '}
-        saved = self.save(client, workspace, people, [rule])
-        assert saved.status_code == 200
-        assert saved.json()['data']['saved'][0]['approver_email'] == 'mia@acme.test'
-        a = _request(client, workspace, assignee_email='adam@acme.test').json()['data']
-        assert a['status'] == 'pending'
-        assert a['assignee_email'] == 'mia@acme.test'
-        assert a['policy_requirements']['members'] == ['mia@acme.test']
-        notes = db.execute(select(NotificationRecord).where(NotificationRecord.action_ref == a['id'])).scalars().all()
-        assert {n.recipient_email for n in notes} == {'mia@acme.test'}
-        for headers in [_bearer('adam'), _bearer('olivia'), _tok(workspace)]:
-            assert client.post(f"/v1/approvals/{a['id']}/approve", headers=headers, json={'network': workspace['id']}).status_code == 403
-        approved = client.post(f"/v1/approvals/{a['id']}/approve", headers=_bearer('mia'), json={'network': workspace['id']})
-        assert approved.json()['data']['status'] == 'approved'
 
     def test_multiple_reviewers_and_role_all_required(self, client, workspace, people, monkeypatch, db):
         monkeypatch.setattr(ModelApprovalApplicability, 'match', lambda *args: {'0': 'match', '1': 'match', '2': 'match'})
@@ -456,21 +383,6 @@ class TestSpecificMemberPolicy:
         response = client.post(f"/v1/approvals/{a['id']}/approve", headers=_bearer('olivia'), json={'network': workspace['id']})
         assert response.json()['data']['status'] == 'approved'
         assert set(response.json()['data']['policy_requirements']['approved_by']) == {'mia@acme.test', 'adam@acme.test', 'olivia@acme.test'}
-
-    def test_uncertain_rule_still_requires_selected_member_and_rejection_stops(self, client, workspace, people, monkeypatch):
-        monkeypatch.setattr(ModelApprovalApplicability, 'match', lambda *args: {})
-        self.save(client, workspace, people, [{'kind': 'custom:m', 'description': 'Deploy app', 'policy': 'member', 'approver_email': 'mia@acme.test'}])
-        a = _request(client, workspace).json()['data']
-        response = client.post(f"/v1/approvals/{a['id']}/reject", headers=_bearer('mia'), json={'network': workspace['id']})
-        assert response.json()['data']['status'] == 'rejected'
-
-    def test_nonmatching_member_policy_does_not_route_or_pause(self, client, workspace, people, monkeypatch):
-        monkeypatch.setattr(ModelApprovalApplicability, 'match', lambda *args: {'0': 'no_match'})
-        self.save(client, workspace, people, [{'kind': 'custom:m', 'description': 'Deploy app', 'policy': 'member', 'approver_email': 'mia@acme.test'}])
-        a = _request(client, workspace, kind='repo_read').json()['data']
-        assert a['status'] == 'approved'
-        assert a['policy_requirements'] is None
-
 
 # ---------------------------------------------------------------------------
 # A bot this server runs asks too (Pixel Team #41)
@@ -518,36 +430,3 @@ class TestCloudBotAsks:
         (event,) = woken
         assert event["metadata"]["target_agents"] == ["agent-alpha"] and "Approved" in event["payload"]["content"]
         assert self._ask(client, cfg, workspace, "workspace_check_approval", {"approval_id": aid})["text"].startswith("APPROVED")
-
-    def test_policy_answers_at_once_and_a_dm_cannot_ask(self, client, workspace, db, people, monkeypatch):
-        from app.services import bot_issues
-        cfg = self._bot(db, workspace, monkeypatch)
-        blocked = self._ask(client, cfg, workspace, "workspace_request_approval", {"action": "Drop the table", "kind": "data_delete"})
-        assert blocked["text"].startswith("REJECTED")
-        ref = bot_issues.run_reference(cfg, "human:mia@acme.test", "human:mia@acme.test")
-        dm = client.post("/v1/bot-tools", json={"reference": ref, "tool": "workspace_request_approval",
-                                                "args": {"action": "x", "kind": "other"}}).json()["data"]
-        assert dm["ok"] is False and "room" in dm["text"]
-        other = self._ask(client, cfg, workspace, "workspace_check_approval", {"approval_id": "nope"})
-        assert other["ok"] is False
-
-
-class TestOwnerDecidesForOthers:
-    """Pixel Team #41: a teammate's ask on an owned bot is the owner's to decide."""
-
-    def _setup(self, db, workspace, rules):
-        _set_owner(db, workspace, "olivia@acme.test")
-        replace_approval_policy(db, workspace["id"], "*", rules, "test-admin")
-        db.commit()
-
-    def test_an_allow_rule_does_not_spend_the_owners_money_for_a_teammate(self, client, workspace, db, people):
-        self._setup(db, workspace, [{"kind": "spend", "policy": "allow"}, {"kind": "data_delete", "policy": "block"}])
-        by_mia = _request(client, workspace, kind="spend", action="Buy 3 seats", requester_email="mia@acme.test").json()["data"]
-        assert by_mia["status"] == "pending" and by_mia["assignee_email"] == "olivia@acme.test"
-        assert (by_mia["policy_requirements"] or {}).get("owner_only") is True
-        assert client.post(f"/v1/approvals/{by_mia['id']}/approve", json={"network": workspace["id"]},
-                           headers=_bearer("adam")).status_code == 403       # an admin cannot step in
-        by_owner = _request(client, workspace, kind="spend", action="Buy 3 seats", requester_email="olivia@acme.test").json()["data"]
-        assert by_owner["status"] == "approved"                              # the owner asking: the team's rule stands
-        blocked = _request(client, workspace, kind="data_delete", action="Drop table", requester_email="mia@acme.test").json()["data"]
-        assert blocked["status"] == "rejected"                               # a block still blocks

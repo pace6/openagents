@@ -106,3 +106,36 @@ def test_read_policy_passes_the_requested_scope(client, inbox_workspace, approva
 
     assert response.json()["data"]["scope"] == scope
     approval_port.read_policy.assert_called_once_with(inbox_workspace["id"], scope)
+
+def test_tool_returns_a_policy_rejection_without_waiting(approval_port):
+    bot = SimpleNamespace(workspace_id="workspace", agent_name="agent-alpha")
+    approval_port.request_approval.return_value = {
+        "id": "approval", "status": "rejected", "action": "Drop the table", "resolved_by": "policy", "note": None,
+    }
+
+    result = boundary.call_approval_tool(None, "workspace_request_approval", bot, {"c": "channel/general"},
+                                         {"kind": "data_delete", "action": "Drop the table"})
+
+    assert result["content"][0]["text"].startswith("REJECTED")
+    approval_port.request_approval.assert_called_once()
+
+
+def test_tool_refuses_to_request_approval_in_a_direct_chat(approval_port):
+    bot = SimpleNamespace(workspace_id="workspace", agent_name="agent-alpha")
+
+    result = boundary.call_approval_tool(None, "workspace_request_approval", bot, {"c": "human:mia@acme.test"},
+                                         {"kind": "other", "action": "x"})
+
+    assert result["isError"] and "room" in result["content"][0]["text"]
+    approval_port.request_approval.assert_not_called()
+
+
+def test_tool_cannot_check_an_unknown_approval(approval_port):
+    bot = SimpleNamespace(workspace_id="workspace", agent_name="agent-alpha")
+    approval_port.read_approval.side_effect = ApprovalRefused(404, "Approval not found")
+
+    result = boundary.call_approval_tool(None, "workspace_check_approval", bot, {"c": "channel/general"},
+                                         {"approval_id": "nope"})
+
+    assert result["isError"]
+    approval_port.read_approval.assert_called_once_with("workspace", "nope", "agent-alpha")

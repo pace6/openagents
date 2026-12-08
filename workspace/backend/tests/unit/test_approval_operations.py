@@ -417,3 +417,148 @@ def test_saved_allow_overrides_the_default_for_spend(approvals):
     ))
 
     assert result["status"] == "approved"
+
+def test_matching_owner_condition_requires_owner_even_with_an_assignee(approvals):
+    memory, operation = approvals
+    memory.rules = [{"kind": "custom:secrets", "description": "Reading production secrets", "policy": "owner"}]
+    memory.matches = {"0": "match"}
+    created = operation.request_approval(memory.workspace_row, ActionApproval(
+        "general", "agent-alpha", "repo_read", "Read production credentials", assignee_email="mia@acme.test",
+    ))
+    assert (created["status"], created["required_role"]) == ("pending", "owner")
+    assert "Reading production secrets" in created["note"]
+    decision = ApprovalDecision(DecisionKind.APPROVE, None)
+
+    for email, role in (("mia@acme.test", "member"), ("adam@acme.test", "admin")):
+        memory.actor = DecisionActor(email, email, role)
+        with pytest.raises(ApprovalRefused) as denied:
+            operation.decide_approval(memory.workspace_row, created["id"], ApprovalCaller(email, None, None), decision)
+        assert denied.value.status == 403
+    memory.actor = DecisionActor("olivia@acme.test", "Olivia", "owner")
+    assert operation.decide_approval(memory.workspace_row, created["id"],
+                                     ApprovalCaller("olivia@acme.test", None, None), decision).approval["status"] == "approved"
+
+
+def test_workspace_and_channel_conditions_both_contribute_to_the_strictest_role(approvals):
+    memory, operation = approvals
+    memory.rules = [{"kind": "custom:same-id", "description": "Read sensitive files", "policy": "owner"}]
+    memory.channel_rules["general"] = [{"kind": "custom:same-id", "description": "Read files", "policy": "any"}]
+    memory.matches = {"0": "match", "1": "match"}
+    read = operation.request_approval(memory.workspace_row, ActionApproval(
+        "general", "agent-alpha", "repo_read", "Send incident note to 38 customers",
+    ))
+    assert read["required_role"] == "owner"
+    assert "Read sensitive files" in read["note"] and "Read files" in read["note"]
+
+    delete = operation.request_approval(memory.workspace_row, ActionApproval(
+        "general", "agent-alpha", "data_delete", "Send incident note to 38 customers",
+    ))
+    assert (delete["status"], delete["required_role"]) == ("pending", "owner")
+
+
+def test_saved_team_admin_rule_still_routes_the_owned_bots_approval_to_its_owner(approvals):
+    memory, operation = approvals
+    memory.owner = "mia@acme.test"
+    memory.rules = [{"kind": "deploy", "policy": "admin"}]
+    created = operation.request_approval(memory.workspace_row, ActionApproval(
+        "general", "agent-alpha", "deploy", "Send incident note to 38 customers",
+    ))
+    assert created["status"] == "pending"
+    decision = ApprovalDecision(DecisionKind.APPROVE, None)
+    memory.actor = DecisionActor("adam@acme.test", "Adam", "admin")
+    with pytest.raises(ApprovalRefused) as denied:
+        operation.decide_approval(memory.workspace_row, created["id"], ApprovalCaller("adam@acme.test", None, None), decision)
+    assert denied.value.status == 403
+    memory.actor = DecisionActor("mia@acme.test", "Mia", "member")
+
+    resolved = operation.decide_approval(memory.workspace_row, created["id"], ApprovalCaller("mia@acme.test", None, None), decision)
+    assert resolved.approval["status"] == "approved"
+
+
+def test_expired_request_tells_the_original_requesting_bot(approvals):
+    memory, operation = approvals
+    created = operation.request_approval(memory.workspace_row, ActionApproval(
+        "general", "agent-alpha", "spend", "Send incident note to 38 customers",
+    ))
+    memory.records[0].expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+
+    assert operation.expire_approvals() == [created["id"]]
+    assert memory.records[0].status == "expired"
+    notice = memory.prepared_messages[-1]
+    assert notice.source == "system:approvals" and "@agent-alpha" in notice.payload["content"]
+    assert notice.targets == ("agent-alpha",)
+
+
+def test_named_policy_normalizes_the_member_and_notifies_only_them(approvals, monkeypatch):
+    memory, operation = approvals
+    memory.may_edit = True
+    memory.matches = {"0": "match"}
+    monkeypatch.setattr(memory, "reviewer_role", lambda _workspace, email: "member" if email == "mia@acme.test" else None)
+    policy = PolicyRule("custom:m", "member", "Deploy app", " MIA@acme.test ")
+
+    result = operation.replace_policy(memory.workspace_row, "*", [policy], WorkspaceCredentials(None, None))
+    assert result["saved"][0]["approver_email"] == "mia@acme.test"
+    created = operation.request_approval(memory.workspace_row, ActionApproval(
+        "general", "agent-alpha", "external_send", "Send incident note to 38 customers", assignee_email="adam@acme.test",
+    ))
+    assert (created["status"], created["assignee_email"]) == ("pending", "mia@acme.test")
+    assert created["policy_requirements"]["members"] == ["mia@acme.test"]
+    assert [item[1] for item in memory.calls if isinstance(item, tuple) and item[0] == "notification"] == ["mia@acme.test"]
+    decision = ApprovalDecision(DecisionKind.APPROVE, None)
+    for person, role in (("adam@acme.test", "admin"), ("olivia@acme.test", "owner"), ("token", "owner")):
+        memory.actor = DecisionActor(person, person, role)
+        with pytest.raises(ApprovalRefused) as denied:
+            operation.decide_approval(memory.workspace_row, created["id"], ApprovalCaller(person, None, None), decision)
+        assert denied.value.status == 403
+    memory.actor = DecisionActor("mia@acme.test", "Mia", "member")
+    resolved = operation.decide_approval(memory.workspace_row, created["id"], ApprovalCaller("mia@acme.test", None, None), decision)
+    assert resolved.approval["status"] == "approved"
+
+
+def test_uncertain_member_condition_still_allows_the_named_reviewer_to_reject(approvals):
+    memory, operation = approvals
+    memory.rules = [{"kind": "custom:m", "description": "Deploy app", "policy": "member", "approver_email": "mia@acme.test"}]
+    created = operation.request_approval(memory.workspace_row, ActionApproval(
+        "general", "agent-alpha", "external_send", "Send incident note to 38 customers",
+    ))
+    memory.actor = DecisionActor("mia@acme.test", "Mia", "member")
+    resolved = operation.decide_approval(memory.workspace_row, created["id"], ApprovalCaller("mia@acme.test", None, None),
+                                        ApprovalDecision(DecisionKind.REJECT, None))
+    assert resolved.approval["status"] == "rejected"
+
+
+def test_nonmatching_member_condition_does_not_pause_a_read(approvals):
+    memory, operation = approvals
+    memory.rules = [{"kind": "custom:m", "description": "Deploy app", "policy": "member", "approver_email": "mia@acme.test"}]
+    memory.matches = {"0": "no_match"}
+
+    created = operation.request_approval(memory.workspace_row, ActionApproval(
+        "general", "agent-alpha", "repo_read", "Send incident note to 38 customers",
+    ))
+
+    assert created["status"] == "approved"
+    assert created["policy_requirements"] is None
+
+
+def test_owned_bot_allow_rule_requires_owners_decision_for_a_teammate(approvals):
+    memory, operation = approvals
+    memory.owner = "olivia@acme.test"
+    memory.rules = [{"kind": "spend", "policy": "allow"}, {"kind": "data_delete", "policy": "block"}]
+    teammate = operation.request_approval(memory.workspace_row, ActionApproval(
+        "general", "agent-alpha", "spend", "Buy 3 seats", requester_email="mia@acme.test",
+    ))
+    assert (teammate["status"], teammate["assignee_email"]) == ("pending", "olivia@acme.test")
+    assert teammate["policy_requirements"]["owner_only"] is True
+    memory.actor = DecisionActor("adam@acme.test", "Adam", "admin")
+    with pytest.raises(ApprovalRefused) as denied:
+        operation.decide_approval(memory.workspace_row, teammate["id"], ApprovalCaller("adam@acme.test", None, None),
+                                  ApprovalDecision(DecisionKind.APPROVE, None))
+    assert denied.value.status == 403
+    by_owner = operation.request_approval(memory.workspace_row, ActionApproval(
+        "general", "agent-alpha", "spend", "Buy 3 seats", requester_email="olivia@acme.test",
+    ))
+    assert by_owner["status"] == "approved"
+    blocked = operation.request_approval(memory.workspace_row, ActionApproval(
+        "general", "agent-alpha", "data_delete", "Drop table", requester_email="mia@acme.test",
+    ))
+    assert blocked["status"] == "rejected"
