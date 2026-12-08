@@ -557,6 +557,22 @@ def test_a_purge_drops_each_content_before_its_one_commit_and_counts_failed_drop
     assert commits(log) == 1
 
 
+def test_a_failed_purge_commit_leaves_the_contents_already_removed(log, monkeypatch):
+    file = File("report", "report.md", visibility="public", status="deleted", trash_id="entry")
+    ops, _, content = writes(log, file, acts={"alice@test": {file.id}})
+
+    def refuse_commit():
+        log.append("commit")
+        raise RuntimeError("test database refused the commit")
+
+    monkeypatch.setattr(ops.work, "commit", refuse_commit)
+    with pytest.raises(RuntimeError, match="test database refused the commit"):
+        run(ops.purge(as_writer(ALICE), ["entry"]))
+
+    assert log.index(("drop", file.storage_key)) < log.index("commit")
+    assert file.storage_key not in content.stored
+
+
 def _partly_actable(one_entry):
     """A readable, actable trashed file and a readable one the caller may not act on, in one
     trash entry or in two."""
