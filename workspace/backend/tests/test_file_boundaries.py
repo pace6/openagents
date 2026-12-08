@@ -864,6 +864,43 @@ def test_project_wire_publishes_reads_and_updates_the_same_id(file_http):
     assert stale.status_code == 409
 
 
+@pytest.mark.parametrize("method, suffix", [("POST", "/preview"), ("PUT", "")])
+def test_private_project_is_missing_to_the_viewer_for_preview_and_update(file_http, method, suffix):
+    world = file_http
+    created = world.client.post("/v1/web-projects", headers=world.signed,
+                                json=project_body(world.workspace, visibility="private"))
+    project_id = created.json()["data"]["id"]
+    result = world.client.request(method, f"/v1/web-projects/{project_id}{suffix}", headers=world.viewer,
+                                  params={"network": world.workspace}, json=project_body(world.workspace))
+
+    assert result.status_code == 404
+
+
+@pytest.mark.parametrize("agent, channel, expected", [
+    ("agent-alpha", "dm:human:test@example.com", "dm:human:test@example.com,openagents:agent-alpha"),
+    ("agent-alpha", "dm:human:stranger@example.com", None),
+    ("other-agent", "dm:human:test@example.com", None),
+    ("agent-alpha", "general", "general"),
+])
+def test_web_project_agent_publication_keeps_the_dm_or_default_channel(file_http, db, agent, channel, expected):
+    world = file_http
+    db.add(WorkspaceMember(workspace_id=world.workspace, agent_name=agent))
+    db.commit()
+    world.rooms.chats.add(("openagents:agent-alpha", "human:test@example.com"))
+    response = world.client.post("/v1/web-projects", headers=world.machine,
+                                 json=project_body(world.workspace, source=f"openagents:{agent}",
+                                                   channel_name=channel, visibility="inherit"))
+
+    if expected is None:
+        assert response.status_code == 404
+    else:
+        assert response.status_code == 200, response.text
+        record = world.records[response.json()["data"]["id"]]
+        assert record.channel_name == expected
+        if channel.startswith("dm:"):
+            assert record.visibility is None
+
+
 def test_project_asset_wire_preserves_bundle_paths_headers_and_html_shim(file_http):
     world = file_http
     created = world.client.post("/v1/web-projects", headers=world.signed, json=project_body(world.workspace))
