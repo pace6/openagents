@@ -308,11 +308,14 @@ def test_refused_wake_credential_rolls_back_group_before_staging(watch):
 
 
 @pytest.mark.asyncio
-async def test_refused_expiry_credential_rolls_back_shared_transaction(watch):
+async def test_refused_expiry_credential_rolls_back_shared_transaction(watch, caplog):
     operations, ports = watch
     original = add(ports, "watch", overdue=True)
     ports.guard = False
-    await operations.expire_watch(original.id)
+    assert await expire_watch_batch(operations, datetime.now(timezone.utc), 50) == 1
+    assert [entry.getMessage() for entry in caplog.records].count(
+        "watches: wake-up rejected: rejected by guard"
+    ) == 1
     assert ports.persisted[original.id] == original
     assert not ports.messages
     assert ports.steps == ["expired", "rollback", "commit"]
@@ -348,8 +351,9 @@ async def test_expiry_selects_due_watches_and_only_the_silent_one_wakes(watch):
         "quiet": "expired", "silent": "expired", "later": "active",
     }
     wake, = ports.messages
-    assert wake.watch["ids"] == ["silent"] and wake.watch["kind"] == "expired"
-    assert wake.content.startswith("⌛ Watch expired")
+    assert wake.watch == {"ids": ["silent"], "kind": "expired",
+                          "subject_agent": None, "subject_thread": "work"}
+    assert wake.content.startswith("⌛ Watch expired — no reply, error or task change from thread work")
     assert "remember" in wake.content
     assert ports.steps == ["expired", "commit", "expired", "stage", "commit", "publish", "schedule hosted", "commit"]
     assert await expire_watch_batch(operations, now, 50) == 0

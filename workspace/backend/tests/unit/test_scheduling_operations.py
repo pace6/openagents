@@ -183,3 +183,170 @@ async def test_due_routine_fires_ten_minutes_after_a_healthy_reply():
     operations.claim_due_routine(candidate, NOW)
     await operations.fire_routine(candidate, NOW)
     assert len(messages.posts) == 1
+
+
+@pytest.mark.asyncio
+async def test_due_tick_logs_watch_failure_and_finishes_the_carried_work(caplog):
+    steps = []
+
+    @contextmanager
+    def watch_expiry(*, protect_timer_writes):
+        steps.append(("watch expiry", protect_timer_writes))
+        yield
+
+    @contextmanager
+    def open_tick():
+        yield SimpleNamespace(watch_expiry=watch_expiry, finish=lambda: steps.append("finish"))
+
+    async def stage_timers(now):
+        steps.append("stage timer")
+        return 1
+
+    async def fail_watch(watch_id):
+        steps.append(("expire", watch_id))
+        raise RuntimeError("Watch insert failed")
+
+    async def expire_approvals():
+        steps.append("approvals")
+
+    scheduler = DueJobs(
+        SimpleNamespace(open=open_tick),
+        SimpleNamespace(stage_due_timers=stage_timers),
+        SimpleNamespace(due_routines=lambda now: []),
+        SimpleNamespace(expired_watches=lambda now, limit: ["watch"], expire_watch=fail_watch),
+        expire_approvals,
+    )
+    await scheduler.run_due_tick(lambda: NOW)
+
+    assert steps == ["stage timer", ("watch expiry", True), ("expire", "watch"), "approvals", "finish"]
+    assert [entry.getMessage() for entry in caplog.records].count("Watch expiry failed") == 1
+
+
+@pytest.mark.asyncio
+async def test_due_timer_stages_the_fire_for_each_writer_that_already_loaded_it(monkeypatch):
+    timer = Timer("timer", "ws", "origin", None, "openagents:agent-alpha", "Inspect the queue", 60, NOW)
+    timers, messages = MemoryTimers([timer]), MemoryMessages()
+    monkeypatch.setattr(timers, "due", lambda _: [timer])
+    operations = TimerOperations(MemoryWork(), timers, messages)
+
+    await operations.stage_due_timers(NOW)
+    await operations.stage_due_timers(NOW)
+
+    assert [post.source for post in messages.posts] == ["system:timer", "system:timer"]
+
+
+@pytest.mark.asyncio
+async def test_routine_fire_loads_workspace_before_checking_its_queue(monkeypatch):
+    work, messages = MemoryWork(), MemoryMessages()
+    queue = MemoryQueue(work, NOW)
+    operations = RoutineScheduling(work, queue, messages)
+    candidate = _candidate()
+    assert operations.claim_due_routine(candidate, NOW)
+    absent = False
+    get_workspace = messages.workspace
+
+    def read_workspace(workspace):
+        return None if absent else get_workspace(workspace)
+
+    def check_queue(workspace, room):
+        nonlocal absent
+        absent = True
+        return None
+
+    monkeypatch.setattr(messages, "workspace", read_workspace)
+    monkeypatch.setattr(queue, "latest_fire", check_queue)
+    await operations.fire_routine(candidate, NOW)
+
+    post, = messages.posts
+    assert post.routine_id == candidate.routine.id
+    assert queue.stamped == [(candidate.routine.id, NOW)]
+
+
+@pytest.mark.asyncio
+async def test_routine_fire_stamps_a_refused_post_after_committing_its_claim(monkeypatch):
+    work, messages = MemoryWork(), MemoryMessages()
+    queue = MemoryQueue(work, NOW)
+    operations = RoutineScheduling(work, queue, messages)
+    candidate = _candidate()
+    monkeypatch.setattr(messages, "event_write_allowed", lambda: False)
+
+    assert operations.claim_due_routine(candidate, NOW)
+    await operations.fire_routine(candidate, NOW)
+
+    assert not messages.posts
+    assert queue.stamped == [(candidate.routine.id, NOW)]
+    assert work.commits == 2
+
+
+@pytest.mark.asyncio
+async def test_due_tick_runs_only_the_candidate_that_wins_its_claim():
+    candidate = _candidate()
+    outcomes = iter((True, False))
+    posts = []
+
+    @contextmanager
+    def open_tick():
+        yield SimpleNamespace(watch_expiry=lambda **_: nullcontext(), finish=lambda: None)
+
+    async def stage_timers(now):
+        return 0
+
+    async def fire(candidate, now):
+        posts.append(candidate.routine.id)
+
+    async def expire_approvals():
+        pass
+
+    scheduler = DueJobs(
+        SimpleNamespace(open=open_tick), SimpleNamespace(stage_due_timers=stage_timers),
+        SimpleNamespace(due_routines=lambda now: [candidate], claim_due_routine=lambda *args: next(outcomes),
+                        fire_routine=fire),
+        SimpleNamespace(expired_watches=lambda now, limit: []), expire_approvals,
+    )
+    await scheduler.run_due_tick(lambda: NOW)
+    await scheduler.run_due_tick(lambda: NOW)
+    assert posts == [candidate.routine.id]
+
+
+@pytest.mark.asyncio
+async def test_routine_fire_without_a_source_omits_source_conversation_guidance():
+    work, messages = MemoryWork(), MemoryMessages()
+    queue = MemoryQueue(work, NOW)
+    operations = RoutineScheduling(work, queue, messages)
+    candidate = _candidate()
+    candidate = replace(candidate, routine=replace(candidate.routine, source_channel_name=None,
+                                                     context="Use the saved instructions."))
+    assert operations.claim_due_routine(candidate, NOW)
+    await operations.fire_routine(candidate, NOW)
+
+    post, = messages.posts
+    assert post.source_room is None
+    assert post.content.startswith('**Routine Context for "Report"**\n\nUse the saved instructions.\n\n---\n\n'
+                                   'Routine "Report" fired: Check it')
+    assert "Source conversation:" not in post.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["stamp", "commit"])
+async def test_routine_fire_leaves_claim_committed_and_rolls_back_a_failed_post(monkeypatch, failure):
+    work, messages = MemoryWork(), MemoryMessages()
+    queue = MemoryQueue(work, NOW)
+    operations = RoutineScheduling(work, queue, messages)
+    candidate = _candidate()
+    assert operations.claim_due_routine(candidate, NOW)
+    rolled_back = []
+
+    def fail(*_):
+        raise RuntimeError("routine post transaction rejected")
+
+    monkeypatch.setattr(work, "rollback", lambda: rolled_back.append(True), raising=False)
+    if failure == "stamp":
+        monkeypatch.setattr(queue, "stamp_fire", fail)
+    else:
+        monkeypatch.setattr(work, "commit", fail)
+
+    with pytest.raises(RuntimeError, match="routine post transaction rejected"):
+        await operations.fire_routine(candidate, NOW)
+    assert len(messages.posts) == 1
+    assert work.commits == 1
+    assert rolled_back == [True]
