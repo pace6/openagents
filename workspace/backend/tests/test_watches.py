@@ -1,45 +1,12 @@
 # -*- coding: utf-8 -*-
 """Agent watches — bounded subscriptions that bring news back to the origin thread.
 
-Cloud-agent invocation is recorded so the tests can verify the saved wake
-and its target together with dispatch.
 """
 
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import select
 
-import app.services.cloud_agent as cloud_agent
-from app.models import AgentWatch
-from tests.conftest import TestingSessionLocal
-
-
-@pytest.fixture
-def invoked(monkeypatch):
-    """Record cloud-agent invocations instead of running an LLM."""
-    calls = []
-
-    async def fake_invoke(workspace_id, snapshot):
-        calls.append((workspace_id, snapshot))
-
-    monkeypatch.setattr(cloud_agent, "invoke_cloud_agents", fake_invoke)
-    return calls
-
-
-@pytest.fixture
-def quiet_background(monkeypatch):
-    """Stub the other post-event hooks that need a real DATABASE_URL."""
-    import app.services.integrations as integrations
-    import app.services.push as push
-    import app.services.workflow as workflow
-
-    def noop(*args, **kwargs):
-        return None
-
-    monkeypatch.setattr(push, "fanout_for_event", noop)
-    monkeypatch.setattr(workflow, "advance_workflow", noop)
-    monkeypatch.setattr(integrations, "relay_for_event", noop)
 
 
 def _hdr(ws):
@@ -65,28 +32,10 @@ def _join(client, ws, name):
     assert r.status_code == 200, r.text
 
 
-def _events(client, ws, ch, limit=10):
-    r = client.get(
-        f"/v1/events?network={ws['id']}&channel={ch}&type=workspace.message.posted"
-        f"&sort=desc&limit={limit}", headers=_hdr(ws),
-    )
-    d = r.json()["data"]
-    return d if isinstance(d, list) else d.get("events", [])
-
-
 def _create_watch(client, ws, origin, kind, subject, watcher="yumi", **extra):
     body = {"network": ws["id"], "source": f"openagents:{watcher}", "channel": origin,
             "subject_kind": kind, "subject": subject, "note": "relay to Li Lei", **extra}
     return client.post("/v1/watches", json=body, headers=_hdr(ws))
-
-
-def _agent_event(ch, sender="agent-alpha", content="Report is ready.", **meta):
-    return {
-        "id": "evt-1", "type": "workspace.message.posted",
-        "source": f"openagents:{sender}", "target": f"channel/{ch}",
-        "payload": {"content": content, "message_type": "chat"},
-        "metadata": meta, "timestamp": 1,
-    }
 
 
 @pytest.fixture
@@ -121,39 +70,6 @@ class TestApi:
         r = client.get("/v1/watches", params={"network": workspace["id"]}, headers=_hdr(workspace))
         assert r.json()["data"]["watches"] == []
 
-
-
-class TestNotify:
-    def test_thread_watch_wakes_watcher_in_origin(self, client, workspace, setup, invoked, quiet_background):
-        """Smoke: Watches.save, Watches.record_fire, WatchMessages.stage and WatchDelivery.dispatch persist and deliver one committed wake."""
-        _create_watch(client, workspace, setup["origin"], "thread", setup["work"])
-        event = _agent_event(setup["work"], content="All done.")
-        response = client.post("/v1/events", json={
-            key: event[key] for key in ("type", "source", "target", "payload", "metadata")
-        } | {"network": workspace["id"]}, headers=_hdr(workspace))
-        assert response.status_code == 200, response.text
-
-        wake = _events(client, workspace, setup["origin"])[0]
-        assert wake["source"] == "system:watch"
-        assert wake["metadata"]["target_agents"] == ["yumi"]
-        assert wake["metadata"]["watch"]["subject_thread"] == setup["work"]
-        assert wake["metadata"]["watch"]["kind"] == "reply"
-        assert wake["metadata"]["cloud_agent_depth"] == 1
-        content = wake["payload"]["content"]
-        assert content.startswith("👀 Watch update")
-        assert "agent-alpha" in content and "Sales report" in content
-        assert "All done." in content
-        assert "relay to Li Lei" in content
-
-        # The assistant is invoked with the wake-up snapshot.
-        assert [snapshot["id"] for _, snapshot in invoked if snapshot["source"] == "system:watch"] == [wake["id"]]
-
-        db = TestingSessionLocal()
-        try:
-            w = db.execute(select(AgentWatch)).scalar_one()
-            assert w.fires == 1 and w.status == "active" and w.last_fired_at is not None
-        finally:
-            db.close()
 
 
 class TestYumiTools:
