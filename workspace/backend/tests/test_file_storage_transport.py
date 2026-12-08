@@ -1,7 +1,11 @@
 """Files driven ports that need the object store without a database."""
 
 import asyncio
+import hashlib
+from collections import OrderedDict
+from io import BytesIO
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -42,3 +46,44 @@ def test_stored_file_content_drop_removes_the_losing_edit_object(tmp_path, monke
 
     assert store.read(winner) == b"fast"
     assert not store.exists(loser)
+
+
+def test_stored_file_content_open_passes_the_span_and_preserves_the_s3_body(monkeypatch):
+    """FileContent.open requests the chosen video span without reading the whole object."""
+    data = bytes(range(256)) * 4096
+    key = "workspace/clip/clip.mp4"
+    body = BytesIO(data)
+    store = object.__new__(storage.S3FileStore)
+    store.s3, store.bucket = Mock(), "video"
+    store.s3.get_object.return_value = {"Body": body, "ContentRange": f"bytes 0-{len(data)-1}/{len(data)}"}
+    monkeypatch.setattr(storage, "get_file_store", lambda: store)
+
+    with StoredFileContent().open(SimpleNamespace(storage_key=key, size=len(data)), (0, len(data)-1)) as opened:
+        assert opened is body
+        store.s3.get_object.assert_called_once_with(Bucket="video", Key=key, Range=f"bytes=0-{len(data)-1}")
+
+
+def test_stored_file_poster_cache_uses_the_storage_key_for_same_size_edits(tmp_path, monkeypatch):
+    """FileContent.poster caches the video by its stored revision, including same-size replacements."""
+    from app.services import poster_sample, video_poster
+
+    store = storage.LocalFileStore(tmp_path)
+    data = bytes(range(256)) * 4096
+    old = store.save("workspace", "clip", "clip.mp4", data)
+    revised = store.save("workspace", "clip", "revised.md", b"a" * len(data))
+    saved = {}
+    monkeypatch.setattr(storage, "get_file_store", lambda: store)
+    monkeypatch.setattr(video_poster, "_stills", OrderedDict())
+    monkeypatch.setattr(video_poster.cache, "get_bytes", saved.get)
+    monkeypatch.setattr(video_poster.cache, "set_bytes", lambda key, value, _ttl: saved.update({key: value}))
+    monkeypatch.setattr(video_poster, "_sample", lambda store, key, size, out, _: poster_sample.write_sample(store, key, size, out))
+    decode = Mock(side_effect=lambda source, _deadline: b"\xff\xd8" + hashlib.sha256(source.read()).digest())
+    monkeypatch.setattr(video_poster, "_decode", decode)
+
+    content = StoredFileContent()
+    user = ("user", "mia")
+    first = content.poster("clip", old, len(data), user)
+    assert first and content.poster("clip", old, len(data), user) == first
+    fresh = content.poster("clip", revised, len(data), user)
+    assert fresh and fresh != first and content.poster("clip", revised, len(data), user) == fresh
+    assert decode.call_count == 2
