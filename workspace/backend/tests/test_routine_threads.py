@@ -139,12 +139,15 @@ def test_history_and_run_now_require_matching_workspace_credentials(client, work
 
 
 def test_scheduler_tags_new_run_and_keeps_origin_conversation_quiet(client, workspace, db, monkeypatch):
-    from tests.test_routine_backoff import _run_fire_due
+    import app.database as database
+    from tests.conftest import TestingSessionLocal
+    from tests.scheduler_helpers import run_due_pass
     from sqlalchemy import select
     r = create(client, workspace)
     db.get(RoutineRecord, r['id']).next_fires_at = datetime.now(timezone.utc)
     db.commit()
-    _run_fire_due(monkeypatch)
+    monkeypatch.setattr(database, "SessionLocal", TestingSessionLocal)
+    run_due_pass()
     fires = db.execute(select(EventRecord).where(EventRecord.source == 'system:routine')).scalars().all()
     assert len(fires) == 1
     fire = fires[0]

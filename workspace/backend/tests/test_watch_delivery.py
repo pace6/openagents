@@ -1,0 +1,25 @@
+"""The hosted Watch delivery adapter sends the saved wake snapshot."""
+
+import asyncio
+from unittest.mock import AsyncMock
+
+import pytest
+
+from app.business.watches import SavedWake
+from app.infrastructure.watch_delivery import WatchWakeDelivery
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wait", [True, False], ids=["follow-up", "expiry"])
+async def test_dispatch_invokes_the_hosted_bot_once_with_the_saved_wake(wait):
+    """WatchDelivery.dispatch waits for a follow-up and schedules an expiry."""
+    invoke = AsyncMock()
+    delivery = WatchWakeDelivery(invoke)
+    wake = SavedWake("wake", "workspace.message.posted", "system:watch", "channel/origin",
+                     {"content": "Watch update"}, {"watch": {"kind": "completed" if wait else "expired"}}, 1)
+    await delivery.dispatch("workspace", wake, wait=wait)
+    if not wait:
+        await asyncio.sleep(0)
+    invoke.assert_awaited_once()
+    workspace, snapshot = invoke.await_args.args
+    assert (workspace, snapshot["id"]) == ("workspace", wake.id)
