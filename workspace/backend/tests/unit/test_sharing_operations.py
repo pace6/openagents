@@ -1,11 +1,12 @@
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from app.business.access import DecisionActor, ScopedMessageCredential, SharedMessageCredential, authorized_message
-from app.business.agent_consent import AgentConsent, ConsentScope
+from app.business.agent_consent import AgentConsent, ConsentAccess, ConsentRequest, ConsentRequests, ConsentScope
 from app.business.agent_sharing import SharingRefused, grant_budget, grant_expiry
 from app.business.approval_cards import STATUS_APPROVED, STATUS_PENDING, STATUS_REJECTED
 from app.business.conversations import Message
@@ -284,6 +285,12 @@ class DecisionMemory(RoomFacts):
         self.commits = 0
         self.flushed = False
 
+    def open(self):
+        pass
+
+    def rollback(self):
+        pass
+
     def room(self, workspace, name):
         return self.room_row if name == self.room_row.name else None
 
@@ -366,7 +373,10 @@ def test_consent_decision_stages_the_result_and_only_approval_stages_a_grant(sta
     assert memory.saved_grants == (expected if status == STATUS_APPROVED else [])
     message, approved_agent = memory.saved_messages[0]
     assert (record.resolution_event_id, memory.commits, approved_agent) == (message.id, 1, None)
-    assert "sender_email" not in message.payload
+    assert message.source == "human:owner@example.test"
+    assert set(message.payload) == {"content", "message_type", "sender_type", "sender_name", "approval"}
+    assert message.payload["message_type"] == "approval"
+    assert message.payload["sender_type"] == "human"
     assert message.payload["approval"]["status"] == status
 
 
@@ -427,3 +437,31 @@ def test_grant_budget_refuses_a_negative_amount():
         grant_budget(-0.01)
 
     assert error.value.status == 400
+
+def test_consent_request_card_includes_the_person_who_asked():
+    workspace = SimpleNamespace(id="workspace")
+    requester, owner = "requester@issue.test", "agent-owner@issue.test"
+    room = Room(name="consent-card", owner_email=owner)
+    agent = SimpleNamespace(agent_name="agent-alpha", display_name="Alpha", status="active", owner_email=owner)
+    access = Mock(spec=ConsentAccess)
+    access.room.return_value = room
+    access.visible.return_value = True
+    access.lock_agent.return_value = agent
+    access.people.return_value = (requester, owner)
+    access.member.return_value = True
+    access.attached.return_value = True
+    access.request_access.return_value = "no"
+    access.label.return_value = "Requester"
+    access.owner.return_value = owner
+    requests = Mock(spec=ConsentRequests)
+    requests.pending.return_value = None
+    record = decision_record(ConsentScope.ROOM, STATUS_PENDING)
+    record.channel_name, record.requested_by = room.name, agent.agent_name
+    requests.create.return_value = record
+    memory = DecisionMemory()
+    operations = AgentConsent(memory, access, requests, memory, memory, Mock(), memory)
+
+    operations.request_agent_access(workspace, ConsentRequest(room.name, agent.agent_name, requester, ConsentScope.ROOM))
+
+    message, _ = memory.saved_messages[0]
+    assert message.payload["sender_email"] == requester

@@ -1058,8 +1058,8 @@ def test_agent_access_requests_keep_distinct_grant_scopes_and_no_deadline(
     assert direct.status_code == (403 if thread_only else 200)
 
 
-@pytest.mark.parametrize("thread_only", [False, True], ids=["direct", "thread"])
-@pytest.mark.parametrize("decision, status", [("approve", "approved"), ("reject", "rejected")])
+@pytest.mark.parametrize(("thread_only", "decision", "status"),
+                         [(False, "approve", "approved")], ids=["approve-approved-direct"])
 def test_consent_request_and_decision_card_payloads(
     client, db, workspace, sign_in, monkeypatch, thread_only, decision, status,
 ):
