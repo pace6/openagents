@@ -1,5 +1,6 @@
 """Files driven ports that need the object store without a database."""
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -28,3 +29,16 @@ def test_stored_file_content_open_reads_the_span_and_refuses_the_wrong_size(tmp_
     file.size += 100
     with pytest.raises(storage.StoredSizeMismatch):
         content.open(file, (2, 5))
+
+
+def test_stored_file_content_drop_removes_the_losing_edit_object(tmp_path, monkeypatch):
+    """FileContent.drop removes the selected edit without affecting the winner's bytes."""
+    store = storage.LocalFileStore(tmp_path)
+    monkeypatch.setattr(storage, "get_file_store", lambda: store)
+    winner = store.save("workspace", "shared", "revision-fast", b"fast")
+    loser = store.save("workspace", "shared", "revision-slow", b"slow")
+
+    asyncio.run(StoredFileContent().drop(loser))
+
+    assert store.read(winner) == b"fast"
+    assert not store.exists(loser)
