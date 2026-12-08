@@ -810,6 +810,12 @@ def test_a_waiting_request_lands_in_the_keepers_inbox(client, db, monkeypatch, n
 # --- thread resources on the share pages --------------------------------------
 
 def test_guests_see_the_threads_artifacts_and_routines(client, db, no_push):
+    """Cross-module smoke for GET /v1/guest-links/public/{token}/resources
+    and GET /v1/guest-links/jam/resources.
+
+    Waits for the Sharing move. svc.thread_artifacts (app/services/guest_links.py:1283–1319)
+    reads files and browser tabs through SQL with no driven port.
+    """
     from app.models import BrowserTab, RoutineRecord
     data = _published(client)
     h = {"X-Workspace-Token": data["token"]}

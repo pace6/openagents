@@ -129,6 +129,9 @@ def observe_watch_batch_returns():
 
 
 def test_two_scheduler_passes_claim_the_same_due_time_only_once(client, db, pg, workspace, delivery):
+    """Smoke: Routines.due, Routines.claim_due, ScheduledWorkspace.stage and Routines.stamp_fire
+    commit one fire across two ticks.
+    """
     routine_id = due_routine(client, db, workspace)
     before = read_state(pg, workspace, routine_id=routine_id)
     both_selected_due_rows = Barrier(2, timeout=5)
@@ -154,6 +157,9 @@ def test_two_scheduler_passes_claim_the_same_due_time_only_once(client, db, pg, 
 
 @pytest.mark.parametrize("last", ["cancel", "fire"])
 def test_concurrent_timer_writers_use_the_status_each_loaded(client, db, pg, workspace, delivery, last):
+    """Smoke: Timers.cancellation_target, Timers.due, Timers.set_status and DueTick.finish preserve
+    the two writer orders.
+    """
     room(db, workspace, "origin")
     timer_id = due_timer(client, db, workspace)
     middle = "fire" if last == "cancel" else "cancel"
@@ -213,6 +219,9 @@ def test_concurrent_timer_writers_use_the_status_each_loaded(client, db, pg, wor
 
 
 def test_losing_first_routine_claim_commits_the_carried_timer(client, db, pg, workspace, delivery):
+    """Smoke: Timers.set_status, ScheduledWorkspace.stage and Routines.claim_due commit the carried
+    timer even when the claim loses.
+    """
     room(db, workspace, "origin")
     timer_id = due_timer(client, db, workspace)
     routine_id = due_routine(client, db, workspace)
@@ -247,6 +256,9 @@ def test_losing_first_routine_claim_commits_the_carried_timer(client, db, pg, wo
 def test_timer_commits_with_watch_expiry_or_at_the_end_even_if_the_wake_rolls_back(
     client, db, pg, workspace, delivery, expiry, caplog,
 ):
+    """Smoke: Timers.set_status, DueTick.watch_expiry, WatchWork.expiry and DueTick.finish keep
+    carried timer writes across expiry.
+    """
     room(db, workspace, "origin")
     room(db, workspace, "work")
     timer_id = due_timer(client, db, workspace)
@@ -325,6 +337,9 @@ def test_timer_commits_with_watch_expiry_or_at_the_end_even_if_the_wake_rolls_ba
 
 
 def test_failed_watch_expiry_preserves_timer_poll_head_only(client, db, pg, workspace, delivery, monkeypatch):
+    """Smoke: WatchWork.rollback, ScheduledWorkspace.stage and DueTick.finish preserve only the
+    carried timer's committed poll effect.
+    """
     room(db, workspace, "origin")
     timer_id = due_timer(client, db, workspace)
     other = saved(client.post("/v1/workspaces", json={"name": "Watch Workspace", "agent_name": "watcher"}))
@@ -351,6 +366,9 @@ def test_failed_watch_expiry_preserves_timer_poll_head_only(client, db, pg, work
 
 
 def test_watch_expiry_uses_the_workspace_retained_from_timer_staging(client, db, pg, workspace, delivery):
+    """Smoke: ScheduledMessages.workspace, Timers.set_status and WatchSubjects.workspace_state share
+    the tick's retained Workspace.
+    """
     room(db, workspace, "origin")
     room(db, workspace, "work")
     timer_id = due_timer(client, db, workspace)
@@ -391,7 +409,11 @@ def test_watch_expiry_uses_the_workspace_retained_from_timer_staging(client, db,
 
 
 def test_v79_due_trigger_logs_and_raises_after_a_watch_insert_fails(client, db, pg, workspace, delivery, caplog):
-    """Push 4 remaps these trigger-level observations independently of the stored state."""
+    """Smoke: WatchMessages.stage, WatchWork.rollback and DueTick.finish preserve the v79 failure
+    boundary.
+
+    Push 4 remaps these trigger-level observations independently of the stored state.
+    """
     room(db, workspace, "origin")
     room(db, workspace, "work")
     watch_id = saved(new_watch(client, workspace))["watch"]["id"]
@@ -408,6 +430,9 @@ def test_v79_due_trigger_logs_and_raises_after_a_watch_insert_fails(client, db, 
 def test_routine_claim_persists_and_post_faults_keep_different_last_fire_receipts(
     client, db, pg, workspace, delivery, failure,
 ):
+    """Smoke: Routines.claim_due, ScheduledWorkspace.stage and Routines.stamp_fire distinguish claim
+    commit from failed delivery.
+    """
     routine_id = due_routine(client, db, workspace)
     timer_id = None
     if failure == "before-append":
@@ -453,6 +478,9 @@ def test_routine_claim_persists_and_post_faults_keep_different_last_fire_receipt
 
 
 def test_routine_fire_uses_the_workspace_loaded_before_the_queue_check(client, db, pg, workspace, delivery):
+    """Smoke: ScheduledMessages.workspace, Routines.latest_fire and ScheduledWorkspace.stage preserve
+    the loaded Workspace across a race.
+    """
     routine_id = due_routine(client, db, workspace)
     checking_queue, proceed = Event(), Event()
     def pause_on_queue_check(_conn, _cursor, statement, _parameters, context, _many):
@@ -485,6 +513,9 @@ def test_routine_fire_uses_the_workspace_loaded_before_the_queue_check(client, d
 
 
 def test_routine_fire_commit_failure_rolls_back_the_post_and_stamp(client, db, pg, workspace, delivery, monkeypatch):
+    """Smoke: ScheduledWorkspace.stage and Routines.stamp_fire roll back together when their
+    committing transaction fails.
+    """
     routine_id = due_routine(client, db, workspace)
     cached = {}
     monkeypatch.setattr(poll_queries.cache, "get_bytes", cached.get)
@@ -547,6 +578,9 @@ def queue_members(reader, workspace, name):
 
 @pytest.mark.parametrize("outcome", ["sequential", "concurrent", "rejected"])
 def test_reassignment_persists_the_new_agreement_atomically(client, pg, workspace, reassignment, outcome):
+    """Smoke: Routines.save and Rooms.create/add_agent persist or roll back the reassignment as one
+    agreement.
+    """
     routine_id, edit, context = reassignment
     with Session(pg) as reader:
         old_members = queue_members(reader, workspace, "routines:agent-alpha")
@@ -611,6 +645,9 @@ def test_reassignment_persists_the_new_agreement_atomically(client, pg, workspac
 
 @pytest.mark.parametrize("changes", [{"status": "active"}, {"interval_minutes": 120}], ids=["resume", "reschedule"])
 def test_mixed_reassignment_keeps_the_concurrent_run_now_receipt_and_due_time(client, db, pg, workspace, reassignment, changes):
+    """Smoke: Routines.save and Routines.lock_for_run preserve the original transaction and concurrent
+    run receipt.
+    """
     routine_id, edit, context = reassignment
     if "status" in changes:
         paused = client.patch(f"/v1/routines/{routine_id}", headers=machine(workspace), json={
@@ -678,7 +715,11 @@ def test_mixed_reassignment_keeps_the_concurrent_run_now_receipt_and_due_time(cl
 
 
 def test_v79_reassignment_flushes_and_blocks_run_now_while_awaiting_context(client, pg, workspace, reassignment):
-    """A new queue's flush holds the PATCH's write while the provider runs."""
+    """Smoke: Routines.save, Rooms.create and Routines.lock_for_run preserve the v79 flush order while
+    context awaits.
+
+    A new queue's flush holds the PATCH's write while the provider runs.
+    """
     routine_id, edit, context = reassignment
     context.release.clear()
     writes = []
@@ -725,6 +766,9 @@ def test_v79_reassignment_flushes_and_blocks_run_now_while_awaiting_context(clie
 
 
 def test_reassignment_creates_the_queue_before_a_competing_routine_post(client, pg, workspace, reassignment):
+    """Smoke: Routines.save and Rooms.create/add_agent keep queue creation ordered across competing
+    agreements.
+    """
     routine_id, edit, context = reassignment
     context.release.clear()
     holder = []

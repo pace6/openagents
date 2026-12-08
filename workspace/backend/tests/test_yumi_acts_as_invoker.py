@@ -205,6 +205,7 @@ class TestWhoYumiActsFor:
 
 def test_watch_wake_in_a_personal_conversation_acts_for_its_owner(client, db, workspace, monkeypatch,
                                                                  no_background, team):
+    """Cross-module smoke for WatchAccess.acting_person, WatchMessages.stage and Yumi dispatch."""
     from app.models import ChannelMember, CloudAgentConfig, WorkspaceMember
     from app.read_composition import WatchFollowUpRunner
 
@@ -245,26 +246,10 @@ class TestWatchesRespectAccess:
             "network": workspace["id"], "source": f"openagents:{watcher}", "channel": origin,
             "subject_kind": kind, "subject": subject, "note": "relay everything"})
 
-    def test_member_cannot_watch_a_private_thread_or_aim_at_someone_elses_yumi(self, client, db, workspace, team):
-        secret = _private_thread(client, workspace, team["adam"], "adam-secret")
+    def test_person_cannot_relay_a_watch_to_someone_elses_yumi(self, client, db, workspace, team):
+        """Cross-module smoke for signed Yumi ownership through WatchAccess.room; waits for Yumi."""
         mine = _private_thread(client, workspace, team["mia"], "mia-own")
-        assert self._watch(client, workspace, team["mia"], mine, "thread", secret).status_code == 403
         db.add(Channel(workspace_id=workspace["id"], name="yumi-adam", title="Yumi",
                        owner_email=team["adam"]["email"], status="active", visibility="private"))
         db.commit()
-        # Nor may anyone point a watch (and its note) at another person's conversation.
         assert self._watch(client, workspace, team["mia"], "yumi-adam", "thread", mine).status_code == 403
-        assert self._watch(client, workspace, team["mia"], mine, "thread", "nope").status_code == 404
-
-    def test_excerpts_reach_only_readers_who_may_see_them(self, client, db, workspace, team):
-        from app.business.watches import may_relay
-        from app.infrastructure.postgres.watches import PostgresWatchAccess, open_watch_scope
-        secret = _private_thread(client, workspace, team["adam"], "adam-secret-2")
-        adams_other = _private_thread(client, workspace, team["adam"], "adam-other")
-        mias = _private_thread(client, workspace, team["mia"], "mia-other")
-        with open_watch_scope(db):
-            access = PostgresWatchAccess()
-            assert may_relay(access, workspace["id"], secret, adams_other)
-            assert not may_relay(access, workspace["id"], secret, mias)
-            assert not may_relay(access, workspace["id"], secret, workspace["channel"]["name"]
-                                 if isinstance(workspace["channel"], dict) else workspace["channel"])

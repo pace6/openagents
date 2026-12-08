@@ -1,0 +1,381 @@
+"""Database adapter coverage for scoped Watch, Routine and Timer reads and writes."""
+
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+from sqlalchemy.orm import Session
+
+from app.business.routine_schedule import IntervalSchedule
+from app.business.routines import Routine, RoutineReply, SourceRoom, TimedReply
+from app.business.scheduling import Timer, TimerCancellation
+from app.business.watches import AgentUse, WatchEnrollment, WatchSubject
+from app.infrastructure.postgres.conversations import open_read_scope
+from app.infrastructure.postgres.routines import PostgresRoutineAccess, PostgresRoutines, open_routine_scope
+from app.infrastructure.postgres.timers import PostgresTimers
+from app.infrastructure.postgres.watches import PostgresRelaySource, PostgresWatchAccess, PostgresWatches, open_watch_scope
+from app.infrastructure.routine_context import RoutineContextPreparation
+from app.models import (
+    AgentWatch, Channel, ChannelHumanMember, CloudAgentConfig, EventRecord, RoutineRecord, TimerRecord,
+    Workspace, WorkspaceMember,
+)
+from app.services.access_model import Principal, create_grant
+from app.services import router_model
+
+
+NOW = datetime(2026, 12, 8, 5, 0, tzinfo=timezone.utc)
+PAST = NOW - timedelta(minutes=1)
+FUTURE = NOW + timedelta(minutes=1)
+QUEUE = "routines:agent-alpha"
+
+
+@pytest.fixture
+def networks(db):
+    """Create two independent Workspaces without HTTP or unrelated resources."""
+    primary, other = (Workspace(id=str(uuid4()), name=name) for name in ("primary", "other"))
+    db.add_all([primary, other])
+    db.commit()
+    return primary.id, other.id
+
+
+def routine_row(workspace, identifier, **changes):
+    """Build a complete persisted routine with named filter controls."""
+    return RoutineRecord(**({
+        "id": identifier, "workspace_id": workspace, "channel_name": QUEUE, "source_channel_name": "origin",
+        "created_by": "agent-alpha", "name": identifier, "message": "Task", "context": "Private",
+        "schedule_interval_minutes": 60, "next_fires_at": NOW, "created_at": NOW, "status": "active",
+    } | changes))
+
+
+def watch_row(workspace, identifier, **changes):
+    """Build a watch matching the default enrollment unless a control overrides it."""
+    return AgentWatch(**({
+        "id": identifier, "workspace_id": workspace, "watcher_agent": "watcher", "origin_channel": "origin",
+        "subject_kind": "thread", "subject": "work", "expires_at": FUTURE, "created_at": PAST, "status": "active",
+    } | changes))
+
+
+def timer_row(workspace, identifier, **changes):
+    """Build a timer with one Workspace, baseline time and channel."""
+    return TimerRecord(**({
+        "id": identifier, "workspace_id": workspace, "channel_name": "origin", "thread_id": "thread",
+        "created_by": "unverified", "message": "Task", "delay_seconds": 60, "fires_at": NOW,
+        "created_at": PAST, "status": "active",
+    } | changes))
+
+
+def message(workspace, identifier, timestamp, source, content, *, queue=QUEUE, kind="chat", **payload):
+    """Build a routed event or queue reply without invoking the scheduler."""
+    return EventRecord(id=identifier, network_id=workspace, type="workspace.message.posted", source=source,
+                       target=f"channel/{queue}", timestamp=timestamp, visibility="channel",
+                       payload={"content": content, "message_type": kind, **payload})
+
+
+def test_routine_list_applies_scope_status_and_both_room_keys_before_sorting(db, networks):
+    """Routines.list selects one Workspace and orders the remaining rows by next fire."""
+    here, other = networks
+    db.add_all([
+        routine_row(here, "direct", channel_name="origin", source_channel_name=None, next_fires_at=FUTURE),
+        routine_row(here, "linked", status="paused", next_fires_at=PAST),
+        routine_row(here, "cancelled", status="cancelled"),
+        routine_row(here, "different-room", source_channel_name="elsewhere"),
+        routine_row(other, "other-workspace"),
+    ])
+    db.commit()
+    with open_routine_scope(db, here):
+        routines = PostgresRoutines()
+        assert [row.id for row in routines.list(None, "origin")] == ["linked", "direct"]
+        assert [row.id for row in routines.list("cancelled", "origin")] == ["cancelled"]
+        assert [row.id for row in routines.list("paused", "origin")] == ["linked"]
+        assert [row.id for row in routines.list("active", QUEUE)] == ["different-room"]
+
+
+def test_routine_guest_source_read_filters_by_workspace_room_and_status(db, networks):
+    """Routines.for_source_room returns active and paused source links in creation order."""
+    here, other = networks
+    db.add_all([
+        routine_row(here, "new"),
+        routine_row(here, "old", status="paused", created_at=PAST),
+        routine_row(here, "cancelled", status="cancelled"),
+        routine_row(here, "different-room", source_channel_name="elsewhere"),
+        routine_row(other, "other-workspace"),
+    ])
+    db.commit()
+    with open_routine_scope(db, here):
+        assert [row.id for row in PostgresRoutines().for_source_room("origin")] == ["old", "new"]
+
+
+def test_routine_get_resolves_only_id_and_workspace(db, networks):
+    """Routines.get decodes the stored UTC datetimes for the requested Workspace."""
+    here, other = networks
+    non_utc = NOW.astimezone(timezone(timedelta(hours=8)))
+    db.add(routine_row(here, "routine", last_fired_at=PAST, next_fires_at=non_utc))
+    db.commit()
+    with open_routine_scope(db, other):
+        assert PostgresRoutines().get("routine") is None
+    with open_routine_scope(db, here):
+        row = PostgresRoutines().get("routine")
+        assert (row.id, row.last_fired_at, row.next_fires_at, row.schedule) == (
+            "routine", PAST, NOW, IntervalSchedule(60),
+        )
+        assert row.next_fires_at.utcoffset() == timedelta(0)
+
+
+def test_routine_due_includes_exact_aware_cutoff_across_workspaces(db, networks):
+    """Routines.due only reads active rows at or before the requested instant."""
+    here, other = networks
+    db.add_all([
+        routine_row(here, "due", next_fires_at=NOW.astimezone(timezone(timedelta(hours=8)))),
+        routine_row(other, "also-due", next_fires_at=PAST),
+        routine_row(here, "future", next_fires_at=FUTURE),
+        routine_row(here, "paused", status="paused", next_fires_at=PAST),
+        routine_row(here, "cancelled", status="cancelled", next_fires_at=PAST),
+    ])
+    db.commit()
+    with open_routine_scope(db, here):
+        assert {row.id for row in PostgresRoutines().due(NOW)} == {"due", "also-due"}
+
+
+def test_routine_source_room_does_not_use_foreign_room_with_same_name(db, networks):
+    """RoutineAccess.source_room checks the Workspace before reading status."""
+    here, other = networks
+    db.add_all([
+        Channel(workspace_id=here, name="origin", title="Local", status="deleted"),
+        Channel(workspace_id=other, name="origin", title="Foreign", status="active"),
+        Channel(workspace_id=other, name="foreign-only", title="Foreign"),
+    ])
+    db.commit()
+    with open_routine_scope(db, here):
+        access = PostgresRoutineAccess()
+        assert access.source_room("origin") == SourceRoom("origin", "deleted")
+        assert access.source_room("foreign-only") is None
+
+
+def test_routine_personal_agent_distinguishes_the_installed_assistant(db, networks):
+    """RoutineAccess.personal_agent scopes the built-in assistant lookup to the caller's Workspace."""
+    primary, other = networks
+    for workspace in networks:
+        db.add(WorkspaceMember(workspace_id=workspace, agent_name="yumi", agent_type="cloud:openagents"))
+    db.add(CloudAgentConfig(workspace_id=primary, agent_name="yumi", provider="openagents", model="test", api_key=""))
+    db.commit()
+    with open_routine_scope(db, primary):
+        assert PostgresRoutineAccess().personal_agent("yumi")
+        assert not PostgresRoutineAccess().personal_agent("another")
+    with open_routine_scope(db, other):
+        assert not PostgresRoutineAccess().personal_agent("yumi")
+
+
+@pytest.mark.asyncio
+async def test_routine_context_keeps_the_deterministic_fallback_on_provider_timeout(monkeypatch):
+    """RoutineContext.prepare includes history in the prompt and returns fallback when the provider times out."""
+    prompts = []
+
+    def fail(**request):
+        prompts.append(request["messages"][0]["content"])
+        raise TimeoutError("test provider unavailable")
+
+    provider = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=fail)))
+    monkeypatch.setattr(router_model, "get_router_api_key", lambda: "test-key")
+    monkeypatch.setattr(router_model, "get_llm_client", lambda: (provider, "openai"))
+    context = await RoutineContextPreparation().prepare("Queue check", "Inspect the queue", "Every 1h",
+                                                        "Check the pending reports")
+    assert context == "Routine: Queue check\n\nTask: Inspect the queue\nSchedule: Every 1h"
+    assert len(prompts) == 1 and "Check the pending reports" in prompts[0]
+
+
+def test_routine_runs_filters_fire_identity_and_uses_the_fired_agent_until_the_next_queue_fire(db, networks):
+    """Routines.runs scopes by Workspace and routine, then bounds replies in the shared queue."""
+    here, other = networks
+    db.add_all([
+        message(here, "legacy", 100, "system:routine", "Untagged fire"),
+        message(here, "first", 200, "system:routine", "First", routine_id="routine", routine_agent="agent-alpha"),
+        message(here, "reply-first", 210, "openagents:agent-alpha", "First result"),
+        message(here, "wrong-agent", 220, "openagents:replacement", "Wrong agent"),
+        message(here, "other-routine", 300, "system:routine", "Other", routine_id="other"),
+        message(here, "reply-other", 310, "openagents:agent-alpha", "Other result"),
+        message(here, "latest", 400, "system:routine", "Latest", routine_id="routine", routine_agent="agent-alpha"),
+        message(here, "thinking", 410, "openagents:agent-alpha", "Waiting for tool", kind="thinking"),
+        message(other, "foreign", 500, "system:routine", "Other Workspace", routine_id="routine"),
+    ])
+    db.commit()
+    routine = Routine("routine", here, "Name", "Task", None, IntervalSchedule(60), "replacement", QUEUE, NOW)
+    with open_routine_scope(db, here):
+        store = PostgresRoutines()
+        latest, first = store.runs(routine, 50)
+        assert (latest.id, latest.next_fire, latest.channel_name) == ("latest", None, QUEUE)
+        assert latest.replies == [RoutineReply("thinking", "", "Waiting for tool")]
+        assert (first.id, first.next_fire, first.channel_name) == ("first", 300, QUEUE)
+        assert first.replies == [RoutineReply("chat", "", "First result")]
+        assert store.runs(routine, 1) == [latest]
+
+
+def test_routine_recent_runs_keeps_only_the_eight_newest_queue_fires_and_replies(db, networks):
+    """Routines.recent_runs scopes by room and Workspace and clips the history at its oldest included fire."""
+    here, other = networks
+    db.add_all([
+        *(message(here, f"fire-{n}", 100 * n, "system:routine", str(n)) for n in range(1, 11)),
+        message(here, "old-reply", 210, "openagents:agent-alpha", "Old"),
+        message(here, "queue-answer", 310, "openagents:agent-alpha", "Current"),
+        message(here, "foreign-agent", 320, "openagents:someone-else", "Wrong agent"),
+        message(here, "wrong-room", 330, "openagents:agent-alpha", "Wrong room", queue="other"),
+        message(other, "foreign-fire", 1100, "system:routine", "Wrong Workspace"),
+        message(other, "foreign-answer", 1110, "openagents:agent-alpha", "Wrong Workspace"),
+    ])
+    db.commit()
+    with open_routine_scope(db, here):
+        history = PostgresRoutines().recent_runs(here, QUEUE, "agent-alpha")
+    assert history.fires == tuple(range(1000, 200, -100))
+    assert history.replies == (TimedReply(310, RoutineReply("chat", "", "Current")),)
+
+
+def test_watch_find_active_matches_the_entire_enrollment_key(db, networks):
+    """Watches.find_active uses Workspace, watcher, origin, status and the whole subject key."""
+    here, other = networks
+    db.add_all([
+        watch_row(other, "foreign"),
+        watch_row(here, "other-kind", subject_kind="agent"),
+        watch_row(here, "other-subject", subject="different"),
+        watch_row(here, "other-origin", origin_channel="different"),
+        watch_row(here, "other-watcher", watcher_agent="different"),
+        watch_row(here, "stopped", status="stopped"),
+        watch_row(here, "correct", expires_at=PAST),
+    ])
+    db.commit()
+    entry = WatchEnrollment(here, "watcher", "origin", WatchSubject("thread", "work"), "Refresh", NOW, 4)
+    with open_watch_scope(db):
+        row = PostgresWatches().find_active(entry)
+    assert row.id == "correct" and row.enrollment.expires_at == PAST
+
+
+def test_watch_list_is_scoped_and_includes_unswept_watches_in_expiry_order(db, networks):
+    """Watches.list_active applies filters and keeps overdue rows until the sweep changes status."""
+    here, other = networks
+    db.add_all([
+        watch_row(here, "later"),
+        watch_row(here, "earlier", expires_at=PAST),
+        watch_row(here, "other-watcher", watcher_agent="other", expires_at=PAST),
+        watch_row(here, "other-origin", origin_channel="other", expires_at=PAST),
+        watch_row(here, "stopped", status="stopped", expires_at=PAST),
+        watch_row(other, "foreign", expires_at=PAST),
+    ])
+    db.commit()
+    with open_watch_scope(db):
+        assert [row.id for row in PostgresWatches().list_active(here, "watcher", "origin")] == ["earlier", "later"]
+
+
+def test_watch_active_cap_counts_unswept_rows_for_one_watcher(db, networks):
+    """Watches.active_for counts active rows by Workspace and watcher regardless of expiry."""
+    here, other = networks
+    db.add_all([
+        watch_row(here, "active", expires_at=PAST),
+        watch_row(here, "stopped", status="stopped", expires_at=PAST),
+        watch_row(here, "other-watcher", watcher_agent="other", expires_at=PAST),
+        watch_row(other, "foreign", expires_at=PAST),
+    ])
+    db.commit()
+    with open_watch_scope(db):
+        assert PostgresWatches().active_for(here, "watcher") == ["active"]
+
+
+def test_watch_matching_distinguishes_agent_and_thread_subjects(db, networks):
+    """Watches.matching finds either subject within one Workspace and active status."""
+    here, other = networks
+    db.add_all([
+        watch_row(here, "thread"),
+        watch_row(here, "agent", subject_kind="agent", subject="agent-alpha"),
+        watch_row(here, "same-name-but-agent", subject_kind="agent", subject="work"),
+        watch_row(here, "same-name-but-thread", subject="agent-alpha"),
+        watch_row(here, "stopped", status="stopped"),
+        watch_row(other, "foreign"),
+    ])
+    db.commit()
+    with open_watch_scope(db):
+        assert {row.id for row in PostgresWatches().matching(here, "work", "agent-alpha")} == {"thread", "agent"}
+
+
+def test_watch_save_refresh_keeps_identity_and_persisted_history(db, networks):
+    """Watches.save refreshes its original row and keeps creation and last-fire timestamps."""
+    here, _ = networks
+    db.add(watch_row(here, "watch", expires_at=PAST, last_fired_at=PAST, fires=3, note="Old"))
+    db.commit()
+    enrollment = WatchEnrollment(here, "watcher", "origin", WatchSubject("thread", "work"), "Kept", FUTURE, 1)
+    with open_watch_scope(db):
+        watch_id = PostgresWatches().save(enrollment, 0, "watch")
+        db.commit()
+    assert watch_id == "watch"
+    with Session(db.get_bind()) as reader:
+        row = reader.get(AgentWatch, "watch")
+        assert (row.expires_at, row.last_fired_at, row.created_at, row.fires, row.max_fires, row.note, row.status) == (
+            FUTURE, PAST, PAST, 0, 1, "Kept", "active",
+        )
+
+
+def test_relay_source_readable_by_uses_owner_and_room_membership(db, networks):
+    """RelaySource.readable_by checks the private subject's readers, including exact room membership."""
+    primary, other = networks
+    source = Channel(workspace_id=primary, name="secret", status="active", visibility="private",
+                     owner_email="adam@example.test")
+    foreign = Channel(workspace_id=other, name="secret", status="active", visibility="private",
+                      owner_email="adam@example.test")
+    db.add_all([source, foreign])
+    db.flush()
+    db.add_all([
+        ChannelHumanMember(channel_id=source.id, user_email="joined@example.test"),
+        ChannelHumanMember(channel_id=foreign.id, user_email="mia@example.test"),
+    ])
+    db.commit()
+    relay = PostgresRelaySource(db, primary, source)
+    assert relay.readable_by("adam@example.test")
+    assert relay.readable_by("joined@example.test")
+    assert not relay.readable_by("mia@example.test")
+    assert not relay.readable_by("unrelated@example.test")
+
+
+def test_watch_agent_use_reads_the_sharing_grant_in_its_workspace(db, networks):
+    """WatchAccess.agent scopes the member lookup and honors the person's existing act grant."""
+    here, other = networks
+    db.add_all([
+        WorkspaceMember(workspace_id=here, agent_name="private-agent", agent_type="claude",
+                        owner_email="owner@example.test", visibility="private"),
+        WorkspaceMember(workspace_id=other, agent_name="private-agent", agent_type="claude",
+                        owner_email="reader@example.test", visibility="private"),
+    ])
+    db.commit()
+    with open_watch_scope(db) as scope:
+        scope.viewer = Principal("human", email="reader@example.test", workspace_id=here)
+        access = PostgresWatchAccess()
+        assert access.agent(here, "private-agent") == AgentUse(True, False)
+        create_grant(db, here, resource_kind="agent", resource_id="private-agent", grantee_kind="human",
+                     grantee_id="reader@example.test", rights=["act"], granted_by="owner@example.test")
+        db.commit()
+        assert access.agent(here, "private-agent") == AgentUse(True, True)
+        assert access.agent(here, "missing") == AgentUse(False)
+
+
+def test_timer_list_reads_active_due_and_future_rows_in_order(db, networks):
+    """Timers.active scopes by Workspace and channel without prematurely dropping due timers."""
+    here, other = networks
+    db.add_all([
+        timer_row(here, "later", fires_at=FUTURE),
+        timer_row(here, "earlier", fires_at=PAST),
+        timer_row(here, "wrong-room", channel_name="other"),
+        timer_row(here, "cancelled", status="cancelled"),
+        timer_row(other, "foreign"),
+    ])
+    db.commit()
+    with open_read_scope(db, here):
+        rows = PostgresTimers().active("origin")
+    assert [row.id for row in rows] == ["earlier", "later"]
+    assert rows[0] == Timer("earlier", here, "origin", "thread", "unverified", "Task", 60, PAST, "active", PAST)
+
+
+def test_timer_locates_cancellation_by_id_without_request_workspace(db, networks):
+    """Timers.cancellation_target resolves the timer's own Workspace and current status."""
+    here, other = networks
+    db.add(timer_row(here, "specific", status="fired"))
+    db.commit()
+    with open_read_scope(db, other):
+        timers = PostgresTimers()
+        assert timers.cancellation_target("specific") == TimerCancellation("specific", here, "fired")
+        assert timers.cancellation_target("absent") is None
