@@ -10,12 +10,12 @@ from app.boundary.approvals import call_approval_tool
 from app.boundary.bot_change_tools import call_file_tool, call_knowledge_tool
 from app.boundary.bot_resource_access import attachments_for_post
 from app.boundary.conversations import conversation_reads, file_context_for, knowledge_context_for
-from app.business.conversations import HistoryAnchor, UnknownHistoryCursor
+from app.business.conversations import HistoryAnchor
 from app.models import CloudAgentConfig, WorkspaceMember
 from app.services import bot_approvals, bot_context, bot_files, bot_issues, bot_knowledge, bot_post, bot_rooms
 from app.services import dots_agent as dots
 from app.services import grokbot_agent as grok
-from app.services.bot_paging import CURSOR_ITEM_CHANGED, InvalidCursor, Page
+from app.services.bot_paging import InvalidCursor, Page
 from app.services.event_store import EventStore, ReceiptId, Service
 
 _PROTOCOL_VERSION = "2025-06-18"
@@ -68,20 +68,19 @@ def _read_thread(db, cfg, fields, args):
     if until_id is not None and not isinstance(until_id, str):
         raise HTTPException(400, "until_id must be a message id string.")
     scope = ("thread", cfg.workspace_id, cfg.agent_name, target, source, fields.get("e"))
+    scope_modes = ()
     if until_id is not None:
         scope += (until_id,)
-    page = Page.open(args, *scope, snapshot=int(time.time() * 1000) + 1)
+        scope_modes = ("full", "newer-only")
+    page = Page.open(args, *scope, snapshot=int(time.time() * 1000) + 1, scope_modes=scope_modes)
     store = EventStore(db, cfg.workspace_id, Service())
     trigger = store.get_events(ReceiptId(fields["e"])).get(fields["e"]) if fields.get("e") else None
     reaction = fields.get("r") if isinstance(fields.get("r"), str) else ""
     addressed = HistoryAnchor(trigger.timestamp, trigger.id) if trigger is not None and not reaction else None
-    try:
-        with conversation_reads(db, cfg.workspace_id) as reads:
-            history = reads.plan_thread_history(
-                target, source, page.snapshot, addressed, until_id, continuing=args.get("cursor") is not None,
-            )
-    except UnknownHistoryCursor:
-        raise InvalidCursor(CURSOR_ITEM_CHANGED) from None
+    with conversation_reads(db, cfg.workspace_id) as reads:
+        history = reads.plan_thread_history(target, source, page.snapshot, addressed, until_id)
+    if until_id is not None:
+        page = page.with_resolved_scope(*scope, "newer-only" if history.after is not None else "full")
     files = file_context_for(db, cfg, fields) if trigger is not None and not reaction else ""
     room = None
     if trigger is not None:

@@ -28,6 +28,7 @@ CALLBACK = "https://chatgpt.com/backend-api/mcp-events/callback_123"
 SECRET = "whsec_" + base64.b64encode(b"k" * 32).decode()
 HUMAN = "human:founder@pace6.tech"
 CHANNEL = "channel/general"
+UNKNOWN_UNTIL_NOTICE = "until_id is not a message in this thread; this is the full page."
 
 
 @pytest.fixture(autouse=True)
@@ -331,8 +332,8 @@ def test_signed_dot_thread_read_translates_the_dm_port_page(client, workspace, c
     operations, open_scope = conversations._binding
 
     class ReadPort:
-        def plan_thread_history(self, *args, **kwargs):
-            return operations.plan_thread_history(*args, **kwargs)
+        def plan_thread_history(self, *args):
+            return operations.plan_thread_history(*args)
 
         def read_dm(self, request):
             calls.append(request)
@@ -836,10 +837,13 @@ def test_read_thread_with_until_id_keeps_new_messages_and_titles(thread_read):
 
 
 @pytest.mark.parametrize("thread_read", ["room"], indirect=True)
-@pytest.mark.parametrize("until_id", [None, "read-anchor"], ids=["full", "newer"])
+@pytest.mark.parametrize(
+    "until_id", [None, "read-anchor", "x" * 29_996 + "\nend"], ids=["full", "newer", "fallback"],
+)
 def test_read_thread_pages_the_original_snapshot_without_repeating_the_addressed_message(
     thread_read, db, until_id, monkeypatch,
 ):
+    """End-to-end smoke test for the signed thread tool's paging modes."""
     from app.boundary import bot_tool_dispatch
 
     clock = SimpleNamespace(time=lambda: 10)
@@ -849,8 +853,17 @@ def test_read_thread_pages_the_original_snapshot_without_repeating_the_addressed
         thread_read.add_message(event_id, 300 + i, f"Message {i}: " + "x" * 3500)
     db.commit()
 
+    newer_only = until_id == "read-anchor"
     args = {"until_id": until_id} if until_id is not None else {}
+    assert not grok._was_read(thread_read.wake_fields)
     first = thread_read.read(**args)
+    assert grok._was_read(thread_read.wake_fields)
+    if newer_only:
+        assert "- Release checklist · last updated 2026-01-02T03:04:05" in first
+        assert "Confirm the staging receipt." not in first
+    if until_id is not None and not newer_only:
+        assert first.splitlines()[0] == UNKNOWN_UNTIL_NOTICE
+        assert first.count(UNKNOWN_UNTIL_NOTICE) == 1
     assert re.findall(r"\(id ([^)]+)\)", first)[-1] == thread_read.trigger
     assert f"file_id: {thread_read.file_id}" in first
     cursor = re.search(r"^Cursor: (\S+)$", first, re.M)
@@ -866,34 +879,26 @@ def test_read_thread_pages_the_original_snapshot_without_repeating_the_addressed
         text = thread_read.read(**args)
         assert "The message addressed to you:" not in text
         assert f"file_id: {thread_read.file_id}" not in text
+        assert UNKNOWN_UNTIL_NOTICE not in text
         pages.append(text)
         cursor = re.search(r"^Cursor: (\S+)$", text, re.M)
         if not cursor:
             break
         args["cursor"] = cursor.group(1)
     else:
-        pytest.fail("newer-message history did not reach until_id")
+        pytest.fail("thread history did not reach the end")
     assert all(len(text) <= config.BOT_READ_CHARS for text in pages)
     ids = re.findall(r"\(id ([^)]+)\)", "\n".join(pages))
     expected = [thread_read.trigger, "read-newer", *page_ids]
-    if until_id is None:
+    if not newer_only:
         expected.extend(("read-older", "read-anchor"))
     assert sorted(ids) == sorted(expected)
     assert "No more older messages." in pages[-1]
 
 
 @pytest.mark.parametrize("thread_read", ["room"], indirect=True)
-def test_read_thread_with_a_long_unknown_id_returns_full_page(thread_read):
-    full_page = thread_read.read()
-    notice = "until_id is not a message in this thread; this is the full page."
-    text = thread_read.read(until_id="x" * 29_996 + "\nend")
-    assert text.splitlines()[0] == notice
-    assert len(text) <= config.BOT_READ_CHARS
-    assert text == f"{notice}\n{full_page}"
-
-
-@pytest.mark.parametrize("thread_read", ["room"], indirect=True)
 def test_read_thread_refuses_a_cursor_after_the_anchor_is_recalled(sign_in, thread_read, client, workspace, db, monkeypatch):
+    """End-to-end smoke test for the tool error after a sender recalls its cutoff."""
     sender = sign_in(workspace, "thread-reader")
     anchor = db.get(EventRecord, "read-anchor")
     anchor.source = "human:thread-reader@issue.test"
@@ -916,11 +921,11 @@ def test_read_thread_refuses_a_cursor_after_the_anchor_is_recalled(sign_in, thre
 
     full_page = thread_read.read()
     assert "Already know this" in full_page and "read-anchor" not in full_page
-    notice = "until_id is not a message in this thread; this is the full page."
-    assert thread_read.read(until_id="read-anchor") == f"{notice}\n{full_page}"
+    assert thread_read.read(until_id="read-anchor") == f"{UNKNOWN_UNTIL_NOTICE}\n{full_page}"
 
 
 def test_read_thread_with_an_id_from_another_thread_returns_full_page(thread_read, workspace, db):
+    """End-to-end smoke test that a signed thread read cannot use a foreign cutoff."""
     if thread_read.target == CHANNEL:
         _room(db, workspace, name="other-room")
         thread_read.add_message("read-foreign", 200, "Elsewhere", recipient="channel/other-room")
@@ -928,10 +933,12 @@ def test_read_thread_with_an_id_from_another_thread_returns_full_page(thread_rea
         thread_read.add_message("read-foreign", 200, "Elsewhere", source="human:other@example.test")
     db.commit()
 
-    full_page = thread_read.read()
-    assert "Already know this" in full_page and "read-foreign" not in full_page
-    notice = "until_id is not a message in this thread; this is the full page."
-    assert thread_read.read(until_id="read-foreign") == f"{notice}\n{full_page}"
+    text = thread_read.read(until_id="read-foreign")
+    assert text.splitlines()[0] == UNKNOWN_UNTIL_NOTICE
+    assert re.findall(r"\(id ([^)]+)\)", text) == ["read-older", "read-anchor", "read-newer", thread_read.trigger]
+    assert "## Release checklist (@knowledge:release-checklist, named in the message)\nConfirm the staging receipt." in text
+    assert (text.index("New message") < text.index("The message addressed to you:")
+            < text.index(f"file_id: {thread_read.file_id}"))
 
 
 def test_dot_gets_a_bad_request_tool_error_for_nul_in_knowledge(client, workspace):

@@ -536,7 +536,7 @@ def thread_text(db, cfg, fields: dict, page, trigger, *, reaction: str, files_no
              "say that your owner has to refresh the plugin's tools (or add it again), so you get it.")
     tail += "\n\n" + reply_rule.thread_end(same, bool(reaction))
     header = f"You are @{cfg.agent_name} in this Workspace thread. History is oldest first on this page."
-    if history.missing_until_id:
+    if history.missing_until_id and not page.continued:
         header = f"until_id is not a message in this thread; this is the full page.\n{header}"
 
     with conversation_reads(db, cfg.workspace_id) as reads:

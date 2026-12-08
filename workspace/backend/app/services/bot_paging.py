@@ -4,7 +4,7 @@ import base64
 import binascii
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from app.config import config
 
@@ -14,6 +14,10 @@ CURSOR_ITEM_CHANGED = "This item has changed. Start the read again without a cur
 
 class InvalidCursor(ValueError):
     pass
+
+
+def _scope_key(scope):
+    return hashlib.sha256(json.dumps(scope, default=str).encode()).hexdigest()[:16]
 
 
 def schemas(tools):
@@ -44,25 +48,33 @@ class Page:
     offset: int
     position: int
     snapshot: int | None
+    continued: bool = False
 
     @classmethod
-    def open(cls, args, *scope, snapshot=None):
-        key = hashlib.sha256(json.dumps(scope, default=str).encode()).hexdigest()[:16]
+    def open(cls, args, *scope, snapshot=None, scope_modes=()):
+        keys = tuple(_scope_key((*scope, mode)) for mode in scope_modes) or (_scope_key(scope),)
         cursor = args.get("cursor")
         if cursor is None:
-            return cls(key, 0, 0, snapshot)
+            return cls(keys[0], 0, 0, snapshot)
         try:
             if not isinstance(cursor, str) or len(cursor) > 160:
                 raise ValueError
             version, received, offset, position, timestamp = json.loads(base64.b64decode(cursor, altchars=b"-_", validate=True))
-            if (version != 1 or key != received or type(offset) is not int or type(position) is not int
+            if (version != 1 or received not in keys or type(offset) is not int or type(position) is not int
                     or not 0 <= offset <= 2**31 - 1 or not 0 <= position <= 2**31 - 1
                     or (timestamp is not None and (type(timestamp) is not int or not 0 <= timestamp <= 2**53 - 1))
                     or (snapshot is None) != (timestamp is None)):
                 raise ValueError
         except (TypeError, ValueError, binascii.Error):
             raise InvalidCursor("Invalid cursor for this read. Use the previous result's cursor with the same arguments.") from None
-        return cls(key, offset, position, timestamp)
+        return cls(received, offset, position, timestamp, continued=True)
+
+    def with_resolved_scope(self, *scope):
+        """Require a continuation to keep the mode selected at its original snapshot."""
+        key = _scope_key(scope)
+        if self.continued and self.scope != key:
+            raise InvalidCursor(CURSOR_ITEM_CHANGED)
+        return replace(self, scope=key)
 
     def _footer(self, offset, position, remaining):
         cursor = base64.urlsafe_b64encode(json.dumps([1, self.scope, offset, position, self.snapshot],
