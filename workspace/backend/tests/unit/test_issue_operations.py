@@ -56,6 +56,25 @@ def test_numbering_uses_the_highest_issue_across_boards(ports):
     assert signals.signals == [(first.id, author.source), (next_issue.id, author.source)]
 
 
+def test_number_allocation_keeps_the_unit_of_work_open_through_insert(ports, monkeypatch):
+    """The insert still owns the unit of work used to read the next number."""
+    work, issues, *_ = ports
+    issues.issues["existing"] = Card("existing", 1, None, title="Existing")
+    insert = issues.create
+
+    def insert_before_commit(*args):
+        assert work.committed == 0
+        return insert(*args)
+
+    monkeypatch.setattr(issues, "create", insert_before_commit)
+    author = IssueAuthor("human:creator@issue.test", "Creator")
+    reader = IssueAttachmentReader("human", "creator@issue.test")
+
+    created = IssueOperations(*ports).open_issue(author, IssueDraft("First new"), reader)
+
+    assert (created.number, created.title) == (2, "First new")
+
+
 def test_board_names_are_normalized_and_team_issues_is_reserved(ports):
     work, _, boards, *_ = ports
     operations = IssueOperations(*ports)

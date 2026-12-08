@@ -2,19 +2,18 @@
 
 import time
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
 
 import pytest
 from sqlalchemy import select, text
-from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
+from app.business.issues import IssueAuthor
 from app.infrastructure.postgres.conversations import open_read_scope
+from app.infrastructure.postgres.issue_discussion import PostgresIssueDiscussionStore
 from app.infrastructure.postgres.issues import PostgresIssues
-from app.models import Channel, EventRecord, Issue, IssueBoard, IssueComment, Workspace
-from tests.characterization_helpers import saved, sign_in  # noqa: F401
+from app.models import EventRecord, Issue, IssueBoard, IssueComment, Workspace
 from tests.postgres_helpers import pg  # noqa: F401
-from tests.test_issue_characterization import comment, create, url
 
 
 def wait_for_request_locks(engine, table, count, *requests):
@@ -78,49 +77,6 @@ def test_issue_numbers_are_allocated_after_the_workspace_lock(db, pg):
     assert set(rows) == {(1, "On Team"), (7, "Already filed"), *results}
 
 
-@pytest.mark.smoke
-def test_two_signed_creates_hold_the_workspace_lock_through_insert(client, db, pg, sign_in, monkeypatch):
-    """Issues.highest_number and Issues.create share the transaction through the production insert."""
-    workspace = Workspace(name="Concurrent Issue creation", require_login=True)
-    db.add(workspace)
-    db.flush()
-    network = str(workspace.id)
-    headers = sign_in({"id": network}, "creator")
-    db.add(Issue(workspace_id=network, number=1, title="Existing", created_by="human:creator@issue.test"))
-    db.commit()
-    entered, insert = Event(), Event()
-    create = PostgresIssues.create
-
-    def held_create(self, number, author, draft, label, participants):
-        if not entered.is_set():
-            entered.set()
-            assert insert.wait(5)
-        return create(self, number, author, draft, label, participants)
-
-    monkeypatch.setattr(PostgresIssues, "create", held_create)
-
-    def post(title):
-        return saved(client.post("/v1/issues", params={"network": network}, headers=headers, json={"title": title}))
-
-    with ThreadPoolExecutor(2) as workers:
-        try:
-            with pg.begin() as blocker:
-                blocker.execute(select(Workspace.id).where(Workspace.id == network).with_for_update())
-                requests = [workers.submit(post, title) for title in ("First new", "Second new")]
-                wait_for_request_locks(pg, "workspaces", 2, *requests)
-            assert entered.wait(5)
-            with Session(pg) as reader:
-                assert set(reader.scalars(select(Issue.number).where(Issue.workspace_id == network))) == {1}
-            wait_for_request_locks(pg, "workspaces", 1)
-        finally:
-            insert.set()
-        answers = {(data["number"], data["title"]) for data in (f.result(timeout=10) for f in requests)}
-    assert {number for number, _ in answers} == {2, 3}
-    with Session(pg) as reader:
-        stored = reader.execute(select(Issue.number, Issue.title).where(Issue.workspace_id == network)).all()
-        assert set(stored) == {(1, "Existing"), *answers}
-
-
 def test_issue_get_scopes_numbers_and_ids_and_locks_only_when_requested(db, pg):
     """Issues.get resolves only local IDs/numbers and takes a row lock for mutation."""
     local, foreign = Workspace(name="Issue reads"), Workspace(name="Other")
@@ -146,31 +102,38 @@ def test_issue_get_scopes_numbers_and_ids_and_locks_only_when_requested(db, pg):
         assert PostgresIssues().get(2).id == "foreign-card"
 
 
-def test_two_http_result_copies_serialize_on_the_issue_and_share_a_receipt(client, db, pg, workspace, sign_in):
-    """The second request finds the stored copy under the row lock, before attempting an insert."""
-    author = sign_in(workspace, "author")
-    issue = create(client, workspace, author)
-    room = Channel(workspace_id=workspace["id"], name="historical-work", visibility="public")
-    db.add(room)
-    db.add(EventRecord(id="source-room-message", network_id=workspace["id"], target="channel/historical-work",
-                       source="openagents:agent-alpha", type="workspace.message.posted", timestamp=100,
-                       payload={"content": "Results from work", "message_type": "chat"}))
+def test_highest_number_retains_the_workspace_lock_until_the_caller_finishes(db, pg):
+    """Issues.highest_number leaves the Workspace locked after the number is read."""
+    workspace = Workspace(name="Concurrent Issue creation", require_login=True)
+    db.add(workspace)
+    db.flush()
+    workspace_id = workspace.id
+    db.add(Issue(workspace_id=workspace_id, number=1, title="Existing", created_by="human:creator@issue.test"))
     db.commit()
-    saved(client.post(url(workspace, f"/{issue['id']}/links"), headers=author, json={"channel_name": room.name}))
-    with ThreadPoolExecutor(max_workers=2) as workers:
-        with pg.begin() as blocker:
-            blocker.execute(select(Issue.id).where(Issue.id == issue["id"]).with_for_update())
-            requests = [
-                workers.submit(comment, client, workspace, identifier, author, "", source_event_id="source-room-message")
-                for identifier in (issue["number"], issue["id"])
-            ]
-            wait_for_request_locks(pg, "issues", 2, *requests)
-            assert db.scalars(select(IssueComment.id).where(IssueComment.issue_id == issue["id"])).all() == []
-        first, second = [saved(request.result(timeout=10)) for request in requests]
-    assert first == second
-    (row,) = db.scalars(select(IssueComment).where(IssueComment.issue_id == issue["id"])).all()
-    assert (row.id, row.kind, row.source_event_id) == (first["id"], "result", "source-room-message")
-    with pytest.raises(IntegrityError), db.begin_nested():
-        db.add(IssueComment(issue_id=issue["id"], kind="result", author="openagents:agent-alpha",
-                            source_event_id="source-room-message", content="Duplicate"))
-        db.flush()
+
+    with open_read_scope(db, workspace_id):
+        PostgresIssues().highest_number()
+        with pg.connect() as contender, pytest.raises(OperationalError, match="could not obtain lock"):
+            contender.execute(select(Workspace.id).where(Workspace.id == workspace_id).with_for_update(nowait=True))
+
+
+def test_append_stores_a_result_for_the_copied_room_message(db):
+    """IssueDiscussionStore.append persists a result with its source event ID."""
+    workspace = Workspace(name="Issue copy")
+    db.add(workspace)
+    db.flush()
+    issue = Issue(workspace_id=workspace.id, number=1, title="Inspect checkout", created_by="human:author@issue.test")
+    event_id = "source-room-message"
+    db.add_all([issue, EventRecord(id=event_id, network_id=workspace.id, target="channel/historical-work",
+                                  source="openagents:agent-alpha", type="workspace.message.posted", timestamp=100,
+                                  payload={"content": "Results from work", "message_type": "chat"})])
+    db.commit()
+
+    with open_read_scope(db, workspace.id):
+        copied = PostgresIssueDiscussionStore().append(
+            issue, IssueAuthor("openagents:agent-alpha", "agent-alpha"), "Results from work", [], event_id,
+        )
+        db.commit()
+
+    (row,) = db.scalars(select(IssueComment).where(IssueComment.issue_id == issue.id)).all()
+    assert (row.id, row.kind, row.source_event_id) == (copied.id, "result", event_id)

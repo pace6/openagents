@@ -8,7 +8,7 @@ from unittest.mock import patch
 import pytest
 
 from app.boundary import issues as boundary
-from app.business.issue_discussion import FileView, ParticipantFact
+from app.business.issue_discussion import CommentReceipt, FileView, ParticipantFact
 from app.business.issues import (
     IssueAttachmentReader, IssueAuthor, IssueFileFact, IssueKnowledgeFact, IssueLaneQuery, IssueListQuery,
     IssueOperations, TEAM_BOARD,
@@ -499,6 +499,16 @@ def test_issue_discussion_comment_link_and_roster_wire(issue_http, sign_in):
     assert saved(request("POST", "/card/participants/remove", body={"kind": "agent", "id": "agent-alpha"})) == {"removed": True}
     assert saved(request("PATCH", "/card/my-agent-sharing", body={"mode": "approval"})) == {"mode": "approval"}
     assert issue_http.work.committed == 6
+
+
+def test_issue_comment_with_source_event_returns_the_copy_receipt(issue_http):
+    """A comment naming a source event uses the result-copy driving call."""
+    event_id = "source-room-message"
+    receipt = {"id": "copy", "kind": "result", "source_event_id": event_id}
+    with patch.object(issue_http.discussion, "copy_linked_result", return_value=CommentReceipt(receipt)):
+        response = issue_http.request("POST", "/1/comments", body={"content": "", "source_event_id": event_id})
+
+    assert saved(response) == receipt
 
 
 def test_machine_issue_writes_keep_the_supplied_author_name(issue_http):

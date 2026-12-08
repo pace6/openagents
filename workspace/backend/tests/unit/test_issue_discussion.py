@@ -284,11 +284,18 @@ def test_room_effect_rechecks_access_before_its_own_write(event_writes, prior_co
     assert operation.rooms.commits_before_authorization == checks
 
 
-def test_copy_returns_a_stored_receipt_and_releases_the_issue_lock():
+def test_copy_returns_a_stored_receipt_and_releases_the_issue_lock(monkeypatch):
     operation, work, issues = issue_service()
     issues.room_links["issue"] = [room("existing-work")]
     stored = {"id": "copied", "source_event_id": "event"}
     operation.discussion.copies[("issue", "event")] = stored
+    copied = operation.discussion.copied
+
+    def read_receipt_under_lock(issue_id, event_id):
+        assert issues.calls == [("issue", "12")]
+        return copied(issue_id, event_id)
+
+    monkeypatch.setattr(operation.discussion, "copied", read_receipt_under_lock)
     receipt = operation.copy_linked_result("12", ALICE, READER, "event", CommentDraft("", file_ids=("bad",)))
     assert receipt.comment == stored
     assert work.rollbacks == [[]] and work.commits == []
