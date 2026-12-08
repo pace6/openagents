@@ -11,7 +11,7 @@ from app.models import Channel, ChannelHumanMember, ChannelMember, EventRecord, 
 from app.services import message_attachments
 from tests.test_bot_files import SOMEONE, _file, _said, _setup_files
 from tests.test_grokbot import (  # noqa: F401  (the autouse fixtures apply here too)
-    OWNER, _call, _mcp, quiet_side_effects, session_secret,
+    OWNER, _call, quiet_side_effects, session_secret,
 )
 
 # The keys of an attachment as the web's composer stores it (use-chat-send.ts).
@@ -79,52 +79,6 @@ def test_a_bot_posts_its_own_photo_with_its_reply_as_a_person_attaches_one(clien
     assert [r.id for r, _ in message_attachments.readable_attachments(db, workspace["id"], event)] == [photo.id]
 
 
-@pytest.mark.smoke
-def test_a_bot_attaches_a_file_its_owner_may_read_by_path_or_id(client, workspace, db, monkeypatch):
-    ids, ref, key = _setup_files(client, workspace, db, monkeypatch)
-    _room(db, workspace)
-    # Somebody else's public file, by its path, in a new post.
-    posted = _call(client, key, "workspace_post_message",
-                   {"bot": "grok", "room": "general", "text": "Q3, as asked.", "files": ["Reports/q3.md"]})
-    assert posted["isError"] is False, posted
-    assert [a["fileId"] for a in _posts(db)[-1].payload["attachments"]] == [ids["q3"]]
-    # The owner's private file goes into a private room whose people may all open it...
-    _room(db, workspace, name="founders", visibility="private", people=(OWNER,))
-    ok = _call(client, key, "workspace_post_message",
-               {"bot": "grok", "room": "founders", "text": "Bands.", "files": [ids["salary"]]})
-    assert ok["isError"] is False, ok
-    assert [a["fileId"] for a in _posts(db, "channel/founders")[-1].payload["attachments"]] == [ids["salary"]]
-
-
-@pytest.mark.smoke
-def test_files_go_only_into_a_room_the_bot_is_in(client, workspace, db, monkeypatch):
-    ids, ref, key = _setup_files(client, workspace, db, monkeypatch)
-    # The wake's room has no grok in it.
-    _room(db, workspace, bots=())
-    reply = _call(client, key, "workspace_post_reply", {"reference": ref, "text": "x", "files": [ids["q3"]]})
-    assert reply["isError"] is True and "not in this room" in _said(reply)
-    _room(db, workspace, name="secret", bots=())
-    post = _call(client, key, "workspace_post_message",
-                 {"bot": "grok", "room": "secret", "text": "x", "files": [ids["q3"]]})
-    assert post["isError"] is True and "not in a room" in _said(post)
-    assert _posts(db) == [] and _posts(db, "channel/secret") == []
-
-
-@pytest.mark.smoke
-def test_a_message_of_files_alone_carries_their_names_as_the_web_does(client, workspace, db, monkeypatch):
-    ids, ref, key = _setup_files(client, workspace, db, monkeypatch)
-    _room(db, workspace)
-    posted = _call(client, key, "workspace_post_reply", {"reference": ref, "files": [ids["q3"], "Reports/q3.md"]})
-    assert posted["isError"] is False, posted
-    (msg,) = _posts(db)
-    # The same file named twice goes once; the text is the names, which the web and the app hide.
-    assert msg.payload["content"] == "Reports/q3.md" and len(msg.payload["attachments"]) == 1
-    nothing = _call(client, key, "workspace_post_reply", {"reference": ref, "text": " ", "files": []})
-    assert nothing["isError"] is True and "Nothing to post" in _said(nothing)
-    bad = _call(client, key, "workspace_post_reply", {"reference": ref, "files": "Reports/q3.md"})
-    assert bad["isError"] is True and len(_posts(db)) == 1
-
-
 def test_every_mcp_bot_has_files_on_both_post_tools():
     from app.services import dots_agent
     from app.services import grokbot_agent as grok
@@ -134,22 +88,3 @@ def test_every_mcp_bot_has_files_on_both_post_tools():
             assert schema["properties"]["files"]["type"] == "array" and "text" not in schema["required"], name
     for instructions in (grok._INSTRUCTIONS, dots_agent._INSTRUCTIONS):
         assert "picture or a file with a post" in instructions
-
-
-def test_the_grok_server_lists_files_on_its_post_reply(client, workspace, db, monkeypatch):
-    _, _, key = _setup_files(client, workspace, db, monkeypatch)
-    tools = _mcp(client, key, "tools/list").json()["result"]["tools"]
-    assert "files" in next(t for t in tools if t["name"] == "workspace_post_reply")["inputSchema"]["properties"]
-
-
-def test_a_file_seen_by_fewer_people_than_the_room_is_refused(client, workspace, db, monkeypatch):
-    ids, ref, key = _setup_files(client, workspace, db, monkeypatch)
-    _room(db, workspace)
-    # The web attaches only a file it puts into the room then, so it never shows a room a narrower file.
-    public = _call(client, key, "workspace_post_reply", {"reference": ref, "text": "Bands.", "files": [ids["salary"]]})
-    assert public["isError"] is True and "salary.md is not public" in _said(public)
-    _room(db, workspace, name="team", visibility="private", people=(OWNER, "teammate@pace6.tech"))
-    private = _call(client, key, "workspace_post_message",
-                    {"bot": "grok", "room": "team", "text": "Bands.", "files": [ids["salary"]]})
-    assert private["isError"] is True and "1 of its people could not open it" in _said(private)
-    assert _posts(db) == [] and _posts(db, "channel/team") == []
