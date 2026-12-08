@@ -341,6 +341,29 @@ def test_reopened_card_appends_after_existing_open_cards(ports):
     assert work.committed == 1
 
 
+def test_move_into_an_empty_lane_gives_the_card_a_rank(ports):
+    """Moving the only open card in Team issues gives it a stored position."""
+    _, issues, *_ = ports
+    author = IssueAuthor("human:mia@acme.test", "Mia")
+    card = issues.issues["estimate"] = Card("estimate", 1, None, title="Estimate", created_by=author.source)
+
+    IssueOperations(*ports).move_card(card.id, author, CardMove(TEAM_BOARD, "open", None))
+
+    assert card.kanban_position is not None
+
+
+def test_changing_labels_adds_one_issue_history_row(ports):
+    """The Release label edit contributes one row to the issue's history."""
+    _, issues, *_ = ports
+    member = IssueAuthor("human:member@issue.test", "Member")
+    card = issues.issues["card"] = Card("card", 1, None, title="100%_ready", created_by=member.source)
+    change = IssueChange(frozenset({"labels"}), labels=["Release"])
+
+    IssueOperations(*ports).update_issue(card.id, member, IssueViewer("member@issue.test"), change, None)
+
+    assert len(issues.records) == 1
+
+
 def test_issue_assignment_allows_human_handoff_and_correcting_a_legacy_agent_assignment(ports):
     work, issues, _, signals, *_ = ports
     operations = IssueOperations(*ports)

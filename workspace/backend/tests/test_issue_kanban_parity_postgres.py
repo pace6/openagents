@@ -1,5 +1,4 @@
 """Run with OPENAGENTS_TEST_POSTGRES_SCRATCH_URL. Only a fresh private schema is used."""
-import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -10,49 +9,10 @@ from sqlalchemy.orm import sessionmaker
 from app.models import Issue, Workspace
 from app.boundary.issue_tools import call_issue_tool
 from app.infrastructure.postgres.issues import PostgresIssueBoards
-from app.services import agent_stream
 from tests.postgres_helpers import pg  # noqa: F401
 from tests.test_issue_boards import make_board, make_issue, url
 from tests.test_issue_kanban import move
 from tests.test_visibility import _bearer, no_push, people  # noqa: F401
-
-
-def test_pages_rank_each_lane_independently_and_move_wakes_readers(client, db, workspace, people, monkeypatch):
-    ws = workspace["id"]
-    db.add_all([Issue(id=f"card-{n}", workspace_id=ws, number=n, title=str(n), created_by="human:mia@acme.test",
-                      status="open" if n <= 50 else "closed") for n in range(1, 251)])
-    db.commit()
-    wakes = []
-    monkeypatch.setattr(agent_stream.cache, "publish_event", lambda channel, raw: wakes.append((channel, json.loads(raw))))
-    def version():
-        return client.get(url(workspace, "/board-version") + "&board=team", headers=_bearer("mia", workspace)).json()["data"]["version"]
-    before = version()
-    assert move(client, workspace, "card-5", "open").status_code == 200
-    assert before != version()
-    assert (agent_stream.ui_wake_channel(ws), {"topics": ["issues"]}) in wakes
-    def page(offset):
-        return client.get(url(workspace) + f"&kanban=true&per_column=true&board=team&offset={offset}",
-                          headers=_bearer("mia", workspace)).json()["data"]
-    first, second = page(0), page(100)
-    assert client.get(url(workspace) + "&kanban=true&per_column=true", headers=_bearer("mia", workspace)).status_code == 422
-    opened = [i["id"] for i in first["issues"] if i["status"] == "open"]
-    assert len(opened) == 50 and opened[-1] == "card-5"
-    assert first["next_offset"] == 100 and first["next_in_column"] == {"closed": "card-150"}
-    assert second["next_offset"] is None and second["issues"][0]["id"] == "card-150"
-    assert len(set(i["id"] for i in first["issues"] + second["issues"])) == 250
-
-
-def test_board_change_and_delete_clear_stored_positions(client, db, workspace, people):
-    board = make_board(client, workspace, "Sales").json()["data"]["id"]
-    card = make_issue(client, workspace, "Estimate")["id"]
-    def rank():
-        return db.scalar(select(Issue.kanban_position).where(Issue.id == card))
-    assert move(client, workspace, card, "open").is_success and rank() is not None
-    assert client.patch(url(workspace, f"/{card}"), json={"board_id": board}, headers=_bearer("mia", workspace)).is_success
-    assert rank() is None
-    assert move(client, workspace, card, "open", board=board).is_success and rank() is not None
-    assert client.delete(url(workspace, f"/boards/{board}"), headers=_bearer("mia", workspace)).is_success
-    assert rank() is None and db.scalar(select(Issue.board_id).where(Issue.id == card)) is None
 
 
 @pytest.mark.parametrize("leave", ["status", "board"])

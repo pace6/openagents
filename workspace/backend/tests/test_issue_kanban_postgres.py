@@ -34,6 +34,48 @@ def stored_card(workspace_id, key, number, *, rank=None):
                  created_by="human:mia@acme.test", status="open", kanban_position=rank)
 
 
+def test_save_a_rank_only_move_updates_the_version_and_wakes_readers(db, pg, order_workspace, monkeypatch):
+    """Issues.save persists the timestamp and publishes the issues topic for a same-lane move."""
+    card = stored_card(order_workspace, "card-5", 5)
+    db.add(card)
+    db.commit()
+    before = card.updated_at
+    wakes = []
+    monkeypatch.setattr(agent_stream.cache, "publish_event",
+                        lambda channel, raw: wakes.append((channel, json.loads(raw))))
+
+    with open_read_scope(db, order_workspace):
+        card.kanban_position = 0
+        PostgresIssues().save(card)
+        db.commit()
+
+    with Session(pg) as reader:
+        saved = reader.get(Issue, "card-5")
+        assert saved.kanban_position is not None
+        assert saved.updated_at != before
+    assert (agent_stream.ui_wake_channel(order_workspace), {"topics": ["issues"]}) in wakes
+
+
+def test_save_persists_the_cleared_board_and_rank(db, pg, order_workspace):
+    """Issues.save persists the board and rank cleared when a card goes back to Team issues."""
+    board = IssueBoard(id="sales", workspace_id=order_workspace, name="Sales", created_by="human:mia@acme.test")
+    db.add(board)
+    db.flush()
+    card = stored_card(order_workspace, "estimate", 1, rank=1024)
+    card.title, card.board_id = "Estimate", board.id
+    db.add(card)
+    db.commit()
+
+    with open_read_scope(db, order_workspace):
+        card.board_id = card.kanban_position = None
+        PostgresIssues().save(card)
+        db.commit()
+
+    with Session(pg) as reader:
+        saved = reader.get(Issue, "estimate")
+        assert (saved.board_id, saved.kanban_position) == (None, None)
+
+
 def test_board_get_scopes_lookup_and_takes_an_update_lock(db, pg, order_workspace):
     """Boards.get scopes the record and only locks it when requested."""
     other = Workspace(name="Another Workspace")
