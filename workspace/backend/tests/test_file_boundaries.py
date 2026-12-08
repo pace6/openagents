@@ -3,19 +3,20 @@
 import asyncio
 import base64
 import hashlib
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from types import SimpleNamespace
 
 import pytest
 
-from app.boundary import files as boundary
+from app.boundary import conversations, files as boundary
 from app.business.file_publications import FilePublications, PublicationRoom
 from app.business.file_writes import FileWrites
 from app.business.files import FileReads, RightFact
+from app.business.room_messages import RoomMessageReceipt
 from app.config import config
-from app.models import CloudAgentConfig, Node, Workspace, WorkspaceMember
+from app.models import Channel, CloudAgentConfig, Node, Workspace, WorkspaceMember
 from app.storage import StoredSizeMismatch
 from tests.characterization_helpers import sign_in  # noqa: F401
 from tests.fakes.files import (
@@ -75,6 +76,33 @@ def add_file(world, file_id, name, content_type, data):
     world.records[file.id] = file
     world.content[file.storage_key] = data
     return file
+
+
+def test_room_post_passes_attachment_urls_without_credentials_to_the_driving_port(file_http, db, monkeypatch):
+    world = file_http
+    db.add(Channel(workspace_id=world.workspace, name="files", visibility="public"))
+    db.commit()
+    seen = []
+
+    async def post_message(message, _key):
+        seen.append(message.payload)
+        return RoomMessageReceipt(message)
+
+    monkeypatch.setattr(conversations, "_room_posts", conversations._room_posts)
+    conversations.bind_room_messages(SimpleNamespace(post_message=post_message), lambda *_args, **_kwargs: nullcontext())
+    file_url = "http://api.test/v1/files/notes"
+    response = world.client.post("/v1/events", headers=world.machine, json={
+        "type": "workspace.message.posted", "source": "human:user1", "target": "channel/files", "network": world.workspace,
+        "payload": {"content": "see file", "attachments": [{
+            "fileId": "notes", "filename": "notes.txt", "contentType": "text/plain",
+            "url": file_url + "?token=files-wire-token&access_token=person-session",
+        }]},
+    })
+
+    assert response.status_code == 200
+    (payload,) = seen
+    assert payload["attachments"][0]["url"] == file_url
+    assert "person-session" not in str(payload) and "files-wire-token" not in str(payload)
 
 
 def test_file_download_wire_streams_video_ranges_and_only_compresses_full_text(file_http):
