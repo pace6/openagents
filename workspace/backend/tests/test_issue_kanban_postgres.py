@@ -118,14 +118,20 @@ def test_all_board_kanban_reads_rank_legacy_cards_and_put_team_last(db, order_wo
     """Issues.find uses PostgreSQL's NULL-last board ordering and rank zero for unnumbered Team cards."""
     db.add(IssueBoard(id="board", workspace_id=order_workspace, name="Board", created_by="human:mia@acme.test"))
     db.flush()
-    custom = stored_card(order_workspace, "custom", 2)
+    custom = stored_card(order_workspace, "custom", 2, rank=2)
     custom.board_id = "board"
-    db.add_all([custom, stored_card(order_workspace, "numbered", 1),
-                stored_card(order_workspace, "legacy", None), stored_card(order_workspace, "ranked", 3, rank=1)])
+    db.add_all([
+        custom,
+        stored_card(order_workspace, "numbered", 1),
+        stored_card(order_workspace, "a-zero", None, rank=0),
+        stored_card(order_workspace, "legacy", None),
+        stored_card(order_workspace, "z-zero", None, rank=0),
+        stored_card(order_workspace, "ranked", 3, rank=1),
+    ])
     db.flush()
     with open_read_scope(db, order_workspace):
         found = PostgresIssues().find(IssueListQuery(IssueFilter(), 0, 20, kanban=True), None)
-    assert [card.id for card in found.issues] == ["custom", "numbered", "legacy", "ranked"]
+    assert [card.id for card in found.issues] == ["custom", "numbered", "a-zero", "legacy", "z-zero", "ranked"]
 
 
 @pytest.mark.smoke
@@ -141,10 +147,10 @@ def test_smoke_issue_move_publishes_issue_topic(client, db, pg, sign_in, monkeyp
     wakes = []
 
     def publish(channel, raw):
-        if channel == agent_stream.ui_wake_channel(ws) and "issues" in json.loads(raw)["topics"]:
+        if channel == agent_stream.ui_wake_channel(ws):
             with Session(pg) as reader:
                 card = reader.get(Issue, "card")
-                wakes.append((card.status, card.kanban_position))
+                wakes.append((json.loads(raw), card.status, card.kanban_position))
 
     monkeypatch.setattr(agent_stream.cache, "publish_event", publish)
 
@@ -154,10 +160,10 @@ def test_smoke_issue_move_publishes_issue_topic(client, db, pg, sign_in, monkeyp
 
     before = version()
     moved = client.post("/v1/issues/card/move", headers=headers, params={"network": ws},
-                        json={"board": "team", "status": "verifying"})
+                        json={"board": "team", "status": "open"})
     assert moved.status_code == 200
     assert before != version()
-    assert wakes == [("verifying", 1024)]
+    assert wakes == [({"topics": ["issues"]}, "open", 1024)]
 
 
 @pytest.mark.smoke

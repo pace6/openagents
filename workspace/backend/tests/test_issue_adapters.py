@@ -293,7 +293,7 @@ def test_issue_participant_uses_case_insensitive_email_and_membership(records):
 
 
 def test_issue_room_sharing_requires_a_link_from_a_different_issue(records):
-    """Issues.room_is_shared excludes the requesting issue's own link."""
+    """Issues.room_is_shared matches the room ID and excludes the requesting issue's own link."""
     first = records.card("first", 1, title="First")
     second = records.card("second", 2, title="Second")
     room = records.channel("00000000-0000-0000-0000-000000000001")
@@ -305,7 +305,7 @@ def test_issue_room_sharing_requires_a_link_from_a_different_issue(records):
         assert PostgresIssues().room_is_shared(first, room) is False
         records.db.add(IssueThread(issue_id=second.id, channel_id=room.id))
         records.db.flush()
-        different_snapshot = SimpleNamespace(id=room.id, name=room.name)
+        different_snapshot = SimpleNamespace(id=room.id, name="renamed-in-a-later-snapshot")
         assert PostgresIssues().room_is_shared(first, different_snapshot) is True
 
 

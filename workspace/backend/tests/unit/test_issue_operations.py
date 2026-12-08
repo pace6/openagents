@@ -434,6 +434,14 @@ def test_only_creator_or_admin_can_change_due_date_even_when_assigned_or_spoofed
                 operations.update_issue(row.id, actor, identity, edit, None)
     assert (row.due_date, row.title, issues.records, work.committed) == (existing, "Example", [], 0)
 
+    bot = IssueAuthor("openagents:agent-alpha", "Agent Alpha")
+    row = issues.issues["bot-card"] = Card("bot-card", 2, None, created_by=bot.source)
+    edit = IssueChange(frozenset({"due_date"}), due_date=date(2028, 2, 29))
+    for actor, viewer in ((bot, IssueViewer()), (author, IssueViewer("ben@test"))):
+        with pytest.raises(IssueRejected, match="Only the person who opened this issue or a workspace admin"):
+            operations.update_issue(row.id, actor, viewer, edit, None)
+    assert (row.due_date, issues.records, work.committed) == (None, [], 0)
+
 
 def test_admin_can_change_due_date_and_assignment_on_bot_opened_issue(ports):
     _, issues, *_ = ports
