@@ -52,6 +52,12 @@ class Page:
 
     @classmethod
     def open(cls, args, *scope, snapshot=None, scope_modes=()):
+        """Open a fresh page or decode a continuation at its saved snapshot.
+
+        With `scope_modes`, a cursor may match any candidate mode key. Before
+        rendering, call `with_resolved_scope` with the selected mode appended
+        to the scope.
+        """
         keys = tuple(_scope_key((*scope, mode)) for mode in scope_modes) or (_scope_key(scope),)
         cursor = args.get("cursor")
         if cursor is None:

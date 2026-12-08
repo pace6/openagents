@@ -29,6 +29,7 @@ SECRET = "whsec_" + base64.b64encode(b"k" * 32).decode()
 HUMAN = "human:founder@pace6.tech"
 CHANNEL = "channel/general"
 UNKNOWN_UNTIL_NOTICE = "until_id is not a message in this thread; this is the full page."
+THREAD_FILES_HEADING = "Files attached to the message addressed to you"
 
 
 @pytest.fixture(autouse=True)
@@ -816,6 +817,14 @@ def thread_read(request, client, workspace, chatgpt, db, monkeypatch):
                            wake_fields={"a": cfg.id, "e": trigger["id"]})
 
 
+def _assert_files_note_follows_trigger(text, message_id, file_id):
+    """Check the separate note and its file entry after the addressed row."""
+    trigger = text.index(f"(id {message_id})")
+    heading = text.index(f"\n\n{THREAD_FILES_HEADING}")
+    entry = text.index(f"\n- details.txt (text/plain, 25 bytes), file_id: {file_id}\n")
+    assert trigger < heading < entry
+
+
 @pytest.mark.parametrize("thread_read", ["room"], indirect=True)
 def test_read_thread_without_until_id_keeps_full_page(thread_read):
     text = thread_read.read()
@@ -865,7 +874,7 @@ def test_read_thread_pages_the_original_snapshot_without_repeating_the_addressed
         assert first.splitlines()[0] == UNKNOWN_UNTIL_NOTICE
         assert first.count(UNKNOWN_UNTIL_NOTICE) == 1
     assert re.findall(r"\(id ([^)]+)\)", first)[-1] == thread_read.trigger
-    assert f"file_id: {thread_read.file_id}" in first
+    _assert_files_note_follows_trigger(first, thread_read.trigger, thread_read.file_id)
     cursor = re.search(r"^Cursor: (\S+)$", first, re.M)
     assert cursor, first[:500]
     args["cursor"] = cursor.group(1)
@@ -878,6 +887,7 @@ def test_read_thread_pages_the_original_snapshot_without_repeating_the_addressed
     for _ in range(4):
         text = thread_read.read(**args)
         assert "The message addressed to you:" not in text
+        assert THREAD_FILES_HEADING not in text
         assert f"file_id: {thread_read.file_id}" not in text
         assert UNKNOWN_UNTIL_NOTICE not in text
         pages.append(text)
@@ -937,8 +947,8 @@ def test_read_thread_with_an_id_from_another_thread_returns_full_page(thread_rea
     assert text.splitlines()[0] == UNKNOWN_UNTIL_NOTICE
     assert re.findall(r"\(id ([^)]+)\)", text) == ["read-older", "read-anchor", "read-newer", thread_read.trigger]
     assert "## Release checklist (@knowledge:release-checklist, named in the message)\nConfirm the staging receipt." in text
-    assert (text.index("New message") < text.index("The message addressed to you:")
-            < text.index(f"file_id: {thread_read.file_id}"))
+    assert text.index("New message") < text.index("The message addressed to you:")
+    _assert_files_note_follows_trigger(text, thread_read.trigger, thread_read.file_id)
 
 
 def test_dot_gets_a_bad_request_tool_error_for_nul_in_knowledge(client, workspace):
