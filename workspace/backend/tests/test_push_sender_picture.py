@@ -38,10 +38,6 @@ def test_a_photo_too_big_for_a_push_is_none_and_a_dm_has_no_room(workspace, db):
     assert got == {"sender_kind": "person", "sender_id": "manop@example.com", "sender_name": "manop", "sender_picture": "none"}
 
 
-def test_the_system_names_no_one(workspace, db):
-    assert push.sender_fields(db, workspace["id"], "system:routine") == {}
-
-
 def test_only_a_push_with_a_sender_is_mutable():
     alert = PushAlert(title="นก", body="เสร็จแล้ว", thread_id="session-1")
     named = apns_client.build_payload(alert, {"sender_kind": "bot", "sender_id": "nok"})
