@@ -16,7 +16,7 @@ from app.boundary import conversations, files as boundary
 from app.business.conversations import ThreadHistory
 from app.business.file_publications import FilePublications, PublicationRoom
 from app.business.file_writes import FileWrites
-from app.business.files import FileReads, PersonReader, RightFact, RoomAudience
+from app.business.files import FileReads, FileRejected, PersonReader, RightFact, RoomAudience
 from app.business.room_messages import RoomMessageReceipt
 from app.config import config
 from app.firebase_auth import mint_workspace_session
@@ -47,8 +47,9 @@ def file_http(client, db, sign_in, monkeypatch):
     work = MemoryWork(log)
     reads = FileReads(records, content, access, lambda: 4096)
     placement = MemoryPlacement(log)
+    downloads, stage_events = MemoryDownloads(log), MemoryEvents(log)
     writes = FileWrites(work, records, content, access, MemoryLinks(log), placement,
-                        MemoryNotes(log), MemoryDownloads(log), MemoryEvents(log), lambda: 4096, reads.bot_reader)
+                        MemoryNotes(log), downloads, stage_events, lambda: 4096, reads.bot_reader)
     rooms = MemoryRooms(log)
     tickets = MemoryTickets(log, open_workspaces=[workspace_id], roles={"mia@issue.test": "member", "vic@issue.test": "viewer"},
                             access=access)
@@ -69,7 +70,7 @@ def file_http(client, db, sign_in, monkeypatch):
         yield SimpleNamespace(client=client, workspace=workspace_id, machine=machine, signed=signed, viewer=viewer,
                               records=records.records, access=access, content=content.stored, events=events,
                               placement=placement, rooms=rooms, tickets=tickets, opened_content=content, calls=log,
-                              work=work, record_port=records)
+                              work=work, record_port=records, downloads=downloads, stage_events=stage_events)
     finally:
         boundary.bind_files(*original)
         boundary.bind_file_publications(original_publications)
@@ -81,6 +82,176 @@ def add_file(world, file_id, name, content_type, data):
     world.records[file.id] = file
     world.content[file.storage_key] = data
     return file
+
+
+def test_a_base64_upload_already_commits_when_the_room_write_fails(file_http, db, monkeypatch):
+    world = file_http
+    db.add(Channel(workspace_id=world.workspace, name="files", visibility="public"))
+    db.commit()
+    staged = []
+
+    async def refuse_message(message, *_args, **_kwargs):
+        assert world.calls.count("commit") == 1
+        assert message.payload["content"] == "Q3 chart"
+        staged.append(message)
+        raise RuntimeError("refused message insert")
+
+    _, direct, direct_scope, schedule = conversations._staging
+    monkeypatch.setattr(conversations, "_staging", conversations._staging)
+    conversations.bind_message_staging(SimpleNamespace(stage_message=refuse_message), direct, direct_scope, schedule)
+    monkeypatch.setattr(world.client._transport, "raise_server_exceptions", False)
+    response = world.client.post("/v1/files/base64", headers=world.machine, json={
+        "network": world.workspace, "filename": "chart.png", "content_base64": "iVBORw==", "content_type": "image/png",
+        "channel_name": "files", "source": "openagents:agent-alpha", "post_to_channel": True, "caption": "Q3 chart",
+    })
+
+    assert response.status_code == 500
+    assert len(staged) == world.calls.count("commit") == 1
+    (file,) = world.records.values()
+    assert file.filename.endswith("/chart.png")
+    stage = next(call for call in world.calls if isinstance(call, tuple) and call[:2] == ("stage", "workspace.file.uploaded"))
+    assert world.calls.index(stage) < world.calls.index("commit")
+
+
+def test_batch_upload_commits_both_files_before_a_later_receipt_refusal(file_http, monkeypatch):
+    world = file_http
+    marker = add_file(world, "keep", "Plans/.keep", "text/plain", b"")
+    recorded = []
+
+    def record(_db, _workspace, change, token):
+        assert world.calls.count("commit") == 1
+        assert {file.filename for file in world.records.values()} == {marker.filename, "Plans/a.md", "Plans/b.md"}
+        if change.payload["filename"] == "Plans/b.md":
+            raise RuntimeError("refused second receipt")
+        recorded.append(change.payload["filename"])
+
+    monkeypatch.setattr(boundary, "record_file_change", record)
+    monkeypatch.setattr(world.client._transport, "raise_server_exceptions", False)
+    response = world.client.post("/v1/files/upload", headers=world.signed | world.machine,
+                                 data={"network": world.workspace, "path": "Plans"},
+                                 files=[("files", ("a.md", b"a", "text/markdown")),
+                                        ("files", ("b.md", b"b", "text/markdown"))])
+
+    assert response.status_code == 500
+    assert recorded == ["Plans/a.md"]
+    assert {file.filename for file in world.records.values()} == {"Plans/.keep", "Plans/a.md", "Plans/b.md"}
+
+
+def test_url_upload_maps_the_download_and_the_web_page_refusal(file_http, monkeypatch):
+    world = file_http
+    changes = []
+
+    def stage(_credential, change):
+        changes.append(change)
+        return True
+
+    monkeypatch.setattr(world.stage_events, "stage", stage)
+    url = "https://example.com/r/plan.pdf"
+    world.downloads.answer = b"%PDF-1.7", "application/pdf", "plan.pdf"
+    done = world.client.post("/v1/files/from_url", headers=world.machine, json={"network": world.workspace, "url": url})
+    assert done.status_code == 200
+    (pdf,) = world.records.values()
+    (change,) = changes
+    assert pdf.content_type == "application/pdf" and world.content[pdf.storage_key] == b"%PDF-1.7"
+    assert (change.type, change.source, change.target, change.payload["source_url"]) == (
+        "workspace.file.uploaded", "human:user", "core", url,
+    )
+
+    world.downloads.answer = FileRejected("invalid", "URL returned a web page, not a downloadable file")
+    page = world.client.post("/v1/files/from_url", headers=world.machine,
+                             json={"network": world.workspace, "url": "https://example.com/"})
+    assert (page.status_code, page.json()["message"]) == (400, "URL returned a web page, not a downloadable file")
+    assert list(world.records.values()) == [pdf]
+
+
+def test_stale_event_credential_still_returns_one_file_deleted_receipt(file_http):
+    world = file_http
+    file = add_file(world, "report", "report.md", "text/markdown", b"# Q3")
+    file.owner, file.visibility = "human:mia@issue.test", "private"
+    world.access.acts["mia@issue.test"] = {file.id}
+    world.stage_events.allowed = False
+    response = world.client.delete(f"/v1/files/{file.id}",
+                                   headers={**world.signed, "X-Workspace-Token": "stale-test-token"})
+
+    assert response.status_code == 200 and response.json()["data"] == {"id": file.id, "status": "deleted"}
+    assert "commit" not in world.calls and world.content[file.storage_key] == b"# Q3"
+
+
+def test_legacy_delete_routes_keep_their_receipts_and_file_entries(file_http, monkeypatch):
+    world = file_http
+    headers = world.signed | world.machine
+    file = add_file(world, "single", "single.md", "text/markdown", b"# Q3")
+    keep = add_file(world, "keep", "Old/.keep", "text/plain", b"")
+    child = add_file(world, "child", "Old/x.md", "text/markdown", b"x")
+    for row in (file, keep, child):
+        row.owner = "human:mia@issue.test"
+    world.access.acts["mia@issue.test"] = {file.id, child.id, keep.id}
+    staged = []
+
+    def accept(_credential, change):
+        staged.append(change)
+        return True
+
+    monkeypatch.setattr(world.stage_events, "stage", accept)
+    deleted = world.client.delete(f"/v1/files/{file.id}", headers=headers)
+    assert deleted.json()["data"] == {"id": file.id, "status": "deleted"}
+    folder = world.client.delete("/v1/files/folders", headers=headers, params={"network": world.workspace, "path": "Old"})
+    assert folder.json()["data"] == {"path": "Old", "deleted": 2}
+    assert {(row.status, row.deleted_at, row.trash_id, row.trash_path) for row in (file, keep, child)} == {
+        ("deleted", None, None, None),
+    }
+    assert [(event.type, event.source, event.payload) for event in staged + world.events] == [
+        ("workspace.file.deleted", "human:user", {"file_id": file.id, "filename": "single.md"}),
+        ("workspace.folder.deleted", "human:user", {"path": "Old", "count": 2}),
+    ]
+    listed = world.client.get("/v1/files/trash", headers=headers, params={"network": world.workspace}).json()["data"]
+    assert sorted((e["kind"], e["path"]) for e in listed["entries"]) == [
+        ("file", "Old/.keep"), ("file", "Old/x.md"), ("file", "single.md"),
+    ]
+
+
+def test_multipart_upload_serializes_the_private_report(file_http):
+    world = file_http
+    world.placement.default = f"people/mia@issue.test/{time.strftime('%Y-%m-%d', time.gmtime())}"
+    result = world.client.post("/v1/files", headers=world.signed | world.machine,
+                               data={"network": world.workspace},
+                               files={"file": ("report.md", b"# Q3", "text/markdown")})
+    assert result.status_code == 200
+    saved = result.json()["data"]
+    assert {key: saved[key] for key in (
+        "filename", "uploaded_by", "channel_name", "owner", "visibility", "effective_visibility",
+        "can_manage", "size", "content_type",
+    )} == {
+        "filename": f"{world.placement.default}/report.md",
+        "uploaded_by": "human:user", "channel_name": None, "owner": "human:mia@issue.test",
+        "visibility": "private", "effective_visibility": "private", "can_manage": True,
+        "size": 4, "content_type": "text/markdown",
+    }
+
+
+def test_trashing_a_file_then_an_empty_folder_records_one_change_per_entry(file_http):
+    world = file_http
+    headers = world.signed | world.machine
+    filename = "people/mia@issue.test/lone.md"
+    file = add_file(world, "lone", filename, "text/markdown", b"# Q3")
+    add_file(world, "keep", "Box/.keep", "text/plain", b"")
+    file.owner, file.visibility = "human:mia@issue.test", "private"
+    world.access.acts["mia@issue.test"] = {file.id}
+    request = {"network": world.workspace}
+    url = "/v1/files/trash"
+    trashed = world.client.post(url, headers=headers, json={
+        **request, "file_ids": [file.id, "missing"], "paths": ["Box", "Nope"],
+    }).json()["data"]
+    assert [(e["kind"], e["path"], e["file_count"]) for e in trashed["entries"]] == [
+        ("file", filename, 1), ("folder", "Box", 0),
+    ]
+    assert trashed["not_found"] == ["missing", "Nope"]
+    assert (file.status, file.trash_path) == ("deleted", filename) and file.deleted_at is not None
+    restored = world.client.post(url + "/restore", headers=headers, json={**request, "all": True})
+    assert restored.json()["data"]["restored_count"] == 1
+    kinds = [(event.type, event.payload.get("count")) for event in world.events]
+    assert kinds[:2] == [("workspace.file.deleted", None), ("workspace.folder.deleted", 1)]
+    assert sorted(kinds[2:]) == [("workspace.file.restored", 0), ("workspace.file.restored", 1)]
 
 
 def test_room_post_passes_attachment_urls_without_credentials_to_the_driving_port(file_http, db, monkeypatch):
@@ -611,6 +782,28 @@ def test_folder_create_rename_and_delete_map_paths_and_counts(file_http):
     assert len(world.events) == 3
 
 
+def test_folder_create_and_rename_record_the_committed_paths(file_http):
+    world = file_http
+    headers = world.signed | world.machine
+    params = {"network": world.workspace}
+    url = "/v1/files/folders"
+    assert world.client.post(url, headers=headers, json={**params, "path": "Plans"}).status_code == 200
+    (marker,) = world.records.values()
+    assert (marker.filename, marker.visibility, marker.owner, marker.uploaded_by, marker.size) == (
+        "Plans/.keep", "public", "human:mia@issue.test", "human:user", 0,
+    )
+    again = world.client.post(url, headers=headers, json={**params, "path": "Plans"})
+    assert (again.status_code, again.json()["message"]) == (400, 'Folder "Plans" already exists')
+    renamed = world.client.patch(url, headers=headers, json={**params, "path": "Plans", "new_path": "Archive/Plans"})
+    assert renamed.json()["data"] == {"path": "Archive/Plans", "updated": 1}
+    cyclic = world.client.patch(url, headers=headers, json={**params, "path": "Archive", "new_path": "Archive/Inner"})
+    assert cyclic.status_code == 400
+    assert [(event.type, event.source, event.target, event.payload) for event in world.events] == [
+        ("workspace.folder.created", "human:user", "core", {"path": "Plans"}),
+        ("workspace.folder.renamed", "human:user", "core", {"path": "Plans", "new_path": "Archive/Plans", "count": 1}),
+    ]
+
+
 def test_folder_and_trash_writes_map_private_and_read_only_refusals(file_http):
     world = file_http
     home = "/v1/files/folders"
@@ -657,6 +850,41 @@ def test_signed_viewer_can_use_public_file_mutation_routes(file_http, method, ro
     assert result.status_code == 200, result.text
 
 
+def test_a_signed_viewer_may_write_an_owned_file_but_not_move_it(file_http):
+    world = file_http
+    headers = world.viewer | world.machine
+    params = {"network": world.workspace}
+    url = "/v1/files"
+    upload = world.client.post(url, headers=headers, data=params,
+                               files={"file": ("draft.md", b"# Q3", "text/markdown")})
+    assert upload.status_code == 200
+    file = world.records[upload.json()["data"]["id"]]
+    assert file.owner == "human:vic@issue.test"
+    world.access.acts["vic@issue.test"] = {file.id}
+    base = f"{url}/{file.id}"
+    assert world.client.post(url + "/folders", headers=headers, json={**params, "path": "Plans"}).status_code == 200
+    batch = world.client.post(url + "/upload", headers=headers, data={**params, "path": "Plans"},
+                              files={"files": ("a.md", b"a", "text/markdown")})
+    assert batch.json()["data"]["uploaded_count"] == 1
+    world.access.acts["vic@issue.test"].add(batch.json()["data"]["files"][0]["id"])
+    edit = world.client.put(base + "/content", headers=headers, json={**params, "content": "v2"})
+    assert edit.status_code == 200
+    assert world.client.patch(base, headers=headers, json={**params, "visibility": "public"}).status_code == 200
+    move = world.client.post(base + "/move", headers=headers, json={**params, "path": "Plans/draft.md"})
+    assert (move.status_code, move.json()["message"]) == (403, "Only workspace members can move files")
+    assert world.client.patch(url + "/folders", headers=headers,
+                              json={**params, "path": "Plans", "new_path": "Later"}).status_code == 200
+    trash = url + "/trash"
+    removed = world.client.post(trash, headers=headers, json={**params, "file_ids": [file.id]})
+    entry = removed.json()["data"]["entries"][0]["trash_id"]
+    assert world.client.post(trash + "/restore", headers=headers,
+                             json={**params, "trash_ids": [entry]}).status_code == 200
+    removed = world.client.post(trash, headers=headers, json={**params, "file_ids": [file.id]})
+    entry = removed.json()["data"]["entries"][0]["trash_id"]
+    purged = world.client.post(trash + "/purge", headers=headers, json={**params, "trash_ids": [entry]})
+    assert purged.json()["data"]["purged_count"] == 1 and file.id not in world.records
+
+
 def test_single_file_delete_and_visibility_refuse_read_only_while_accepting_owner(file_http, sign_in):
     world = file_http
     row = add_file(world, "mine", "a.md", "text/markdown", b"one")
@@ -675,6 +903,8 @@ def test_single_file_delete_and_visibility_refuse_read_only_while_accepting_owne
                 assert downloaded.content == b"one"
             refused_share = world.client.patch(base, headers=headers, json=body)
             assert (refused_share.status_code, refused_share.json()["code"]) == (status, status)
+            if can_read:
+                assert refused_share.json()["message"] == "Only the file's owner or an admin can change who sees it"
             refused_delete = world.client.delete(base, headers=headers)
             assert (refused_delete.status_code, refused_delete.json()["code"]) == (status, status)
             refused_edit = world.client.put(base + "/content", headers=headers,
@@ -684,7 +914,7 @@ def test_single_file_delete_and_visibility_refuse_read_only_while_accepting_owne
 
     shared = world.client.patch(base, headers=world.signed, json=body)
     assert shared.status_code == 200, shared.text
-    assert shared.json()["data"]["visibility"] == "public"
+    assert (shared.json()["data"]["visibility"], shared.json()["data"]["effective_visibility"]) == ("public", "public")
     deleted = world.client.delete(base, headers=world.signed)
     assert deleted.status_code == 200, deleted.text
     assert row.status == "deleted"
@@ -705,7 +935,9 @@ def test_move_file_serializes_previous_name_and_reports_a_move_in_place(file_htt
         "visibility": "public", "effective_visibility": "public", "can_manage": True,
     }}
     assert world.client.post(url, headers=world.signed, json=body).status_code == 200
-    assert len(world.events) == 1
+    (changed,) = world.events
+    assert (changed.source, changed.target) == ("human:user", "core")
+    assert (changed.payload["previous_filename"], changed.payload["filename"]) == ("Inbox/quote.pdf", "Inbox/quote-v2.pdf")
 
 
 def test_move_file_translates_refusals_without_changing_names(file_http):

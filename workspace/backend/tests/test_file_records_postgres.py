@@ -2,19 +2,103 @@
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.business.file_publications import PROJECT_TYPE
-from app.business.files import EARLIER_ATTACHMENTS_MS, AgentReader, MachineReader, PersonReader, RightFact
-from app.infrastructure.postgres.conversations import open_read_scope
+from app.business.files import EARLIER_ATTACHMENTS_MS, AgentReader, MachineReader, PersonReader, RequestCredential, RightFact
+from app.business.owned_changes import FileChange, FileChangeKind, FileChanges
+from app.business.public_shares import StagePublicLinks
+from app.infrastructure.postgres.conversations import PostgresUnitOfWork, open_read_scope
+from app.infrastructure.postgres.file_bridges import PostgresFileLinks
 from app.infrastructure.postgres.files import (
-    PostgresFileAccess, PostgresFilePlacement, PostgresFileRecords, PostgresPreviewTickets, PostgresPublicationRooms,
+    PostgresFileAccess, PostgresFileEvents, PostgresFilePlacement, PostgresFileRecords, PostgresPreviewTickets,
+    PostgresPublicationRooms,
 )
-from app.models import Channel, ChannelHumanMember, EventRecord, FileRecord, Node, User, Workspace, WorkspaceMembership
+from app.infrastructure.postgres.owned_changes import PostgresFiles
+from app.infrastructure.postgres.public_shares import PostgresPublicLinks
+from app.models import Channel, ChannelHumanMember, EventRecord, FileRecord, Node, PublicShare, User, Workspace, WorkspaceMembership
 from app.services.message_attachments import _earlier
 from app.services.access_model import create_grant
 from app.services.chat_files import day
+from tests.files_helpers import public_link
 from tests.postgres_helpers import pg  # noqa: F401
+
+
+def test_upload_event_joins_the_parents_commit(db):
+    """FileEvents.stage leaves the upload event pending with the parent file row."""
+    workspace = Workspace(name="Upload receipt", password_hash="valid-token")
+    db.add(workspace)
+    db.commit()
+    workspace_id = workspace.id
+    event = FileChange(type=FileChangeKind.UPLOADED, source="human:user", payload={
+        "file_id": "report", "filename": "report.md", "content_type": "text/markdown", "size": 4,
+    })
+    events = PostgresFileEvents(FileChanges(PostgresUnitOfWork(None), PostgresFiles()))
+    with open_read_scope(db, workspace_id):
+        db.add(FileRecord(id="report", workspace_id=workspace_id, filename="report.md", storage_key="report",
+                          size=4, uploaded_by="human:user", content_type="text/markdown"))
+        assert events.stage(RequestCredential("valid-token", None), event)
+        with Session(db.get_bind()) as other:
+            assert other.get(FileRecord, "report") is None and other.get(EventRecord, event.id) is None
+        db.commit()
+    with Session(db.get_bind()) as other:
+        assert other.get(FileRecord, "report").status == "active"
+        saved = other.get(EventRecord, event.id)
+        assert (saved.type, saved.source, saved.target, saved.payload) == (
+            "workspace.file.uploaded", "human:user", "core", event.payload,
+        )
+
+
+def test_a_refused_upload_event_rolls_back_the_parents_file(db):
+    """FileEvents.stage propagates a refused event INSERT to the parent transaction."""
+    workspace = Workspace(name="Upload rollback", password_hash="valid-token")
+    db.add(workspace)
+    db.commit()
+    workspace_id = workspace.id
+    db.add(EventRecord(id="receipt", network_id=workspace_id, type="workspace.file.uploaded",
+                       source="human:user", target="core", timestamp=1, payload={}))
+    db.commit()
+    event = FileChange(id="receipt", type=FileChangeKind.UPLOADED, source="human:user", payload={
+        "file_id": "second", "filename": "second.md", "content_type": "text/markdown", "size": 6,
+    })
+    with open_read_scope(db, workspace_id):
+        db.add(FileRecord(id="second", workspace_id=workspace_id, filename="second.md", storage_key="second",
+                          size=6, uploaded_by="human:user", content_type="text/markdown"))
+        events = PostgresFileEvents(FileChanges(PostgresUnitOfWork(None), PostgresFiles()))
+        with pytest.raises(IntegrityError):
+            events.stage(RequestCredential("valid-token", None), event)
+        db.rollback()
+    with Session(db.get_bind()) as other:
+        assert other.get(FileRecord, "second") is None
+        assert other.get(EventRecord, "receipt").payload == {}
+
+
+def test_file_event_stage_refuses_a_stale_shared_credential(db):
+    """FileEvents.stage refuses the legacy deletion receipt when its credential is stale."""
+    workspace = Workspace(name="Stale receipt", password_hash="valid-token")
+    db.add(workspace)
+    db.commit()
+    event = FileChange(type=FileChangeKind.DELETED, source="human:user",
+                       payload={"file_id": "report", "filename": "report.md"})
+    with open_read_scope(db, workspace.id):
+        events = PostgresFileEvents(FileChanges(PostgresUnitOfWork(None), PostgresFiles()))
+        assert not events.stage(RequestCredential("stale-test-token", None), event)
+        db.commit()
+    with Session(db.get_bind()) as other:
+        assert other.get(EventRecord, event.id) is None
+
+
+def test_file_links_revoke_stages_a_revocation_for_the_deleted_file(db, move_records):
+    """FileLinks.revoke saves only the named file's revocation with the parent commit."""
+    share = public_link(db, {"id": move_records}, "mine")
+    with open_read_scope(db, move_records):
+        PostgresFileLinks(StagePublicLinks(PostgresPublicLinks())).revoke(["mine"])
+        with Session(db.get_bind()) as other:
+            assert other.get(PublicShare, share).revoked_at is None
+        db.commit()
+    with Session(db.get_bind()) as other:
+        assert other.get(PublicShare, share).revoked_at is not None
 
 
 @pytest.fixture
