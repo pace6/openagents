@@ -18,7 +18,7 @@ from app.services import knowledge_body
 
 @pytest.fixture
 def legacy(postgres_scratch, tmp_path, monkeypatch):
-    engine, _ = postgres_scratch
+    engine, schema = postgres_scratch
     migration = ScriptDirectory(str(Path(__file__).resolve().parents[1] / "alembic")).get_revision("e108").module
     monkeypatch.setattr(migration.context, "is_offline_mode", lambda: False)
     path = tmp_path / "legacy"
@@ -27,8 +27,8 @@ def legacy(postgres_scratch, tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "_store", None)
     wid = str(uuid4())
     with engine.begin() as db:
-        db.execute(text("DROP INDEX IF EXISTS idx_events_chat_text_trgm"))
-        db.execute(text("DROP TABLE IF EXISTS knowledge_bodies"))
+        db.exec_driver_sql(f'DROP INDEX IF EXISTS "{schema}".idx_events_chat_text_trgm')
+        db.exec_driver_sql(f'DROP TABLE IF EXISTS "{schema}".knowledge_bodies')
         db.execute(text("DELETE FROM knowledge_entries"))
         db.execute(text("DELETE FROM events"))
         db.execute(Workspace.__table__.insert(), {"id": wid, "name": "e108 fixture"})
@@ -46,19 +46,36 @@ def _entries(legacy, *names):
     return keys
 
 
+def _rehearse(db, migration, method):
+    # e108 needs public for gin_trgm_ops. Its unqualified names must only
+    # resolve to rehearsal objects, including when a private object is absent.
+    public_names = db.scalars(text("""
+        SELECT relname FROM pg_class
+        WHERE relnamespace = 'public'::regnamespace AND relname IN (
+            'events', 'knowledge_entries', 'knowledge_bodies',
+            'idx_events_chat_text_trgm', 'idx_knowledge_body_trgm'
+        ) ORDER BY relname
+    """)).all()
+    assert not public_names, "e108 rehearsal would reach public objects: " + ", ".join(public_names)
+    db.rollback()  # End the catalog read's implicit transaction before Alembic starts its own.
+
+    context = MigrationContext.configure(db)
+    with context.begin_transaction(), Operations.context(context):
+        getattr(migration, method)()
+
+
 def _run(legacy, method="upgrade"):
     engine, migration, _, _ = legacy
     with engine.connect() as db:
-        context = MigrationContext.configure(db)
-        with context.begin_transaction(), Operations.context(context):
-            getattr(migration, method)()
+        _rehearse(db, migration, method)
 
 
 @pytest.mark.parametrize("table,index", [
     ("events", "idx_events_chat_text_trgm"), ("knowledge_bodies", "idx_knowledge_body_trgm"),
 ])
-def test_e108_rebuilds_the_invalid_index_left_by_a_failed_concurrent_build(legacy, table, index):
+def test_e108_rebuilds_the_invalid_index_left_by_a_failed_concurrent_build(legacy, postgres_scratch, table, index):
     engine, _, _, wid = legacy
+    _, schema = postgres_scratch
     _entries(legacy, "first", "second")
     store = storage.get_file_store()
     for name in ("first", "second"):
@@ -72,7 +89,7 @@ def test_e108_rebuilds_the_invalid_index_left_by_a_failed_concurrent_build(legac
     def fail_build(conn, cursor, statement, parameters, context, executemany):
         if statement.startswith(f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {index} "):
             # A real PostgreSQL CREATE failure leaves the same INVALID catalog entry as interruption.
-            return f"CREATE UNIQUE INDEX CONCURRENTLY {index} ON {table} ((1))", parameters
+            return f'CREATE UNIQUE INDEX CONCURRENTLY {index} ON "{schema}".{table} ((1))', parameters
         return statement, parameters
 
     event.listen(engine, "before_cursor_execute", fail_build, retval=True)
@@ -111,10 +128,30 @@ def test_e108_refuses_an_absent_or_wrong_file_store(legacy, present):
 
 
 def test_e108_logs_missing_files_and_downgrade_skips_only_their_unedited_empty_bodies(legacy, caplog):
-    engine, _, path, wid = legacy
+    """Migration smoke test for the rehearsal's namespace, upgrade and downgrade."""
+    engine, migration, path, wid = legacy
     keys = _entries(legacy, "valid", "still-missing", "reappeared", "edited")
     store = storage.get_file_store()
     store.save(wid, "valid", "valid.md", b"old content")
+
+    # Uncommitted decoys are visible to the rehearsal but invisible to other workers.
+    with engine.connect() as db:
+        db.exec_driver_sql("CREATE TABLE public.knowledge_bodies (entry_id text)")
+        db.exec_driver_sql("CREATE INDEX idx_events_chat_text_trgm ON public.knowledge_bodies (entry_id)")
+        db.exec_driver_sql("CREATE INDEX idx_knowledge_body_trgm ON public.knowledge_bodies (entry_id)")
+        message = (
+            "e108 rehearsal would reach public objects: "
+            "idx_events_chat_text_trgm, idx_knowledge_body_trgm, knowledge_bodies"
+        )
+        for method in ("upgrade", "downgrade"):
+            with pytest.raises(AssertionError, match=message):
+                _rehearse(db, migration, method)
+        assert db.exec_driver_sql("""
+            SELECT to_regclass('public.knowledge_bodies') IS NOT NULL,
+                   to_regclass('public.idx_events_chat_text_trgm') IS NOT NULL,
+                   to_regclass('public.idx_knowledge_body_trgm') IS NOT NULL
+        """).one() == (True, True, True)
+        db.rollback()
 
     _run(legacy)
     for name in ("still-missing", "reappeared", "edited"):

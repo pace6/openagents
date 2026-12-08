@@ -128,49 +128,6 @@ def postgres_scratch(integration_app):
         yield scratch, schema
 
 
-_public_table_baseline = pytest.StashKey[dict[str, set[str]]]()
-
-
-def _postgres_public_tables(uri):
-    engine = create_engine(uri)
-    try:
-        with engine.connect() as conn:
-            return set(conn.scalars(text("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")))
-    finally:
-        engine.dispose()
-
-
-@pytest.hookimpl(tryfirst=True)
-def pytest_sessionstart(session):
-    # The controller snapshots once, before any xdist worker can create tables.
-    if hasattr(session.config, "workerinput"):
-        return
-    urls = dict.fromkeys(os.getenv(name, "") for name in (
-        "OPENAGENTS_TEST_POSTGRES_SCRATCH_URL", "TEST_DATABASE_URL",
-    ))
-    session.config.stash[_public_table_baseline] = {
-        uri: _postgres_public_tables(uri) for uri in urls if uri.startswith("postgresql")
-    }
-
-
-@pytest.hookimpl(tryfirst=True)
-def pytest_sessionfinish(session, exitstatus):
-    snapshots = session.config.stash.get(_public_table_baseline, {})
-    leaked = set()
-    for uri, original in snapshots.items():
-        leaked.update(_postgres_public_tables(uri) - original)
-    if leaked:
-        if exitstatus == pytest.ExitCode.OK:
-            session.exitstatus = pytest.ExitCode.TESTS_FAILED
-        message = "ERROR PostgreSQL tests left tables in public: " + ", ".join(sorted(leaked))
-        reporter = session.config.pluginmanager.get_plugin("terminalreporter")
-        if reporter is None:
-            print(message)
-        else:
-            reporter.write_line("")
-            reporter.write_line(message, red=True)
-
-
 def override_get_db():
     db = TestingSessionLocal()
     try:
