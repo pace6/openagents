@@ -464,6 +464,27 @@ def test_folder_and_trash_writes_map_private_and_read_only_refusals(file_http):
         assert hidden.status == "deleted" and "secret" in world.records
 
 
+@pytest.mark.parametrize("method, route, path, field_kind, fields", [
+    ("POST", "/trash/restore", "pub.txt", "json", {"trash_ids": ["entry"]}),
+    ("POST", "/trash/purge", "pub.txt", "json", {"trash_ids": ["entry"]}),
+    ("PATCH", "/folders", "pub/one.txt", "json", {"path": "pub", "new_path": "shared"}),
+    ("DELETE", "/folders", "pub/one.txt", "params", {"path": "pub"}),
+    ("POST", "/upload", "docs/a.txt", "data", {"path": "docs", "on_conflict": "replace"}),
+])
+def test_signed_viewer_can_use_public_file_mutation_routes(file_http, method, route, path, field_kind, fields):
+    world = file_http
+    public = add_file(world, "public", path, "text/plain", b"old")
+    world.access.acts["vic@issue.test"] = {public.id}
+    request = {field_kind: {"network": world.workspace, **fields}}
+    if "trash_ids" in fields:
+        public.status, public.trash_id = "deleted", "entry"
+    if route == "/upload":
+        request["files"] = [("files", ("a.txt", b"new", "text/plain"))]
+
+    result = world.client.request(method, f"/v1/files{route}", headers=world.viewer, **request)
+    assert result.status_code == 200, result.text
+
+
 def test_single_file_delete_and_visibility_refuse_read_only_while_accepting_owner(file_http, sign_in):
     world = file_http
     row = add_file(world, "mine", "a.md", "text/markdown", b"one")

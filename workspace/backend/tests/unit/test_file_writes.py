@@ -196,10 +196,14 @@ def test_a_batch_renames_into_the_next_free_name_including_names_it_handed_out(l
     assert [f.record.filename for f in batch.files] == ["Docs/a (2).txt", "Docs/a (3).txt"]
 
 
-def test_a_name_only_unreadable_files_hold_gets_the_next_free_name_whatever_the_conflict_mode(log):
-    ops, _, _ = writes(log, File("t", "Docs/a.txt"))
-    batch = run(ops.upload_files(as_writer(ALICE), "Docs", [Incoming("a.txt")], "error", None, None))
-    assert [f.record.filename for f in batch.files] == ["Docs/a (2).txt"] and batch.skipped == []
+@pytest.mark.parametrize("mode", ["error", "replace"])
+def test_a_name_only_unreadable_files_hold_gets_the_next_free_name_whatever_the_conflict_mode(log, mode):
+    unseen = File("t", "Docs/a.txt")
+    ops, _, _ = writes(log, unseen)
+    batch = run(ops.upload_files(as_writer(ALICE), "Docs", [Incoming("a.txt")], mode, None, None))
+    (made,) = batch.files
+    assert (made.record.filename, made.replaced, batch.skipped) == ("Docs/a (2).txt", False, [])
+    assert unseen.status == "active"
 
 
 def test_replace_needs_the_act_right_on_the_old_file_and_moves_its_links(log):
@@ -825,6 +829,37 @@ def test_a_private_trash_target_is_hidden_without_read_and_refused_without_act(l
         assert secret.status == "active"
     owner, _, _ = writes(log, secret, acts={MIA.email: {secret.id}})
     assert owner.trash(as_writer(MIA), [secret.id], [])[0] and secret.status == "deleted"
+
+
+def test_trashing_a_fully_hidden_folder_reports_not_found(log):
+    secret = protected_file("secret", "private-docs/hers.txt")
+    ops, _, _ = writes(log, secret)
+
+    assert ops.trash(as_writer(OLGA), [], ["private-docs"])[:2] == ([], ["private-docs"])
+    assert secret.status == "active"
+
+
+def test_trash_refuses_a_mixed_folder_before_writing_a_separate_allowed_file(log):
+    mine = protected_file("mine", "docs/mine.txt", owner=OLGA, visibility="public")
+    hers = protected_file("hers", "docs/hers.txt")
+    loose = protected_file("loose", "loose.txt", owner=OLGA)
+    ops, _, _ = writes(log, mine, hers, loose, acts={OLGA.email: {mine.id, loose.id}})
+
+    with pytest.raises(FileRejected, match="1 of the files") as refusal:
+        ops.trash(as_writer(OLGA), [loose.id], ["docs"])
+
+    assert refusal.value.reason == "forbidden"
+    assert all(row.status == "active" for row in (mine, hers, loose))
+
+
+def test_a_private_keep_cannot_block_trashing_a_public_folder(log):
+    keep = protected_file("keep", "shared/.keep")
+    public = protected_file("public", "shared/pub.txt", visibility="public")
+    ops, _, _ = writes(log, keep, public, acts={OLGA.email: {public.id}})
+
+    ops.trash(as_writer(OLGA), [], ["shared"])
+
+    assert (keep.status, public.status) == ("deleted", "deleted")
 
 
 @pytest.mark.parametrize("reader", [OLGA, VIC])
