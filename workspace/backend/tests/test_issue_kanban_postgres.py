@@ -10,7 +10,9 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.boundary.issues import issue_operations
-from app.business.issues import BotIssueChange, CardMove, IssueAuthor, IssueChange, IssueFilter, IssueListQuery, IssueRejected, IssueViewer
+from app.business.issues import (
+    BotIssueChange, CardMove, IssueAuthor, IssueChange, IssueFilter, IssueLaneQuery, IssueListQuery, IssueRejected, IssueViewer,
+)
 from app.infrastructure.postgres.conversations import open_read_scope
 from app.infrastructure.postgres.issues import PostgresIssueBoards, PostgresIssues, card_position
 from app.models import Issue, IssueBoard, NotificationRecord, User, Workspace, WorkspaceMembership
@@ -269,6 +271,85 @@ def test_spread_does_not_write_rank_to_a_departed_card(pg, db, leave):
     with Session(pg) as saved:
         assert saved.get(Issue, "left").kanban_position is None
         assert saved.get(Issue, "anchor").kanban_position == 2048
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("leave", ["status", "board"])
+def test_rebalance_leaves_the_departing_card_free_to_commit(client, pg, db, sign_in, monkeypatch, leave):
+    """Issues.lane_ranks and Issues.spread_lane let a loaded neighbor leave before the spread writes."""
+    workspace = Workspace(name="Issue rank race", require_login=True)
+    db.add(workspace)
+    db.flush()
+    network = str(workspace.id)
+    headers = sign_in({"id": network}, "mia")
+    board = IssueBoard(workspace_id=network, id="elsewhere", name="Other", created_by="human:mia@issue.test")
+    db.add(board)
+    for number, (key, rank) in enumerate((("left", 0), ("anchor", 1), ("drag", 2)), 1):
+        db.add(Issue(id=key, number=number, workspace_id=network, title=key,
+                     created_by="human:mia@issue.test", status="open", kanban_position=rank))
+    db.commit()
+    spread_ready, release_spread = threading.Event(), threading.Event()
+    spread = PostgresIssues.spread_lane
+
+    def held_spread(adapter, issue, status, ranks):
+        spread_ready.set()
+        assert release_spread.wait(8)
+        return spread(adapter, issue, status, ranks)
+
+    monkeypatch.setattr(PostgresIssues, "spread_lane", held_spread)
+
+    def post(path, body):
+        return client.post(f"/v1/issues/{path}", params={"network": network}, headers=headers, json=body)
+
+    def leave_lane():
+        changes = {"status": "closed"} if leave == "status" else {"board_id": "elsewhere"}
+        return client.patch("/v1/issues/left", params={"network": network}, headers=headers, json=changes)
+
+    with ThreadPoolExecutor(2) as workers:
+        moved = workers.submit(post, "drag/move", {"board": "team", "status": "open", "before": "anchor"})
+        try:
+            assert spread_ready.wait(5)
+            patch = workers.submit(leave_lane)
+            answer = patch.result(timeout=5)
+            assert answer.status_code == 200, answer.text
+            with Session(pg) as stored:
+                row = stored.get(Issue, "left")
+                assert row.kanban_position is None
+                assert (row.board_id, row.status) == (("elsewhere", "open") if leave == "board" else (None, "closed"))
+        finally:
+            release_spread.set()
+        answer = moved.result(timeout=10)
+        assert answer.status_code == 200, answer.text
+    with Session(pg) as stored:
+        assert stored.get(Issue, "left").kanban_position is None
+        assert stored.get(Issue, "drag").kanban_position < stored.get(Issue, "anchor").kanban_position
+
+
+def test_find_pages_each_postgres_team_lane_with_its_own_cursor(db, pg, order_workspace):
+    """Issues.find pages the PostgreSQL NULL-board lane window and excludes other boards."""
+    name = "other-board"
+    db.add(IssueBoard(id=name, workspace_id=order_workspace, name=name, created_by="human:mia@acme.test"))
+    db.flush()
+    for number in range(1, 251):
+        card = stored_card(order_workspace, f"card-{number}", number, rank=100 if number == 5 else None)
+        if number > 50:
+            card.status = "closed"
+        db.add(card)
+    competitor = stored_card(order_workspace, "custom-closed", 251)
+    competitor.status = "closed"
+    competitor.board_id = name
+    db.add(competitor)
+    db.commit()
+    filters = IssueFilter(board="team")
+    with open_read_scope(db, order_workspace):
+        adapter = PostgresIssues()
+        first = adapter.find(IssueLaneQuery(filters, 0, 100), None)
+        second = adapter.find(IssueLaneQuery(filters, first.next_offset, 100), None)
+    opened = [row.id for row in first.issues if row.status == "open"]
+    assert len(opened) == 50 and opened[-1] == "card-5"
+    assert (first.next_offset, first.next_in_column) == (100, {"closed": "card-150"})
+    assert (second.next_offset, second.next_in_column, second.issues[0].id) == (None, {}, "card-150")
+    assert {row.id for row in first.issues + second.issues} == {f"card-{n}" for n in range(1, 251)}
 
 
 @pytest.mark.smoke

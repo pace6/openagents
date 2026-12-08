@@ -233,6 +233,7 @@ def test_kickoff_keeps_issue_and_comment_context_and_excludes_private_room_posts
     ordinary_chat = room("shipping-chat", is_channel=True)
     ordinary_chat.participants = [BETA]
     issues.room_links["issue"] = [public, private, ordinary_chat]
+    issues.add_comment(issues.issue, ALICE, "@agent-beta Investigate the cause", "comment", [], None)
     receipt = operation.comment("issue", ALICE, READER, CommentDraft(
         "@agent-alpha investigate", file_ids=("evidence",), knowledge_ids=("request", "request"),
     ))
@@ -242,6 +243,8 @@ def test_kickoff_keeps_issue_and_comment_context_and_excludes_private_room_posts
     assert request.agents == ("agent-alpha",)
     assert "Earlier context mentions @agent-beta" in content and "@knowledge:issue-guide" in content
     assert "@knowledge:runtime-guide" in content and "openagents:agent-alpha): public" in content
+    assert content.count("@agent-beta Investigate the cause") == 1
+    assert content.count("openagents:agent-alpha): public") == 1
     assert "openagents:agent-alpha): private" not in content and "shipping-chat" not in content
     assert files == [issue_file, evidence]
     assert issues.issue.knowledge_ids == ["issue-guide"] and issues.issue.assignee is None

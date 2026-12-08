@@ -387,6 +387,9 @@ def test_issue_create_assigns_a_person_and_deduplicates_attachments_without_star
     assert issue.knowledge_ids == ["guide"] and issue.file_ids == ["file"] and attachments.promoted == ["file"]
     assert rooms.by_name == {} and issues.room_links[issue.id] == [] and work.committed == 1
     assert signals.signals == [(issue.id, author.source), (issue.id, issue.assignee, author.source)]
+    issues.agents["agent-alpha"] = SimpleNamespace(
+        agent_name="agent-alpha", owner_email="author@test", status="active",
+    )
     for assignee, message in (("openagents:agent-alpha", "Issue assignees must be human workspace members"),
                               ("human:outside@test", "Choose a workspace member")):
         with pytest.raises(IssueRejected, match=message):

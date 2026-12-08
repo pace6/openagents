@@ -6,6 +6,7 @@ from unittest.mock import patch, AsyncMock
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select
+from sqlalchemy.orm import Session
 
 from app.models import Channel, EventRecord, WorkspaceMember
 from app.business.room_lifecycle import RoomLifecycleRejected
@@ -98,6 +99,11 @@ def test_workspace_isolation_and_credentials(client, workspace, db):
         ).status_code
         == 404
     )
+    roster_change = client.post(
+        path(other, f"/{issue['id']}/participants"), headers=headers(other),
+        json={"participants": [{"kind": "agent", "id": "agent-alpha"}]},
+    )
+    assert (roster_change.status_code, roster_change.json()) == (404, {"detail": "Issue not found"})
     assert (
         client.post(
             path(other),
@@ -109,6 +115,57 @@ def test_workspace_isolation_and_credentials(client, workspace, db):
         ).status_code
         == 404
     )
+
+
+@pytest.mark.smoke
+def test_board_and_bot_edits_reset_committed_card_positions(client, db, sign_in):
+    """Issues.save and Boards.delete persist rank clearing together with each edit."""
+    from app.boundary.issue_tools import call_issue_tool
+    from app.models import Issue, IssueBoard, Workspace
+
+    workspace = Workspace(name="Issue position changes", require_login=True)
+    db.add(workspace)
+    db.flush()
+    network = workspace.id
+    auth = sign_in({"id": network}, "mia")
+    db.add_all([
+        IssueBoard(id=key, workspace_id=network, name=name, created_by="human:mia@issue.test")
+        for key, name in (("sales", "Sales"), ("shipping", "Shipping"))
+    ])
+    db.flush()
+    db.add(Issue(id="card", workspace_id=network, number=1, title="Estimate", created_by="human:mia@issue.test",
+                 status="open", kanban_position=50))
+    db.commit()
+
+    def setup_rank(board, status):
+        with Session(db.get_bind()) as writer:
+            issue = writer.get(Issue, "card")
+            issue.board_id, issue.status, issue.kanban_position = board, status, 50
+            writer.commit()
+
+    def read_position():
+        with Session(db.get_bind()) as reader:
+            card = reader.get(Issue, "card")
+            return card.board_id, card.status, card.kanban_position
+
+    assert read_position() == (None, "open", 50)
+    patch = client.patch("/v1/issues/card", params={"network": network}, headers=auth, json={"board_id": "sales"})
+    assert patch.status_code == 200, patch.text
+    assert read_position() == ("sales", "open", None)
+    setup_rank("sales", "open")
+    dropped = client.delete("/v1/issues/boards/sales", params={"network": network}, headers=auth)
+    assert dropped.status_code == 200 and dropped.json()["data"]["moved_issues"] == 1
+    assert read_position() == (None, "open", None)
+    for board, status, change, expected in (
+        (None, "open", {"board": "Shipping"}, ("shipping", "open", None)),
+        ("shipping", "open", {"status": "closed"}, ("shipping", "closed", None)),
+        ("shipping", "closed", {"board": "Team issues"}, (None, "closed", None)),
+    ):
+        setup_rank(board, status)
+        with Session(db.get_bind()) as writer:
+            result = call_issue_tool(writer, network, "agent-alpha", "workspace_update_issue", {"number": 1, **change})
+            assert not result["isError"], result
+        assert read_position() == expected
 
 
 def test_promote_and_link_existing_thread_is_idempotent(client, workspace):
@@ -208,7 +265,7 @@ def _bearer(name):
 
 
 @pytest.mark.smoke
-def test_private_linked_thread_is_hidden_from_non_participants(client, workspace, db, sign_in):
+def test_private_linked_thread_is_hidden_from_non_participants(client, workspace, db, sign_in, cloud_dispatch):
     """Access still reads real private rooms outside the issue list's bound port."""
     from app.models import ChannelMember, Issue, IssueThread
     from tests.test_bot_tools import _team
@@ -262,6 +319,15 @@ def test_private_linked_thread_is_hidden_from_non_participants(client, workspace
     r = client.post(path(workspace, f"/{issue['id']}/comments"), headers=ben,
                     json={"content": "", "source_event_id": "evt-private-reply", "source": "human:ben"})
     assert r.status_code == 404
+
+    db.add(WorkspaceMember(workspace_id=workspace["id"], agent_name="agent-beta", status="online"))
+    db.commit()
+    kickoff = request_work(client, workspace, issue, names=("agent-beta",))
+    assert kickoff.status_code == 200, kickoff.text
+    assert kickoff.json()["data"]["channel_name"].startswith("issue-work-")
+    posted = cloud_dispatch.call_args.args[1]
+    assert posted["metadata"]["target_agents"] == ["agent-beta"]
+    assert "secret result" not in posted["payload"]["content"]
 
     connector = _team(db, workspace)
     r = client.post("/v1/bot-tools/agent", params={"network": workspace["id"]}, headers=headers(workspace), json={
@@ -369,14 +435,20 @@ def test_smoke_issue_mention_stays_in_personal_signals_until_read(client, worksp
     (original,) = signals["notifications"]
     assert (original["kind"], original["channel_name"]) == ("mention", channel["channel"])
     assert client.patch("/v1/notifications/read-channel", params=channel, headers=ben).status_code == 200
-    assert client.post(path(workspace, f"/{issue['id']}/comments"), headers=ann,
-                       json={"content": "@ben@issue.test First pass done. `@ann@issue.test`"}).status_code == 200
+
+    neutral = create(client, workspace)
+    assert (neutral["created_by"], neutral["description"], neutral["assignee"]) == (
+        "human:alice", "People cannot find their first step.", None,
+    )
+    channel["channel"] = f"issue:{neutral['id']}"
+    assert client.post(path(workspace, f"/{neutral['id']}/comments"), headers=ann,
+                       json={"content": "@ben@issue.test can you take a look? `@ann@issue.test`"}).status_code == 200
     signals = _signals(client, workspace, ben)
     assert signals["unread_count"] == 1
     (mention,) = signals["notifications"]
-    assert (mention["kind"], mention["title"]) == ("mention", "Ann mentioned you in Fix login")
+    assert (mention["kind"], mention["title"]) == ("mention", "Ann mentioned you in Improve onboarding")
     assert mention["channel_name"] == channel["channel"]
-    assert "First pass done" in mention["message"]
+    assert "can you take a look?" in mention["message"]
     assert _signals(client, workspace, ann)["unread_count"] == 0
     inbox = client.get("/v1/notifications", params={"network": workspace["id"]}, headers=ben)
     assert inbox.status_code == 200, inbox.text
@@ -384,6 +456,16 @@ def test_smoke_issue_mention_stays_in_personal_signals_until_read(client, worksp
     assert inbox.json()["data"]["notifications"] == []
     assert client.patch("/v1/notifications/read-channel", params=channel, headers=ben).status_code == 200
     assert _signals(client, workspace, ben)["unread_count"] == 0
+
+    roster = {"participants": [{"kind": "human", "id": "ben@issue.test"}]}
+    for _ in range(2):
+        assert client.post(path(workspace, f"/{neutral['id']}/participants"), headers=ann, json=roster).status_code == 200
+        inbox = _signals(client, workspace, ben)
+        (added,) = inbox["notifications"]
+        assert (inbox["unread_count"], added["channel_name"], added["kind"], added["title"]) == (
+            1, channel["channel"], "issue", "Ann added you to Improve onboarding",
+        )
+    assert client.patch("/v1/notifications/read-channel", params=channel, headers=ben).status_code == 200
 
     response = client.post(path(workspace), headers=ann,
                            json={"title": "Fix login", "assignee": "human:ben@issue.test"})
@@ -413,8 +495,9 @@ def test_smoke_issue_mention_stays_in_personal_signals_until_read(client, worksp
 
 
 @pytest.mark.smoke
-def test_agent_request_carries_comment_attachments(client, workspace, db, cloud_dispatch):
-    from app.models import FileRecord, KnowledgeEntry
+@pytest.mark.parametrize("copy_first", [False, True], ids=["projected", "copied"])
+def test_agent_request_carries_comment_attachments(client, workspace, db, cloud_dispatch, copy_first):
+    from app.models import FileRecord, IssueComment, KnowledgeEntry
     db.add(FileRecord(id='clip', workspace_id=workspace['id'], filename='bug.mp4', content_type='video/mp4',
                       size=9, storage_key='k', uploaded_by='human:alice', owner='alice', visibility='public'))
     knowledge = KnowledgeEntry(workspace_id=workspace["id"], slug="runtime-guide", title="Runtime guide",
@@ -435,23 +518,32 @@ def test_agent_request_carries_comment_attachments(client, workspace, db, cloud_
         db.add(EventRecord(id=key, network_id=workspace["id"], target=f"channel/{room.name}",
                            source="openagents:agent-alpha", type="workspace.message.posted", timestamp=100,
                            payload={"content": content, "message_type": kind}))
+    previous_request = "@agent-alpha Investigate the cause"
+    db.add(IssueComment(issue_id=issue["id"], author="human:alice", author_name="Alice",
+                        content=previous_request, kind="comment"))
     db.commit()
+    if copy_first:
+        copied = client.post(path(workspace, f"/{issue['id']}/comments"), headers=headers(workspace),
+                             json={"source_event_id": "previous-result"})
+        assert copied.status_code == 200 and copied.json()["data"]["kind"] == "result", copied.text
     add_agents(client, workspace, issue)
     response = client.post(path(workspace, f"/{issue['id']}/comments"), headers=headers(workspace),
         json={'content': '@agent-alpha see the clip', 'source': 'human:alice', 'file_ids': ['clip'],
               'knowledge_ids': [knowledge.id, knowledge.id]})
     assert response.status_code == 200, response.text
     assert response.json()['data']['channel_name']
+    assert response.json()['data']['content'].count('@knowledge:runtime-guide') == 1
     attachments = [{'file_id': 'clip', 'filename': 'bug.mp4', 'content_type': 'video/mp4', 'size': 9}]
     post = cloud_dispatch.call_args.args[1]['payload']
     assert post['attachments'] == attachments
     assert '@knowledge:runtime-guide' in post['content']
     assert post['content'].count("The cache replaces the roster.") == 1
+    assert post['content'].count(previous_request) == 1
     assert 'openagents:agent-alpha' in post['content']
     assert 'Internal thinking' not in post['content']
     assert 'Ordinary room chatter' not in post['content']
     readback = detail(client, workspace, issue)
-    [comment] = [row for row in readback['comments'] if row['kind'] == 'comment']
+    [comment] = [row for row in readback['comments'] if row['id'] == response.json()['data']['id']]
     assert (comment['file_ids'], comment['attachments']) == (['clip'], attachments)
     assert readback['knowledge_ids'] == []
     db.refresh(knowledge)

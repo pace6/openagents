@@ -217,6 +217,8 @@ def test_new_work_saves_comment_room_link_kickoff_and_progress_separately(
         db.commit()
     if reject_kickoff:
         reject_issue_work_post(db)
+    db.get(Issue, iid).kanban_position = 42
+    db.commit()
     with committed_work(db, workspace, iid) as states:
         data = saved(comment(client, workspace, iid, member, "@agent-alpha Check the receipt"))
     expected = [WorkState("open", 1, 0, 0, 0), WorkState("open", 1, 1, 0, 0),
@@ -234,6 +236,7 @@ def test_new_work_saves_comment_room_link_kickoff_and_progress_separately(
         assert states == expected
         assert data["dispatch_error"] == DISPATCH_FAILED
         assert "channel_name" not in data
+        assert db.get(Issue, iid).kanban_position == 42
         wake.assert_not_awaited()
         return
     assert states[3:] == [WorkState("open", 1, 1, 1, 1), WorkState("in_progress", 1, 1, 1, 1)]
@@ -247,7 +250,8 @@ def test_new_work_saves_comment_room_link_kickoff_and_progress_separately(
     assert stored_post.metadata_["blocked_agents"] == []
     assert "Requested work: @agent-alpha Check the receipt" in stored_post.payload["content"]
     assert "Diagnostic context" in stored_post.payload["content"]
-    assert db.get(Issue, iid).status == "in_progress"
+    with Session(db.get_bind()) as reader:
+        assert (reader.get(Issue, iid).status, reader.get(Issue, iid).kanban_position) == ("in_progress", None)
     assert db.scalars(select(KanbanTask).where(KanbanTask.issue_id == iid)).all() == []
     poll = {"network": workspace["id"], "type": "workspace.message.posted"}
     agent_page = saved(client.get("/v1/events", headers=machine(workspace),
@@ -260,9 +264,14 @@ def test_new_work_saves_comment_room_link_kickoff_and_progress_separately(
         assert other_page["events"] == []
 
     saved(client.patch(url(workspace, f"/{iid}"), headers=member, json={"status": "open"}))
+    db.expire_all()
+    db.get(Issue, iid).kanban_position = 81
+    db.commit()
     with committed_work(db, workspace, iid) as continued:
         result = saved(comment(client, workspace, iid, member, "@agent-alpha Continue here"))
     assert result["channel_name"] == linked.name
+    with Session(db.get_bind()) as reader:
+        assert (reader.get(Issue, iid).status, reader.get(Issue, iid).kanban_position) == ("in_progress", None)
     # The existing status-history row from PATCH remains; the automatic progress change adds none.
     assert continued == [WorkState("open", 3, 1, 1, 1), WorkState("open", 3, 1, 1, 2),
                          WorkState("in_progress", 3, 1, 1, 2)]

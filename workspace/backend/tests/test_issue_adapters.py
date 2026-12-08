@@ -1,9 +1,10 @@
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
 from app.business.issue_discussion import IssueCopyCollision, ParticipantFact
 from app.business.issues import IssueAttachmentReader, IssueAuthor, IssueDraft, IssueFilter, IssueLaneQuery, IssueListQuery
@@ -162,10 +163,10 @@ def test_issue_count_applies_all_filters_before_paging(records):
 def test_issue_create_enforces_workspace_number_and_allows_equal_titles(records):
     """Issues.create flushes the new issue under the Workspace's unique number constraint."""
     author = IssueAuthor("human:owner@example.test", "Owner")
-    draft = IssueDraft("Same title")
+    draft = IssueDraft("Same title", assignee="human:ben@example.test")
     with open_read_scope(records.db, records.workspace.id):
         adapter = PostgresIssues()
-        first = adapter.create(1, author, draft, None, [])
+        first = adapter.create(1, author, draft, "Ben", [])
         second = adapter.create(2, author, draft, None, [])
         assert first.id != second.id
         with pytest.raises(IntegrityError), records.db.begin_nested():
@@ -173,6 +174,48 @@ def test_issue_create_enforces_workspace_number_and_allows_equal_titles(records)
     with open_read_scope(records.db, records.other.id):
         foreign = PostgresIssues().create(1, author, draft, None, [])
     assert foreign.workspace_id == records.other.id and foreign.id != first.id
+    records.db.commit()
+    with Session(records.db.get_bind()) as reader:
+        assert (reader.get(Issue, first.id).assignee, reader.get(Issue, first.id).assignee_name) == (
+            "human:ben@example.test", "Ben",
+        )
+
+
+def test_issue_save_commits_leap_day_date_changes_and_rank_reset(records):
+    """Issues.save persists a changed date and board rank on the supplied record."""
+    issue = records.card("calendar", 1, title="Calendar", board_id=records.board.id, kanban_position=15)
+    key = issue.id
+    records.db.commit()
+    for due in (date(2028, 2, 29), date(2028, 3, 1), None):
+        with open_read_scope(records.db, records.workspace.id):
+            issue.due_date = due
+            issue.board_id = None
+            issue.kanban_position = None
+            PostgresIssues().save(issue)
+            records.db.commit()
+        with Session(records.db.get_bind()) as reader:
+            saved_issue = reader.get(Issue, key)
+            assert (saved_issue.due_date, saved_issue.board_id, saved_issue.kanban_position) == (due, None, None)
+
+
+def test_issue_history_write_preserves_the_text_and_verified_author(records):
+    """Issues.append_comment persists the supplied text and author for each history kind."""
+    issue = records.card("calendar", 1, title="Calendar")
+    author = IssueAuthor("human:ann@example.test", "Ann")
+    entries = [
+        ("due_date", "2028-02-29"), ("due_date", "2028-03-01"), ("due_date", ""),
+        ("activity", "moved this issue to Shipping"), ("activity", "moved this issue to Team issues"),
+        ("status", "verifying → closed"), ("status", "closed → open"),
+    ]
+    with open_read_scope(records.db, records.workspace.id):
+        for kind, text in entries:
+            PostgresIssues().append_comment(issue, author, text, kind)
+        records.db.commit()
+    with Session(records.db.get_bind()) as reader:
+        rows = list(reader.scalars(select(IssueComment).where(IssueComment.issue_id == issue.id)))
+        assert sorted((row.kind, row.content, row.author, row.author_name) for row in rows) == sorted(
+            (kind, text, author.source, author.name) for kind, text in entries
+        )
 
 
 def test_active_counts_exclude_paused_and_closed_cards(records):
@@ -251,6 +294,19 @@ def test_boards_list_is_scoped_and_orders_ties_by_id(records):
         assert [row.id for row in PostgresIssueBoards().list()] == ["early", "a", "shipping", "z"]
 
 
+def test_board_rename_is_committed_to_the_loaded_row(records):
+    """Boards.rename updates the loaded board and leaves another Workspace's board alone."""
+    original = records.board
+    foreign = IssueBoard(id="foreign", workspace_id=records.other.id, name="Shipping", created_by=original.created_by)
+    records.db.add(foreign)
+    with open_read_scope(records.db, records.workspace.id):
+        PostgresIssueBoards().rename(original, "Archive")
+        records.db.commit()
+    with Session(records.db.get_bind()) as reader:
+        assert reader.get(IssueBoard, original.id).name == "Archive"
+        assert reader.get(IssueBoard, foreign.id).name == "Shipping"
+
+
 def test_issue_linked_rooms_exclude_deleted_and_foreign_rooms_in_link_order(records):
     """Issues.linked_rooms uses link creation order within the issue's Workspace."""
     issue = records.card("card", 1, title="Open")
@@ -259,6 +315,7 @@ def test_issue_linked_rooms_exclude_deleted_and_foreign_rooms_in_link_order(reco
     for key, workspace, status, offset, card in (
         ("a-late", records.workspace, "active", 2, issue),
         ("z-first", records.workspace, "active", 1, issue),
+        ("archived", records.workspace, "archived", 3, issue),
         ("deleted", records.workspace, "deleted", 0, issue),
         ("foreign", records.other, "active", -1, issue),
         ("other-link", records.workspace, "active", 0, other_issue),
@@ -267,7 +324,19 @@ def test_issue_linked_rooms_exclude_deleted_and_foreign_rooms_in_link_order(reco
         records.db.add(IssueThread(issue_id=card.id, channel_id=channel.id, created_at=at + timedelta(seconds=offset)))
     records.db.flush()
     with open_read_scope(records.db, records.workspace.id):
-        assert [room.name for room in PostgresIssues().linked_rooms(issue)] == ["z-first", "a-late"]
+        rooms = PostgresIssues().linked_rooms(issue)
+        assert [(room.name, room.status) for room in rooms] == [
+            ("z-first", "active"), ("a-late", "active"), ("archived", "archived"),
+        ]
+
+
+def test_issue_public_room_fact_distinguishes_private_linked_work(records):
+    """IssueDiscussionAccess.public_room reports private linked work as private."""
+    public = records.channel("public-work", visibility="public")
+    private = records.channel("private-work", visibility="private")
+    with open_read_scope(records.db, records.workspace.id):
+        access = PostgresIssueDiscussionAccess(None)
+        assert access.public_room(public) is True and access.public_room(private) is False
 
 
 def test_issue_lane_ranks_use_scope_rank_and_id(records):
@@ -375,16 +444,20 @@ def test_discussion_omits_chat_rooms_and_projects_each_work_reply_once(records):
                                    type="workspace.message.posted", target=f"channel/{room.name if room else 'other'}",
                                    timestamp=int(at.timestamp() * 1000), payload={"content": key, "message_type": kind}))
     records.db.add(IssueComment(id="b-note", issue_id=issue.id, author="human:owner@example.test", kind="comment",
-                                content="Check this", created_at=at))
+                                content="@agent-alpha Investigate the cause", created_at=at))
     records.db.flush()
     store = PostgresIssueDiscussionStore()
     with open_read_scope(records.db, records.workspace.id):
         assert [row["id"] for row in store.discussion(issue, [work, chat])] == ["a-reply", "b-note"]
+        assert [row["id"] for row in store.discussion(issue, [work, chat], limit=20)] == ["a-reply", "b-note"]
         records.db.add(IssueComment(id="c-result", issue_id=issue.id, author="openagents:agent-alpha",
                                     kind="result", source_event_id="a-reply", content="a-reply", created_at=at))
         records.db.flush()
         result = store.discussion(issue, [work, chat])
+        bounded = store.discussion(issue, [work, chat], limit=20)
     assert [row["id"] for row in result] == ["b-note", "c-result"]
+    assert bounded == result
+    assert bounded[0]["content"] == "@agent-alpha Investigate the cause"
     assert (result[-1]["author"], result[-1]["content"], result[-1]["reply_channel_name"]) == (
         "openagents:agent-alpha", "a-reply", "work",
     )
