@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.boundary import conversations, files as boundary
+from app.business.conversations import ThreadHistory
 from app.business.file_publications import FilePublications, PublicationRoom
 from app.business.file_writes import FileWrites
 from app.business.files import FileReads, PersonReader, RightFact, RoomAudience
@@ -964,6 +965,33 @@ def test_grok_can_read_an_attached_file_by_the_wake_senders_rights(grok_files_ht
     assert by_path["isError"] is True and "Band C" not in str(by_path)
 
 
+def test_grok_thread_lists_attachment_names_using_the_senders_rights(grok_file_post, db, monkeypatch):
+    world, call, room, _messages = grok_file_post
+    room("general")
+    sender = "human:founder@pace6.tech"
+    world.access.members[sender] = PersonReader("founder@pace6.tech", "member")
+    report = add_file(world, "q3", "Reports/q3.md", "text/markdown", b"Revenue up 12%.")
+    board = add_file(world, "board", "Reports/board.md", "text/markdown", b"Raise in March.")
+    salary = add_file(world, "salary", "Reports/salary.md", "text/markdown", b"Band C pays 80k.")
+    board.owner, board.visibility = "human:someone@pace6.tech", "private"
+    salary.owner, salary.visibility = sender, "private"
+    attachments = [{"fileId": record.id, "filename": f"a{index}.md"}
+                   for index, record in enumerate((report, board, salary))]
+    db.add(EventRecord(id="grok-wake", network_id=world.workspace, type="workspace.message.posted", source=sender,
+                       target="channel/general", timestamp=1000, payload={"content": "see these", "attachments": attachments},
+                       metadata_={}))
+    db.commit()
+    monkeypatch.setattr(conversations, "_binding", conversations._binding)
+    conversations.bind_conversation_reads(SimpleNamespace(plan_thread_history=lambda *_: ThreadHistory(None, None, False)),
+                                          lambda *_args, **_kwargs: nullcontext())
+
+    reply = call("workspace_read_thread", wake_event="grok-wake")
+    listed = [line for line in reply["content"][0]["text"].splitlines() if line.startswith("- a")]
+
+    assert listed == [f"- a0.md (text/markdown, 15 bytes), file_id: {report.id}",
+                      f"- a2.md (text/markdown, 16 bytes), file_id: {salary.id}"]
+
+
 def grok_reports(world):
     salary = add_file(world, "salary", "Reports/salary.md", "text/markdown", b"pay")
     board = add_file(world, "board", "Reports/board.md", "text/markdown", b"minutes")
@@ -1137,6 +1165,98 @@ def test_grok_refuses_a_file_narrower_than_the_rooms_audience(grok_file_post, pu
 
     assert result["isError"] is True and detail in result["content"][0]["text"]
     assert messages == []
+
+
+@pytest.fixture(params=["dots", "claude"])
+def tool_door(file_http, db, request):
+    from app.services import bot_issues, dots_agent
+
+    world = file_http
+    dot = request.param == "dots"
+    bot, provider = ("dot", dots_agent.DOTS_PROVIDER) if dot else ("grok", "openai")
+    owner = "founder@pace6.tech"
+    cfg = CloudAgentConfig(workspace_id=world.workspace, agent_name=bot, provider=provider,
+                            model="test-model", api_key="test-key")
+    db.add_all([cfg, WorkspaceMember(workspace_id=world.workspace, agent_name=bot, owner_email=owner)])
+    db.commit()
+    world.access.roles[owner] = "member"
+    if dot:
+        path = f"/v1/mcp/dots/{dots_agent.connection_key(world.workspace, owner)}"
+        headers = {}
+    else:
+        path = "/v1/mcp/bot"
+        headers = {"Authorization": f"Bearer {bot_issues.run_reference(cfg, 'channel/general', f'human:{owner}')}"}
+
+    def call(tool, **arguments):
+        if dot:
+            arguments["bot"] = bot
+        response = world.client.post(path, headers=headers, json={
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments},
+        })
+        assert response.status_code == 200
+        return response.json()["result"]
+
+    return world, call, bot
+
+
+def test_file_tool_door_keeps_the_original_file_management_results(tool_door):
+    world, call, bot = tool_door
+    dot = bot == "dot"
+    q3 = add_file(world, "q3", "Reports/q3.md", "text/markdown", b"Revenue up 12%.")
+    salary = add_file(world, "salary", "Reports/salary.md", "text/markdown", b"Band C pays 80k.")
+    board = add_file(world, "board", "Reports/board.md", "text/markdown", b"Raise in March.")
+    salary.visibility, salary.owner = "private", "human:founder@pace6.tech"
+    board.visibility, board.owner = "private", "human:someone@pace6.tech"
+    world.access.rights[bot, salary.id, "read"] = RightFact(True, True)
+    world.access.acts[bot] = {q3.id}
+
+    listed = call("workspace_list_files", folder="Reports")
+    assert listed["isError"] is False
+    text = listed["content"][0]["text"]
+    assert salary.id in text and board.id not in text
+    if dot:
+        assert "Reports/q3.md · text/markdown" in text
+    choice = {"file_id": salary.id} if dot else {"path": salary.filename}
+    read = call("workspace_read_file", **choice)
+    assert (read["isError"], read["content"][0]["text"].splitlines()[1]) == (False, "Band C pays 80k.")
+    if dot:
+        assert call("workspace_read_file", file_id=board.id)["isError"] is True
+
+    saved = call("workspace_upload_file", folder="Plans", create_folder=True, name="plan.md", text="Ship it.")
+    assert saved["isError"] is False
+    (plan,) = [record for record in world.records.values() if record.filename == "Plans/plan.md"]
+    source = f"openagents:{bot}"
+    if dot:
+        assert saved["content"][0]["text"].startswith("Saved Plans/plan.md, 8 B, text/markdown: file_id ")
+        assert (plan.owner, plan.uploaded_by, plan.visibility, world.content[plan.storage_key]) == (
+            source, source, "private", b"Ship it.",
+        )
+        destination = "Plans/"
+        world.access.reads[bot] = {plan.id}
+        world.access.acts[bot].add(plan.id)
+    else:
+        assert (plan.owner, plan.visibility, plan.channel_name) == (source, None, "general")
+        made = call("workspace_manage_files", action="create_folder", path="Archive")
+        assert (made["isError"], made["content"][0]["text"]) == (False, "Made the folder Archive.")
+        destination = "Archive/"
+
+    moved = call("workspace_manage_files", action="move", file_id=q3.id, to=destination)
+    assert moved["isError"] is False
+    if dot:
+        assert moved["content"][0]["text"] == "Moved Reports/q3.md to Plans/q3.md."
+    else:
+        assert q3.filename == "Archive/q3.md"
+    selection = {"path": "Plans"} if dot else {"file_id": q3.id}
+    trash = call("workspace_manage_files", action="trash", **selection)
+    assert trash["isError"] is False and q3.status == "deleted"
+    trash_id = trash["content"][0]["text"].rsplit("trash_id ", 1)[1].split(" ", 1)[0]
+    assert call("workspace_manage_files", action="restore", trash_id=trash_id)["isError"] is False
+    assert q3.status == "active"
+    events = ["workspace.file.uploaded", "workspace.file.updated",
+              "workspace.folder.deleted" if dot else "workspace.file.deleted", "workspace.file.restored"]
+    if not dot:
+        events.insert(1, "workspace.folder.created")
+    assert [(change.type, change.source) for change in world.events] == [(kind, source) for kind in events]
 
 
 def test_file_tools_route_a_signed_run_and_preserve_the_text_only_reply(file_bot_http):

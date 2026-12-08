@@ -48,6 +48,16 @@ def test_by_id_does_not_resolve_an_unknown_move_target(db, move_records):
         assert PostgresFileRecords().by_id("no-such-id") is None
 
 
+def test_at_path_returns_one_of_the_active_records_of_an_ambiguous_bot_path(db, pg, move_records):
+    """Files.at_path returns one active record when a path's name has two matches."""
+    for id_, key in (("first", "Revenue up 12%."), ("second", "Second copy.")):
+        db.add(FileRecord(id=id_, workspace_id=move_records, filename="Reports/q3.md", size=len(key),
+                          content_type="text/markdown", storage_key=key, uploaded_by="human:someone@pace6.tech"))
+    db.commit()
+    with Session(pg) as reader, open_read_scope(reader, move_records):
+        assert PostgresFileRecords().at_path("Reports/q3.md").storage_key in {"Revenue up 12%.", "Second copy."}
+
+
 def test_active_does_not_return_another_file_for_an_unknown_attachment_id(db, move_records):
     """Files.active finds no row for the absent attachment ID."""
     with open_read_scope(db, move_records):
