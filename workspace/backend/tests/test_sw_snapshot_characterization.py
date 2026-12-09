@@ -28,7 +28,7 @@ def snapshot_event(workspace, channel, identifier, timestamp, source, content, m
 
 @pytest.mark.parametrize("shared_credential", [False, True], ids=["bearer", "bearer-and-token"])
 def test_snapshot_routes_refuse_a_signed_workspace_session(client, db, workspace, sign_in, shared_credential):
-    """Characterization; split in P2-P4. All three routes refuse the signed bearer."""
+    """characterization; split in P2–P4. All three routes refuse the signed bearer."""
     channel = snapshot_room(db, workspace)
     signed = sign_in(workspace, "snapshot-owner", "owner")
     assert client.get("/v1/account/workspaces", headers=signed).status_code == 200
@@ -57,7 +57,7 @@ def test_snapshot_routes_refuse_a_signed_workspace_session(client, db, workspace
 
 
 def test_legacy_snapshot_is_a_stored_chat_copy_and_can_be_revoked(client, db, workspace):
-    """Characterization; split in P2-P4. The token route publishes a stable copy of chat only."""
+    """characterization; split in P2–P4. The token route publishes a stable copy of chat only."""
     channel = snapshot_room(db, workspace)
     db.add_all([
         snapshot_event(workspace, channel, "later", 3000, "openagents:agent-alpha", "Second chat"),
@@ -91,7 +91,7 @@ def test_legacy_snapshot_is_a_stored_chat_copy_and_can_be_revoked(client, db, wo
 
 
 def test_legacy_snapshot_refuses_a_room_without_chat(client, db, workspace):
-    """Characterization; split in P2-P4. Status-only history produces no snapshot."""
+    """characterization; split in P2–P4. Status-only history produces no snapshot."""
     channel = snapshot_room(db, workspace)
     db.add(snapshot_event(workspace, channel, "status-only", 1000, "openagents:agent-alpha", "Status", "status"))
     db.commit()
