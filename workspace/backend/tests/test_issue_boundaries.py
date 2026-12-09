@@ -8,6 +8,7 @@ from unittest.mock import patch
 import pytest
 
 from app.boundary import issues as boundary
+from app.business.approvals import IssueApprovalEntry
 from app.business.issue_discussion import FileView, ParticipantFact
 from app.business.issues import (
     IssueAttachmentReader, IssueAuthor, IssueFileFact, IssueKnowledgeFact, IssueLaneQuery, IssueListQuery,
@@ -720,3 +721,18 @@ def test_bot_can_update_a_human_issue_without_a_requester(issue_http, bot_tool, 
         ok, response = bot_tool(transport, "workspace_update_issue", {"number": 1, **changes}, has_requester=False)
         assert ok, response
         assert getattr(issue_http.issue, field) == expected
+
+
+def test_issue_detail_places_the_approval_receipts_owner_in_its_comment(issue_http):
+    current = issue_http.issue
+    work = room("issue-work-review")
+    issue_http.issues.room_links[current.id] = [work]
+    approval = IssueApprovalEntry(
+        "approval", "Review report", current.created_at, {"owner_email": "new-owner@issue.test"},
+    )
+    issue_http.discussion.approvals.approval_rows[work.name] = [approval]
+
+    detail = saved(issue_http.request("GET", f"/{current.id}"))
+
+    receipt = next(comment for comment in detail["comments"] if comment["id"] == approval.id)
+    assert receipt["approval"]["owner_email"] == "new-owner@issue.test"

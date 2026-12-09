@@ -9,12 +9,12 @@ from threading import Event
 import pytest
 import httpx
 from fastapi.testclient import TestClient
-from sqlalchemy import delete, event, select, text, update
+from sqlalchemy import delete, event, select, text
 from sqlalchemy.orm import Session
 
 from app import storage
 from app.models import (
-    ApprovalRequest, Channel, ChannelHumanMember, ChannelMember, DeviceToken, EventRecord, FileRecord, Issue, IssueThread,
+    ApprovalRequest, Channel, ChannelHumanMember, ChannelMember, DeviceToken, EventRecord, FileRecord,
     KanbanTask, KnowledgeEntry, NotificationRecord, PublicShare, ResourceGrant, User, Workspace, WorkspaceMember,
     WorkspaceMembership,
 )
@@ -322,48 +322,6 @@ def test_decision_uses_the_entry_role_when_reviewer_is_demoted_during_the_lock_w
     response = decide(client, workspace, followup, reviewer)
     assert response.status_code == 403
     assert response.json()["message"] == "This action requires admin approval; your role is viewer"
-
-
-def test_issue_approval_receipt_reads_owner_after_the_roster(client, pg, db, workspace, sign_in):
-    author = sign_in(workspace, "issue-author")
-    workspace_id = workspace["id"]
-    issue_id = saved(client.post(route(workspace, "issues"), headers=author, json={"title": "Review report"}))["id"]
-    work_room = room(db, workspace, "issue-work-owner-read")
-    channel_id = db.scalar(select(Channel.id).where(Channel.workspace_id == workspace_id, Channel.name == work_room))
-    db.get(WorkspaceMember, (workspace_id, "agent-alpha")).owner_email = "old-owner@issue.test"
-    knowledge = KnowledgeEntry(workspace_id=workspace_id, title="Context", slug="context", visibility="public",
-                               created_by="human:issue-author@issue.test")
-    approval = ApprovalRequest(workspace_id=workspace_id, channel_name=work_room, requested_by="agent-alpha",
-                               kind="issue_agent_request", action="Review report", required_role="any", status="pending")
-    db.add_all([IssueThread(issue_id=issue_id, channel_id=channel_id),
-                ChannelMember(channel_id=channel_id, agent_name="agent-alpha"), knowledge, approval])
-    db.flush()
-    db.get(Issue, issue_id).knowledge_ids = [knowledge.id]
-    approval_id = approval.id
-    db.commit()
-
-    owner_changes = []
-
-    def change_owner_after_roster(conn, cursor, statement, parameters, context, executemany):
-        if owner_changes or "FROM knowledge_entries" not in statement:
-            return
-        with pg.begin() as writer:
-            changed = writer.execute(update(WorkspaceMember).where(
-                WorkspaceMember.workspace_id == workspace_id, WorkspaceMember.agent_name == "agent-alpha",
-            ).values(owner_email="new-owner@issue.test"))
-            owner_changes.append(changed.rowcount)
-
-    event.listen(pg, "before_cursor_execute", change_owner_after_roster)
-    try:
-        detail = saved(client.get(route(workspace, f"issues/{issue_id}"), headers=author))
-    finally:
-        event.remove(pg, "before_cursor_execute", change_owner_after_roster)
-
-    assert owner_changes == [1]
-    agent = next(item for item in detail["participants"] if item["source"] == "openagents:agent-alpha")
-    receipt = next(item["approval"] for item in detail["comments"] if item["id"] == approval_id)
-    assert agent["owner_email"] == "old-owner@issue.test"
-    assert receipt["owner_email"] == "new-owner@issue.test"
 
 
 @pytest.fixture
@@ -768,36 +726,6 @@ def test_raw_dm_checks_the_reviewer_without_a_direct_grant_and_commits_the_held_
                 "network": ws_id, "type": "workspace.message.posted", "target_agents": agent,
             }))["events"]
             assert (replay.id in {item["id"] for item in inbox}) == (agent == "agent-alpha")
-
-
-def test_issue_retirement_expires_its_pending_approval_without_a_resolution_post(
-    client, db, pg, workspace, sign_in,
-):
-    author = sign_in(workspace, "issue-author")
-    issue = saved(client.post(route(workspace, "issues"), headers=author, json={"title": "Review report"}))
-    work_room = room(db, workspace, "issue-work-review")
-    channel_id = db.scalar(select(Channel.id).where(Channel.workspace_id == workspace["id"],
-                                                   Channel.name == work_room))
-    db.add(IssueThread(issue_id=issue["id"], channel_id=channel_id))
-    parked = KanbanTask(workspace_id=workspace["id"], title="Parked issue", channel_name=work_room,
-                        status="need_input", created_by="human:issue-author@issue.test")
-    db.add(parked)
-    db.commit()
-    approval_id = saved(ask(client, workspace, channel=work_room))["id"]
-    other_id = saved(ask(client, workspace))["id"]
-
-    saved(client.delete(route(workspace, f"issues/{issue['id']}"), headers=author))
-    with Session(pg) as reader:
-        approval = reader.get(ApprovalRequest, approval_id)
-        assert approval.status == "expired" and approval.resolution_event_id is None
-        assert reader.get(KanbanTask, parked.id).status == "need_input"
-        assert reader.get(ApprovalRequest, other_id).status == "pending"
-        notes = reader.scalars(select(NotificationRecord).where(NotificationRecord.action_ref == approval_id)).all()
-        assert notes and all(note.status == "dismissed" for note in notes)
-        events = reader.scalars(select(EventRecord).where(
-            EventRecord.network_id == workspace["id"],
-            EventRecord.metadata_["approval_id"].as_string() == approval_id)).all()
-        assert [e.id for e in events] == [approval.request_event_id]
 
 
 @pytest.mark.parametrize("refuse", [False, True])

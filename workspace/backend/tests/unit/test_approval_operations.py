@@ -6,7 +6,8 @@ import pytest
 from app.business.approval_policy import ApprovalRefused, PolicyRule, validate_rules
 from app.business.access import ApprovalCaller, DecisionActor, WorkspaceCredentials
 from app.business.approvals import (
-    ActionApproval, ApprovalDecision, ApprovalOperations, DecisionKind, HeldApprovalDraft, SpecialApprovalKind,
+    ActionApproval, ApprovalDecision, ApprovalOperations, DecisionKind, HeldApprovalDraft, IssueApprovalRecords,
+    SpecialApprovalKind,
 )
 from app.business.sharing import SharingDecisionRefused
 from tests.fakes.approvals import MemoryApproval
@@ -674,3 +675,40 @@ def test_failed_artifact_bridge_cannot_commit_an_approval(approvals, monkeypatch
     assert memory.committed[created["id"]] == ("pending", None)
     assert memory.calls[-1] == "rollback"
     assert not any(isinstance(call, tuple) and call[0] == "commit" for call in memory.calls)
+
+
+def test_retired_issue_room_expires_approval_without_a_resolution_message(approvals, monkeypatch):
+    memory, operation = approvals
+    requested = operation.request_approval(memory.workspace_row, ActionApproval(
+        "issue-work-review", "agent-alpha", "external_send", "Review report",
+    ))
+    row, = memory.records
+    memory.task_row.status = "need_input"
+    memory.calls.clear()
+    memory.prepared_messages.clear()
+    now = datetime.now(timezone.utc)
+
+    def in_rooms(workspace, rooms):
+        assert (workspace, rooms) == (memory.workspace_row.id, ["issue-work-review"])
+        return [row]
+
+    monkeypatch.setattr(memory, "in_rooms", in_rooms, raising=False)
+    IssueApprovalRecords(memory, memory, memory).expire_room_approvals(
+        memory.workspace_row.id, ["issue-work-review"], now,
+    )
+
+    assert row.id == requested["id"] and (row.status, row.resolution_event_id) == ("expired", None)
+    assert memory.task_row.status == "need_input" and memory.prepared_messages == []
+
+
+def test_issue_approval_receipt_uses_the_current_owner(approvals):
+    memory, operation = approvals
+    operation.request_approval(memory.workspace_row, ActionApproval(
+        "issue-work-review", "agent-alpha", "external_send", "Review report",
+    ))
+    approval, = memory.records
+    memory.owner = "new-owner@issue.test"
+
+    result = IssueApprovalRecords(memory, memory, memory).discussion_receipt(approval)
+
+    assert result.id == approval.id and result.approval["owner_email"] == "new-owner@issue.test"

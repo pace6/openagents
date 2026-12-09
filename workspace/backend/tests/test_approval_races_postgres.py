@@ -8,9 +8,9 @@ from sqlalchemy import inspect, text
 from sqlalchemy.orm import Session
 
 from app.infrastructure.postgres.agent_sharing import PostgresSharingMemberships
-from app.infrastructure.postgres.approvals import PostgresApprovals
+from app.infrastructure.postgres.approvals import PostgresApprovalAccess, PostgresApprovals
 from app.infrastructure.postgres.conversations import PostgresUnitOfWork, open_read_scope
-from app.models import ApprovalRequest, Channel, ChannelAgentSharing, Workspace
+from app.models import ApprovalRequest, Channel, ChannelAgentSharing, Workspace, WorkspaceMember
 from tests.postgres_helpers import pg  # noqa: F401
 
 
@@ -132,3 +132,20 @@ def test_failed_public_link_approval_rolls_back_the_saved_decision(db, pg):
     with Session(pg) as reader:
         saved = reader.get(ApprovalRequest, "approval")
         assert (saved.status, saved.resolved_by, saved.resolution_event_id) == ("pending", None, None)
+
+
+def test_read_approval_owner_observes_the_committed_owner_change(db, pg):
+    """ApprovalAccess.agent_owner reads a committed owner update after an earlier read."""
+    workspace = Workspace(name="Approval owner")
+    db.add(workspace)
+    db.flush()
+    wid = workspace.id
+    db.add(WorkspaceMember(workspace_id=wid, agent_name="agent-alpha", owner_email="old-owner@issue.test"))
+    db.commit()
+    with open_read_scope(db, wid):
+        access = PostgresApprovalAccess()
+        assert access.agent_owner(wid, "agent-alpha") == "old-owner@issue.test"
+        with Session(pg) as writer:
+            writer.get(WorkspaceMember, (wid, "agent-alpha")).owner_email = "new-owner@issue.test"
+            writer.commit()
+        assert access.agent_owner(wid, "agent-alpha") == "new-owner@issue.test"

@@ -1,7 +1,9 @@
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
 
+from app.business.approvals import IssueApprovalEntry
 from app.business.issue_discussion import (
     RESULT_NOT_FOUND, WORK_FAILED, CommentDraft, FileView, IssueCopyCollision, KnowledgeView,
     ParticipantEntry, ParticipantFact, RequestRight,
@@ -401,3 +403,33 @@ def test_request_access_uses_the_owners_issue_sharing_preference():
     assert operation.request_access(issues.issue, agent, READER.email) == "approval"
     assert operation.discussion.sharing_reads == [("issue", ROTATION.owner_email)]
     assert work.commits == []
+
+
+def test_discussion_keeps_the_earlier_roster_and_reads_approval_owner_late(monkeypatch):
+    operation, _, issues = issue_service()
+    linked = room("issue-work-review")
+    issues.room_links["issue"] = [linked]
+    issues.issue.knowledge_ids = ["allowed"]
+    agent = SimpleNamespace(
+        agent_name="agent-alpha", owner_email="old-owner@issue.test", status="active",
+    )
+    issues.agents[agent.agent_name] = agent
+    operation.approvals.approval_rows[linked.name] = ["approval"]
+    read_knowledge = operation.access.knowledge_facts
+
+    def knowledge(ids, reader):
+        agent.owner_email = "new-owner@issue.test"
+        return read_knowledge(ids, reader)
+
+    def approval_receipt(id):
+        return IssueApprovalEntry(id, "Review report", datetime.now(timezone.utc), {"owner_email": agent.owner_email})
+
+    monkeypatch.setattr(operation.access, "knowledge_facts", knowledge)
+    monkeypatch.setattr(operation.approvals, "discussion_receipt", approval_receipt)
+
+    detail = operation.read_discussion("issue", READER)
+
+    bot = next(person for person in detail.participants if person["source"] == BOT.source)
+    receipt, = detail.approvals
+    assert bot["owner_email"] == "old-owner@issue.test"
+    assert receipt.approval["owner_email"] == "new-owner@issue.test"

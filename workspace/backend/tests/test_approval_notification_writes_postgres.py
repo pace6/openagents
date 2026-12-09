@@ -132,3 +132,28 @@ def test_approval_detail_keeps_the_workspace_viewers_private_room_approval(db, p
     wid, principal = private_read
     with open_read_scope(db, wid, viewer=principal):
         assert PostgresApprovals().get(wid, "approval").id == "approval"
+
+
+def test_pending_approvals_in_retired_room_leave_the_other_room_alone(db, pg):
+    """Approvals.in_rooms limits the retirement read to pending approvals in the requested room."""
+    wid = _workspace(db)
+    common = dict(workspace_id=wid, requested_by="agent-alpha", kind="external_send", action="Review report")
+    db.add_all([
+        ApprovalRequest(id="work-approval", channel_name="issue-work-review", status="pending", **common),
+        ApprovalRequest(id="other-approval", channel_name="general", status="pending", **common),
+    ])
+    db.commit()
+    with open_read_scope(db, wid):
+        assert [row.id for row in PostgresApprovals().in_rooms(wid, ["issue-work-review"])] == ["work-approval"]
+
+
+def test_dismiss_issue_persists_the_retired_rooms_approval_notice_state(db, pg):
+    """NotificationWrites.dismiss_issue dismisses notices for the retired issue room."""
+    wid = _workspace(db)
+    db.add(_notice(wid, "issue-approval", "approval", "issue-work-review"))
+    db.commit()
+    with open_read_scope(db, wid):
+        PostgresNotifications().dismiss_issue(wid, "issue", ["issue-work-review"])
+        db.commit()
+    with Session(pg) as reader:
+        assert reader.get(NotificationRecord, "issue-approval").status == "dismissed"
