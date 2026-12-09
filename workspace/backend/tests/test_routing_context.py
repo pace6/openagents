@@ -1,5 +1,5 @@
 import json
-from app.services.routing_context import bounded_text, routing_history
+from app.business.room_routing_context import bounded_text, routing_history
 
 
 def test_bound_preserves_both_ends_and_obeys_budget():

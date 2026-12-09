@@ -79,7 +79,8 @@ class RoomRecipientProvider:
             else:
                 client = message_router.get_client(config.MESSAGE_ROUTER_BASE_URL, config.MESSAGE_ROUTER_API_KEY)
                 provider = "openai"
-                raw = await off_loop("message", lambda: _classify(question, client, provider, config.MESSAGE_ROUTER_MODEL, 500))
+                model = config.MESSAGE_ROUTER_MODEL
+                raw = await off_loop("message", lambda: _classify(question, client, provider, model, 500))
             _validate_dedicated(raw, question, "Classifier returned an invalid routing decision")
         except Exception as primary_error:
             logger.warning("Dedicated classifier failed (%s); trying ROUTER_LLM backup", type(primary_error).__name__)

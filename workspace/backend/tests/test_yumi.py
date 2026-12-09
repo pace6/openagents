@@ -851,8 +851,7 @@ class TestBuiltinPresence:
         db.commit()
 
         # The parent saves later than the card, even if the test machine is fast.
-        times = iter([4_000_000_000, 4_000_000_001])
-        monkeypatch.setattr(conversations, "time", SimpleNamespace(time=lambda: next(times)))
+        monkeypatch.setattr(conversations, "time", SimpleNamespace(time=lambda: 4_000_000_000 + len(observed_appends)))
         feed = []
 
         def publish(channel, payload):

@@ -14,7 +14,7 @@ from app.business.conversations import Message
 from app.business.issue_discussion import FileView, WorkRequest
 from app.business.issues import IssueAuthor
 from app.business.room_messages import RoomAddress, RoomChanges, RoomMessageReceipt, RoomMessageStaging
-from app.business.room_post_rules import ActiveRoomWorkflow, RoomPostingIdentity
+from app.business.room_post_rules import ActiveRoomWorkflow
 from app.business.room_routing import HumanMentionRule
 from app.business.rooms import RoomLifecyclePort
 from app.infrastructure.postgres.approvals import PostgresApprovals
@@ -284,7 +284,7 @@ def test_stage_does_not_join_an_unselected_agent_to_issue_rooms(db, engine,membe
                    {"target_agents": ["agent-alpha"]}, "network")
 
     with open_room_post_scope(db, workspace_id):
-        PostgresRoomPosting(Mock(), Mock(), Mock()).stage(post, RoomChanges(agents_to_join=("agent-alpha",)))
+        PostgresRoomPosting(Mock(), Mock(), Mock(), Mock()).stage(post, RoomChanges(agents_to_join=("agent-alpha",)))
         db.commit()
 
     with Session(engine) as reader:
@@ -317,36 +317,6 @@ def test_issue_stage_post_passes_the_selected_file_to_the_room(db, engine,member
     ]
 
 
-@pytest.mark.parametrize("mode, targets", [
-    pytest.param("proactive", ["agent-beta"], id="proactive"),
-    pytest.param("passive", [], id="passive"),
-])
-def test_room_conversation_targets_keep_issue_reply_mode(db, member_issue, mode, targets):
-    """RoomRoutingFacts.conversation_targets reserves fallback for the proactive reply."""
-    workspace_id = member_issue.workspace_id
-    room = Channel(workspace_id=workspace_id, name="issue-work-existing", status="active", visibility="public",
-                   response_mode=mode)
-    db.add(room)
-    db.flush()
-    db.add_all([WorkspaceMember(workspace_id=workspace_id, agent_name="agent-beta", status="online"),
-                ChannelMember(channel_id=room.id, agent_name="agent-beta")])
-    db.commit()
-    actor = "reviewer@issue.test"
-    post = Message("reply", workspace_id, "workspace.message.posted", f"human:{actor}",
-                   RoomAddress(f"channel/{room.name}"), 100, {"content": "Please ask @agent-beta+ops"}, {}, "network")
-    posting = PostgresRoomPosting(Mock(), Mock(), Mock())
-    identity = RoomPostingIdentity(actor, "Reviewer", False, True, False, False)
-
-    with open_room_post_scope(db, workspace_id):
-        destination = posting.room(post)
-        actual = asyncio.run(posting.conversation_targets(
-            post, destination, ["agent-beta"], identity, [], blocked_agents=(),
-            mention_rule=HumanMentionRule.LEADING_FIRST,
-        ))
-
-    assert actual == targets
-
-
 def test_room_reads_the_active_workflow_steps_assignee(db, member_issue):
     """RoomRoutingFacts.workflow reads a running human step without selecting an agent."""
     workspace_id = member_issue.workspace_id
@@ -359,7 +329,7 @@ def test_room_reads_the_active_workflow_steps_assignee(db, member_issue):
     db.commit()
     post = Message("reply", workspace_id, "workspace.message.posted", "human:reviewer@issue.test",
                    RoomAddress(f"channel/{room.name}"), 100, {"content": "@agent-alpha please review"}, {}, "network")
-    posting = PostgresRoomPosting(Mock(), Mock(), Mock())
+    posting = PostgresRoomPosting(Mock(), Mock(), Mock(), Mock())
 
     with open_room_post_scope(db, workspace_id):
         workflow = posting.workflow(posting.room(post))

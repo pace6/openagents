@@ -10,9 +10,16 @@ import pytest
 from types import SimpleNamespace
 from unittest.mock import patch, MagicMock, AsyncMock
 
+from app.business.room_recipient_selection import Assign, RoomRecipientSelection
+from app.infrastructure.postgres.room_recipient_facts import PostgresRoomRecipientFacts
+from app.infrastructure.room_recipient_model import RoomRecipientProvider
 from app.models import Channel, ChannelMember, EventRecord, WorkspaceMember, Workspace
 from app.services.room_routing import route_with_llm
 from app.services.router_model import anthropic_text
+
+
+def recipient_selection(db, workspace):
+    return RoomRecipientSelection(PostgresRoomRecipientFacts(lambda: (db, workspace.id)), RoomRecipientProvider())
 
 
 async def prepare_room_post(event, context):
@@ -26,7 +33,9 @@ async def prepare_room_post(event, context):
                               event.timestamp, event.payload, event.metadata, event.visibility)
     with open_room_post_scope(extra["db"], workspace.id, token=extra.get("token"),
                               bearer=extra.get("bearer_token"), defer_routing=bool(extra.get("defer_routing"))):
-        plan = await RoomPostRules(PostgresRoomPosting(MagicMock(spec=RoomFollowUps), object(), object())).prepare(message)
+        posting = PostgresRoomPosting(MagicMock(spec=RoomFollowUps), object(), object(), object())
+        selection = recipient_selection(extra["db"], workspace)
+        plan = await RoomPostRules(posting, selection).prepare(message)
     event.payload, event.metadata = plan.message.payload, plan.message.metadata
     return plan
 
@@ -287,42 +296,42 @@ class TestHumanMentionDeterministicRouting:
         db.refresh(ch)
         return ws, ch
 
-    @patch("app.services.room_routing.route_with_llm", new_callable=AsyncMock)
+    @patch("app.infrastructure.room_recipient_model.RoomRecipientProvider.decide", new_callable=AsyncMock)
     @patch("app.services.router_model.get_router_api_key", return_value="test-key")
     def test_human_mention_bypasses_llm_router(self, _key, mock_router, db, multi_agent_workspace):
         ws, _ch = self._dynamic_thread(db, multi_agent_workspace)
-        mock_router.return_value = ["agent-bystander"]
+        mock_router.return_value = Assign("agent-bystander")
         event = _make_event("human:user", "channel/session-test", "@agent-worker can you check the logs?")
         ctx = EventContext(network_id=str(ws.id), agent_address="human:user", db=db, workspace=ws)
         out = _run(route_room_post(event, ctx))
         assert out.metadata.get("target_agents") == ["agent-worker"]
         mock_router.assert_not_called()
 
-    @patch("app.services.room_routing.route_with_llm", new_callable=AsyncMock)
+    @patch("app.infrastructure.room_recipient_model.RoomRecipientProvider.decide", new_callable=AsyncMock)
     @patch("app.services.router_model.get_router_api_key", return_value="test-key")
     def test_human_multiple_mentions_target_all(self, _key, mock_router, db, multi_agent_workspace):
         ws, _ch = self._dynamic_thread(db, multi_agent_workspace)
-        mock_router.return_value = ["agent-bystander"]
+        mock_router.return_value = Assign("agent-bystander")
         event = _make_event("human:user", "channel/session-test", "@agent-master and @agent-worker please pair on this")
         ctx = EventContext(network_id=str(ws.id), agent_address="human:user", db=db, workspace=ws)
         out = _run(route_room_post(event, ctx))
         assert out.metadata.get("target_agents") == ["agent-master", "agent-worker"]
         mock_router.assert_not_called()
 
-    @patch("app.services.room_routing.route_with_llm", new_callable=AsyncMock)
+    @patch("app.infrastructure.room_recipient_model.RoomRecipientProvider.decide", new_callable=AsyncMock)
     @patch("app.services.router_model.get_router_api_key", return_value="test-key")
     def test_human_mention_ignores_unknown_agent_names(self, _key, mock_router, db, multi_agent_workspace):
         """A @token that isn't a workspace member isn't a mention — the
         router still decides."""
         ws, _ch = self._dynamic_thread(db, multi_agent_workspace)
-        mock_router.return_value = ["agent-worker"]
+        mock_router.return_value = Assign("agent-worker")
         event = _make_event("human:user", "channel/session-test", "@nonexistent-style points, who takes this?")
         ctx = EventContext(network_id=str(ws.id), agent_address="human:user", db=db, workspace=ws)
         out = _run(route_room_post(event, ctx))
         assert out.metadata.get("target_agents") == ["agent-worker"]
         mock_router.assert_called_once()
 
-    @patch("app.services.room_routing.route_with_llm", new_callable=AsyncMock)
+    @patch("app.infrastructure.room_recipient_model.RoomRecipientProvider.decide", new_callable=AsyncMock)
     @patch("app.services.router_model.get_router_api_key", return_value="test-key")
     def test_agent_mention_still_uses_llm_router(self, _key, mock_router, db, multi_agent_workspace):
         """Only human-authored mentions are deterministic; an agent @mentioning
@@ -330,7 +339,7 @@ class TestHumanMentionDeterministicRouting:
         from an agent is handled earlier by _explicit_agent_targets, so the
         mention here is deliberately not the first token.)"""
         ws, _ch = self._dynamic_thread(db, multi_agent_workspace)
-        mock_router.return_value = ["agent-master"]
+        mock_router.return_value = Assign("agent-master")
         event = _make_event("openagents:agent-worker", "channel/session-test", "finished the scan, @agent-master can take the handoff")
         ctx = EventContext(network_id=str(ws.id), agent_address="openagents:agent-worker", db=db, workspace=ws)
         out = _run(route_room_post(event, ctx))

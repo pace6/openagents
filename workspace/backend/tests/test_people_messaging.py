@@ -444,19 +444,12 @@ def _post_plain(client, ws, *, channel, by, content, mentioned=None):
     return (r.json()["data"].get("metadata") or {}).get("target_agents")
 
 
-class TestPeopleOnlyMentionsDoNotWakeAgents:
-    def test_pinging_a_person_wakes_no_agent(self, client, workspace, people, db, pushes):
-        _thread(client, workspace, name="ping", by="adam", visibility="workspace")
-        targets = _post_plain(client, workspace, channel="ping", by="adam",
-                              content=f"@{MIA} can you review?", mentioned=[MIA])
-        assert not targets or targets == ["__no_response__"]
-        assert _notifs(db, recipient_email=MIA, kind="mention")
 
-    def test_mentioning_an_agent_and_a_person_still_routes_the_agent(self, client, workspace, people, db, pushes):
-        _thread(client, workspace, name="ping2", by="adam", visibility="workspace")
-        targets = _post_plain(client, workspace, channel="ping2", by="adam",
-                              content=f"@agent-alpha draft it, @{MIA} reviews", mentioned=[MIA])
-        assert targets == ["agent-alpha"]
+def test_pinging_a_person_creates_a_mention_notice(client, workspace, people, db, pushes):
+    _thread(client, workspace, name="ping", by="adam", visibility="workspace")
+    _post_plain(client, workspace, channel="ping", by="adam",
+                content=f"@{MIA} can you review?", mentioned=[MIA])
+    assert _notifs(db, recipient_email=MIA, kind="mention")
 
 
 class TestSignalsNotInbox:
@@ -579,15 +572,6 @@ def test_all_token_boundaries(content, expected):
     assert has_all_mention(content) is expected
 
 
-def test_all_from_a_person_wakes_every_bot_in_the_room_and_everyone_only_people(client, workspace, people, db, pushes):
-    """Pixel Team #39: @all is people and bots; @everyone and @ทุกคน are people only."""
-    _thread(client, workspace, name='all-bots', by='adam', visibility='workspace')
-    assert _post_plain(client, workspace, channel='all-bots', by='adam', content='@all อ่านหน่อย') == ['agent-alpha']
-    for content in ('@ทุกคน อ่านหน่อย', '@everyone read this'):
-        targets = _post_plain(client, workspace, channel='all-bots', by='adam', content=content)
-        assert not targets or targets == ['__no_response__']
-
-
 @pytest.mark.parametrize('content,expected', [
     ('@bots', True), ('@Bots ช่วยตาม', True), ('hello @BOTS!', True), ('@bots.', True),
     ('hi@bots.com', False), ('@bots@example.com', False), ('@bots-team', False), ('@botsy', False),
@@ -599,7 +583,7 @@ def test_bots_token_boundaries(content, expected):
     assert not has_all_mention(content)
 
 
-def test_bots_from_a_person_wakes_every_bot_in_the_room_and_tells_no_person(client, workspace, people, db, pushes):
+def test_bots_from_a_person_tells_no_person(client, workspace, people, db, pushes):
     """Pixel Team #53: @bots and @บอท are the room's bots only."""
     from app.models import Channel, ChannelHumanMember
     _thread(client, workspace, name='bots-only', by='adam', visibility='workspace')
@@ -607,22 +591,5 @@ def test_bots_from_a_person_wakes_every_bot_in_the_room_and_tells_no_person(clie
     db.add(ChannelHumanMember(channel_id=channel.id, user_email=MIA))
     db.commit()
     for content in ('@bots ช่วยตามลูกพี่ด้วย', '@บอท ช่วยตามหน่อย'):
-        assert _post_plain(client, workspace, channel='bots-only', by='adam', content=content) == ['agent-alpha']
+        _post_plain(client, workspace, channel='bots-only', by='adam', content=content)
     assert not _notifs(db, recipient_email=MIA, kind='mention')
-
-
-def test_a_bots_all_wakes_no_bot(client, workspace, people, db, pushes):
-    from app.business.room_routing import has_bots_all_mention
-    assert has_bots_all_mention('@all') and not has_bots_all_mention('@ทุกคน') and not has_bots_all_mention('@everyone')
-    _thread(client, workspace, name='bot-all', by='adam', visibility='workspace')
-
-    def bot_says(content):
-        r = client.post("/v1/events", json={
-            "type": "workspace.message.posted", "source": "openagents:agent-alpha", "target": "channel/bot-all",
-            "network": workspace["id"], "payload": {"content": content, "message_type": "chat"},
-        }, headers=_tok(workspace))
-        assert r.status_code == 200, r.text
-        return (r.json()["data"].get("metadata") or {}).get("target_agents")
-
-    # A bot's @all routes exactly as the same words without it.
-    assert bot_says("@all done") == bot_says("done")

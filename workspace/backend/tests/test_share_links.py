@@ -200,7 +200,8 @@ def test_retried_post_is_delivered_once(client, db, no_push):
 
 
 def test_guest_routing_precedes_the_charge_and_a_full_quota_never_routes(client, db, no_push, monkeypatch):
-    from app.services import room_routing
+    from app.business.room_recipient_selection import RoomRecipientSelection
+    from app.infrastructure.postgres.conversations import _scope_state
     from app.services import guest_links
 
     token = _token(_published(client))
@@ -208,11 +209,12 @@ def test_guest_routing_precedes_the_charge_and_a_full_quota_never_routes(client,
     guest_id = guest["guest"]["id"]
     observed = []
 
-    async def route(message, room, session, workspace, candidates, **kwargs):
+    async def route(selection, message, room, candidates, **kwargs):
+        session = _scope_state.get().store.db
         observed.append(session.get(ThreadGuest, guest_id).post_window_count)
         return []
 
-    monkeypatch.setattr(room_routing, "conversation_targets", route)
+    monkeypatch.setattr(RoomRecipientSelection, "conversation", route)
     monkeypatch.setattr(guest_links, "GUEST_POSTS_PER_HOUR", 1)
     first = _post(client, token, guest["session"], "Please review", key="first")
     retry = _post(client, token, guest["session"], "Please review", key="first")

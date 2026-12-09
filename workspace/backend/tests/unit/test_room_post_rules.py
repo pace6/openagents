@@ -24,7 +24,6 @@ class MemoryRoomFacts:
         self.revoked = False
         self.guest_is_agent = False
         self.guest_is_person = False
-        self.people_only = False
         self.reviewers = None
         self.conversation_result = None
         self.conversation_candidates = None
@@ -64,8 +63,11 @@ class MemoryRoomFacts:
     def service_target(self, message, room, email):
         return "writer"
 
-    def allowed_agents(self, message, room, email, agents):
-        return [agent.agent_name for agent in agents if agent.agent_name not in self.blocked], self.blocked
+    def request_modes(self, room, email):
+        return {agent.agent_name: "no" if agent.agent_name in self.blocked else "yes" for agent in self.members}
+
+    def hidden_agents(self, email):
+        return set(self.blocked)
 
     def blocked_notice(self, room, agent):
         return RoomNotice(agent, "agent_access_required")
@@ -85,29 +87,29 @@ class MemoryRoomFacts:
     def completion_enabled(self):
         return self.has_completion
 
-    def legacy_router_enabled(self):
+    def legacy_enabled(self):
         return True
 
-    def addresses_people(self, message):
-        return self.people_only
+    def human_request_has_assignee(self, room):
+        return True
 
-    async def director_targets(self, message, room, candidates, identity):
+    async def non_director(self, message, room, candidates, *, projected):
         self.trace.append(("director", room.title))
         return []
 
-    async def conversation_targets(self, message, room, candidates, identity, notices, *, blocked_agents,
-                                   mention_rule):
+    async def conversation(self, message, room, candidates, *, defer, guest, projected, blocked,
+                           on_blocked, mention_rule):
         self.trace.append(("conversation", room.status, room.title))
         self.conversation_candidates = candidates
-        self.conversation_deferred = identity.defer_routing
+        self.conversation_deferred = defer
         if self.blocked:
             return []
-        if identity.defer_routing and self.conversation_result == []:
+        if defer and self.conversation_result == []:
             message.metadata["routing_deferred"] = {"candidates": candidates}
         return self.conversation_result
 
-    async def legacy_targets(self, message, room, identity, *, workflow):
-        self.trace.append(("legacy", workflow))
+    async def route(self, room, message, *, workflow_instruction, projected):
+        self.trace.append(("legacy", room.orchestration_mode == "workflow"))
         return ["reviewer"]
 
 
@@ -116,10 +118,17 @@ def facts():
     return MemoryRoomFacts()
 
 
-def prepare(facts, source="human:alice@example.test", content="Review OAuth", **metadata):
-    event = RoomPostMessage(**vars(message(source=source, target=RoomAddress("channel/room"), visibility="channel")))
-    event = replace(event, payload={"content": content}, metadata=metadata)
-    return asyncio.run(RoomPostRules(facts).prepare(event))
+def prepare(facts, source="human:alice@example.test", content="Review OAuth", *, selection=None,
+            message_type="chat", sender_email=None, mentioned_humans=None, **metadata):
+    destination = facts.channel.name if facts.channel else "room"
+    event = RoomPostMessage(**vars(message(source=source, target=RoomAddress(f"channel/{destination}"), visibility="channel")))
+    payload = {"content": content, "message_type": message_type}
+    if sender_email:
+        payload["sender_email"] = sender_email
+    if mentioned_humans is not None:
+        payload["mentioned_humans"] = mentioned_humans
+    event = replace(event, payload=payload, metadata=metadata)
+    return asyncio.run(RoomPostRules(facts, selection if selection is not None else facts).prepare(event))
 
 
 @pytest.mark.parametrize("target", ["core", "channel/", "human:", "openagents:"])
@@ -128,7 +137,7 @@ def test_bare_or_incomplete_message_target_is_refused_before_routing(facts, targ
     event = RoomPostMessage(**vars(message(target=address, visibility="direct")))
 
     with pytest.raises(ValueError) as refused:
-        asyncio.run(RoomPostRules(facts).prepare(event))
+        asyncio.run(RoomPostRules(facts, facts).prepare(event))
 
     assert str(refused.value) == "target must be a room (channel/…), a person (human:…) or a bot (openagents:…)"
     assert not facts.trace
@@ -138,7 +147,7 @@ def test_unaddressed_human_todo_gets_the_no_response_sentinel(facts):
     event = RoomPostMessage(**vars(message(target=RoomAddress("channel/room"),
                                            payload={"message_type": "todos"})))
 
-    plan = asyncio.run(RoomPostRules(facts).prepare(event))
+    plan = asyncio.run(RoomPostRules(facts, facts).prepare(event))
 
     assert plan.message.metadata["target_agents"] == ["__no_response__"]
 
@@ -189,17 +198,17 @@ def test_issue_room_staging_prepares_only_the_leading_agent(facts, room_posts, m
     room = replace(facts.channel, id=destination, name=destination, master_agent=alpha.agent_name,
                    response_mode="passive", participants=participants)
 
-    async def select_targets(message, room, candidates, identity, notices, *, blocked_agents, mention_rule):
+    async def select_targets(message, room, candidates, *, guest, blocked, mention_rule, **context):
         return human_mention_targets(
             message.payload["content"], candidates, {agent.agent_name for agent in room.participants},
-            response_mode=room.response_mode, guest=identity.guest, blocked_agents=blocked_agents,
+            response_mode=room.response_mode, guest=guest, blocked_agents=blocked,
             people_only=False, mention_rule=mention_rule,
         )
 
     monkeypatch.setattr(facts, "room", lambda message: room)
-    monkeypatch.setattr(facts, "conversation_targets", select_targets)
+    monkeypatch.setattr(facts, "conversation", select_targets)
     monkeypatch.setattr(context, "lock_room", lambda _: RoomWriteState("active", None, False), raising=False)
-    monkeypatch.setattr(posts, "preparation", RoomPostRules(facts))
+    monkeypatch.setattr(posts, "preparation", RoomPostRules(facts, facts))
     request = RoomPostMessage(**vars(message(
         target=RoomAddress(f"channel/{destination}"), visibility="channel", payload={"content": content},
     )))
@@ -252,14 +261,14 @@ def test_passive_issue_room_routes_only_the_active_workflow_step(facts, monkeypa
     facts.channel = replace(facts.channel, response_mode="passive", participants=agents)
     facts.workflow_agent = "agent-beta"
 
-    async def conversation(message, room, candidates, identity, notices, *, blocked_agents, mention_rule):
+    async def conversation(message, room, candidates, *, guest, blocked, mention_rule, **context):
         return human_mention_targets(
             message.payload["content"], candidates, {agent.agent_name for agent in room.participants},
-            response_mode=room.response_mode, guest=identity.guest, blocked_agents=blocked_agents, people_only=False,
+            response_mode=room.response_mode, guest=guest, blocked_agents=blocked, people_only=False,
             mention_rule=mention_rule,
         )
 
-    monkeypatch.setattr(facts, "conversation_targets", conversation)
+    monkeypatch.setattr(facts, "conversation", conversation)
     plan = prepare(facts, content=content)
 
     assert plan.message.metadata["target_agents"] == targets
@@ -378,8 +387,7 @@ def test_explicit_agent_handoff_joins_the_target_and_drops_the_sentinel(facts):
 
 
 def test_people_only_post_wakes_no_agent(facts):
-    facts.people_only = True
-    plan = prepare(facts)
+    plan = prepare(facts, content="@alice@example.test can you review?")
     assert plan.message.metadata["target_agents"] == ["__no_response__"]
     assert ("legacy", False) not in facts.trace
 

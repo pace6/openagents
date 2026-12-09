@@ -126,7 +126,7 @@ def test_a_routing_call_does_not_hold_up_the_event_loop(monkeypatch):
     import asyncio
     import time
 
-    from app.services import room_routing
+    from app.infrastructure.room_recipient_model import off_loop
     from app.services import router_health
 
     recorded = []
@@ -142,7 +142,7 @@ def test_a_routing_call_does_not_hold_up_the_event_loop(monkeypatch):
                 ticks += 1
 
         other = asyncio.create_task(other_requests())
-        answer = await room_routing.off_loop("message", lambda: time.sleep(0.3) or "next:pixa")
+        answer = await off_loop("message", lambda: time.sleep(0.3) or "next:pixa")
         other.cancel()
         return answer, ticks
 

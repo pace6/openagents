@@ -14,7 +14,7 @@ from sqlalchemy import select
 from app.models import EventRecord, FileRecord
 from tests.characterization_helpers import machine, saved, sign_in  # noqa: F401
 from tests.conftest import TestingSessionLocal
-from tests.test_room_mention_characterization import ann, no_push, thread  # noqa: F401
+from tests.room_recipient_helpers import ann, no_push, thread  # noqa: F401
 
 PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"0" * 100
 

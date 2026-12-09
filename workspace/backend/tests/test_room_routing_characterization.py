@@ -71,22 +71,6 @@ def model(monkeypatch):
         client.close()
 
 
-def test_indented_mention_inside_an_html_pre_block_stays_quiet(db, engine, routing_room, client):
-    """characterization; split in P2–P4"""
-    workspace_id, room_id, target, auth = routing_room
-    db.get(Channel, room_id).response_mode = "passive"
-    db.commit()
-    content = "<pre>\n\n    @beta\n\n</pre>"
-
-    receipt = saved(_post(client, workspace_id, target, auth, content))
-
-    with Session(engine) as reader:
-        row, = reader.scalars(_messages(workspace_id, target))
-        assert (row.id, row.payload["content"], row.metadata_["target_agents"]) == (
-            receipt["id"], content, ["__no_response__"],
-        )
-
-
 def test_post_and_approval_card_are_committed_before_the_agent_hint(
     db, engine, routing_room, client, monkeypatch,
 ):

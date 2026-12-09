@@ -169,6 +169,17 @@ def test_room_create_saves_its_initial_roster_and_group_access_in_one_commit(por
     assert rooms.events == [event] and work.commits == 1
 
 
+def test_room_create_uses_the_explicit_director_instead_of_the_creator(ports):
+    operation, _, rooms, _ = ports
+
+    operation.create_room(change(RoomLifecycleKind.CREATE, {
+        "name": "handed", "title": "handed", "sender_email": "ned@acme.test",
+        "director_email": "mia@acme.test", "participants": ["agent-alpha"], "visibility": "public",
+    }, source="human:ned"))
+
+    assert rooms.rooms["handed"].director_email == "mia@acme.test"
+
+
 @pytest.mark.parametrize(("payload", "expected"), [
     ({"name": "assistant-note-v1-7c3a8f91-example"}, "reserved_channel_forbidden"),
     ({"participants": ["yumi"]}, "personal assistant"),

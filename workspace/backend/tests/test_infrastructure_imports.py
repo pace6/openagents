@@ -104,10 +104,6 @@ TEMPORARY_IMPORTS = {
         "Agent runtimes (P23–P25): commit contact before dispatching a tool with free context.",
     ("app.infrastructure.bot_post_runtime", "app.services.cloud_agent", "_post_response"):
         "Agent runtimes (P23–P25): deliver free posts and context replies through the hosted runtime.",
-    ("app.infrastructure.postgres.room_messages", "app.services", "room_routing"):
-        "Room recipient selection (P21): get deterministic and model-based targets from the legacy routing service.",
-    ("app.infrastructure.postgres.room_messages", "app.services.room_notices", "stage_system_notice"):
-        "Router provider and notices (P28): append quiet notices in the room post's transaction.",
     ("app.infrastructure.postgres.deferred_routing", "app.services", "room_routing"):
         "Room recipient selection (P21): ask the legacy recipient model before applying a deferred choice.",
     ("app.infrastructure.postgres.room_completion", "app.services", "room_completion"):
@@ -443,7 +439,7 @@ def test_direct_scan_checks_a_service_callback_with_a_local_boundary_import(tmp_
     file.write_text(source, encoding="utf-8")
     probe = ModuleType("app.services.probe")
     exec(compile(source, str(file), "exec"), vars(probe))
-    adapter = PostgresRoomPosting(probe.injected_callback, object(), object())
+    adapter = PostgresRoomPosting(probe.injected_callback, object(), object(), object())
     assert adapter.follow_ups is probe.injected_callback
     # This service module is a composition callback, so no adapter imports it.
     with pytest.raises(AssertionError, match=r"Unlisted edges:.*app.services.probe.*app.boundary"):
@@ -843,8 +839,8 @@ def test_startup_audits_detect_a_boundary_callback_given_to_the_composed_adapter
 
     construct = read_composition.PostgresRoomPosting
 
-    def construct_with_boundary_callback(_follow_ups, approvals, notifications):
-        return construct(partial(route_room_completion), approvals, notifications)
+    def construct_with_boundary_callback(_follow_ups, approvals, notifications, notices):
+        return construct(partial(route_room_completion), approvals, notifications, notices)
 
     try:
         with monkeypatch.context() as patch:

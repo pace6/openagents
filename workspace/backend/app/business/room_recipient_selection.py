@@ -1,11 +1,13 @@
 """Choose initial recipients from current room facts and an optional model decision."""
 
 import logging
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from typing import Protocol, Sequence
+from typing import Protocol
 
+from app.business.agent_names import sanitize_inline
 from app.business.conversations import Message
 from app.business.direct_messages import NO_RESPONSE
 from app.business.message_identity import human_sender_email
@@ -15,7 +17,6 @@ from app.business.room_routing import (
 )
 from app.business.room_routing_context import LATEST_MESSAGE_CHARS, bounded_text, routing_history
 from app.business.room_routing_prompts import _AGENT_ROUTER_PROMPT, _PROACTIVE_ROUTER_PROMPT, _ROUTER_PROMPT
-from app.naming import sanitize_inline
 
 
 logger = logging.getLogger("app.services.room_routing")
@@ -168,7 +169,7 @@ class RoomRecipientSelection:
 
     async def conversation(self, message: Message, room: RoutingRoom, known: list[str], *, defer: bool,
                            guest: bool, projected: RoutingPerson | None, blocked: tuple[str, ...],
-                           on_blocked, mention_rule: HumanMentionRule) -> list[str] | None:
+                           on_blocked: Callable[[str], None], mention_rule: HumanMentionRule) -> list[str] | None:
         if not has_response_mode(room):
             return None
         content = str((message.payload or {}).get("content") or "")
@@ -314,14 +315,12 @@ class RoomRecipientSelection:
             elif choice in (RoutingDisposition.STOP, RoutingDisposition.ASK):
                 message.metadata["routing_decision"] = choice.value
         elif message.source.startswith("human:"):
-            if choice is RoutingDisposition.UNAVAILABLE:
-                try:
-                    return fallback_targets(message, room, [], online)
-                except Exception:
-                    return []
-            fallback = fallback_targets(message, room, [], online)
-            if fallback:
-                logger.info("LLM router returned stop/invalid for human message ? routing to fallback %s instead", fallback)
+            try:
+                fallback = fallback_targets(message, room, [], online)
+            except Exception:
+                return []
+            if fallback and choice is not RoutingDisposition.UNAVAILABLE:
+                logger.info("LLM router returned stop/invalid for human message; routing to fallback %s", fallback)
             return fallback
         return []
 
@@ -336,13 +335,13 @@ def participant_line(name: str, member: RoutingMember | None, collaboration: Rou
     alias = sanitize_inline(member.display_name) if member and member.display_name else ""
     if alias and alias != name:
         line += f" (also known as: {alias})"
-    return line + (f" ? {desc}" if desc else "")
+    return line + (f" — {desc}" if desc else "")
 
 
 def collaboration_plan(instruction: str | None) -> str:
     if not instruction or not instruction.strip():
         return ""
-    return ("\nCOLLABORATION PLAN (authoritative ? follow this exactly when "
+    return ("\nCOLLABORATION PLAN (authoritative — follow this exactly when "
             "deciding who speaks next; it overrides the generic guidance "
             "below):\n"
             f"{instruction.strip()}\n")
