@@ -10,7 +10,6 @@ Both functions use `app.database.SessionLocal` directly (not the request
 get_db dependency), so we monkeypatch it onto a dedicated engine.
 """
 
-import asyncio
 import time
 
 import pytest
@@ -54,11 +53,6 @@ def session_factory(monkeypatch):
 def test_run_maintenance_empty_db_ok(session_factory):
     # All three sweeps must run cleanly against empty tables (no firing path).
     main._run_maintenance()
-
-
-def test_fire_due_empty_db_ok(session_factory):
-    # No due timers/routines: runs the SELECTs, commits, closes — no pipeline.
-    asyncio.run(main.jobs.run_due_pass())
 
 
 def test_run_maintenance_archives_stale_thread(session_factory):

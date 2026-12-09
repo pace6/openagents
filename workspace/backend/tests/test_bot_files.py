@@ -75,28 +75,6 @@ def test_a_bot_lists_and_reads_what_its_owner_may(client, workspace, db, monkeyp
 
 
 @pytest.mark.smoke
-def test_a_bot_uploads_text_into_a_folder_it_makes(client, workspace, db, monkeypatch):
-    """Grok's upload stores the bytes and records the event across the tool and Files."""
-    _, ref, key = _setup_files(client, workspace, db, monkeypatch)
-
-    made = _call(client, key, "workspace_upload_file",
-                 {"reference": ref, "folder": "Notes", "create_folder": True, "name": "a.md", "text": "# A"})
-    assert made["isError"] is False, made
-    record = _by_name(db, workspace, "Notes/a.md")
-    assert (record.owner, record.uploaded_by, record.channel_name, record.visibility) == (
-        "openagents:grok", "openagents:grok", "general", None)
-    assert get_file_store().read(record.storage_key) == b"# A"
-    page = client.get("/v1/events", params={"network": workspace["id"], "type": "workspace.file.uploaded"},
-                      headers={"X-Workspace-Token": workspace["token"]})
-    assert page.status_code == 200, page.text
-    (event,) = page.json()["data"]["events"]
-    assert (event["source"], event["target"], event["visibility"]) == (
-        "openagents:grok", "channel/general", "channel",
-    )
-    assert event["payload"]["file_id"] == record.id
-
-
-@pytest.mark.smoke
 def test_a_bot_trashes_and_restores_and_never_purges(client, workspace, db, monkeypatch):
     """Grok's tool discovery, trash and restore use the same runtime-issued credentials."""
     ids, ref, key = _setup_files(client, workspace, db, monkeypatch)

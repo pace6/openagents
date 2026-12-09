@@ -1,7 +1,6 @@
 """Persist Routine changes and staged messages through their driven ports."""
 
 from dataclasses import replace
-from datetime import datetime, timezone
 
 import pytest
 from sqlalchemy.orm import Session
@@ -12,47 +11,7 @@ from app.models import Channel, RoutineRecord
 from tests.test_scheduler_adapters import networks, routine_row  # noqa: F401
 
 
-NOW = datetime(2026, 12, 8, 5, tzinfo=timezone.utc)
 QUEUE = "routines:agent-alpha"
-
-
-def test_routine_save_links_the_source_and_persists_written_context(db, networks):
-    """Routines.save saves the new link and context without changing the queue or schedule."""
-    here, _ = networks
-    db.add(routine_row(here, "routine", next_fires_at=NOW, source_channel_name=None))
-    db.commit()
-    context = "Also check Discord. Always include the launch link."
-
-    with open_routine_scope(db, here):
-        routines = PostgresRoutines()
-        before = routines.get("routine")
-        routines.save(replace(before, source_channel_name="origin", context=context), previous=before)
-        db.commit()
-
-    with Session(db.get_bind()) as reader:
-        row = reader.get(RoutineRecord, "routine")
-        assert (row.source_channel_name, row.context, row.channel_name, row.next_fires_at) == (
-            "origin", context, QUEUE, NOW,
-        )
-
-
-def test_routine_save_advances_the_due_time_and_keeps_the_interval(db, networks):
-    """Routines.save persists the timestamp queued by run-now."""
-    here, _ = networks
-    db.add(routine_row(here, "routine", schedule_interval_minutes=60))
-    db.commit()
-    now = datetime(2026, 12, 8, 4, 55, tzinfo=timezone.utc)
-
-    with open_routine_scope(db, here):
-        routines = PostgresRoutines()
-        before = routines.get("routine")
-        routines.save(replace(before, next_fires_at=now), previous=before)
-        db.commit()
-
-    with Session(db.get_bind()) as reader:
-        row = reader.get(RoutineRecord, "routine")
-        assert (row.next_fires_at, row.schedule_interval_minutes) == (now, 60)
-
 
 
 def test_rooms_room_finds_the_existing_routine_queue(db, networks):

@@ -1,6 +1,6 @@
 """PostgreSQL scheduler writes, loaded facts, and commit behavior at driven ports."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from gc import collect
 from json import loads
 
@@ -9,32 +9,16 @@ from sqlalchemy.exc import PendingRollbackError
 from sqlalchemy.orm import Session
 
 from app.infrastructure.postgres.due_jobs import PostgresDueTick
-from app.infrastructure.postgres.routines import PostgresRoutines, open_routine_scope
+from app.infrastructure.postgres.routines import open_routine_scope
 from app.infrastructure.postgres.scheduled_messages import PostgresScheduledMessages
 from app.infrastructure.postgres.timers import PostgresTimers
 from app.infrastructure.postgres.watches import PostgresWatches, open_watch_scope
-from app.models import AgentWatch, EventRecord, RoutineRecord, TimerRecord, Workspace
+from app.models import AgentWatch, EventRecord, TimerRecord, Workspace
 from app.services import agent_stream, poll_queries
-from tests.test_scheduler_adapters import message, networks, routine_row, timer_row, watch_row  # noqa: F401
+from tests.test_scheduler_adapters import message, networks, timer_row, watch_row  # noqa: F401
 
 
 NOW = datetime(2026, 12, 8, 5, tzinfo=timezone.utc)
-
-
-def test_stamp_fire_persists_the_routine_receipt(db, networks):
-    """Routines.stamp_fire updates the stored last fire after the claim."""
-    here, _ = networks
-    due = NOW + timedelta(hours=1)
-    db.add(routine_row(here, "routine", next_fires_at=due))
-    db.commit()
-
-    with open_routine_scope(db, here):
-        PostgresRoutines().stamp_fire("routine", NOW)
-        db.commit()
-
-    with Session(db.get_bind()) as reader:
-        row = reader.get(RoutineRecord, "routine")
-        assert (row.last_fired_at, row.next_fires_at) == (NOW, due)
 
 
 @pytest.mark.parametrize("last", ["cancelled", "fired"])

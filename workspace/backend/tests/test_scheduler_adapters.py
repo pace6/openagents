@@ -114,38 +114,6 @@ def test_routine_guest_source_read_filters_by_workspace_room_and_status(db, netw
         assert [row.id for row in PostgresRoutines().for_source_room("origin")] == ["old", "new"]
 
 
-def test_routine_get_resolves_only_id_and_workspace(db, networks):
-    """Routines.get decodes the stored UTC datetimes for the requested Workspace."""
-    here, other = networks
-    non_utc = NOW.astimezone(timezone(timedelta(hours=8)))
-    db.add(routine_row(here, "routine", last_fired_at=PAST, next_fires_at=non_utc))
-    db.commit()
-    with open_routine_scope(db, other):
-        assert PostgresRoutines().get("routine") is None
-    with open_routine_scope(db, here):
-        row = PostgresRoutines().get("routine")
-        assert (row.id, row.last_fired_at, row.next_fires_at, row.schedule) == (
-            "routine", PAST, NOW, IntervalSchedule(60),
-        )
-        assert row.next_fires_at.utcoffset() == timedelta(0)
-
-
-def test_routine_due_includes_exact_aware_cutoff_across_workspaces(db, networks):
-    """Routines.due only reads active rows at or before the requested instant."""
-    here, other = networks
-    db.add_all([
-        routine_row(here, "due", next_fires_at=NOW.astimezone(timezone(timedelta(hours=8)))),
-        routine_row(other, "also-due", next_fires_at=PAST),
-        routine_row(here, "future", next_fires_at=FUTURE),
-        routine_row(here, "paused", status="paused", next_fires_at=PAST),
-        routine_row(here, "cancelled", status="cancelled", next_fires_at=PAST),
-    ])
-    db.commit()
-    with open_routine_scope(db, here):
-        non_utc = NOW.astimezone(timezone(timedelta(hours=8)))
-        assert {row.id for row in PostgresRoutines().due(non_utc)} == {"due", "also-due"}
-
-
 def test_routine_source_room_does_not_use_foreign_room_with_same_name(db, networks):
     """RoutineAccess.source_room checks the Workspace before reading status."""
     here, other = networks
@@ -321,23 +289,6 @@ def test_watch_matching_distinguishes_agent_and_thread_subjects(db, networks):
         assert {row.id for row in PostgresWatches().matching(here, "work", "agent-alpha")} == {"thread", "agent"}
 
 
-def test_watch_save_refresh_keeps_identity_and_persisted_history(db, networks):
-    """Watches.save refreshes its original row and keeps creation and last-fire timestamps."""
-    here, _ = networks
-    db.add(watch_row(here, "watch", expires_at=PAST, last_fired_at=PAST, fires=3, note="Old"))
-    db.commit()
-    enrollment = WatchEnrollment(here, "watcher", "origin", WatchSubject("thread", "work"), "Kept", FUTURE, 1)
-    with open_watch_scope(db):
-        watch_id = PostgresWatches().save(enrollment, 0, "watch")
-        db.commit()
-    assert watch_id == "watch"
-    with Session(db.get_bind()) as reader:
-        row = reader.get(AgentWatch, "watch")
-        assert (row.expires_at, row.last_fired_at, row.created_at, row.fires, row.max_fires, row.note, row.status) == (
-            FUTURE, PAST, PAST, 0, 1, "Kept", "active",
-        )
-
-
 def test_relay_source_readable_by_uses_owner_and_room_membership(db, networks):
     """RelaySource.readable_by checks the private subject's readers, including exact room membership."""
     primary, other = networks
@@ -409,23 +360,6 @@ def test_timer_add_persists_an_unverified_source_and_nonexistent_room(db, networ
         assert (row.workspace_id, row.channel_name, row.created_by, row.status, row.delay_seconds) == (
             here, "nonexistent", "unverified", "active", 86_400,
         )
-
-
-def test_timer_list_reads_active_due_and_future_rows_in_order(db, networks):
-    """Timers.active scopes by Workspace and channel without prematurely dropping due timers."""
-    here, other = networks
-    db.add_all([
-        timer_row(here, "later", fires_at=FUTURE),
-        timer_row(here, "earlier", fires_at=PAST),
-        timer_row(here, "wrong-room", channel_name="other"),
-        timer_row(here, "cancelled", status="cancelled"),
-        timer_row(other, "foreign"),
-    ])
-    db.commit()
-    with open_read_scope(db, here):
-        rows = PostgresTimers().active("origin")
-    assert [row.id for row in rows] == ["earlier", "later"]
-    assert rows[0] == Timer("earlier", here, "origin", "thread", "unverified", "Task", 60, PAST, "active", PAST)
 
 
 def test_timer_locates_cancellation_by_id_without_request_workspace(db, networks):

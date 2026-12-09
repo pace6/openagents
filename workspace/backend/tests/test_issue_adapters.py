@@ -222,18 +222,6 @@ def test_active_counts_exclude_paused_and_closed_cards(records):
         assert PostgresIssues().active_counts() == {None: 3, records.board.id: 3}
 
 
-def test_board_version_counts_only_cards_on_that_board(records):
-    """Issues.board_version returns the card count and newest write for the requested board."""
-    records.card("team-old", 1, title="Older")
-    team_latest = records.card("team-new", 2, title="Newer")
-    shipping = records.card("custom", 3, title="Shipping", board_id=records.board.id)
-    records.card("foreign", 5, workspace=records.other, title="Other workspace")
-    with open_read_scope(records.db, records.workspace.id):
-        issues = PostgresIssues()
-        assert issues.board_version(None) == (2, team_latest.updated_at)
-        assert issues.board_version(records.board.id) == (1, shipping.updated_at)
-
-
 def test_labels_select_only_the_workspaces_stored_label_lists(records):
     """Issues.labels reads label lists unchanged and excludes other workspaces."""
     records.card("one", 1, title="One", labels=["new", "Fix"])

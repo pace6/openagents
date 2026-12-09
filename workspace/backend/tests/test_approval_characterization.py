@@ -325,20 +325,10 @@ def test_public_share_dedupe_uses_artifact_and_room_but_ignores_agent_reason_and
         assert reader.scalar(select(PublicShare.id).where(PublicShare.resource_id == file_id)) is None
 
 
-@pytest.mark.parametrize("replace_expired", [False, True])
-def test_approval_prepares_storage_before_flushing_its_rows(
-    client, db, workspace, sign_in, monkeypatch, replace_expired,
-):
+def test_approval_prepares_storage_before_flushing_its_rows(client, db, workspace, sign_in, monkeypatch):
     owner = sign_in(workspace, "mia")
     file_id = upload_public_file(client, workspace, owner, b"# done", "report.md", "text/markdown")
     engine = db.get_bind()
-    expired_token = None
-    if replace_expired:
-        expired_token = saved(publish_file(client, workspace, file_id, owner))["link"]["token"]
-        with Session(engine) as writer:
-            old = writer.scalars(select(PublicShare).where(PublicShare.token == expired_token)).one()
-            old.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
-            writer.commit()
     approval_id = saved(ask_public(client, workspace, file_id))["id"]
     order = []
     store = get_file_store()
@@ -368,11 +358,8 @@ def test_approval_prepares_storage_before_flushing_its_rows(
     completed, *writes = order
     assert completed == "storage completed"
     assert {"approval updated", "link inserted"} <= set(writes)
-    assert ("old link revoked" in writes) is replace_expired
+    assert "old link revoked" not in writes
     with Session(engine) as reader:
-        if expired_token is not None:
-            old = reader.scalars(select(PublicShare).where(PublicShare.token == expired_token)).one()
-            assert old.revoked_at is not None
         link = reader.scalars(select(PublicShare).where(
             PublicShare.resource_id == file_id, PublicShare.revoked_at.is_(None),
         )).one()

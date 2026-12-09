@@ -4,12 +4,10 @@ Every Files characterization reaches the store and the event stream through
 these helpers, so a push that moves the store or the recorder changes one place.
 """
 
-import re
 import uuid
-from contextlib import contextmanager
 
 import pytest
-from sqlalchemy import event, select, text
+from sqlalchemy import select
 
 from app import storage
 from app.models import EventRecord, FileRecord, PublicShare
@@ -62,56 +60,6 @@ def outside_world(monkeypatch):
     monkeypatch.setattr(push, "send_to_devices",
                         lambda devices, alert, data, db=None: pushed.append((devices, alert, data)) or [])
     return pushed
-
-
-def observed(model, key):
-    """The row as another connection sees it: only what was committed."""
-    from app.database import SessionLocal
-
-    with SessionLocal() as other:
-        found = other.get(model, key)
-        if found is not None:
-            other.expunge(found)
-        return found
-
-
-def committed_file_events(ws):
-    """(type, payload) of every file, folder and trash event another connection sees, oldest first."""
-    from app.database import SessionLocal
-
-    with SessionLocal() as other:
-        rows = other.scalars(select(EventRecord).where(
-            EventRecord.network_id == ws["id"], EventRecord.type.in_(FILE_EVENTS),
-        ).order_by(EventRecord.timestamp, EventRecord.id)).all()
-        return [(r.type, r.payload) for r in rows]
-
-
-_WRITE = re.compile(r'^\s*(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+"?(\w+)"?', re.I)
-
-
-@contextmanager
-def at_each_write(tables, look):
-    """Call `look(table)` right after each statement that writes one of `tables`.
-
-    The statement has run in the request's transaction and nothing has committed
-    it yet, so whatever `look` reads through another connection (observed) is
-    what was committed before that write. Yields the list of `look`'s results.
-    """
-    from app.database import SessionLocal
-
-    engine = SessionLocal.kw["bind"]
-    seen = []
-
-    def hook(conn, cursor, statement, parameters, context, executemany):
-        written = _WRITE.match(statement)
-        if written and written.group(1).lower() in tables:
-            seen.append(look(written.group(1).lower()))
-
-    event.listen(engine, "after_cursor_execute", hook)
-    try:
-        yield seen
-    finally:
-        event.remove(engine, "after_cursor_execute", hook)
 
 
 @pytest.fixture
@@ -174,14 +122,3 @@ def public_link(db, ws, fid):
 def link_revoked(db, link_id):
     db.expire_all()
     return db.get(PublicShare, link_id).revoked_at is not None
-
-
-def refuse_writes(db, table, operation, when=None):
-    """Make the database refuse every `operation` (INSERT, UPDATE or DELETE) on `table`,
-    or only the rows `when` (an SQL condition on NEW or OLD) holds for."""
-    condition = f"WHEN {when}" if when else ""
-    db.execute(text(f"""
-        CREATE TRIGGER refused_{table}_{operation.lower()} BEFORE {operation} ON {table} {condition}
-        BEGIN SELECT RAISE(ABORT, 'test database refused the write'); END
-    """))
-    db.commit()

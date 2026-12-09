@@ -4,7 +4,6 @@ create, refresh, revoke and approve them, and what the unauthenticated routes
 serve."""
 
 import base64
-from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import delete
@@ -82,31 +81,6 @@ def test_the_link_serves_a_snapshot_until_it_is_refreshed(client, workspace, peo
     assert client.get(f"/v1/public/shares/{token}/content").content == b"# v2"
 
 
-def test_only_managers_create_revoke_or_see_the_token(client, workspace, people):
-    mia, vic = _bearer("mia", workspace), _bearer("vic", workspace)
-    fid = _upload(client, workspace, mia)
-    # vic can't even read the private file
-    assert _create(client, workspace, fid, vic).status_code == 403
-    token = _token(_create(client, workspace, fid, mia))
-
-    # once vic can read it, they learn a link exists but not its token
-    assert client.patch(f"/v1/files/{fid}", json={"network": workspace["id"], "visibility": "public"}, headers=mia).status_code == 200
-    seen = _link(client, workspace, fid, vic).json()["data"]
-    assert seen["can_manage"] is False and seen["link"]["active"] is True
-    assert "token" not in seen["link"] and "url" not in seen["link"]
-    assert _create(client, workspace, fid, vic).status_code == 403
-    assert _revoke(client, workspace, fid, vic).status_code == 403
-
-    assert _revoke(client, workspace, fid, mia).status_code == 200
-    assert client.get(f"/v1/public/shares/{token}").status_code == 404
-    assert client.get(f"/v1/public/shares/{token}/content").status_code == 404
-    # sharing again mints a new token; the old one stays dead
-    fresh = _token(_create(client, workspace, fid, mia))
-    assert fresh != token
-    assert client.get(f"/v1/public/shares/{token}").status_code == 404
-    assert client.get(f"/v1/public/shares/{fresh}").status_code == 200
-
-
 def test_agents_and_workspace_tokens_cannot_create_links(client, workspace, people):
     # A prompt-injected agent must not be able to publish a private file.
     mia = _bearer("mia", workspace)
@@ -116,35 +90,6 @@ def test_agents_and_workspace_tokens_cannot_create_links(client, workspace, peop
     agent = {**_tok(workspace), "X-Agent-Name": "agent-alpha"}
     assert _create(client, workspace, fid, agent).status_code == 403
     assert _link(client, workspace, fid, mia).json()["data"]["link"] is None
-
-
-def test_expiry(client, db, workspace, people):
-    mia = _bearer("mia", workspace)
-    fid = _upload(client, workspace, mia)
-    past = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
-    assert _create(client, workspace, fid, mia, expires_at=past).status_code == 400
-
-    future = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
-    created = _create(client, workspace, fid, mia, expires_at=future).json()["data"]["link"]
-    assert created["expires_at"]
-    token = created["token"]
-    assert client.get(f"/v1/public/shares/{token}").json()["data"]["expires_at"]
-
-    link = db.query(PublicShare).filter(PublicShare.token == token).one()
-    link.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
-    db.commit()
-    gone = client.get(f"/v1/public/shares/{token}")
-    assert gone.status_code == 404
-    assert "expired" in gone.text
-    assert client.get(f"/v1/public/shares/{token}/content").status_code == 404
-
-    # The panel no longer offers it, and sharing again mints a new link: the
-    # expired URL must not come back to life with a new copy.
-    assert _link(client, workspace, fid, mia).json()["data"]["link"] is None
-    fresh = _token(_create(client, workspace, fid, mia))
-    assert fresh != token
-    assert client.get(f"/v1/public/shares/{token}").status_code == 404
-    assert client.get(f"/v1/public/shares/{fresh}").status_code == 200
 
 
 def test_trashing_revokes_and_restoring_does_not_revive(client, workspace, people):

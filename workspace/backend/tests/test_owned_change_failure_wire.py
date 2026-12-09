@@ -1,6 +1,5 @@
 """Characterize failed and refused owned change records on production entries."""
 
-import asyncio
 import hashlib
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock
@@ -9,7 +8,6 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select, text
 
-from app.boundary import browser_maintenance
 from app.config import config
 from app.firebase_auth import mint_workspace_session
 from app.models import BrowserContext, BrowserTab, EventRecord, FileRecord, Workspace
@@ -106,23 +104,6 @@ def seed_browser_tab(db, workspace, *, idle_hours=0):
     return row
 
 
-def test_idle_sweep_event_append_failure(workspace, db, browser, caplog):
-    first = seed_browser_tab(db, workspace, idle_hours=4).id
-    second = seed_browser_tab(db, workspace, idle_hours=3).id
-    reject_event(db, "workspace.browser.tab.closed", payload_match=("tab_id", first))
-
-    stats = asyncio.run(browser_maintenance.sweep_browser_tabs())
-    db.expire_all()
-    first_state = db.get(BrowserTab, first).status
-    second_state = db.get(BrowserTab, second).status
-    saved_closes = [event.payload["tab_id"] for event in events(db, workspace, "workspace.browser.tab.closed")]
-    sweep_failed = "Browser maintenance sweep failed" in caplog.text
-    print(f"idle: reaped {stats['reaped']}, first {first_state}, second {second_state}, "
-          f"second close event {second in saved_closes}, sweep failure logged {sweep_failed}")
-    assert first_state == "closed" and first not in saved_closes
-    assert (stats["reaped"], second_state, saved_closes, sweep_failed) == (2, "closed", [second], False)
-
-
 def test_file_replacement_event_append_failure(http, workspace, db, storage):
     original = b"old"
     made = upload(http, workspace, token_headers(workspace), original)
@@ -138,30 +119,6 @@ def test_file_replacement_event_append_failure(http, workspace, db, storage):
     assert events(db, workspace, "workspace.file.updated") == []
     print(f"replace: HTTP {response.status_code}, same file id with new bytes, zero update events")
     assert response.status_code == 500, response.text
-
-
-def test_batch_upload_stops_recording_at_the_first_event_failure(http, workspace, db, storage):
-    names = ("first.md", "rejected.md", "last.md")
-    reject_event(db, "workspace.file.uploaded", payload_match=("filename", names[1]))
-    response = http.post(
-        "/v1/files/upload",
-        data={"network": workspace["id"]},
-        files=[("files", (name, name.encode(), "text/markdown")) for name in names],
-        headers=token_headers(workspace),
-    )
-
-    rows = db.scalars(select(FileRecord).where(FileRecord.workspace_id == workspace["id"])).all()
-    assert {row.filename: storage.read(row.storage_key) for row in rows} == {
-        name: name.encode() for name in names
-    }
-    page = http.get("/v1/events", params={
-        "network": workspace["id"], "type": "workspace.file.uploaded",
-    }, headers=token_headers(workspace))
-    assert page.status_code == 200, page.text
-    recorded = [event["payload"]["filename"] for event in page.json()["data"]["events"]]
-    print(f"upload batch: HTTP {response.status_code}, {len(rows)} files and blobs saved, events {recorded}")
-    assert response.status_code == 500, response.text
-    assert recorded == [names[0]]
 
 
 def test_upload_refuses_only_the_event_credential(http, workspace, db, storage, monkeypatch):

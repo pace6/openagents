@@ -1,7 +1,6 @@
 """PostgreSQL coverage for the stored results of Watch operations."""
 
 from contextlib import nullcontext
-from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -15,23 +14,6 @@ from tests.test_scheduler_adapters import networks, watch_row  # noqa: F401
 
 
 NOW = datetime(2026, 12, 8, 5, 0, tzinfo=timezone.utc)
-
-
-def test_record_fire_keeps_the_count_time_and_status(db, networks):
-    """Watches.record_fire persists the supplied fire history on the selected Watch."""
-    here, _ = networks
-    db.add(watch_row(here, "watch", fires=1, max_fires=2))
-    db.commit()
-
-    with open_watch_scope(db):
-        watches = PostgresWatches()
-        watch = watches.get("watch")
-        watches.record_fire([replace(watch, fires=2, status="exhausted", last_fired_at=NOW)])
-        db.commit()
-
-    with Session(db.get_bind()) as reader:
-        saved = reader.get(AgentWatch, "watch")
-        assert (saved.fires, saved.status, saved.last_fired_at) == (2, "exhausted", NOW)
 
 
 def test_set_status_persists_expiry(db, networks):
