@@ -4,12 +4,12 @@ from dataclasses import replace
 
 from sqlalchemy import select
 
-from app.business.bot_posts import BotPostingRoom
 from app.business.bot_tools import BotRoomName, BotToolActor, ConnectorBotMembership, RunBotMembership
 from app.infrastructure.postgres.access_resources import can_view_channel, resolve_message_sender
 from app.infrastructure.postgres.conversations import _message, _scope_state
+from app.infrastructure.postgres.rooms import room_value
 from app.models import Channel, ChannelMember, CloudAgentConfig, EventRecord, Node, WorkspaceMember
-from app.services.event_store import Channels, ChatKind, EventMatch, ExactTarget, Latest, Order, POSTED, Projection, ReceiptId, Since
+from app.services.event_store import Channels, ChatKind, EventMatch, ExactTarget, Latest, Order, POSTED, Projection, Since
 
 
 class PostgresBotToolIdentityFacts:
@@ -78,26 +78,14 @@ class PostgresBotPostingFacts:
             Channel.status == "active",
         )
 
-    @staticmethod
-    def _room(row):
-        return BotPostingRoom(row.name, row.title, row.id, row.owner_email, row.visibility)
-
     def joined_rooms(self, bot):
         db = _scope_state.get().store.db
         rows = db.scalars(self._rooms(bot).order_by(Channel.created_at, Channel.id))
-        return tuple(self._room(row) for row in rows)
-
-    def joined_room(self, bot, name):
-        row = _scope_state.get().store.db.scalars(self._rooms(bot).where(Channel.name == name)).one_or_none()
-        return self._room(row) if row is not None else None
+        return tuple(room_value(db, row) for row in rows)
 
     def members(self, room):
         return tuple(_scope_state.get().store.db.scalars(
             select(ChannelMember.agent_name).where(ChannelMember.channel_id == room.id)))
-
-    def message(self, bot, message_id):
-        row = _scope_state.get().store.get_events(ReceiptId(message_id)).get(message_id)
-        return _message(row) if row is not None else None
 
     def assistant_note_message(self, bot, message_id):
         from app.services import virtual_rooms

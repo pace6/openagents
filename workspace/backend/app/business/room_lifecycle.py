@@ -10,6 +10,7 @@ from app.business.room_names import PERSONAL_ONLY, is_assistant_room, normalize_
 from app.business.rooms import (
     Grants, RoomAccess, RoomDraft, RoomLifecycleEvent, Rooms, RoomTransferStatus, WorkspaceCollaborators,
 )
+from app.business.shared_facts import Access, Agents
 
 NO_AGENT = "__no_response__"
 ROUTINE_LOCKED = "routine_channel_locked: membership of routines:* is managed by the system"
@@ -29,10 +30,12 @@ def can_manage_room(email: str | None, owner_email: str | None, *, is_admin: boo
 
 
 class RoomLifecycle:
-    def __init__(self, work: UnitOfWork, rooms: Rooms, access: RoomAccess, grants: Grants,
-                 collaborators: WorkspaceCollaborators):
+    def __init__(self, work: UnitOfWork, rooms: Rooms, room_access: RoomAccess, grants: Grants,
+                 collaborators: WorkspaceCollaborators, agents: Agents, access: Access):
         self.work = work
         self.rooms = rooms
+        self.room_access = room_access
+        self.agents = agents
         self.access = access
         self.grants = grants
         self.collaborators = collaborators
@@ -57,7 +60,7 @@ class RoomLifecycle:
         if is_assistant_room(payload.get("name")):
             raise RoomLifecycleRejected("reserved_channel_forbidden")
         requested = set(payload.get("participants") or []) | {payload.get("master")}
-        if "yumi" in requested and self.rooms.builtin_assistant():
+        if "yumi" in requested and self.agents.builtin_assistant():
             raise RoomLifecycleRejected(PERSONAL_ONLY)
 
         creator = human_sender_email(payload, change.metadata) or (
@@ -144,18 +147,18 @@ class RoomLifecycle:
         room = self.rooms.room(name)
         if room is None:
             raise RoomLifecycleRejected("channel_not_found")
-        if (adding and agent == "yumi" and self.rooms.builtin_assistant()) or room.personal:
+        if (adding and agent == "yumi" and self.agents.builtin_assistant()) or room.personal:
             raise RoomLifecycleRejected(PERSONAL_ONLY)
         return room, agent
 
     def _can_change_member(self, change, room, name, token, bearer, *, adding):
-        actor = self.access.identify(change.source, token, bearer)
+        actor = self.room_access.identify(change.source, token, bearer)
         source = change.source or ""
         legacy = source.startswith("human:") or source in (
             f"openagents:{name}", f"openagents:{room.master_agent}" if room.master_agent else None,
         )
         if adding and not legacy and source.startswith("openagents:"):
-            agent = self.access.agent(source[len("openagents:"):])
+            agent = self.agents.agent(source[len("openagents:"):])
             legacy = bool(agent and agent.agent_type == "cloud:openagents")
         if actor.machine:
             return legacy
@@ -166,7 +169,7 @@ class RoomLifecycle:
             return True
         if not self.access.can_view_room(actor, room):
             return False
-        agent = self.access.agent(name)
+        agent = self.agents.agent(name)
         if not adding:
             return legacy if actor.is_agent else bool(agent and email and (agent.owner_email or "").lower() == email)
         if not room.members_can_add_agents:
@@ -212,7 +215,7 @@ class RoomLifecycle:
 
     def stage_transfer_room(self, room_id: str, previous_owner: str | None, new_owner: str,
                             audit: RoomLifecycleEvent | None) -> RoomTransferStatus:
-        if not self.access.workspace_member(new_owner):
+        if not self.room_access.workspace_member(new_owner):
             raise RoomLifecycleRejected("The new owner must be a member of this workspace")
         if previous_owner == new_owner:
             return RoomTransferStatus.UNCHANGED

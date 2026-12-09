@@ -18,6 +18,7 @@ from datetime import datetime, timedelta
 from functools import partial
 from typing import Protocol
 
+from app.business.access import Principal
 from app.business.conversations import Message, UnitOfWork
 from app.business.direct_messages import (
     COMPLETED_STATUS_KINDS, FAILED_STATUS_KINDS, dm_session_id, structured_status_kind,
@@ -25,6 +26,7 @@ from app.business.direct_messages import (
 from app.business.message_identity import human_sender_email
 from app.business.notifications import NotificationDraft, NotificationStaging
 from app.business.room_routing import has_all_mention
+from app.business.shared_facts import Access, Rooms
 
 MESSAGE_POSTED = "workspace.message.posted"
 SNIPPET_MAX = 240
@@ -87,11 +89,6 @@ class Audience:
 # ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
-class AudienceRoom:
-    title: str | None
-
-
-@dataclass(frozen=True)
 class UnreadDm:
     id: str
     created_at: datetime
@@ -118,11 +115,7 @@ class PostAudienceFacts(Protocol):
 
     def display_name(self, email: str) -> str | None: ...
 
-    def is_member(self, email: str) -> bool: ...
-
-    def can_view(self, email: str, room: str) -> bool: ...
-
-    def room(self, name: str) -> AudienceRoom | None: ...
+    def member(self, email: str) -> Principal | None: ...
 
     def joined_people(self, room: str) -> tuple[str, ...]: ...
 
@@ -134,8 +127,6 @@ class PostAudienceFacts(Protocol):
 
     def issue_room(self, room: str) -> IssueRoom | None:
         """The room, unless deleted, with the issues it works on."""
-
-    def can_view_issue_room(self, email: str, room: IssueRoom) -> bool: ...
 
     def workspace_ref(self) -> str:
         """The workspace's slug, or its id when it has none: the first part of an issue link."""
@@ -269,7 +260,8 @@ def notices_replace_the_room_push(message: Message) -> bool:
     return message.source.startswith("openagents:") and _is_chat(message)
 
 
-def decide(message: Message, facts: PostAudienceFacts, now: datetime, *, person_notices: bool = True) -> Audience:
+def decide(message: Message, facts: PostAudienceFacts, rooms: Rooms, access: Access,
+           now: datetime, *, person_notices: bool = True) -> Audience:
     """Who is told about `message`, and how.
 
     `person_notices` False: the entry runs for a person's post whose own post
@@ -282,10 +274,10 @@ def decide(message: Message, facts: PostAudienceFacts, now: datetime, *, person_
     notices: tuple[Notice, ...] = ()
     told: frozenset[str] = frozenset()
     if (agent and notices_replace_the_room_push(message)) or (not agent and person_notices):
-        notices, told = _tell_people(message, facts, now)
+        notices, told = _tell_people(message, facts, rooms, access, now)
     addressed = told if notices_replace_the_room_push(message) else frozenset()
 
-    handled, completions = _issue_completion(message, facts, addressed)
+    handled, completions = _issue_completion(message, facts, rooms, access, addressed)
     if handled:
         return Audience(notices + completions)
     if addressed:
@@ -293,14 +285,14 @@ def decide(message: Message, facts: PostAudienceFacts, now: datetime, *, person_
     return Audience(notices, _room_push(message, facts))
 
 
-def _tell_people(message: Message, facts: PostAudienceFacts, now: datetime) -> tuple[tuple[Notice, ...], frozenset[str]]:
+def _tell_people(message: Message, facts: PostAudienceFacts, rooms: Rooms, access: Access, now: datetime) -> tuple[tuple[Notice, ...], frozenset[str]]:
     if not _is_chat(message):
         return (), frozenset()
     target = message.target or ""
     if message.visibility == "direct" and target.startswith("human:"):
         return _tell_dm_recipient(message, facts, now)
     if target.startswith("channel/"):
-        return _tell_named_people(message, facts)
+        return _tell_named_people(message, facts, rooms, access)
     return (), frozenset()
 
 
@@ -310,7 +302,7 @@ def _tell_dm_recipient(message: Message, facts: PostAudienceFacts, now: datetime
     if not recipient:
         return (), frozenset()
     sender_email = _notice_sender_email(message)
-    if sender_email == recipient or source == target or not facts.is_member(recipient):
+    if sender_email == recipient or source == target or facts.member(recipient) is None:
         return (), frozenset()
     title = f"{_sender_name(message, sender_email, facts)} ส่งข้อความถึงคุณ"
     text = snippet(readable_mentions((message.payload or {}).get("content"), facts.display_name))
@@ -323,13 +315,13 @@ def _tell_dm_recipient(message: Message, facts: PostAudienceFacts, now: datetime
     return (draft,), frozenset({recipient})
 
 
-def _tell_named_people(message: Message, facts: PostAudienceFacts):
+def _tell_named_people(message: Message, facts: PostAudienceFacts, rooms: Rooms, access: Access):
     payload = message.payload or {}
     content = str(payload.get("content") or "")
     recipients = mentioned_emails(payload, facts.person_keys)
     sender_email = _notice_sender_email(message)
     room_name = message.target[len("channel/"):]
-    room = facts.room(room_name)
+    room = rooms.room(room_name)
     if room is not None and has_all_mention(content):
         recipients.update(_norm(email) for email in facts.joined_people(room_name))
         recipients.discard(None)
@@ -344,12 +336,20 @@ def _tell_named_people(message: Message, facts: PostAudienceFacts):
         NotificationDraft(source=message.source, title=title, message=text, channel_name=room_name,
                           reason="mention", push=True, recipient_email=email, kind="mention")
         for email in sorted(recipients)
-        if facts.is_member(email) and facts.can_view(email, room_name)
+        if _member_can_read(email, room_name, facts, rooms, access)
     )
     return drafts, frozenset(draft.recipient_email for draft in drafts)
 
 
-def _issue_completion(message: Message, facts: PostAudienceFacts,
+def _member_can_read(email: str, name: str, facts: PostAudienceFacts, rooms: Rooms, access: Access) -> bool:
+    viewer = facts.member(email)
+    if viewer is None:
+        return False
+    room = rooms.room(name)
+    return room is None or access.can_view_room(viewer, room)
+
+
+def _issue_completion(message: Message, facts: PostAudienceFacts, rooms: Rooms, access: Access,
                       addressed: frozenset[str]) -> tuple[bool, tuple[Notice, ...]]:
     """An agent's answer in an issue's room tells the person who asked for the work.
 
@@ -374,7 +374,11 @@ def _issue_completion(message: Message, facts: PostAudienceFacts,
     if room is None or not room.issues:
         return False, ()
     requester = str((record.metadata or {}).get("requester_email") or "").strip().lower()
-    if not requester or not facts.can_view_issue_room(requester, room):
+    if not requester:
+        return True, ()
+    viewer = facts.member(requester)
+    current = rooms.room(room.name)
+    if viewer is None or current is None or current.status in (None, "deleted") or not access.can_view_room(viewer, current):
         return True, ()
     name = record.source.split(":", 1)[1]
     notices = []
@@ -443,19 +447,22 @@ def _room_push(message: Message, facts: PostAudienceFacts) -> RoomPush | None:
 
 class PostAudience:
     def __init__(self, work: UnitOfWork, facts: PostAudienceFacts, staging: NotificationStaging,
-                 dm_notices: DmNotices, devices: RoomPushDelivery, clock: Callable[[], datetime]):
+                 dm_notices: DmNotices, devices: RoomPushDelivery, clock: Callable[[], datetime],
+                 rooms: Rooms, access: Access):
         self.work = work
         self.facts = facts
         self.staging = staging
         self.dm_notices = dm_notices
         self.devices = devices
         self.clock = clock
+        self.rooms = rooms
+        self.access = access
 
     def tell(self, message: Message, *, person_notices: bool = True) -> None:
         now = self.clock()
         self.work.open()
         try:
-            audience = decide(message, self.facts, now, person_notices=person_notices)
+            audience = decide(message, self.facts, self.rooms, self.access, now, person_notices=person_notices)
             for notice in audience.notices:
                 if isinstance(notice, DmRefresh):
                     self.dm_notices.refresh_dm(notice, now)

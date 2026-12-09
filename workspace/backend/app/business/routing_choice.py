@@ -4,10 +4,12 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Protocol
 
+from app.business.access import Principal
 from app.business.conversations import AppendedMessage, Message, UnitOfWork
 from app.business.room_completion import bounded
 from app.business.room_messages import RoomMessageStaging, RoomPostMessage, RoutingAssignment
-from app.business.sharing import RequestAgent, RequestRoom, RoomRequests
+from app.business.sharing import RoomRequests
+from app.business.shared_facts import Access, Agents, Messages, Room, Rooms
 
 
 NO_RESPONSE = "__no_response__"
@@ -38,18 +40,7 @@ class ChoiceRequest:
 
 
 class RoutingChoiceFacts(Protocol):
-    def original(self, message_id: str) -> Message | None:
-        """The message, locked until the operation ends."""
-
-    def room(self, name: str) -> RequestRoom | None:
-        """The active room of that name."""
-
-    def can_view(self, room: RequestRoom) -> bool:
-        """Whether the signed-in person can view the room."""
-
-    def agent(self, name: str) -> RequestAgent | None: ...
-
-    def in_room(self, room: RequestRoom, agent: str) -> bool: ...
+    def in_room(self, room: Room, agent: str) -> bool: ...
 
     def latest_human_message(self, target: str) -> Message | None: ...
 
@@ -62,10 +53,10 @@ class RoutingChoiceFacts(Protocol):
 
 
 class RoomActivity(Protocol):
-    def workflow(self, room: RequestRoom) -> object | None:
+    def workflow(self, room: Room) -> object | None:
         """The room's running workflow, if any."""
 
-    def stopped(self, room: RequestRoom) -> bool: ...
+    def stopped(self, room: Room) -> bool: ...
 
 
 class RoutingChoiceDelivery(Protocol):
@@ -75,7 +66,7 @@ class RoutingChoiceDelivery(Protocol):
 
 
 class RoutingChoicePort(Protocol):
-    async def resolve(self, request: ChoiceRequest) -> dict: ...
+    async def resolve(self, request: ChoiceRequest, viewer: Principal) -> dict: ...
 
 
 def _refuse(kind: str, reason: str):
@@ -113,26 +104,35 @@ def copy_payload(original: Message, choice: dict, root: Message | None) -> dict:
 
 class RoutingChoice:
     def __init__(self, work: UnitOfWork, facts: RoutingChoiceFacts, requests: RoomRequests,
-                 activity: RoomActivity, rooms: RoomMessageStaging, delivery: RoutingChoiceDelivery):
+                 activity: RoomActivity, posts: RoomMessageStaging, delivery: RoutingChoiceDelivery,
+                 rooms: Rooms, agents: Agents, messages: Messages, access: Access):
         self.work = work
         self.facts = facts
         self.requests = requests
         self.activity = activity
-        self.rooms = rooms
+        self.posts = posts
         self.delivery = delivery
+        self.rooms = rooms
+        self.agents = agents
+        self.messages = messages
+        self.access = access
 
-    async def resolve(self, request: ChoiceRequest) -> dict:
+    async def resolve(self, request: ChoiceRequest, viewer: Principal) -> dict:
         """Assign the chosen agent once, or dismiss the choice; only its sender may."""
         self.work.open()
         try:
-            return await self._resolve(request)
+            return await self._resolve(request, viewer)
         except Exception:
             self.work.rollback()
             raise
 
-    async def _resolve(self, request: ChoiceRequest) -> dict:
+    async def _resolve(self, request: ChoiceRequest, viewer: Principal) -> dict:
         facts = self.facts
-        original = facts.original(request.message_id)
+        original = self.messages.get(request.message_id)
+        if original is not None and original.type == "workspace.message.posted":
+            original = self.messages.get(request.message_id, lock=True)
+        else:
+            original = None
         choice = ((original.metadata or {}) if original else {}).get("routing_choice")
         if request.reclassify:
             choice = reclassified_choice(original, choice, request)
@@ -140,8 +140,8 @@ class RoutingChoice:
             _refuse(RefusalKind.NOT_FOUND, "Assignment request not found")
         if request.person != str(choice.get("requester_email", "")).lower():
             _refuse(RefusalKind.FORBIDDEN, SENDER_ONLY)
-        room = facts.room(original.target[len("channel/"):])
-        if not room or not facts.can_view(room):
+        room = self.rooms.room(original.target[len("channel/"):])
+        if room is None or room.status != "active" or not self.access.can_view_room(viewer, room):
             _refuse(RefusalKind.FORBIDDEN, "No access to this thread")
         if choice.get("status") != "pending":
             self.work.commit()
@@ -172,15 +172,15 @@ class RoutingChoice:
         facts.save_choice(original, updated)
         if not facts.may_post():
             _refuse(RefusalKind.FORBIDDEN, "rejected by guard")
-        posted = await self.rooms.stage_message(copy, RoutingAssignment((request.agent,)))
+        posted = await self.posts.stage_message(copy, RoutingAssignment((request.agent,)))
         self.work.write()
         self.work.commit()
         self.delivery.assigned(posted)
         return updated
 
-    def _check_agent(self, request: ChoiceRequest, choice: dict, room: RequestRoom) -> None:
+    def _check_agent(self, request: ChoiceRequest, choice: dict, room: Room) -> None:
         """The chosen agent must still be one the sender may ask in this room."""
-        agent = self.facts.agent(request.agent)
+        agent = self.agents.agent(request.agent)
         if (request.agent not in choice.get("candidates", []) or not agent or agent.status == "removed"
                 or (request.reclassify and agent.status != "online")
                 or not self.facts.in_room(room, request.agent)

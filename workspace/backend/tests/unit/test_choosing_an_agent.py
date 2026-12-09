@@ -1,35 +1,21 @@
 """Choosing an agent for a message whose sender was asked which agent should answer."""
 
 import asyncio
-from dataclasses import dataclass, replace
+from dataclasses import replace
 
 import pytest
 
+from app.business.access import Principal
 from app.business.conversations import AppendedMessage, Message
 from app.business.room_messages import RoomAddress, RoomPostMessage, RoutingAssignment
 from app.business.routing_choice import (
     ChoiceRequest, RefusalKind, RoutingChoice, RoutingChoiceRefused, SENDER_ONLY, UNAVAILABLE,
 )
+from tests.unit.shared_facts import MemoryAccess, MemoryAgents, MemoryMessages, MemoryRooms, agent_value, room_value
 
 SENDER, OTHER = "agent-owner@issue.test", "requester@issue.test"
 ROOM = "choice-authority"
 PENDING = {"status": "pending", "requester_email": SENDER, "candidates": ["agent-alpha", "agent-beta"]}
-
-
-@dataclass(frozen=True)
-class Room:
-    id: str
-    name: str
-    status: str = "active"
-    owner_email: str | None = SENDER
-    service_id: str | None = None
-
-
-@dataclass(frozen=True)
-class Agent:
-    agent_name: str
-    status: str = "online"
-    owner_email: str | None = SENDER
 
 
 class Memory:
@@ -40,8 +26,10 @@ class Memory:
             "post", "ws", "workspace.message.posted", f"human:{SENDER}", f"channel/{ROOM}", 1,
             {"content": "Review the report", "message_type": "chat"},
             {"routing_choice": dict(PENDING)} if metadata is None else metadata, "channel")}
-        self.rooms = {ROOM: Room("room-1", ROOM)}
-        self.agents = {"agent-alpha": Agent("agent-alpha"), "agent-beta": Agent("agent-beta")}
+        self.reads = MemoryMessages()
+        self.reads.messages = self.messages
+        self.rooms = MemoryRooms((room_value(ROOM, id="room-1", owner_email=SENDER),))
+        self.agents = MemoryAgents(agent_value(name, owner_email=SENDER) for name in ("agent-alpha", "agent-beta"))
         self.members = {("room-1", "agent-alpha"), ("room-1", "agent-beta")}
         self.access = {}
         self.posts, self.delivered, self.pending = [], [], []
@@ -65,19 +53,6 @@ class Memory:
         self.pending.append(effect)
 
     # RoutingChoiceFacts
-    def original(self, message_id):
-        return self.messages.get(message_id)
-
-    def room(self, name):
-        room = self.rooms.get(name)
-        return room if room and room.status == "active" else None
-
-    def can_view(self, room):
-        return True
-
-    def agent(self, name):
-        return self.agents.get(name)
-
     def in_room(self, room, agent):
         return (room.id, agent) in self.members
 
@@ -121,8 +96,12 @@ class Memory:
 
 
 def choose(memory, agent, *, person=SENDER, reclassify=False):
-    operation = RoutingChoice(memory, memory, memory, memory, memory, memory)
-    return asyncio.run(operation.resolve(ChoiceRequest("ws", person, "post", agent, reclassify)))
+    viewer = Principal("human", email=person)
+    access = MemoryAccess()
+    access.viewable_rooms.add((viewer, ROOM))
+    operation = RoutingChoice(memory, memory, memory, memory, memory, memory,
+                              memory.rooms, memory.agents, memory.reads, access)
+    return asyncio.run(operation.resolve(ChoiceRequest("ws", person, "post", agent, reclassify), viewer))
 
 
 def refused(memory, agent, **kwargs):
@@ -172,10 +151,10 @@ def test_a_choice_is_made_once(agent):
     pytest.param(lambda m: m.access.update({"agent-beta": "no"}), False, id="no-request-access"),
     pytest.param(lambda m: m.messages.update(post=replace(m.messages["post"], metadata={
         "routing_choice": {**PENDING, "candidates": ["agent-alpha"]}})), False, id="not-a-candidate"),
-    pytest.param(lambda m: m.agents.pop("agent-beta"), False, id="no-such-agent"),
-    pytest.param(lambda m: m.agents.update({"agent-beta": Agent("agent-beta", "removed")}), False, id="removed"),
+    pytest.param(lambda m: m.agents.agents.pop("agent-beta"), False, id="no-such-agent"),
+    pytest.param(lambda m: m.agents.agents.update({"agent-beta": agent_value("agent-beta", status="removed", owner_email=SENDER)}), False, id="removed"),
     pytest.param(lambda m: m.members.discard(("room-1", "agent-beta")), False, id="not-in-the-room"),
-    pytest.param(lambda m: m.agents.update({"agent-beta": Agent("agent-beta", "offline")}), True,
+    pytest.param(lambda m: m.agents.agents.update({"agent-beta": agent_value("agent-beta", status="offline", owner_email=SENDER)}), True,
                  id="offline-on-reclassify"),
 ])
 def test_an_agent_no_longer_available_to_the_sender_is_refused(change, reclassify):

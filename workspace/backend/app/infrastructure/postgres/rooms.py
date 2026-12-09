@@ -8,15 +8,37 @@ from app.business.rooms import RoomLifecycleKind
 from app.business.shared_facts import Room
 from app.infrastructure.postgres.conversations import _scope_state
 from app.infrastructure.postgres.network_events import _append_event
-from app.models import Channel, ChannelHumanMember, ChannelMember, SecurityGroup, Workspace, WorkspaceCollaborator, WorkspaceMember
+from app.models import Channel, ChannelHumanMember, ChannelMember, SecurityGroup, Workspace, WorkspaceCollaborator
 from app.infrastructure.postgres.access_resources import (
-    can_use_agent,
-    can_view_channel,
     is_workspace_member,
     resolve_principal,
 )
 from app.services.access_model import agent_name_from_source, create_grant
-from app.services.personal_assistant import is_personal_channel, is_yumi
+from app.services.personal_assistant import is_personal_channel
+
+
+def room_value(db, row) -> Room:
+    agents = tuple(member.agent_name for member in row.participants)
+    return Room(
+        name=row.name,
+        id=row.id,
+        title=row.title,
+        title_manually_set=row.title_manually_set,
+        status=row.status,
+        visibility=row.visibility,
+        personal=is_personal_channel(db, row),
+        owner_email=row.owner_email,
+        master_agent=row.master_agent,
+        director_email=row.director_email,
+        members_can_add_agents=row.members_can_add_agents,
+        service_id=row.service_id,
+        response_mode=row.response_mode,
+        orchestration_mode=row.orchestration_mode,
+        orchestration_instruction=row.orchestration_instruction,
+        agents=agents,
+        created_at=row.created_at,
+        last_event_at=row.last_event_at,
+    )
 
 
 class PostgresRooms:
@@ -27,33 +49,7 @@ class PostgresRooms:
             # Match posting's room lock, which permits a membership insert's FK check.
             query = query.with_for_update(key_share=True).execution_options(populate_existing=True)
         row = store.db.execute(query).scalar_one_or_none()
-        if row is None:
-            return None
-        agents = tuple(self.agent_names(row.id))
-        return Room(
-            name=row.name,
-            id=row.id,
-            title=row.title,
-            title_manually_set=row.title_manually_set,
-            status=row.status,
-            visibility=row.visibility,
-            personal=is_personal_channel(store.db, row, agent_names=agents),
-            owner_email=row.owner_email,
-            master_agent=row.master_agent,
-            director_email=row.director_email,
-            members_can_add_agents=row.members_can_add_agents,
-            service_id=row.service_id,
-            response_mode=row.response_mode,
-            orchestration_mode=row.orchestration_mode,
-            orchestration_instruction=row.orchestration_instruction,
-            agents=agents,
-            created_at=row.created_at,
-            last_event_at=row.last_event_at,
-        )
-
-    def builtin_assistant(self):
-        store = _scope_state.get().store
-        return is_yumi(store.db, store.workspace_id, "yumi")
+        return room_value(store.db, row) if row is not None else None
 
     def create(self, draft):
         store = _scope_state.get().store
@@ -154,15 +150,3 @@ class PostgresRoomAccess:
         store = _scope_state.get().store
         return resolve_principal(store.db, store.db.get(Workspace, store.workspace_id), token,
                                  f"Bearer {bearer}" if bearer else None, agent_name=agent_name_from_source(source))
-
-    def agent(self, name):
-        store = _scope_state.get().store
-        return store.db.get(WorkspaceMember, (store.workspace_id, name))
-
-    def can_view_room(self, actor, room):
-        store = _scope_state.get().store
-        return can_view_channel(store.db, store.workspace_id, actor, room)
-
-    def can_use_agent(self, actor, agent):
-        store = _scope_state.get().store
-        return can_use_agent(store.db, store.workspace_id, actor, agent)

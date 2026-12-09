@@ -22,11 +22,6 @@ from app.business.room_routing_prompts import _AGENT_ROUTER_PROMPT, _PROACTIVE_R
 logger = logging.getLogger("app.services.room_routing")
 
 
-class Participant(Protocol):
-    @property
-    def agent_name(self) -> str: ...
-
-
 class RoutingRoom(Protocol):
     @property
     def id(self) -> str: ...
@@ -35,7 +30,7 @@ class RoutingRoom(Protocol):
     def name(self) -> str: ...
 
     @property
-    def participants(self) -> Sequence[Participant]: ...
+    def agents(self) -> Sequence[str]: ...
 
     @property
     def master_agent(self) -> str | None: ...
@@ -140,7 +135,7 @@ class RoomRecipientSelection:
         self.model = model
 
     def online(self, room: RoutingRoom) -> set[str]:
-        names = [person.agent_name for person in room.participants]
+        names = list(room.agents)
         if not names:
             return set()
         try:
@@ -182,7 +177,7 @@ class RoomRecipientSelection:
         if not (message.source or "").startswith("human:"):
             return None
 
-        names = [person.agent_name for person in room.participants if person.agent_name != NO_RESPONSE]
+        names = [name for name in room.agents if name != NO_RESPONSE]
         targets = human_mention_targets(
             content, known, set(names), response_mode=room.response_mode, guest=guest, blocked_agents=blocked,
             people_only=addresses_people_only(message), mention_rule=mention_rule,
@@ -232,8 +227,7 @@ class RoomRecipientSelection:
             return []
         if addresses_people_only(message):
             return []
-        names = [person.agent_name for person in room.participants
-                 if person.agent_name != NO_RESPONSE and person.agent_name in known]
+        names = [name for name in room.agents if name != NO_RESPONSE and name in known]
         if not names or not self.facts.routing_enabled():
             return []
         targets = await self.route(
@@ -246,8 +240,7 @@ class RoomRecipientSelection:
                   allowed: list[str] | None, projected: RoutingPerson | None) -> tuple[RoutingQuestion, set[str]]:
         recent = self.facts.recent_turns(room, message)
         collaboration = self.facts.collaboration(room)
-        names = [p.agent_name for p in room.participants
-                 if p.agent_name != NO_RESPONSE and (allowed is None or p.agent_name in allowed)]
+        names = [name for name in room.agents if name != NO_RESPONSE and (allowed is None or name in allowed)]
         members = {member.agent_name: member for member in self.facts.members(names)}
         online = {name for name in names if name in members and self._online(members[name])}
         candidates = [name for name in names if not (online and not human_stop) or name in online]

@@ -10,7 +10,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.boundary import bot_post_tools, bot_rooms, bot_tool_dispatch, conversations
-from app.business.bot_posts import BotAnswerTarget, BotFreeContext, BotPostReceipt, BotPostingRoom
+from app.business.bot_posts import BotAnswerTarget, BotFreeContext, BotPostReceipt
 from app.business.bot_room_reads import ActivityItem
 from app.business.bot_tools import BotRoomName, BotToolActor
 from app.business.conversations import BotThread, DirectHistory, Message, Page, SnapshotHistory, ThreadHistory
@@ -22,6 +22,8 @@ from app.services import bot_issues, dots_agent, grokbot_agent, thread_collabora
 
 BOT = BotToolActor("bot-1", "workspace-1", "nok", "owner@bot-tools.test")
 SENDER = "human:mia@bot-tools.test"
+from tests.unit.shared_facts import room_value
+
 ROOM = BotRoomName("sales", "Sales")
 LUNCH = BotRoomName("lunch", "Lunch")
 
@@ -267,7 +269,7 @@ def test_dot_refuses_unavailable_free_context_and_does_not_fall_back_from_a_bad_
 def test_dot_room_list_pages_each_id_once(dot_tools, monkeypatch):
     call, _, posts = dot_tools
     room_names = [f"extra-room-{index:02}" for index in range(12)]
-    posts.rooms = tuple(BotPostingRoom(name, name + " " + "r" * 150, name, None, "public") for name in room_names)
+    posts.rooms = tuple(room_value(name, title=name + " " + "r" * 150) for name in room_names)
     monkeypatch.setattr(config, "BOT_READ_CHARS", 1600)
 
     first = call("workspace_list_rooms", {"bot": "dot"})
@@ -328,7 +330,7 @@ def test_grok_signed_reply_preserves_the_post_refusal(grok_tools):
 
 def test_grok_free_tools_list_rooms_and_report_an_empty_reply(grok_tools):
     call, grok, posts = grok_tools
-    posts.rooms = (BotPostingRoom("parity", "Parity", "room", None, "public"),)
+    posts.rooms = (room_value("parity", title="Parity", id="room"),)
     posts.contexts[grok, "parity", "", True] = BotFreeContext("channel/parity", "openagents:grok")
     refusal = "Nothing to post: text is empty."
     target = BotAnswerTarget("channel/parity", "openagents:grok", None, 0)

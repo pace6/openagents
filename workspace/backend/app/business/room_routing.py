@@ -70,7 +70,7 @@ def fallback_targets(event, channel, mentions: List[str], online_names: set = No
                 return []
         return [channel.master_agent]
     # No master — prefer an online participant, else the first participant.
-    participants = [p.agent_name for p in (channel.participants or [])]
+    participants = channel.agents
     if online_names:
         online_first = [p for p in participants if p in online_names]
         if online_first:

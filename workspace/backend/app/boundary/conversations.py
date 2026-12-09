@@ -15,7 +15,7 @@ from app.business.room_messages import (
     RecordedNotice, RoomAddress, RoomFollowUps, RoomMessagePort, RoomMessageStaging, RoomPostMessage, WorkspaceAddress,
 )
 from app.business.room_list import RoomListPort
-from app.business.room_post_rules import require_message_target
+from app.business.room_post_rules import PrivateRoomPostRefused, require_message_target
 from app.business.room_routing import HumanMentionRule
 
 
@@ -85,8 +85,11 @@ async def stage_produced_message(event, workspace, db, *, token=None, bearer=Non
         _, room_scope = _room_posts
         with room_scope(db, event.network, parent_owns_commit=True, schedule=schedule, token=token, bearer=bearer,
                         collect_notices=notices is not None):
-            posted = await rooms.stage_message(_room_post(event), pinned, stage_parent=stage_parent,
-                                               mention_rule=mention_rule)
+            try:
+                posted = await rooms.stage_message(_room_post(event), pinned, stage_parent=stage_parent,
+                                                   mention_rule=mention_rule)
+            except PrivateRoomPostRefused as exc:
+                raise EventRejected("workspace_mod", str(exc)) from exc
     if notices is not None:
         notices.extend(posted.notices)
     saved = posted.message
@@ -159,9 +162,12 @@ async def post_room_event(event, context, *, key=None, item=None, schedule, runt
                     token=extra.get("token"), bearer=extra.get("bearer_token"), runtime_sender=runtime_sender,
                     defer_routing=bool(extra.get("defer_routing")),
                     route_explicit_mentions=bool(extra.get("route_room_mentions"))):
-        if item:
-            return await operations.answer(item, message, key)
-        return await operations.post_message(message, key)
+        try:
+            if item:
+                return await operations.answer(item, message, key)
+            return await operations.post_message(message, key)
+        except PrivateRoomPostRefused as exc:
+            raise EventRejected("workspace_mod", str(exc)) from exc
 
 
 async def post_hosted_room_reply(event, context, *, item=None):

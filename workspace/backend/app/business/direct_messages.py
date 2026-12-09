@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 from typing import Protocol
 
 from app.business.conversations import AppendedMessage, ApprovedTarget, Message, UnitOfWork
+from app.business.shared_facts import Agents, Messages as MessageReads
 
 
 NO_RESPONSE = "__no_response__"
@@ -66,10 +67,8 @@ class DirectMessageReceipt:
 DirectPostResult = AppendedMessage | DirectMessageReceipt
 
 
-class DirectMessageStore(Protocol):
+class DirectMessageStore(MessageReads, Protocol):
     def append(self, message: Message) -> AppendedMessage: ...
-
-    def get(self, message_id: str) -> Message | None: ...
 
     def receipt(self, message: Message, key: str, *, claim: bool) -> tuple[Message, Message | None]: ...
 
@@ -78,8 +77,6 @@ class DirectMessageContext(Protocol):
     def hosted_sender(self, message: Message) -> bool: ...
 
     def session_revoked(self, message: Message) -> bool: ...
-
-    def guest_agent(self, source: str) -> bool: ...
 
     def guest_person(self, source: str) -> bool: ...
 
@@ -112,12 +109,13 @@ class DirectMessageStaging(Protocol):
 
 class DirectMessages:
     def __init__(self, work: UnitOfWork, messages: DirectMessageStore, context: DirectMessageContext,
-                 delivery: DirectDelivery, notifications: DirectNotifications):
+                 delivery: DirectDelivery, notifications: DirectNotifications, agents: Agents):
         self.work = work
         self.messages = messages
         self.context = context
         self.delivery = delivery
         self.notifications = notifications
+        self.agents = agents
 
     async def send_message(self, message: Message, key: str | None = None) -> DirectPostResult:
         return await self._post(message, key)
@@ -182,9 +180,11 @@ class DirectMessages:
         if agent and self.context.session_revoked(message):
             metadata["session_error"] = "session_revoked"
             return message
-        if agent and self.context.guest_agent(source):
-            metadata["target_agents"] = [NO_RESPONSE]
-            return message
+        if agent:
+            sender = self.agents.agent(source.removeprefix("openagents:"))
+            if sender is not None and sender.guest:
+                metadata["target_agents"] = [NO_RESPONSE]
+                return message
         if kind in ("thinking", "status", "todos", "approval", "artifact"):
             if person and not metadata.get("target_agents"):
                 metadata["target_agents"] = [NO_RESPONSE]
@@ -223,7 +223,7 @@ class DirectMessages:
         if not isinstance(reference, str):
             raise DirectMessageRejected("invalid_reply")
         original = self.messages.get(reference)
-        if (original is None or original.target.startswith("channel/")
+        if (original is None or original.type != "workspace.message.posted" or original.target.startswith("channel/")
                 or {original.source, original.target} != {message.source, message.target}):
             raise DirectMessageRejected("reply_message_unavailable")
         message.metadata["reply_to"] = reply_citation(original, dm_session_id(original.source, original.target))

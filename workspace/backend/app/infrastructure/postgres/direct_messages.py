@@ -12,10 +12,10 @@ from app.business.conversations import Message
 from app.business.notifications import NotificationStaging
 from app.business.sharing import HeldCardCredentialRefused
 from app.infrastructure.postgres.conversations import _scope_state
-from app.models import User, Workspace, WorkspaceMember
+from app.models import User, Workspace
 from app.services.agent_sessions import validate_session
 from app.services.dm_loop_guard import should_quiet
-from app.services.guest_identity import is_guest_agent, is_guest_source
+from app.services.guest_identity import is_guest_source
 from app.services.message_identity import human_sender_email
 from app.infrastructure.postgres.held_work import gate_direct_requests
 
@@ -44,10 +44,6 @@ class PostgresDirectMessageContext:
             store.db, store.workspace_id, message.source.removeprefix("openagents:"),
             (message.metadata or {}).get("session_id"),
         ) == "session_revoked"
-
-    def guest_agent(self, source):
-        store = _scope_state.get().store
-        return is_guest_agent(store.db.get(WorkspaceMember, (store.workspace_id, source.removeprefix("openagents:"))))
 
     def guest_person(self, source):
         return is_guest_source(source)

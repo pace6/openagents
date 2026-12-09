@@ -26,6 +26,8 @@ async def prepare_room_post(event, context):
     from app.business.room_messages import RoomAddress, RoomFollowUps, RoomPostMessage
     from app.business.room_post_rules import RoomPostRules
     from app.infrastructure.postgres.room_messages import PostgresRoomPosting, open_room_post_scope
+    from app.infrastructure.postgres.rooms import PostgresRooms
+    from app.infrastructure.postgres.shared_facts import PostgresAccess, PostgresAgents
 
     extra = context.extra
     workspace = extra["workspace"]
@@ -35,7 +37,7 @@ async def prepare_room_post(event, context):
                               bearer=extra.get("bearer_token"), defer_routing=bool(extra.get("defer_routing"))):
         posting = PostgresRoomPosting(MagicMock(spec=RoomFollowUps), object(), object(), object(), object())
         selection = recipient_selection(extra["db"], workspace)
-        plan = await RoomPostRules(posting, selection).prepare(message)
+        plan = await RoomPostRules(posting, selection, PostgresRooms(), PostgresAgents(), PostgresAccess()).prepare(message)
     event.payload, event.metadata = plan.message.payload, plan.message.metadata
     return plan
 

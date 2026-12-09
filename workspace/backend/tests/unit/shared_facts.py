@@ -9,6 +9,21 @@ from app.business.shared_facts import Agent, Room
 from app.business.sharing import acts_as_agent
 
 
+def room_value(name: str, **fields) -> Room:
+    values = dict(name=name, id=name, title=None, title_manually_set=False, status="active",
+                  visibility="public", personal=False, owner_email=None, master_agent=None,
+                  director_email=None, members_can_add_agents=False, service_id=None,
+                  response_mode="proactive", orchestration_mode="free", orchestration_instruction=None,
+                  agents=(), created_at=None, last_event_at=None)
+    return Room(**(values | fields))
+
+
+def agent_value(name: str, **fields) -> Agent:
+    values = dict(agent_name=name, display_name=None, agent_type=None, status="online",
+                  owner_email=None, purpose=None, guest=False, builtin_assistant=False)
+    return Agent(**(values | fields))
+
+
 class MemoryRooms:
     def __init__(self, rooms: Iterable[Room] = ()):
         self.rooms = {room.name: room for room in rooms}

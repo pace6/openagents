@@ -5,10 +5,11 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.business.access import Principal
 from app.business.room_lifecycle import RoomLifecycle, RoomLifecycleRejected, can_manage_room
 from app.business.rooms import RoomLifecycleEvent, RoomLifecycleKind, RoomTransferStatus
 from app.business.shared_facts import Room
-from tests.unit.shared_facts import MemoryRooms
+from tests.unit.shared_facts import MemoryAccess, MemoryAgents, MemoryRooms, agent_value
 
 
 class MemoryWork:
@@ -35,10 +36,10 @@ class MemoryWork:
 
 
 class MemoryRoomWrites(MemoryRooms):
-    def __init__(self, work):
+    def __init__(self, work, agents):
         super().__init__()
         self.work = work
-        self.assistant = False
+        self.workspace_agents = agents
         self.agents = {}
         self.people = {}
         self.events = []
@@ -49,10 +50,7 @@ class MemoryRoomWrites(MemoryRooms):
             return None
         agents = tuple(self.agent_names(room.id))
         return replace(room, agents=agents,
-                       personal=bool(room.owner_email and set(agents) - {"__no_response__"} == {"yumi"} and self.assistant))
-
-    def builtin_assistant(self):
-        return self.assistant
+                       personal=bool(room.owner_email and set(agents) - {"__no_response__"} == {"yumi"} and self.workspace_agents.builtin_assistant()))
 
     def create(self, draft):
         room = replace(room_value(draft.name, owner=draft.owner_email, master=draft.master_agent,
@@ -102,15 +100,14 @@ class MemoryRoomWrites(MemoryRooms):
         return saved
 
 
-class MemoryRoomAccess:
+class MemoryRoomAccess(MemoryAccess):
     def __init__(self):
+        super().__init__()
         self.collaborators = []
         self.groups = set()
         self.grants = []
-        self.agents = {}
-        self.participant = SimpleNamespace(machine=True, email=None, is_agent=False, is_admin=False, owner_email=None)
-        self.permitted = True
-        self.usable = True
+        self.agents = MemoryAgents()
+        self.participant = Principal("machine")
         self.workspace_people = set()
 
     def workspace_member(self, email):
@@ -128,22 +125,13 @@ class MemoryRoomAccess:
     def identify(self, source, token, bearer):
         return self.participant
 
-    def agent(self, name):
-        return self.agents.get(name)
-
-    def can_view_room(self, actor, room):
-        return self.permitted
-
-    def can_use_agent(self, actor, agent):
-        return self.usable
-
 
 @pytest.fixture
 def ports():
     work = MemoryWork()
-    rooms = MemoryRoomWrites(work)
     access = MemoryRoomAccess()
-    return RoomLifecycle(work, rooms, access, access, access), work, rooms, access
+    rooms = MemoryRoomWrites(work, access.agents)
+    return RoomLifecycle(work, rooms, access, access, access, access.agents, access), work, rooms, access
 
 
 def change(kind, payload, *, source="human:owner", metadata=None):
@@ -199,7 +187,7 @@ def test_room_create_uses_the_explicit_director_instead_of_the_creator(ports):
 ])
 def test_room_create_does_not_save_a_refused_room(ports, payload, expected):
     operation, work, rooms, _ = ports
-    rooms.assistant = True
+    rooms.workspace_agents.agents["yumi"] = agent_value("yumi", builtin_assistant=True)
     rooms.rooms["private"] = room_value("private", visibility="private")
     rooms.people["private"] = {"owner@example.test"}
     with pytest.raises(RoomLifecycleRejected, match=expected):
@@ -275,7 +263,8 @@ def test_room_management_requires_the_owner_or_a_joined_admin(email, admin, join
 
 
 def actor(*, email=None, owner_email=None, admin=False, agent=False):
-    return SimpleNamespace(machine=False, email=email, owner_email=owner_email, is_admin=admin, is_agent=agent)
+    return Principal("agent" if agent else "human", email=email, owner_email=owner_email,
+                     role="admin" if admin else None)
 
 
 @pytest.mark.parametrize(("who", "visible", "roster", "can_add", "agent_access", "allowed"), [
@@ -293,9 +282,11 @@ def test_add_member_uses_room_management_visibility_and_agent_rights(
     rooms.rooms["room"] = room_value(allows_add=can_add)
     rooms.people["room"] = roster
     access.participant = who
-    access.permitted = visible
-    access.usable = agent_access
-    access.agents["helper"] = SimpleNamespace(owner_email="agent-owner@example.test")
+    if visible:
+        access.viewable_rooms.add((who, "room"))
+    if agent_access:
+        access.usable_agents.add((who, "helper"))
+    access.agents.agents["helper"] = agent_value("helper", owner_email="agent-owner@example.test")
     event = change(RoomLifecycleKind.ADD, {"channel": "room", "agent_name": "helper"}, source="openagents:helper")
     if allowed:
         operation.add_member(event, None, None)
@@ -315,7 +306,7 @@ def test_machine_room_join_applies_source_and_builtin_manager_rules(ports, sourc
     operation, work, rooms, access = ports
     rooms.rooms["room"] = room_value(master="master")
     if provider:
-        access.agents["unrelated"] = SimpleNamespace(agent_type=provider)
+        access.agents.agents["unrelated"] = agent_value("unrelated", agent_type=provider)
     event = change(RoomLifecycleKind.ADD, {"channel": "room", "agent_name": "joining"}, source=source)
     if allowed:
         operation.add_member(event, None, None)
@@ -332,10 +323,11 @@ def test_agent_owner_may_remove_their_agent_only_from_a_visible_room(ports, visi
     rooms.rooms["room"] = room_value(master="old")
     rooms.agents["room"] = ["old", "helper"]
     access.participant = actor(email="person@example.test")
-    access.agents["old"] = SimpleNamespace(
-        owner_email="person@example.test" if is_owner else "other@example.test",
+    access.agents.agents["old"] = agent_value(
+        "old", owner_email="person@example.test" if is_owner else "other@example.test",
     )
-    access.permitted = visible
+    if visible:
+        access.viewable_rooms.add((access.participant, "room"))
     event = change(RoomLifecycleKind.REMOVE, {"channel": "room", "agent_name": "old"})
     if allowed:
         operation.remove_member(event, None, None)

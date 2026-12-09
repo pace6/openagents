@@ -19,15 +19,10 @@ from openagents.core.onm_events import WorkspaceEventTypes
 
 
 @dataclass(frozen=True)
-class StoredParticipant:
-    agent_name: str
-
-
-@dataclass(frozen=True)
 class StoredRoutingRoom:
     id: str
     name: str
-    participants: tuple[StoredParticipant, ...]
+    agents: tuple[str, ...]
     master_agent: str | None
     response_mode: str | None
     orchestration_mode: str | None
@@ -35,7 +30,7 @@ class StoredRoutingRoom:
 
     @classmethod
     def from_channel(cls, channel):
-        return cls(channel.id, channel.name, tuple(StoredParticipant(p.agent_name) for p in (channel.participants or ())),
+        return cls(channel.id, channel.name, tuple(p.agent_name for p in (channel.participants or ())),
                    channel.master_agent, channel.response_mode, channel.orchestration_mode, channel.orchestration_instruction)
 
 

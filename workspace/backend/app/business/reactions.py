@@ -8,6 +8,7 @@ from typing import Protocol, TypedDict
 from app.business.access import Principal
 from app.business.bot_posts import NO_REPLY
 from app.business.conversations import Message, UnitOfWork
+from app.business.shared_facts import Access, Agents, Messages, Rooms
 
 
 REPLY_IF_HELPFUL = "If a reply helps (a correction, the missing piece, a question back)"
@@ -64,15 +65,7 @@ class LoadedReaction(Protocol):
     def remove(self) -> None: ...
 
 
-@dataclass(frozen=True)
-class LockedReactionMessage:
-    message: Message
-    source_after_commit: Callable[[], str]
-
-
 class ReactionRecords(Protocol):
-    def lock_message(self, message_id: str) -> LockedReactionMessage | None: ...
-
     def existing(self, key: ReactionKey) -> LoadedReaction | None: ...
 
     def add(self, key: ReactionKey) -> None: ...
@@ -80,10 +73,6 @@ class ReactionRecords(Protocol):
     def people(self, message_ids: Sequence[str]) -> Sequence[ReactedBy]:
         """Return reactions in creation order, then by person email."""
         ...
-
-
-class ReactionVisibility(Protocol):
-    def can_view_room(self, name: str) -> bool: ...
 
 
 class ReactionWorker(Protocol):
@@ -104,11 +93,13 @@ class ReactionRefused(ValueError):
 
 
 class Reactions:
-    def __init__(self, work: UnitOfWork, records: ReactionRecords, visibility: ReactionVisibility,
-                 worker: ReactionWorker):
+    def __init__(self, work: UnitOfWork, records: ReactionRecords, messages: Messages, rooms: Rooms,
+                 access: Access, worker: ReactionWorker):
         self.work = work
         self.records = records
-        self.visibility = visibility
+        self.messages = messages
+        self.rooms = rooms
+        self.access = access
         self.worker = worker
 
     def set_reaction(self, workspace_id, viewer, role, message_id, emoji, active):
@@ -116,12 +107,11 @@ class Reactions:
             raise ReactionRefused(403, "Sign in as a workspace member to react")
         self.work.open()
         try:
-            locked = self.records.lock_message(message_id)
-            if locked is None:
+            message = self.messages.get(message_id, lock=True)
+            if message is None:
                 raise ReactionRefused(404, "Message not found")
-            message = locked.message
             if (not is_reactable(workspace_id, message.network_id, message.type, message.source, message.payload)
-                    or not self._visible(message, viewer.email)):
+                    or not self._visible(message, viewer)):
                 raise ReactionRefused(404, "Message not found")
             key = ReactionKey(message_id, viewer.email, emoji)
             existing = self.records.existing(key)
@@ -136,14 +126,17 @@ class Reactions:
         except Exception:
             self.work.rollback()
             raise
-        if change is ReactionChange.ADD and wakes_reaction_author(locked.source_after_commit()):
-            self.worker.schedule(workspace_id, key)
+        if change is ReactionChange.ADD:
+            posted = self.messages.get(message_id)
+            if posted is not None and wakes_reaction_author(posted.source):
+                self.worker.schedule(workspace_id, key)
         return self.summaries((message_id,), viewer.email)[message_id]
 
-    def _visible(self, message: Message, email: str) -> bool:
+    def _visible(self, message: Message, viewer: Principal) -> bool:
         if message.target.startswith("channel/"):
-            return self.visibility.can_view_room(message.target.removeprefix("channel/"))
-        return f"human:{email}" in (message.source, message.target)
+            room = self.rooms.room(message.target.removeprefix("channel/"))
+            return room is not None and room.status not in (None, "deleted") and self.access.can_view_room(viewer, room)
+        return f"human:{viewer.email}" in (message.source, message.target)
 
     def summaries(self, message_ids, email):
         grouped: dict[tuple[str, str], ReactionSummary] = {}
@@ -159,19 +152,13 @@ class Reactions:
         return result
 
 
-@dataclass(frozen=True)
-class WakeAvailability:
-    active_configuration: bool
-    member_present: bool
-
-
 class ReactionWakeFacts(Protocol):
-    def message(self, workspace_id: str, message_id: str) -> Message | None: ...
+    def availability(self, workspace_id: str, agent: str) -> bool:
+        """Whether this server has an active configuration for the agent."""
+        ...
 
-    def availability(self, workspace_id: str, agent: str) -> WakeAvailability: ...
-
-    def can_use_agent(self, workspace_id: str, agent: str, person: str) -> bool:
-        """Check access against the membership loaded by availability."""
+    def sender(self, workspace_id: str, source: str) -> Principal | None:
+        """Resolve the message sender, including a person without a Workspace role."""
         ...
 
 
@@ -183,15 +170,18 @@ class ReactionWakeEffects(Protocol):
 
 class ReactionWake:
     def __init__(self, facts: ReactionWakeFacts, effects: ReactionWakeEffects, speaker_label: Callable[[str], str],
-                 make_id: Callable[[], str], now: Callable[[], int]):
+                 make_id: Callable[[], str], now: Callable[[], int], messages: Messages, agents: Agents, access: Access):
         self.facts = facts
+        self.messages = messages
+        self.agents = agents
+        self.access = access
         self.effects = effects
         self.speaker_label = speaker_label
         self.make_id = make_id
         self.now = now
 
     def wake(self, workspace_id: str, key: ReactionKey) -> None:
-        message = self.facts.message(workspace_id, key.message_id)
+        message = self.messages.get(key.message_id)
         if message is None or str(message.network_id) != str(workspace_id):
             return
         found = self.trigger_for(workspace_id, message, key)
@@ -204,11 +194,14 @@ class ReactionWake:
         if not wakes_reaction_author(source) or message.type != "workspace.message.posted":
             return None
         agent = source.removeprefix("openagents:")
-        availability = self.facts.availability(workspace_id, agent)
-        if not availability.active_configuration or not availability.member_present:
+        if not self.facts.availability(workspace_id, agent):
+            return None
+        member = self.agents.agent(agent)
+        if member is None:
             return None
         person = f"human:{key.email}"
-        if not self.facts.can_use_agent(workspace_id, agent, person):
+        viewer = self.facts.sender(workspace_id, person)
+        if viewer is None or not self.access.can_use_agent(viewer, member):
             return None
         who = self.speaker_label(person)
         said = " ".join(((message.payload or {}).get("content") or "").split())

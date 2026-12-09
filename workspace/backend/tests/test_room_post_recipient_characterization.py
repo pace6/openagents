@@ -8,20 +8,20 @@ import pytest
 from app.boundary import conversations, room_lifecycle
 from app.business.conversations import AppendedMessage
 from app.business.room_messages import RoomMessageReceipt
-from app.business.room_post_rules import RoomPostRules
 from app.models import WorkspaceMember
 from tests.test_agent_hub import api_key, auth, no_cloud_dispatch, person, session_secret  # noqa: F401
 from tests.characterization_helpers import sign_in  # noqa: F401
 from tests.test_sharing import _join, _request, no_push  # noqa: F401
+from tests.unit.test_room_post_rules import posting_rules
 from tests.unit.test_room_recipient_selection import RoutingSetup
 
 
 class MemoryRoomPosts:
-    def __init__(self):
+    def __init__(self, room_name):
         routing = RoutingSetup()
         routing.facts.members = tuple(routing.agents.values())
-        routing.facts.channel = replace(routing.facts.channel, participants=(routing.agents["agent-alpha"],))
-        self.rules = RoomPostRules(routing.facts, routing.selection)
+        routing.facts.channel = replace(routing.facts.channel, name=room_name, agents=("agent-alpha",))
+        self.rules = posting_rules(routing.facts, routing.selection)
         self.saved = []
 
     async def post_message(self, message, key):
@@ -36,13 +36,16 @@ class MemoryRoomPosts:
 
 
 class ExistingRoom:
-    def __init__(self, name):
+    def __init__(self, name, rooms):
         self.name = name
+        self.rooms = rooms
 
     def create_room(self, change):
         return replace(change, metadata={**change.metadata, "channel_name": self.name})
 
     def stage_create_room(self, change):
+        name = change.payload["name"]
+        self.rooms.rooms[name] = replace(self.rooms.rooms[self.name], name=name)
         return change
 
 
@@ -51,10 +54,10 @@ def room_posts(monkeypatch, workspace):
     def scope(*args, **kwargs):
         return nullcontext()
 
-    posts = MemoryRoomPosts()
+    posts = MemoryRoomPosts(workspace["channel"]["name"])
     monkeypatch.setattr(conversations, "_room_posts", (posts, scope))
     monkeypatch.setattr(conversations, "_staging", (posts, None, scope, None))
-    monkeypatch.setattr(room_lifecycle, "_rooms", ExistingRoom(workspace["channel"]["name"]))
+    monkeypatch.setattr(room_lifecycle, "_rooms", ExistingRoom(workspace["channel"]["name"], posts.rules.rooms))
     monkeypatch.setattr(room_lifecycle, "_open_scope", scope)
     return posts
 

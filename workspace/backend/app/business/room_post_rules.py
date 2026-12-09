@@ -3,10 +3,12 @@
 from dataclasses import dataclass, replace
 from typing import Protocol
 
+from app.business.access import Principal
 from app.business.conversations import Message
 from app.business.direct_messages import NO_RESPONSE, PRIVATE_METADATA
 from app.business.room_recipient_selection import RoomRecipientSelection, RoutingPerson
 from app.business.sharing import SharingMode
+from app.business.shared_facts import Access, Agents, Room, Rooms
 from app.business.room_messages import PreparedRoomPost, RoomAddress, RoomChanges, RoomNotice, RoomPostMessage
 from app.business.room_routing import (
     TASK_CHANNEL_PREFIX,
@@ -18,6 +20,10 @@ from app.business.room_routing import (
     fallback_targets,
     title_from_message,
 )
+
+
+class PrivateRoomPostRefused(ValueError):
+    """The posting person cannot read the room."""
 
 
 class InvalidMessageTarget(ValueError):
@@ -36,25 +42,6 @@ class RoomAgent:
     agent_name: str
     display_name: str | None
     agent_type: str | None
-
-
-@dataclass(frozen=True)
-class PostingRoom:
-    id: str
-    name: str
-    status: str | None
-    title: str | None
-    title_manually_set: bool
-    visibility: str | None
-    owner_email: str | None
-    director_email: str | None
-    master_agent: str | None
-    response_mode: str | None
-    orchestration_mode: str | None
-    orchestration_instruction: str | None
-    service_id: str | None
-    participants: tuple[RoomAgent, ...]
-    personal: bool
 
 
 @dataclass(frozen=True)
@@ -77,44 +64,42 @@ class RoomRoutingFacts(Protocol):
 
     def reply_requester(self, message: Message) -> str | None: ...
 
-    def guest_agent(self, source: str) -> bool: ...
-
     def guest_person(self, source: str) -> bool: ...
 
     def failure_report(self, message: Message) -> bool: ...
 
     def identity(self, message: Message) -> RoomPostingIdentity: ...
 
-    def room(self, message: Message) -> PostingRoom | None: ...
-
     def agents(self) -> tuple[RoomAgent, ...]: ...
 
-    def check_private_room(self, message: Message, room: PostingRoom, email: str | None) -> None: ...
+    def attach_reply(self, message: Message, room: Room | None) -> None: ...
 
-    def attach_reply(self, message: Message, room: PostingRoom | None) -> None: ...
-
-    def service_target(self, message: Message, room: PostingRoom, email: str | None) -> str: ...
+    def service_target(self, message: Message, room: Room, email: str | None) -> str: ...
 
     def hidden_agents(self, email: str | None) -> set[str]: ...
 
-    def request_modes(self, room: PostingRoom, email: str | None) -> dict[str, SharingMode]: ...
+    def request_modes(self, room: Room, email: str | None) -> dict[str, SharingMode]: ...
 
-    def blocked_notice(self, room: PostingRoom, agent: str) -> RoomNotice: ...
+    def blocked_notice(self, room: Room, agent: str) -> RoomNotice: ...
 
-    def workflow(self, room: PostingRoom) -> ActiveRoomWorkflow | None: ...
+    def workflow(self, room: Room) -> ActiveRoomWorkflow | None: ...
 
-    def stopped(self, room: PostingRoom) -> bool: ...
+    def stopped(self, room: Room) -> bool: ...
 
-    def review_handoff(self, message: Message, room: PostingRoom) -> list[str] | None: ...
+    def review_handoff(self, message: Message, room: Room) -> list[str] | None: ...
 
     def completion_enabled(self) -> bool: ...
 
 
 
 class RoomPostRules:
-    def __init__(self, facts: RoomRoutingFacts, selection: RoomRecipientSelection):
+    def __init__(self, facts: RoomRoutingFacts, selection: RoomRecipientSelection,
+                 rooms: Rooms, agents: Agents, access: Access):
         self.facts = facts
         self.selection = selection
+        self.rooms = rooms
+        self.agents = agents
+        self.access = access
 
     async def prepare(self, request: RoomPostMessage, *,
                       mention_rule: HumanMentionRule = HumanMentionRule.ANYWHERE) -> PreparedRoomPost:
@@ -138,9 +123,11 @@ class RoomPostRules:
         if agent and self.facts.session_revoked(message):
             metadata["session_error"] = "session_revoked"
             return PreparedRoomPost(message)
-        if agent and self.facts.guest_agent(source):
-            metadata["target_agents"] = [NO_RESPONSE]
-            return PreparedRoomPost(message)
+        if agent:
+            sender = self.agents.agent(source.removeprefix("openagents:"))
+            if sender is not None and sender.guest:
+                metadata["target_agents"] = [NO_RESPONSE]
+                return PreparedRoomPost(message)
         if kind in ("thinking", "status", "todos", "approval", "artifact"):
             if person and not metadata.get("target_agents"):
                 metadata["target_agents"] = [NO_RESPONSE]
@@ -153,12 +140,13 @@ class RoomPostRules:
         known = [member.agent_name for member in members]
         protected = {member.agent_name for member in members if member.agent_type == "cloud:openagents"}
         identity = self.facts.identity(message)
-        room = self.facts.room(message) if room_target else None
+        room = self.rooms.room(message.target.removeprefix("channel/")) if room_target else None
         if person:
             if identity.display_name:
                 payload["sender_display_name"] = identity.display_name
             if room and (room.personal or (room.visibility or "workspace") == "private") and not identity.guest:
-                self.facts.check_private_room(message, room, identity.email)
+                if not self.access.can_view_room(Principal("human", email=identity.email), room):
+                    raise PrivateRoomPostRefused("private_thread")
             self.facts.attach_reply(message, room)
 
         changes = RoomChanges(unarchive=bool(room and room.status == "archived" and person))
@@ -174,7 +162,7 @@ class RoomPostRules:
         if person and identity.scope_checks_mentions:
             if room:
                 modes = self.facts.request_modes(room, identity.email)
-                addressed = extract_mentions(content, list({member.agent_name for member in room.participants}))
+                addressed = extract_mentions(content, list(set(room.agents)))
                 denied = [name for name in addressed if modes.get(name) == "no"]
                 known = [name for name in known if modes.get(name) in ("yes", "approval")]
                 blocked_agents = tuple(denied)
@@ -253,7 +241,7 @@ class RoomPostRules:
         conversational = director_targets if director_targets is not None else await conversation(
             candidates, defer=identity.defer_routing, rule=mention_rule,
         )
-        participants = [p for p in room.participants if p.agent_name not in protected | {NO_RESPONSE}]
+        participants = [name for name in room.agents if name not in protected | {NO_RESPONSE}]
         complete = False
         if agent and self.facts.stopped(room):
             targets = []

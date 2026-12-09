@@ -400,13 +400,6 @@ class PostgresMessages:
         return {name: RoomUnread(**values) for name, values in activity.items()}
 
 
-class PostgresDirectMessageStore(PostgresMessages):
-    # Temporary until step 2: DM reply citations still use the posted-only, viewer-scoped lookup.
-    def get(self, message_id):
-        row = _scope_state.get().store.get_events(MessageIds((message_id,))).get(message_id)
-        return _message(row) if row is not None else None
-
-
 class PostgresInbox:
     def __init__(self, work: PostgresUnitOfWork):
         self.work = work

@@ -3,7 +3,7 @@
 from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from openagents.core.onm_events import Event
 from sqlalchemy import select
@@ -12,29 +12,27 @@ from app.access import verify_workspace_access
 from app.business.room_messages import RoomAddress, RoomPostMessage
 from app.infrastructure.postgres.conversations import _message, _scope_state
 from app.infrastructure.postgres.request_rights import room_request_access
-from app.models import Channel, ChannelMember, EventRecord, Workspace, WorkspaceMember
+from app.models import Channel, ChannelMember, Workspace, WorkspaceMember
 from app.services.event_store import (
-    POSTED, ChatKind, EventMatch, ExactTarget, Latest, Like, MessageIds, RowConsistency,
+    POSTED, ChatKind, EventMatch, ExactTarget, Latest, Like, RowConsistency,
 )
 
 
 @dataclass
 class ChoiceEntry:
     """Who is choosing, with the credentials they signed in with."""
-    person: object
     token: str | None
     bearer: str | None
     defer: Callable
-    locked: dict[str, EventRecord] = field(default_factory=dict)
 
 
 _entry: ContextVar[ChoiceEntry] = ContextVar("routing_choice_entry")
 
 
 @contextmanager
-def open_routing_choice_scope(open_room_scope, db, workspace_id, *, person, token, bearer, defer, schedule):
+def open_routing_choice_scope(open_room_scope, db, workspace_id, *, token, bearer, defer, schedule):
     """One request's choice. The copy is staged as the request's own room post would be."""
-    entry = _entry.set(ChoiceEntry(person, token, bearer, defer))
+    entry = _entry.set(ChoiceEntry(token, bearer, defer))
     try:
         with open_room_scope(db, workspace_id, schedule=schedule, parent_owns_commit=True,
                              token=token, bearer=bearer, collect_notices=True):
@@ -53,37 +51,18 @@ class PostgresRoutingChoiceFacts:
         store = _scope_state.get().store
         return store.db, store.workspace_id
 
-    def original(self, message_id):
-        store = _scope_state.get().store
-        record = store.get_events(MessageIds((message_id,)), RowConsistency.FOR_UPDATE).get(message_id)
-        if record is None:
-            return None
-        _entry.get().locked[message_id] = record
-        return _message(record)
-
-    def room(self, name):
-        db, workspace_id = self._db()
-        return db.execute(select(Channel).where(
-            Channel.workspace_id == workspace_id, Channel.name == name, Channel.status == "active",
-        )).scalar_one_or_none()
-
-    def can_view(self, room):
-        from app.services.access_model import can_view_channel
-
-        db, workspace_id = self._db()
-        return can_view_channel(db, str(workspace_id), _entry.get().person, room)
-
-    def agent(self, name):
-        db, workspace_id = self._db()
-        return db.get(WorkspaceMember, (str(workspace_id), name))
-
     def in_room(self, room, agent):
         db, _ = self._db()
         return db.get(ChannelMember, (room.id, agent)) is not None
 
     def room_request_access(self, workspace, room, agent, email):
         db, _ = self._db()
-        return room_request_access(db, workspace, room, agent, email)
+        # Temporary until 2b moves the guest rights that need the ORM roster and capabilities.
+        channel = db.get(Channel, room.id)
+        member = db.get(WorkspaceMember, (str(workspace), agent.agent_name))
+        if channel is None or member is None:
+            return "no"
+        return room_request_access(db, workspace, channel, member, email)
 
     def latest_human_message(self, target):
         store = _scope_state.get().store
@@ -101,7 +80,7 @@ class PostgresRoutingChoiceFacts:
                                        min_role="member")
 
     def save_choice(self, original, choice):
-        record = _entry.get().locked[original.id]
+        record = _scope_state.get().message_rows[original.id]
         record.metadata_ = {**(record.metadata_ or {}), "routing_choice": choice}
 
     def draft(self, source, target, visibility, payload, metadata):

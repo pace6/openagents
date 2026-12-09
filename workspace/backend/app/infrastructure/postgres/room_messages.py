@@ -16,9 +16,9 @@ from app.event_context import EventContext
 from app.business.conversations import AsyncEffect, Message
 from app.business.direct_messages import NO_RESPONSE, is_failure_report
 from app.business.network_events import agent_work_stopped
-from app.business.room_messages import RoomFollowUps, RoomNotice, RoomNoticeStore, RoomWriteState
+from app.business.room_messages import RoomFollowUps, RoomNotice, RoomNoticeStore
 from app.business.room_post_rules import (
-    ActiveRoomWorkflow, PostingRoom, RoomAgent, RoomPostingIdentity,
+    ActiveRoomWorkflow, RoomAgent, RoomPostingIdentity,
 )
 from app.config import config
 from app.infrastructure.postgres.conversations import _scope_state, open_read_scope
@@ -37,9 +37,9 @@ from app.infrastructure.postgres.access_resources import can_use_service, resolv
 from app.services.agent_sessions import validate_session
 from app.business.post_audience import PostAudiencePort
 from app.services.event_delivery import event_payload, publish_event_snapshot, publish_notices
-from app.services.guest_identity import is_guest_agent, is_guest_source
+from app.services.guest_identity import is_guest_source
 from app.services.message_identity import human_sender_email
-from app.infrastructure.postgres.access_resources import can_view_channel, hidden_agent_names
+from app.infrastructure.postgres.access_resources import hidden_agent_names
 from app.services.visibility import Viewer
 
 
@@ -73,13 +73,9 @@ def _database():
     return store.db, store.db.get(Workspace, store.workspace_id)
 
 
-def _room_row(name, *, lock=False):
+def _room_row(name):
     store = _scope_state.get().store
-    query = select(Channel).where(Channel.workspace_id == store.workspace_id, Channel.name == name)
-    if lock:
-        # Serialize room updates without blocking the FK check of a membership insert.
-        query = query.with_for_update(key_share=True).execution_options(populate_existing=True)
-    return store.db.scalar(query)
+    return store.db.scalar(select(Channel).where(Channel.workspace_id == store.workspace_id, Channel.name == name))
 
 
 def _members():
@@ -112,10 +108,6 @@ class PostgresRoomPosting:
         db, workspace = _database()
         return reply_requester(db, str(workspace.id), message.source, message.target, message.metadata)
 
-    def guest_agent(self, source):
-        db, workspace = _database()
-        return is_guest_agent(db.get(WorkspaceMember, (str(workspace.id), source.removeprefix("openagents:"))))
-
     def guest_person(self, source):
         return is_guest_source(source)
 
@@ -132,27 +124,8 @@ class PostgresRoomPosting:
         return RoomPostingIdentity(email, name, is_guest_source(message.source), bool(email or entry.bearer),
                                    entry.defer_routing, entry.route_explicit_mentions)
 
-    def room(self, message):
-        from app.services.personal_assistant import is_personal_channel
-
-        name = message.target.removeprefix("channel/")
-        channel = _room_row(name)
-        if channel is None:
-            return None
-        db, _ = _database()
-        participants = tuple(RoomAgent(row.agent_name, None, None) for row in channel.participants or ())
-        return PostingRoom(str(channel.id), name, channel.status, channel.title, channel.title_manually_set,
-            channel.visibility, channel.owner_email, channel.director_email, channel.master_agent,
-            channel.response_mode, channel.orchestration_mode, channel.orchestration_instruction,
-            channel.service_id, participants, is_personal_channel(db, channel))
-
     def agents(self):
         return tuple(RoomAgent(row.agent_name, row.display_name, row.agent_type) for row in _members())
-
-    def check_private_room(self, message, room, email):
-        db, workspace = _database()
-        if not can_view_channel(db, str(workspace.id), Viewer(False, email), _room_row(room.name)):
-            raise EventRejected("workspace_mod", "private_thread")
 
     def attach_reply(self, message, room):
         from app.services.message_replies import attach_reply
@@ -213,10 +186,6 @@ class PostgresRoomPosting:
 
     def completion_enabled(self):
         return config.COMPLETION_ROUTING_ENABLED
-
-    def lock_room(self, message):
-        room = _room_row(message.target.removeprefix("channel/"), lock=True)
-        return RoomWriteState(room.status, room.title, room.title_manually_set) if room else None
 
     def stage(self, message, changes):
         if not message.target.startswith("channel/"):

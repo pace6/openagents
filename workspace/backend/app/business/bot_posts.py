@@ -11,6 +11,7 @@ from app.business.bot_tools import (
 from app.business.conversations import Message, UnitOfWork
 from app.business.files import FileRejected, FilesPort, StoredFile
 from app.business.room_names import is_assistant_room
+from app.business.shared_facts import Messages, Room, Rooms
 
 
 NO_REPLY = "NO_REPLY"
@@ -18,13 +19,6 @@ NO_REPLY = "NO_REPLY"
 
 def is_no_reply(text: str | None) -> bool:
     return isinstance(text, str) and text.strip() == NO_REPLY
-
-
-@dataclass(frozen=True)
-class BotPostingRoom(BotRoomName):
-    id: str
-    owner_email: str | None
-    visibility: str | None
 
 
 @dataclass(frozen=True)
@@ -64,13 +58,9 @@ class BotPostRefused(ValueError):
 
 
 class BotPostingFacts(Protocol):
-    def joined_rooms(self, bot: BotToolActor) -> Sequence[BotPostingRoom]: ...
+    def joined_rooms(self, bot: BotToolActor) -> Sequence[Room]: ...
 
-    def joined_room(self, bot: BotToolActor, name: str) -> BotPostingRoom | None: ...
-
-    def members(self, room: BotPostingRoom) -> Sequence[str]: ...
-
-    def message(self, bot: BotToolActor, message_id: str) -> Message | None: ...
+    def members(self, room: Room) -> Sequence[str]: ...
 
     def assistant_note_message(self, bot: BotToolActor, message_id: str) -> Message | None:
         """Find the matching note message in a live assistant room in this workspace."""
@@ -94,7 +84,7 @@ class BotPostRuntime(Protocol):
 
 
 class BotPostPort(Protocol):
-    def list_rooms(self, bot: BotToolActor) -> Sequence[BotPostingRoom]: ...
+    def list_rooms(self, bot: BotToolActor) -> Sequence[Room]: ...
 
     def free_context(self, bot: BotToolActor, room: str, message: str, *, needs_room: bool) -> BotFreeContext | BotPostReceipt: ...
 
@@ -104,13 +94,13 @@ class BotPostPort(Protocol):
     async def reply(self, bot: BotToolActor, target: BotAnswerTarget, text: str, files: object) -> BotPostReceipt: ...
 
 
-def room_label(room: BotRoomName) -> str:
+def room_label(room: BotRoomName | Room) -> str:
     return f"#{room.title} ({room.name})" if room.title else f"#{room.name}"
 
 
-def _select(rooms: Sequence[BotPostingRoom], name: str) -> BotPostingRoom | BotPostReceipt:
+def _select(rooms: Sequence[Room], name: str) -> Room | BotPostReceipt:
     match choose_posting_room(rooms, name):
-        case BotPostingRoom() as room:
+        case Room() as room:
             return room
         case MissingRoomName():
             return BotPostReceipt("Name the room.", True)
@@ -132,15 +122,17 @@ def _posted(destination: str, attached: Sequence[StoredFile]) -> BotPostReceipt:
 
 class BotPosts:
     def __init__(self, work: UnitOfWork, facts: BotPostingFacts, contact: BotContact, runtime: BotPostRuntime,
-                 files: FilesPort, now: Callable[[], int]):
+                 files: FilesPort, now: Callable[[], int], rooms: Rooms, messages: Messages):
         self.work = work
         self.facts = facts
         self.contact = contact
         self.runtime = runtime
         self.files = files
         self.now = now
+        self.rooms = rooms
+        self.messages = messages
 
-    def list_rooms(self, bot: BotToolActor) -> Sequence[BotPostingRoom]:
+    def list_rooms(self, bot: BotToolActor) -> Sequence[Room]:
         return self._read(self.facts.joined_rooms, bot)
 
     def free_context(self, bot: BotToolActor, room: str, message: str, *, needs_room: bool) -> BotFreeContext | BotPostReceipt:
@@ -149,7 +141,7 @@ class BotPosts:
     def _free_context(self, bot, room, message, needs_room):
         asker = f"openagents:{bot.agent_name}"
         if message:
-            found = self.facts.message(bot, message)
+            found = self.messages.get(message)
             if found is None:
                 found = self.facts.assistant_note_message(bot, message)
             missing = BotPostReceipt("No message with that id in a room you are in.", True)
@@ -161,7 +153,7 @@ class BotPosts:
                 if owner is None:
                     return missing
                 asker = f"human:{owner}"
-            elif self.facts.joined_room(bot, name) is None:
+            elif self._joined_room(bot, name) is None:
                 return missing
             else:
                 asker = found.source or asker
@@ -184,6 +176,10 @@ class BotPosts:
             context = BotFreeContext("", asker)
         self.contact.touch(bot)
         return context
+
+    def _joined_room(self, bot: BotToolActor, name: str) -> Room | None:
+        room = self.rooms.room(name)
+        return room if room is not None and room.status == "active" and bot.agent_name in room.agents else None
 
     def _assistant_note_owner(self, bot: BotToolActor, name: str) -> str | None:
         """Return the owner of a live assistant note addressed to this bot."""
@@ -240,7 +236,7 @@ class BotPosts:
         channel = target.address.startswith("channel/")
         name = target.address.removeprefix("channel/")
         virtual = channel and is_assistant_room(name)
-        room = self.facts.joined_room(bot, name) if channel and not virtual else None
+        room = self._joined_room(bot, name) if channel and not virtual else None
         attached = []
         if files:
             if channel and not virtual and room is None:

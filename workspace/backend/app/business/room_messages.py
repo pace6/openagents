@@ -9,6 +9,7 @@ from app.business.conversations import AppendedMessage, ApprovedTarget, Message,
 from app.business.direct_messages import SESSION_REVOKED
 from app.business.room_approval import RoomApproval, RoomApprovalFacts, plan_approval, request_targets
 from app.business.room_routing import HumanMentionRule, title_from_message
+from app.business.shared_facts import Rooms
 from app.business.task_progress import TaskProgressState
 
 
@@ -63,13 +64,6 @@ class RoomChanges:
 
 
 @dataclass(frozen=True)
-class RoomWriteState:
-    status: str
-    title: str | None
-    title_manually_set: bool
-
-
-@dataclass(frozen=True)
 class PreparedRoomPost:
     message: Message
     changes: RoomChanges = RoomChanges()
@@ -114,8 +108,6 @@ class RoomPostContext(Protocol):
 
     def allow_stale_session(self, message: Message) -> bool: ...
 
-    def lock_room(self, message: Message) -> RoomWriteState | None: ...
-
     def stage(self, message: Message, changes: RoomChanges) -> None: ...
 
     def task_state(self, message: Message) -> TaskProgressState | None: ...
@@ -154,12 +146,13 @@ class RoomMessageStaging(Protocol):
 
 class RoomMessages:
     def __init__(self, work: UnitOfWork, messages: RoomMessageStore, preparation: RoomPostPreparation,
-                 context: RoomPostContext, effects: RoomPostEffects):
+                 context: RoomPostContext, effects: RoomPostEffects, rooms: Rooms):
         self.work = work
         self.messages = messages
         self.preparation = preparation
         self.context = context
         self.effects = effects
+        self.rooms = rooms
 
     async def post_message(self, message: RoomPostMessage, key: str | None = None) -> RoomPostResult:
         return await self._post(message, key)
@@ -230,7 +223,7 @@ class RoomMessages:
     def _stage_room(self, plan: PreparedRoomPost) -> None:
         message, changes = plan.message, plan.changes
         if plan.check_archive or plan.check_title:
-            current = self.context.lock_room(message)
+            current = self.rooms.room(message.target.removeprefix("channel/"), lock=True)
             changes = replace(changes, unarchive=bool(current and plan.check_archive and current.status == "archived"),
                               title=title_from_message(current, message.payload.get("content", ""))
                               if current and plan.check_title else None)

@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 
 from app.business.bot_posts import (
-    BotAnswerTarget, BotFreeContext, BotPostingRoom, BotPosts, BotPostReceipt, BotPostRefused,
+    BotAnswerTarget, BotFreeContext, BotPosts, BotPostReceipt, BotPostRefused,
 )
 from app.business.bot_room_reads import BotRoomReads
 from app.business.bot_tools import (
@@ -32,6 +32,8 @@ class MemoryBotIdentity:
 
     def node_for_token(self, workspace_id, token):
         return self.tokens.get((workspace_id, token))
+
+from tests.unit.shared_facts import MemoryMessages, MemoryRooms, room_value
 
 
 def test_run_access_refuses_a_bot_removed_since_its_reference_was_issued():
@@ -89,7 +91,7 @@ def test_only_adding_a_new_reaction_to_a_bot_answer_schedules_a_wake():
 
 
 BOT = BotToolActor("dot-config", "team", "dot", "owner@example.test")
-SALES = BotPostingRoom("sales", "Sales", "sales-id", None, "public")
+SALES = room_value("sales", title="Sales", id="sales-id", agents=(BOT.agent_name, "golf", "another"))
 
 
 def message(key, *, room="sales", source="human:mia@example.test", timestamp=123):
@@ -101,7 +103,7 @@ class MemoryBotPosting:
     def __init__(self, effects):
         self.effects = effects
         self.receipts = []
-        self.known_messages = {}
+        self.messages = MemoryMessages()
         self.note_messages = {}
         self.assistant_notes = {}
         self.used_keys = set()
@@ -110,14 +112,8 @@ class MemoryBotPosting:
     def joined_rooms(self, bot):
         return (SALES,) if bot == BOT else ()
 
-    def joined_room(self, bot, name):
-        return next((room for room in self.joined_rooms(bot) if room.name == name), None)
-
     def members(self, room):
         return (BOT.agent_name, "golf", "another") if room == SALES else ()
-
-    def message(self, bot, message_id):
-        return self.known_messages.get((bot.workspace_id, message_id))
 
     def assistant_note_message(self, bot, message_id):
         return self.note_messages.get((bot.workspace_id, message_id))
@@ -146,7 +142,8 @@ def posting():
     effects = []
     ports = MemoryBotPosting(effects)
     now = 90_000_000
-    return BotPosts(MemoryWork(effects), ports, ports, ports, ports, lambda: now), ports, effects, now
+    return BotPosts(MemoryWork(effects), ports, ports, ports, ports, lambda: now,
+                    MemoryRooms((SALES,)), ports.messages), ports, effects, now
 
 
 def test_free_context_refuses_an_unjoined_room_before_touching_contact(posting):
@@ -232,8 +229,8 @@ async def test_free_context_touches_contact_before_an_empty_reply_is_refused(pos
     assert posts.list_rooms(BOT) == (SALES,)
     assert effects == ["commit"]
     effects.clear()
-    ports.known_messages[BOT.workspace_id, "wake"] = wake = message("wake")
-    ports.known_messages[BOT.workspace_id, "private"] = message("private", room="not-joined")
+    ports.messages.messages["wake"] = wake = message("wake")
+    ports.messages.messages["private"] = message("private", room="not-joined")
     refused = posts.free_context(BOT, "", "private", needs_room=True)
     assert refused == BotPostReceipt("No message with that id in a room you are in.", True)
     assert effects == ["commit"]

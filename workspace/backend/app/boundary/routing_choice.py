@@ -16,5 +16,5 @@ def resolve_routing_choice(db, workspace_id, person, message_id, agent, *, recla
     """The signed-in `person` (a principal with an email) assigns `agent`, or dismisses the choice when None."""
     operation, open_scope, schedule = _choices
     request = ChoiceRequest(str(workspace_id), person.email.lower(), message_id, agent, reclassify)
-    with open_scope(db, workspace_id, person=person, token=token, bearer=bearer, defer=defer, schedule=schedule):
-        return asyncio.run(operation.resolve(request))
+    with open_scope(db, workspace_id, token=token, bearer=bearer, defer=defer, schedule=schedule):
+        return asyncio.run(operation.resolve(request, person))

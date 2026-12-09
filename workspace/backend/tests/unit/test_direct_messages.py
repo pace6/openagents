@@ -14,6 +14,7 @@ from app.business.direct_messages import (
     DirectMessages,
     reply_citation,
 )
+from tests.unit.shared_facts import MemoryAgents, MemoryMessages, agent_value
 
 
 class MemoryWork:
@@ -53,9 +54,11 @@ class MemoryWork:
         self.committed_effects.clear()
 
 
-class MemoryMessages:
+class MemoryDirectMessages(MemoryMessages):
     def __init__(self, work):
+        super().__init__()
         self.work = work
+        self.messages = work.saved
         self.receipt_reads = []
 
     def append(self, message):
@@ -65,9 +68,6 @@ class MemoryMessages:
 
     def append_notice(self, message):
         return self.append(message)
-
-    def get(self, message_id):
-        return self.work.saved.get(message_id)
 
     def receipt(self, message, key, *, claim):
         self.receipt_reads.append(claim)
@@ -87,7 +87,7 @@ class MemoryContext:
         self.quiet = False
         self.runtime_sender = None
         self.revoked = False
-        self.is_guest_agent = False
+        self.agents = MemoryAgents()
         self.is_guest_person = False
         self.name = ""
         self.approval_card = None
@@ -97,9 +97,6 @@ class MemoryContext:
 
     def session_revoked(self, message):
         return self.revoked
-
-    def guest_agent(self, source):
-        return self.is_guest_agent
 
     def guest_person(self, source):
         return self.is_guest_person
@@ -139,12 +136,12 @@ class MemoryEffects:
 @pytest.fixture
 def ports():
     work = MemoryWork()
-    return work, MemoryMessages(work), MemoryContext(), MemoryEffects(work)
+    return work, MemoryDirectMessages(work), MemoryContext(), MemoryEffects(work)
 
 
 def operations(ports):
     work, messages, context, effects = ports
-    return DirectMessages(work, messages, context, effects, effects)
+    return DirectMessages(work, messages, context, effects, effects, context.agents)
 
 
 def test_assistant_relay_stages_one_correlated_dm_for_its_parent(ports):
@@ -375,7 +372,9 @@ def test_client_controlled_private_metadata_is_stripped(ports):
 ])
 def test_dm_that_should_not_wake_peer(ports, source, kind, extra, guest_agent, guest_person, targets):
     _, _, context, _ = ports
-    context.is_guest_agent = guest_agent
+    if guest_agent:
+        name = source.removeprefix("openagents:")
+        context.agents.agents[name] = agent_value(name, guest=True)
     context.is_guest_person = guest_person
     request = message(source=source, target="openagents:peer", metadata=extra,
                       payload={"message_type": kind})

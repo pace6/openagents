@@ -10,7 +10,8 @@ from app.business.room_messages import (
     RoomMessages, RoomPostMessage, RoutingAssignment,
 )
 from app.business.task_progress import TaskProgressState
-from tests.unit.test_direct_messages import MemoryMessages, MemoryWork, message as direct_message
+from tests.unit.shared_facts import MemoryRooms
+from tests.unit.test_direct_messages import MemoryDirectMessages, MemoryWork, message as direct_message
 
 
 def message(*, target="channel/room", **changes):
@@ -70,9 +71,9 @@ class RoomPorts:
 @pytest.fixture
 def room_posts():
     work = MemoryWork()
-    messages = MemoryMessages(work)
+    messages = MemoryDirectMessages(work)
     ports = RoomPorts(work)
-    return RoomMessages(work, messages, ports, ports, ports), work, messages, ports
+    return RoomMessages(work, messages, ports, ports, ports, MemoryRooms()), work, messages, ports
 
 
 def test_room_post_prepares_before_the_claim_and_a_retry_reads_the_saved_row(room_posts):
@@ -169,7 +170,7 @@ def test_rejected_preparation_does_not_run_stage_parent():
 
     work = MemoryWork()
     ports = RefusedRoom(work)
-    posts = RoomMessages(work, MemoryMessages(work), ports, ports, ports)
+    posts = RoomMessages(work, MemoryDirectMessages(work), ports, ports, ports, MemoryRooms())
 
     with pytest.raises(RoomMessageRejected, match="private_thread"):
         asyncio.run(posts.stage_message(message(), stage_parent=lambda: pytest.fail("parent charged a rejected post")))

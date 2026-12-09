@@ -83,7 +83,7 @@ def test_agent_targets_distinguish_unspecified_and_explicitly_silent():
 
 
 def test_room_fallback_keeps_the_primary_agent_and_online_order_rules():
-    room = Record(master_agent="worker", participants=[Record(agent_name="worker"), Record(agent_name="reviewer")])
+    room = Record(master_agent="worker", agents=("worker", "reviewer"))
     person = Record(source="human:alice@example.test")
     worker = Record(source="openagents:worker")
     assert fallback_targets(person, room, ["reviewer"], {"worker"}) == ["reviewer"]

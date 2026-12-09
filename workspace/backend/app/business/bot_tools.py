@@ -4,11 +4,12 @@ import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import Protocol
+from typing import Protocol, TypeVar
 
 from app.business.conversations import UnitOfWork
 from app.business.direct_messages import NO_RESPONSE
 from app.business.room_routing import has_bots_only_mention
+from app.business.shared_facts import Room
 
 
 @dataclass(frozen=True)
@@ -145,8 +146,11 @@ class RoomNotJoined:
     wanted: str
 
 
-def choose_posting_room(rooms: Sequence[BotRoomName], wanted: str) -> (
-    BotRoomName | MissingRoomName | AmbiguousRoomTitle | RoomNotJoined
+SelectableRoom = TypeVar("SelectableRoom", bound=BotRoomName | Room)
+
+
+def choose_posting_room(rooms: Sequence[SelectableRoom], wanted: str) -> (
+    SelectableRoom | MissingRoomName | AmbiguousRoomTitle | RoomNotJoined
 ):
     """Give a room's exact name precedence over its case-insensitive title."""
     wanted = wanted.strip().removeprefix("channel/").lstrip("#").strip()

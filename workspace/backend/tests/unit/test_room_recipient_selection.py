@@ -64,7 +64,7 @@ class RoutingSetup:
         self.facts.members = tuple(self.agents.values())
         self.facts.channel = replace(
             self.facts.channel, name=self.room_name, response_mode=self.mode,
-            participants=tuple(self.agents[name] for name in self.participants),
+            agents=tuple(self.participants),
         )
         return prepare(self.facts, source=source, content=content, selection=self.selection,
                        sender_email=self.facts.person.email if source.startswith("human:") else None, **metadata)
@@ -331,7 +331,7 @@ def test_guest_selects_only_a_named_allowed_agent(routing, content, accepts_gues
 @pytest.mark.parametrize("mode, targets", [("proactive", ["agent-beta"]), ("passive", [])])
 def test_issue_room_reply_routes_by_conversation_mode(routing, mode, targets):
     room = replace(routing.facts.channel, name="issue-work-existing", response_mode=mode,
-                   participants=(routing.agents["agent-beta"],))
+                   agents=("agent-beta",))
     routing.reads.people_in_room = set()
     event = Mock(source="human:reviewer@issue.test", payload={"content": "Please ask @agent-beta+ops"}, metadata={})
 

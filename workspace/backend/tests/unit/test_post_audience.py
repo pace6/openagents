@@ -4,10 +4,12 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from app.business.access import Principal
 from app.business.conversations import Message
 from app.business.post_audience import (
-    AudienceRoom, DmRefresh, IssueRoom, LinkedIssue, PostAudience, PushSender, UnreadDm,
+    DmRefresh, IssueRoom, LinkedIssue, PostAudience, PushSender, UnreadDm,
 )
+from tests.unit.shared_facts import MemoryAccess, MemoryRooms, room_value
 
 ADAM, MIA, VIC, OWNER = "adam@acme.test", "mia@acme.test", "vic@acme.test", "owner@example.com"
 REQUESTER = "requester@acme.test"
@@ -44,7 +46,7 @@ class Memory:
 
     def __init__(self):
         self.people = {ADAM: "Adam", MIA: "Mia", VIC: "Vic", OWNER: "Owner", REQUESTER: "Requester"}
-        self.rooms = {name: AudienceRoom(f"Title {name}") for name in
+        self.rooms = {name: room_value(name, title=f"Title {name}") for name in
                       ("t1", "t2", "t3", "push-room", "all-ping", "snip", "bots-only", "issue-work")}
         self.viewers = {name: set(self.people) for name in self.rooms}
         self.viewers["t3"] = {MIA}
@@ -72,14 +74,8 @@ class Memory:
     def display_name(self, email):
         return self.people.get(email)
 
-    def is_member(self, email):
-        return email in self.people
-
-    def can_view(self, email, room):
-        return email in self.viewers.get(room, set())
-
-    def room(self, name):
-        return self.rooms.get(name)
+    def member(self, email):
+        return self.principals.get(email) if email in self.people else None
 
     def joined_people(self, room):
         return self.joined.get(room, ())
@@ -92,9 +88,6 @@ class Memory:
 
     def issue_room(self, room):
         return self.issue_rooms.get(room)
-
-    def can_view_issue_room(self, email, room):
-        return email in self.issue_viewers
 
     def workspace_ref(self):
         return "acme"
@@ -126,7 +119,11 @@ def post(source, content, *, room="push-room", message_type="chat", payload=None
 
 
 def tell(memory, message, *, now=NOW):
-    PostAudience(Work(), memory, memory, memory, memory, lambda: now).tell(message)
+    memory.principals = {email: Principal("human", email=email, role="member") for email in memory.people}
+    access = MemoryAccess()
+    for room, viewers in (memory.viewers | {"issue-work": memory.issue_viewers}).items():
+        access.viewable_rooms.update((memory.principals[email], room) for email in viewers if email in memory.principals)
+    PostAudience(Work(), memory, memory, memory, memory, lambda: now, MemoryRooms(memory.rooms.values()), access).tell(message)
 
 
 def told(memory):

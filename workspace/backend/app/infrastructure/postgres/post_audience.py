@@ -6,7 +6,7 @@ from datetime import timezone
 from sqlalchemy import select
 
 from app.business.conversations import Message
-from app.business.post_audience import AudienceRoom, IssueRoom, LinkedIssue, UnreadDm
+from app.business.post_audience import IssueRoom, LinkedIssue, UnreadDm
 from app.infrastructure.postgres.conversations import _scope_state
 from app.models import (
     Channel, ChannelHumanMember, Issue, IssueThread, NotificationRecord, User, Workspace, WorkspaceCollaborator,
@@ -93,25 +93,10 @@ class PostgresPostAudienceFacts:
     def display_name(self, email):
         return display_name(*self._db(), email)
 
-    def is_member(self, email):
+    def member(self, email):
         db, _ = self._db()
-        return is_member(db, self._workspace(), email)
-
-    def can_view(self, email, room):
-        from app.services.access_model import Principal, role_for_email
-        from app.services.visibility import can_view_channel_name
-
-        db, workspace_id = self._db()
         workspace = self._workspace()
-        viewer = Principal("human", email=email, role=role_for_email(db, workspace, email), workspace_id=workspace_id)
-        return can_view_channel_name(db, workspace_id, viewer, room)
-
-    def room(self, name):
-        db, workspace_id = self._db()
-        channel = db.execute(
-            select(Channel).where(Channel.workspace_id == workspace_id, Channel.name == name)
-        ).scalar_one_or_none()
-        return AudienceRoom(channel.title) if channel is not None else None
+        return _person(db, workspace, email) if workspace is not None else None
 
     def joined_people(self, room):
         db, workspace_id = self._db()
@@ -168,15 +153,6 @@ class PostgresPostAudienceFacts:
             Issue.workspace_id == workspace_id, IssueThread.channel_id == channel.id,
         )).all()
         return IssueRoom(channel.name, tuple(LinkedIssue(issue.id, issue.title, issue.number) for issue in issues))
-
-    def can_view_issue_room(self, email, room):
-        from app.services.access_model import can_view_channel
-
-        db, workspace_id = self._db()
-        workspace = self._workspace()
-        viewer = _person(db, workspace, email) if workspace is not None else None
-        channel = self._issue_channel(room.name)
-        return viewer is not None and channel is not None and can_view_channel(db, workspace_id, viewer, channel)
 
     def workspace_ref(self):
         workspace = self._workspace()

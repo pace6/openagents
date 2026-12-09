@@ -7,7 +7,8 @@ import pytest
 
 from app.business.access import Principal
 from app.business.conversations import Message
-from app.business.reactions import LockedReactionMessage, ReactedBy, ReactionKey, Reactions, ReactionWake, WakeAvailability
+from app.business.reactions import ReactedBy, ReactionKey, Reactions, ReactionWake
+from tests.unit.shared_facts import MemoryAccess, MemoryAgents, MemoryMessages, MemoryRooms, agent_value, room_value
 
 
 WORKSPACE = "workspace"
@@ -17,9 +18,9 @@ KEY = ReactionKey("bot-msg", PERSON, EMOJI)
 BOT_TEXT = "\u0e22\u0e2d\u0e14\u0e02\u0e32\u0e22\u0e40\u0e14\u0e37\u0e2d\u0e19\u0e19\u0e35\u0e49 1.2 \u0e25\u0e49\u0e32\u0e19"
 
 
-class MemoryReactions:
+class MemoryReactions(MemoryMessages):
     def __init__(self, message):
-        self.message_value = message
+        super().__init__((message,))
         self.rows = set()
         self.pending = None
         self.written = False
@@ -40,17 +41,9 @@ class MemoryReactions:
     def rollback(self):
         self.pending = None
 
-    def lock_message(self, message_id):
-        if self.message_value.id == message_id:
-            return LockedReactionMessage(self.message_value, self.source_after_commit)
-        return None
-
-    def source_after_commit(self):
-        assert self.pending is None
-        return self.message_value.source
-
-    def can_view_room(self, name):
-        return name == "react"
+    def get(self, message_id, *, lock=False):
+        assert (self.pending is not None) == lock
+        return super().get(message_id, lock=lock)
 
     def existing(self, key):
         if key in self.pending:
@@ -71,22 +64,21 @@ class MemoryReactions:
 
 class MemoryReactionWake:
     def __init__(self, message, *, active=True, allowed=True):
-        self.answer = message
+        self.messages = MemoryMessages((message,))
+        self.agents = MemoryAgents((agent_value("nok"),))
+        self.access = MemoryAccess()
+        self.person = Principal("human", email=PERSON)
+        if allowed:
+            self.access.usable_agents.add((self.person, "nok"))
         self.active = active
-        self.allowed = allowed
         self.claimed = set()
         self.invoked = []
 
-    def message(self, workspace_id, message_id):
-        if (workspace_id, message_id) == (self.answer.network_id, self.answer.id):
-            return self.answer
-        return None
-
     def availability(self, workspace_id, agent):
-        return WakeAvailability(self.active, (workspace_id, agent) == (WORKSPACE, "nok"))
+        return self.active and (workspace_id, agent) == (WORKSPACE, "nok")
 
-    def can_use_agent(self, workspace_id, agent, person):
-        return self.allowed and (workspace_id, agent, person) == (WORKSPACE, "nok", f"human:{PERSON}")
+    def sender(self, workspace_id, source):
+        return self.person if (workspace_id, source) == (WORKSPACE, f"human:{PERSON}") else None
 
     def claim(self, key):
         fresh = key not in self.claimed
@@ -103,17 +95,21 @@ def bot_answer(content):
 
 
 def wake_operation(memory):
-    return ReactionWake(memory, memory, lambda _: "user", lambda: "reaction-id", lambda: 2)
+    return ReactionWake(memory, memory, lambda _: "user", lambda: "reaction-id", lambda: 2,
+                        memory.messages, memory.agents, memory.access)
 
 
 def test_adding_a_reaction_wakes_its_author_once_in_the_claim_window():
     text = BOT_TEXT + " " + "x" * 310
     answer = bot_answer(text)
     storage = MemoryReactions(answer)
-    reactions = Reactions(storage, storage, storage, storage)
+    actor = Principal("human", email=PERSON)
+    rooms = MemoryRooms((room_value("react"),))
+    access = MemoryAccess()
+    access.viewable_rooms.add((actor, "react"))
+    reactions = Reactions(storage, storage, storage, rooms, access, storage)
     feedback = MemoryReactionWake(answer)
     wake = wake_operation(feedback)
-    actor = Principal("human", email=PERSON)
 
     def toggle(active):
         reactions.set_reaction(WORKSPACE, actor, "member", KEY.message_id, KEY.emoji, active)

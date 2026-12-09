@@ -26,9 +26,9 @@ logger = logging.getLogger(__name__)
 _ONCE_PER_S = 60
 
 
-def bind_reaction_access(can_use_agent, facts_factory):
-    global _can_use_agent, _facts_factory
-    _can_use_agent, _facts_factory = can_use_agent, facts_factory
+def bind_reaction_reads(facts, messages, agents, access, open_scope):
+    global _reads, _open_scope
+    _reads, _open_scope = (facts, messages, agents, access), open_scope
 
 
 def reaction_of(event_data: dict):
@@ -69,19 +69,21 @@ class HostedReactionEffects:
         _cloud_executor.submit(_run_cloud_invocation, str(workspace_id), _wire(trigger))
 
 
-def _operation(db):
+def _operation():
     from app.services.cloud_agent import speaker_label
 
-    return ReactionWake(_facts_factory(db, _can_use_agent), HostedReactionEffects(),
-                        lambda source: speaker_label(source, {}),
-                        lambda: f"reaction-{uuid.uuid4().hex}", lambda: int(time.time() * 1000))
+    facts, messages, agents, access = _reads
+    return ReactionWake(facts, HostedReactionEffects(), lambda source: speaker_label(source, {}),
+                        lambda: f"reaction-{uuid.uuid4().hex}", lambda: int(time.time() * 1000),
+                        messages, agents, access)
 
 
 def trigger_for(db, workspace_id: str, message, email: str, emoji: str):
     """Prepare the legacy hosted runtime's trigger without claiming or dispatching it."""
     value = Message(message.id, message.network_id, message.type, message.source, message.target,
                     message.timestamp, message.payload, message.metadata_, message.visibility)
-    found = _operation(db).trigger_for(str(workspace_id), value, ReactionKey(message.id, email, emoji))
+    with _open_scope(db, workspace_id):
+        found = _operation().trigger_for(str(workspace_id), value, ReactionKey(message.id, email, emoji))
     if found is None:
         return None
     agent, trigger = found
@@ -94,7 +96,8 @@ def wake(workspace_id: str, event_id: str, email: str, emoji: str) -> None:
 
     db = SessionLocal()
     try:
-        _operation(db).wake(workspace_id, ReactionKey(event_id, email, emoji))
+        with _open_scope(db, workspace_id):
+            _operation().wake(workspace_id, ReactionKey(event_id, email, emoji))
     except Exception:
         logger.exception("bot_reactions: could not wake the bot for a reaction on %s", event_id)
     finally:
