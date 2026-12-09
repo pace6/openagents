@@ -143,6 +143,14 @@ def test_unaddressed_human_todo_gets_the_no_response_sentinel(facts):
     assert plan.message.metadata["target_agents"] == ["__no_response__"]
 
 
+def test_unaddressed_human_chat_without_a_room_leaves_target_agents_absent(facts):
+    facts.channel = None
+
+    plan = prepare(facts)
+
+    assert "target_agents" not in plan.message.metadata
+
+
 def test_first_human_post_routes_with_the_projected_title_and_active_state(facts):
     facts.channel = replace(facts.channel, status="archived", visibility="private")
     plan = prepare(facts)
