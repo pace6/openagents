@@ -5,9 +5,10 @@ from dataclasses import replace
 
 import pytest
 
-from app.boundary import conversations, room_lifecycle
+from app.boundary import conversations, room_lifecycle, sharing
 from app.business.conversations import AppendedMessage
 from app.business.room_messages import RoomMessageReceipt
+from app.business.room_routing import HumanMentionRule
 from app.models import WorkspaceMember
 from tests.test_agent_hub import api_key, auth, no_cloud_dispatch, person, session_secret  # noqa: F401
 from tests.characterization_helpers import sign_in  # noqa: F401
@@ -29,7 +30,8 @@ class MemoryRoomPosts:
         self.saved.append(plan.message)
         return RoomMessageReceipt(plan.message)
 
-    async def stage_message(self, message, prepared, *, mention_rule, stage_parent):
+    async def stage_message(self, message, prepared=None, *, mention_rule=HumanMentionRule.ANYWHERE,
+                            stage_parent=None):
         plan = await self.rules.prepare(message, mention_rule=mention_rule)
         self.saved.append(plan.message)
         return AppendedMessage(plan.message, ())
@@ -60,6 +62,10 @@ def room_posts(monkeypatch, workspace):
     monkeypatch.setattr(conversations, "_staging", (posts, None, scope, None))
     rooms = ExistingRoom(workspace["channel"]["name"], posts.rules.rooms, room_lifecycle._rooms.check_room_create)
     monkeypatch.setattr(room_lifecycle, "_rooms", rooms)
+    starter_rooms = sharing._starter.request_rooms
+    monkeypatch.setattr(starter_rooms, "posts", posts)
+    monkeypatch.setattr(starter_rooms, "rooms", rooms)
+    monkeypatch.setattr(starter_rooms, "post_scope", scope)
     return posts
 
 
