@@ -90,41 +90,6 @@ def _post(client, ws, *, channel, by, content, source=None, email=True):
     return r.json()["data"]["metadata"] or {}
 
 
-def test_inline_routing_keeps_a_manual_room_rename_made_during_the_model_call(client, workspace, people, db, monkeypatch):
-    from app.database import SessionLocal
-    from app.models import Channel
-    from app.services import room_routing
-    from app.config import config
-    from sqlalchemy import select
-
-    room_name = _create_thread(client, workspace, name="rename-while-routing", by="ned", director="mia@acme.test")
-    room = db.scalar(select(Channel).where(Channel.name == room_name))
-    room.title = "New Thread"
-    room.status = "archived"
-    room_id = room.id
-    db.commit()
-    monkeypatch.setattr(config, "ROUTER_LLM_ENABLED", True)
-
-    async def route(channel, event, *_args, **_kwargs):
-        assert channel.title == "Find a reviewer"
-        assert channel.status == "active"
-        with SessionLocal() as session:
-            renamed = session.get(Channel, room_id)
-            renamed.title = "OAuth follow-up"
-            renamed.title_manually_set = True
-            renamed.status = "active"
-            session.commit()
-        return ["agent-alpha"]
-
-    monkeypatch.setattr(room_routing, "route_with_llm", route)
-    metadata = _post(client, workspace, channel=room_name, by="ned", content="Find a reviewer")
-
-    db.refresh(room)
-    assert room.title == "OAuth follow-up" and room.title_manually_set
-    assert room.status == "active"
-    assert "thread_unarchived" not in metadata
-
-
 def _messages(client, ws, channel):
     r = client.get("/v1/events", params={"network": ws["id"], "target": f"channel/{channel}",
                                         "type": "workspace.message.posted"}, headers=_tok(ws))

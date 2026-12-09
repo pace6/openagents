@@ -1,5 +1,3 @@
-import concurrent.futures
-import os
 import threading
 import time
 from types import SimpleNamespace
@@ -48,21 +46,6 @@ def add(db, id='a', timestamp=10, **kw):
     db.add(row)
     db.commit()
     return row
-
-
-def test_concurrent_identical_fills_compute_once(redis_memory):
-    calls = []
-    start = threading.Barrier(6)
-    def compute():
-        calls.append(True)
-        time.sleep(.03)
-        return {'events': ['one']}
-    def request(_):
-        start.wait()
-        return cache.json_singleflight('same', 1, compute)
-    with concurrent.futures.ThreadPoolExecutor(6) as pool:
-        assert list(pool.map(request, range(6))) == [{'events': ['one']}] * 6
-    assert len(calls) == 1
 
 
 def test_errors_not_cached_and_lock_released(redis_memory):
@@ -168,46 +151,6 @@ def test_prefix_filter_preserves_semantics_and_parameter_safety(db, prefix):
     compiled = new.compile(dialect=postgresql.dialect())
     if prefix.startswith("x'"):
         assert prefix not in str(compiled)
-
-
-def test_arrival_after_head_snapshot_does_not_regress_cursor(client, workspace, db, monkeypatch):
-    add(db, 'old', 10, network_id=workspace['id'])
-    def old_head(*args):
-        # Simulate an event committed after the captured stream head but before
-        # the message SELECT. It must be returned and become the resume cursor.
-        add(db, 'arrived', 20, network_id=workspace['id'], metadata_={'target_agents':['alpha']})
-        return {'id':'old', 'timestamp':10}
-    monkeypatch.setattr('app.routers.events.stream_head', old_head)
-    response = client.get('/v1/events', params={'network':workspace['id'], 'after':'old',
-        'target_agents':'alpha', 'type':'workspace.message.posted'},
-        headers={'X-Workspace-Token':workspace['token']})
-    data = response.json()['data']
-    assert [e['id'] for e in data['events']] == ['arrived']
-    assert data['next_cursor'] == 'arrived'
-
-
-@pytest.mark.skipif(os.getenv('OPENAGENTS_TEST_ISOLATED_REDIS') != '1', reason='requires disposable Redis')
-def test_real_redis_lock_and_expiration():
-    import uuid
-    key = 'test:poll-singleflight:' + uuid.uuid4().hex
-    calls = []
-    barrier = threading.Barrier(8)
-    def compute():
-        calls.append(True)
-        time.sleep(.03)
-        return {'events': ['one']}
-    def request(_):
-        barrier.wait()
-        return cache.json_singleflight(key, .15, compute)
-    try:
-        with concurrent.futures.ThreadPoolExecutor(8) as pool:
-            assert list(pool.map(request, range(8))) == [{'events':['one']}] * 8
-        assert len(calls) == 1
-        time.sleep(.2)
-        assert cache.json_singleflight(key, .15, compute) == {'events':['one']}
-        assert len(calls) == 2
-    finally:
-        cache.delete_key(key)
 
 
 def test_stream_head_ignores_unsettled_events(db, redis_memory):

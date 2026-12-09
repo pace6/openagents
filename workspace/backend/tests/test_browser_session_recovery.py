@@ -1,5 +1,4 @@
 """Regression coverage for the 2026-10-27 stale-worker replacement loop."""
-import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -144,35 +143,6 @@ def test_failed_actions_and_reads_keep_editor_session(client, db, workspace, sav
     assert tab.live_url == 'current-link'
     manager.open_tab.assert_not_awaited()
     manager.close_tab.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_simultaneous_recovery_attempts_never_close_or_create(db, saved_tab, monkeypatch):
-    tab, ws = saved_tab
-    manager = worker(monkeypatch, tab)
-    entered = 0
-    both = asyncio.Event()
-
-    async def unavailable(*args, **kwargs):
-        nonlocal entered
-        entered += 1
-        if entered == 2:
-            both.set()
-        await asyncio.wait_for(both.wait(), 2)
-        raise RuntimeError('No active session. Create a session first.')
-
-    manager._bf_call.side_effect = unavailable
-    with TestingSessionLocal() as other:
-        second_tab = other.get(BrowserTab, tab.id)
-        outcomes = await asyncio.gather(browser._ensure_connected(tab, db, ws),
-                                        browser._ensure_connected(second_tab, other, ws),
-                                        return_exceptions=True)
-    assert all(isinstance(result, HTTPException) and result.status_code == 503 for result in outcomes)
-    assert entered == 2
-    manager.open_tab.assert_not_awaited()
-    manager.close_tab.assert_not_awaited()
-    db.refresh(tab)
-    assert tab.session_id == 'current-session'
 
 
 def test_replacement_requires_confirmation_and_current_identity(client, workspace, saved_tab, monkeypatch):

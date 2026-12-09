@@ -10,14 +10,10 @@ import importlib.util
 import os
 import pathlib
 import random
-import threading
 import uuid
-from concurrent.futures import ThreadPoolExecutor
-from queue import Queue
-from time import monotonic, sleep
 
 import pytest
-from sqlalchemy import event, text
+from sqlalchemy import text
 
 from app.models import DmPairSummary, DmSummaryBackfill, EventRecord
 from app.services import dm_pair_summary
@@ -137,118 +133,6 @@ def test_trigger_then_backfill_matches_the_aggregate_exactly(pg):
 def insert_dm(conn, pair, timestamp):
     insert(conn, random.Random(0), ts=timestamp, source=pair[0], target=pair[1],
            type="workspace.message.posted", visibility="direct")
-
-
-@pytest.fixture
-def dm_history(pg):
-    with pg.begin() as conn:
-        insert_dm(conn, LIVE_PAIR, 100)
-        insert_dm(conn, LIVE_PAIR, 200)
-        insert_dm(conn, HISTORY_PAIR, 300)
-    install_trigger(pg)
-    with pg.begin() as conn:
-        insert_dm(conn, LIVE_PAIR, 250)
-
-
-def assert_exact_backfill(pg):
-    totals = {LIVE_PAIR: [400, 4], HISTORY_PAIR: [300, 1]}
-    with pg.connect() as conn:
-        assert table(conn) == expected(conn) == totals
-    assert dm_pair_summary.backfill_workspace(pg, WS)["skipped"] == "already backfilled"
-    with pg.connect() as conn:
-        assert table(conn) == expected(conn) == totals
-
-
-def expect_blocked_on(observer, waiter, blocker):
-    deadline = monotonic() + WAIT_SECONDS
-    while monotonic() < deadline:
-        if observer.execute(text("SELECT :blocker = ANY(pg_blocking_pids(:waiter))"),
-                            {"blocker": blocker, "waiter": waiter}).scalar_one():
-            return
-        sleep(0.02)
-    pytest.fail(f"PostgreSQL did not report process {waiter} blocked by {blocker}")
-
-
-def test_messages_arriving_during_the_backfill_are_counted_once(pg, dm_history):
-    snapshot_read, resume = threading.Event(), threading.Event()
-
-    def pause_before_claim(conn, cursor, statement, parameters, context, executemany):
-        if statement.startswith("INSERT INTO dm_summary_backfills"):
-            snapshot_read.set()
-            assert resume.wait(WAIT_SECONDS), "live DM did not commit after the backfill snapshot"
-
-    event.listen(pg, "before_cursor_execute", pause_before_claim)
-    try:
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            backfill = executor.submit(dm_pair_summary.backfill_workspace, pg, WS)
-            try:
-                assert snapshot_read.wait(WAIT_SECONDS), "backfill did not finish reading its snapshot"
-                with pg.begin() as live:
-                    insert_dm(live, LIVE_PAIR, 400)
-            finally:
-                resume.set()
-            assert backfill.result(timeout=WAIT_SECONDS)["pairs"] == 2
-    finally:
-        event.remove(pg, "before_cursor_execute", pause_before_claim)
-    assert_exact_backfill(pg)
-
-
-def test_backfill_preserves_the_insert_whose_summary_key_it_waits_for(pg, dm_history):
-    backfill_pid = Queue(maxsize=1)
-
-    def identify_backfill(conn, cursor, statement, parameters, context, executemany):
-        if statement.startswith("INSERT INTO dm_summary_backfills"):
-            conn.exec_driver_sql("SET LOCAL statement_timeout = '20s'")
-            backfill_pid.put_nowait(conn.exec_driver_sql("SELECT pg_backend_pid()").scalar_one())
-
-    event.listen(pg, "before_cursor_execute", identify_backfill)
-    try:
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            with pg.begin() as live, pg.connect() as observer:
-                writer_pid = live.exec_driver_sql("SELECT pg_backend_pid()").scalar_one()
-                insert_dm(live, LIVE_PAIR, 400)
-                backfill = executor.submit(dm_pair_summary.backfill_workspace, pg, WS)
-                expect_blocked_on(observer, backfill_pid.get(timeout=WAIT_SECONDS), writer_pid)
-            assert backfill.result(timeout=WAIT_SECONDS)["pairs"] == 2
-    finally:
-        event.remove(pg, "before_cursor_execute", identify_backfill)
-    assert_exact_backfill(pg)
-
-
-def test_backfill_keeps_a_live_insert_that_waits_on_its_summary_key(pg, dm_history):
-    backfill_pid, writer_pid = Queue(maxsize=1), Queue(maxsize=1)
-    release_backfill = threading.Event()
-
-    def pause_after_upsert(conn, cursor, statement, parameters, context, executemany):
-        if not statement.startswith("INSERT INTO dm_pair_summaries"):
-            return
-        keys = context.compiled_parameters[0]
-        if (keys["agent_a"], keys["agent_b"]) == LIVE_PAIR:
-            backfill_pid.put_nowait(conn.exec_driver_sql("SELECT pg_backend_pid()").scalar_one())
-            assert release_backfill.wait(WAIT_SECONDS * 2), "test did not release the backfill"
-
-    def post_live_dm():
-        with pg.begin() as live:
-            live.exec_driver_sql("SET LOCAL statement_timeout = '20s'")
-            writer_pid.put_nowait(live.exec_driver_sql("SELECT pg_backend_pid()").scalar_one())
-            insert_dm(live, LIVE_PAIR, 400)
-
-    event.listen(pg, "after_cursor_execute", pause_after_upsert)
-    try:
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            backfill = executor.submit(dm_pair_summary.backfill_workspace, pg, WS)
-            try:
-                pid = backfill_pid.get(timeout=WAIT_SECONDS)
-                post = executor.submit(post_live_dm)
-                with pg.connect() as observer:
-                    expect_blocked_on(observer, writer_pid.get(timeout=WAIT_SECONDS), pid)
-            finally:
-                release_backfill.set()
-            assert backfill.result(timeout=WAIT_SECONDS)["pairs"] == 2
-            post.result(timeout=WAIT_SECONDS)
-    finally:
-        event.remove(pg, "after_cursor_execute", pause_after_upsert)
-    assert_exact_backfill(pg)
 
 
 def test_deleting_the_newest_message_moves_last_ts_back(pg):

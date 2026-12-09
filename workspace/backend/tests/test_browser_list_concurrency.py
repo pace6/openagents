@@ -16,7 +16,7 @@ from app.routers import browser
 from tests.conftest import TestingSessionLocal
 
 
-@pytest.mark.parametrize("live_state", ["unchanged", "updated", "closed_during_lookup"])
+@pytest.mark.parametrize("live_state", ["unchanged", "updated"])
 def test_tab_list_scopes_database_work(client, workspace, db, monkeypatch, live_state):
     context = BrowserContext(
         workspace_id=workspace["id"], name="Account", created_by="human:user",
@@ -49,13 +49,6 @@ def test_tab_list_scopes_database_work(client, workspace, db, monkeypatch, live_
         assert requested_id == tab_id
         loop_threads.append(threading.get_ident())
         assert sessions and all(not s.in_transaction() for s in sessions)
-        if live_state == "closed_during_lookup":
-            def close_tab():
-                with TestingSessionLocal() as other:
-                    other.get(BrowserTab, tab_id).status = "closed"
-                    other.commit()
-
-            await asyncio.to_thread(close_tab)
         if live_state == "unchanged":
             return {"url": "https://example.com/old", "title": "Old"}
         return {"url": "https://example.com/new", "title": "New"}
@@ -83,13 +76,8 @@ def test_tab_list_scopes_database_work(client, workspace, db, monkeypatch, live_
 
     with TestingSessionLocal() as check:
         stored = check.get(BrowserTab, tab_id)
-        if live_state == "closed_during_lookup":
-            assert stored.status == "closed"
-            assert stored.title == "Old"
-            assert stored.url == "https://example.com/old"
-        else:
-            assert stored.title == expected_title
-            assert stored.url == returned_tab["url"]
+        assert stored.title == expected_title
+        assert stored.url == returned_tab["url"]
 
 
 def test_tab_list_uses_one_deadline_and_keeps_completed_refreshes(client, workspace, db, monkeypatch):

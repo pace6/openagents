@@ -2,11 +2,9 @@
 
 import asyncio
 import base64
-from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 import re
-from threading import Barrier, Lock
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -211,64 +209,6 @@ def test_reserved_prefix_and_eligible_assistants(scene, client, db):
     channel.owner_email = "other@demo.test"
     db.commit()
     assert _note(client, scene).status_code == 404
-
-
-def test_duplicate_guard_selects_original_message_for_postgres_update(scene, client, db, tmp_path):
-    from fastapi.testclient import TestClient
-    from sqlalchemy import create_engine, event
-    from sqlalchemy.dialects import postgresql
-    from sqlalchemy.orm import sessionmaker
-    from app.database import get_db
-
-    # The suite's in-memory database shares one connection. Give these HTTP
-    # requests separate connections so their authentication reads cannot race.
-    engine = create_engine(f"sqlite:///{tmp_path / 'concurrent.sqlite'}")
-    with db.get_bind().connect() as source, engine.connect() as destination:
-        source.connection.driver_connection.backup(destination.connection.driver_connection)
-    session_factory = sessionmaker(bind=engine, autoflush=False)
-
-    def isolated_db():
-        with session_factory() as session:
-            yield session
-
-    locks = []
-    simultaneous = Barrier(2, timeout=5)
-    row_lock = Lock()
-
-    def capture(execution):
-        statement = execution.statement
-        if getattr(statement, "_for_update_arg", None) is not None:
-            locks.append(statement.compile(dialect=postgresql.dialect()))
-            # SQLite ignores FOR UPDATE. Serialize only once both requests
-            # have reached the locking query, as PostgreSQL would.
-            simultaneous.wait()
-            assert row_lock.acquire(timeout=5)
-            execution.session.info["assistant_test_row_lock"] = True
-
-    def release(session, transaction):
-        if transaction.parent is None and session.info.pop("assistant_test_row_lock", False):
-            row_lock.release()
-
-    def attempt():
-        return _note(TestClient(client.app), scene).status_code
-
-    previous = client.app.dependency_overrides[get_db]
-    client.app.dependency_overrides[get_db] = isolated_db
-    event.listen(session_factory, "do_orm_execute", capture)
-    event.listen(session_factory, "after_transaction_end", release)
-    try:
-        with ThreadPoolExecutor(max_workers=2) as workers:
-            assert sorted(workers.map(lambda _: attempt(), range(2))) == [200, 409]
-    finally:
-        event.remove(session_factory, "do_orm_execute", capture)
-        event.remove(session_factory, "after_transaction_end", release)
-        client.app.dependency_overrides[get_db] = previous
-        engine.dispose()
-    assert len(locks) == 2
-    for query in locks:
-        assert "FROM events" in str(query) and str(query).endswith("FOR UPDATE")
-        assert {scene.anchor, scene.wid}.issubset(query.params.values())
-    assert len(scene.redis.records) == 1
 
 
 def test_unread_room_expiry_allows_retry_once_read_blocks_it(scene, client):

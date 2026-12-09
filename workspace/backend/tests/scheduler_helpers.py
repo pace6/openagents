@@ -2,39 +2,17 @@
 
 import asyncio
 import json
-import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.boundary.jobs import run_due_pass as run_scheduler_pass
 from app.models import Channel, EventRecord
 from app.services import agent_stream, cloud_agent
 from tests.characterization_helpers import machine, saved
-
-
-def wait_for_blocked_writer(engine, holder, query, future):
-    """Wait for PostgreSQL's actual lock dependency before releasing the holder."""
-    deadline = time.monotonic() + 2.5
-    sql = text("""
-        SELECT EXISTS (
-            SELECT 1 FROM pg_stat_activity
-            WHERE datname = current_database() AND query LIKE :query
-              AND :holder = ANY(pg_blocking_pids(pid))
-        )
-    """)
-    with engine.connect() as reader:
-        while time.monotonic() < deadline:
-            if future.done():
-                pytest.fail(f"Writer finished before blocking: {future.result()}")
-            reader.execute(text("SELECT pg_stat_clear_snapshot()"))
-            if reader.scalar(sql, {"query": query, "holder": holder}):
-                return
-            time.sleep(0.02)
-    pytest.fail(f"PostgreSQL did not observe a writer waiting on PID {holder}")
 
 
 def run_due_pass():

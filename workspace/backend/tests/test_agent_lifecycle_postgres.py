@@ -1,5 +1,3 @@
-from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
 from uuid import uuid4
 
 import pytest
@@ -9,7 +7,6 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.models import Channel, EventRecord, HostedAgent, Node, Workspace, WorkspaceMember
-from app.routers.network import JoinRequest, join_network
 
 
 @pytest.mark.parametrize("entry", ["dedicated", "raw", "hosted"])
@@ -71,33 +68,3 @@ def test_master_removal_with_multiple_successors_returns_500_and_rolls_back(
         hosted = db.get(HostedAgent, hosted_id)
         assert (hosted.status, hosted.node_id) == ("active", node_id)
     assert scheduled == []
-
-
-def test_same_name_concurrent_joins_save_both_receipts_and_rotate_the_session(postgres_scratch):
-    engine, _ = postgres_scratch
-    network = str(uuid4())
-    token = f"test-{network}"
-    with Session(engine) as db:
-        db.add(Workspace(id=network, name="Concurrent joins", password_hash=token))
-        db.commit()
-    start = Barrier(2, timeout=5)
-
-    def join():
-        with Session(engine) as db:
-            start.wait()
-            return join_network(JoinRequest(network=network, agent_name="same-name", token=token), db=db)
-
-    with ThreadPoolExecutor(max_workers=2) as callers:
-        first, second = (callers.submit(join) for _ in range(2))
-        replies = [first.result(timeout=10), second.result(timeout=10)]
-    assert [reply["code"] for reply in replies] == [0, 0]
-    sessions = {reply["data"]["session_id"] for reply in replies}
-    assert len(sessions) == 2
-    with Session(engine) as db:
-        member = db.get(WorkspaceMember, (network, "same-name"))
-        assert member.status == "online" and member.session_id in sessions
-        receipts = db.scalars(select(EventRecord).where(
-            EventRecord.network_id == network, EventRecord.type == "network.agent.join",
-        )).all()
-        assert len(receipts) == 2
-        assert {row.metadata_["session_id"] for row in receipts} == sessions

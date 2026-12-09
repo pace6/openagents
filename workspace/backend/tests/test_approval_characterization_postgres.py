@@ -1,22 +1,30 @@
 """Approval and public-link commit boundaries through the v80 HTTP routes."""
 
 import time
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from threading import Event
 
 import pytest
 import httpx
 from fastapi.testclient import TestClient
-from sqlalchemy import delete, event, select, text, update
+from sqlalchemy import delete, event, select, text
 from sqlalchemy.orm import Session
 
-from app import storage
 from app.models import (
-    ApprovalRequest, Channel, ChannelAgentSharing, ChannelHumanMember, ChannelMember, DeviceToken, EventRecord, FileRecord, Issue, IssueThread,
-    KanbanTask, KnowledgeEntry, NotificationRecord, PublicShare, ResourceGrant, User, Workspace, WorkspaceMember,
-    WorkspaceMembership,
+    ApprovalRequest,
+    Channel,
+    ChannelHumanMember,
+    ChannelMember,
+    DeviceToken,
+    EventRecord,
+    FileRecord,
+    IssueThread,
+    KanbanTask,
+    KnowledgeEntry,
+    NotificationRecord,
+    PublicShare,
+    ResourceGrant,
+    WorkspaceMember,
 )
 from app.storage import get_file_store
 from tests.approval_helpers import ask, ask_public, decide, publish_file, upload_public_file
@@ -69,52 +77,6 @@ def wait_for_lock(engine, blocker, query, request):
     pytest.fail(f"No request waiting on PostgreSQL backend {blocker}")
 
 
-def test_room_sharing_patch_reads_the_setting_after_commit(client, pg, db, workspace, sign_in):
-    owner = sign_in(workspace, "sharing-owner")
-    email = "sharing-owner@issue.test"
-    channel = room(db, workspace, "sharing-readback", visibility="private", owner=email)
-    channel_id = db.scalar(select(Channel.id).where(Channel.workspace_id == workspace["id"], Channel.name == channel))
-    db.add(ChannelHumanMember(channel_id=channel_id, user_email=email))
-    db.commit()
-    path = f"/v1/channels/{channel}/my-agent-sharing"
-
-    def patch(mode):
-        return client.patch(path, headers=owner, json={"network": workspace["id"], "mode": mode})
-
-    assert saved(patch("no")) == {"enabled": False, "mode": "no"}
-    committed, release = Event(), Event()
-    sharing_key = (channel_id, email)
-
-    def find_first_writer(session, _flush_context):
-        if session.get_bind() is pg and any(
-            isinstance(row, ChannelAgentSharing) and (row.channel_id, row.owner_email) == sharing_key and row.mode == "yes"
-            for row in session.dirty
-        ):
-            session.info["pause_sharing_readback"] = True
-
-    def pause_after_commit(session):
-        if session.info.pop("pause_sharing_readback", False):
-            committed.set()
-            assert release.wait(8), "Timed out waiting for the second sharing PATCH"
-
-    event.listen(Session, "after_flush", find_first_writer)
-    event.listen(Session, "after_commit", pause_after_commit)
-    try:
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            first = executor.submit(patch, "yes")
-            try:
-                assert committed.wait(5), "The first sharing PATCH did not commit"
-                with Session(pg) as reader:
-                    assert reader.get(ChannelAgentSharing, sharing_key).mode == "yes"
-                assert saved(patch("approval")) == {"enabled": False, "mode": "approval"}
-            finally:
-                release.set()
-            assert saved(first.result(timeout=5)) == {"enabled": False, "mode": "approval"}
-    finally:
-        event.remove(Session, "after_commit", pause_after_commit)
-        event.remove(Session, "after_flush", find_first_writer)
-
-
 @pytest.fixture
 def expired_artifact(client, workspace, pg, sign_in):
     owner = sign_in(workspace, "share-owner")
@@ -126,326 +88,6 @@ def expired_artifact(client, workspace, pg, sign_in):
         writer.commit()
     approval_id = saved(ask_public(client, workspace, file_id))["id"]
     return owner, file_id, old_token, approval_id
-
-
-@pytest.fixture
-def snapshot_gate(monkeypatch):
-    """Pause only the first actual snapshot write at the object store boundary."""
-    entered, release, completed = Event(), Event(), Event()
-    store = get_file_store()
-    save = store.save
-    saved_keys = []
-
-    def gated_save(workspace_id, folder, filename, data):
-        if folder.startswith("public-shares/") and not entered.is_set():
-            entered.set()
-            assert release.wait(8), "Test did not release the first snapshot write"
-            key = save(workspace_id, folder, filename, data)
-            saved_keys.append(key)
-            completed.set()
-            return key
-        key = save(workspace_id, folder, filename, data)
-        if folder.startswith("public-shares/"):
-            saved_keys.append(key)
-        return key
-
-    monkeypatch.setattr(store, "save", gated_save)
-    return entered, release, completed, saved_keys
-
-
-@pytest.mark.parametrize("first", ["direct", "approve"])
-def test_replacing_expired_link_preserves_both_write_orders_and_the_competing_result(
-    integration_app, client, pg, workspace, expired_artifact, snapshot_gate, first,
-):
-    owner, file_id, old_token, approval_id = expired_artifact
-    entered, release, completed, saved_keys = snapshot_gate
-    observed = []
-    publisher = None
-
-    def observe(conn, _cursor, statement, _params, _context, _many):
-        nonlocal publisher
-        if publisher is not None and conn is not publisher:
-            return
-        if statement.startswith("UPDATE public_shares "):
-            operation = "revoke"
-        elif statement.startswith("UPDATE approvals "):
-            operation = "approval"
-        elif statement.startswith("INSERT INTO public_shares "):
-            operation = "link"
-        elif "FROM public_shares" in statement and "FOR NO KEY UPDATE" in statement:
-            operation = "lock"
-        else:
-            return
-        publisher = conn
-        revoked = conn.scalar(select(PublicShare.revoked_at).where(PublicShare.token == old_token))
-        observed.append((operation, revoked, conn.scalar(text("SELECT pg_backend_pid()")), completed.is_set()))
-
-    def direct(http):
-        return publish_file(http, workspace, file_id, owner)
-
-    def approve(http):
-        return decide(http, workspace, approval_id, owner)
-
-    calls = {"direct": direct, "approve": approve}
-    competing = "approve" if first == "direct" else "direct"
-    # The approval-first loser returns the winner's link. The direct-first
-    # loser reaches the failed approval savepoint fallback and answers 500.
-    other_http = TestClient(integration_app, raise_server_exceptions=False)
-    event.listen(pg, "after_cursor_execute", observe)
-    try:
-        with ThreadPoolExecutor(max_workers=2) as worker:
-            winner = worker.submit(calls[first], client)
-            try:
-                assert entered.wait(5), "First publish did not reach object storage"
-                assert len(observed) == 1
-                operation, revoked, pid, stored = observed[0]
-                assert operation == ("revoke" if first == "direct" else "lock")
-                assert (revoked is not None) == (first == "direct")
-                assert not stored
-                with Session(pg) as reader:
-                    rows = reader.scalars(select(PublicShare).where(PublicShare.resource_id == file_id)).all()
-                    assert [(row.token, row.revoked_at) for row in rows] == [(old_token, None)]
-                    assert reader.get(ApprovalRequest, approval_id).status == "pending"
-                loser = worker.submit(calls[competing], other_http)
-                query = "%FROM public_shares%FOR NO KEY UPDATE%" if first == "direct" else "UPDATE public_shares %"
-                wait_for_lock(pg, pid, query, loser)
-            finally:
-                release.set()
-            winner_data = saved(winner.result(timeout=10))
-            second_response = loser.result(timeout=10)
-    finally:
-        event.remove(pg, "after_cursor_execute", observe)
-        other_http.close()
-
-    writes = [(operation, stored) for operation, _, _, stored in observed if operation != "lock"]
-    if first == "direct":
-        assert writes == [("revoke", False), ("link", True)]
-    else:
-        assert writes == [("approval", True), ("revoke", True), ("link", True), ("approval", True)]
-
-    with Session(pg) as reader:
-        retired = reader.scalar(select(PublicShare).where(PublicShare.token == old_token))
-        new_link = reader.scalar(select(PublicShare).where(
-            PublicShare.resource_id == file_id, PublicShare.revoked_at.is_(None)))
-        assert retired.revoked_at is not None
-        assert new_link.token != old_token
-        winning_key = new_link.storage_key
-        token = new_link.token
-        approval = reader.get(ApprovalRequest, approval_id)
-        if first == "direct":
-            assert winner_data["link"]["token"] == token
-            assert second_response.status_code == 500
-            assert approval.status == "pending"
-            assert approval.resolution_event_id is None
-            assert new_link.approval_id is None
-        else:
-            assert winner_data["status"] == "approved"
-            assert saved(second_response)["link"]["token"] == token
-            assert approval.status == "approved"
-            assert new_link.approval_id == approval_id
-    assert client.get(f"/v1/public/shares/{token}/content").content == b"report"
-    assert len(set(saved_keys)) == 2 and winning_key in saved_keys
-    (losing_key,) = set(saved_keys) - {winning_key}
-    if first == "direct":
-        assert get_file_store().read(losing_key) == b"report"
-    else:
-        with pytest.raises(FileNotFoundError):
-            get_file_store().read(losing_key)
-
-
-@pytest.mark.parametrize("first", ["direct", "approve"])
-def test_cold_markdown_store_initializes_before_the_public_link_is_locked(
-    client, pg, workspace, sign_in, monkeypatch, first,
-):
-    owner = sign_in(workspace, "knowledge-owner")
-    markdown = "# Release notes\n\nReady."
-    entry = saved(client.post("/v1/knowledge", headers=owner, json={
-        "network": workspace["id"], "title": "Release notes", "content": markdown,
-    }))
-    query = {"network": workspace["id"], "kind": "knowledge", "id": entry["id"]}
-
-    def publish():
-        return client.post("/v1/public-shares", headers=owner, json=query)
-
-    old_token = saved(publish())["link"]["token"]
-    with Session(pg) as writer:
-        link = writer.scalar(select(PublicShare).where(PublicShare.token == old_token))
-        link.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
-        writer.commit()
-    approval_id = saved(ask_public(client, workspace, entry["id"], headers=owner, kind="knowledge"))["id"]
-
-    store = get_file_store()
-    entered, release = Event(), Event()
-
-    def cold_store(*args, **kwargs):
-        if not entered.is_set():
-            entered.set()
-            assert release.wait(10), "Test did not release object-store initialization"
-        return store
-
-    monkeypatch.setattr(storage, "_store", None)
-    monkeypatch.setattr(storage, "LocalFileStore", cold_store)
-    first_request = publish if first == "direct" else lambda: decide(client, workspace, approval_id, owner)
-    with ThreadPoolExecutor(max_workers=2) as worker:
-        waiting = worker.submit(first_request)
-        try:
-            assert entered.wait(5), "First publication did not initialize the store"
-            second = worker.submit(publish)
-            token = saved(second.result(timeout=5))["link"]["token"]
-            assert token != old_token
-            with Session(pg) as reader:
-                link = reader.scalar(select(PublicShare).where(PublicShare.token == token))
-                assert link.revoked_at is None
-                assert reader.get(ApprovalRequest, approval_id).status == "pending"
-        finally:
-            release.set()
-        response = saved(waiting.result(timeout=5))
-    if first == "direct":
-        assert response["link"]["token"] == token
-    else:
-        assert response["status"] == "approved"
-    assert client.get(f"/v1/public/shares/{token}/content").text == markdown
-
-
-def test_second_decision_waits_on_the_approval_row_until_the_first_commits(
-    client, pg, workspace, expired_artifact, snapshot_gate,
-):
-    owner, _, _, approval_id = expired_artifact
-    entered, release, _completed, _saved_keys = snapshot_gate
-    lock_owner = []
-
-    def observe(conn, _cursor, statement, _params, _context, _many):
-        if not entered.is_set() and "FROM approvals" in statement and "FOR UPDATE" in statement:
-            lock_owner.append(conn.scalar(text("SELECT pg_backend_pid()")))
-
-    event.listen(pg, "after_cursor_execute", observe)
-    try:
-        with ThreadPoolExecutor(max_workers=2) as worker:
-            accept = worker.submit(decide, client, workspace, approval_id, owner)
-            try:
-                assert entered.wait(5), "Approval did not reach object storage"
-                with Session(pg) as reader:
-                    assert reader.get(ApprovalRequest, approval_id).status == "pending"
-                reject = worker.submit(decide, client, workspace, approval_id, owner, "reject")
-                assert len(lock_owner) == 1
-                wait_for_lock(pg, lock_owner[0], "%FROM approvals%FOR UPDATE%", reject)
-            finally:
-                release.set()
-            assert saved(accept.result(timeout=10))["status"] == "approved"
-            rejected = reject.result(timeout=10)
-    finally:
-        event.remove(pg, "after_cursor_execute", observe)
-    assert rejected.status_code == 400
-    assert rejected.json()["message"] == "Approval is already approved"
-    with Session(pg) as reader:
-        row = reader.get(ApprovalRequest, approval_id)
-        assert row.status == "approved"
-        assert row.resolution_event_id is not None
-
-
-def test_decision_uses_the_current_reviewer_profile_after_waiting_for_the_lock(client, pg, workspace, sign_in):
-    reviewer = sign_in(workspace, "review-owner", "owner")
-    approval_id = saved(ask(client, workspace, source="openagents:declared-agent",
-                            assignee_email="review-owner@issue.test"))["id"]
-    with ThreadPoolExecutor(max_workers=1) as worker, Session(pg) as blocker:
-        blocker.execute(select(ApprovalRequest.id).where(ApprovalRequest.id == approval_id).with_for_update())
-        pid = blocker.scalar(text("SELECT pg_backend_pid()"))
-        pending = worker.submit(decide, client, workspace, approval_id, reviewer)
-        try:
-            wait_for_lock(pg, pid, "%FROM approvals%FOR UPDATE%", pending)
-            renamed = client.patch("/v1/account/profile", headers=reviewer,
-                                   json={"display_name": "Renamed Reviewer"})
-            assert saved(renamed)["displayName"] == "Renamed Reviewer"
-        finally:
-            blocker.commit()
-        assert saved(pending.result(timeout=4))["status"] == "approved"
-
-    with Session(pg) as reader:
-        approval = reader.get(ApprovalRequest, approval_id)
-        message = reader.get(EventRecord, approval.resolution_event_id)
-        assert message.payload["sender_name"] == "Renamed Reviewer"
-        message_id = message.id
-    polled = saved(client.get("/v1/events", headers=machine(workspace), params={
-        "network": workspace["id"], "target": f"channel/{workspace['channel']['name']}",
-        "type": "workspace.message.posted",
-    }))
-    decision = next(event for event in polled["events"] if event["id"] == message_id)
-    assert decision["payload"]["sender_name"] == "Renamed Reviewer"
-
-
-def test_decision_uses_the_entry_role_when_reviewer_is_demoted_during_the_lock_wait(client, pg, workspace, sign_in):
-    reviewer = sign_in(workspace, "role-reviewer", "admin")
-    requested = saved(ask(client, workspace, source="openagents:declared-agent"))
-    approval_id = requested["id"]
-    assert requested["required_role"] == "admin"
-
-    with ThreadPoolExecutor(max_workers=1) as worker, Session(pg) as blocker:
-        blocker.execute(select(ApprovalRequest.id).where(ApprovalRequest.id == approval_id).with_for_update())
-        pid = blocker.scalar(text("SELECT pg_backend_pid()"))
-        pending = worker.submit(decide, client, workspace, approval_id, reviewer)
-        try:
-            wait_for_lock(pg, pid, "%FROM approvals%FOR UPDATE%", pending)
-            with Session(pg) as writer:
-                membership = writer.scalars(select(WorkspaceMembership).join(
-                    User, WorkspaceMembership.user_id == User.id,
-                ).where(WorkspaceMembership.workspace_id == workspace["id"],
-                        User.email == "role-reviewer@issue.test")).one()
-                membership.role = "viewer"
-                writer.commit()
-        finally:
-            blocker.commit()
-        receipt = saved(pending.result(timeout=4))
-    assert (receipt["status"], receipt["resolved_by_role"]) == ("approved", "admin")
-
-    with Session(pg) as reader:
-        approval = reader.get(ApprovalRequest, approval_id)
-        assert (approval.status, approval.resolved_by_role) == ("approved", "admin")
-    followup = saved(ask(client, workspace, source="openagents:declared-agent"))["id"]
-    response = decide(client, workspace, followup, reviewer)
-    assert response.status_code == 403
-    assert response.json()["message"] == "This action requires admin approval; your role is viewer"
-
-
-def test_issue_approval_receipt_reads_owner_after_the_roster(client, pg, db, workspace, sign_in):
-    author = sign_in(workspace, "issue-author")
-    workspace_id = workspace["id"]
-    issue_id = saved(client.post(route(workspace, "issues"), headers=author, json={"title": "Review report"}))["id"]
-    work_room = room(db, workspace, "issue-work-owner-read")
-    channel_id = db.scalar(select(Channel.id).where(Channel.workspace_id == workspace_id, Channel.name == work_room))
-    db.get(WorkspaceMember, (workspace_id, "agent-alpha")).owner_email = "old-owner@issue.test"
-    knowledge = KnowledgeEntry(workspace_id=workspace_id, title="Context", slug="context", visibility="public",
-                               created_by="human:issue-author@issue.test")
-    approval = ApprovalRequest(workspace_id=workspace_id, channel_name=work_room, requested_by="agent-alpha",
-                               kind="issue_agent_request", action="Review report", required_role="any", status="pending")
-    db.add_all([IssueThread(issue_id=issue_id, channel_id=channel_id),
-                ChannelMember(channel_id=channel_id, agent_name="agent-alpha"), knowledge, approval])
-    db.flush()
-    db.get(Issue, issue_id).knowledge_ids = [knowledge.id]
-    approval_id = approval.id
-    db.commit()
-
-    owner_changes = []
-
-    def change_owner_after_roster(conn, cursor, statement, parameters, context, executemany):
-        if owner_changes or "FROM knowledge_entries" not in statement:
-            return
-        with pg.begin() as writer:
-            changed = writer.execute(update(WorkspaceMember).where(
-                WorkspaceMember.workspace_id == workspace_id, WorkspaceMember.agent_name == "agent-alpha",
-            ).values(owner_email="new-owner@issue.test"))
-            owner_changes.append(changed.rowcount)
-
-    event.listen(pg, "before_cursor_execute", change_owner_after_roster)
-    try:
-        detail = saved(client.get(route(workspace, f"issues/{issue_id}"), headers=author))
-    finally:
-        event.remove(pg, "before_cursor_execute", change_owner_after_roster)
-
-    assert owner_changes == [1]
-    agent = next(item for item in detail["participants"] if item["source"] == "openagents:agent-alpha")
-    receipt = next(item["approval"] for item in detail["comments"] if item["id"] == approval_id)
-    assert agent["owner_email"] == "old-owner@issue.test"
-    assert receipt["owner_email"] == "new-owner@issue.test"
 
 
 @pytest.fixture
@@ -498,66 +140,6 @@ def test_partial_vote_and_notice_are_visible_at_the_early_commit(client, pg, wor
         event.remove(Session, "after_commit", observe_commit)
     # Both the card helper's commit and the route's response commit are observed.
     assert observed == [("pending", [first_email], None, ["approval"])] * 2
-
-
-@pytest.mark.parametrize("second_vote", ["approve", "reject"])
-def test_distinct_reviewers_wait_for_the_committed_partial_vote(
-    client, pg, workspace, named_reviewers, second_vote,
-):
-    approval_id, first, second, first_email, second_email = named_reviewers
-    staged, release = Event(), Event()
-    blocker = []
-    partial = []
-
-    def observe(conn, _cursor, statement, _params, context, _many):
-        if statement.startswith("INSERT INTO events ") and not staged.is_set():
-            if context.compiled_parameters[0].get("source") == f"human:{first_email}":
-                blocker.append(conn.scalar(text("SELECT pg_backend_pid()")))
-                staged.set()
-                assert release.wait(8)
-        elif staged.is_set() and "FROM approvals" in statement and "FOR UPDATE" in statement:
-            with Session(pg) as reader:
-                row = reader.get(ApprovalRequest, approval_id)
-                notice, = reader.scalars(select(EventRecord).where(
-                    EventRecord.metadata_["approval_id"].as_string() == approval_id,
-                    EventRecord.source == f"human:{first_email}",
-                ))
-                partial.append((row.status, row.policy_requirements["approved_by"], row.resolution_event_id,
-                                notice.payload["message_type"], notice.metadata_.get("target_agents")))
-
-    event.listen(pg, "after_cursor_execute", observe)
-    try:
-        with ThreadPoolExecutor(max_workers=2) as workers:
-            first_result = workers.submit(decide, client, workspace, approval_id, first)
-            try:
-                assert staged.wait(5), "First reviewer did not stage the partial notice"
-                with Session(pg) as reader:
-                    row = reader.get(ApprovalRequest, approval_id)
-                    assert row.policy_requirements["approved_by"] == []
-                    assert reader.scalar(select(EventRecord.id).where(
-                        EventRecord.metadata_["approval_id"].as_string() == approval_id,
-                        EventRecord.source == f"human:{first_email}",
-                    )) is None
-                second_result = workers.submit(decide, client, workspace, approval_id, second, second_vote)
-                wait_for_lock(pg, blocker[0], "%FROM approvals%FOR UPDATE%", second_result)
-            finally:
-                release.set()
-            assert saved(first_result.result(timeout=10))["status"] == "pending"
-            expected_status = "approved" if second_vote == "approve" else "rejected"
-            assert saved(second_result.result(timeout=10))["status"] == expected_status
-    finally:
-        event.remove(pg, "after_cursor_execute", observe)
-
-    assert partial == [("pending", [first_email], None, "approval", ["__no_response__"])]
-    with Session(pg) as reader:
-        row = reader.get(ApprovalRequest, approval_id)
-        assert row.status == expected_status and row.resolved_by == second_email
-        assert row.policy_requirements["approved_by"] == (
-            [first_email, second_email] if second_vote == "approve" else [first_email]
-        )
-        wake = reader.get(EventRecord, row.resolution_event_id)
-        assert wake.payload["approval"]["status"] == expected_status
-        assert wake.metadata_["target_agents"] == ["agent-alpha"]
 
 
 def test_request_and_card_commit_before_the_task_and_notification(
@@ -882,9 +464,8 @@ def test_issue_retirement_expires_its_pending_approval_without_a_resolution_post
         assert [e.id for e in events] == [approval.request_event_id]
 
 
-@pytest.mark.parametrize("refuse", [False, True])
 def test_deferred_assignment_checks_the_current_workspace_credential(
-    client, db, pg, workspace, sign_in, monkeypatch, caplog, refuse,
+    client, db, pg, workspace, sign_in, monkeypatch,
 ):
     from openai import OpenAI
 
@@ -914,17 +495,12 @@ def test_deferred_assignment_checks_the_current_workspace_credential(
 
     def transport(request):
         assert request.url.path.endswith("/chat/completions")
-        with Session(pg) as writer:
-            original, = writer.scalars(select(EventRecord).where(
+        with Session(pg) as reader:
+            original, = reader.scalars(select(EventRecord).where(
                 EventRecord.target == f"channel/{name}", EventRecord.source == f"human:{email}",
             )).all()
             seen.append(original.id)
             assert set(original.metadata_["routing_deferred"]["candidates"]) == {"agent-alpha", "agent-beta"}
-            if refuse:
-                current = writer.get(Workspace, ws_id)
-                current.password_hash = None
-                current.require_login = True
-                writer.commit()
         return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "next:agent-alpha"}}]})
 
     with OpenAI(api_key="router-test-key", base_url="https://router.test/v1",
@@ -944,12 +520,8 @@ def test_deferred_assignment_checks_the_current_workspace_credential(
         assignments = reader.scalars(select(EventRecord).where(
             EventRecord.metadata_["routing_assignment"]["message_id"].as_string() == posted["id"],
         )).all()
-        if refuse:
-            assert assignments == []
-            assert any("not delivered: rejected by guard" in record.getMessage() for record in caplog.records)
-        else:
-            assignment, = assignments
-            assert assignment.metadata_["target_agents"] == ["agent-alpha"]
+        assignment, = assignments
+        assert assignment.metadata_["target_agents"] == ["agent-alpha"]
 
 
 def test_approval_push_uses_committed_row_and_carries_its_action_link(

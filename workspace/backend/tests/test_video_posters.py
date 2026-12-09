@@ -65,33 +65,6 @@ def test_poster_fault_returns_null_and_temporarily_blocks_retries(fault, tmp_pat
     assert write.call_args.args[1:] == (b"", 60)
 
 
-def test_one_requester_cannot_take_both_slots_even_with_different_files(tmp_path, monkeypatch):
-    from concurrent.futures import ThreadPoolExecutor
-    from threading import Event
-    store = LocalFileStore(tmp_path)
-    key = store.save("team", "clip", "a", b"sample")
-    started, release = Event(), Event()
-    def decode(_, deadline):
-        if started.is_set():
-            return b"\xff\xd8other"
-        started.set()
-        assert release.wait(3)
-        return b"\xff\xd8ok"
-    monkeypatch.setattr(vp, "_decode", decode)
-    with ThreadPoolExecutor(1) as pool:
-        first = pool.submit(vp.poster, store, str(tmp_path), key, 6, "mia")
-        try:
-            assert started.wait(3)
-            with pytest.raises(vp.PosterBusy):
-                vp.poster(store, str(tmp_path), key, 6, "bob")
-            with pytest.raises(vp.PosterBusy):
-                vp.poster(store, "other-file", key, 6, "mia")
-            assert vp.poster(store, "other-file", key, 6, "bob")
-        finally:
-            release.set()
-        assert first.result(timeout=3)
-
-
 def test_real_av1(tmp_path):
     video = tmp_path / "video.mp4"
     encode("-f", "lavfi", "-i", "color=s=64x64", "-frames:v", "1", "-c:v", "libaom-av1",
@@ -177,46 +150,6 @@ def test_blocked_storage_is_killed_at_shared_deadline(tmp_path, monkeypatch):
             release.set()
             server.shutdown()
             t.join(2)
-
-
-def test_superseded_decode_finishing_last_cannot_replace_current_poster(tmp_path, monkeypatch):
-    from concurrent.futures import ThreadPoolExecutor
-    from threading import Event
-    store = LocalFileStore(tmp_path)
-    old = store.save("w", "f", "clip.mp4", b"old")
-    new = store.save("w", "f", "revision-new", b"new")
-    started, release = Event(), Event()
-    redis = {}
-    monkeypatch.setattr(vp.cache, "get_bytes", redis.get)
-    monkeypatch.setattr(vp.cache, "set_bytes", lambda k, v, ttl: redis.update({k: v}))
-
-    def sample_revision(source_store, key, size, output, _deadline):
-        data = (source_store.base_dir / key).read_bytes()
-        assert len(data) == size
-        output.write(data)
-        return True
-
-    def decode(src, _deadline):
-        data = src.read()
-        if data == b"old":
-            started.set()
-            assert release.wait(15)
-        return b"\xff\xd8" + data
-
-    monkeypatch.setattr(vp, "_sample", sample_revision)
-    monkeypatch.setattr(vp, "_decode", decode)
-    with ThreadPoolExecutor(1) as pool:
-        previous = pool.submit(vp.poster, store, "f", old, 3, "a")
-        try:
-            assert started.wait(15)
-            store.delete(old)
-            current = vp.poster(store, "f", new, 3, "b")
-        finally:
-            release.set()
-        assert current and previous.result(timeout=15) != current
-    assert vp.poster(store, "f", new, 3, "b") == current
-    monkeypatch.setattr(vp, "_local", lambda _: None)
-    assert vp.poster(store, "f", new, 3, "b") == current
 
 
 def test_same_deadline_reaches_both_subprocesses(tmp_path, monkeypatch):

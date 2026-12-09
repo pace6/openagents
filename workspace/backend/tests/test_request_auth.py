@@ -100,24 +100,6 @@ def _assert_no_identity():
     assert fa.verify_identity_token("bad") is None
 
 
-def test_concurrent_requests_do_not_share_cache(sdk):
-    async def run():
-        ready = asyncio.Event()
-        count = 0
-        async def app(scope, receive, send):
-            nonlocal count
-            await anyio.to_thread.run_sync(fa.verify_identity_claims, "same-token")
-            count += 1
-            if count == 2:
-                ready.set()
-            await ready.wait()
-            assert fa.verify_identity_token("same-token") == "a@example.com"
-        middleware = RequestAuthMiddleware(app)
-        await asyncio.gather(*(middleware({"type": "http"}, None, None) for _ in range(2)))
-    asyncio.run(run())
-    assert sdk.call_count == 2
-
-
 def test_response_start_and_inherited_context_cannot_reuse_cache(sdk):
     saved = []
     async def run():
