@@ -10,9 +10,12 @@ from sqlalchemy import or_, select, update
 
 from app.business.guest_links import GuestLinkDescriptionFacts, LinkError, LinkInvitationFacts, SavedGuestLink
 from app.business.guest_posting import BudgetCheck, FullBudget, Guest, GuestLink
-from app.infrastructure.postgres.conversations import _scope_state
+from app.business.guest_requests import GuestRequestDetails, HeldGuestRequest, guest_request_notice
+from app.infrastructure.postgres.conversations import _message, _scope_state
 from app.models import Channel, ThreadGuest, ThreadGuestLink, ThreadGuestRequest, Workspace, WorkspaceMember
+from app.services.event_store import EventStore, ReceiptId, Service
 from app.services.guest_identity import GUEST_DOMAIN
+from app.services.guest_request_rows import pending_guest_requests
 
 MAX_SESSION_CHARS = 128
 # The logger today's notice used, so its warnings keep their name.
@@ -219,20 +222,53 @@ class PostgresGuestRequests:
         _notify_owner_of_request(db, db.get(Workspace, link.workspace), link.room, request.guest.name,
                                  request.content)
 
+    def pending(self, workspace, room):
+        return [_held_request(row, workspace, room) for row in pending_guest_requests(_db(), workspace, room)]
+
+    def lock(self, request):
+        db = _db()
+        row = db.execute(select(ThreadGuestRequest).where(
+            ThreadGuestRequest.id == request,
+        ).with_for_update()).scalar_one_or_none()
+        if row is None:
+            return None
+        link = db.get(ThreadGuestLink, row.link_id)
+        return _held_request(row, str(link.workspace_id) if link else None, link.channel_name if link else None)
+
+    def details(self, workspace, request):
+        db = _db()
+        guest = db.get(ThreadGuest, request.guest_id)
+        original = EventStore(db, workspace, Service()).get_events(ReceiptId(request.message_id)).get(request.message_id)
+        return GuestRequestDetails(guest.display_name if guest is not None else None,
+                                   _message(original) if original is not None else None)
+
+    def save_decision(self, request, decider):
+        row = _db().get(ThreadGuestRequest, request.id)
+        row.status = request.status
+        row.decided_by = decider
+        row.decided_at = request.decided_at
+
+    def save_release(self, request, message_id):
+        row = _db().get(ThreadGuestRequest, request)
+        row.released_event_id = message_id
+
+
+def _held_request(row, workspace, room):
+    return HeldGuestRequest(row.id, workspace, room, row.guest_id, row.event_id, row.status,
+                            _aware(row.created_at), _aware(row.decided_at))
+
 
 def _notify_owner_of_request(db, workspace, room: str, guest_name: str, content: str) -> None:
     """Tell the person who kept the workspace that a guest request waits (inbox + push).
 
     An anonymous owner has no inbox; they see the request in their jam.
     """
-    owner = (workspace.creator_email or "").strip().lower()
-    if not owner:
+    draft = guest_request_notice(workspace.creator_email, room, guest_name, content)
+    if draft is None:
         return
     try:
-        from app.services.notify import notify
-        notify(db, str(workspace.id), source="system:share",
-               title=f"{guest_name} is waiting for your approval",
-               message=(content or "")[:200], priority="high", channel_name=room,
-               reason="share_request", recipient_email=owner, kind="share_request")
+        from app.infrastructure.postgres.notifications import stage_notification_in_session
+
+        stage_notification_in_session(db, str(workspace.id), draft)
     except Exception:
         logger.warning("share: could not notify the owner of a guest request", exc_info=True)

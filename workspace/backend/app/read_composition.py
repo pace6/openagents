@@ -557,17 +557,22 @@ def bind_read_ports():
         partial(open_routing_choice_scope, open_room_post_scope), schedule_parent_post,
     )
     bind_message_staging(posts, direct, open_read_scope, schedule_parent_post)
-    from app.boundary.guest_links import bind_guest_link_operations
+    from app.boundary.guest_links import bind_guest_link_operations, bind_guest_relocation
     from app.boundary.guest_posting import bind_guest_posting
+    from app.boundary.guest_requests import bind_guest_requests
     from app.business.guest_links import GuestLinkSettings
     from app.business.guest_posting import GuestPosting
+    from app.business.guest_relocation import GuestConversationMoves
+    from app.business.guest_requests import GuestRequestDecisions
     from app.infrastructure.postgres.guest_links import (
         GuestInvitationEmail, PostgresGuestBudgets, PostgresGuestLinkDetails, PostgresGuestLinks,
         PostgresGuestLinkSettingsStore, PostgresGuestRequests,
     )
+    from app.infrastructure.postgres.guest_relocations import PostgresGuestRelocationHistory, PostgresGuestRelocations
 
     guest_links = PostgresGuestLinks()
-    guest_posting = GuestPosting(work, guest_links, PostgresGuestBudgets(), PostgresGuestRequests(), messages,
+    guest_requests = PostgresGuestRequests()
+    guest_posting = GuestPosting(work, guest_links, PostgresGuestBudgets(), guest_requests, messages,
                                  posts, rooms, agents)
     bind_guest_posting(
         guest_posting,
@@ -580,6 +585,13 @@ def bind_read_ports():
     bind_guest_link_operations(
         guest_posting, guest_links, PostgresGuestLinkDetails(channel_agents, pinned_for_share),
         GuestLinkSettings(PostgresGuestLinkSettingsStore(), GuestInvitationEmail(send_invites), work, guest_link_now),
+        open_read_scope,
+    )
+    bind_guest_requests(GuestRequestDecisions(work, guest_requests, guest_link_now), open_read_scope)
+    move_history = PostgresGuestRelocationHistory(messages)
+    bind_guest_relocation(
+        GuestConversationMoves(work, PostgresGuestRelocations(), move_history.append_history,
+                               PostgresAgentCommands(work, publish=True)),
         open_read_scope,
     )
     issue_access =PostgresIssueDiscussionFacts(file_access, knowledge)

@@ -311,6 +311,7 @@ def test_room_routes_allowed_mentions_and_prepares_one_denial_notice(routing, co
     pytest.param("Please ask @pr-reviewer to review with @bots", True, ["pr-reviewer"], id="named-bot"),
     pytest.param("Please ask @bots to review", True, ["__no_response__"], id="no-group-expansion"),
     pytest.param("Please ask @pr-reviewer to review", False, ["__no_response__"], id="denied-named-bot"),
+    pytest.param("@pr-reviewer review with @proofreader", True, ["pr-reviewer", "proofreader"], id="two-named-bots"),
 ])
 def test_guest_selects_only_a_named_allowed_agent(routing, content, accepts_guests, targets):
     routing.mode = "passive"

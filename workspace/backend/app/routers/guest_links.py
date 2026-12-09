@@ -50,8 +50,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.access import resolve_current_user, verify_workspace_access
-from app.boundary.guest_links import guest_link_reads, guest_link_settings, serialize_description
+from app.boundary.guest_links import (
+    accept_relocation as accept_guest_relocation, guest_link_reads, guest_link_settings, move_guest_conversation,
+    serialize_description,
+)
 from app.boundary.guest_posting import signed_in_person
+from app.boundary.guest_requests import guest_request_operations, request_room_staging, serialize_request
 from app.boundary.routines import shared_routine_summaries
 from app.database import get_db
 from app.response import ResponseCode, json_response, success_response
@@ -61,10 +65,8 @@ from app.business.guest_posting import (
     InviteSignInRequired, KeyConflict, KeyTooLong, LinkExpired, LinkReadOnly, LinkUnavailable, MessageTooLong,
     NotDelivered, NotInvited, OtherAgentNamed, SavedReceipt,
 )
-from app.services.message_staging import try_stage_message_blocking
 from app.routers.network import _resolve_workspace
 from app.services import guest_links as svc
-from openagents.core.onm_events import Event
 
 logger = logging.getLogger(__name__)
 
@@ -466,7 +468,10 @@ def import_conversation(body: ImportRequest, db: Session = Depends(get_db),
     if source is None:
         return json_response(ResponseCode.NOT_FOUND, "This owner link isn't valid")
     try:
-        return _ok(svc.import_into(db, source, x_workspace_token, user, body.target, authorization))
+        workspace, channel = svc.owner_room(db, str(source.id), x_workspace_token, authorization)
+        moved = move_guest_conversation(db, user, workspace, channel, body.target)
+        return _ok({"workspace": {"id": moved.workspace.id, "slug": moved.workspace.slug, "name": moved.workspace.name},
+                    "channel": {"name": moved.name, "title": moved.title}})
     except svc.LinkError as e:
         return _fail(e)
 
@@ -479,8 +484,10 @@ def accept_relocation(body: RelocationAccept, db: Session = Depends(get_db),
     if source is None:
         return json_response(ResponseCode.NOT_FOUND, "Unknown workspace")
     try:
-        return _ok(svc.accept_relocation(db, source, x_workspace_token, body.agent_name,
-                                         body.relocation_id, body.session_id))
+        receipt = accept_guest_relocation(db, source, x_workspace_token, body.agent_name,
+                                           body.relocation_id, body.session_id)
+        return _ok({"workspace_id": receipt.workspace, "slug": receipt.slug,
+                    "token": receipt.token, "agent_name": receipt.agent})
     except svc.LinkError as e:
         return _fail(e)
 
@@ -495,7 +502,7 @@ def owner_room_requests(network: str, db: Session = Depends(get_db), x_workspace
     """Guests' requests waiting for the owner's decision."""
     try:
         workspace, channel = svc.owner_room(db, network, x_workspace_token, authorization)
-        return _ok({"requests": svc.pending_requests(db, workspace, channel)})
+        return _ok({"requests": _pending_requests(db, workspace, channel)})
     except svc.LinkError as e:
         return _fail(e)
 
@@ -506,12 +513,10 @@ def owner_room_decide(network: str, request_id: str, body: RequestDecision, back
         authorization: Optional[str] = Header(None)):
     try:
         workspace, channel = svc.owner_room(db, network, x_workspace_token, authorization)
-        req, release = svc.decide_request(db, workspace, channel, request_id, body.decision, "owner",
-                                          svc.owner_name_for(db, workspace, channel))
+        return _decide_request(db, workspace, channel, request_id, body.decision, "owner",
+                               svc.owner_name_for(db, workspace, channel), background_tasks)
     except svc.LinkError as e:
         return _fail(e)
-    _release(db, workspace, req, release, background_tasks)
-    return _ok({"request": svc.serialize_request(db, req, str(workspace.id))})
 
 
 class ForkRequest(BaseModel):
@@ -551,7 +556,7 @@ def workspace_requests(network: str, channel: str, db: Session = Depends(get_db)
     if err:
         return err
     try:
-        return _ok({"requests": svc.pending_requests(db, workspace, _workspace_channel(db, workspace, channel))})
+        return _ok({"requests": _pending_requests(db, workspace, _workspace_channel(db, workspace, channel))})
     except svc.LinkError as e:
         return _fail(e)
 
@@ -568,30 +573,26 @@ def workspace_decide(request_id: str, network: str, channel: str, body: RequestD
         ch = _workspace_channel(db, workspace, channel)
         label = (getattr(user, "display_name", None) or (user.email.split("@")[0] if user else None)
                  or svc.owner_name_for(db, workspace, ch))
-        req, release = svc.decide_request(db, workspace, ch, request_id, body.decision,
-                                          f"human:{user.email.lower()}" if user else "owner", label)
+        return _decide_request(db, workspace, ch, request_id, body.decision,
+                               f"human:{user.email.lower()}" if user else "owner", label, background_tasks)
     except svc.LinkError as e:
         return _fail(e)
-    _release(db, workspace, req, release, background_tasks)
-    return _ok({"request": svc.serialize_request(db, req, str(workspace.id))})
 
 
-def _release(db, workspace, req, release, background_tasks):
-    if not release:
-        return
-    event = Event(type="workspace.message.posted", source=release["source"], target=release["target"],
-                  payload=release["payload"], metadata=release["metadata"], visibility="channel",
-                  network=str(workspace.id))
-    notices = []
-    posted = try_stage_message_blocking(event, workspace, db, token=workspace.password_hash, notices=notices)
-    if posted is not None:
-        db.commit()
-        from app.models import ThreadGuestRequest
-        row = db.get(ThreadGuestRequest, req.id)
-        row.released_event_id = posted.id
-        db.commit()
-        from app.routers.sharing import _after_message_hooks
-        _after_message_hooks(background_tasks, str(workspace.id), posted, notices)
+def _pending_requests(db, workspace, channel):
+    with guest_request_operations(db, workspace) as requests:
+        return [serialize_request(view) for view in requests.pending(str(workspace.id), channel.name)]
+
+
+def _decide_request(db, workspace, channel, request_id, decision, decider, label, background_tasks):
+    with guest_request_operations(db, workspace) as requests:
+        result = requests.decide(str(workspace.id), channel.name, request_id, decision, decider, label,
+                                 request_room_staging(db, workspace))
+        if result.release is not None:
+            from app.routers.sharing import _after_message_hooks
+
+            _after_message_hooks(background_tasks, str(workspace.id), result.release.message, list(result.release.notices))
+        return _ok({"request": serialize_request(result.view())})
 
 
 

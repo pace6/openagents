@@ -75,12 +75,15 @@ class PostgresPresence:
 
 
 class PostgresAgentCommands:
-    def __init__(self, work: PostgresUnitOfWork):
+    def __init__(self, work: PostgresUnitOfWork, *, publish=False):
         self.work = work
+        self.publish = publish
 
     def append(self, command):
         saved = _append_event(command)
         self.work.write()
+        if self.publish:
+            self.work.after_caller_commit(_command_snapshot_effect(saved))
         return saved
 
 
@@ -110,5 +113,4 @@ def stage_agent_command(db, workspace, agent, action, payload):
     )
     with open_read_scope(db, workspace_id):
         work = PostgresUnitOfWork(schedule_effects)
-        saved = PostgresAgentCommands(work).append(command)
-        work.after_caller_commit(_command_snapshot_effect(saved))
+        PostgresAgentCommands(work, publish=True).append(command)

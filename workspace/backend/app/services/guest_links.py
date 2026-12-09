@@ -57,6 +57,7 @@ from app.models import (
 from app.naming import has_unsafe_chars, sanitize_inline
 from app.boundary.conversations import conversation_reads
 from app.services.guest_identity import GUEST_CAPABILITY, GUEST_DOMAIN, is_guest_email
+from app.services.guest_request_rows import links_for as links_for, pending_guest_requests
 from app.services.event_store import (
     Channel as EventChannel,
     EventMatch,
@@ -64,7 +65,6 @@ from app.services.event_store import (
     Order,
     POSTED,
     Projection,
-    ReceiptId,
     Service,
     Whole,
 )
@@ -520,13 +520,6 @@ def serialize_event(r: Message) -> dict:
 # Owner management
 # ---------------------------------------------------------------------------
 
-def links_for(db: Session, workspace_id: str, channel_name: Optional[str]) -> List[ThreadGuestLink]:
-    q = select(ThreadGuestLink).where(ThreadGuestLink.workspace_id == workspace_id)
-    if channel_name:
-        q = q.where(ThreadGuestLink.channel_name == channel_name)
-    return db.execute(q.order_by(ThreadGuestLink.created_at.desc())).scalars().all()
-
-
 def create_link(db: Session, workspace: Workspace, channel_name: str, raw_expiry: Optional[str],
                 created_by: str) -> ThreadGuestLink:
     """A new guest link for a thread that was shared before (e.g. after turning one off).
@@ -714,111 +707,6 @@ def owner_name_for(db: Session, workspace: Workspace, channel: Channel) -> str:
 # Adding a shared conversation to an existing workspace
 # ---------------------------------------------------------------------------
 
-RELOCATE_CAPABILITY = "relocate"
-
-
-def import_into(db: Session, source: Workspace, token: Optional[str], user, target_id: str,
-                authorization: Optional[str] = None) -> dict:
-    """Move the shared conversation into one of the person's workspaces.
-
-    The thread (with its history), the agent and the guest link move; the guest
-    link keeps its URL and its guests. The agent's launcher is told where it
-    now lives (a ``relocate`` control action) and fetches a connection token
-    for the target once, with its session id (``accept_relocation``); after
-    that the old Share workspace is closed, so its owner link stops working.
-    """
-    from app.access import _role_for_email
-    from app.models import ChannelHumanMember, Node
-    from app.services.workspace_directory import resolve_workspace
-    from app.infrastructure.postgres.network_events import stage_agent_command
-
-    workspace, channel = owner_room(db, str(source.id), token, authorization)
-    target = resolve_workspace(db, target_id) if target_id else None
-    if target is None or target.status == "deleted" or str(target.id) == str(workspace.id):
-        raise LinkError(404, "Workspace not found")
-    email = user.email.strip().lower()
-    role = _role_for_email(db, target, email)
-    if role not in ("member", "admin", "owner"):
-        raise LinkError(403, "You can add conversations only to workspaces where you're a member")
-
-    agents = [m for m in db.execute(select(WorkspaceMember).where(
-        WorkspaceMember.workspace_id == str(workspace.id), WorkspaceMember.status != "removed",
-    )).scalars().all() if any(p.agent_name == m.agent_name for p in (channel.participants or []))
-        and not is_guest_email(m.owner_email)]   # guests' own agents don't move with it
-    for m in agents:
-        # An offline agent can move too: it learns where it lives the next
-        # time its launcher joins (pending_relocation, in the join reply).
-        if RELOCATE_CAPABILITY not in (m.capabilities or []):
-            raise LinkError(409, "Update the OpenAgents launcher on your computer first, then try again.")
-        clash = db.get(WorkspaceMember, (str(target.id), m.agent_name))
-        if clash is not None and clash.status != "removed":
-            raise LinkError(409, f"That workspace already has an agent named {m.agent_name}.")
-
-    now_name = f"share-{secrets.token_hex(6)}"
-    new_channel = Channel(
-        workspace_id=str(target.id), name=now_name, title=channel.title, created_by=email,
-        master_agent=channel.master_agent, response_mode="passive", visibility="private",
-        owner_email=email, status="active", last_event_at=channel.last_event_at,
-    )
-    db.add(new_channel)
-    db.flush()
-    db.add(ChannelHumanMember(channel_id=new_channel.id, user_email=email))
-    relocations = []
-    for m in agents:
-        db.add(WorkspaceMember(
-            workspace_id=str(target.id), agent_name=m.agent_name, display_name=m.display_name,
-            owner_email=email, role="member", agent_type=m.agent_type, status="offline",
-        ))
-        db.add(ChannelMember(channel_id=new_channel.id, agent_name=m.agent_name))
-        node = Node(workspace_id=str(target.id), node_key=f"share-relocate-{secrets.token_hex(8)}",
-                    owner_email=email, name=f"{m.display_name or m.agent_name} (shared)",
-                    token=secrets.token_urlsafe(32))
-        db.add(node)
-        db.flush()
-        relocations.append({"id": secrets.token_urlsafe(16), "agent": m.agent_name, "node_id": str(node.id),
-                            "session_id": m.session_id})
-
-    # History: the same messages, now in the new thread.
-    from app.business.conversations import Message
-    from app.services.message_staging import append_history
-
-    records = EventStore(db, str(workspace.id), Service()).read_messages(
-        EventChannel(channel.name), Whole(Order.OLDEST),
-    )
-    for r in records:
-        meta = dict(r.metadata_ or {})
-        meta["imported_from_event_id"] = r.id
-        meta.pop("_delivery_hash", None)
-        append_history(db, Message(id=str(uuid.uuid4()), network_id=str(target.id), type=r.type,
-                           source=f"human:{email}" if (meta.get("share_owner") or r.source == "human:owner") else r.source,
-                           target=f"channel/{now_name}", payload=dict(r.payload or {}), metadata=meta,
-                           timestamp=r.timestamp, visibility=r.visibility))
-
-    # The guest link follows the conversation: same URL, same guests.
-    for link in links_for(db, str(workspace.id), channel.name):
-        link.workspace_id = str(target.id)
-        link.channel_name = now_name
-
-    settings = dict(workspace.settings or {})
-    share = dict(settings.get("openagents_share") or {})
-    share["moved_to"] = {"slug": target.slug, "channel": now_name, "workspaceId": str(target.id)}
-    share["relocations"] = relocations
-    settings["openagents_share"] = share
-    workspace.settings = settings
-
-    for rel in relocations:
-        stage_agent_command(db, workspace, rel["agent"], "relocate", {
-            "relocation_id": rel["id"],
-            "workspace_id": str(target.id),
-            "slug": target.slug,
-            "name": target.name,
-        })
-    db.commit()
-    logger.info("share: conversation moved from %s to %s (%d agents)", workspace.id, target.id, len(relocations))
-    return {"workspace": {"id": str(target.id), "slug": target.slug, "name": target.name},
-            "channel": {"name": now_name, "title": new_channel.title}}
-
-
 def pending_relocation(db: Session, workspace: Workspace, agent_name: str, session_id: Optional[str]) -> Optional[dict]:
     """A move this agent hasn't collected yet, for the join reply.
 
@@ -843,120 +731,6 @@ def pending_relocation(db: Session, workspace: Workspace, agent_name: str, sessi
     db.commit()
     moved = share["moved_to"]
     return {"relocation_id": rel["id"], "workspace_id": moved.get("workspaceId"), "slug": moved.get("slug")}
-
-
-def accept_relocation(db: Session, source: Workspace, token: Optional[str], agent_name: str,
-                      relocation_id: str, session_id: Optional[str]) -> dict:
-    """The launcher, still holding the old token, collects its new connection — once."""
-    from app.models import Node
-    if not token or not secrets.compare_digest(str(token), str(source.password_hash or "")):
-        raise LinkError(403, "Not allowed")
-    share = copy.deepcopy((source.settings or {}).get("openagents_share") or {})
-    rels = share.get("relocations") or []
-    rel = next((r for r in rels if r.get("id") == relocation_id and r.get("agent") == agent_name), None)
-    if rel is None or rel.get("accepted"):
-        raise LinkError(404, "Unknown or already used relocation")
-    if rel.get("session_id") and rel.get("session_id") != session_id:
-        raise LinkError(403, "Only the running agent can accept this")
-    node = db.get(Node, rel["node_id"])
-    moved = share.get("moved_to") or {}
-    if node is None:
-        raise LinkError(404, "Unknown relocation")
-    rel["accepted"] = True
-    share["relocations"] = rels
-    settings = copy.deepcopy(source.settings or {})
-    settings["openagents_share"] = share
-    source.settings = settings
-    if all(r.get("accepted") for r in rels):
-        # Every agent has its new connection: retire the old workspace and its
-        # owner link (the link now answers 410 "moved" in the owner jam).
-        share["retired_token_hash"] = _sha("owner:" + str(source.password_hash))
-        settings["openagents_share"] = share
-        source.settings = settings
-        source.status = "deleted"
-        source.password_hash = secrets.token_urlsafe(32)
-    db.commit()
-    return {"workspace_id": moved.get("workspaceId"), "slug": moved.get("slug"), "token": node.token,
-            "agent_name": agent_name}
-
-
-# ---------------------------------------------------------------------------
-# Owner approval of guests' requests
-# ---------------------------------------------------------------------------
-
-def _notice(db: Session, workspace: Workspace, channel: Channel, content: str, metadata: dict) -> None:
-    """A small system line in the thread (an approval decision)."""
-    import asyncio
-    from openagents.core.onm_events import Event
-    from app.business.room_messages import RecordedNotice
-    from app.services.message_staging import stage_message
-
-    ts = int(time.time() * 1000)
-    notice = Event(
-        id=str(uuid.uuid4()), network=str(workspace.id), type="workspace.message.posted",
-        source="system:share", target=f"channel/{channel.name}",
-        payload={"content": content, "message_type": "notice", "sender_name": "OpenAgents"},
-        metadata={"target_agents": ["__no_response__"], **metadata}, timestamp=ts, visibility="channel",
-    )
-    asyncio.run(stage_message(notice, workspace, db, pinned=RecordedNotice()))
-
-
-def serialize_request(db: Session, req: ThreadGuestRequest, workspace_id: str) -> dict:
-    guest = db.get(ThreadGuest, req.guest_id)
-    event = EventStore(db, workspace_id, Service()).get_events(ReceiptId(req.event_id)).get(req.event_id)
-    return {
-        "id": req.id,
-        "status": req.status,
-        "guest": {"id": req.guest_id, "name": guest.display_name if guest else "Guest"},
-        "messageId": req.event_id,
-        "content": ((event.payload or {}).get("content") if event else "") or "",
-        "createdAt": _aware(req.created_at).isoformat() if req.created_at else None,
-        "decidedAt": _aware(req.decided_at).isoformat() if req.decided_at else None,
-    }
-
-
-def pending_requests(db: Session, workspace: Workspace, channel: Channel) -> List[dict]:
-    link_ids = [l.id for l in links_for(db, str(workspace.id), channel.name)]
-    if not link_ids:
-        return []
-    rows = db.execute(select(ThreadGuestRequest).where(
-        ThreadGuestRequest.link_id.in_(link_ids), ThreadGuestRequest.status == "pending",
-    ).order_by(ThreadGuestRequest.created_at)).scalars().all()
-    return [serialize_request(db, r, str(workspace.id)) for r in rows]
-
-
-def decide_request(db: Session, workspace: Workspace, channel: Channel, request_id: str, decision: str,
-                   decided_by: str, owner_label: str):
-    """Approve (the request goes to the agent) or decline (the guest is told). Once."""
-    if decision not in ("approve", "decline"):
-        raise LinkError(400, "decision must be 'approve' or 'decline'")
-    req = db.execute(select(ThreadGuestRequest).where(ThreadGuestRequest.id == request_id)
-                     .with_for_update()).scalar_one_or_none()
-    link = db.get(ThreadGuestLink, req.link_id) if req else None
-    if (req is None or link is None or str(link.workspace_id) != str(workspace.id)
-            or link.channel_name != channel.name):
-        raise LinkError(404, "Request not found")
-    if req.status != "pending":
-        raise LinkError(409, f"This request was already {req.status}")
-    original = EventStore(db, workspace.id, Service()).get_events(ReceiptId(req.event_id)).get(req.event_id)
-    guest = db.get(ThreadGuest, req.guest_id)
-    guest_name = guest.display_name if guest else "the guest"
-    req.status = "approved" if decision == "approve" else "declined"
-    req.decided_by = decided_by
-    req.decided_at = _now()
-    verb = "approved" if decision == "approve" else "declined"
-    _notice(db, workspace, channel, f"{owner_label} {verb} {guest_name}'s request.",
-            {"share_request_update": {"id": req.id, "messageId": req.event_id, "status": req.status}})
-    release = None
-    if decision == "approve" and original is not None and guest is not None:
-        payload = dict(original.payload or {})
-        metadata = {k: v for k, v in (original.metadata_ or {}).items()
-                    if k in ("sender_email", "guest", "guest_link_id")}
-        metadata["share_released_from"] = original.id
-        metadata["share_request"] = {"id": req.id, "status": "approved"}
-        release = {"source": original.source, "target": original.target, "payload": payload, "metadata": metadata}
-    db.commit()
-    return req, release
 
 
 # ---------------------------------------------------------------------------
@@ -1176,7 +950,7 @@ def my_rooms(db: Session, user) -> List[dict]:
             "lastActivityAt": channel.last_event_at,
             "liveLink": serialize_link(live) if live else None,
             "guestCount": len([g for g in list_guests(db, ws, channel) if not g["removed"]]),
-            "pendingRequests": len(pending_requests(db, ws, channel)),
+            "pendingRequests": len(pending_guest_requests(db, str(ws.id), channel.name)),
             "keptAsWorkspace": bool(share.get("kept_as_workspace")),
         })
         out.append(jam)

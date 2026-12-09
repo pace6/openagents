@@ -114,7 +114,6 @@ HOSTED_RUNNER_ADAPTER_EDGE_EXCEPTIONS = {
 ADAPTER_EDGE_EXCEPTIONS.update(HOSTED_RUNNER_ADAPTER_EDGE_EXCEPTIONS)
 LEGACY_ADAPTER_IMPORTS = {
     ("app.routers.workspaces", "app.infrastructure.postgres.network_events"): "W4/W5 model and skill commands.",
-    ("app.services.guest_links", "app.infrastructure.postgres.network_events"): "Sharing relocation commands.",
     ("app.services.notify", "app.infrastructure.postgres.notifications"):
         "Stage notification rows in legacy producers' sessions. Removal owner: Workflow.",
     ("app.services.badge", "app.infrastructure.postgres.notifications"):
@@ -155,7 +154,6 @@ TEMPORARY_IMPORTS = {
 BRIDGE_RECEIVERS = ("app.services", "app.infrastructure", "app.business", "app.mods")
 MESSAGE_STAGING_OWNERS = {
     "app.infrastructure.postgres.bridges": "Service integrations",
-    "app.services.guest_links": "Sharing/Access",
     "app.services.workflow": "Workflow",
 }
 LEGACY_STARTUP_BRIDGES = {

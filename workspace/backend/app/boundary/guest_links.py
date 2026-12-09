@@ -4,6 +4,7 @@ from contextlib import contextmanager
 
 from app.boundary.conversations import conversation_reads
 from app.business.guest_links import GuestLinkDescription, GuestLinkReads
+from app.business.guest_relocation import MoveRoom
 
 
 def bind_guest_link_operations(posting, links, details, settings, open_scope):
@@ -28,6 +29,25 @@ def guest_link_settings(db, workspace):
     _, _, _, settings, open_scope = _binding
     with open_scope(db, workspace):
         yield settings
+
+
+def bind_guest_relocation(moves, open_scope):
+    global _relocation
+    _relocation = moves, open_scope
+
+
+def move_guest_conversation(db, user, workspace, channel, target):
+    moves, open_scope = _relocation
+    room = MoveRoom(str(channel.id), str(workspace.id), channel.name, channel.title, channel.master_agent,
+                    channel.last_event_at)
+    with open_scope(db, room.workspace):
+        return moves.move_guest_conversation(user.email, room, target)
+
+
+def accept_relocation(db, source, token, agent, relocation_id, session_id):
+    moves, open_scope = _relocation
+    with open_scope(db, str(source.id)):
+        return moves.accept_relocation(str(source.id), source.password_hash, token, agent, relocation_id, session_id)
 
 
 def serialize_description(description: GuestLinkDescription) -> dict:

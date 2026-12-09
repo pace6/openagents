@@ -16,13 +16,16 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import Enum
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from app.business.conversations import AppendedMessage, Message, UnitOfWork
 from app.business.message_delivery import check_delivery_fingerprint, delivery_fingerprint, delivery_id
 from app.business.room_messages import RoomAddress, RoomMessageStaging, RoomPostMessage
 from app.business.room_post_rules import PrivateRoomPostRefused
 from app.business.shared_facts import Agents, Messages, Rooms
+
+if TYPE_CHECKING:
+    from app.business.guest_requests import GuestRequestDetails, HeldGuestRequest
 
 MAX_MESSAGE_CHARS = 8000
 MAX_KEY_CHARS = 128
@@ -125,6 +128,11 @@ class GuestBudgets(Protocol):
 
 class GuestRequests(Protocol):
     def add(self, request: GuestRequest) -> None: ...
+    def pending(self, workspace: str, room: str) -> list[HeldGuestRequest]: ...
+    def lock(self, request: str) -> HeldGuestRequest | None: ...
+    def details(self, workspace: str, request: HeldGuestRequest) -> GuestRequestDetails: ...
+    def save_decision(self, request: HeldGuestRequest, decider: str) -> None: ...
+    def save_release(self, request: str, message_id: str) -> None: ...
 
 
 class GuestPostRefused(Exception):

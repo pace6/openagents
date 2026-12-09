@@ -1,7 +1,7 @@
 """Shared conversation reads and link settings over memory ports."""
 
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -152,18 +152,29 @@ class MemoryLinkSettings:
         self.row = self.staged
 
 
-@pytest.mark.parametrize("changes", [
-    pytest.param([{"access": "link"}, {"access": "invited"}], id="access"),
-    pytest.param([{"approval_mode": "off"}, {"approval_mode": "none"}], id="approval"),
-    pytest.param([{"can_post": False}], id="posting"),
+@pytest.mark.parametrize(("changes", "refusal"), [
+    pytest.param([{"access": "link"}, {"access": "invited"}], None, id="access"),
+    pytest.param([{"approval_mode": "off"}, {"approval_mode": "none"}, {"approval_mode": "owner"}], None, id="approval"),
+    pytest.param([{"can_post": False}], None, id="posting"),
+    pytest.param([{"approval_mode": "sometimes"}], 400, id="invalid-approval"),
 ])
-def test_guest_link_updates_the_supplied_setting(changes):
+def test_guest_link_updates_the_supplied_setting(changes, refusal):
     link = MemoryLinkSettings()
     for patch in changes:
+        expiry = NOW + timedelta(days=7) if patch.get("approval_mode") == "owner" else None
+        if expiry is not None:
+            link.row = replace(link.row, expires_at=expiry)
+        if refusal:
+            with pytest.raises(LinkError) as refused:
+                link.settings.update("workspace", "link", patch)
+            assert refused.value.status == refusal
+            continue
         saved = link.settings.update("workspace", "link", patch)
         assert all(getattr(saved, field) == value for field, value in patch.items())
         if "can_post" in patch:
             assert saved.approval_mode == "none"
+        if expiry is not None:
+            assert saved.expires_at == expiry
 
 
 def test_guest_invite_reports_only_new_addresses():
