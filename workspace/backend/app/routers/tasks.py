@@ -145,21 +145,13 @@ class AssignTaskRequest(BaseModel):
 
 def _clean_knowledge_ids(db: Session, workspace_id: str, ids: Optional[List[str]]) -> Optional[list]:
     """Keep only ids that are real, active knowledge entries of this workspace."""
-    from app.models import KnowledgeEntry
+    from app.boundary.knowledge import knowledge_reads
 
     wanted = [i for i in (ids or []) if isinstance(i, str) and i.strip()]
     if not wanted:
         return None
-    rows = db.execute(
-        select(KnowledgeEntry.id).where(
-            KnowledgeEntry.workspace_id == workspace_id,
-            KnowledgeEntry.id.in_(wanted),
-            KnowledgeEntry.status == "active",
-        )
-    ).scalars().all()
-    valid = set(rows)
-    cleaned = [i for i in wanted if i in valid]  # preserve selection order
-    return cleaned or None
+    with knowledge_reads(db, workspace_id) as knowledge:
+        return knowledge.ordered_ids(wanted) or None
 
 
 def _clean_file_ids(db: Session, workspace_id: str, ids: Optional[List[str]]) -> Optional[list]:

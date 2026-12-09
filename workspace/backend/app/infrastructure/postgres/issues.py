@@ -11,6 +11,7 @@ from app.business.issues import (
     ACTIVE_STATUSES, CARD_GAP, IssueAuthor, IssueFileFact, IssueKnowledgeFact, IssueLaneQuery, IssuePage,
 )
 from app.business.files import reader_of
+from app.business.knowledge import KnowledgePort
 from app.infrastructure.issue_discussion import link_issue_room, linked_issue_rooms
 from app.infrastructure.issue_signals import (
     append_issue_comment, issue_followers, issue_snippet,
@@ -18,11 +19,9 @@ from app.infrastructure.issue_signals import (
 )
 from app.infrastructure.postgres.conversations import _scope_state
 from app.models import (
-    Channel, FileRecord, Issue, IssueBoard, IssueComment, IssueThread, KnowledgeEntry,
+    Channel, FileRecord, Issue, IssueBoard, IssueComment, IssueThread,
     User, WorkflowRun, Workspace, WorkspaceMember, WorkspaceMembership,
 )
-from app.infrastructure.postgres.access_resources import Principal
-from app.services.access_model import can_read_knowledge
 
 logger = logging.getLogger("app.routers.issues")
 
@@ -265,17 +264,13 @@ class PostgresIssues:
         db.delete(issue)
 
 
-def _reader_principal(reader, workspace):
-    return Principal(reader.kind, reader.email, reader.role, reader.agent_name, reader.owner_email, workspace)
-
-
 class PostgresIssueAttachments:
     def __init__(self, file_records, file_access):
         self.file_records = file_records
         self.file_access = file_access
 
     @staticmethod
-    def _file_reader(reader):
+    def _attachment_reader(reader):
         return reader_of(reader.kind, email=reader.email, role=reader.role, agent_name=reader.agent_name,
                          owner_email=reader.owner_email)
 
@@ -291,27 +286,30 @@ class PostgresIssueAttachments:
             if readable is False:
                 check_readability = False
 
-    def knowledge(self, ids, reader):
-        db, workspace = _db()
-        principal = _reader_principal(reader, workspace)
-        return [IssueKnowledgeFact(row.id, active, readable)
-                for row, active, readable in self._facts(
-                    KnowledgeEntry, ids, lambda row: can_read_knowledge(db, workspace, principal, row))]
-
     def files(self, ids, reader):
         # Files answers who reads a file, with one held reader for the whole selection.
-        held = self.file_access.hold(self._file_reader(reader))
+        held = self.file_access.hold(self._attachment_reader(reader))
         return [IssueFileFact(row, active, readable)
                 for row, active, readable in self._facts(
                     FileRecord, ids, lambda row: self.file_access.readable(held, row))]
 
     def may_share_file(self, file, reader):
         # Files answers who may manage a file.
-        return self.file_access.manageable(self._file_reader(reader), file)
+        return self.file_access.manageable(self._attachment_reader(reader), file)
 
     def make_public(self, file):
         # Files' port write, staged in Issues' unit of work.
         self.file_records.make_public(file)
+
+
+class PostgresIssueAttachmentsWithKnowledge(PostgresIssueAttachments):
+    def __init__(self, file_records, file_access, knowledge: KnowledgePort):
+        super().__init__(file_records, file_access)
+        self.knowledge_reads = knowledge
+
+    def knowledge(self, ids, reader):
+        return [IssueKnowledgeFact(fact.entry.id, fact.entry.status == "active", fact.readable)
+                for fact in self.knowledge_reads.selection(ids, self._attachment_reader(reader))]
 
 
 class PostgresIssueBridges:

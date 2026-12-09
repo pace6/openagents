@@ -17,16 +17,19 @@ DELETE /v1/knowledge-folders          Delete an empty folder
 """
 
 import logging
+from dataclasses import asdict
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.boundary.knowledge import knowledge_reader, knowledge_reads
 from app.boundary.owned_change_recording import record_entry_change
+from app.business.knowledge import Entry
 from app.database import get_db
-from app.models import KnowledgeEntry, KnowledgeFolder, Workspace
+from app.models import KnowledgeEntry, Workspace
 from app.response import ResponseCode, json_response, success_response
 from app.routers.network import (
     _resolve_workspace,
@@ -36,14 +39,11 @@ from app.services import knowledge_write
 from app.boundary.public_shares import stage_knowledge_link_revocation
 from app.services.access_model import (
     agent_name_from_source,
-    can_read_knowledge,
-    filter_knowledge,
     resource_for_knowledge,
     resource_meta,
 )
 from app.services.knowledge_write import Refused
 from app.services.visibility import resolve_viewer
-from app.services import knowledge_body
 
 logger = logging.getLogger(__name__)
 
@@ -118,8 +118,9 @@ def list_knowledge_folders(network: str = Query(...), db: Session = Depends(get_
         return json_response(ResponseCode.NOT_FOUND, "Network not found")
     if not _verify_workspace_access(workspace, x_workspace_token, authorization):
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid credentials")
-    folders = db.execute(select(KnowledgeFolder.path).where(KnowledgeFolder.workspace_id == str(workspace.id)).order_by(KnowledgeFolder.path)).scalars().all()
-    return success_response({"folders": list(folders)})
+    with knowledge_reads(db, workspace.id) as knowledge:
+        folders = knowledge.folders()
+    return success_response({"folders": folders})
 
 
 @router.post("/knowledge-folders")
@@ -190,7 +191,7 @@ async def delete_knowledge_folder(network: str = Query(...), path: str = Query(.
     return success_response({"path": deleted, "status": "deleted"})
 
 
-def _serialize(entry: KnowledgeEntry, meta: Optional[dict] = None) -> dict:
+def _serialize(entry: KnowledgeEntry | Entry, meta: Optional[dict] = None) -> dict:
     return {
         **(meta or {}),
         "id": entry.id,
@@ -263,29 +264,12 @@ def list_knowledge(
     if not _verify_workspace_access(workspace, x_workspace_token, authorization):
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid credentials")
 
-    ws_id = str(workspace.id)
-    query = select(KnowledgeEntry).where(KnowledgeEntry.workspace_id == ws_id)
-    if status:
-        query = query.where(KnowledgeEntry.status == status)
-    query = query.order_by(KnowledgeEntry.updated_at.desc())
-
-    _viewer = _viewer_for(db, workspace, x_workspace_token, authorization)
-    if _viewer.machine:
-        rows = db.execute(query.offset(offset).limit(limit)).scalars().all()
-        total = db.execute(
-            select(func.count(KnowledgeEntry.id)).where(
-                KnowledgeEntry.workspace_id == ws_id,
-                KnowledgeEntry.status == (status or "active"),
-            )
-        ).scalar() or 0
-    else:
-        visible = filter_knowledge(db, ws_id, _viewer, db.execute(query).scalars().all())
-        total = len(visible)
-        rows = visible[offset:offset + limit]
-
+    viewer = _viewer_for(db, workspace, x_workspace_token, authorization)
+    with knowledge_reads(db, workspace.id) as knowledge:
+        page = knowledge.list_entries(knowledge_reader(viewer), status, offset, limit)
     return success_response({
-        "entries": [_serialize(e, _meta(db, ws_id, _viewer, e)) for e in rows],
-        "total": total,
+        "entries": [_serialize(view.entry, asdict(view.metadata)) for view in page.entries],
+        "total": page.total,
     })
 
 
@@ -300,9 +284,8 @@ def get_knowledge(
     x_workspace_token: Optional[str] = Header(None),
     authorization: Optional[str] = Header(None),
 ):
-    entry = db.execute(
-        select(KnowledgeEntry).where(KnowledgeEntry.id == entry_id, KnowledgeEntry.status == "active")
-    ).scalar_one_or_none()
+    with knowledge_reads(db, None) as knowledge:
+        entry = knowledge.locate_active(entry_id)
     if not entry:
         return json_response(ResponseCode.NOT_FOUND, "Knowledge entry not found")
 
@@ -314,12 +297,14 @@ def get_knowledge(
     if not _verify_workspace_access(workspace, x_workspace_token, authorization):
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid credentials")
 
-    _viewer = _viewer_for(db, workspace, x_workspace_token, authorization)
-    if not can_read_knowledge(db, str(workspace.id), _viewer, entry):
+    viewer = _viewer_for(db, workspace, x_workspace_token, authorization)
+    with knowledge_reads(db, workspace.id) as knowledge:
+        document = knowledge.read_entry(knowledge_reader(viewer), entry)
+    if document is None:
         return json_response(ResponseCode.FORBIDDEN, "No access to this knowledge entry")
 
-    result = _serialize(entry, _meta(db, workspace.id, _viewer, entry))
-    result["content"] = knowledge_body.read(db, entry.id)
+    result = _serialize(document.view.entry, asdict(document.view.metadata))
+    result["content"] = document.content
     return success_response(result)
 
 
@@ -341,23 +326,17 @@ def get_knowledge_by_slug(
     if not _verify_workspace_access(workspace, x_workspace_token, authorization):
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid credentials")
 
-    ws_id = str(workspace.id)
-    entry = db.execute(
-        select(KnowledgeEntry).where(
-            KnowledgeEntry.workspace_id == ws_id,
-            KnowledgeEntry.slug == slug,
-            KnowledgeEntry.status == "active",
-        )
-    ).scalar_one_or_none()
-    if not entry:
-        return json_response(ResponseCode.NOT_FOUND, "Knowledge entry not found")
-
-    _viewer = _viewer_for(db, workspace, x_workspace_token, authorization)
-    if not can_read_knowledge(db, ws_id, _viewer, entry):
+    with knowledge_reads(db, workspace.id) as knowledge:
+        entry = knowledge.entry_by_slug(slug)
+        if entry is None:
+            return json_response(ResponseCode.NOT_FOUND, "Knowledge entry not found")
+        viewer = _viewer_for(db, workspace, x_workspace_token, authorization)
+        document = knowledge.read_entry(knowledge_reader(viewer), entry)
+    if document is None:
         return json_response(ResponseCode.FORBIDDEN, "No access to this knowledge entry")
 
-    result = _serialize(entry, _meta(db, ws_id, _viewer, entry))
-    result["content"] = knowledge_body.read(db, entry.id)
+    result = _serialize(document.view.entry, asdict(document.view.metadata))
+    result["content"] = document.content
     return success_response(result)
 
 

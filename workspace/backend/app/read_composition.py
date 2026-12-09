@@ -13,6 +13,7 @@ import app.infrastructure.postgres.permission_cache  # noqa: F401
 from app.boundary.access import bind_access_reads
 from app.access import bind_workspace_access_reads
 from app.boundary.files import bind_file_publications, bind_files
+from app.boundary.knowledge import bind_knowledge
 from app.boundary.issues import bind_issues
 from app.boundary.approvals import bind_approvals
 from app.boundary.bot_post_tools import bind_bot_posts
@@ -49,6 +50,7 @@ from app.business.direct_messages import DirectMessages
 from app.business.file_publications import FilePublications
 from app.business.file_writes import FileWrites
 from app.business.files import FileReads
+from app.business.knowledge import KnowledgeReads
 from app.business.issues import IssueOperations
 from app.business.issue_discussion import IssueDiscussions
 from app.business.network_events import RoomAgentWork, WorkspaceEvents
@@ -82,6 +84,7 @@ from app.infrastructure.postgres.conversations import (
     schedule_effects,
 )
 from app.infrastructure.postgres.direct_messages import PostgresDirectMessageContext
+from app.infrastructure.postgres.knowledge import PostgresKnowledgeAccess, PostgresKnowledgeEntries
 from app.infrastructure.file_download import UrlFileDownloads
 from app.infrastructure.postgres.file_bridges import PostgresFileLinks, follow_room_folder
 from app.infrastructure.postgres.public_shares import (
@@ -95,10 +98,10 @@ from app.infrastructure.postgres.files import (
 from app.infrastructure.postgres.deferred_routing import PostgresDeferredRouting
 from app.infrastructure.url_parts import split_url
 from app.infrastructure.postgres.issues import (
-    PostgresIssueAttachments, PostgresIssueBoards, PostgresIssueBridges, PostgresIssueSignals, PostgresIssues,
+    PostgresIssueAttachmentsWithKnowledge, PostgresIssueBoards, PostgresIssueBridges, PostgresIssueSignals, PostgresIssues,
 )
 from app.infrastructure.postgres.issue_discussion import (
-    PostgresIssueDiscussionAccess, PostgresIssueDiscussionStore, PostgresIssueDiscussionWork, PostgresIssueWorkRooms,
+    PostgresIssueDiscussion, PostgresIssueDiscussionFacts, PostgresIssueDiscussionWork, PostgresIssueWorkRooms,
 )
 from app.infrastructure.postgres.network_events import PostgresAgentCommands, PostgresNetworkEvents, PostgresPresence
 from app.infrastructure.postgres.notifications import (
@@ -268,6 +271,8 @@ def bind_read_ports():
     file_reads = FileReads(file_records, file_content, file_access, max_file_size)
     bind_bot_posts(BotPosts(work, PostgresBotPostingFacts(), LegacyBotContact(), HostedBotPostRuntime(),
                            file_reads, lambda: int(time.time() * 1000)), open_read_scope)
+    knowledge = KnowledgeReads(PostgresKnowledgeEntries(), PostgresKnowledgeAccess())
+    bind_knowledge(knowledge, open_read_scope)
     file_changes = FileChanges(work, PostgresFiles())
     public_links = PostgresPublicLinks()
     public_link_staging = StagePublicLinks(public_links)
@@ -278,7 +283,7 @@ def bind_read_ports():
     bind_file_publications(FilePublications(work, file_records, file_content, file_access, PostgresPublicationRooms(),
                                             PostgresPreviewTickets(), split_url))
     issues, issue_signals = PostgresIssues(), PostgresIssueSignals()
-    issue_attachments = PostgresIssueAttachments(file_records, file_access)
+    issue_attachments = PostgresIssueAttachmentsWithKnowledge(file_records, file_access, knowledge)
     issue_bridges = PostgresIssueBridges()
     bind_owned_change_recording(
         file_changes,
@@ -339,7 +344,8 @@ def bind_read_ports():
     sharing_credentials = PostgresSharedEventAccess()
     public_approvals = PostgresPublicArtifactApprovals(approvals)
     public_shares = PublicShareOperations(
-        PostgresPublicShareWork(schedule_effects), PostgresPublicArtifacts(), public_links, StoredPublicCopies(),
+        PostgresPublicShareWork(schedule_effects), PostgresPublicArtifacts(knowledge), public_links,
+        StoredPublicCopies(knowledge),
         public_approvals, StoredPublicShareArchive(), WorkspacePublicShareAddress(),
         sharing_messages, sharing_credentials, notification_staging,
     )
@@ -373,9 +379,9 @@ def bind_read_ports():
                           watches, ApprovalExpiryRunner(approval_operations)))
     bind_room_messages(posts, open_room_post_scope)
     bind_message_staging(posts, direct, open_read_scope, schedule_parent_post)
-    issue_access = PostgresIssueDiscussionAccess(file_access)
+    issue_access = PostgresIssueDiscussionFacts(file_access, knowledge)
     discussion = IssueDiscussions(PostgresIssueDiscussionWork(schedule_effects), issues,
-                                  PostgresIssueDiscussionStore(), issue_access,
+                                  PostgresIssueDiscussion(knowledge), issue_access,
                                   issue_attachments, issue_signals, issue_approvals,
                                   PostgresIssueWorkRooms(room_lifecycle, posts, open_room_post_scope, schedule_parent_post))
     bind_issues(IssueOperations(work, issues, PostgresIssueBoards(), issue_signals,

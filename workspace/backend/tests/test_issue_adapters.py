@@ -8,16 +8,26 @@ from sqlalchemy.orm import Session
 
 from app.business.issue_discussion import IssueCopyCollision, ParticipantFact
 from app.business.issues import IssueAttachmentReader, IssueAuthor, IssueDraft, IssueFilter, IssueLaneQuery, IssueListQuery
+from app.business.knowledge import KnowledgeReads
 from app.infrastructure.postgres.conversations import open_read_scope
 from app.infrastructure.postgres.files import PostgresFileAccess, PostgresFileRecords
 from app.infrastructure.postgres.issue_discussion import (
-    PostgresIssueDiscussionAccess, PostgresIssueDiscussionStore, PostgresIssueDiscussionWork,
+    PostgresIssueDiscussion, PostgresIssueDiscussionAccess, PostgresIssueDiscussionFacts,
+    PostgresIssueDiscussionStore, PostgresIssueDiscussionWork,
 )
-from app.infrastructure.postgres.issues import PostgresIssueAttachments, PostgresIssueBoards, PostgresIssueSignals, PostgresIssues
+from app.infrastructure.postgres.issues import (
+    PostgresIssueAttachments, PostgresIssueAttachmentsWithKnowledge, PostgresIssueBoards, PostgresIssueSignals, PostgresIssues,
+)
+from app.infrastructure.postgres.knowledge import PostgresKnowledgeAccess, PostgresKnowledgeEntries
 from app.models import (
     Channel, ChannelMember, EventRecord, FileRecord, Issue, IssueAgentSharing, IssueBoard, IssueComment, IssueThread,
     KanbanTask, KnowledgeEntry, NotificationRecord, User, Workspace, WorkspaceMember, WorkspaceMembership,
 )
+
+
+@pytest.fixture
+def knowledge_reads():
+    return KnowledgeReads(PostgresKnowledgeEntries(), PostgresKnowledgeAccess())
 
 
 @pytest.fixture
@@ -626,14 +636,14 @@ def test_discussion_task_context_reads_ten_latest_nonstatus_comments(records):
         assert store.task_context(issue.id) == (issue, [(issue.created_by, f"Note {n}") for n in range(11, 1, -1)])
 
 
-def test_discussion_knowledge_references_keep_active_local_entries_in_input_order(records):
+def test_discussion_knowledge_references_keep_active_local_entries_in_input_order(records, knowledge_reads):
     """IssueDiscussionStore.knowledge_references selects active local Knowledge in input order."""
     records.knowledge("a")
     records.knowledge("z")
     records.knowledge("deleted", status="deleted")
     records.knowledge("foreign", workspace=records.other)
     with open_read_scope(records.db, records.workspace.id):
-        found = PostgresIssueDiscussionStore().knowledge_references(["z", "deleted", "foreign", "a", "z"])
+        found = PostgresIssueDiscussion(knowledge_reads).knowledge_references(["z", "deleted", "foreign", "a", "z"])
     assert [entry.id for entry in found] == ["z", "a", "z"]
 
 
@@ -678,7 +688,7 @@ def test_discussion_file_facts_check_scope_active_state_and_readability(records)
     assert {file.file_id: file.size for file, _ in facts} == {"public": 16, "private": 1}
 
 
-def test_discussion_knowledge_facts_check_scope_active_state_and_readability(records):
+def test_discussion_knowledge_facts_check_scope_active_state_and_readability(records, knowledge_reads):
     """IssueDiscussionAccess.knowledge_facts returns active, local Knowledge and read access."""
     records.knowledge("public", visibility="public")
     records.knowledge("private", visibility="private")
@@ -686,7 +696,9 @@ def test_discussion_knowledge_facts_check_scope_active_state_and_readability(rec
     records.knowledge("foreign", workspace=records.other, visibility="public")
     reader = IssueAttachmentReader("human", "reader@example.test", "member")
     with open_read_scope(records.db, records.workspace.id):
-        facts = PostgresIssueDiscussionAccess(PostgresFileAccess()).knowledge_facts(["public", "private", "deleted", "foreign"], reader)
+        facts = PostgresIssueDiscussionFacts(PostgresFileAccess(), knowledge_reads).knowledge_facts(
+            ["public", "private", "deleted", "foreign"], reader,
+        )
     assert {entry.id: readable for entry, readable in facts} == {"public": True, "private": False}
 
 
@@ -713,7 +725,7 @@ def test_bot_room_links_use_the_named_room_and_ignore_missing_names(records):
     assert records.db.get(ChannelMember, (private.id, "nok")) is None
 
 
-def test_knowledge_facts_only_include_the_workspaces_records_and_report_private_or_deleted(records):
+def test_knowledge_facts_only_include_the_workspaces_records_and_report_private_or_deleted(records, knowledge_reads):
     """IssueAttachments.knowledge supplies existence, active state and readability."""
     for key, workspace, visibility, status in (
         ("private", records.workspace, "private", "active"),
@@ -726,7 +738,7 @@ def test_knowledge_facts_only_include_the_workspaces_records_and_report_private_
                                       visibility=visibility))
     records.db.flush()
     reader = IssueAttachmentReader("human", "reader@example.test", "member")
-    adapter = PostgresIssueAttachments(PostgresFileRecords(), PostgresFileAccess())
+    adapter = PostgresIssueAttachmentsWithKnowledge(PostgresFileRecords(), PostgresFileAccess(), knowledge_reads)
     with open_read_scope(records.db, records.workspace.id):
         assert adapter.knowledge(["elsewhere"], reader) == adapter.knowledge(["missing"], reader) == []
         assert [(fact.active, fact.readable) for fact in adapter.knowledge(["deleted"], reader)] == [(False, None)]

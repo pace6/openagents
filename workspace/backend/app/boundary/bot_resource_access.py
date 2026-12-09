@@ -2,8 +2,6 @@
 
 from typing import Optional
 
-from sqlalchemy import select
-
 from app.services.access_model import Principal, agent_usable_by, explain, resource_for_knowledge
 from app.services.event_store import EventStore, ReceiptId, Service
 
@@ -55,20 +53,3 @@ def attachments_for_post(db, cfg, owner_email: Optional[str], channel, reader: O
     """
     from app.boundary.files import bot_post_attachments
     return bot_post_attachments(db, str(cfg.workspace_id), cfg.agent_name, owner_email, channel, reader, wanted)
-
-
-def _owner_of(db, workspace_id: str, agent_name: str) -> Optional[str]:
-    from app.models import WorkspaceMember
-    m = db.execute(select(WorkspaceMember).where(
-        WorkspaceMember.workspace_id == str(workspace_id), WorkspaceMember.agent_name == agent_name,
-    )).scalar_one_or_none()
-    return (m.owner_email or "").strip().lower() or None if m else None
-
-
-def knowledge_reader(db, workspace_id: str, agent_name: str, owner_email: Optional[str]):
-    _, may = bot_resource_access(db, workspace_id, agent_name, owner_email)
-    return lambda entry: may(entry, "read")
-
-
-def wake_knowledge_reader(db, workspace_id: str, agent_name: str):
-    return knowledge_reader(db, workspace_id, agent_name, _owner_of(db, workspace_id, agent_name))

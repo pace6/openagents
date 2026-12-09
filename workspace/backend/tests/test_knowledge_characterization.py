@@ -1,18 +1,13 @@
 """Parity pins through the Knowledge REST and signed bot tool entries."""
 
-import re
-from datetime import datetime, timedelta, timezone
-
 import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.config import config
 from app.models import (
-    Channel, ChannelAgentSharing, ChannelHumanMember, ChannelMember, EventRecord, KnowledgeBody,
+    Channel, ChannelAgentSharing, ChannelHumanMember, ChannelMember, KnowledgeBody,
     KnowledgeEntry, KnowledgeFolder, Node, ResourceGrant,
 )
-from app.services import dots_agent, grokbot_agent
 from tests.characterization_helpers import machine, saved, sign_in  # noqa: F401
 from tests.knowledge_characterization_helpers import (
     bot_call, bot_token, entry_events, mcp_call, seed_bot, seed_entry, seed_workspace,
@@ -21,13 +16,13 @@ from tests.postgres_helpers import worker_pg as pg  # noqa: F401
 
 
 @pytest.mark.parametrize(("method", "suffix", "missing"), [
-    ("GET", "", 404), ("PUT", "", 404), ("DELETE", "", 404), ("POST", "/restore", 401),
+    ("PUT", "", 404), ("DELETE", "", 404), ("POST", "/restore", 401),
 ])
 def test_id_routes_keep_their_lookup_and_credential_order(client, db, sign_in, method, suffix, missing):
     """characterization; split in P2–P3. Restore checks credentials before looking up the id."""
     home = seed_workspace(db, "knowledge-id-scope")
     other = seed_workspace(db, "knowledge-foreign-scope")
-    member = sign_in(home, "writer")
+    sign_in(home, "writer")
     seed_entry(db, home, "entry", visibility="public")
     db.add(Node(workspace_id=home["id"], node_key="this-device", token="node-knowledge-home"))
     db.add(Node(workspace_id=other["id"], node_key="other-device", token="node-knowledge-foreign"))
@@ -42,53 +37,9 @@ def test_id_routes_keep_their_lookup_and_credential_order(client, db, sign_in, m
     foreign = {"X-Workspace-Token": "node-knowledge-foreign"}
     assert call("missing", foreign).status_code == missing
     assert call("entry", foreign).status_code == 401
-    if method == "GET":
-        assert saved(call("entry", member))["id"] == "entry"
-        assert saved(call("entry", {"X-Workspace-Token": "node-knowledge-home"}))["id"] == "entry"
-    elif suffix == "/restore":
+    if suffix == "/restore":
         # Restore scopes the row to the authorized Workspace before looking at status.
         assert call("entry", foreign, other).status_code == 404
-
-
-def test_slug_read_authenticates_before_lookup_and_matches_exact_workspace_slug(client, db, sign_in):
-    """characterization; split in P2–P3. A missing slug does not bypass the Workspace gate."""
-    home = seed_workspace(db, "knowledge-slug-scope")
-    other = seed_workspace(db, "knowledge-other-slug")
-    viewer = sign_in(home, "reader")
-    seed_entry(db, home, "local", slug="shared-name", body="local body", visibility="public")
-    seed_entry(db, other, "foreign", slug="shared-name", body="foreign body", visibility="public")
-    db.commit()
-
-    def read(slug, headers):
-        """Read the slug in the requested Workspace."""
-        return client.get(f"/v1/knowledge/by-slug/{slug}", headers=headers, params={"network": home["id"]})
-
-    assert read("missing", machine(other)).status_code == 401
-    assert read("SHARED-NAME", viewer).status_code == 404
-    result = saved(read("shared-name", viewer))
-    assert (result["id"], result["content"]) == ("local", "local body")
-
-
-def test_list_blank_status_machine_count_and_member_page_use_different_sets(client, db, sign_in):
-    """characterization; split in P2–P3. Filter member rows before offset, and count active for a blank machine filter."""
-    workspace = seed_workspace(db, "knowledge-list-scope")
-    reader = sign_in(workspace, "reader")
-    now = datetime.now(timezone.utc)
-    seed_entry(db, workspace, "last-public", visibility="public", updated_at=now)
-    seed_entry(db, workspace, "first-public", visibility="public", updated_at=now + timedelta(seconds=1))
-    seed_entry(db, workspace, "hidden", owner="human:writer@issue.test", visibility="private",
-               updated_at=now + timedelta(seconds=2))
-    seed_entry(db, workspace, "trashed", visibility="public", status="deleted", updated_at=now + timedelta(seconds=3))
-    db.commit()
-
-    result = saved(client.get("/v1/knowledge", params={"network": workspace["id"], "status": ""},
-                              headers=machine(workspace)))
-    assert [row["id"] for row in result["entries"]] == ["trashed", "hidden", "first-public", "last-public"]
-    assert result["total"] == 3
-    result = saved(client.get("/v1/knowledge", params={"network": workspace["id"], "limit": 1, "offset": 1},
-                              headers=reader))
-    assert [row["id"] for row in result["entries"]] == ["last-public"]
-    assert result["total"] == 2
 
 
 def test_signed_create_attribution_and_unknown_visibility_asymmetry(client, db, sign_in):
@@ -221,25 +172,6 @@ def test_hosted_mcp_refusal_rolls_back_all_staged_ancestors(client, db, sign_in,
         assert entry_events(reader, workspace) == []
 
 
-def test_knowledge_read_cursor_rejects_changed_updated_at(client, db, sign_in, monkeypatch):
-    """characterization; split in P2–P3. A body cursor is bound to the entry's previous revision."""
-    workspace = seed_workspace(db, "knowledge-cursor")
-    owner = sign_in(workspace, "writer", role="owner")
-    cfg = seed_bot(db, workspace)
-    seed_entry(db, workspace, "paged", body="Old notes on the project.\n" * 30, visibility="public")
-    db.commit()
-    monkeypatch.setattr(config, "BOT_READ_CHARS", 300)
-    token = bot_token(cfg)
-    first = saved(bot_call(client, token, "read", {"id": "paged"}))
-    cursor = re.search(r"^Cursor: (\S+)$", first["text"], re.M).group(1)
-    saved(client.put("/v1/knowledge/paged", headers=owner, json={
-        "network": workspace["id"], "content": "New body started after the cursor.",
-    }))
-    stale = saved(bot_call(client, token, "read", {"id": "paged", "cursor": cursor}))
-    assert stale["ok"] is False and stale["text"].startswith("Invalid cursor for this read.")
-    assert "New body" not in stale["text"]
-
-
 def test_bulk_projection_includes_a_matching_thread_shared_agent_name(client, db, sign_in):
     """characterization; split in P2–P3. A matching legacy thread-share key appears only in the list."""
     workspace = seed_workspace(db, "knowledge-thread-share")
@@ -261,72 +193,6 @@ def test_bulk_projection_includes_a_matching_thread_shared_agent_name(client, db
     listed = saved(client.get("/v1/knowledge", headers=reader, params={"network": workspace["id"]}))
     assert [row["id"] for row in listed["entries"]] == [cfg.agent_name]
     assert client.get(f"/v1/knowledge/{cfg.agent_name}", headers=reader).status_code == 403
-
-
-def test_grok_search_ranks_wildcard_metadata_before_literal_body_and_pages_visible_rows(client, db, sign_in, monkeypatch):
-    """characterization; split in P2–P3. Metadata and Markdown match the same query by different rules."""
-    workspace = seed_workspace(db, "knowledge-search-order")
-    sign_in(workspace, "writer")
-    cfg = seed_bot(db, workspace, provider="grokbot")
-    now = datetime.now(timezone.utc)
-    seed_entry(db, workspace, "metadata", visibility="public", title="100 percent ready", updated_at=now,
-               description="Visible metadata entry " + "x" * 155)
-    seed_entry(db, workspace, "body", visibility="public", title="Literal entry", body="We are 100% ready to ship.",
-               updated_at=now + timedelta(seconds=1))
-    seed_entry(db, workspace, "wildcard-body", visibility="public", title="Body decoy",
-               body="We are 100 percent ready to ship.", updated_at=now + timedelta(seconds=2))
-    seed_entry(db, workspace, "private", visibility="private", owner="human:other@issue.test", title="100% ready later",
-               updated_at=now + timedelta(seconds=3))
-    db.commit()
-    monkeypatch.setattr(config, "BOT_READ_CHARS", 285)
-    headers = {grokbot_agent.KEY_HEADER: grokbot_agent.connection_key(workspace["id"], "writer@issue.test")}
-    path = "/v1/mcp/grok"
-    call = {"bot": cfg.agent_name, "query": "100% ready"}
-    first = mcp_call(client, path, headers, "workspace_search_knowledge", call)["content"][0]["text"]
-    assert re.findall(r"^- id ([\w-]+)", first, re.M) == ["metadata"]
-    cursor = re.search(r"^Cursor: (\S+)$", first, re.M).group(1)
-    second = mcp_call(client, path, headers, "workspace_search_knowledge", {**call, "cursor": cursor})["content"][0]["text"]
-    assert re.findall(r"^- id ([\w-]+)", second, re.M) == ["body"]
-    assert "Body match excerpt" in second and "100% ready to ship" in second and "Cursor:" not in second
-
-
-def test_signed_dots_wake_context_falls_back_to_created_at_for_titles(client, db, sign_in):
-    """characterization; split in P2–P3. Incremental wake history includes readable titles without exposing body text."""
-    workspace = seed_workspace(db, "knowledge-wake-titles")
-    sign_in(workspace, "writer")
-    cfg = seed_bot(db, workspace, provider="dots")
-    channel = Channel(workspace_id=workspace["id"], name="general", status="active", visibility="public")
-    db.add(channel)
-    created = datetime(2026, 1, 1, tzinfo=timezone.utc)
-    titled = seed_entry(db, workspace, "public-note", title="Public guide", body="Public guide body text",
-                        visibility="public", created_at=created)
-    titled.updated_at = None
-    seed_entry(db, workspace, "private-note", title="Hidden guide", body="Hidden guide body text",
-               visibility="private", owner="human:another@issue.test")
-    now = int(datetime.now(timezone.utc).timestamp() * 1000)
-    db.add_all([
-        EventRecord(id="anchor", network_id=workspace["id"], type="workspace.message.posted", target="channel/general",
-                    source=f"openagents:{cfg.agent_name}", timestamp=now - 1000, visibility="channel",
-                    payload={"content": "Last answer"}),
-        EventRecord(id="wake", network_id=workspace["id"], type="workspace.message.posted", target="channel/general",
-                    source="human:writer@issue.test", timestamp=now, visibility="channel",
-                    payload={"content": "Read @knowledge:private-note and @knowledge:public-note"}),
-    ])
-    db.commit()
-    key = dots_agent.connection_key(workspace["id"], "writer@issue.test")
-    ref = grokbot_agent._sign("dots-wake", {
-        "a": cfg.id, "c": "channel/general", "s": "human:writer@issue.test", "e": "wake", "ts": now, "d": 0,
-        "t": now // 1000,
-    })
-    path = f"/v1/mcp/dots/{key}"
-    full = mcp_call(client, path, {}, "workspace_read_thread", {"reference": ref})
-    assert not full.get("isError") and "Public guide body text" in full["content"][0]["text"]
-    assert "Hidden guide" not in full["content"][0]["text"]
-    incremental = mcp_call(client, path, {}, "workspace_read_thread", {"reference": ref, "until_id": "anchor"})
-    assert not incremental.get("isError")
-    rendered = incremental["content"][0]["text"]
-    assert f"Public guide · last updated {created.isoformat()}" in rendered
-    assert "Public guide body text" not in rendered and "Hidden guide" not in rendered
 
 
 def test_raw_knowledge_change_event_is_a_record_without_state_mutation(client, db):

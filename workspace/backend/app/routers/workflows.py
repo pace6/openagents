@@ -74,7 +74,7 @@ def _normalize_steps(
         return None, "a workflow needs at least one step"
 
     # One query validates every referenced knowledge entry.
-    from app.models import KnowledgeEntry
+    from app.boundary.knowledge import knowledge_reads
     wanted_kids = {
         str(raw.get("knowledge_id")).strip()
         for raw in steps
@@ -82,13 +82,8 @@ def _normalize_steps(
     }
     valid_kids: set = set()
     if wanted_kids:
-        valid_kids = set(db.execute(
-            select(KnowledgeEntry.id).where(
-                KnowledgeEntry.workspace_id == workspace_id,
-                KnowledgeEntry.id.in_(wanted_kids),
-                KnowledgeEntry.status == "active",
-            )
-        ).scalars().all())
+        with knowledge_reads(db, workspace_id) as knowledge:
+            valid_kids = set(knowledge.ordered_ids(list(wanted_kids)))
 
     normalized: List[Dict[str, Any]] = []
     ids: set[str] = set()

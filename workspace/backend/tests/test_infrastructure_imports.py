@@ -30,6 +30,8 @@ LEGACY_EDGES = {
     ("app.services.hermes_agent", "app.routers.bot_mcp"): "Hermes MCP endpoint lookup, removed by the agent runtimes slice.",
     ("app.services.message_attachments", "app.boundary.files"): "Attached-file reads for hosted runs, removed by the hosted-agent runtime slice.",
     ("app.services.virtual_replies", "app.boundary.files"): "The assistant-note reply's recipient file check, removed by the DM assistant notes work.",
+    ("app.services.workflow", "app.boundary.knowledge"):
+        "The current active step reference, on the Workflow session. Removal owner: Workflow.",
 }
 # These entry imports converge on the same legacy routing and agent services.
 # Each allowance applies only to the named first import and terminal edge.
@@ -45,7 +47,7 @@ ROOM_ROUTING_EDGES = (
 WORKFLOW_ROOM_ROUTING_EDGES = tuple(
     edge for edge in ROOM_ROUTING_EDGES
     if edge[0] != "app.services.guest_links"
-)
+) + (("app.services.workflow", "app.boundary.knowledge"),)
 ADAPTER_ENTRY_OWNERS = {
     ("room_messages", "app.services.workflow"): "Workflow slice.",
 }
@@ -80,6 +82,12 @@ BOT_TOOL_ADAPTER_EDGE_EXCEPTIONS = {
      ("app.services.virtual_replies", "app.boundary.files")): "Agent runtimes (P23–P25).",
     ("app.infrastructure.bot_post_runtime", "app.services.cloud_agent",
      ("app.services.yumi", "app.main")): "Agent runtimes (P23–P25).",
+    ("app.infrastructure.bot_post_runtime", "app.services.grokbot_agent",
+     ("app.services.workflow", "app.boundary.knowledge")):
+        "Workflow, or Agent runtimes (P23–P25) when bot_post_runtime stops importing cloud_agent, whichever comes first",
+    ("app.infrastructure.bot_post_runtime", "app.services.cloud_agent",
+     ("app.services.workflow", "app.boundary.knowledge")):
+        "Workflow, or Agent runtimes (P23–P25) when bot_post_runtime stops importing cloud_agent, whichever comes first",
 }
 ADAPTER_EDGE_EXCEPTIONS.update(BOT_TOOL_ADAPTER_EDGE_EXCEPTIONS)
 LEGACY_ADAPTER_IMPORTS = {
@@ -112,10 +120,17 @@ TEMPORARY_IMPORTS = {
         "Tasks slice: the linked task read before approval parking or restoration.",
     ("app.infrastructure.postgres.held_work", "app.services.approval_cards", "linked_task"):
         "Tasks slice: look up the linked task before parking or releasing held work.",
-    ("app.infrastructure.postgres.public_shares", "app.services.access_model", "can_read_knowledge"):
-        "Knowledge slice: entry readability in the artifact link check.",
-    ("app.infrastructure.postgres.public_shares", "app.services.knowledge_body", "read"):
-        "Knowledge slice: the current entry body for copies and digests.",
+    ("app.routers.agent_profile", "app.boundary.knowledge", "knowledge_reads"):
+        "Read active configured slugs and Markdown on the profile session. Removal owner: Agent Profile.",
+    ("app.routers.tasks", "app.boundary.knowledge", "knowledge_reads"):
+        "Read active ordered IDs on the task session. Removal owner: Tasks.",
+    ("app.routers.workflows", "app.boundary.knowledge", "knowledge_reads"):
+        "Read active step IDs on the Workflow session. Removal owner: Workflow.",
+    ("app.routers.thread_access", "app.boundary.knowledge", "knowledge_reads"):
+        "Check active entry readability, including the post-commit receipt recheck. "
+        "Removal owner: Sharing/Workspace push 2.",
+    ("app.infrastructure.postgres.knowledge", "app.services.knowledge_body", "read"):
+        "Knowledge P3: body read beside the legacy body writer.",
     ("app.services.web_project_archive", "app.business.file_publications", "open_bundle"):
         "Sharing/Workspace: public shares open a web project's bundle through this forwarding module "
         "until they read bundles through Files' port.",

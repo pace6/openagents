@@ -14,6 +14,7 @@ from app.business.issue_discussion import (
 )
 from app.business.files import reader_of
 from app.business.issues import IssueAuthor
+from app.business.knowledge import KnowledgePort
 from app.business.room_messages import RoomAddress, RoomMessageStaging, RoomPostMessage
 from app.business.room_routing import HumanMentionRule
 from app.business.rooms import RoomLifecycleEvent, RoomLifecycleKind, RoomLifecyclePort
@@ -22,7 +23,7 @@ from app.infrastructure.issue_signals import append_issue_comment
 from app.infrastructure.postgres.conversations import PostgresUnitOfWork, _scope_state
 from app.models import (
     Channel, FileRecord, Issue, IssueAgentSharing, IssueComment, IssueThread, KanbanTask,
-    KnowledgeEntry, User, Workspace, WorkspaceMember, WorkspaceMembership,
+    User, Workspace, WorkspaceMember, WorkspaceMembership,
 )
 from app.infrastructure.postgres.access_resources import (
     Principal,
@@ -30,7 +31,6 @@ from app.infrastructure.postgres.access_resources import (
     resource_for_agent,
     resource_for_channel,
 )
-from app.services.access_model import can_read_knowledge
 from app.services.event_store import (
     Channels, ChatKind, EventMatch, LatestMessage, ReceiptId, StartsWith,
 )
@@ -175,13 +175,17 @@ class PostgresIssueDiscussionStore:
             IssueComment.kind != "status").order_by(IssueComment.created_at.desc()).limit(10))
         return issue, [(comment.author, comment.content) for comment in comments]
 
-    def knowledge_references(self, ids):
-        rows = {row.id: _knowledge(row) for row in _active_resources(_store(), KnowledgeEntry, ids)}
-        return [rows[id_] for id_ in ids if id_ in rows]
-
     def ordered_files(self, ids):
         rows = {row.id: _file(row) for row in _active_resources(_store(), FileRecord, ids)}
         return [rows[id_] for id_ in ids if id_ in rows]
+
+
+class PostgresIssueDiscussion(PostgresIssueDiscussionStore):
+    def __init__(self, knowledge: KnowledgePort):
+        self.knowledge = knowledge
+
+    def knowledge_references(self, ids):
+        return [_knowledge(entry) for entry in self.knowledge.active_references(ids)]
 
 
 class PostgresIssueRequestAccess:
@@ -231,11 +235,16 @@ class PostgresIssueDiscussionAccess(PostgresIssueRequestAccess):
         return [(_file(row), self.file_access.readable(held, row))
                 for row in _active_resources(_store(), FileRecord, ids)]
 
+
+class PostgresIssueDiscussionFacts(PostgresIssueDiscussionAccess):
+    def __init__(self, file_access, knowledge: KnowledgePort):
+        super().__init__(file_access)
+        self.knowledge = knowledge
+
     def knowledge_facts(self, ids, reader):
-        store = _store()
-        principal = _principal(reader, store.workspace_id)
-        return [(_knowledge(row), can_read_knowledge(store.db, store.workspace_id, principal, row))
-                for row in _active_resources(store, KnowledgeEntry, ids)]
+        viewer = reader_of(reader.kind, email=reader.email, role=reader.role, agent_name=reader.agent_name,
+                           owner_email=reader.owner_email)
+        return [(_knowledge(entry), readable) for entry, readable in self.knowledge.active_facts(ids, viewer)]
 
 
 class PostgresIssueWorkRooms:

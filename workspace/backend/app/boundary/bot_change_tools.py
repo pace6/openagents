@@ -3,8 +3,9 @@
 from functools import partial
 from typing import Optional
 
-from app.boundary.bot_resource_access import bot_resource_access, knowledge_reader, opened_message_files
+from app.boundary.bot_resource_access import bot_resource_access, opened_message_files
 from app.boundary.files import BotListing, EventRecorder, bot_read, file_writes
+from app.boundary.knowledge import read_knowledge_tool, search_knowledge_tool
 from app.boundary.owned_change_recording import record_entry_change
 from app.boundary.public_shares import stage_knowledge_link_revocation
 from app.business.file_writes import BotChange, BotUpload, BotWake, NoFileWrites
@@ -90,20 +91,12 @@ async def call_knowledge_tool(db, name: str, cfg, owner_email: Optional[str], ar
 
     if name == "workspace_search_knowledge":
         try:
-            may_read = knowledge_reader(db, cfg.workspace_id, cfg.agent_name, owner_email)
-            return text_result(bot_knowledge.search(
-                db, cfg.workspace_id, cfg.agent_name, owner_email, args.get("query"),
-                args=args, may_read=may_read,
-            ))
+            return text_result(search_knowledge_tool(db, cfg.workspace_id, cfg.agent_name, owner_email, args))
         except InvalidCursor as exc:
             return text_result(str(exc), error=True)
     if name == "workspace_read_knowledge":
         try:
-            def may_read(entry):
-                return knowledge_reader(db, cfg.workspace_id, cfg.agent_name, owner_email)(entry)
-
-            got = bot_knowledge.read(db, cfg.workspace_id, cfg.agent_name, owner_email, args.get("id"),
-                                     args=args, may_read=may_read)
+            got = read_knowledge_tool(db, cfg.workspace_id, cfg.agent_name, owner_email, args)
         except InvalidCursor as exc:
             return text_result(str(exc), error=True)
         return text_result(got) if got is not None else text_result("No entry with that id that you may read.", error=True)

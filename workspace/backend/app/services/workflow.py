@@ -395,20 +395,16 @@ def _step_knowledge_block(db, workspace_id: str, step: dict) -> str:
     agent fetches it with its knowledge tool. Empty when the step has no
     knowledge_id or the entry no longer exists (snapshot may outlive it).
     """
-    from app.models import KnowledgeEntry
+    from app.boundary.knowledge import knowledge_reads
 
     kid = step.get("knowledge_id")
     if not kid:
         return ""
-    entry = db.execute(
-        select(KnowledgeEntry).where(
-            KnowledgeEntry.workspace_id == workspace_id,
-            KnowledgeEntry.id == kid,
-            KnowledgeEntry.status == "active",
-        )
-    ).scalar_one_or_none()
-    if entry is None:
+    with knowledge_reads(db, workspace_id) as knowledge:
+        entries = knowledge.active_references([kid])
+    if not entries:
         return ""
+    entry = entries[0]
     return (
         "\n\nContext document — read it with your knowledge tool before "
         f"starting:\n- “{entry.title}” → @knowledge:{entry.slug}"

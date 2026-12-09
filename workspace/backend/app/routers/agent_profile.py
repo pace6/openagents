@@ -26,7 +26,9 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models import Channel, KnowledgeEntry, Node, User, WorkspaceMember
+from app.boundary.knowledge import knowledge_reads
+from app.business.knowledge import Entry
+from app.models import Channel, Node, User, WorkspaceMember
 from app.response import ResponseCode, json_response, success_response
 from app.routers.network import AGENT_TIMEOUT, _resolve_workspace, _verify_workspace_access, live_presence
 
@@ -116,19 +118,12 @@ def member_availability(db: Session, member: WorkspaceMember, now: Optional[date
     }
 
 
-def _knowledge_by_slugs(db: Session, workspace_id: str, slugs: List[str]) -> List[KnowledgeEntry]:
+def _knowledge_by_slugs(db: Session, workspace_id: str, slugs: List[str]) -> List[Entry]:
     slugs = [s for s in (slugs or []) if isinstance(s, str) and s.strip()]
     if not slugs:
         return []
-    rows = db.execute(
-        select(KnowledgeEntry).where(
-            KnowledgeEntry.workspace_id == str(workspace_id),
-            KnowledgeEntry.slug.in_(slugs),
-            KnowledgeEntry.status == "active",
-        )
-    ).scalars().all()
-    by_slug = {r.slug: r for r in rows}
-    return [by_slug[s] for s in slugs if s in by_slug]
+    with knowledge_reads(db, workspace_id) as knowledge:
+        return knowledge.configured_entries(slugs)
 
 
 def _owner_display_name(db: Session, email: Optional[str]) -> Optional[str]:
@@ -310,20 +305,20 @@ def agent_shared_context(
         "request_approver_email": member.request_approver_email,
     }
     if apply:
-        from app.services.knowledge_body import read
-
         budget = SHARED_KNOWLEDGE_CAP
-        for entry in _knowledge_by_slugs(db, workspace.id, member.allowed_knowledge or []):
-            content = read(db, entry.id)
-            truncated = False
-            if len(content) > budget:
-                content = content[:max(0, budget)]
-                truncated = True
-            budget -= len(content)
-            item = {"slug": entry.slug, "title": entry.title, "content": content}
-            if truncated:
-                item["truncated"] = True
-            result["allowed_knowledge"].append(item)
-            if budget <= 0:
-                break
+        entries = _knowledge_by_slugs(db, workspace.id, member.allowed_knowledge or [])
+        with knowledge_reads(db, workspace.id) as knowledge:
+            for entry in entries:
+                content = knowledge.body(entry.id)
+                truncated = False
+                if len(content) > budget:
+                    content = content[:max(0, budget)]
+                    truncated = True
+                budget -= len(content)
+                item = {"slug": entry.slug, "title": entry.title, "content": content}
+                if truncated:
+                    item["truncated"] = True
+                result["allowed_knowledge"].append(item)
+                if budget <= 0:
+                    break
     return success_response(result)

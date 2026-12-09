@@ -12,23 +12,21 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
 from app.business.approval_policy import normalize_email
+from app.business.knowledge import KnowledgePort
 from app.business.public_shares import (
     ArtifactUnreadable, FileArtifact, KnowledgeArtifact, PublicLink, PublicLinkCollision, PublicLinkIdentity, SnapshotKeys,
 )
 from app.config import config
 from app.infrastructure.postgres.access import workspace_access_snapshot
 from app.infrastructure.postgres.conversations import PostgresUnitOfWork, _scope_state
-from app.models import Channel, FileRecord, KnowledgeEntry, PublicShare, Workspace, WorkspaceMember
+from app.models import Channel, FileRecord, PublicShare, Workspace, WorkspaceMember
 from app.infrastructure.postgres.access_resources import (
     Principal,
     can_manage,
     can_read_file,
     resource_for_file,
-    resource_for_knowledge,
     workspace_human_role,
 )
-from app.services.access_model import can_read_knowledge
-from app.services.knowledge_body import read as read_knowledge_body
 from app.services.web_project_archive import InvalidProjectArchive, open_archive, valid_path
 from app.infrastructure.postgres.access_identity import resolve_workspace
 from app.storage import get_file_store
@@ -51,23 +49,28 @@ class PostgresPublicShareWork(PostgresUnitOfWork):
 
 
 class PostgresArtifactActor:
-    def __init__(self, principal: Principal):
+    def __init__(self, principal: Principal, knowledge: KnowledgePort):
         self.principal = principal
+        self.knowledge = knowledge
         self.kind = principal.kind
         self.email = principal.email
         self.agent_name = principal.agent_name
 
     def may_read(self, located):
-        read = can_read_file if isinstance(located.artifact, FileArtifact) else can_read_knowledge
-        return read(_db(), located.workspace_id, self.principal, located.artifact)
+        if isinstance(located.artifact, KnowledgeArtifact):
+            return self.knowledge.readable(self.principal, located.artifact)
+        return can_read_file(_db(), located.workspace_id, self.principal, located.artifact)
 
     def may_manage(self, located):
-        resource = (resource_for_file(located.artifact) if isinstance(located.artifact, FileArtifact)
-                    else resource_for_knowledge(located.artifact))
-        return can_manage(_db(), self.principal, resource, located.workspace_id)
+        if isinstance(located.artifact, KnowledgeArtifact):
+            return self.knowledge.manageable(self.principal, located.artifact)
+        return can_manage(_db(), self.principal, resource_for_file(located.artifact), located.workspace_id)
 
 
 class PostgresPublicArtifacts:
+    def __init__(self, knowledge: KnowledgePort):
+        self.knowledge_reads = knowledge
+
     def workspace_by_network(self, network):
         row = resolve_workspace(_db(), network)
         return workspace_access_snapshot(row) if row is not None else None
@@ -83,7 +86,7 @@ class PostgresPublicArtifacts:
                                 row.storage_key, row.visibility, row.owner, row.uploaded_by, row.channel_name)
 
     def knowledge(self, key):
-        row = _db().get(KnowledgeEntry, key)
+        row = self.knowledge_reads.artifact(key)
         if row is not None:
             return KnowledgeArtifact(row.id, str(row.workspace_id), row.status, row.title, row.slug, row.visibility,
                                      row.owner, row.created_by)
@@ -94,21 +97,25 @@ class PostgresPublicArtifacts:
         )).scalar_one_or_none() is not None
 
     def caller(self):
-        return PostgresArtifactActor(_scope_state.get().store.authority.principal)
+        return PostgresArtifactActor(_scope_state.get().store.authority.principal, self.knowledge_reads)
 
     def member(self, workspace, email):
         email = normalize_email(email)
         if not email:
             return None
         role = workspace_human_role(_db(), workspace, email)
-        return PostgresArtifactActor(Principal("human", email=email, role=role, workspace_id=str(workspace.id))) if role else None
+        if not role:
+            return None
+        principal = Principal("human", email=email, role=role, workspace_id=str(workspace.id))
+        return PostgresArtifactActor(principal, self.knowledge_reads)
 
     def agent(self, workspace, agent):
         row = _db().execute(select(WorkspaceMember).where(
             WorkspaceMember.workspace_id == workspace, WorkspaceMember.agent_name == agent,
         )).scalar_one_or_none()
-        return PostgresArtifactActor(Principal("agent", agent_name=agent, workspace_id=workspace,
-                                              owner_email=row.owner_email if row else None))
+        principal = Principal("agent", agent_name=agent, workspace_id=workspace,
+                              owner_email=row.owner_email if row else None)
+        return PostgresArtifactActor(principal, self.knowledge_reads)
 
 
 class PostgresPublicLinks:
@@ -207,10 +214,13 @@ class StoredPublicImages:
 
 
 class StoredPublicCopies:
+    def __init__(self, knowledge: KnowledgePort):
+        self.knowledge = knowledge
+
     def read_artifact(self, located):
         artifact = located.artifact
         if isinstance(artifact, KnowledgeArtifact):
-            return read_knowledge_body(_db(), artifact.id).encode("utf-8")
+            return self.knowledge.body(artifact.id).encode("utf-8")
         store = get_file_store()
         try:
             return store.read(artifact.storage_key)
