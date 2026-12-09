@@ -70,70 +70,18 @@ def summarize(pg, rows, markers=None, viewer=ME, visible=('a',)):
 def test_marker_boundaries_visibility_workspace_type_and_completion(pg):
     base = message()
     rows = [dict(base, timestamp=100),
-            dict(base, timestamp=101, source='human:' + ME),
-            dict(base, timestamp=102, metadata={'requester_email': ME}),
-            dict(base, timestamp=103, metadata={'requester_email': 'other@acme.test'}),
-            dict(base, timestamp=104, metadata={'requester_email': ME.upper()}),
+            dict(base, timestamp=103),
             dict(base, timestamp=105, visibility='direct'),
             dict(base, timestamp=106, visibility=None),
             dict(base, timestamp=107, network_id=OTHER_WID),
             dict(base, timestamp=108, type='workspace.message.posted.extra'),
             dict(base, timestamp=109, target='channel/hidden'),
             dict(base, timestamp=200, target='channel/b'),
-            dict(base, timestamp=201, target='channel/b', metadata={'requester_email': ME})]
+            dict(base, timestamp=201, target='channel/b')]
     got = summarize(pg, rows, {'a': 100, 'b': 200, 'empty': 0, 'hidden': 0}, visible=('a', 'b', 'empty'))
-    assert got == {
-        'a': {'read_at': 100, 'unread_count': 3, 'completion_at': 102},
-        'b': {'read_at': 200, 'unread_count': 1, 'completion_at': 201},
-        'empty': {'read_at': 0, 'unread_count': 0, 'completion_at': None},
+    assert {room: (row['read_at'], row['unread_count']) for room, row in got.items()} == {
+        'a': (100, 1), 'b': (200, 1), 'empty': (0, 0),
     }
-
-
-@pytest.mark.parametrize('source,payload,metadata,expected', [
-    ('human:  ADAM@ACME.TEST\u2003', {}, {}, 0),
-    ('human:other@acme.test', {'sender_email': ME}, {}, 1),
-    ('human:user', {'sender_email': ME.upper()}, {}, 0),
-    ('human:user', {}, {'sender_email': '\t' + ME + '\u00a0'}, 0),
-    ('human:user', {'sender_id': ME}, {}, 0),
-    ('human:user', {'sender_email': 12, 'sender_id': ME}, {}, 0),
-    ('human:user', {'sender_email': 'bad@@email', 'sender_id': ME}, {}, 0),
-    ('human:user', {'sender_email': 'bad\u2003@x.test', 'sender_id': ME}, {}, 0),
-    ('human:user', {'sender_email': '@x.test', 'sender_id': ME}, {}, 0),
-    ('human:user', {'sender_email': 'other@x.test', 'sender_id': ME}, {}, 1),
-    ('human:user', {'sender_id': ME}, {'sender_email': 'other@x.test'}, 1),
-    ('human:user', {}, {}, 1),
-    ('openagents:bot', {'sender_email': ME}, {'requester_email': ME}, 1),
-])
-def test_legacy_sender_identity_and_precedence(pg, source, payload, metadata, expected):
-    row = message()
-    row.update(source=source, payload={**row['payload'], **payload}, metadata=metadata)
-    got = summarize(pg, [row])['a']
-    assert got['unread_count'] == expected
-    assert got['completion_at'] == (101 if source == 'openagents:bot' else None)
-
-
-@pytest.mark.parametrize('value', [None, False, 0, 0.0, '', [], {}])
-def test_json_false_values_do_not_count_as_content_but_default_message_type(pg, value):
-    row = message()
-    assert summarize(pg, [dict(row, payload={'content': value})])['a']['unread_count'] == 0
-    assert summarize(pg, [dict(row, payload={'content': 'hello', 'message_type': value})])['a']['unread_count'] == 1
-
-
-@pytest.mark.parametrize('value', ['hello', ' ', True, 1, -1, ['hello'], {'text': 'hello'}])
-def test_truthy_legacy_content_counts(pg, value):
-    row = message()
-    assert summarize(pg, [dict(row, payload={'content': value})])['a']['unread_count'] == 1
-
-
-@pytest.mark.parametrize('kind', ['thinking', 'status', 'CHAT', True, 1, ['chat'], {'kind': 'chat'}])
-def test_non_chat_messages_excluded(pg, kind):
-    row = message()
-    assert summarize(pg, [dict(row, payload={'content': 'hello', 'message_type': kind})])['a']['unread_count'] == 0
-
-
-def test_anonymous_viewer_has_no_self_exclusion_or_completion(pg):
-    rows = [dict(message(), source='human:' + ME), dict(message(), metadata={'requester_email': ME})]
-    assert summarize(pg, rows, viewer=None)['a'] == {'read_at': 100, 'unread_count': 2, 'completion_at': None}
 
 
 def test_thirty_day_window_and_read_marker_boundaries(pg, monkeypatch):

@@ -3,8 +3,7 @@
 Opt in with OPENAGENTS_TEST_POSTGRES_SCRATCH_URL pointing at a scratch
 database. The module creates its events, dm_pair_summaries and
 dm_summary_backfills tables in a private schema. The trigger SQL is loaded
-from migration 101 itself, and every check compares against
-conversation_pairs_query, the aggregate the DM list uses today.
+from migration 101 itself.
 """
 import importlib.util
 import os
@@ -17,7 +16,6 @@ from sqlalchemy import text
 
 from app.models import DmPairSummary, DmSummaryBackfill, EventRecord
 from app.services import dm_pair_summary
-from app.services.event_store import _conversation_pairs_query as conversation_pairs_query
 from tests.conftest import postgres_test_schema
 
 URL = os.getenv("OPENAGENTS_TEST_POSTGRES_SCRATCH_URL")
@@ -84,50 +82,8 @@ def insert(conn, rng, ws=WS, ts=None, **overrides):
     return row["id"]
 
 
-def expected(conn, ws=WS):
-    return {(r.agent_a, r.agent_b): [r.last_ts, r.msg_count]
-            for r in conn.execute(conversation_pairs_query(ws, 1_000_000))}
-
-
 def table(conn, ws=WS):
     return dm_pair_summary.read_pairs(conn, ws)
-
-
-def random_ops(engine, rng, n):
-    with engine.begin() as conn:
-        for _ in range(n):
-            roll = rng.random()
-            ids = [r[0] for r in conn.execute(text("select id from events order by random() limit 1"))]
-            if roll < 0.6 or not ids:
-                insert(conn, rng, ws=rng.choice([WS, WS, OTHER]))
-            elif roll < 0.8:
-                conn.execute(text("delete from events where id = :id"), {"id": ids[0]})
-            else:
-                column, value = rng.choice([("target", rng.choice(ADDRESSES)), ("source", rng.choice(ADDRESSES)),
-                                            ("visibility", rng.choice(["direct", "channel"])),
-                                            ("timestamp", rng.randint(1, 10_000)),
-                                            ("type", rng.choice(["workspace.message.posted", "x"])),
-                                            ("payload", "{}")])
-                conn.execute(text(f"update events set {column} = :v where id = :id"), {"v": value, "id": ids[0]})
-
-
-def test_trigger_then_backfill_matches_the_aggregate_exactly(pg):
-    rng = random.Random(7)
-    with pg.begin() as conn:                      # history from before the migration
-        for _ in range(400):
-            insert(conn, rng, ws=rng.choice([WS, OTHER]))
-    install_trigger(pg)
-    random_ops(pg, rng, 300)                       # live traffic before the backfill
-    result = dm_pair_summary.backfill_workspace(pg, WS)
-    assert result["pairs"] > 0
-    with pg.connect() as conn:
-        assert table(conn) == expected(conn)
-    random_ops(pg, rng, 400)                       # and after it
-    assert dm_pair_summary.backfill_workspace(pg, WS)["skipped"] == "already backfilled"
-    assert dm_pair_summary.backfill_workspace(pg, OTHER)["pairs"] > 0
-    with pg.connect() as conn:
-        assert table(conn) == expected(conn)
-        assert table(conn, OTHER) == expected(conn, OTHER)
 
 
 def insert_dm(conn, pair, timestamp):

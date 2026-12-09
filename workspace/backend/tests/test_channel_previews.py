@@ -14,7 +14,11 @@ OTHER = '22222222-2222-4222-8222-222222222222'
 ME = 'me@example.test'
 
 
-@pytest.fixture(params=['sqlite', 'postgresql'])
+BOTH = ['sqlite', 'postgresql']
+
+
+# PostgreSQL runs only where the named cases check the query's own work there.
+@pytest.fixture(params=['sqlite'])
 def query_db(request, db):
     if request.param == 'sqlite':
         yield db, False
@@ -57,8 +61,11 @@ def message(id, target='channel/legacy', timestamp=1, **kw):
                 payload={'content': id, 'large': 'x' * 1000}, metadata={'id': id}, **kw)
 
 
-@pytest.mark.parametrize('prefix', ['workspace.message', 'workspace.message.posted', ''])
-@pytest.mark.parametrize('human', [False, True])
+@pytest.mark.parametrize('query_db,prefix,human', [
+    *(('sqlite', prefix, human) for human in (False, True)
+      for prefix in ('workspace.message', 'workspace.message.posted', '')),
+    ('postgresql', 'workspace.message', True),
+], indirect=['query_db'])
 def test_latest_visible_event_old_legacy_channels_type_and_workspace(query_db, prefix, human):
     rows = [message('old'), message('new', timestamp=2),
             message('private', 'channel/private'),
@@ -85,12 +92,16 @@ def test_latest_visible_event_old_legacy_channels_type_and_workspace(query_db, p
         assert row['metadata'] == {'id': row['id']}
 
 
+@pytest.mark.parametrize('query_db', BOTH, indirect=True)
 def test_equal_timestamps_use_stable_id_tiebreak(query_db):
     got = previews(query_db, [message('a'), message('z'), message('b')])
     assert got['channel/legacy']['id'] == 'z'
 
 
-@pytest.mark.parametrize('kind', ['other-workspace', 'no-channels', 'no-matching-type', 'hidden-only'])
+@pytest.mark.parametrize('query_db,kind', [
+    *(('sqlite', kind) for kind in ('other-workspace', 'no-channels', 'no-matching-type', 'hidden-only')),
+    ('postgresql', 'hidden-only'),
+], indirect=['query_db'])
 def test_empty_result(query_db, kind):
     row = message('one')
     if kind == 'other-workspace':

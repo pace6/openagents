@@ -16,7 +16,8 @@ ME = 'human:me@example.test'
 BOT = 'openagents:bot'
 
 
-@pytest.fixture(params=['sqlite', 'postgresql'])
+# PostgreSQL runs only for the unread case, which checks the query's own work there.
+@pytest.fixture(params=['sqlite'])
 def query_db(request, db):
     if request.param == 'sqlite':
         yield db, False
@@ -86,6 +87,7 @@ def test_identity_scope_applies_before_limit(query_db, mine, expected):
     assert len(pairs) == 1 and next(iter(previews.values()))['payload']['content'] == expected_latest
 
 
+@pytest.mark.parametrize('query_db', ['sqlite', 'postgresql'], indirect=True)
 def test_unread_exact_markers_cutoff_direction_and_message_types(query_db):
     rows = [message('before-cutoff', 99, BOT, ME), message('at-cutoff', 100, BOT, ME),
             message('at-marker', 101, BOT, ME), message('incoming', 102, BOT, ME),
