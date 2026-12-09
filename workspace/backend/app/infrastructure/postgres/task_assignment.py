@@ -4,7 +4,10 @@ from dataclasses import asdict
 
 from sqlalchemy import select
 
+from app.access import resolve_current_user, verify_workspace_access
+from app.business.issues import issue_author
 from app.business.task_assignment import TaskCard, WorkflowPlan
+from app.infrastructure.postgres.access_resources import resolve_principal
 from app.infrastructure.postgres.conversations import _scope_state
 from app.models import KanbanTask, Workflow, Workspace, WorkspaceMember
 
@@ -54,6 +57,22 @@ class PostgresTaskIssueWork:
     def __init__(self, issues, discussion):
         self.issues = issues
         self.discussion = discussion
+
+    def write_allowed(self, caller):
+        store = _store()
+        return bool(verify_workspace_access(store.db.get(Workspace, store.workspace_id), caller.credential,
+                                            caller.authorization, store.db, min_role="member"))
+
+    def author(self, caller):
+        user = resolve_current_user(_store().db, caller.authorization)
+        author = issue_author(user.email if user else None, getattr(user, "display_name", None),
+                              caller.source or "human:user")
+        return author.source if author is not None else None
+
+    def machine(self, caller):
+        store = _store()
+        return resolve_principal(store.db, store.db.get(Workspace, store.workspace_id), caller.credential,
+                                 caller.authorization).machine
 
     def issue(self, issue_id):
         return self.issues.read_issue_record(issue_id).status

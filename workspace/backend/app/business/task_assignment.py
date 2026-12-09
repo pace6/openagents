@@ -44,41 +44,29 @@ class WorkflowPlan:
                 if (step.get("assignee") or {}).get("kind") == "agent"]
 
 
-class TaskIssueGate(Protocol):
-    """The caller's issue checks that Boundary owns, run when the task has an issue, in today's order."""
-
-    def check_access(self) -> None:
-        """Refuse a caller who may not write in this Workspace's issues."""
-        ...
-
-    def author(self) -> str:
-        """The caller as an issue author ("human:<email>" or "openagents:<agent>"); refuses an unknown source."""
-        ...
-
-    def machine(self) -> bool:
-        """Whether the caller is the Workspace's machine credential."""
-        ...
-
-
 @dataclass(frozen=True)
 class TaskCaller:
-    """Who runs the task.
+    """Who runs the task, as the request carries it.
 
     `source` is the source the request named, if any. `may_write_events` is whether the caller's own
     Workspace token may write events: it decides the task room and the kickoff. `credential` is that token,
-    which the kickoff is staged with.
+    which the kickoff is staged with; `authorization` is the request's bearer header. The issue facts read
+    the caller from `credential` and `authorization`.
     """
     source: str | None
     may_write_events: bool
     credential: str | None
-    issue_gate: TaskIssueGate
+    authorization: str | None
 
 
 class TaskAssignmentRefused(Exception):
-    def __init__(self, status: int, message: str):
+    """A refusal; `detail` marks the ones today's route answers as an HTTP error detail."""
+
+    def __init__(self, status: int, message: str, *, detail: bool = False):
         super().__init__(message)
         self.status = status
         self.message = message
+        self.detail = detail
 
 
 class TaskCards(Protocol):
@@ -105,6 +93,19 @@ class TaskRooms(Protocol):
 
 
 class TaskIssueWork(Protocol):
+    def write_allowed(self, caller: TaskCaller) -> bool:
+        """Whether the caller may write in this Workspace's issues (a member role or more)."""
+        ...
+
+    def author(self, caller: TaskCaller) -> str | None:
+        """The caller as an issue author: the signed-in person, else the named source when it names a
+        person or an agent ("human:<x>" or "openagents:<x>", "human:user" when none is named); None otherwise."""
+        ...
+
+    def machine(self, caller: TaskCaller) -> bool:
+        """Whether the caller is the Workspace's machine credential."""
+        ...
+
     def issue(self, issue_id: str) -> str:
         """The issue's status; an unknown issue is refused as Issues refuses it."""
         ...
@@ -194,16 +195,18 @@ class TaskAssignment:
             return self.cards.task(task_id)
 
     def _check_issue(self, caller, card, agent):
-        gate = caller.issue_gate
-        gate.check_access()
+        if not self.issue_work.write_allowed(caller):
+            raise TaskAssignmentRefused(403, "You do not have access to this action in this workspace", detail=True)
         if self.issue_work.issue(card.issue_id) == "closed":
             raise TaskAssignmentRefused(400, "Reopen the issue before starting work")
-        author = gate.author()
+        author = self.issue_work.author(caller)
+        if author is None:
+            raise TaskAssignmentRefused(422, "Source must identify a human or agent", detail=True)
         names = [bare_agent(agent) or bare_agent(card.assignee)]
         if card.workflow_id:
             plan = self.workflows.workflow(card.workflow_id)
             names = plan.step_agents() if plan else []
-        if not gate.machine():
+        if not self.issue_work.machine(caller):
             for name in filter(None, names):
                 if self.issue_work.request_right(card.issue_id, name, author.removeprefix("human:")) == "no":
                     raise TaskAssignmentRefused(

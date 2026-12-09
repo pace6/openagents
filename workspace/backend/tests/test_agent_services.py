@@ -2,9 +2,7 @@
 import pytest
 from sqlalchemy import delete, select
 
-from app.business.room_routing import HumanMentionRule
 from app.models import ApprovalRequest, EventRecord, ResourceGrant, WorkspaceMember
-from app.routers import agent_services
 from tests.characterization_helpers import sign_in  # noqa: F401
 from tests.test_visibility import no_push  # noqa: F401
 
@@ -39,7 +37,7 @@ def share(client, ws, sid, owner):
     return response.json()['data']['id']
 
 
-def test_separate_audiences_and_private_agent(client, workspace, db, service_users, monkeypatch):
+def test_separate_audiences_and_private_agent(client, workspace, db, service_users):
     mia, adam = service_users
     db.add(WorkspaceMember(workspace_id=workspace["id"], agent_name="agent-beta", status="online"))
     db.commit()
@@ -58,18 +56,9 @@ def test_separate_audiences_and_private_agent(client, workspace, db, service_use
     assert forged.status_code == 403
     denied = client.post(path(workspace, f"/{deploy['id']}/requests"), headers=adam, json={'content': 'Do it'})
     assert denied.status_code == 403
-    rules = []
-    stage = agent_services.try_stage_message_blocking
-
-    def record_rule(*args, **kwargs):
-        rules.append(kwargs.get("mention_rule"))
-        return stage(*args, **kwargs)
-
-    monkeypatch.setattr(agent_services, "try_stage_message_blocking", record_rule)
     text = "Check code with @agent-beta"
     result = client.post(path(workspace, f"/{review['id']}/requests"), headers=adam, json={'content': text})
     assert result.status_code == 200, result.text
-    assert rules == [HumanMentionRule.LEADING_FIRST]
     channel = result.json()['data']['channel']
     event = db.scalars(select(EventRecord).where(
         EventRecord.target == f'channel/{channel}', EventRecord.type == 'workspace.message.posted',

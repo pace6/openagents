@@ -16,7 +16,7 @@ between columns as the agent reports progress.
 import logging
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, Header, Path, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -416,9 +416,10 @@ def assign_task(
     if not _verify_workspace_access(workspace, x_workspace_token, authorization):
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid credentials")
     try:
-        card = assign_task_run(db, workspace, body.network, task_id, body.agent, body.source,
-                               x_workspace_token, authorization)
+        card = assign_task_run(db, workspace, task_id, body.agent, body.source, x_workspace_token, authorization)
     except TaskAssignmentRefused as refusal:
+        if refusal.detail:
+            raise HTTPException(refusal.status, refusal.message) from refusal
         return json_response(refusal.status, refusal.message)
     return success_response(_serialize_task(card))
 

@@ -41,6 +41,17 @@ class IssueAuthor:
     name: str
 
 
+def issue_author(email: str | None, display_name: str | None, source: str,
+                 source_name: str | None = None) -> IssueAuthor | None:
+    """The author of an issue write: the signed-in person (`email`), else the named source when it names a
+    person or an agent; None for any other source."""
+    if email:
+        return IssueAuthor(f"human:{email}", display_name or email)
+    if not source.startswith(("human:", "openagents:")) or not source.split(":", 1)[1].strip():
+        return None
+    return IssueAuthor(source, (source_name or "").strip() or source.split(":", 1)[1])
+
+
 @dataclass(frozen=True)
 class IssueKnowledgeFact:
     id: str

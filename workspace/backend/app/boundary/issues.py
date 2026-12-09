@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.access import resolve_current_user, role_at_least, verify_workspace_access
 from app.business.issue_discussion import IssueDiscussionPort, LinkedIssueRoom, RequestAgent, SharingMode
-from app.business.issues import IssueAuthor, IssueRecord, IssueRejected, IssuesPort, IssueViewer
+from app.business.issues import IssueRecord, IssueRejected, IssuesPort, IssueViewer, issue_author as author_of
 from app.boundary.access import resolve_viewer
 from app.services.workspace_directory import resolve_workspace
 
@@ -83,11 +83,7 @@ def issue_access(network, db, token, authorization, write=False):
 
 def issue_author(db, authorization, source, source_name=None):
     user = resolve_current_user(db, authorization)
-    if user:
-        return IssueAuthor(f"human:{user.email}", getattr(user, "display_name", None) or user.email)
-    if not source.startswith(("human:", "openagents:")) or not source.split(":", 1)[1].strip():
-        return None
-    return IssueAuthor(source, (source_name or "").strip() or source.split(":", 1)[1])
+    return author_of(user.email if user else None, getattr(user, "display_name", None), source, source_name)
 
 
 def require_issue_author(db, authorization, source, source_name=None):
