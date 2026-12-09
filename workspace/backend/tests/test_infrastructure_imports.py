@@ -66,6 +66,30 @@ LEGACY_ADAPTER_IMPORTS = {
 }
 # These imports are permitted by the tier rules and tracked until their owners move them.
 TEMPORARY_IMPORTS = {
+    ("app.boundary.bot_tool_dispatch", "app.services", "bot_context"):
+        "Bot tools Boundary (P20): choose the wake or free tool context after the provider's credential prelude.",
+    ("app.boundary.bot_tool_dispatch", "app.services", "bot_post"):
+        "Bot tools Boundary (P20): dispatch free room inventory and posting.",
+    ("app.boundary.bot_tool_dispatch", "app.services", "bot_rooms"):
+        "Bot tools Boundary (P20): bot room reads and assistant history.",
+    ("app.routers.bot_mcp", "app.services", "bot_rooms"):
+        "Bot tools Boundary (P20): take the hosted MCP room tool catalogue from the legacy dispatcher.",
+    ("app.services.bot_context", "app.services.grokbot_agent", "touch_contact"):
+        "Agent runtimes (P23–P25): commit provider contact before a free-context tool dispatch.",
+    ("app.services.bot_post", "app.services.cloud_agent", "_post_response"):
+        "Bot tools Boundary (P20): send a free bot post through the runtime's Room and DM entry.",
+    ("app.services.grokbot_agent", "app.services.cloud_agent", "_post_response"):
+        "Bot tools Boundary (P20): send a context reply through the runtime's Room and DM entry.",
+    ("app.infrastructure.postgres.room_messages", "app.services", "room_routing"):
+        "Room recipient selection (P21): get deterministic and model-based targets from the legacy routing service.",
+    ("app.infrastructure.postgres.room_messages", "app.services.room_notices", "stage_system_notice"):
+        "Router provider and notices (P28): append quiet notices in the room post's transaction.",
+    ("app.infrastructure.postgres.deferred_routing", "app.services", "room_routing"):
+        "Room recipient selection (P21): ask the legacy recipient model before applying a deferred choice.",
+    ("app.infrastructure.postgres.room_completion", "app.services", "room_completion"):
+        "Room recipient selection (P21): prepare and apply the continuation of a saved answer.",
+    ("app.routers.events", "app.services.room_completion", "latest_human"):
+        "Room recipient selection (P21): check the current root before manual continuation.",
     ("app.infrastructure.postgres.room_messages", "app.services.review_handoff", "reviewer_targets"):
         "Workflow slice: review handoff reads the owned request right.",
     ("app.infrastructure.postgres.scheduled_messages", "app.access", "verify_workspace_access"):
