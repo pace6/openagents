@@ -16,6 +16,7 @@ from app.access import bind_workspace_access_reads
 from app.boundary.files import bind_file_publications, bind_files
 from app.boundary.knowledge import bind_knowledge, bind_knowledge_writes
 from app.boundary.issues import bind_issues
+from app.boundary.glance import bind_glance
 from app.boundary.approvals import bind_approvals
 from app.boundary.bot_post_tools import bind_bot_posts
 from app.boundary.bot_rooms import bind_bot_room_reads
@@ -67,6 +68,7 @@ from app.business.room_list import RoomList
 from app.business.file_publications import FilePublications
 from app.business.file_writes import FileWrites
 from app.business.files import FileReads
+from app.business.glance import Glance
 from app.business.knowledge import KnowledgeReads
 from app.business.knowledge_writes import KnowledgeWrites
 from app.business.issues import IssueOperations
@@ -96,6 +98,10 @@ from app.infrastructure.postgres.access import (
 )
 from app.infrastructure.direct_message_effects import DirectPostEffects
 from app.infrastructure.file_storage import StoredFileContent
+from app.infrastructure.glance import HttpGlanceModel, RedisGlanceCards
+from app.infrastructure.postgres.glance import (
+    PostgresGlanceBots, PostgresGlanceHistory, PostgresGlanceSettings, PostgresGlanceWork,
+)
 from app.infrastructure.postgres.agent_lifecycle import PostgresAgentLifecycle
 from app.infrastructure.postgres.approvals import (
     PostgresApprovalAccess, PostgresApprovalMessages, PostgresApprovalPolicies, PostgresApprovalSubjects, PostgresApprovals,
@@ -370,7 +376,26 @@ def bind_read_ports():
 
     from app.services import cloud_agent as hosted_runtime
 
+    def snapshot_glance_target(cfg):
+        from app.services.changbot_agent import CHANGBOT_PROVIDER, _pixelbot_target
+
+        if cfg.provider == CHANGBOT_PROVIDER:
+            return _pixelbot_target(cfg.runtime.api_key)
+        return None
+
+    async def read_glance_capabilities(target):
+        from app.services.hermes_agent import capabilities
+
+        return await capabilities(target)
+
     hosted_configs = PostgresHostedConfigs()
+    glance_bots = PostgresGlanceBots(hosted_configs, snapshot_glance_target, read_glance_capabilities)
+    bind_glance(
+        Glance(PostgresGlanceSettings(), glance_bots, HttpGlanceModel(), RedisGlanceCards(),
+               PostgresGlanceHistory(), access, work, PostgresGlanceWork(),
+               enabled=lambda: bool(config.GLANCE_LLM_API_KEY), clock=time.time),
+        open_read_scope,
+    )
     hosted_runs = HostedRuns(work, hosted_configs, CloudRunners(), PostgresHostedPresence(), PostgresRunRecords(),
                              CloudErrors(), lifecycle, hosted_runtime._submit_resume)
     hosted_run_entries.bind_hosted_runs(hosted_runs)

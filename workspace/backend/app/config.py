@@ -179,7 +179,7 @@ class Config:
     # "chat" (OpenAI-compatible chat model) or "decisions" (a decisions model such as
     # TypeSafe Jev behind OpenRouter's /api/alpha/decisions; base URL then ends in /api/alpha).
     MESSAGE_ROUTER_API: str = os.environ.get("MESSAGE_ROUTER_API", "chat").strip().lower()
-    # What matters now, on the phone app's home (services/glance.py). Its own key,
+    # What matters now, on the phone app's home (app/business/glance.py). Its own key,
     # never the routers': off without it, on for every member with it.
     GLANCE_LLM_API_KEY: str = os.environ.get("GLANCE_LLM_API_KEY", "")
     GLANCE_LLM_BASE_URL: str = os.environ.get("GLANCE_LLM_BASE_URL", "https://openrouter.ai/api/v1")

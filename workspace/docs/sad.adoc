@@ -309,6 +309,7 @@ endlegend
 |DM |Direct chat, assistant note |Yes |AssistantNotes
 |Inbox |The items waiting for an agent: messages and issue comments addressed to it |No |Inbox
 |Watch |A watch on another participant's progress |No |Watches, WatchAccess, WatchSubjects, WatchMessages, WatchDelivery, WatchWork
+|Glance |A person's card of what matters now, who picks it and what they put away |No |GlanceSettings, GlanceBots, GlanceModel, GlanceCards, GlanceHistory, GlanceWork
 |Hosted runs |A run of a hosted agent on an item, and its record while the far side works |No |HostedConfigs, HostedRunners, HostedPresence, RunRecords, HostedErrors
 |Issues |Board, issue, comment |Yes |Boards, Issues, IssueAttachments, IssueSignals, IssueBridges, IssueDiscussionStore, IssueDiscussionAccess, IssueWorkRooms
 |Files |File and folder |Yes |Files, FileRecords, FileContent, FileAccess, FileLinks, FilePlacement, UploadNotes, FileDownloads, FileEvents
@@ -1131,6 +1132,21 @@ Notification creation answers 404 for a missing Workspace, 401 for refused crede
 
 Notification staging flushes the row to obtain its id. A push-enabled row registers dispatch after its commit. Delivery checks the committed row in a separate session before sending, and uses the saved recipient, sender, reason and action reference. Rollback leaves no row to deliver. A failed push leaves the notification saved. Approval, guest-share and ordinary high-priority notifications keep their own reasons and links. The phone badge adds unread active mentions and direct messages addressed to the person to the number of distinct pending approval references addressed to the person. It spans Workspaces and counts a pending approval even if its notice was read or dismissed. The account entry and APNs use those same two reads. The result is capped at 999.
 
+*A4. Person: see what matters now across my rooms.* Why: one look tells me what needs me.
+
+[cols=",,",options="header",]
+|===
+|Sub use case |Driving port |Driven ports
+|Person: read my card |`read(workspace, viewer)` |`GlanceSettings.choice`, `GlanceBots.members`, `GlanceBots.targets`, `Access.hidden++_++rooms`, `GlanceHistory.rooms`, `GlanceHistory.recent`, `GlanceHistory.still`, `GlanceSettings.put++_++away`, `GlanceCards.kept`, `GlanceCards.failed`, `GlanceCards.claim`
+|System: refresh that card with the picker its read claimed |`refresh(workspace, viewer, picker)` |`GlanceWork.reading`, `GlanceSettings.choice`, `GlanceBots.members`, `GlanceBots.targets`, `GlanceBots.capability`, `GlanceBots.answer` or `GlanceModel.answer`, `Access.hidden++_++rooms`, `GlanceHistory.rooms`, `GlanceHistory.recent`, `GlanceHistory.still`, `GlanceSettings.put++_++away`, `GlanceCards.kept`, `GlanceCards.save++_++kept`, `GlanceCards.save++_++failed`
+|Person: see my picker options, or choose one |`choices(viewer)`, `choose(viewer, picker)` |`GlanceSettings.choice`, `GlanceBots.members`, `GlanceBots.targets`, `GlanceBots.capability`, `GlanceSettings.save++_++choice`
+|Person: put away an item or undo that |`put++_++away(workspace, viewer, item, over)` |`GlanceSettings.choice`, `GlanceCards.kept`, `GlanceSettings.put++_++away`, `GlanceSettings.save++_++put++_++away`
+|===
+
+Boundary requires a signed-in human with an email and Workspace member, admin or owner role after the Workspace credential check. It takes the response snapshot before starting a background refresh and gives the worker the exact claimed picker. The worker rechecks that choice. It closes its own read session before asking a model. Listing bot choices, choosing a bot and refreshing with a bot release their transaction before the gateway's capability read. A valid picker change or dismissal commits the person's setting in the request transaction.
+
+The card reads active rooms the person may see, excluding direct chats, routine rooms and service rooms. It reads up to 48 hours of eligible chat and checks the backing message for each kept item. The first card needs eligible chat. A later Workspace refresh needs a newer message and waits at least one hour after the last answer. The bot window is three hours, with the bot's advertised input limit. An attempt claims a slot for ten minutes on Workspace or one hour on a bot. A failure records its time and retains the previous card. A selected bot that cannot answer is never replaced by the Workspace picker. The person can turn the card off. A card keeps up to three items and the person can dismiss one in their own settings and undo this later.
+
 [[14-driven-ports-and-their-contracts]]
 === 1.4 Driven ports and their contracts
 
@@ -1274,6 +1290,12 @@ For a raw event, a presented person’s bearer identity takes precedence over th
 |RequestRooms: `event++_++write++_++allowed`, `stage++_++room`, `link++_++service`, `stage++_++post`, `keep++_++director` |The room a request starts in, and its first message |`event++_++write++_++allowed` reports whether the Workspace’s current shared credential is accepted for an event write; the check uses SharedEventAccess. `stage++_++room` stages the room and its create event through Room’s lifecycle port, and reports a refusal by Room’s rules with nothing staged. `link++_++service` stages the service the room serves. `stage++_++post` stages the first message through Room’s message port and returns it with its notices, or reports that the room refused it with nothing staged. `keep++_++director` stages the room’s director. The starter owns every commit. |That the first message reaches an agent.
 |StarterFacts: `service`, `service++_++act` |Service startup facts |Reads the named service in the Workspace. Service startup checks the service right and its backing agent before validating the trimmed content. The service act fact comes from `access++_++model.can++_++use++_++service` until Sharing/Workspace push 2. Agent startup reads the agent from Agents and its use without room sharing from Access. |A room, a commit or a posted kickoff.
 |ServiceAgreementsStore: `service`, `backing++_++agent`, `reviewer`, `all++_++services`, `service++_++act`, `save` |Service agreements and list entries |Reads the service and the backing agent as stored. `reviewer` reads current member, admin or owner membership. `all++_++services` orders by creation time. `service++_++act` reads the caller's service act fact through `access++_++model.can++_++use++_++service` until Sharing/Workspace push 2 moves the read. `save` stages the agreement on the loaded row or creates a service for this owner. |A grant on the backing agent, an accepted service request or a commit.
+|GlanceSettings: `choice`, `save++_++choice`, `put++_++away`, `save++_++put++_++away` |A person's picker and dismissed items in this Workspace |Reads both settings on the bound session, stages their values in that transaction, and leaves the commit to Glance. |Whether a requested picker or dismissal is allowed.
+|GlanceBots: `members`, `targets`, `capability`, `answer` |Workspace bot membership and answer-only destinations |Reads non-removed member names, owners and labels. Snapshots active supported targets through HostedConfigs. Reads answer capability and requests one answer through the chosen gateway. |The selected bot answering or still being available at refresh time.
+|GlanceModel: `answer` |The Workspace Glance model |Asks with the supplied instructions and text, returns the decoded answer and usage from the configured provider. |A valid or useful model answer.
+|GlanceCards: `kept`, `save++_++kept`, `failed`, `save++_++failed`, `claim` |A person's cached card and refresh attempt |Reads and saves the card and failure timestamp under the supplied keys and expiry. Claims a refresh once for the supplied interval. |The cache being available or a claimed attempt succeeding.
+|GlanceHistory: `rooms`, `recent`, `still` |Active non-service rooms and candidate messages |Reads the active room titles, time-scoped posted candidates in the selected rooms and the non-recalled backing IDs. |A stored item remaining visible to the person.
+|GlanceWork: `reading` |The refresh input's own database session |Opens a Workspace read scope and closes its session at scope exit, before asking the model. |Any database commit in a refresh.
 |===
 
 [[15-rules-the-operations-carry-from-the-vision]]

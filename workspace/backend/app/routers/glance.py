@@ -1,4 +1,4 @@
-"""What matters now in the caller's rooms (services/glance.py, Pixel Team #93).
+"""What matters now in the caller's rooms (Pixel Team #93).
 
 GET /v1/glance?network=          what the card shows, and who picks it
 GET /v1/glance/choices?network=  the caller's own bots, and which of them can pick
@@ -11,10 +11,10 @@ from fastapi import APIRouter, BackgroundTasks, Depends, Header
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
+from app.boundary.glance import glance_for, refresh_glance
 from app.database import get_db
 from app.response import ResponseCode, json_response, success_response
 from app.routers.sharing import _load
-from app.services import glance
 
 router = APIRouter(prefix="/v1/glance", tags=["Glance"])
 
@@ -49,9 +49,8 @@ def get_choices(
     ctx, err = _member(db, network, x_workspace_token, authorization)
     if err:
         return err
-    wid, email = str(ctx.wid), ctx.viewer.email
-    return success_response({"enabled": glance.enabled(), "by": glance.chosen(db, wid, email),
-                             "bots": glance.own_bots(db, wid, email)})
+    with glance_for(db, str(ctx.wid)) as glance:
+        return success_response(glance.choices(ctx.viewer))
 
 
 @router.put("/by")
@@ -64,8 +63,9 @@ def put_by(
     ctx, err = _member(db, body.network, x_workspace_token, authorization)
     if err:
         return err
-    if not glance.choose(db, str(ctx.wid), ctx.viewer.email, body.by):
-        return json_response(ResponseCode.BAD_REQUEST, "Choose workspace, off, or a bot of your own that can answer")
+    with glance_for(db, str(ctx.wid)) as glance:
+        if not glance.choose(ctx.viewer, body.by):
+            return json_response(ResponseCode.BAD_REQUEST, "Choose workspace, off, or a bot of your own that can answer")
     return success_response({"by": body.by})
 
 
@@ -79,8 +79,10 @@ def put_over(
     ctx, err = _member(db, body.network, x_workspace_token, authorization)
     if err:
         return err
-    if not glance.put_away(db, str(ctx.wid), ctx.viewer.email, body.message_id, body.over):
-        return json_response(ResponseCode.NOT_FOUND, "That is not on your card")
+    workspace_id = str(ctx.wid)
+    with glance_for(db, workspace_id) as glance:
+        if not glance.put_away(workspace_id, ctx.viewer, body.message_id, body.over):
+            return json_response(ResponseCode.NOT_FOUND, "That is not on your card")
     return success_response({"message_id": body.message_id, "over": body.over})
 
 
@@ -95,9 +97,9 @@ def get_glance(
     ctx, err = _member(db, network, x_workspace_token, authorization)
     if err:
         return err
-    if not glance.enabled():
-        return success_response({"enabled": False, "items": [], "made_at": None, "refreshing": False})
-    shown, by = glance.read(db, str(ctx.wid), ctx.viewer)
-    if by:
-        background_tasks.add_task(glance.make, str(ctx.wid), ctx.viewer, by)
-    return success_response(shown)
+    workspace_id = str(ctx.wid)
+    with glance_for(db, workspace_id) as glance:
+        result = glance.read(workspace_id, ctx.viewer)
+    if result.claimed_picker:
+        background_tasks.add_task(refresh_glance, workspace_id, ctx.viewer, result.claimed_picker)
+    return success_response(result.card)
