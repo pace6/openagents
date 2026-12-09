@@ -27,6 +27,8 @@ from app.services.event_store import (
     EventStore, GuestAnchor, Latest, Like, MessageIds, PollMatch, PollResult, PollScope,
     PollWindow, ReceiptId, Service, Viewer, VirtualRoom, Visibility,
 )
+from app.services.poll_queries import stream_head
+
 
 logger = logging.getLogger(__name__)
 _effects = ThreadPoolExecutor(max_workers=1, thread_name_prefix="conversation-effects")
@@ -358,10 +360,14 @@ class PostgresInbox:
 
     def after(self, agent, query):
         scope = _scope_state.get()
+
+        def head():
+            return stream_head(scope.store.db, scope.store.workspace_id, query.event_type, query.channel, query.target)
+
         page = scope.store.fetch_inbox(
             agent, query.after, query.limit, query.event_type, scope=_scope(query),
             before=query.before, sort=query.sort, search=query.search, exclude_message_types=query.exclude_message_types,
-            hidden_targets=query.hidden_targets, dm_addresses=query.dm_addresses, head=scope.head,
+            hidden_targets=query.hidden_targets, dm_addresses=query.dm_addresses, head=scope.head or head,
             after_commit=self.work.after_commit,
         )
         if page.scanned_cursor is not None:

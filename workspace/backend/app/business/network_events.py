@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import ClassVar, Protocol
 
-from app.business.conversations import Poll, UnitOfWork
+from app.business.conversations import Poll, UnitOfWork, finish_poll_page, require_visible_poll_room
 
 
 logger = logging.getLogger(__name__)
@@ -59,6 +59,10 @@ class NetworkEventPage:
     invalid_conversation: bool
     scanned_cursor: str | None
     scanned_more: bool | None
+    has_more: bool = False
+    oldest_id: str | None = None
+    newest_id: str | None = None
+    next_cursor: str | None = None
 
 
 @dataclass(frozen=True)
@@ -156,6 +160,7 @@ class WorkspaceEvents:
         self.presence = presence
 
     def poll_network_events(self, query: Poll) -> NetworkEventPage:
+        require_visible_poll_room(query)
         self.work.open()
         try:
             page = self.events.page(query)
@@ -163,7 +168,7 @@ class WorkspaceEvents:
         except Exception:
             self.work.rollback()
             raise
-        return page
+        return finish_poll_page(page, query)
 
     def submit_agent_command(self, command: AgentCommand) -> AgentCommand:
         return _commit_command(self.work, self.commands, command)

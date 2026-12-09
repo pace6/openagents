@@ -31,8 +31,10 @@ def test_read_room_selects_unrecalled_messages_and_leaves_out_routing_copies():
 def test_read_dm_uses_the_conversation_page():
     operations = reads()
     query = Poll(None, None, "human:a,human:b", None, None, None, "desc", 10, None, None, None, set(), None)
-    operations.messages.page.return_value = Page(["private reply"])
-    assert operations.read_dm(query).rows == ["private reply"]
+    reply = Message("reply", "workspace", "workspace.message.posted", "human:a", "human:b", 1,
+                    {"content": "private reply"}, {}, "private")
+    operations.messages.page.return_value = Page([reply])
+    assert operations.read_dm(query).rows == [reply]
     operations.messages.page.assert_called_once_with(query)
     operations.work.commit.assert_called_once()
 

@@ -313,7 +313,7 @@ def test_dm_poll_uses_the_read_driving_port_and_returns_its_page(client, workspa
     class ReadPort:
         def read_dm(self, request):
             calls.append(request)
-            return Page([expected])
+            return Page([expected], oldest_id=expected.id, newest_id=expected.id)
 
     _, open_scope = conversations._binding
     monkeypatch.setattr(conversations, "_binding", (ReadPort(), open_scope))

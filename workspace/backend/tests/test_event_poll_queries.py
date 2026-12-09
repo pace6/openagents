@@ -106,8 +106,8 @@ def test_inbox_returns_only_rows_naming_the_agent_after_its_cursor(db, workspace
         assert [row.id for row in page.rows] == [items[1]]
 
 
-def test_a_message_saved_late_and_stamped_earlier_still_reaches_its_agent(client, workspace, db):
-    # Through GET /v1/events until the inbox next_cursor moves out of the router (#139 group 2, 3.1).
+def test_a_message_saved_late_and_stamped_earlier_still_reaches_its_agent(workspace, db):
+    """Inbox.after uses PostgreSQL's recipient filter and the settled stream head for the cursor."""
     net, ch = workspace["id"], f"channel/{workspace['channel']['name']}"
     now = now_ms()
 
@@ -118,19 +118,16 @@ def test_a_message_saved_late_and_stamped_earlier_still_reaches_its_agent(client
         db.commit()
 
     def poll(after=None):
-        params = {"network": net, "type": "workspace.message.posted", "target_agents": "alpha"}
-        if after:
-            params["after"] = after
-        return client.get("/v1/events", params=params,
-                          headers={"X-Workspace-Token": workspace["token"]}).json()["data"]
+        with conversation_reads(db, net, viewer=machine(workspace)) as operations:
+            return operations.take_inbox("alpha", inbox_poll(after, "workspace.message.posted", 50))
 
     add("ev-old", ["alpha"], now - 60_000)
     first = poll()
     add("ev-other", ["beta"], now - 1_000)        # someone else's message, visible at once
-    second = poll(first["next_cursor"])            # alpha polls while its own message is still routing
+    second = poll(first.next_cursor)             # alpha polls while its own message is still routing
     add("ev-late", ["alpha"], now - 2_000)         # saved late, stamped before ev-other
-    third = poll(second["next_cursor"])
-    assert "ev-late" in [e["id"] for e in third["events"]]
+    third = poll(second.next_cursor)
+    assert "ev-late" in [event.id for event in third.rows]
 
 
 def test_a_type_prefix_matches_with_like_semantics(db, workspace):

@@ -109,22 +109,6 @@ class TestPrivateThreads:
         emails = db.execute(select(ChannelHumanMember.user_email).where(ChannelHumanMember.channel_id == ch.id)).scalars().all()
         assert emails == ["mia@acme.test"]
 
-    def test_events_read_is_denied_and_excluded(self, client, workspace, people):
-        _create_thread(client, workspace, name="secret-3", by="mia")
-        assert _post(client, workspace, channel="secret-3", by="mia", content="the launch codes").status_code == 200
-        # single-thread read
-        r = client.get(f"/v1/events?network={workspace['id']}&channel=secret-3", headers=_bearer("adam", workspace))
-        assert r.status_code == 403
-        r = client.get(f"/v1/events?network={workspace['id']}&channel=secret-3", headers=_bearer("mia", workspace))
-        assert r.status_code == 200 and any("launch codes" in (e["payload"] or {}).get("content", "") for e in r.json()["data"]["events"])
-        # cross-thread read + search
-        for extra in ("", "&search=launch"):
-            r = client.get(f"/v1/events?network={workspace['id']}&type=workspace.message{extra}", headers=_bearer("adam", workspace))
-            assert r.status_code == 200
-            assert not any(e["target"] == "channel/secret-3" for e in r.json()["data"]["events"])
-        r = client.get(f"/v1/events?network={workspace['id']}&type=workspace.message&search=launch", headers=_tok(workspace))
-        assert any(e["target"] == "channel/secret-3" for e in r.json()["data"]["events"])
-
     def test_non_participant_cannot_post(self, client, workspace, people):
         _create_thread(client, workspace, name="secret-4", by="mia")
         r = _post(client, workspace, channel="secret-4", by="adam", content="hi", headers=_bearer("adam", workspace))

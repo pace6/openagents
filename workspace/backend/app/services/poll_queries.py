@@ -6,6 +6,7 @@ from sqlalchemy import event
 from sqlalchemy.orm import Session
 
 from app import cache
+from app.business.conversations import resume_cursor as resume_cursor
 from app.models import EventRecord
 
 
@@ -116,16 +117,6 @@ def stream_head(db, workspace_id, prefix, channel=None, target=None):
     from app.services.event_store import EventStore, Service, StreamScope
 
     return EventStore(db, workspace_id, Service()).find_stream_head(StreamScope(channel, target), prefix)
-
-
-def resume_cursor(head, newest, incoming):
-    # A cached head may predate the message query. Never move backward from a
-    # returned event or valid incoming cursor. At equal timestamps prefer the
-    # DB-ordered position, avoiding a Python-vs-PostgreSQL collation mismatch.
-    position = newest or incoming
-    if head and (not position or head['timestamp'] > position['timestamp']):
-        position = head
-    return position['id'] if position else None
 
 
 # Agent wake-up publishing hooks live next to these poll-cache hooks and must be

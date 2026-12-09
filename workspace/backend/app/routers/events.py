@@ -31,6 +31,7 @@ from app.boundary.conversations import (
     classify_task_post, conversation_reads, post_direct_event, post_room_event, route_room_completion,
 )
 from app.boundary.event_tasks import schedule_deferred_routing, schedule_message_followups
+from app.boundary.poll_cache import cached_poll
 from app.business.agent_lifecycle import AGENT_LIFECYCLE_EVENTS, AgentLifecycleKind, AgentLifecycleRejected
 from app.business.room_lifecycle import RoomLifecycleRejected
 from app.business.rooms import RAW_ROOM_LIFECYCLE_EVENTS
@@ -39,7 +40,7 @@ from app.business.direct_messages import (
     DeliveryConflict, DirectMessageRejected, structured_status_kind,
 )
 from app.boundary.network_events import poll_network_events, post_control_event, record_network_event
-from app.business.conversations import AppendedMessage, AssistantHistory, AssistantTimeline, Poll
+from app.business.conversations import AppendedMessage, AssistantHistory, AssistantTimeline, Poll, RoomHidden
 from app.business.network_events import CONTROL_EVENT, CommandSessionRevoked
 from app.business.room_messages import AppendedRoomMessage, RoomMessageRejected
 from app.business.room_post_rules import InvalidMessageTarget
@@ -49,7 +50,7 @@ from app.response import ResponseCode, json_response, success_response
 from app.routers.network import _verify_workspace_access, _workspace_filter
 from app.services import link_previews
 from app.services.event_delivery import (
-    event_payload, invalidate_poll_cache, poll_filter_hash,
+    event_payload, invalidate_poll_cache,
     publish_event_snapshot,
 )
 from app.services.event_store import (
@@ -72,7 +73,7 @@ from app.services.event_store import (
 )
 from app.services.unread_window import unread_cutoff_ms
 from app.services.read_state import stream_allows as read_state_stream_allows
-from app.services.poll_queries import dm_generation, poll_generation, resume_cursor, stream_head
+from app.services.poll_queries import dm_generation
 from openagents.core.onm_events import Event
 from openagents.core.onm_mods import EventRejected
 from app.event_context import EventContext
@@ -80,21 +81,6 @@ from app.event_context import EventContext
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/v1", tags=["Events"])
-
-POLL_CACHE_TTL_SECONDS = 1.5
-EMPTY_CONTROL_POLL_CACHE_TTL_SECONDS = 10.0
-
-
-def _poll_cache_ttl(event_type, response):
-    # Idle connectors wait two seconds between control polls. Keep empty
-    # answers across that interval; committed events still change the cache
-    # generation immediately. Other responses retain their short freshness bound.
-    data = response.get("data", {}) if isinstance(response, dict) else {}
-    if (event_type == "workspace.agent.control" and isinstance(data, dict) and data.get("events") == []
-            and data.get("has_more") is False):
-        return EMPTY_CONTROL_POLL_CACHE_TTL_SECONDS
-    return POLL_CACHE_TTL_SECONDS
-
 
 # ---------------------------------------------------------------------------
 # Request / Response models
@@ -786,128 +772,13 @@ def _poll_events_impl(
             return json_response(ResponseCode.NOT_FOUND, "Room not found")
         return success_response({"events": [event_payload(row) for row in page.rows], "has_more": page.scanned_more})
     hidden_targets = hidden_channel_targets(db, workspace_id, viewer) if viewer.is_human else set()
-    if hidden_targets:
-        if channel and f"channel/{channel}" in hidden_targets:
-            return json_response(ResponseCode.FORBIDDEN, "No access to this thread")
-        if target and target in hidden_targets:
-            return json_response(ResponseCode.FORBIDDEN, "No access to this thread")
-
-    # DM privacy: a person reads only the direct messages they are a side of
-    # (plus unattributable agent↔agent / legacy ones). The scope joins every
-    # cache key below so pages are never shared between people.
     dm_scope = _dm_viewer_scope(viewer)
-    # The page also depends on the hidden-thread set. Keying on its digest lets
-    # people with the same view share cached pages; any other view gets its own.
-    cache_scope = dm_scope or ""
-    if hidden_targets:
-        cache_scope += "|hidden=" + hashlib.sha1(
-            "\n".join(sorted(hidden_targets)).encode("utf-8")
-        ).hexdigest()
-
-    # Two-level read-through cache for poll traffic.
-    #
-    # Level 1: FULL key (includes `after`/`before` cursor). Dedupes identical
-    # polls from the same agent within the TTL window. Correct for any
-    # parameters.
-    #
-    # Level 2: HEAD-CURSOR tracking. When a non-empty poll returns events,
-    # we remember the newest event id for these filters. When a subsequent
-    # poll comes in with `after = cached_head_id` (i.e. the client is
-    # already caught up to the most recent event we've seen), its "give me
-    # anything newer" query is equivalent to a no-cursor "give me the empty
-    # set". Many agents sharing the head cursor all hash to the same
-    # Level-2 key and share a single DB hit.
-    #
-    # This is a strict correctness guarantee: we only route to Level 2 when
-    # the caller's cursor is EQUAL to the tracked head. Agents that are
-    # behind (historical backfill) fall through to Level 1 / DB.
-    #
-    # Both cached answers carry the workspace's event-write generation, which
-    # changes on every committed event write. The enumerated invalidation in
-    # invalidate_poll_cache only covers workspace-wide filters, so without
-    # the generation a `channel=`/`target=`/`conversation=` poll could be
-    # served a page cached just before a new event landed in its thread.
-    cache_key = None
-    athead_cache_key = None
-    head_tracker_key = None
-    incoming_after = after or ""
-
-    def refresh_control_composing(response):
-        # Composing changes without an event commit. Don't let an extended
-        # empty-control cache keep a stale typing hint alive (or hide a new one).
-        if (not search and not conversation
-                and _poll_cache_ttl(type, response) == EMPTY_CONTROL_POLL_CACHE_TTL_SECONDS):
-            from app.composing import has_any_composing
-            response["data"].pop("composing", None)
-            if has_any_composing(workspace_id):
-                response["data"]["composing"] = True
-        return response
-
-    # `target_agents` is a per-agent filter — every agent sends a distinct
-    # value, which would explode the head-tracker key space (invalidation
-    # enumerates a fixed set of filter combos, not agent names). Skip the
-    # cache for these polls, same as `member`; the filtered query is cheap.
-    if not search and not member and not target_agents:
-        key_parts = [
-            workspace_id, target or "", channel or "",
-            type or "", conversation or "",
-            after or "", before or "",
-            sort or "asc", str(limit),
-        ]
-        if exclude_message_types:
-            key_parts.append(exclude_message_types)
-        if cache_scope:
-            key_parts.append("viewer=" + cache_scope)
-        generation = poll_generation(workspace_id)
-        key_parts.append("gen=" + generation)
-        cache_key = "v1events:full:" + hashlib.sha1(
-            "|".join(key_parts).encode("utf-8")
-        ).hexdigest()
-
-        # Per-filter head cursor marker (what the newest event id was for
-        # this filter the last time we saw any events). Cursor-free.
-        filter_hash = poll_filter_hash(
-            workspace_id, target or "", channel or "",
-            type or "", conversation or "",
-            sort or "asc", limit, exclude_message_types or "",
-            cache_scope,
-        )
-        head_tracker_key = "v1events:head:" + filter_hash
-        athead_cache_key = "v1events:athead:" + filter_hash + ":" + generation
-
-        import json as _json
-
-        # Level 1: exact-match cache
-        cached = cache.get_bytes(cache_key)
-        if cached is not None:
-            try:
-                return refresh_control_composing(_json.loads(cached))
-            except Exception:
-                pass
-
-        # Level 2: if client is at head (after == last-known head), route
-        # to a shared cached-empty response. Only fires when we already know
-        # the head AND client's cursor matches it — so agents behind head
-        # cannot receive this cached empty by mistake.
-        if before is None:
-            head_id = cache.get_bytes(head_tracker_key)
-            if head_id is not None:
-                head_id_str = head_id.decode("utf-8") if isinstance(head_id, bytes) else str(head_id)
-                if head_id_str and head_id_str == incoming_after:
-                    cached_empty = cache.get_bytes(athead_cache_key)
-                    if cached_empty is not None:
-                        try:
-                            return refresh_control_composing(_json.loads(cached_empty))
-                        except Exception:
-                            pass
+    query = Poll(channel, target, conversation, member, after, before, sort, limit, type,
+                 search, exclude_message_types, hidden_targets, _dm_addresses(viewer) if dm_scope else None)
 
     def load_response():
-        dm_addresses = _dm_addresses(viewer) if dm_scope else None
-        query = Poll(channel, target, conversation, member, after, before, sort, limit, type,
-                     search, exclude_message_types, hidden_targets, dm_addresses)
         if target_agents or conversation or channel or (target and target.startswith("channel/")):
-            head = lambda: stream_head(db, workspace_id, type, channel, target)
-            with conversation_reads(db, workspace_id, viewer=viewer, head=head) as reads:
+            with conversation_reads(db, workspace_id, viewer=viewer) as reads:
                 if target_agents:
                     page = reads.take_inbox(target_agents, query)
                 elif conversation:
@@ -920,86 +791,26 @@ def _poll_events_impl(
             return success_response({"events": [], "has_more": False})
         if page.invalid_conversation:
             return json_response(ResponseCode.BAD_REQUEST, "conversation must be two comma-separated addresses")
-        rows, after_position, head_snapshot = page.rows, page.after_position, page.head_snapshot
-
-        has_more = page.scanned_more if page.scanned_more is not None else len(rows) > limit
-        events = rows[:limit]
-
-        composing = False
-        if not search and not conversation:
-            from app.composing import has_any_composing
-            composing = has_any_composing(workspace_id)
 
         response_data = {
-            "events": [event_payload(e) for e in events],
-            "has_more": has_more,
-            "oldest_id": (events[-1].id if sort == "desc" else events[0].id) if events else None,
-            "newest_id": (events[0].id if sort == "desc" else events[-1].id) if events else None,
+            "events": [event_payload(row) for row in page.rows],
+            "has_more": page.has_more,
+            "oldest_id": page.oldest_id,
+            "newest_id": page.newest_id,
         }
         if target_agents:
-            # Cursor the agent should resume from. If more of *its own* events
-            # remain (has_more), continue from the last one returned; otherwise
-            # jump to the stream tip so it skips past other agents' traffic
-            # instead of re-scanning it next poll. Additive field — older clients
-            # ignore it and fall back to newest_id.
-            next_cursor = page.scanned_cursor or response_data["newest_id"]
-            if not has_more:
-                newest = (events[0] if sort == "desc" else events[-1]) if events else None
-                next_cursor = resume_cursor(head_snapshot,
-                    {"id": newest.id, "timestamp": newest.timestamp} if newest else None,
-                    after_position)
-            response_data["next_cursor"] = next_cursor
-        if composing:
-            response_data["composing"] = True
+            response_data["next_cursor"] = page.next_cursor
+        if not search and not conversation:
+            from app.composing import has_any_composing
 
-        response = success_response(response_data)
+            if has_any_composing(workspace_id):
+                response_data["composing"] = True
+        return success_response(response_data)
 
-        # Populate cache for subsequent polls within the TTL window.
-        # success_response returns a dict; Redis stores the serialized JSON.
-        if cache_key is not None and isinstance(response, dict):
-            try:
-                import json as _json
-                serialized = _json.dumps(
-                    response, default=str, separators=(",", ":")
-                ).encode("utf-8")
-                # The outer singleflight helper stores the exact response.
-                # Level 2 maintenance — track the head cursor for these
-                # filters, and cache the "empty" response when the client was
-                # already at head.
-                if head_tracker_key is not None:
-                    newest_id = response.get("data", {}).get("newest_id")
-                    if events and newest_id:
-                        # Update head tracker — newest_id is the tip we just saw.
-                        # Longer TTL because head updates are cheap and we want
-                        # subsequent at-head checks to find it.
-                        cache.set_bytes(
-                            head_tracker_key,
-                            str(newest_id).encode("utf-8"),
-                            ttl_seconds=30.0,
-                        )
-                    elif not events and incoming_after and before is None:
-                        # DB returned empty AND the client had a cursor. This
-                        # confirms "after = head" for this filter. Populate
-                        # both the head tracker (so other clients can match)
-                        # and the shared at-head empty response.
-                        cache.set_bytes(
-                            head_tracker_key,
-                            incoming_after.encode("utf-8"),
-                            ttl_seconds=30.0,
-                        )
-                        cache.set_bytes(
-                            athead_cache_key,
-                            serialized,
-                            ttl_seconds=_poll_cache_ttl(type, response),
-                        )
-            except Exception:
-                pass
-
-        return response
-
-    response = cache.json_singleflight(cache_key, lambda value: _poll_cache_ttl(type, value),
-                                      load_response, cache_if=lambda value: isinstance(value, dict))
-    return refresh_control_composing(response)
+    try:
+        return cached_poll(workspace_id, query, target_agents, dm_scope, load_response)
+    except RoomHidden as exc:
+        return json_response(ResponseCode.FORBIDDEN, str(exc))
 
 
 # ---------------------------------------------------------------------------

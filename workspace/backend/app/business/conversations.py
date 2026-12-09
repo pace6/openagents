@@ -146,6 +146,49 @@ class Page:
     scanned_cursor: str | None = None
     scanned_more: bool | None = None
     private_note: Message | None = None
+    has_more: bool = False
+    oldest_id: str | None = None
+    newest_id: str | None = None
+    next_cursor: str | None = None
+
+
+class RoomHidden(ValueError):
+    def __init__(self):
+        super().__init__("No access to this thread")
+
+
+def require_visible_poll_room(request: Poll) -> None:
+    if ((request.channel and f"channel/{request.channel}" in request.hidden_targets)
+            or (request.target and request.target in request.hidden_targets)):
+        raise RoomHidden()
+
+
+def resume_cursor(head, newest, incoming):
+    # Never move backward from a returned event or a valid incoming cursor.
+    # At equal timestamps, prefer the DB-ordered position over Python collation.
+    position = newest or incoming
+    if head and (not position or head["timestamp"] > position["timestamp"]):
+        position = head
+    return position["id"] if position else None
+
+
+def finish_poll_page(page, request: Poll, *, inbox: bool = False):
+    """Apply the wire page limit and compute its cursors from the read facts."""
+    if page.empty_membership or page.invalid_conversation:
+        return page
+    has_more = page.scanned_more if page.scanned_more is not None else len(page.rows) > request.limit
+    rows = page.rows[:request.limit]
+    oldest = (rows[-1] if request.sort == "desc" else rows[0]) if rows else None
+    newest = (rows[0] if request.sort == "desc" else rows[-1]) if rows else None
+    next_cursor = None
+    if inbox:
+        if has_more:
+            next_cursor = page.scanned_cursor or (newest.id if newest else None)
+        else:
+            position = {"id": newest.id, "timestamp": newest.timestamp} if newest else None
+            next_cursor = resume_cursor(page.head_snapshot, position, page.after_position)
+    return replace(page, rows=rows, has_more=has_more, oldest_id=oldest.id if oldest else None,
+                   newest_id=newest.id if newest else None, next_cursor=next_cursor)
 
 
 class UnknownHistoryCursor(ValueError):
@@ -188,7 +231,9 @@ class Messages(Protocol):
 
 
 class Inbox(Protocol):
-    def after(self, agent: str, request: Poll) -> Page: ...
+    def after(self, agent: str, request: Poll) -> Page:
+        """Read the inbox with a stream-head snapshot from before the page query."""
+        ...
 
 
 class AssistantNotes(Protocol):
@@ -244,7 +289,8 @@ class ConversationReads:
         if isinstance(request, AssistantHistory):
             return self._run(self._read_assistant_room, request, assistant_page, present)
         if isinstance(request, Poll):
-            return self._run(self.messages.page, request)
+            require_visible_poll_room(request)
+            return finish_poll_page(self._run(self.messages.page, request), request)
         return self._run(self.messages.page, request, self._history_selection(request.window))
 
     def _read_assistant_room(self, request, window, present):
@@ -277,7 +323,8 @@ class ConversationReads:
 
     def read_dm(self, request: Poll | DirectHistory) -> Page:
         if isinstance(request, Poll):
-            return self._run(self.messages.page, request)
+            require_visible_poll_room(request)
+            return finish_poll_page(self._run(self.messages.page, request), request)
         return self._run(self.messages.page, request, self._history_selection(request.window))
 
     def plan_thread_history(self, target: str, source: str | None, snapshot: int,
@@ -315,7 +362,8 @@ class ConversationReads:
         return self._run(self.notes.complete_read, room, agent, note)
 
     def take_inbox(self, agent: str, request: Poll) -> Page:
-        return self._run(self.inbox.after, agent, request)
+        require_visible_poll_room(request)
+        return finish_poll_page(self._run(self.inbox.after, agent, request), request, inbox=True)
 
     def mark_read(self, person: str, markers: dict[str, int | None]) -> tuple[dict, dict]:
         return self._run(self.messages.save_read_marker, person, markers)
