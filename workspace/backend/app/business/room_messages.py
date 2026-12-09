@@ -92,6 +92,10 @@ class RecordedNotice:
 PreparedDestination = RoutingAssignment | ApprovedTarget | RecordedNotice
 
 
+class RoomNoticeStore(Protocol):
+    def stage_notice(self, room_name: str, notice: RoomNotice, *, trigger_id: str) -> None: ...
+
+
 class RoomMessageStore(Protocol):
     def receipt(self, message: RoomPostMessage, key: str, *, claim: bool) -> tuple[RoomPostMessage, Message | None]: ...
 

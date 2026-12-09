@@ -5,10 +5,13 @@ from typing import Protocol
 
 from app.business.conversations import Message
 from app.business.direct_messages import NO_RESPONSE, PRIVATE_METADATA
+from app.business.room_recipient_selection import RoomRecipientSelection, RoutingPerson
+from app.business.sharing import SharingMode
 from app.business.room_messages import PreparedRoomPost, RoomAddress, RoomChanges, RoomNotice, RoomPostMessage
 from app.business.room_routing import (
     TASK_CHANNEL_PREFIX,
     HumanMentionRule,
+    addresses_people_only,
     director_rule,
     explicit_agent_targets,
     extract_mentions,
@@ -92,14 +95,13 @@ class RoomRoutingFacts(Protocol):
 
     def service_target(self, message: Message, room: PostingRoom, email: str | None) -> str: ...
 
-    def allowed_agents(self, message: Message, room: PostingRoom | None, email: str | None,
-                       agents: tuple[RoomAgent, ...]) -> tuple[list[str], list[str]]: ...
+    def hidden_agents(self, email: str | None) -> set[str]: ...
+
+    def request_modes(self, room: PostingRoom, email: str | None) -> dict[str, SharingMode]: ...
 
     def blocked_notice(self, room: PostingRoom, agent: str) -> RoomNotice: ...
 
     def workflow(self, room: PostingRoom) -> ActiveRoomWorkflow | None: ...
-
-    def online(self, room: PostingRoom) -> set[str]: ...
 
     def stopped(self, room: PostingRoom) -> bool: ...
 
@@ -107,26 +109,12 @@ class RoomRoutingFacts(Protocol):
 
     def completion_enabled(self) -> bool: ...
 
-    def legacy_router_enabled(self) -> bool: ...
-
-    def addresses_people(self, message: Message) -> bool: ...
-
-    async def director_targets(self, message: Message, room: PostingRoom, candidates: list[str],
-                               identity: RoomPostingIdentity) -> list[str]: ...
-
-    async def conversation_targets(self, message: Message, room: PostingRoom, candidates: list[str],
-                                   identity: RoomPostingIdentity,
-                                   notices: list[RoomNotice], *,
-                                   blocked_agents: tuple[str, ...],
-                                   mention_rule: HumanMentionRule) -> list[str] | None: ...
-
-    async def legacy_targets(self, message: Message, room: PostingRoom, identity: RoomPostingIdentity, *,
-                             workflow: bool) -> list[str]: ...
 
 
 class RoomPostRules:
-    def __init__(self, facts: RoomRoutingFacts):
+    def __init__(self, facts: RoomRoutingFacts, selection: RoomRecipientSelection):
         self.facts = facts
+        self.selection = selection
 
     async def prepare(self, request: RoomPostMessage, *,
                       mention_rule: HumanMentionRule = HumanMentionRule.ANYWHERE) -> PreparedRoomPost:
@@ -184,12 +172,18 @@ class RoomPostRules:
         notices = []
         blocked_agents: tuple[str, ...] = ()
         if person and identity.scope_checks_mentions:
-            known, denied = self.facts.allowed_agents(message, room, identity.email, members)
-            blocked_agents = tuple(denied)
             if room:
+                modes = self.facts.request_modes(room, identity.email)
+                addressed = extract_mentions(content, list({member.agent_name for member in room.participants}))
+                denied = [name for name in addressed if modes.get(name) == "no"]
+                known = [name for name in known if modes.get(name) in ("yes", "approval")]
+                blocked_agents = tuple(denied)
                 metadata["blocked_agents"] = denied
                 notices.extend(self.facts.blocked_notice(room, member.agent_name)
                                for member in members if member.agent_name in denied)
+            else:
+                hidden = self.facts.hidden_agents(identity.email)
+                known = [name for name in known if name not in hidden]
         mentions = extract_mentions(content, known)
         if person and room and not identity.guest:
             title = title_from_message(room, content)
@@ -207,21 +201,29 @@ class RoomPostRules:
 
         if not room:
             return planned()
+
+        projected = (RoutingPerson(identity.email, payload.get("sender_display_name"))
+                     if person and identity.email and not identity.guest else None)
+
+        def blocked(name: str) -> None:
+            notices.append(self.facts.blocked_notice(room, name))
+
+        async def conversation(names, *, defer, rule):
+            return await self.selection.conversation(message, room, names, defer=defer, guest=identity.guest,
+                                                     projected=projected, blocked=blocked_agents,
+                                                     on_blocked=blocked, mention_rule=rule)
         if room.personal:
             return planned(["yumi"] if source.startswith(("human:", "system:watch")) else [])
         if (workflow := self.facts.workflow(room)) is not None:
             step_agent = workflow.step_agent
             if step_agent and source.startswith(("system:", "human:")):
-                targets = await self.facts.conversation_targets(
-                    message, room, [step_agent], replace(identity, defer_routing=False), notices,
-                    blocked_agents=blocked_agents, mention_rule=HumanMentionRule.LEADING_FIRST,
-                ) if person else None
+                targets = await conversation([step_agent], defer=False, rule=HumanMentionRule.LEADING_FIRST) if person else None
                 return planned([step_agent] if targets is None else targets, joins=(step_agent,))
             return planned([])
         if not person and not agent:
             return planned()
 
-        online = self.facts.online(room)
+        online = self.selection.online(room)
         explicit = explicit_agent_targets(message, content, known, protected)
         if protected.intersection(mentions):
             mentions = [name for name in mentions if name not in protected]
@@ -237,7 +239,7 @@ class RoomPostRules:
         verdict = director_rule(message, room, mentions, identity.email)
         director_targets = None
         if verdict == "informational":
-            director_targets = await self.facts.director_targets(message, room, candidates, identity)
+            director_targets = await self.selection.non_director(message, room, candidates, projected=projected)
             if not director_targets:
                 for key in ("routing_choice", "routing_decision", "router_unavailable"):
                     metadata.pop(key, None)
@@ -248,8 +250,8 @@ class RoomPostRules:
         if verdict == "non_director":
             metadata["from_non_director"] = True
             metadata["director_email"] = room.director_email
-        conversation = director_targets if director_targets is not None else await self.facts.conversation_targets(
-            message, room, candidates, identity, notices, blocked_agents=blocked_agents, mention_rule=mention_rule,
+        conversational = director_targets if director_targets is not None else await conversation(
+            candidates, defer=identity.defer_routing, rule=mention_rule,
         )
         participants = [p for p in room.participants if p.agent_name not in protected | {NO_RESPONSE}]
         complete = False
@@ -263,19 +265,23 @@ class RoomPostRules:
             targets = []
             complete = bool(kind == "chat" and metadata.get("status_kind") == "completed"
                             and metadata.get("in_reply_to") and room.response_mode != "passive")
-        elif conversation is not None:
-            targets = conversation
-        elif person and not mentions and self.facts.addresses_people(message):
+        elif conversational is not None:
+            targets = conversational
+        elif person and not mentions and addresses_people_only(message):
             targets = []
-        elif agent and explicit is None and (reviewers := self.facts.review_handoff(message, room)) is not None:
+        elif (agent and explicit is None and self.selection.human_request_has_assignee(room)
+              and (reviewers := self.facts.review_handoff(message, room)) is not None):
             targets = reviewers
         elif len(participants) >= 2:
             if person and mentions:
                 targets = mentions
-            elif self.facts.legacy_router_enabled() and ((room.orchestration_mode or "dynamic").lower() == "workflow"
+            elif self.selection.legacy_enabled() and ((room.orchestration_mode or "dynamic").lower() == "workflow"
                                                         or explicit is None):
-                targets = await self.facts.legacy_targets(message, room, identity,
-                    workflow=(room.orchestration_mode or "dynamic").lower() == "workflow")
+                workflow = (room.orchestration_mode or "dynamic").lower() == "workflow"
+                targets = await self.selection.route(
+                    room, message, workflow_instruction=room.orchestration_instruction if workflow else None,
+                    projected=projected,
+                )
             else:
                 targets = explicit if explicit is not None else fallback_targets(message, room, mentions, online)
         else:

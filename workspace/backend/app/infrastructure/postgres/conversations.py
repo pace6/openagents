@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import time
+from uuid import uuid4
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -17,7 +18,7 @@ from app.business.conversations import (
     AppendedMessage, AssistantHistory, AsyncEffect, DirectHistory, GuestHistory, HistoryAnchor, HistorySelection,
     Message, Page, Poll, RoomHistory, SnapshotHistory, UnknownHistoryCursor,
 )
-from app.business.direct_messages import DeliveryConflict
+from app.business.direct_messages import DeliveryConflict, NO_RESPONSE
 from app.infrastructure.direct_message_effects import DirectPostEffects
 from app.models import ApprovalRequest, Channel as ChannelRecord, EventRecord, PublicShare, TimerRecord, Workspace
 from app.services import read_state
@@ -218,6 +219,24 @@ def _history_match(window, selection: HistorySelection) -> EventMatch:
     )
 
 
+def stage_quiet_room_notice(db, workspace_id, target, text, kind, *, message_id):
+    """Flush a quiet explanation before the parent post orders and publishes it."""
+    event_id = str(uuid4())
+    timestamp = int(time.time() * 1000)
+    try:
+        row = EventRecord(
+            id=event_id, network_id=workspace_id, type="workspace.message.posted",
+            source="system:workspace", target=target, timestamp=timestamp, visibility="channel",
+            payload={"content": text, "message_type": "chat", "sender_type": "system", "sender_name": "System"},
+            metadata_={"target_agents": [NO_RESPONSE], "system_notice": kind},
+        )
+        db.add(row)
+        db.flush()
+        db.info.setdefault("message_notices", {}).setdefault(message_id, []).append(row)
+    except Exception:
+        logging.getLogger("app.services.room_notices").exception("Could not persist room notice")
+
+
 class PostgresMessages:
     def __init__(self, work: PostgresUnitOfWork):
         self.work = work
@@ -244,6 +263,11 @@ class PostgresMessages:
         # A slow routing decision must not save the message behind a reader's cursor.
         timestamp = max(message.timestamp or 0, int(time.time() * 1000))
         return self._append(message, timestamp)
+
+    def stage_notice(self, room_name, notice, *, trigger_id):
+        store = _scope_state.get().store
+        stage_quiet_room_notice(store.db, store.workspace_id, f"channel/{room_name}", notice.text, notice.kind,
+                                message_id=trigger_id)
 
     def append_notice(self, message: Message) -> AppendedMessage:
         return self._append(message, message.timestamp)

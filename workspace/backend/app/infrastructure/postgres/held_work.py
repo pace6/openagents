@@ -17,7 +17,8 @@ from app.models import AgentService, Channel, ChannelMember, WorkspaceMember
 from app.infrastructure.postgres.access_resources import can_use_service, channel_participant_emails
 from app.services.approval_cards import linked_task
 from app.services.message_identity import human_sender_email
-from app.services.room_notices import blocked_notice
+from app.infrastructure.postgres.conversations import stage_quiet_room_notice
+from app.services.room_notices import blocked_notice_text
 from app.services.visibility import Viewer
 
 
@@ -167,7 +168,9 @@ def post_denial_notices(event, db, workspace, denied):
     )).scalar_one()
     for name in denied:
         member = db.get(WorkspaceMember, (str(workspace.id), name))
-        blocked_notice(db, workspace, channel, member, message_id=event.id)
+        stage_quiet_room_notice(db, workspace.id, f"channel/{channel.name}",
+                                blocked_notice_text(db, workspace, channel, member), "agent_access_required",
+                                message_id=event.id)
 
 
 async def gate_requests(event, context, *, stage_card, approvals, notifications, after_commit=None):

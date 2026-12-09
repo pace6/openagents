@@ -16,11 +16,10 @@ from app.event_context import EventContext
 from app.business.conversations import AsyncEffect, Message
 from app.business.direct_messages import NO_RESPONSE, is_failure_report
 from app.business.network_events import agent_work_stopped
-from app.business.room_messages import RoomFollowUps, RoomNotice, RoomWriteState
+from app.business.room_messages import RoomFollowUps, RoomNotice, RoomNoticeStore, RoomWriteState
 from app.business.room_post_rules import (
     ActiveRoomWorkflow, PostingRoom, RoomAgent, RoomPostingIdentity,
 )
-from app.business.room_routing import addresses_people_only, extract_mentions
 from app.config import config
 from app.infrastructure.postgres.conversations import _scope_state, open_read_scope
 from app.infrastructure.postgres.task_progress import read_task_progress
@@ -29,10 +28,9 @@ from app.infrastructure.postgres.access import PostgresSharedEventAccess
 from app.infrastructure.postgres.held_work import PostgresHeldTasks, post_denial_notices, prepare_sharing_message, room_approval_facts
 from app.business.sharing import stage_held_work
 from app.models import AgentService, Channel, ChannelMember, KanbanTask, User, Workspace, WorkspaceMember
-from app.services import room_routing as routing, router_model
 from app.services.kanban_progress import next_task_position
 from app.services.room_membership import join_channel_as_human
-from app.services.room_notices import blocked_notice_text, stage_system_notice
+from app.services.room_notices import blocked_notice_text
 from app.infrastructure.postgres.stop_history import PostgresStopHistory
 from app.services.workspace_people import upsert_human_collaborator
 from app.infrastructure.postgres.access_resources import can_use_service, resolve_principal
@@ -88,16 +86,13 @@ def _members():
     return tuple(store.db.scalars(select(WorkspaceMember).where(WorkspaceMember.workspace_id == store.workspace_id)))
 
 
-def _prospective_person(message, identity):
-    if identity.email and not identity.guest and message.source.startswith("human:"):
-        return identity.email, message.payload.get("sender_display_name")
-
-
 class PostgresRoomPosting:
-    def __init__(self, follow_ups: RoomFollowUps, approvals: HeldApprovalStaging, notifications: NotificationStaging):
+    def __init__(self, follow_ups: RoomFollowUps, approvals: HeldApprovalStaging,
+                 notifications: NotificationStaging, notices: RoomNoticeStore):
         self.follow_ups = follow_ups
         self.approvals = approvals
         self.notifications = notifications
+        self.notices = notices
 
     def session_revoked(self, message):
         if not message.source.startswith("openagents:"):
@@ -175,20 +170,17 @@ class PostgresRoomPosting:
             raise EventRejected("workspace_mod", "service_access_denied")
         return service.agent_name
 
-    def allowed_agents(self, message, room, email, agents):
+    def hidden_agents(self, email):
+        db, workspace = _database()
+        return hidden_agent_names(db, str(workspace.id), Viewer(False, email), _members())
+
+    def request_modes(self, room, email):
         db, workspace = _database()
         members = _members()
-        if not room:
-            hidden = hidden_agent_names(db, str(workspace.id), Viewer(False, email), members)
-            return [agent.agent_name for agent in agents if agent.agent_name not in hidden], []
         channel = _room_row(room.name)
-        access = {member.agent_name: room_request_access(db, workspace.id, channel, member, email) for member in members}
-        mentions = extract_mentions(message.payload.get("content", ""), list({p.agent_name for p in room.participants}))
-        denied = [name for name in mentions if access.get(name) == "no"]
-        return [agent.agent_name for agent in agents if access.get(agent.agent_name) in ("yes", "approval")], denied
+        return {member.agent_name: room_request_access(db, workspace.id, channel, member, email) for member in members}
 
     def blocked_notice(self, room, agent):
-
         db, workspace = _database()
         member = db.get(WorkspaceMember, (str(workspace.id), agent))
         return RoomNotice(blocked_notice_text(db, workspace, _room_row(room.name), member), "agent_access_required")
@@ -206,10 +198,6 @@ class PostgresRoomPosting:
         agent = assignee.get("agent") if assignee.get("kind") == "agent" else None
         return ActiveRoomWorkflow(None if is_yumi(db, workspace.id, agent) else agent)
 
-    def online(self, room):
-        db, workspace = _database()
-        return routing.online_participant_names(db, workspace, room)
-
     def stopped(self, room):
         return agent_work_stopped(PostgresStopHistory(_scope_state.get().store), room.name)
 
@@ -217,39 +205,12 @@ class PostgresRoomPosting:
         from app.services.review_handoff import reviewer_targets
 
         db, workspace = _database()
-        if routing.human_request_has_assignee(db, workspace, room):
-            return reviewer_targets(db, workspace, _room_row(room.name), message,
-                                    request_right=lambda channel, agent, email:
-                                    room_request_access(db, workspace.id, channel, agent, email))
+        return reviewer_targets(db, workspace, _room_row(room.name), message,
+                                request_right=lambda channel, agent, email:
+                                room_request_access(db, workspace.id, channel, agent, email))
 
     def completion_enabled(self):
         return config.COMPLETION_ROUTING_ENABLED
-
-    def legacy_router_enabled(self):
-        return bool(config.ROUTER_LLM_ENABLED and router_model.get_router_api_key())
-
-    def addresses_people(self, message):
-        return addresses_people_only(message)
-
-    async def director_targets(self, message, room, candidates, identity):
-        db, workspace = _database()
-        return await routing.non_director_targets(message, room, db, workspace, candidates,
-                                                   projected_person=_prospective_person(message, identity))
-
-    async def conversation_targets(self, message, room, candidates, identity, notices, *, blocked_agents,
-                                   mention_rule):
-        db, workspace = _database()
-        return await routing.conversation_targets(message, room, db, workspace, candidates, defer=identity.defer_routing,
-            projected_person=_prospective_person(message, identity),
-            blocked_agents=blocked_agents,
-            mention_rule=mention_rule,
-            on_blocked=lambda name: notices.append(self.blocked_notice(room, name)))
-
-    async def legacy_targets(self, message, room, identity, *, workflow):
-        db, workspace = _database()
-        return await routing.route_with_llm(room, message, db, workspace,
-                         workflow_instruction=room.orchestration_instruction if workflow else None,
-                         projected_person=_prospective_person(message, identity))
 
     def lock_room(self, message):
         room = _room_row(message.target.removeprefix("channel/"), lock=True)
@@ -264,7 +225,7 @@ class PostgresRoomPosting:
             if changes.unarchive:
                 room.status = "active"
             for notice in changes.notices:
-                stage_system_notice(db, workspace, room.name, notice.text, notice.kind, message_id=message.id)
+                self.notices.stage_notice(room.name, notice, trigger_id=message.id)
             if changes.title is not None:
                 room.title = changes.title
                 # The room's folder in Files is its title (pixel-team #151).

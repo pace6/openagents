@@ -114,6 +114,9 @@ from app.infrastructure.postgres.notifications import (
 )
 from app.infrastructure.postgres.owned_changes import PostgresBrowserTabs, PostgresEntries, PostgresFiles
 from app.infrastructure.postgres.room_completion import PostgresRoomCompletion
+from app.business.room_recipient_selection import RoomRecipientSelection
+from app.infrastructure.room_recipient_model import RoomRecipientProvider
+from app.infrastructure.postgres.room_recipient_facts import PostgresRoomRecipientFacts, StoredRoutingRoom
 from app.infrastructure.postgres.room_messages import PostgresRoomPosting, open_room_post_scope
 from app.infrastructure.postgres.rooms import PostgresRoomAccess, PostgresRooms
 from app.infrastructure.postgres.routines import PostgresRoutineAccess, PostgresRoutines, open_routine_scope
@@ -345,8 +348,22 @@ def bind_read_ports():
     tasks = PostgresTaskProgress(work)
     follow_ups = RoomFollowUpRunner(completion, TaskProgress(work, tasks, tasks), run_routing)
     bind_room_follow_ups(follow_ups)
-    room = PostgresRoomPosting(follow_ups, approvals, notification_staging)
-    posts = RoomMessages(work, messages, RoomPostRules(room), room, room)
+    from app.services.room_routing import bind_routing_adapter
+
+    recipient_model = RoomRecipientProvider()
+
+    def current_room_scope():
+        store = _scope_state.get().store
+        return store.db, store.workspace_id
+
+    def deferred_model_scope(channel, db, workspace_id):
+        facts = PostgresRoomRecipientFacts(lambda: (db, workspace_id))
+        return StoredRoutingRoom.from_channel(channel), RoomRecipientSelection(facts, recipient_model)
+
+    bind_routing_adapter(deferred_model_scope)
+    recipient_selection = RoomRecipientSelection(PostgresRoomRecipientFacts(current_room_scope), recipient_model)
+    room = PostgresRoomPosting(follow_ups, approvals, notification_staging, messages)
+    posts = RoomMessages(work, messages, RoomPostRules(room, recipient_selection), room, room)
     workspace_access = PostgresWorkspaceAccess()
     approval_access = PostgresApprovalAccess()
     sharing_messages = PostgresSharingMessages(posts, direct, open_room_post_scope, schedule_parent_post)
