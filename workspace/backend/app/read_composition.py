@@ -13,7 +13,7 @@ import app.infrastructure.postgres.permission_cache  # noqa: F401
 from app.boundary.access import bind_access_reads
 from app.access import bind_workspace_access_reads
 from app.boundary.files import bind_file_publications, bind_files
-from app.boundary.knowledge import bind_knowledge
+from app.boundary.knowledge import bind_knowledge, bind_knowledge_writes
 from app.boundary.issues import bind_issues
 from app.boundary.approvals import bind_approvals
 from app.boundary.bot_post_tools import bind_bot_posts
@@ -51,6 +51,7 @@ from app.business.file_publications import FilePublications
 from app.business.file_writes import FileWrites
 from app.business.files import FileReads
 from app.business.knowledge import KnowledgeReads
+from app.business.knowledge_writes import KnowledgeWrites
 from app.business.issues import IssueOperations
 from app.business.issue_discussion import IssueDiscussions
 from app.business.network_events import RoomAgentWork, WorkspaceEvents
@@ -85,6 +86,10 @@ from app.infrastructure.postgres.conversations import (
 )
 from app.infrastructure.postgres.direct_messages import PostgresDirectMessageContext
 from app.infrastructure.postgres.knowledge import PostgresKnowledgeAccess, PostgresKnowledgeEntries
+from app.infrastructure.postgres.knowledge_writes import (
+    PostgresKnowledgeChangeRecorder, PostgresKnowledgeEntryWrites, PostgresKnowledgeFolders,
+    PostgresKnowledgeWriteAccess, open_knowledge_write_scope,
+)
 from app.infrastructure.file_download import UrlFileDownloads
 from app.infrastructure.postgres.file_bridges import PostgresFileLinks, follow_room_folder
 from app.infrastructure.postgres.public_shares import (
@@ -276,6 +281,11 @@ def bind_read_ports():
     file_changes = FileChanges(work, PostgresFiles())
     public_links = PostgresPublicLinks()
     public_link_staging = StagePublicLinks(public_links)
+    bind_knowledge_writes(
+        KnowledgeWrites(work, PostgresKnowledgeEntryWrites(), PostgresKnowledgeFolders(), PostgresKnowledgeWriteAccess(),
+                        public_link_staging, PostgresKnowledgeChangeRecorder(EntryChanges(work, PostgresEntries()))),
+        open_knowledge_write_scope,
+    )
     file_writes = FileWrites(work, file_records, file_content, file_access, PostgresFileLinks(public_link_staging),
                              PostgresFilePlacement(), AssistantNoteUploads(), UrlFileDownloads(),
                              PostgresFileEvents(file_changes), max_file_size, file_reads.bot_reader)
@@ -287,7 +297,6 @@ def bind_read_ports():
     issue_bridges = PostgresIssueBridges()
     bind_owned_change_recording(
         file_changes,
-        EntryChanges(work, PostgresEntries()),
         BrowserChanges(work, PostgresBrowserTabs()),
         open_read_scope,
     )
@@ -349,7 +358,7 @@ def bind_read_ports():
         public_approvals, StoredPublicShareArchive(), WorkspacePublicShareAddress(),
         sharing_messages, sharing_credentials, notification_staging,
     )
-    bind_public_shares(public_shares, public_link_staging, open_read_scope)
+    bind_public_shares(public_shares, open_read_scope)
     held_work = HeldWork(PostgresHeldReleaseFacts(), sharing_messages, PostgresHeldTasks(), approvals, sharing_credentials)
     consent = AgentConsent(work, PostgresConsentAccess(), PostgresConsentRequests(), PostgresConsentGrants(),
                            sharing_messages, notification_staging, sharing_credentials)

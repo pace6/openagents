@@ -23,6 +23,7 @@ from app.services import dots_agent as dots
 from app.services import grokbot_agent as grok
 from app.services.hermes_agent import AgentRunError
 from tests.characterization_helpers import sign_in  # noqa: F401
+from tests.fakes.knowledge_writes import knowledge_write_port  # noqa: F401
 
 CALLBACK = "https://chatgpt.com/backend-api/mcp-events/callback_123"
 SECRET = "whsec_" + base64.b64encode(b"k" * 32).decode()
@@ -30,7 +31,6 @@ HUMAN = "human:founder@pace6.tech"
 CHANNEL = "channel/general"
 UNKNOWN_UNTIL_NOTICE = "until_id is not a message in this thread; this is the full page."
 THREAD_FILES_HEADING = "Files attached to the message addressed to you"
-
 
 @pytest.fixture(autouse=True)
 def session_secret(monkeypatch):
@@ -814,7 +814,10 @@ def test_read_thread_with_an_id_from_another_thread_returns_full_page(thread_rea
     _assert_files_note_follows_trigger(text, thread_read.trigger, thread_read.file_id)
 
 
-def test_dot_gets_a_bad_request_tool_error_for_nul_in_knowledge(client, workspace):
+def test_dot_gets_a_bad_request_tool_error_for_nul_in_knowledge(client, workspace, knowledge_write_port):
+    from app.business.knowledge_writes import NulInMarkdown
+
+    knowledge_write_port.bot_create.side_effect = NulInMarkdown()
     _add_dot(client, workspace)
     key = _key(_setup(client, workspace))
     result = _call(client, key, "workspace_create_knowledge", {"bot": "dot", "title": "NUL", "content": "a\x00b"})

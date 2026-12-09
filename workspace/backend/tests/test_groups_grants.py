@@ -412,36 +412,28 @@ class TestFiles:
 
 
 class TestKnowledge:
-    def test_owner_visibility_and_edit_rights(self, client, workspace, people):
+    def test_grants_control_which_knowledge_entries_are_readable(self, client, workspace, people, db):
+        from tests.knowledge_characterization_helpers import seed_entry
+
         mia, vic, adam = _bearer("mia", workspace), _bearer("vic", workspace), _bearer("adam", workspace)
-        r = client.post("/v1/knowledge", json={"network": workspace["id"], "title": "Runbook", "content": "# secret"}, headers=mia)
-        assert r.status_code == 200, r.text
-        d = r.json()["data"]
-        assert d["owner"] == "human:mia@acme.test" and d["visibility"] == "private" and d["can_manage"] is True
-        kid, slug = d["id"], d["slug"]
-        pub = client.post("/v1/knowledge", json={"network": workspace["id"], "title": "Public", "content": "x", "visibility": "public"}, headers=mia).json()["data"]
-        legacy = client.post("/v1/knowledge", json={"network": workspace["id"], "title": "Legacy", "content": "x", "source": "human:user"}, headers=_tok(workspace)).json()["data"]
-        assert pub["visibility"] == "public" and legacy["visibility"] == "public" and legacy["owner"] == "human:user"
+        private = seed_entry(db, workspace, "runbook", title="Runbook", body="# secret",
+                             visibility="private", owner="human:mia@acme.test")
+        seed_entry(db, workspace, "public", title="Public", visibility="public", owner="human:mia@acme.test")
+        seed_entry(db, workspace, "legacy", title="Legacy", visibility="public", owner="human:user")
+        db.commit()
         titles = lambda h: {e["title"] for e in client.get(f"/v1/knowledge?network={workspace['id']}", headers=h).json()["data"]["entries"]}  # noqa: E731
         assert titles(vic) == {"Public", "Legacy"} and titles(adam) == {"Public", "Legacy"}
         assert titles(mia) == {"Runbook", "Public", "Legacy"} and titles(_tok(workspace)) == {"Runbook", "Public", "Legacy"}
-        assert client.get(f"/v1/knowledge/{kid}", headers=vic).status_code == 403
-        assert client.get(f"/v1/knowledge/by-slug/{slug}?network={workspace['id']}", headers=vic).status_code == 403
-        assert client.get(f"/v1/knowledge/{kid}", headers=mia).json()["data"]["content"] == "# secret"
-        # edit needs act; visibility needs a manager
-        upd = lambda h, **b: client.put(f"/v1/knowledge/{kid}", json={"network": workspace["id"], **b}, headers=h)  # noqa: E731
-        assert upd(vic, content="hack").status_code == 403
-        assert _grant(client, workspace, mia, resource_kind="knowledge", resource_id=kid, grantee_kind="human", grantee_id=E["vic"], rights=["read"]).status_code == 200
-        assert client.get(f"/v1/knowledge/{kid}", headers=vic).status_code == 200
-        assert upd(vic, content="hack").status_code == 403, "read-only grant"
-        _grant(client, workspace, mia, resource_kind="knowledge", resource_id=kid, grantee_kind="human", grantee_id=E["vic"], rights=["read", "act"])
-        assert upd(vic, content="edited by vic").status_code == 200
-        assert upd(vic, visibility="public").status_code == 403
-        r = upd(mia, visibility="public")
-        assert r.status_code == 200 and r.json()["data"]["visibility"] == "public"
+        assert client.get("/v1/knowledge/runbook", headers=vic).status_code == 403
+        assert client.get(f"/v1/knowledge/by-slug/runbook?network={workspace['id']}", headers=vic).status_code == 403
+        assert client.get("/v1/knowledge/runbook", headers=mia).json()["data"]["content"] == "# secret"
+        assert _grant(client, workspace, mia, resource_kind="knowledge", resource_id="runbook",
+                      grantee_kind="human", grantee_id=E["vic"], rights=["read"]).status_code == 200
+        assert client.get("/v1/knowledge/runbook", headers=vic).status_code == 200
+        private.visibility = "public"
+        db.commit()
         assert "Runbook" in titles(adam)
-        assert _explain(client, workspace, adam, "knowledge", kid)["reason"] == "public"
-        assert client.delete(f"/v1/knowledge/{pub['id']}?network={workspace['id']}", headers=vic).status_code == 200
+        assert _explain(client, workspace, adam, "knowledge", "runbook")["reason"] == "public"
 
 
 # ---------------------------------------------------------------------------

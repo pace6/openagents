@@ -14,7 +14,8 @@ from sqlalchemy.orm import Session
 from app import storage
 from app.config import config
 from app.models import EventRecord, KnowledgeEntry, Workspace
-from app.services import knowledge_body
+from app.infrastructure.postgres.conversations import open_read_scope
+from app.infrastructure.postgres.knowledge_writes import PostgresKnowledgeEntryWrites
 
 
 def _drop_legacy_objects(db, schema):
@@ -170,7 +171,8 @@ def test_e108_logs_missing_files_and_downgrade_skips_only_their_unedited_empty_b
         assert edited.one() == ("", True)
     store.save(wid, "reappeared", "reappeared.md", b"real content")
     with Session(engine) as db:
-        knowledge_body.write(db, "edited", "")
+        with open_read_scope(db, ""):
+            PostgresKnowledgeEntryWrites().write_body("edited", "")
         db.commit()
 
     _run(legacy, "downgrade")

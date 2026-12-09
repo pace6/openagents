@@ -86,6 +86,10 @@ class AgentActGrants:
     people: int
     agents: int
 
+    @property
+    def shared(self) -> bool:
+        return bool(self.everyone or self.groups or self.people or self.agents)
+
 
 class ReadRight(Enum):
     DENIED = auto()
@@ -185,6 +189,10 @@ _SCANNED = 200
 _PREVIEW = 160
 
 
+def bot_allows(right: ReadRight, shared: bool) -> bool:
+    return right is ReadRight.ALLOWED or (right is ReadRight.INHERITED_FROM_OWNER and not shared)
+
+
 class KnowledgeReads:
     def __init__(self, entries: KnowledgeEntries, access: KnowledgeAccess):
         self.entries = entries
@@ -268,11 +276,11 @@ class KnowledgeReads:
     def _bot_reader(self, bot: AgentReader) -> Callable[[Entry], bool]:
         held = self.access.hold(bot)
         grants = self.access.agent_grants(bot.agent_name)
-        shared = bool(grants.everyone or grants.groups or grants.people or grants.agents)
+        shared = grants.shared
 
         def readable(entry: Entry) -> bool:
             right = self.access.point(held, entry)
-            return right is ReadRight.ALLOWED or (right is ReadRight.INHERITED_FROM_OWNER and not shared)
+            return bot_allows(right, shared)
 
         return readable
 

@@ -112,12 +112,13 @@ package "Business Logic" as BL #D6EAF8 {
   }
   package "Knowledge" as KKn #D6EAF8 {
     component OKn [
-    write_entry, edit_entry, delete_entry
-    restore_entry, search_knowledge, read_entry
-    organise_entry_folders
+    create_entry, edit_entry, delete_entry, restore_entry
+    create_folder, rename_folder, delete_folder
+    bot_create, bot_edit, bot_delete
+    list_entries, read_entry, tool_search, tool_read
     record_entry_change
     ]
-    interface "Entries" as PKn
+    interface "KnowledgeEntries\nKnowledgeAccess\nKnowledgeEntryWrites\nKnowledgeFolders\nKnowledgeWriteAccess\nKnowledgeChangeRecorder" as PKn
   }
   package "Sharing" as KSh #D6EAF8 {
     component OSh [
@@ -309,7 +310,7 @@ endlegend
 |Watch |A watch on another participant's progress |No |Watches, WatchAccess, WatchSubjects, WatchMessages, WatchDelivery, WatchWork
 |Issues |Board, issue, comment |Yes |Boards, Issues, IssueAttachments, IssueSignals, IssueBridges, IssueRoomAccess, IssueDiscussionStore, IssueDiscussionAccess, IssueWorkRooms
 |Files |File and folder |Yes |Files, FileRecords, FileContent, FileAccess, FileLinks, FilePlacement, UploadNotes, FileDownloads, FileEvents
-|Knowledge |Knowledge entry and folder |Yes |Entries, KnowledgeEntries, KnowledgeAccess
+|Knowledge |Knowledge entry and folder |Yes |KnowledgeEntries, KnowledgeAccess, KnowledgeEntryWrites, KnowledgeFolders, KnowledgeWriteAccess, KnowledgeChangeRecorder
 |Browser |Browser tab and saved context |No |BrowserTabs
 |Sharing |Owner, grant, group |Yes |Grants, Groups
 |Routine |Routine and one-shot timer. A routine run is its fire message. |No |Routines, RoutineAccess, RoutineContext, Timers, ScheduledMessages, DuePassWork
@@ -783,10 +784,10 @@ Attaching a file to a message or a comment is part of posting it (`post++_++mess
 [cols=",,",options="header",]
 |===
 |Sub use case |Driving port |Driven ports
-|Participant: write or edit an entry |`write++_++entry(participant, entry)`, `edit++_++entry(participant, entry, change)` |`Entries.save`, `Entries.record++_++change`
-|Participant: delete an entry, or restore a deleted one |`delete++_++entry(participant, entry)`, `restore++_++entry(participant, entry)` |`Entries.delete`, `Entries.restore`, `Entries.record++_++change`
-|Participant: organise the folders holding entries |`organise++_++entry++_++folders(participant, change)` |`Entries.record++_++change` (when a folder is renamed or deleted)
-|Participant: record a committed entry or folder change |`record++_++entry++_++change(participant, change)` |`Entries.record++_++change`
+|Participant: write or edit an entry |`create++_++entry`, `edit++_++entry`, `bot++_++create`, `bot++_++edit` |`KnowledgeEntryWrites`, `KnowledgeFolders`, `KnowledgeWriteAccess`, `KnowledgeChangeRecorder`
+|Participant: delete an entry, or restore a deleted one |`delete++_++entry`, `restore++_++entry`, `bot++_++delete` |`KnowledgeEntryWrites`, `KnowledgeFolders`, `KnowledgeWriteAccess`, `PublicLinkStaging`, `KnowledgeChangeRecorder`
+|Participant: organise the folders holding entries |`create++_++folder`, `rename++_++folder`, `delete++_++folder` |`KnowledgeFolders`, `KnowledgeEntryWrites`, `KnowledgeWriteAccess`, `KnowledgeChangeRecorder`
+|Participant: record a committed entry or folder change |`record++_++entry++_++change` |`KnowledgeWriteAccess`, `KnowledgeChangeRecorder`
 |Participant: list, search or read entries and list folders |`list++_++entries`, `read++_++entry`, `tool++_++search`, `tool++_++read`, `folders` |`KnowledgeEntries`, `KnowledgeAccess`
 |===
 
@@ -794,9 +795,15 @@ The entry or folder change is committed before its event is attempted. The event
 
 Knowledge reads use the caller's session and do not commit it. The REST id entry locates an active entry before resolving and authorising its Workspace. The REST slug entry authorises the named Workspace before locating its active entry. Knowledge checks point readability before reading management metadata or the body. The legacy machine list pages the selected rows in storage and counts active rows for a blank status. The other list filters for readability before paging and counts the filtered rows.
 
-`KnowledgeEntries` supplies typed entry, folder, body and search-candidate reads. `KnowledgeAccess` supplies a held reader, point and bulk read facts, management metadata, and the agent's active act grants and inherited-access reason. KnowledgeAccess uses the resource evaluator, act projection and owner role from Access, as moved in Sharing/Workspace P2. Knowledge excludes inherited owner access for a shared bot. It holds that shared policy for a search or wake and looks it up after finding an entry for a tool point read. Boundary still applies the bot write policy until P3.
+`KnowledgeEntries` supplies typed entry, folder, body and search-candidate reads. `KnowledgeAccess` supplies a held reader, point and bulk read facts, management metadata, and the agent's active act grants and inherited-access reason. KnowledgeAccess uses the resource evaluator, act projection and owner role from Access, as moved in Sharing/Workspace P2. Knowledge excludes inherited owner access for a shared bot. It holds that shared policy for a search or wake and looks it up after finding an entry for a tool point read. Knowledge applies the same shared-bot policy to write rights.
 
 The search adapter reads ordered candidates and differentiates metadata and body matches. Knowledge checks readability before applying the visible offset, and reads excerpts only for emitted body matches. Boundary uses the shared bot cursor and renders tool replies. Knowledge selects the titles and Markdown that accompany a wake.
+
+Knowledge writes on the caller's session. REST update and delete locate the active entry before resolving the Workspace. REST restore locates the entry within the authorised Workspace. Bot edit and delete resolve an active ID or slug locally and check read before act. The bot holds its shared policy across the operation, reads act again after folder preparation and may create a missing folder only when its owner has a Workspace role of member or higher. The decision-log rule applies to create and edit, including a rename into a decision-log title, while delete and restore use the ordinary act rule.
+
+Knowledge commits the entry details, Markdown and any staged folders in one transaction. Delete stages Sharing's public-link revocation in that transaction. The folder store takes the Workspace lock at the existing point for create, rename and delete. Each restored ancestor uses the same creation operation. The entry keeps its slug in the trash. Rename moves trashed descendants and counts active entries after the commit. An unchanged folder rename skips the state commit and records no event.
+
+The named Knowledge write recording operation checks the event credential after the state commit. It uses the REST Workspace header without the request bearer, or reads the bot's current Workspace and shared credential at that point. A missing bot Workspace skips the record. A refused credential logs the refusal and skips the record. An accepted event is committed separately. A failure in the event write leaves the state commit durable and the error propagates. The entry adapter keeps the loaded row. Edit, delete and restore read the expired row after committing state to build the event. A bot reads the receipt before recording. REST reads the receipt after recording.
 
 Issues and Sharing read Knowledge through its operations in their existing scope. Their attachment, kickoff and publication decisions stay with those features. Agent Profile reads configured active slugs and their Markdown. Tasks and Workflow read local active references. Thread Access checks the same local active entry again after a pin commit. These temporary entries call Knowledge in the caller's session.
 
@@ -1119,7 +1126,10 @@ For a raw event, a presented person’s bearer identity takes precedence over th
 |PublicationRooms: `room(reader, name)`, `chat++_++has++_++message(first, second)` |The facts of the room a new web project or live preview names |`room` returns, for the room record named `name` in the scope's Workspace, whether it is deleted and, for a room that is not deleted only, whether the legacy Access rule lets the reader see it; a deleted room has no visibility fact, and Access is not asked. `room` returns nothing when no room record has that name. `chat++_++has++_++message` answers whether the one-to-one chat between two addresses holds a posted message. Files decides from these facts whether the caller may publish into the room. |That the room stays readable after the read.
 |PreviewTickets: `issue(reader, record, seconds)`, `grant(token)`, `workspace++_++open`, `role`, `agent++_++owner`, `readable(workspace, reader, record)` |A web project preview's tickets, and the Workspace facts that rebuild a ticket's reader |`issue` drops every expired ticket and stages a ticket for the record's current bundle and the reader's identity, valid for `seconds`; it returns the ticket's token, which the store keeps only as a hash. `grant` returns the ticket a token names, in any Workspace, with whether it has expired. `workspace++_++open` answers whether a Workspace exists and is not deleted; `role` a person's role in a Workspace; `agent++_++owner` whether an agent is a member of a Workspace, and its owner. `readable` answers the legacy Access read right in a given Workspace. |That the role, membership and read right stay as read.
 |UrlSplitter: `split(url)` |A live preview's URL, read into its parts |`split` returns the URL's scheme, its host name as the URL parser gives it (empty when it names none; an IPv6 zone keeps its case) and whether it carries a user name or a password, and refuses a URL that is not valid (a bad port or a bad bracketed host). |None.
-|Entries: `save`, `delete`, `restore`, `record++_++change` |A knowledge entry |`save` writes an entry's details and body together. `delete` moves the entry to the trash and keeps its slug and body; `restore` brings it back. `record++_++change` stages an entry creation, update, deletion or restore event, or a folder rename or deletion event. The operation commits that event after the state has committed. |An event for a change whose separate record is refused or fails. Delivery to a live subscriber. When the record fails after the change has committed, the request answers an error although the change is saved.
+|KnowledgeEntryWrites |Entry rows and Markdown |The active lookup uses a global id. Local lookups stay within the Workspace. An id or slug lookup uses active entries. Slug selection includes trashed entries and can exclude the entry under edit. The held entry reads and stages the loaded row. The folder queries return entries under the requested path. The live count excludes trash. The body write inserts or replaces Markdown and clears the legacy missing-file marker on replacement. |A free slug staying free before insertion.
+|KnowledgeFolders |Workspace folder paths |The store checks exact paths and supplies paths in order. It locks the Workspace row at the caller's request. A branch selects the path and its descendants in that Workspace and stages removal of those rows at the caller's request. |Permission to move an entry in the branch.
+|KnowledgeWriteAccess |Point, act, management, membership and event credential facts |The adapter supplies the separate point and act rights, the visibility management fact, and the agent's act grants. It resolves the folder actor after the membership gate, and reads the owner role when a bot needs to make a folder. It reads the event-credential fact after the state commit. |A right that stays current across requests.
+|KnowledgeChangeRecorder |Committed entry or folder changes |The recorder calls EntryChangeRecording on the same session to stage and commit the event. The error propagates when this recording fails. |Delivery to a live subscriber.
 |KnowledgeEntries |Entry and folder snapshots |`active++_++id` locates an active entry by its global ID. `active++_++slug` uses the exact slug in the request Workspace, and `active++_++key` accepts an active ID or slug there. `by++_++id` keeps the stored status for artifact and availability checks. `active++_++ids`, `by++_++ids` and `active++_++slugs` read only the request Workspace. `folders` returns paths in path order. `listing` returns rows in the most-recently-updated order, applying a nonblank status and any requested storage page. `count` counts the supplied status. `candidates` ranks case-insensitive title, description, folder and slug matches before escaped literal Markdown matches, then sorts newest first with an ID tie-break. `body` reads current Markdown. |Permission to read, an existing body row, or an unchanging entry after its lookup.
 |KnowledgeAccess |Read, management and sharing facts |`hold` preserves the request reader across access checks. `visible++_++ids` gives the bulk list facts. `point` reports denial, access or owner-inherited access. `metadata` supplies the visible entry's owner, visibility and management fields. `manageable` supplies the management fact for artifacts. `agent++_++grants` and `owner++_++email` supply wake and tool policy facts. |Equal results from bulk and point reads, or access that stays current across requests.
 |BrowserTabs: `record++_++change` |Changes to a browser tab or context |Stages a tab open, navigation or close, or a context creation or deletion event in the supplied unit of work. A deletion can name a deleted context or the tab whose context was removed. An idle close includes its reason. |An event for an open or close whose separate record is refused or fails. Confirmation that the provider released a closed tab's session. Delivery to a live subscriber.

@@ -129,8 +129,6 @@ TEMPORARY_IMPORTS = {
     ("app.routers.thread_access", "app.boundary.knowledge", "knowledge_reads"):
         "Check active entry readability, including the post-commit receipt recheck. "
         "Removal owner: Sharing/Workspace push 2.",
-    ("app.infrastructure.postgres.knowledge", "app.services.knowledge_body", "read"):
-        "Knowledge P3: body read beside the legacy body writer.",
     ("app.services.web_project_archive", "app.business.file_publications", "open_bundle"):
         "Sharing/Workspace: public shares open a web project's bundle through this forwarding module "
         "until they read bundles through Files' port.",

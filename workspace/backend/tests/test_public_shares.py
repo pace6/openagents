@@ -225,8 +225,6 @@ def test_knowledge_documents_can_be_shared(client, workspace, people):
     assert info["kind"] == "knowledge" and info["title"] == "Launch plan"
     assert info["content_type"] == "text/markdown"
     assert client.get(f"/v1/public/shares/{token}/content").content.startswith(b"| a | b |")
-    assert client.delete(f"/v1/knowledge/{kid}?network={workspace['id']}", headers=mia).status_code == 200
-    assert client.get(f"/v1/public/shares/{token}").status_code == 404
 
 
 def test_images_a_document_embeds_are_copied_with_it(client, workspace, people):

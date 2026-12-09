@@ -1,17 +1,16 @@
 """File and knowledge tool entries that record changes after their state commits."""
 
-from functools import partial
 from typing import Optional
 
-from app.boundary.bot_resource_access import bot_resource_access, opened_message_files
+from app.boundary.bot_resource_access import opened_message_files
 from app.boundary.files import BotListing, EventRecorder, bot_read, file_writes
-from app.boundary.knowledge import read_knowledge_tool, search_knowledge_tool
-from app.boundary.owned_change_recording import record_entry_change
-from app.boundary.public_shares import stage_knowledge_link_revocation
+from app.boundary.knowledge import knowledge_writes, read_knowledge_tool, search_knowledge_tool
 from app.business.file_writes import BotChange, BotUpload, BotWake, NoFileWrites
-from app.business.files import FileRejected
+from app.business.files import AgentReader, FileRejected
+from app.business.knowledge_writes import EntryEdit, NulInMarkdown, Refused
+from app.business.owned_changes import EntryChangeKind
 from app.models import Workspace
-from app.services import bot_files, bot_knowledge, knowledge_write
+from app.services import bot_files
 from app.services.bot_paging import InvalidCursor
 from app.services.bot_tool_io import string_arg, text_result
 
@@ -86,9 +85,6 @@ async def call_file_tool(db, name: str, cfg, fields: dict, args: dict, owner_ema
 
 async def call_knowledge_tool(db, name: str, cfg, owner_email: Optional[str], args: dict) -> dict:
     """One of the tools for the bot `cfg` (a CloudAgentConfig), as an MCP tool result."""
-    def knowledge_access():
-        return bot_resource_access(db, cfg.workspace_id, cfg.agent_name, owner_email)
-
     if name == "workspace_search_knowledge":
         try:
             return text_result(search_knowledge_tool(db, cfg.workspace_id, cfg.agent_name, owner_email, args))
@@ -100,16 +96,30 @@ async def call_knowledge_tool(db, name: str, cfg, owner_email: Optional[str], ar
         except InvalidCursor as exc:
             return text_result(str(exc), error=True)
         return text_result(got) if got is not None else text_result("No entry with that id that you may read.", error=True)
+    bot = AgentReader(cfg.agent_name, owner_email)
     try:
-        bot, may = knowledge_access()
-        answer, event = bot_knowledge.write(db, name, cfg.workspace_id, cfg.agent_name, owner_email, args,
-                                            bot=bot, may=may,
-                                            revoke_link=partial(stage_knowledge_link_revocation, db, cfg.workspace_id))
-    except knowledge_write.NulInMarkdown as exc:
+        with knowledge_writes(db, bot_workspace=lambda: cfg.workspace_id) as writes:
+            workspace_id = str(cfg.workspace_id)
+            if name == "workspace_create_knowledge":
+                edited = writes.bot_create(
+                    workspace_id, bot, (string_arg(args, "title") or "").strip(), string_arg(args, "content"),
+                    string_arg(args, "folder") or "", string_arg(args, "description"), args.get("create_folder") is True,
+                )
+            elif name == "workspace_delete_knowledge":
+                edited = writes.bot_delete(workspace_id, bot, args.get("id"))
+            else:
+                draft = EntryEdit(title=(string_arg(args, "title") or "").strip() or None,
+                                  content=string_arg(args, "content"), description=string_arg(args, "description"),
+                                  folder=string_arg(args, "folder"))
+                edited = writes.bot_edit(workspace_id, bot, args.get("id"), draft, args.get("create_folder") is True)
+    except NulInMarkdown as exc:
         return {**text_result(exc.message, error=True), "_meta": {"status": exc.status}}
-    if event is None:
-        return text_result(answer, error=True)
-    workspace = db.get(Workspace, str(cfg.workspace_id))
-    if workspace is not None:
-        record_entry_change(db, workspace, event, token=workspace.password_hash)
-    return text_result(answer)
+    except Refused as exc:
+        return text_result(exc.message, error=True)
+    entry = edited.entry
+    if edited.kind is EntryChangeKind.DELETED:
+        return text_result(f'Deleted "{entry.title}".')
+    if edited.kind is EntryChangeKind.CREATED:
+        where = f" in {entry.folder_path}" if entry.folder_path else ""
+        return text_result(f'Created "{entry.title}"{where}: id {entry.id}, @knowledge:{entry.slug}.')
+    return text_result(f'Updated "{entry.title}": id {entry.id}, @knowledge:{entry.slug}.')

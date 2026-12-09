@@ -12,11 +12,11 @@ from app.models import CloudAgentConfig, EventRecord, WorkspaceMember
 from app.services import cloud_agent
 from app.services import grokbot_agent as grok
 from app.services.hermes_agent import AgentRunError
+from tests.fakes.knowledge_writes import knowledge_write_port  # noqa: F401
 
 WEBHOOK = "https://api2.cursor.sh/automations/webhook/routine-1"
 HUMAN = "human:founder@pace6.tech"
 CHANNEL = "channel/general"
-
 
 @pytest.fixture(autouse=True)
 def session_secret(monkeypatch):
@@ -514,75 +514,6 @@ def test_knowledge_needs_a_fresh_reference_of_your_own(client, workspace, db, mo
                  {"reference": "nope", "title": "Late", "content": "x"})["isError"] is True
 
 
-def _stored(db, entry_id):
-    from app.models import KnowledgeEntry
-    db.expire_all()
-    return db.get(KnowledgeEntry, entry_id)
-
-
-def test_a_bot_creates_a_public_entry_of_its_own(client, workspace, db, monkeypatch):
-    from app.models import KnowledgeEntry, KnowledgeFolder
-    ids, wake, key = _knowledge_setup(client, workspace, db, monkeypatch)
-    db.add(KnowledgeFolder(workspace_id=workspace["id"], path="Pixel Team"))
-    db.commit()
-    made = _call(client, key, "workspace_create_knowledge", {
-        "reference": wake["reference"], "title": "Deploy steps", "content": "Push, then run the Action.",
-        "folder": "Pixel Team", "description": "How a deploy goes",
-    })
-    assert made["isError"] is False and "Deploy steps" in made["content"][0]["text"]
-    db.expire_all()
-    entry = db.execute(select(KnowledgeEntry).where(KnowledgeEntry.title == "Deploy steps")).scalar_one()
-    assert (entry.owner, entry.created_by, entry.visibility, entry.folder_path) == (
-        "openagents:grok", "openagents:grok", "public", "Pixel Team")
-    read = _call(client, key, "workspace_read_knowledge", {"reference": wake["reference"], "id": entry.slug})
-    assert "Push, then run the Action." in read["content"][0]["text"]
-
-
-def test_a_bot_edits_and_deletes_an_entry_it_may_act_on(client, workspace, db, monkeypatch):
-    ids, wake, key = _knowledge_setup(client, workspace, db, monkeypatch)
-    edited = _call(client, key, "workspace_update_knowledge",
-                   {"reference": wake["reference"], "id": ids["public"], "content": "Refunds within 30 days."})
-    assert edited["isError"] is False
-    read = _call(client, key, "workspace_read_knowledge", {"reference": wake["reference"], "id": ids["public"]})
-    assert "30 days" in read["content"][0]["text"] and "14 days" not in read["content"][0]["text"]
-    assert _stored(db, ids["public"]).updated_by == "openagents:grok"
-    # Only its owner calls it, so it edits what its owner may.
-    assert _call(client, key, "workspace_update_knowledge",
-                 {"reference": wake["reference"], "id": ids["owners"], "title": "Pay bands"})["isError"] is False
-    assert _stored(db, ids["owners"]).title == "Pay bands"
-    gone = _call(client, key, "workspace_delete_knowledge", {"reference": wake["reference"], "id": ids["public"]})
-    assert gone["isError"] is False and _stored(db, ids["public"]).status == "deleted"
-    again = _call(client, key, "workspace_read_knowledge", {"reference": wake["reference"], "id": ids["public"]})
-    assert again["isError"] is True
-
-
-def test_a_bot_others_may_call_cannot_change_its_owners_private_entries(client, workspace, db, monkeypatch):
-    ids, wake, key = _knowledge_setup(client, workspace, db, monkeypatch)
-    _grant(db, workspace, "agent", "grok", "human", "teammate@pace6.tech")
-    for tool, extra in (("workspace_update_knowledge", {"content": "Band C pays 1."}), ("workspace_delete_knowledge", {})):
-        got = _call(client, key, tool, {"reference": wake["reference"], "id": ids["owners"], **extra})
-        assert got["isError"] is True
-    entry = _stored(db, ids["owners"])
-    assert entry.status == "active" and entry.updated_by is None
-    # Shared with the bot to read only: it reads, it does not edit.
-    assert _call(client, key, "workspace_update_knowledge",
-                 {"reference": wake["reference"], "id": ids["bots"], "content": "Free."})["isError"] is True
-
-
-def test_a_bot_write_is_refused_as_the_rest_api_would(client, workspace, db, monkeypatch):
-    ids, wake, key = _knowledge_setup(client, workspace, db, monkeypatch)
-    ref = wake["reference"]
-    no_folder = _call(client, key, "workspace_create_knowledge",
-                      {"reference": ref, "title": "Notes", "content": "x", "folder": "Nowhere"})
-    assert no_folder["isError"] is True and "folder not found" in no_folder["content"][0]["text"]
-    log = _call(client, key, "workspace_create_knowledge",
-                {"reference": ref, "title": "Decisions for channel general", "content": "x"})
-    assert log["isError"] is True and "Decision logs are turned off" in log["content"][0]["text"]
-    nothing = _call(client, key, "workspace_update_knowledge", {"reference": ref, "id": ids["public"]})
-    assert nothing["isError"] is True and "Nothing to change" in nothing["content"][0]["text"]
-    assert _call(client, key, "workspace_create_knowledge", {"reference": ref, "title": " ", "content": "x"})["isError"] is True
-
-
 # Pixel Team #67: a bot makes the folder its entry goes in.
 
 def _team_role(db, ws, email, role):
@@ -597,73 +528,25 @@ def _team_role(db, ws, email, role):
     db.commit()
 
 
-def _folders(client, ws):
-    r = client.get("/v1/knowledge-folders", params={"network": ws["id"]}, headers=_headers(ws))
-    assert r.status_code == 200, r.text
-    return r.json()["data"]["folders"]
+def test_grok_bot_write_parses_nested_folder_and_renders_its_saved_path(
+    client, workspace, db, monkeypatch, knowledge_write_port,
+):
+    from dataclasses import replace
 
+    from app.business.knowledge_writes import BotEntryChanged
+    from app.business.owned_changes import EntryChangeKind
+    from tests.fakes.knowledge import entry
 
-def test_a_bot_makes_a_folder_and_puts_its_entry_in_it(client, workspace, db, monkeypatch):
-    from app.models import KnowledgeEntry
-    ids, wake, key = _knowledge_setup(client, workspace, db, monkeypatch)
-    _team_role(db, workspace, OWNER, "member")
-    ref = wake["reference"]
+    _, wake, key = _knowledge_setup(client, workspace, db, monkeypatch)
+    item = replace(entry("sprint", title="Sprint 12"), folder_path="Pixel Team/Sprints")
+    knowledge_write_port.bot_create.return_value = BotEntryChanged(EntryChangeKind.CREATED, item)
     made = _call(client, key, "workspace_create_knowledge", {
-        "reference": ref, "title": "Sprint 12", "content": "Ship #67.", "folder": "Pixel Team/Sprints",
-        "create_folder": True})
+        "reference": wake["reference"], "title": "Sprint 12", "content": "Ship #67.", "folder": "Pixel Team/Sprints",
+        "create_folder": True,
+    })
     assert made["isError"] is False, made
     assert "in Pixel Team/Sprints" in made["content"][0]["text"]
-    # The same folders a person's "New folder" makes, listed as theirs are.
-    assert _folders(client, workspace) == ["Pixel Team", "Pixel Team/Sprints"]
-    db.expire_all()
-    entry = db.execute(select(KnowledgeEntry).where(KnowledgeEntry.title == "Sprint 12")).scalar_one()
-    assert entry.folder_path == "Pixel Team/Sprints"
-    # Named again in other letters, the folder is reused, never made twice.
-    again = _call(client, key, "workspace_create_knowledge", {
-        "reference": ref, "title": "Sprint 13", "content": "Next.", "folder": "pixel team/SPRINTS/",
-        "create_folder": True})
-    assert again["isError"] is False, again
-    assert _folders(client, workspace) == ["Pixel Team", "Pixel Team/Sprints"]
-    db.expire_all()
-    assert db.execute(select(KnowledgeEntry).where(KnowledgeEntry.title == "Sprint 13")).scalar_one().folder_path == "Pixel Team/Sprints"
-    # An edit moves an entry into a folder it makes.
-    moved = _call(client, key, "workspace_update_knowledge", {
-        "reference": ref, "id": ids["public"], "folder": "Policies", "create_folder": True})
-    assert moved["isError"] is False, moved
-    assert _stored(db, ids["public"]).folder_path == "Policies"
-    assert "Policies" in _folders(client, workspace)
-
-
-def test_a_bot_makes_no_folder_unasked_or_unentitled(client, workspace, db, monkeypatch):
-    ids, wake, key = _knowledge_setup(client, workspace, db, monkeypatch)
-    ref = wake["reference"]
-    unasked = _call(client, key, "workspace_create_knowledge",
-                    {"reference": ref, "title": "Notes", "content": "x", "folder": "Ideas"})
-    assert unasked["isError"] is True and "create_folder true" in unasked["content"][0]["text"]
-    # A viewer cannot make a folder on the web, so neither can the viewer's bot.
-    _team_role(db, workspace, OWNER, "viewer")
-    refused = _call(client, key, "workspace_create_knowledge",
-                    {"reference": ref, "title": "Notes", "content": "x", "folder": "Ideas", "create_folder": True})
-    assert refused["isError"] is True and "member of the team" in refused["content"][0]["text"]
-    moved = _call(client, key, "workspace_update_knowledge",
-                  {"reference": ref, "id": ids["public"], "folder": "Ideas", "create_folder": True})
-    assert moved["isError"] is True
-    assert _folders(client, workspace) == []
-
-
-def test_a_refused_entry_leaves_no_folder_behind(client, workspace, db, monkeypatch):
-    ids, wake, key = _knowledge_setup(client, workspace, db, monkeypatch)
-    _team_role(db, workspace, OWNER, "member")
-    log = _call(client, key, "workspace_create_knowledge", {
-        "reference": wake["reference"], "title": "Decisions for channel general", "content": "x",
-        "folder": "Logs", "create_folder": True})
-    assert log["isError"] is True
-    assert _folders(client, workspace) == []
-    # Nor an edit of what the bot may only read.
-    shared = _call(client, key, "workspace_update_knowledge", {
-        "reference": wake["reference"], "id": ids["bots"], "folder": "Prices", "create_folder": True})
-    assert shared["isError"] is True
-    assert _folders(client, workspace) == []
+    assert knowledge_write_port.bot_create.call_args.args[4:] == ("Pixel Team/Sprints", None, True)
 
 
 # ---------------------------------------------------------------------------

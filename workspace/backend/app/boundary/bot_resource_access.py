@@ -1,26 +1,8 @@
-"""Authorize access to Knowledge on behalf of a bot, and reach Files' bot operations (business/files.py)."""
+"""Reach Files' bot attachment operations (business/files.py)."""
 
 from typing import Optional
 
-from app.services.access_model import Principal, agent_usable_by, explain, resource_for_knowledge
 from app.services.event_store import EventStore, ReceiptId, Service
-
-
-def bot_resource_access(db, workspace_id: str, agent_name: str, owner_email: Optional[str], resource_for=resource_for_knowledge):
-    """Return the bot principal and its access check for the selected resource type.
-
-    A shared bot cannot use access inherited from its owner.
-    """
-    wid = str(workspace_id)
-    bot = Principal("agent", agent_name=agent_name, owner_email=(owner_email or "").strip().lower() or None, workspace_id=wid)
-    usable = agent_usable_by(db, wid, [agent_name]).get(agent_name) or {}
-    shared = bool(usable.get("everyone") or usable.get("groups") or usable.get("people") or usable.get("agents"))
-
-    def may(entry, right: str) -> bool:
-        why = explain(db, bot, resource_for(entry), right, wid)
-        return why.allowed and not (shared and why.reason == "inherited_from_owner")
-
-    return bot, may
 
 
 def _wake_message(db, workspace_id, fields: dict) -> Optional[dict]:

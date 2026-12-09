@@ -4,6 +4,7 @@ from contextlib import contextmanager
 
 from app.business.files import AgentReader, reader_of
 from app.business.knowledge import KnowledgePort
+from app.business.knowledge_writes import KnowledgeWritePort
 from app.services.bot_paging import Document, Page
 
 
@@ -19,6 +20,17 @@ def bind_knowledge(operations: KnowledgePort, open_scope):
 def knowledge_reads(db, workspace_id):
     with _open_scope(db, workspace_id):
         yield _operations
+
+
+def bind_knowledge_writes(operations: KnowledgeWritePort, open_scope):
+    global _writes, _open_write_scope
+    _writes, _open_write_scope = operations, open_scope
+
+
+@contextmanager
+def knowledge_writes(db, workspace=None, *, bot_workspace=None):
+    with _open_write_scope(db, workspace, bot_workspace=bot_workspace):
+        yield _writes
 
 
 def knowledge_reader(viewer):

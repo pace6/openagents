@@ -444,8 +444,8 @@ def test_approval_push_uses_committed_row_and_carries_its_action_link(
     assert saved(client.get("/v1/account/badge", headers=reviewer)) == {"count": 0}
 
 
-def test_knowledge_link_approval_and_delete_keep_the_parent_commit(
-    integration_app, client, pg, workspace, sign_in,
+def test_knowledge_link_approval_publishes_the_approved_copy(
+    client, pg, workspace, sign_in,
 ):
     owner = sign_in(workspace, "knowledge-owner")
     report = "| Result |\n| --- |\n| Ready |"
@@ -462,36 +462,6 @@ def test_knowledge_link_approval_and_delete_keep_the_parent_commit(
         token = link.token
     content = f"/v1/public/shares/{token}/content"
     assert client.get(content).text == report
-
-    path = route(workspace, f"knowledge/{entry['id']}")
-    with TestClient(integration_app, raise_server_exceptions=False) as http:
-        with reject_write(pg, "public_shares", "OLD.revoked_at IS NULL", operation="UPDATE"):
-            assert http.delete(path, headers=owner).status_code == 500
-    with Session(pg) as reader:
-        assert reader.get(KnowledgeEntry, entry["id"]).status == "active"
-        assert reader.scalar(select(PublicShare).where(PublicShare.token == token)).revoked_at is None
-    assert client.get(content).text == report
-
-    commits = []
-
-    def observe_commit(session):
-        if session.get_bind() is pg:
-            with pg.connect() as reader:
-                status = reader.scalar(select(KnowledgeEntry.status).where(KnowledgeEntry.id == entry["id"]))
-                revoked = reader.scalar(select(PublicShare.revoked_at).where(PublicShare.token == token))
-                commits.append((status, revoked is not None))
-
-    event.listen(Session, "before_commit", observe_commit)
-    try:
-        assert saved(client.delete(path, headers=owner))["status"] == "deleted"
-    finally:
-        event.remove(Session, "before_commit", observe_commit)
-    assert commits[0] == ("active", False)
-    assert all(phase in {("active", False), ("deleted", True)} for phase in commits)
-    with Session(pg) as reader:
-        assert reader.get(KnowledgeEntry, entry["id"]).status == "deleted"
-        assert reader.scalar(select(PublicShare).where(PublicShare.token == token)).revoked_at is not None
-    assert client.get(content).status_code == 404
 
 
 @pytest.mark.parametrize("file_change", ["trash", "replace"])

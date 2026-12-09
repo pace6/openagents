@@ -11,7 +11,6 @@ from app.infrastructure.postgres.files import _principal
 from app.models import KnowledgeBody, KnowledgeEntry, KnowledgeFolder, WorkspaceMember
 from app.services.bot_paging import batches
 from app.services.event_store import substring_pattern
-from app.services.knowledge_body import read as read_knowledge_body
 
 
 def _store():
@@ -28,6 +27,19 @@ def _local():
     return select(KnowledgeEntry).where(KnowledgeEntry.workspace_id == _store().workspace_id)
 
 
+def active_entry_row(db, entry_id):
+    return db.execute(select(KnowledgeEntry).where(
+        KnowledgeEntry.id == entry_id, KnowledgeEntry.status == "active",
+    )).scalar_one_or_none()
+
+
+def active_key_row(db, workspace_id, key):
+    return db.scalars(select(KnowledgeEntry).where(
+        KnowledgeEntry.workspace_id == workspace_id, KnowledgeEntry.status == "active",
+        or_(KnowledgeEntry.id == key, KnowledgeEntry.slug == key),
+    ).limit(1)).first()
+
+
 class PostgresKnowledgeEntries:
     def folders(self):
         store = _store()
@@ -36,9 +48,7 @@ class PostgresKnowledgeEntries:
         ).order_by(KnowledgeFolder.path)))
 
     def active_id(self, entry_id):
-        row = _store().db.execute(select(KnowledgeEntry).where(
-            KnowledgeEntry.id == entry_id, KnowledgeEntry.status == "active",
-        )).scalar_one_or_none()
+        row = active_entry_row(_store().db, entry_id)
         return _entry(row) if row is not None else None
 
     def active_slug(self, slug):
@@ -52,9 +62,8 @@ class PostgresKnowledgeEntries:
         return _entry(row) if row is not None else None
 
     def active_key(self, key):
-        row = _store().db.scalars(_local().where(
-            or_(KnowledgeEntry.id == key, KnowledgeEntry.slug == key), KnowledgeEntry.status == "active",
-        ).limit(1)).first()
+        store = _store()
+        row = active_key_row(store.db, store.workspace_id, key)
         return _entry(row) if row is not None else None
 
     def active_ids(self, ids):
@@ -116,7 +125,7 @@ class PostgresKnowledgeEntries:
             yield SearchCandidate(_entry(row[0]), bool(row.named) if words else False)
 
     def body(self, entry_id):
-        return read_knowledge_body(_store().db, entry_id)
+        return _store().db.scalar(select(KnowledgeBody.content).where(KnowledgeBody.entry_id == entry_id)) or ""
 
 
 class PostgresKnowledgeAccess:
@@ -128,8 +137,14 @@ class PostgresKnowledgeAccess:
         return {entry.id for entry in filter_knowledge(store.db, store.workspace_id, reader, entries)}
 
     def point(self, reader, entry):
+        return self._right(reader, entry, "read")
+
+    def act(self, reader, entry):
+        return self._right(reader, entry, "act")
+
+    def _right(self, reader, entry, right):
         store = _store()
-        decision = explain(store.db, reader, resource_for_knowledge(entry), "read", entry.workspace_id)
+        decision = explain(store.db, reader, resource_for_knowledge(entry), right, entry.workspace_id)
         if not decision.allowed:
             return ReadRight.DENIED
         if decision.reason == "inherited_from_owner":

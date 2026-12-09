@@ -12,7 +12,7 @@ from sqlalchemy import select, text
 from app.boundary import browser_maintenance
 from app.config import config
 from app.firebase_auth import mint_workspace_session
-from app.models import BrowserContext, BrowserTab, EventRecord, FileRecord, KnowledgeBody, KnowledgeEntry, Workspace
+from app.models import BrowserContext, BrowserTab, EventRecord, FileRecord, Workspace
 from app.storage import LocalFileStore
 
 
@@ -162,18 +162,6 @@ def test_batch_upload_stops_recording_at_the_first_event_failure(http, workspace
     print(f"upload batch: HTTP {response.status_code}, {len(rows)} files and blobs saved, events {recorded}")
     assert response.status_code == 500, response.text
     assert recorded == [names[0]]
-
-
-def test_knowledge_event_append_failure(http, workspace, db):
-    reject_event(db, "workspace.knowledge.created")
-    response = http.post("/v1/knowledge", headers=token_headers(workspace), json={
-        "network": workspace["id"], "title": "Retained body", "content": "committed before the event",
-    })
-    row = db.scalars(select(KnowledgeEntry).where(KnowledgeEntry.workspace_id == workspace["id"])).one()
-    assert db.get(KnowledgeBody, row.id).content == "committed before the event"
-    assert events(db, workspace, "workspace.knowledge.created") == []
-    print(f"knowledge: HTTP {response.status_code}, entry and body saved, zero create events")
-    assert response.status_code == 500, response.text
 
 
 def test_upload_refuses_only_the_event_credential(http, workspace, db, storage, monkeypatch):

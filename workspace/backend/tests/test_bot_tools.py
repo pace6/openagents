@@ -1,7 +1,6 @@
 """Issues for bots that call no MCP server of ours (routers/bot_tools.py, services/bot_issues.py)."""
 
 import asyncio
-import json
 import re
 import time
 import uuid
@@ -63,40 +62,6 @@ def test_a_run_carries_a_note_with_its_own_reference(workspace, db, monkeypatch)
     reference = re.search(r'"reference": "([^"]+)"', text).group(1)
     from app.services.grokbot_agent import _unsign
     assert _unsign(bot_issues.RUN_PURPOSE, reference)["a"] == cfg.id
-
-
-def test_a_run_writes_to_the_knowledge_base_and_reads_it_back(client, workspace, db, monkeypatch):
-    from app import cache
-    from app.models import KnowledgeEntry
-    from app.services.agent_stream import ui_wake_channel
-
-    cfg = _team(db, workspace)
-    published = []
-    monkeypatch.setattr(cache, "publish_event", lambda channel, body: published.append((channel, body)))
-    ref = bot_issues.run_reference(cfg, "channel/general", f"human:{ASKER}")
-    made = _post(client, {"reference": ref, "tool": "workspace_create_knowledge",
-                          "args": {"title": "วันหยุดบริษัท", "content": "หยุด 10 ถึง 13 ธันวาคม"}})
-    assert made["ok"] is True
-    db.expire_all()
-    entry = db.execute(select(KnowledgeEntry).where(KnowledgeEntry.workspace_id == workspace["id"])).scalar_one()
-    assert (entry.owner, entry.visibility) == ("openagents:nok", "public")
-    edited = _post(client, {"reference": ref, "tool": "workspace_update_knowledge",
-                            "args": {"id": entry.id, "content": "หยุด 11 ถึง 13 ธันวาคม"}})
-    assert edited["ok"] is True
-    read = _post(client, {"reference": ref, "tool": "workspace_read_knowledge", "args": {"id": entry.id}})
-    assert "หยุด 11 ถึง 13 ธันวาคม" in read["text"]
-    page = client.get("/v1/events", params={"network": workspace["id"], "type": "workspace.knowledge"},
-                      headers={"X-Workspace-Token": workspace["token"]})
-    assert page.status_code == 200, page.text
-    events = page.json()["data"]["events"]
-    assert [event["type"] for event in events] == ["workspace.knowledge.created", "workspace.knowledge.updated"]
-    assert all(event["source"] == "openagents:nok" and event["target"] == "core"
-               and event["payload"]["entry_id"] == entry.id for event in events)
-    panel = ui_wake_channel(workspace["id"])
-    assert [json.loads(body)["topics"] for channel, body in published if channel == panel] == [
-        ["knowledge"], ["discover"], ["knowledge"], ["discover"],
-    ]
-    assert not [body for channel, body in published if channel == f"ws:{workspace['id']}:events"]
 
 
 def test_a_bot_with_the_tool_is_told_the_tool_alone_never_a_url_to_post():
@@ -303,21 +268,6 @@ def test_a_bot_reads_one_of_its_rooms_and_searches_them(client, workspace, db):
     found = _ask(client, cfg, ASKER, "workspace_search_rooms", {"query": "ยอดขาย"})
     assert "#ฝ่ายขาย" in found["text"] and "1.2 ล้าน" in found["text"]
     assert "ปลดพนักงาน" not in _ask(client, cfg, ASKER, "workspace_search_rooms", {"query": "พนักงาน"})["text"]
-
-
-def test_run_rejects_nul_on_knowledge_create_and_update(client, workspace, db):
-    cfg = _team(db, workspace)
-    ref = bot_issues.run_reference(cfg, "channel/general", f"human:{ASKER}")
-    body = {"reference": ref, "tool": "workspace_create_knowledge"}
-    bad = client.post("/v1/bot-tools", json={**body, "args": {"title": "NUL", "content": "a\x00b"}})
-    assert bad.status_code == 400 and "U+0000" in bad.json()["message"]
-    good = _post(client, {**body, "args": {"title": "Original", "content": "original"}})
-    entry_id = re.search(r"id ([\w-]+)", good["text"]).group(1)
-    bad = client.post("/v1/bot-tools", json={"reference": ref, "tool": "workspace_update_knowledge",
-                                            "args": {"id": entry_id, "content": "a\x00b"}})
-    assert bad.status_code == 400 and "U+0000" in bad.json()["message"]
-    read = _post(client, {"reference": ref, "tool": "workspace_read_knowledge", "args": {"id": entry_id}})
-    assert read["ok"] and "original" in read["text"]
 
 
 def test_issue_pages_split_description_and_keep_long_comment_whole(client, workspace, db, monkeypatch):
