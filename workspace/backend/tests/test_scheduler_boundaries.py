@@ -1,16 +1,20 @@
 """Signed and machine Workspace requests through the scheduler driving ports."""
 
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy.exc import IntegrityError
 
 from app.boundary import routines as routine_boundary, watches as watch_boundary
 from app.business import routine_schedule, routines, scheduling, watches
 from app.business.routines import EditRoutine, RoutineFire, RoutineReply, SourceRoom
-from app.models import Node, Workspace, WorkspaceMember
+from app.models import Node, ThreadGuest, ThreadGuestLink, Workspace, WorkspaceMember
 from tests.characterization_helpers import machine, sign_in  # noqa: F401
 from tests.fakes.routines import MemoryRoutinePorts
 from tests.fakes.scheduling import MemoryMessages, MemoryTimers, MemoryWork
@@ -112,6 +116,22 @@ def test_scheduler_routes_map_missing_deleted_and_legacy_open_workspaces(client,
     assert len(client.get(route(workspace, kind)).json()["data"][kind]) == 1
 
 
+@pytest.mark.parametrize("kind", ["routines", "watches", "timers"])
+def test_scheduler_list_does_not_accept_a_guest_thread_session(client, db, scheduler_boundary, kind):
+    workspace = scheduler_boundary.workspace
+    session = "scheduler-guest"
+    link = ThreadGuestLink(workspace_id=workspace["id"], channel_name="origin", token="scheduler-guest-link",
+                           created_by="share:anonymous")
+    db.add(link)
+    db.flush()
+    db.add(ThreadGuest(link_id=link.id, display_name="Guest", session_hash=sha256(session.encode()).hexdigest()))
+    db.commit()
+
+    response = client.get(route(workspace, kind), headers={"X-Guest-Session": session})
+
+    assert_refusal(response, 401, "Invalid credentials")
+
+
 def test_watch_route_envelopes_and_list_filters(client, scheduler_boundary):
     workspace = scheduler_boundary.workspace
     assert_refusal(new_watch(client, workspace, headers={}, source="openagents:yumi"),
@@ -209,10 +229,11 @@ def test_timer_route_envelopes_and_list_filter(client, scheduler_boundary):
     assert rows[identifier].status == "cancelled" and scheduler_boundary.scheduled.posts == []
 
 
-def test_routine_route_envelopes_and_history(client, scheduler_boundary):
+def test_routine_route_envelopes_and_history(client, scheduler_boundary, sign_in):
     binding = scheduler_boundary
     workspace = binding.workspace
-    created = new_routine(client, workspace, source_channel="", channel="origin", thread_id="thread")
+    viewer = sign_in(workspace, "observer", "viewer")
+    created = new_routine(client, workspace, headers=viewer, source_channel="", channel="origin", thread_id="thread")
     identifier = created.json()["data"]["id"]
     payload = {
         "id": identifier, "name": "Queue check", "message": "Inspect the queue", "context": "Use the saved instructions.",
@@ -222,10 +243,15 @@ def test_routine_route_envelopes_and_history(client, scheduler_boundary):
         "source_channel_name": "origin", "created_at": NOW.isoformat(),
     }
     assert_success(created, payload)
-    unlinked = new_routine(client, workspace, name="Unlinked", interval_minutes=30)
+    unlinked = new_routine(client, workspace, name="Unlinked", interval_minutes=30,
+                           channel="no-such-origin", context="", conversation_history="Check the pending reports")
+    prepare, = (entry for entry in binding.routines.events if isinstance(entry, tuple) and entry[0] == "prepare")
+    assert prepare[1:3] == ("Unlinked", "Inspect the queue")
+    assert prepare[-1] == "Check the pending reports"
     unlinked_id = unlinked.json()["data"]["id"]
     unlinked_payload = {
-        **payload, "id": unlinked_id, "name": "Unlinked", "schedule_interval_minutes": 30,
+        **payload, "id": unlinked_id, "name": "Unlinked", "context": "Instructions for Inspect the queue",
+        "schedule_interval_minutes": 30,
         "next_fires_at": (NOW + timedelta(minutes=30)).isoformat(), "source_channel_name": None, "thread_id": None,
     }
     assert_success(unlinked, unlinked_payload)
@@ -274,6 +300,47 @@ def test_routine_route_envelopes_and_history(client, scheduler_boundary):
         row = response.json()["data"]
         assert (row["schedule_hour"], row["schedule_minute"], row["schedule_interval_minutes"]) == fields
         assert row["next_fires_at"] == next_fire.isoformat()
+
+
+def test_routine_create_preserves_the_server_error_from_a_queue_write(client, scheduler_boundary, monkeypatch):
+    async def fail_agreement(caller, agreement):
+        raise IntegrityError("INSERT INTO channels", {}, Exception("duplicate queue key"))
+
+    monkeypatch.setattr(scheduler_boundary.routine_ops, "agree_routine", fail_agreement)
+    with TestClient(client.app, raise_server_exceptions=False) as boundary:
+        response = new_routine(boundary, scheduler_boundary.workspace)
+
+    assert (response.status_code, response.text) == (500, "Internal Server Error")
+
+
+def test_routine_delete_passes_the_capture_from_before_authorization(client, scheduler_boundary, monkeypatch):
+    binding = scheduler_boundary
+    workspace = binding.workspace
+    created = new_routine(client, workspace)
+    assert created.status_code == 200
+    identifier = created.json()["data"]["id"]
+    authorize = routine_boundary._request_access.authorize_request
+    capture = binding.routine_ops.routine_for_cancel
+    received = []
+
+    def read_cancel(routine_id):
+        result = capture(routine_id)
+        received.append(result.status)
+        return result
+
+    def authorize_after_other_cancel(row, credentials):
+        assert received == ["active"]
+        original = binding.routines.rows[identifier]
+        binding.routines.rows[identifier] = replace(original, status="cancelled")
+        return authorize(row, credentials)
+
+    monkeypatch.setattr(binding.routine_ops, "routine_for_cancel", read_cancel)
+    monkeypatch.setattr(routine_boundary._request_access, "authorize_request", authorize_after_other_cancel)
+    response = client.delete(f"/v1/routines/{identifier}", headers=machine(workspace))
+
+    assert_success(response, {"id": identifier, "status": "cancelled"})
+    assert received == ["active"]
+    assert binding.routines.rows[identifier].status == "cancelled"
 
 
 def test_routine_detail_routes_reject_missing_and_foreign_workspace_credentials(client, db, scheduler_boundary):
@@ -390,6 +457,11 @@ def test_routine_patch_decodes_changed_values_without_resending_the_task(client,
         row = response.json()["data"]
         assert tuple(row[key] for key in ("schedule_hour", "schedule_minute", "schedule_days", "source_channel_name")) == expected
         assert (row["channel_name"], row["message"]) == (original["channel_name"], original["message"])
+
+    assert_refusal(client.patch(f"/v1/routines/{identifier}", headers=headers, json={
+        "network": workspace["id"], "interval_minutes": 0,
+    }), 400, "interval_minutes must be 1-1440")
+    assert received.pop() == EditRoutine(identifier, routine_schedule.RoutineScheduleInput(interval_minutes=0))
 
     for invalid in ("", "deleted", "routines:agent-alpha"):
         assert_refusal(client.patch(f"/v1/routines/{identifier}", headers=headers, json={

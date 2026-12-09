@@ -3,8 +3,18 @@
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
+from app.business.conversations import AppendedMessage
 from app.business.routines import QueueHistory
 from app.business.scheduling import TimerCancellation
+
+
+class RecordingRoomMessageStaging:
+    def __init__(self):
+        self.messages = []
+
+    async def stage_message(self, message):
+        self.messages.append(message)
+        return AppendedMessage(message, ())
 
 
 class MemoryWork:

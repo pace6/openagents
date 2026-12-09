@@ -7,6 +7,7 @@ import pytest
 
 from app.business.watches import SavedWake
 from app.infrastructure.watch_delivery import WatchWakeDelivery
+from app.services import cloud_agent
 
 
 @pytest.mark.asyncio
@@ -23,3 +24,22 @@ async def test_dispatch_invokes_the_hosted_bot_once_with_the_saved_wake(wait):
     invoke.assert_awaited_once()
     workspace, snapshot = invoke.await_args.args
     assert (workspace, snapshot["id"]) == ("workspace", wake.id)
+
+
+@pytest.mark.asyncio
+async def test_watch_dispatch_honours_the_hosted_depth_cap(monkeypatch, caplog):
+    """WatchDelivery.dispatch hands the original depth to the hosted runtime."""
+    invocations = []
+
+    async def invoke_target(workspace, event, agent, depth):
+        invocations.append((workspace, event["id"], agent, depth))
+
+    monkeypatch.setattr(cloud_agent.config, "CLOUD_AGENT_MAX_DEPTH", 3)
+    monkeypatch.setattr(cloud_agent, "_invoke_target", invoke_target)
+    wake = SavedWake("wake", "workspace.message.posted", "system:watch", "channel/same-reader",
+                     {"content": "Initial answer"}, {"target_agents": ["watcher"], "cloud_agent_depth": 3}, 1)
+
+    await WatchWakeDelivery(cloud_agent._invoke_cloud_agents).dispatch("workspace", wake, wait=True)
+
+    assert invocations == []
+    assert [entry.getMessage() for entry in caplog.records] == ["cloud_agent: max depth 3 reached, skipping"]

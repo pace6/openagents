@@ -93,6 +93,9 @@ def test_routine_list_applies_scope_status_and_both_room_keys_before_sorting(db,
         assert [row.id for row in routines.list(None, "origin")] == ["linked", "direct"]
         assert [row.id for row in routines.list("cancelled", "origin")] == ["cancelled"]
         assert [row.id for row in routines.list("paused", "origin")] == ["linked"]
+        assert [(row.id, row.channel_name) for row in routines.list(None, QUEUE)] == [
+            ("linked", QUEUE), ("different-room", QUEUE),
+        ]
         assert [row.id for row in routines.list("active", QUEUE)] == ["different-room"]
 
 
@@ -150,10 +153,13 @@ def test_routine_source_room_does_not_use_foreign_room_with_same_name(db, networ
         Channel(workspace_id=here, name="origin", title="Local", status="deleted"),
         Channel(workspace_id=other, name="origin", title="Foreign", status="active"),
         Channel(workspace_id=other, name="foreign-only", title="Foreign"),
+        Channel(workspace_id=here, name="private-source", title="Private", status="active",
+                visibility="private", owner_email="creator@example.test"),
     ])
     db.commit()
     with open_routine_scope(db, here):
         access = PostgresRoutineAccess()
+        assert access.source_room("private-source") == SourceRoom("private-source", "active")
         assert access.source_room("origin") == SourceRoom("origin", "deleted")
         assert access.source_room("foreign-only") is None
 
