@@ -40,12 +40,3 @@ def find_delivery(db, workspace_id, identity, *, claim=False):
     if existing is not None:
         check_delivery_fingerprint(existing.metadata_, identity.fingerprint)
     return existing
-
-
-def prepare_delivery(db, event, key):
-    """Lock an authenticated delivery through commit and return any existing receipt."""
-    identity = describe_delivery(event.network, event, key)
-    event.id = identity.message_id
-    existing = find_delivery(db, event.network, identity, claim=True)
-    event.metadata["_delivery_hash"] = identity.fingerprint
-    return existing

@@ -135,7 +135,7 @@ LEGACY_STARTUP_BRIDGES = {
     ("app.services.cloud_agent", "_post_direct_reply",
      "app.boundary.conversations.post_hosted_direct_reply"): ("bind_direct_reply", "post", "Agent runtimes"),
     ("app.services.cloud_agent", "_post_assistant_reply",
-     "app.boundary.virtual_replies.post_from_runtime"): ("bind_assistant_reply", "post", "Agent runtimes group 7a (hosted runs)"),
+     "app.boundary.virtual_replies.post_from_runtime"): ("bind_assistant_reply", "post", "hosted reply operation (later)"),
     ("app.services.cloud_agent", "_post_room_reply",
      "app.boundary.conversations.post_hosted_room_reply"): ("bind_room_reply", "post", "Agent runtimes"),
     ("app.services.cloud_agent", "_route_room_completion",
