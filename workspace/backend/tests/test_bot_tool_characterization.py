@@ -9,7 +9,6 @@ from sqlalchemy.orm import Session
 from app.config import config
 from app.models import Channel, ChannelMember, CloudAgentConfig, EventRecord, Node, Workspace, WorkspaceMember
 from app.services import bot_issues, dots_agent
-from tests.postgres_helpers import worker_pg  # noqa: F401
 
 
 OWNER = "owner@bot-tools.test"
@@ -56,7 +55,7 @@ def _posts(workspace_id):
     return select(EventRecord).where(EventRecord.network_id == workspace_id, EventRecord.type == POSTED)
 
 
-def test_dot_acknowledges_a_reply_the_cloud_guard_does_not_save(db, worker_pg, team, client, caplog):
+def test_dot_acknowledges_a_reply_the_cloud_guard_does_not_save(db, engine, team, client, caplog):
     """characterization; split in P2–P4"""
     config_id = _bot_config(db, team, "dots")
     db.get(Workspace, team).password_hash = None
@@ -69,12 +68,12 @@ def test_dot_acknowledges_a_reply_the_cloud_guard_does_not_save(db, worker_pg, t
 
     assert _result(response) == (False, "Posted in the thread.")
     assert "response event rejected: rejected by guard" in caplog.text
-    with Session(worker_pg) as reader:
+    with Session(engine) as reader:
         assert reader.get(WorkspaceMember, (team, BOT)).last_heartbeat is not None
         assert reader.scalars(_posts(team)).all() == []
 
 
-def test_dot_disabled_link_stops_before_the_tool_and_does_not_touch_contact(db, worker_pg, team, client):
+def test_dot_disabled_link_stops_before_the_tool_and_does_not_touch_contact(db, engine, team, client):
     """characterization; split in P2–P4"""
     _bot_config(db, team, "dots", status="disabled")
     key = dots_agent.connection_key(team, OWNER)
@@ -83,14 +82,14 @@ def test_dot_disabled_link_stops_before_the_tool_and_does_not_touch_contact(db, 
 
     assert response.status_code == 401
     assert response.json() == {"error": "unknown or revoked workspace key"}
-    with Session(worker_pg) as reader:
+    with Session(engine) as reader:
         assert reader.get(WorkspaceMember, (team, BOT)).last_heartbeat is None
         assert reader.scalars(_posts(team)).all() == []
 
 
 @pytest.mark.parametrize("bad_reference", ["expired", "another_workspace"])
 def test_dot_does_not_fall_back_to_a_working_free_context_for_a_bad_reference(
-    db, worker_pg, team, client, bad_reference,
+    db, engine, team, client, bad_reference,
 ):
     """characterization; split in P2–P4"""
     config_id = _bot_config(db, team, "dots")
@@ -116,7 +115,7 @@ def test_dot_does_not_fall_back_to_a_working_free_context_for_a_bad_reference(
         True, "This reference is not yours or has expired. Call again without it: name yourself (bot) "
         "and the room, or the message you answer.",
     )
-    with Session(worker_pg) as reader:
+    with Session(engine) as reader:
         assert reader.get(WorkspaceMember, (team, BOT)).last_heartbeat is None
         if reference_workspace_id != team:
             assert reader.get(WorkspaceMember, (reference_workspace_id, BOT)).last_heartbeat is None
@@ -125,12 +124,12 @@ def test_dot_does_not_fall_back_to_a_working_free_context_for_a_bad_reference(
     assert _result(client.post(f"/v1/mcp/dots/{key}", json=_rpc("workspace_post_reply", free))) == (
         False, "Posted in the thread.",
     )
-    with Session(worker_pg) as reader:
+    with Session(engine) as reader:
         assert reader.get(WorkspaceMember, (team, BOT)).last_heartbeat is not None
         assert [row.payload["content"] for row in reader.scalars(_posts(team))] == ["Publish"]
 
 
-def test_signed_run_and_hosted_mcp_keep_their_wire_refusals_and_skip_contact(db, worker_pg, team, client):
+def test_signed_run_and_hosted_mcp_keep_their_wire_refusals_and_skip_contact(db, engine, team, client):
     """characterization; split in P2–P4"""
     config_id = _bot_config(db, team, "openai")
     token = bot_issues.run_reference(db.get(CloudAgentConfig, config_id), ROOM, f"human:{OWNER}", None)
@@ -151,12 +150,12 @@ def test_signed_run_and_hosted_mcp_keep_their_wire_refusals_and_skip_contact(db,
     assert batch.status_code == 200 and batch.json() == [
         {"jsonrpc": "2.0", "id": 1, "error": {"code": -32602, "message": "Unknown tool: workspace_ack"}},
     ]
-    with Session(worker_pg) as reader:
+    with Session(engine) as reader:
         assert reader.get(WorkspaceMember, (team, BOT)).last_heartbeat is None
         assert reader.scalars(_posts(team)).all() == []
 
 
-def test_connector_node_token_opens_only_the_issue_tool_catalogue(db, worker_pg, team, client):
+def test_connector_node_token_opens_only_the_issue_tool_catalogue(db, engine, team, client):
     """characterization; split in P2–P4"""
     node = Node(workspace_id=team, node_key="bot-tools-test-device", token="bot-tools-test-node-token")
     db.add(node)
@@ -172,12 +171,12 @@ def test_connector_node_token_opens_only_the_issue_tool_catalogue(db, worker_pg,
 
     assert boards.status_code == 200 and boards.json()["data"]["ok"] is True
     assert (refused.status_code, refused.json()) == (422, {"detail": "Unknown tool"})
-    with Session(worker_pg) as reader:
+    with Session(engine) as reader:
         assert reader.get(WorkspaceMember, (team, BOT)).last_heartbeat is None
         assert reader.scalars(_posts(team)).all() == []
 
 
-def test_dot_no_reply_keeps_the_success_receipt_but_saves_no_post(db, worker_pg, team, client):
+def test_dot_no_reply_keeps_the_success_receipt_but_saves_no_post(db, engine, team, client):
     """characterization; split in P2–P4"""
     _bot_config(db, team, "dots")
     key = dots_agent.connection_key(team, OWNER)
@@ -186,5 +185,5 @@ def test_dot_no_reply_keeps_the_success_receipt_but_saves_no_post(db, worker_pg,
     answer = client.post(uri, json=_rpc("workspace_post_reply", {"room": "parity", "text": "A useful answer"}))
 
     assert _result(quiet) == _result(answer) == (False, "Posted in the thread.")
-    with Session(worker_pg) as reader:
+    with Session(engine) as reader:
         assert [row.payload["content"] for row in reader.scalars(_posts(team))] == ["A useful answer"]

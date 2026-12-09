@@ -1,4 +1,4 @@
-"""Room-state locking must let a concurrent membership insert finish."""
+"""Removing a room's master hands the role to the next participant by name."""
 
 from uuid import uuid4
 
@@ -8,13 +8,12 @@ from sqlalchemy import select
 from app.models import Channel, ChannelMember, EventRecord, Workspace
 
 
-def test_room_master_removal_uses_postgres_name_order(postgres_scratch, integration_app, monkeypatch):
+def test_room_master_removal_uses_name_order(engine, integration_app, monkeypatch):
     from fastapi.testclient import TestClient
     from sqlalchemy.orm import Session
 
     from app.database import get_db
 
-    engine, _ = postgres_scratch
     network = str(uuid4())
     token = f"test-{network}"
     with Session(engine) as session:

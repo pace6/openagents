@@ -147,10 +147,3 @@ def test_thirty_day_window_and_read_marker_boundaries(pg, monkeypatch):
     assert summarize(pg, rows, {'a': cutoff + 1})['a']['unread_count'] == 0
     monkeypatch.setattr('app.services.unread_window.time', lambda: (cutoff + UNREAD_WINDOW_MS + 2) / 1000)
     assert summarize(pg, rows)['a'] == {'read_at': 100, 'unread_count': 0, 'completion_at': None}
-
-
-def test_no_visible_markers_does_not_query_database():
-    class NoQueries:
-        def get_bind(self):
-            raise AssertionError('No query needed')
-    assert thread_activity(NoQueries(), WID, [], {'hidden': 0}, ME) == {}

@@ -346,6 +346,12 @@ def db():
 
 
 @pytest.fixture
+def engine(db):
+    """The test database's engine, for a second session that reads only committed rows."""
+    return db.get_bind()
+
+
+@pytest.fixture
 def workspace(client, db):
     """Create a workspace and return its details (id, slug, token)."""
     resp = client.post("/v1/workspaces", json={

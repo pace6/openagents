@@ -6,7 +6,6 @@ import pytest
 
 from app.infrastructure.postgres.routines import PostgresRoutines, open_routine_scope
 from app.services.agent_stream import ui_wake_channel
-from tests.postgres_helpers import pg  # noqa: F401
 from tests.scheduler_helpers import delivery  # noqa: F401
 from tests.test_scheduler_adapters import networks, routine_row  # noqa: F401
 

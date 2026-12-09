@@ -21,7 +21,6 @@ from app.models import Channel, ChannelHumanMember, EventRecord, FileRecord, Nod
 from app.services.message_attachments import _earlier
 from app.services.access_model import create_grant
 from tests.files_helpers import public_link
-from tests.postgres_helpers import pg  # noqa: F401
 
 
 def test_upload_event_joins_the_parents_commit(db):
@@ -131,13 +130,13 @@ def test_by_id_does_not_resolve_an_unknown_move_target(db, move_records):
         assert PostgresFileRecords().by_id("no-such-id") is None
 
 
-def test_at_path_returns_one_of_the_active_records_of_an_ambiguous_bot_path(db, pg, move_records):
+def test_at_path_returns_one_of_the_active_records_of_an_ambiguous_bot_path(db, engine,move_records):
     """Files.at_path returns one active record when a path's name has two matches."""
     for id_, key in (("first", "Revenue up 12%."), ("second", "Second copy.")):
         db.add(FileRecord(id=id_, workspace_id=move_records, filename="Reports/q3.md", size=len(key),
                           content_type="text/markdown", storage_key=key, uploaded_by="human:someone@pace6.tech"))
     db.commit()
-    with Session(pg) as reader, open_read_scope(reader, move_records):
+    with Session(engine) as reader, open_read_scope(reader, move_records):
         assert PostgresFileRecords().at_path("Reports/q3.md").storage_key in {"Revenue up 12%.", "Second copy."}
 
 
@@ -237,7 +236,7 @@ def test_file_access_room_audience_distinguishes_public_and_private_readers(db, 
         assert not audience.public and {reader.email for reader in audience.readers} == {owner, teammate}
 
 
-def test_make_public_does_not_commit_an_issues_private_attachment(db, pg, move_records):
+def test_make_public_does_not_commit_an_issues_private_attachment(db, engine,move_records):
     """Files.make_public stays in the issue's session so a parent rollback keeps the file private."""
     file = db.get(FileRecord, "mine")
     file.visibility = "private"
@@ -246,14 +245,14 @@ def test_make_public_does_not_commit_an_issues_private_attachment(db, pg, move_r
         PostgresFileRecords().make_public(file)
         db.flush()
         assert file.visibility == "public"
-        with Session(pg) as reader:
+        with Session(engine) as reader:
             assert reader.get(FileRecord, "mine").visibility == "private"
         db.rollback()
-    with Session(pg) as reader:
+    with Session(engine) as reader:
         assert reader.get(FileRecord, "mine").visibility == "private"
 
 
-def test_save_leaves_a_project_replacement_pending_until_the_caller_finishes(db, pg, move_records):
+def test_save_leaves_a_project_replacement_pending_until_the_caller_finishes(db, engine,move_records):
     """Files.save stages the updated bundle reference without committing it."""
     file = db.get(FileRecord, "mine")
     file.filename, file.content_type = "Dashboard.webproject.zip", PROJECT_TYPE
@@ -262,10 +261,10 @@ def test_save_leaves_a_project_replacement_pending_until_the_caller_finishes(db,
         file.filename, file.storage_key = "Next.webproject.zip", "new-bundle"
         PostgresFileRecords().save(file)
         db.flush()
-        with Session(pg) as reader:
+        with Session(engine) as reader:
             assert reader.get(FileRecord, "mine").storage_key == "mine"
         db.rollback()
-    with Session(pg) as reader:
+    with Session(engine) as reader:
         (observed,) = reader.scalars(select(FileRecord).where(FileRecord.id == "mine"))
         assert (observed.filename, observed.storage_key) == ("Dashboard.webproject.zip", "mine")
 
@@ -319,7 +318,7 @@ def test_under_does_not_apply_the_flat_list_page_size(db):
         assert len(PostgresFileRecords().under(MachineReader(), "bulk")) == 60
 
 
-def test_replace_content_commits_a_new_key_even_when_the_size_is_unchanged(db, pg, move_records):
+def test_replace_content_commits_a_new_key_even_when_the_size_is_unchanged(db, engine,move_records):
     """Files.replace_content gives a same-size edit a new committed storage key."""
     with open_read_scope(db, move_records):
         size = 1048576
@@ -329,12 +328,12 @@ def test_replace_content_commits_a_new_key_even_when_the_size_is_unchanged(db, p
         file = records.by_id("mine")
         assert records.replace_content(file, "mine", "revision", size)
         db.commit()
-    with Session(pg) as reader:
+    with Session(engine) as reader:
         observed = reader.get(FileRecord, "mine")
         assert (observed.storage_key, observed.size) == ("revision", size)
 
 
-def test_remove_purges_the_selected_folder_rows_from_storage(db, pg):
+def test_remove_purges_the_selected_folder_rows_from_storage(db, engine):
     """Files.remove deletes the purged row after its caller commits."""
     workspace = Workspace(name="Files purge")
     db.add(workspace)
@@ -360,7 +359,7 @@ def test_remove_purges_the_selected_folder_rows_from_storage(db, pg):
             adapter.remove(row)
         db.commit()
 
-    with Session(pg) as reader:
+    with Session(engine) as reader:
         names = reader.scalars(select(FileRecord.filename).where(FileRecord.workspace_id == workspace_id)
                                .order_by(FileRecord.filename)).all()
     assert names == ["media/shot.png", "top.txt"]

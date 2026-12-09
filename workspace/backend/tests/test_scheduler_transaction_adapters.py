@@ -15,7 +15,6 @@ from app.infrastructure.postgres.timers import PostgresTimers
 from app.infrastructure.postgres.watches import PostgresWatches, open_watch_scope
 from app.models import AgentWatch, EventRecord, RoutineRecord, TimerRecord, Workspace
 from app.services import agent_stream, poll_queries
-from tests.postgres_helpers import pg  # noqa: F401
 from tests.test_scheduler_adapters import message, networks, routine_row, timer_row, watch_row  # noqa: F401
 
 

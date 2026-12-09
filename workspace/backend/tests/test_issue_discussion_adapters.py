@@ -1,4 +1,4 @@
-"""PostgreSQL checks of issue discussion and signal ports."""
+"""Checks of issue discussion and signal ports."""
 
 import asyncio
 from contextlib import nullcontext
@@ -25,7 +25,6 @@ from app.models import (
     Channel, ChannelMember, EventRecord, Issue, IssueBoard, IssueComment, IssueThread,
     KanbanTask, NotificationRecord, User, WorkflowRun, Workspace, WorkspaceMember, WorkspaceMembership,
 )
-from tests.postgres_helpers import pg  # noqa: F401
 
 
 @pytest.fixture
@@ -65,7 +64,7 @@ def test_discussion_reads_the_saved_comments_without_rooms(db, member_issue):
     assert discussion[-1]["author"] == "openagents:agent-alpha"
 
 
-def test_issue_save_round_trips_then_clears_a_calendar_date(db, pg, member_issue):
+def test_issue_save_round_trips_then_clears_a_calendar_date(db, engine,member_issue):
     """Issues.save persists a calendar date and clears it on a later save."""
     issue_id, workspace_id = member_issue.id, member_issue.workspace_id
     db.commit()
@@ -75,7 +74,7 @@ def test_issue_save_round_trips_then_clears_a_calendar_date(db, pg, member_issue
         with open_read_scope(db, workspace_id):
             PostgresIssues().save(member_issue)
             db.commit()
-        with Session(pg) as other:
+        with Session(engine) as other:
             assert other.get(Issue, issue_id).due_date == due
         db.expunge(member_issue)
 
@@ -91,7 +90,7 @@ def test_issue_assignment_signal_skips_the_acting_member(db, member_issue):
     assert db.scalars(select(NotificationRecord).where(NotificationRecord.channel_name == f"issue:{issue.id}")).all() == []
 
 
-def test_issue_work_event_access_reads_the_workspace_after_an_earlier_commit(db, pg):
+def test_issue_work_event_access_reads_the_workspace_after_an_earlier_commit(db, engine):
     """IssueWorkRooms.event_write_allowed rereads a Workspace deleted during work dispatch."""
     workspace = Workspace(name="Issue work", require_login=True, password_hash="issue-work-credential")
     db.add(workspace)
@@ -103,13 +102,13 @@ def test_issue_work_event_access_reads_the_workspace_after_an_earlier_commit(db,
     with open_read_scope(db, workspace_id):
         assert rooms.event_write_allowed()
         db.commit()
-        with Session(pg) as writer:
+        with Session(engine) as writer:
             writer.get(Workspace, workspace_id).status = "deleted"
             writer.commit()
         assert not rooms.event_write_allowed()
 
 
-def test_save_persists_an_issue_roster_tombstone(db, pg, member_issue):
+def test_save_persists_an_issue_roster_tombstone(db, engine,member_issue):
     """Issues.save persists the removed entry for a previously inferred agent."""
     issue = member_issue
     issue_id = issue.id
@@ -120,11 +119,11 @@ def test_save_persists_an_issue_roster_tombstone(db, pg, member_issue):
         PostgresIssues().save(issue)
         db.commit()
 
-    with Session(pg) as reader:
+    with Session(engine) as reader:
         assert reader.get(Issue, issue_id).participants == removed
 
 
-def test_delete_removes_the_board_row_on_commit(db, pg, member_issue):
+def test_delete_removes_the_board_row_on_commit(db, engine,member_issue):
     """Boards.delete removes the board after its issues have moved to Team."""
     workspace_id = member_issue.workspace_id
     board = IssueBoard(id="shipping", workspace_id=workspace_id, name="Shipping",
@@ -136,11 +135,11 @@ def test_delete_removes_the_board_row_on_commit(db, pg, member_issue):
         PostgresIssueBoards().delete(board)
         db.commit()
 
-    with Session(pg) as reader:
+    with Session(engine) as reader:
         assert reader.get(IssueBoard, "shipping") is None
 
 
-def test_issue_delete_clears_comments_and_room_links_but_keeps_the_task(db, pg, member_issue):
+def test_issue_delete_clears_comments_and_room_links_but_keeps_the_task(db, engine,member_issue):
     """Issues.delete applies the issue foreign keys when the caller commits."""
     workspace_id, issue_id = member_issue.workspace_id, member_issue.id
     room = Channel(workspace_id=workspace_id, name="issue-work-existing", status="active")
@@ -161,14 +160,14 @@ def test_issue_delete_clears_comments_and_room_links_but_keeps_the_task(db, pg, 
         PostgresIssues().delete(member_issue, [], "alice@issue.test")
         db.commit()
 
-    with Session(pg) as reader:
+    with Session(engine) as reader:
         assert reader.get(Issue, issue_id) is None
         assert reader.get(IssueComment, note_id) is None
         assert reader.get(IssueThread, (issue_id, room_id)) is None
         assert reader.get(KanbanTask, "card").issue_id is None
 
 
-def test_dismiss_issue_clears_its_signal_and_its_completion_notice(db, pg, member_issue):
+def test_dismiss_issue_clears_its_signal_and_its_completion_notice(db, engine,member_issue):
     """NotificationWrites.dismiss_issue dismisses both notice sources for the retired card."""
     workspace, issue_id = member_issue.workspace_id, member_issue.id
     for key, channel, kind, ref in [
@@ -185,12 +184,12 @@ def test_dismiss_issue_clears_its_signal_and_its_completion_notice(db, pg, membe
         PostgresNotifications().dismiss_issue(workspace, issue_id, ["issue-work-existing"])
         db.commit()
 
-    with Session(pg) as reader:
+    with Session(engine) as reader:
         assert reader.get(NotificationRecord, "signal").status == "dismissed"
         assert reader.get(NotificationRecord, "done").status == "dismissed"
 
 
-def test_link_room_does_not_insert_a_second_link(db, pg, member_issue):
+def test_link_room_does_not_insert_a_second_link(db, engine,member_issue):
     """Issues.link_room accepts an existing link without inserting it again."""
     workspace, issue_id = member_issue.workspace_id, member_issue.id
     channel = Channel(workspace_id=workspace, name="general", status="active", is_channel=True)
@@ -203,7 +202,7 @@ def test_link_room_does_not_insert_a_second_link(db, pg, member_issue):
         db.flush()
         issues.link_room(member_issue, channel_id)
         db.commit()
-    with Session(pg) as reader:
+    with Session(engine) as reader:
         (link,) = reader.scalars(select(IssueThread)).all()
         assert (link.issue_id, link.channel_id) == (issue_id, channel_id)
 
@@ -227,7 +226,7 @@ def test_issue_stage_post_uses_leading_mentions_and_preserves_the_room_text(db, 
     assert (post.source, post.target, post.payload["content"]) == (source, f"channel/{room_name}", content)
 
 
-def test_stage_does_not_join_an_unselected_agent_to_issue_rooms(db, pg, member_issue):
+def test_stage_does_not_join_an_unselected_agent_to_issue_rooms(db, engine,member_issue):
     """RoomPosting.stage persists only the selected joins for an Issue continuation."""
     workspace_id = member_issue.workspace_id
     names = ("issue-work-old", "issue-work-recent")
@@ -245,7 +244,7 @@ def test_stage_does_not_join_an_unselected_agent_to_issue_rooms(db, pg, member_i
         PostgresRoomPosting(Mock(), Mock(), Mock()).stage(post, RoomChanges(agents_to_join=("agent-alpha",)))
         db.commit()
 
-    with Session(pg) as reader:
+    with Session(engine) as reader:
         members = reader.execute(select(Channel.name, ChannelMember.agent_name)
                                  .join(ChannelMember, ChannelMember.channel_id == Channel.id)
                                  .where(Channel.workspace_id == workspace_id)
@@ -253,7 +252,7 @@ def test_stage_does_not_join_an_unselected_agent_to_issue_rooms(db, pg, member_i
     assert members == [(name, "agent-alpha") for name in sorted(names)]
 
 
-def test_issue_stage_post_passes_the_selected_file_to_the_room(db, pg, member_issue):
+def test_issue_stage_post_passes_the_selected_file_to_the_room(db, engine,member_issue):
     """IssueWorkRooms.stage_post sends the attachment in the room message payload."""
     sent = []
 
@@ -325,7 +324,7 @@ def test_room_reads_the_active_workflow_steps_assignee(db, member_issue):
     assert workflow == ActiveRoomWorkflow(None)
 
 
-def test_append_persists_issue_room_target_order_and_body(db, pg, member_issue):
+def test_append_persists_issue_room_target_order_and_body(db, engine,member_issue):
     """Messages.append saves the ordered Issue reply targets and the original body."""
     workspace_id = member_issue.workspace_id
     room = Channel(workspace_id=workspace_id, name="issue-work-existing", status="active", visibility="public")
@@ -343,7 +342,7 @@ def test_append_persists_issue_room_target_order_and_body(db, pg, member_issue):
         PostgresMessages(work).append(post)
         work.commit()
 
-    with Session(pg) as reader:
+    with Session(engine) as reader:
         saved = reader.get(EventRecord, post.id)
         assert (saved.source, saved.target, saved.payload["content"], saved.metadata_["target_agents"]) == (
             post.source, post.target, content, targets,

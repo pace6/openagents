@@ -4,10 +4,9 @@ from sqlalchemy.orm import Session
 
 from app.models import Channel, ChannelHumanMember
 from tests.characterization_helpers import saved, sign_in  # noqa: F401
-from tests.postgres_helpers import pg  # noqa: F401
 
 
-def test_live_room_link_rechecks_read_access_after_removal(client, db, pg, workspace, sign_in):
+def test_live_room_link_rechecks_read_access_after_removal(client, db, engine, workspace, sign_in):
     """characterization; split in P2–P4."""
     owner = sign_in(workspace, "link-owner", "owner")
     reader = sign_in(workspace, "link-reader", "member")
@@ -30,7 +29,7 @@ def test_live_room_link_rechecks_read_access_after_removal(client, db, pg, works
 
     removed = client.delete(f"/v1/channels/{channel_name}/participants/{reader_email}", headers=owner, params=query)
     assert removed.status_code == 200, removed.text
-    with Session(pg) as observer:
+    with Session(engine) as observer:
         assert observer.get(ChannelHumanMember, (channel_id, reader_email)) is None
     assert client.get(location, headers=reader, params=query).status_code == 404
     assert saved(client.get(location, headers=owner, params=query)) == link

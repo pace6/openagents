@@ -11,7 +11,6 @@ from app.infrastructure.postgres.scheduled_messages import PostgresScheduledMess
 from app.infrastructure.postgres.watches import PostgresWatchAccess, open_watch_scope
 from app.models import Channel, ChannelHumanMember
 from tests.fakes.scheduling import RecordingRoomMessageStaging
-from tests.postgres_helpers import pg  # noqa: F401
 from tests.test_scheduler_adapters import networks  # noqa: F401
 
 

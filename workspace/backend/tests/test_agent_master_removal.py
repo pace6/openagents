@@ -11,8 +11,7 @@ from app.models import Channel, EventRecord, HostedAgent, Node, Workspace, Works
 
 @pytest.mark.parametrize("entry", ["dedicated", "raw", "hosted"])
 def test_master_removal_with_multiple_successors_returns_500_and_rolls_back(
-        postgres_scratch, integration_app, monkeypatch, entry):
-    engine, _ = postgres_scratch
+        engine, integration_app, monkeypatch, entry):
     network = str(uuid4())
     token = f"test-{network}"
     node_id = str(uuid4())

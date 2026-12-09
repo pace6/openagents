@@ -9,7 +9,6 @@ from sqlalchemy.orm import Session
 from app.business.routine_schedule import DailySchedule, IntervalSchedule, StoredSchedule
 from app.infrastructure.postgres.routines import PostgresRoutines, open_routine_scope
 from app.models import Channel, RoutineRecord
-from tests.postgres_helpers import pg  # noqa: F401
 from tests.test_scheduler_adapters import networks, routine_row  # noqa: F401
 
 

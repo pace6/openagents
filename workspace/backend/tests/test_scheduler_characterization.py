@@ -1,15 +1,19 @@
 """Watch, Routine and Timer behavior at v79, through their production entries."""
 
 import json
+from threading import Event
+from types import SimpleNamespace
 
+import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import (
-    AgentWatch, EventRecord, Node,
+    AgentWatch, Channel, ChannelMember, EventRecord, Node,
     RoutineRecord, WorkspaceMember,
 )
-from app.services import agent_stream, event_delivery
+from app.services import agent_stream, event_delivery, router_model
 from tests.characterization_helpers import (
     machine, saved, sign_in,  # noqa: F401
 )
@@ -147,3 +151,58 @@ def test_http_run_now_is_claimed_by_the_real_tick_and_delivered_to_the_agent_inb
     assert (fire["source"], fire["target"], fire["payload"]["routine_id"]) == (
         "system:routine", "channel/routines:agent-alpha", routine["id"],
     )
+
+
+@pytest.fixture
+def reassignment(client, db, workspace, monkeypatch, delivery):
+    routine = saved(new_routine(client, workspace))
+    db.add(WorkspaceMember(workspace_id=workspace["id"], agent_name="alternate", agent_type="claude"))
+    db.commit()
+    context = SimpleNamespace(called=Event(), release=Event())
+    context.release.set()
+
+    def generate(**_):
+        context.called.set()
+        assert context.release.wait(5)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="New instructions"))])
+
+    monkeypatch.setattr(router_model, "get_router_api_key", lambda: "test-key")
+    monkeypatch.setattr(router_model, "get_llm_client",
+                        lambda: (SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=generate))), "openai"))
+
+    def edit(**changes):
+        request = TestClient(client.app, raise_server_exceptions=False)
+        return request.patch(f"/v1/routines/{routine['id']}", headers=machine(workspace), json={
+            "network": workspace["id"], "source": "alternate", "message": "Check the report again",
+            **changes,
+        })
+
+    return routine["id"], edit, context
+
+
+def queue_members(reader, workspace, name):
+    return set(reader.scalars(select(ChannelMember.agent_name).join(Channel).where(
+        Channel.workspace_id == workspace["id"], Channel.name == name,
+    )))
+
+
+def test_reassignment_persists_the_new_agreement_atomically(client, engine, workspace, reassignment):
+    """Smoke: editing the agent keeps the agreement and creates its new queue."""
+    routine_id, edit, context = reassignment
+    with Session(engine) as reader:
+        old_members = queue_members(reader, workspace, "routines:agent-alpha")
+    assert old_members == {"agent-alpha"}
+
+    assert saved(edit())["id"] == routine_id
+    assert context.called.is_set()
+
+    with Session(engine) as reader:
+        row = reader.get(RoutineRecord, routine_id)
+        queue = reader.scalar(select(Channel).where(Channel.workspace_id == workspace["id"],
+                                                     Channel.name == "routines:alternate"))
+        assert queue_members(reader, workspace, "routines:agent-alpha") == old_members
+        assert (row.created_by, row.channel_name, row.message, row.context) == (
+            "alternate", "routines:alternate", "Check the report again", "New instructions",
+        )
+        assert queue is not None
+        assert queue_members(reader, workspace, "routines:alternate") == {"alternate"}

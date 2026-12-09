@@ -1,4 +1,4 @@
-"""PostgreSQL behavior of the file record ports used by publications."""
+"""Behavior of the file record ports used by publications."""
 
 
 from sqlalchemy.orm import Session
@@ -7,10 +7,9 @@ from app.business.file_publications import PROJECT_TYPE
 from app.infrastructure.postgres.conversations import open_read_scope
 from app.infrastructure.postgres.files import PostgresFileRecords
 from app.models import FileRecord, Workspace
-from tests.postgres_helpers import pg  # noqa: F401
 
 
-def test_save_keeps_the_publication_row_refreshable_after_the_parent_commit(db, pg):
+def test_save_keeps_the_publication_row_refreshable_after_the_parent_commit(db, engine):
     """Files.save leaves a loaded file capable of reading a competing committed update."""
     workspace = Workspace(name="Publication readback")
     db.add(workspace)
@@ -24,7 +23,7 @@ def test_save_keeps_the_publication_row_refreshable_after_the_parent_commit(db, 
         file.filename, file.storage_key = "Next.webproject.zip", "first-update"
         PostgresFileRecords().save(file)
         db.commit()
-    with Session(pg) as competing:
+    with Session(engine) as competing:
         other = competing.get(FileRecord, "publication")
         assert (other.filename, other.storage_key) == ("Next.webproject.zip", "first-update")
         other.filename, other.storage_key, other.size = "Other.webproject.zip", "competing-version", 4096

@@ -11,7 +11,6 @@ from app.business.watches import Wake
 from app.infrastructure.postgres.watches import PostgresWatchMessages, PostgresWatches, open_watch_scope
 from app.models import AgentWatch, Workspace
 from tests.fakes.scheduling import RecordingRoomMessageStaging
-from tests.postgres_helpers import pg  # noqa: F401
 from tests.test_scheduler_adapters import networks, watch_row  # noqa: F401
 
 

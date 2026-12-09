@@ -6,7 +6,6 @@ from uuid import uuid4
 from app.business.conversations import DirectHistory, HistoryAnchor, HistorySelection, SnapshotHistory
 from app.infrastructure.postgres.conversations import PostgresMessages, PostgresUnitOfWork, open_read_scope
 from app.models import EventRecord
-from tests.postgres_helpers import pg  # noqa: F401
 from tests.test_dots import (  # noqa: F401
     chatgpt, quiet_side_effects, session_secret, thread_read,
     test_read_thread_with_an_id_from_another_thread_returns_full_page,

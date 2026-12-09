@@ -103,3 +103,10 @@ def test_unread_counts_stop_at_the_cap_clients_display_as_99_plus(db, workspace)
     assert activity['completion_at'] is None, 'only the newest UNREAD_CAP unread messages are read'
     event(db, workspace, ch.name, 'openagents:agent-alpha', 1000, metadata={'requester_email': ME})
     assert thread_activity(db, workspace['id'], [ch], {ch.name: 100}, ME)[ch.name]['completion_at'] == 1000
+
+
+def test_no_visible_markers_does_not_query_database():
+    class NoQueries:
+        def get_bind(self):
+            raise AssertionError('No query needed')
+    assert thread_activity(NoQueries(), '11111111-1111-4111-8111-111111111111', [], {'hidden': 0}, ME) == {}

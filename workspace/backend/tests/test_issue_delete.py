@@ -1,4 +1,4 @@
-"""PostgreSQL coverage of the issue deletion record and workflow bridge."""
+"""Coverage of the issue deletion record and workflow bridge."""
 
 import logging
 from types import SimpleNamespace
@@ -11,7 +11,6 @@ from app.infrastructure.postgres.conversations import open_read_scope
 from app.infrastructure.postgres.issues import PostgresIssueBridges
 from app.models import Channel, Issue, IssueThread, WorkflowRun, Workspace
 from tests.characterization_helpers import saved, sign_in  # noqa: F401
-from tests.postgres_helpers import pg  # noqa: F401
 
 
 def test_cancel_workflow_updates_only_live_runs_of_the_retired_room(db):
@@ -42,7 +41,7 @@ def test_cancel_workflow_updates_only_live_runs_of_the_retired_room(db):
 
 
 @pytest.mark.smoke
-def test_delete_request_cancels_and_audits_in_one_transaction(client, db, pg, sign_in, caplog):
+def test_delete_request_cancels_and_audits_in_one_transaction(client, db, engine, sign_in, caplog):
     """Issues.delete and IssueBridges.cancel_workflow share the signed delete request's commit."""
     workspace = Workspace(name="Issue delete audit")
     db.add(workspace)
@@ -67,20 +66,20 @@ def test_delete_request_cancels_and_audits_in_one_transaction(client, db, pg, si
 
     def capture_at_commit(_connection):
         logs = [record.getMessage() for record in caplog.records if record.name == "app.routers.issues"]
-        with Session(pg) as reader:
+        with Session(engine) as reader:
             before_commit.append((reader.get(Issue, "issue") is not None,
                                   dict(reader.execute(select(WorkflowRun.id, WorkflowRun.status)).all()), logs))
 
-    event.listen(pg, "commit", capture_at_commit)
+    event.listen(engine, "commit", capture_at_commit)
     try:
         with caplog.at_level(logging.INFO, logger="app.routers.issues"):
             assert saved(client.delete("/v1/issues/issue", params={"network": workspace_id}, headers=auth)) == {
                 "id": "issue", "deleted": True,
             }
     finally:
-        event.remove(pg, "commit", capture_at_commit)
+        event.remove(engine, "commit", capture_at_commit)
     assert before_commit == [(True, original, [audit])]
-    with Session(pg) as reader:
+    with Session(engine) as reader:
         assert reader.get(Issue, "issue") is None
         assert dict(reader.execute(select(WorkflowRun.id, WorkflowRun.status)).all()) == {
             **original, "running": "cancelled", "paused": "cancelled",
