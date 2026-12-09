@@ -261,19 +261,28 @@ def test_watch_describes_a_task_waiting_for_input(watch):
 
 def test_only_readable_private_audiences_get_the_excerpt(watch):
     operations, ports = watch
-    add(ports, "watch")
-    ports.rooms["work"] = RoomRead(True, False)
-    ports.rooms["origin"] = RoomRead(True, False)
-    operations.wake_watchers("ws", reply())
-    assert not ports.messages
-    ports.audience["origin"] = OriginReaders(frozenset({"new@example.test"}), "owner@example.test", False)
-    ports.views["work", "owner@example.test", False] = RoomRead(True, True)
-    operations.wake_watchers("ws", reply())
-    assert not ports.messages
+    add(ports, "allowed")
+    add(ports, "empty", origin="empty")
+    ports.rooms.update({name: RoomRead(True, False) for name in ("work", "origin", "empty")})
+    owner = "owner@example.test"
+    ports.audience["origin"] = OriginReaders(frozenset(), owner, False)
+    ports.views["work", owner, False] = RoomRead(True, True)
+
+    operations.wake_watchers("ws", reply(content="Initial answer"))
+    ports.audience["origin"] = OriginReaders(frozenset({"new@example.test"}), owner, False)
+    operations.wake_watchers("ws", reply(content="Answer after audience changed"))
+
+    wake, = ports.messages
+    assert wake.origin == "origin" and "Initial answer" in wake.content
+    assert {name: row.fires for name, row in ports.persisted.items()} == {"allowed": 1, "empty": 0}
+
     ports.views["work", "new@example.test", False] = RoomRead(True, True)
-    operations.wake_watchers("ws", reply())
-    assert [item.origin for item in ports.messages] == ["origin"]
-    assert ports.source_reads == ["work"] * 3
+    operations.wake_watchers("ws", reply(content="Answer after reader gained access"))
+
+    first, second = ports.messages
+    assert first == wake
+    assert second.origin == "origin" and "Answer after reader gained access" in second.content
+    assert {name: row.fires for name, row in ports.persisted.items()} == {"allowed": 2, "empty": 0}
 
 
 def test_personal_origin_can_relay_to_an_empty_audience(watch):

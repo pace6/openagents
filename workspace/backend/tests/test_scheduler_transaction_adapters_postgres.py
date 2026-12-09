@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 from gc import collect
+from json import loads
 
 import pytest
 from sqlalchemy.exc import PendingRollbackError
@@ -13,7 +14,7 @@ from app.infrastructure.postgres.scheduled_messages import PostgresScheduledMess
 from app.infrastructure.postgres.timers import PostgresTimers
 from app.infrastructure.postgres.watches import PostgresWatches, open_watch_scope
 from app.models import AgentWatch, EventRecord, RoutineRecord, TimerRecord, Workspace
-from app.services import poll_queries
+from app.services import agent_stream, poll_queries
 from tests.postgres_helpers import pg  # noqa: F401
 from tests.test_scheduler_adapters import message, networks, routine_row, timer_row, watch_row  # noqa: F401
 
@@ -85,12 +86,20 @@ def test_due_tick_finishes_timer_commit_before_a_recovered_watch_error(db, netwo
         assert reader.get(EventRecord, "timer-post") is not None
 
 
-def test_watch_expiry_rollback_keeps_only_the_carried_timer_poll_head(db, networks, monkeypatch):
-    """WatchWork.rollback restores the caller's poll effects after a protected savepoint."""
+def test_watch_expiry_rollback_keeps_only_the_carried_timer_poll_effects(db, networks, monkeypatch):
+    """WatchWork.rollback restores the caller's poll heads and agent wakes after a protected savepoint."""
     here, other = networks
     cached = {}
     monkeypatch.setattr(poll_queries.cache, "get_bytes", cached.get)
     monkeypatch.setattr(poll_queries.cache, "set_bytes", lambda key, value, _ttl: cached.update({key: value}))
+    wakes = []
+    channels = {agent_stream.wake_channel(here), agent_stream.wake_channel(other)}
+
+    def publish(channel, payload):
+        if channel in channels:
+            wakes.append((channel, loads(payload)))
+
+    monkeypatch.setattr(agent_stream.cache, "publish_event", publish)
     timer_head, watch_head = poll_queries.poll_generation(here), poll_queries.poll_generation(other)
     db.add_all([timer_row(here, "timer"), watch_row(other, "watch", expires_at=NOW)])
     db.commit()
@@ -115,6 +124,7 @@ def test_watch_expiry_rollback_keeps_only_the_carried_timer_poll_head(db, networ
         assert reader.get(EventRecord, "watch-post") is None
     assert poll_queries.poll_generation(here) != timer_head
     assert poll_queries.poll_generation(other) == watch_head
+    assert wakes == [(agent_stream.wake_channel(here), {"m": ["system:timer"]})]
 
 
 def test_scheduled_workspace_stays_loaded_through_a_carried_timer(db, networks):
@@ -129,7 +139,7 @@ def test_scheduled_workspace_stays_loaded_through_a_carried_timer(db, networks):
         assert db.get(Workspace, here).status != "deleted"
 
 
-def test_scheduled_routine_guard_uses_the_workspace_loaded_before_a_change(db, networks):
+def test_scheduled_routine_guard_distinguishes_the_loaded_workspace_from_a_fresh_scope(db, networks):
     """ScheduledWorkspace.event_write_allowed uses the Workspace read before checking the queue."""
     here, _ = networks
     db.get(Workspace, here).password_hash = "test-token"
@@ -140,3 +150,7 @@ def test_scheduled_routine_guard_uses_the_workspace_loaded_before_a_change(db, n
             writer.get(Workspace, here).status = "deleted"
             writer.commit()
         assert target.event_write_allowed()
+
+    with Session(db.get_bind()) as fresh, open_routine_scope(fresh, here):
+        current = PostgresScheduledMessages(None, None, None).workspace(here)
+        assert current is not None and not current.event_write_allowed()

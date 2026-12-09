@@ -4,16 +4,11 @@ from dataclasses import replace
 from datetime import datetime, timezone
 
 import pytest
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.boundary import conversations
-from app.business.routine_schedule import DailySchedule, IntervalSchedule
-from app.business.scheduling import RoutinePost
-from app.infrastructure.postgres.room_messages import open_room_post_scope
+from app.business.routine_schedule import DailySchedule, IntervalSchedule, StoredSchedule
 from app.infrastructure.postgres.routines import PostgresRoutines, open_routine_scope
-from app.infrastructure.postgres.scheduled_messages import PostgresScheduledMessages
-from app.models import Channel, ChannelMember, EventRecord, RoutineRecord, WorkspaceMember
+from app.models import Channel, RoutineRecord
 from tests.postgres_helpers import pg  # noqa: F401
 from tests.test_scheduler_adapters import networks, routine_row  # noqa: F401
 
@@ -40,32 +35,6 @@ def test_routine_save_links_the_source_and_persists_written_context(db, networks
         assert (row.source_channel_name, row.context, row.channel_name, row.next_fires_at) == (
             "origin", context, QUEUE, NOW,
         )
-
-
-@pytest.mark.asyncio
-async def test_routine_stage_records_the_run_and_source_in_the_queue(db, networks):
-    """ScheduledWorkspace.stage saves the Routine fire in its queue with its readback keys."""
-    here, _ = networks
-    db.add(WorkspaceMember(workspace_id=here, agent_name="agent-alpha", agent_type="claude"))
-    queue = Channel(workspace_id=here, name=QUEUE, title="Routine queue", visibility="public")
-    db.add(queue)
-    db.flush()
-    db.add(ChannelMember(channel_id=queue.id, agent_name="agent-alpha"))
-    db.commit()
-
-    rooms, _, _, schedule = conversations._staging
-    adapter = PostgresScheduledMessages(rooms, open_room_post_scope, schedule)
-    with open_routine_scope(db, here):
-        workspace = adapter.workspace(here)
-        await workspace.stage(RoutinePost(here, QUEUE, "agent-alpha", "Run", "routine", "origin"))
-        db.commit()
-
-    with Session(db.get_bind()) as reader:
-        fire, = reader.scalars(select(EventRecord).where(EventRecord.network_id == here))
-        assert (fire.source, fire.target) == ("system:routine", f"channel/{QUEUE}")
-        assert fire.payload["routine_id"] == "routine"
-        assert fire.payload["source_channel"] == "origin"
-
 
 
 def test_routine_save_advances_the_due_time_and_keeps_the_interval(db, networks):
@@ -104,9 +73,10 @@ def test_rooms_room_finds_the_existing_routine_queue(db, networks):
 @pytest.mark.parametrize(("before", "after", "expected"), [
     (DailySchedule(8, 30, [0, 1]), IntervalSchedule(30), (None, None, None, 30)),
     (IntervalSchedule(30), DailySchedule(9, 15), (9, 15, None, None)),
-], ids=["daily-to-interval", "interval-to-daily"])
+    (StoredSchedule(None, 30, None, 15), IntervalSchedule(20), (None, None, None, 20)),
+], ids=["daily-to-interval", "interval-to-daily", "repair-interval"])
 def test_routine_save_replaces_the_schedule_fields(db, networks, before, after, expected):
-    """Routines.save clears the old mode's columns when a Routine changes schedule."""
+    """Routines.save persists a rename and clears stale schedule columns from the stored row."""
     here, _ = networks
     db.add(routine_row(here, "routine", schedule_hour=before.hour, schedule_minute=before.minute,
                        schedule_days=before.days, schedule_interval_minutes=before.interval_minutes))
@@ -115,11 +85,12 @@ def test_routine_save_replaces_the_schedule_fields(db, networks, before, after, 
     with open_routine_scope(db, here):
         routines = PostgresRoutines()
         current = routines.get("routine")
-        routines.save(replace(current, schedule=after, stored_schedule=None), previous=current)
+        routines.save(replace(current, name="Renamed routine", schedule=after, stored_schedule=None), previous=current)
         db.commit()
 
     with Session(db.get_bind()) as reader:
         row = reader.get(RoutineRecord, "routine")
+        assert row.name == "Renamed routine"
         assert (row.schedule_hour, row.schedule_minute, row.schedule_days, row.schedule_interval_minutes) == expected
 
 

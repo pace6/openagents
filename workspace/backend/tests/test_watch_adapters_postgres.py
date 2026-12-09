@@ -1,16 +1,16 @@
 """PostgreSQL coverage for the stored results of Watch operations."""
 
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy.orm import Session
 
-from app.boundary import conversations
 from app.business.watches import Wake
-from app.infrastructure.postgres.room_messages import open_room_post_scope
 from app.infrastructure.postgres.watches import PostgresWatchMessages, PostgresWatches, open_watch_scope
-from app.models import AgentWatch, Channel, ChannelMember, EventRecord, Workspace, WorkspaceMember
+from app.models import AgentWatch, Workspace
+from tests.fakes.scheduling import RecordingRoomMessageStaging
 from tests.postgres_helpers import pg  # noqa: F401
 from tests.test_scheduler_adapters import networks, watch_row  # noqa: F401
 
@@ -60,41 +60,18 @@ def test_expired_does_not_return_an_already_swept_watch(db, networks):
 
 
 @pytest.mark.asyncio
-async def test_stage_persists_the_wake_in_the_origin(db, networks):
-    """WatchMessages.stage writes the Watch message and routing fields to the origin."""
+async def test_watch_message_stage_translates_the_wake_at_the_room_port(db, networks):
+    """WatchMessages.stage passes the Watch wake and its routing fields to RoomMessageStaging."""
     here, _ = networks
-    room = Channel(workspace_id=here, name="origin", title="Feishu: Li Lei", visibility="public")
-    db.add_all([WorkspaceMember(workspace_id=here, agent_name="yumi", agent_type="claude"), room])
-    db.flush()
-    db.add(ChannelMember(channel_id=room.id, agent_name="yumi"))
-    db.commit()
-
-    rooms, _, _, schedule = conversations._staging
-    adapter = PostgresWatchMessages(rooms, open_room_post_scope, schedule)
+    rooms = RecordingRoomMessageStaging()
+    adapter = PostgresWatchMessages(rooms, lambda *args, **kwargs: nullcontext(), None)
+    watch = {"kind": "completed", "subject_thread": "work"}
     with open_watch_scope(db) as scope:
         scope.workspaces[here] = db.get(Workspace, here)
-        saved = await adapter.stage(Wake(here, "yumi", "origin", "Report is ready.",
-                                         {"kind": "completed", "subject_thread": "work"}, 1, None))
-        db.commit()
+        saved = await adapter.stage(Wake(here, "yumi", "origin", "Report is ready.", watch, 1, None))
 
-    with Session(db.get_bind()) as reader:
-        post = reader.get(EventRecord, saved.id)
-        assert (post.source, post.target) == ("system:watch", "channel/origin")
-        assert post.metadata_["watch"] == {"kind": "completed", "subject_thread": "work"}
-        assert post.metadata_["target_agents"] == ["yumi"]
-        assert post.metadata_["cloud_agent_depth"] == 1
-
-
-def test_save_keeps_the_granted_agents_name_as_the_watch_subject(db, networks):
-    """Watches.save persists an agent enrollment's subject."""
-    from app.business.watches import WatchEnrollment, WatchSubject
-
-    here, _ = networks
-    enrollment = WatchEnrollment(here, "watcher", "origin", WatchSubject("agent", "private-agent"),
-                                 "Tell me", NOW + timedelta(minutes=30), 10)
-    with open_watch_scope(db):
-        watch_id = PostgresWatches().save(enrollment, fires=0)
-        db.commit()
-
-    with Session(db.get_bind()) as reader:
-        assert reader.get(AgentWatch, watch_id).subject == "private-agent"
+    message, = rooms.messages
+    assert (message.source, message.target) == ("system:watch", "channel/origin")
+    assert message.payload == {"content": "Report is ready.", "message_type": "chat"}
+    assert message.metadata == {"watch": watch, "target_agents": ["yumi"], "cloud_agent_depth": 1}
+    assert saved.id == message.id

@@ -8,6 +8,8 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import select
 
 from app.models import EventRecord, TimerRecord
+from app.services import agent_stream
+from tests.scheduler_helpers import delivery  # noqa: F401
 
 
 def _run_fire_due(monkeypatch, session_factory):
@@ -20,7 +22,7 @@ def _run_fire_due(monkeypatch, session_factory):
 
 
 class TestFireDue:
-    def test_a_due_timer_actually_fires(self, client, workspace, db, monkeypatch, observed_appends):
+    def test_a_due_timer_actually_fires(self, workspace, db, monkeypatch, observed_appends, delivery):
         """Smoke: Timers.due, Timers.set_status and ScheduledWorkspace.stage commit the actual room append on SQLite."""
         from tests.conftest import TestingSessionLocal
 
@@ -41,6 +43,10 @@ class TestFireDue:
             select(TimerRecord).where(TimerRecord.id == timer.id)
         ).scalar_one()
         assert refreshed.status == "fired"
-        fired = db.scalars(select(EventRecord).where(EventRecord.source == "system:timer")).all()
-        assert observed_appends == [row.id for row in fired]
-        assert len(observed_appends) == 1
+        fired, = db.scalars(select(EventRecord).where(EventRecord.source == "system:timer"))
+        assert observed_appends == [fired.id]
+        assert fired.network_id == workspace["id"]
+        assert fired.metadata_["target_agents"] == ["agent-alpha"]
+        wake = agent_stream.wake_channel(workspace["id"])
+        assert [data["m"] for channel, data in delivery.events if channel == wake] == [["system:timer"]]
+        assert not delivery.invocations and not delivery.pushes

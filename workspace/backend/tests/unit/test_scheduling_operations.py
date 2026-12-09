@@ -4,9 +4,11 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy.exc import PendingRollbackError
 
 from app.boundary import jobs
 from app.business.routine_schedule import IntervalSchedule, StoredSchedule
+from app.business.watches import WatchEnrollment, WatchOperations, WatchRecord, WatchSubject
 from app.business.routines import QueueHistory, Routine, RoutineCaller, RoutineRejected, RoutineReply, TimedReply
 from app.business.scheduling import (
     BACKOFF_MAX_MS, DueJobs, DueRoutine, RoutineScheduling, Timer, TimerOperations, TimerRequest,
@@ -19,6 +21,7 @@ MILLISECONDS = int(NOW.timestamp() * 1000)
 MINUTE = 60_000
 CALLER = RoutineCaller("ws", True)
 from tests.fakes.scheduling import MemoryMessages, MemoryQueue, MemoryTimers, MemoryWork
+from tests.fakes.watches import MemoryWatchPorts
 
 
 def test_timer_authorizes_before_delay_validation_and_cancels_only_its_workspace():
@@ -48,6 +51,20 @@ def test_timer_rejects_out_of_range_delay_without_saving(delay):
     assert not operations.timers.rows
 
 
+def test_timer_cancel_uses_the_active_capture_even_after_another_cancel_commits():
+    work, timers = MemoryWork(), MemoryTimers()
+    operations = TimerOperations(work, timers, MemoryMessages())
+    timer = operations.set_timer(CALLER, TimerRequest(60, "Check the report", "openagents:agent-alpha"))
+    earlier = operations.timer_for_cancel(timer.id)
+    later = operations.timer_for_cancel(timer.id)
+
+    operations.cancel_timer(CALLER, earlier)
+    assert timers.get(timer.id).status == "cancelled"
+    operations.cancel_timer(CALLER, later)
+
+    assert timers.get(timer.id).status == "cancelled" and work.commits == 3
+
+
 @pytest.mark.asyncio
 async def test_timer_staging_marks_refused_and_missing_posts_fired_and_leaves_the_commit_to_the_tick():
     def timer(workspace):
@@ -68,6 +85,7 @@ async def test_timer_staging_marks_refused_and_missing_posts_fired_and_leaves_th
 @pytest.mark.asyncio
 async def test_due_job_includes_a_timer_that_becomes_due_while_opening_its_work_scope(monkeypatch):
     clock = NOW - timedelta(seconds=1)
+    effects = []
     timer = Timer("timer", "ws", "origin", None, "openagents:agent-alpha", "Check it", 1, NOW)
     timers, messages = MemoryTimers([timer]), MemoryMessages()
 
@@ -75,10 +93,10 @@ async def test_due_job_includes_a_timer_that_becomes_due_while_opening_its_work_
     def open_tick():
         nonlocal clock
         clock = NOW
-        yield SimpleNamespace(watch_expiry=lambda **_: nullcontext(), finish=lambda: None)
+        yield SimpleNamespace(watch_expiry=lambda **_: nullcontext(), finish=lambda: effects.append("finish"))
 
     async def expire_approvals():
-        pass
+        effects.append("expire approvals")
 
     scheduler = DueJobs(SimpleNamespace(open=open_tick), TimerOperations(MemoryWork(), timers, messages),
                         SimpleNamespace(due_routines=lambda now: []),
@@ -88,6 +106,7 @@ async def test_due_job_includes_a_timer_that_becomes_due_while_opening_its_work_
     await jobs.run_due_pass()
     assert timers.get(timer.id).status == "fired"
     assert len(messages.posts) == 1
+    assert effects == ["expire approvals", "finish"]
 
 
 def _candidate():
@@ -186,8 +205,23 @@ async def test_due_routine_fires_ten_minutes_after_a_healthy_reply():
 
 
 @pytest.mark.asyncio
-async def test_due_tick_logs_watch_failure_and_finishes_the_carried_work(caplog):
+async def test_due_tick_logs_watch_failure_and_finishes_the_carried_work(caplog, monkeypatch):
     steps = []
+    ports = MemoryWatchPorts()
+    enrollment = WatchEnrollment("ws", "watcher", "origin", WatchSubject("thread", "work"), None, NOW, 2)
+    ports.rows["watch"] = ports.persisted["watch"] = WatchRecord("watch", enrollment, 0, "active")
+    ports.errors["origin"] = RuntimeError("Watch insert failed")
+    broken = PendingRollbackError("Watch could not be reloaded after the failed insert")
+    load = ports.get
+
+    def read_watch(watch_id):
+        if ports.steps[-1:] == ["stage"]:
+            steps.append(("reread", watch_id))
+            raise broken
+        return load(watch_id)
+
+    monkeypatch.setattr(ports, "get", read_watch)
+    watches = WatchOperations(ports, ports, ports, ports, ports, ports)
 
     @contextmanager
     def watch_expiry(*, protect_timer_writes):
@@ -202,10 +236,6 @@ async def test_due_tick_logs_watch_failure_and_finishes_the_carried_work(caplog)
         steps.append("stage timer")
         return 1
 
-    async def fail_watch(watch_id):
-        steps.append(("expire", watch_id))
-        raise RuntimeError("Watch insert failed")
-
     async def expire_approvals():
         steps.append("approvals")
 
@@ -213,13 +243,15 @@ async def test_due_tick_logs_watch_failure_and_finishes_the_carried_work(caplog)
         SimpleNamespace(open=open_tick),
         SimpleNamespace(stage_due_timers=stage_timers),
         SimpleNamespace(due_routines=lambda now: []),
-        SimpleNamespace(expired_watches=lambda now, limit: ["watch"], expire_watch=fail_watch),
+        watches,
         expire_approvals,
     )
     await scheduler.run_due_tick(lambda: NOW)
 
-    assert steps == ["stage timer", ("watch expiry", True), ("expire", "watch"), "approvals", "finish"]
-    assert [entry.getMessage() for entry in caplog.records].count("Watch expiry failed") == 1
+    assert steps == ["stage timer", ("watch expiry", True), ("reread", "watch"), "approvals", "finish"]
+    record, = (entry for entry in caplog.records if entry.getMessage() == "Watch expiry failed")
+    assert record.exc_info[1] is broken
+    assert ports.steps == ["expired", "stage"] and not ports.messages
 
 
 @pytest.mark.asyncio
@@ -282,30 +314,45 @@ async def test_routine_fire_stamps_a_refused_post_after_committing_its_claim(mon
 async def test_due_tick_runs_only_the_candidate_that_wins_its_claim():
     candidate = _candidate()
     outcomes = iter((True, False))
-    posts = []
+    steps = []
+
+    @contextmanager
+    def watch_expiry(*, protect_timer_writes):
+        steps.append(("expire", protect_timer_writes))
+        yield
 
     @contextmanager
     def open_tick():
-        yield SimpleNamespace(watch_expiry=lambda **_: nullcontext(), finish=lambda: None)
+        yield SimpleNamespace(watch_expiry=watch_expiry, finish=lambda: None)
 
     async def stage_timers(now):
-        return 0
+        steps.append("stage timer")
+        return 1
+
+    def claim(picked, now):
+        assert picked == candidate
+        won = next(outcomes)
+        steps.append(("claim and commit", won))
+        return won
 
     async def fire(candidate, now):
-        posts.append(candidate.routine.id)
+        steps.append(("fire", candidate.routine.id))
 
     async def expire_approvals():
         pass
 
     scheduler = DueJobs(
         SimpleNamespace(open=open_tick), SimpleNamespace(stage_due_timers=stage_timers),
-        SimpleNamespace(due_routines=lambda now: [candidate], claim_due_routine=lambda *args: next(outcomes),
+        SimpleNamespace(due_routines=lambda now: [candidate], claim_due_routine=claim,
                         fire_routine=fire),
         SimpleNamespace(expired_watches=lambda now, limit: []), expire_approvals,
     )
     await scheduler.run_due_tick(lambda: NOW)
     await scheduler.run_due_tick(lambda: NOW)
-    assert posts == [candidate.routine.id]
+    assert steps == [
+        "stage timer", ("claim and commit", True), ("fire", candidate.routine.id), ("expire", False),
+        "stage timer", ("claim and commit", False), ("expire", False),
+    ]
 
 
 @pytest.mark.asyncio
