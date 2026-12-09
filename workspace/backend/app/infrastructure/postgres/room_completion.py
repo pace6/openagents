@@ -6,9 +6,9 @@ from uuid import uuid4
 
 from sqlalchemy import select
 
-from app.business.conversations import Message
-from app.business.direct_messages import NO_RESPONSE
-from app.business.room_completion import CompletionAccess, CompletionQuestion, CompletionUpdate, ReprepareCompletion
+from app.business.room_completion import (
+    CompletionAccess, CompletionHandoff, CompletionQuestion, CompletionUpdate, ReprepareCompletion,
+)
 from app.config import config
 from app.infrastructure.postgres.conversations import _message, _scope_state
 from app.infrastructure.postgres.stop_history import PostgresStopHistory
@@ -56,7 +56,7 @@ class PostgresRoomCompletion:
         finally:
             db.rollback()
 
-    async def apply(self, answer, decision):
+    async def apply(self, answer, decision, plan):
         db = _scope_state.get().store.db
         saved = _stored_reply(answer)
         if saved is None:
@@ -72,28 +72,13 @@ class PostgresRoomCompletion:
             return targets
         if message.metadata == (reply.metadata_ or {}):
             return None
-        assignment = None
+        handoff = None
         if targets:
-            handoff = message.metadata["orchestration"]
-            agent = targets[0]
             instructions = instruction_blocks(db, workspace.id, channel.name, targets) if config.THREAD_COLLABORATION_ENABLED else {}
-            instructions[agent] = (instructions.get(agent, "") + "\nNext task for this request: " + handoff["task"]).strip()
-            assignment = self.messages.append(Message(
-                assignment_id, message.network_id, message.type, message.source, message.target,
-                message.timestamp + 1, message.payload,
-                {
-                    "routing_assignment": {"message_id": message.id, "agent": agent, "agents": targets,
-                                           "thread_id": channel.id, "automatic": True},
-                    "target_agents": targets,
-                    "orchestration": handoff,
-                    "requester_email": message.metadata.get("requester_email"),
-                    "cloud_agent_depth": message.metadata.get("cloud_agent_depth", 0),
-                    "thread_agent_instructions": instructions,
-                },
-                message.visibility,
-            )).message
-            message.metadata["target_agents"] = [NO_RESPONSE]
-        reply.metadata_ = message.metadata
+            handoff = CompletionHandoff(assignment_id, channel.id, targets[0], instructions)
+        update = plan(message, handoff)
+        assignment = self.messages.append(update.assignment).message if update.assignment is not None else None
+        reply.metadata_ = update.reply.metadata
         return CompletionUpdate(_message(reply), assignment)
 
     def publish_effect(self, update):

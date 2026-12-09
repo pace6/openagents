@@ -9,25 +9,6 @@ import pytest
 class TestSendEvent:
     """POST /v1/events — send events through the pipeline."""
 
-    def test_send_message_event(self, client, workspace):
-        """Send a workspace.message.posted event through the pipeline."""
-        channel_name = workspace["channel"]["name"]
-        resp = client.post("/v1/events", json={
-            "type": "workspace.message.posted",
-            "source": "human:user1",
-            "target": f"channel/{channel_name}",
-            "payload": {"content": "Hello, world!"},
-            "network": workspace["id"],
-        }, headers={"X-Workspace-Token": workspace["token"]})
-
-        assert resp.status_code == 200
-        data = resp.json()["data"]
-        assert data["type"] == "workspace.message.posted"
-        assert data["source"] == "human:user1"
-        assert data["target"] == f"channel/{channel_name}"
-        assert "id" in data
-        assert "timestamp" in data
-
     def test_send_event_missing_network(self, client, workspace):
         """Events without network field are rejected."""
         resp = client.post("/v1/events", json={

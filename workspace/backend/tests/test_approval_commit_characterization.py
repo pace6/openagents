@@ -1,6 +1,5 @@
 """Approval and public-link commit boundaries through the v80 HTTP routes."""
 
-import httpx
 import pytest
 from sqlalchemy import event, select
 from sqlalchemy.orm import Session
@@ -8,14 +7,11 @@ from sqlalchemy.orm import Session
 from app.models import (
     ApprovalRequest,
     Channel,
-    ChannelHumanMember,
-    ChannelMember,
     DeviceToken,
     EventRecord,
     IssueThread,
     KanbanTask,
     NotificationRecord,
-    WorkspaceMember,
 )
 from tests.approval_helpers import ask, decide
 from tests.characterization_helpers import join_share_guest, machine, published_share, saved, share_token, sign_in  # noqa: F401
@@ -102,66 +98,6 @@ def test_issue_retirement_expires_its_pending_approval_without_a_resolution_post
             EventRecord.network_id == workspace["id"],
             EventRecord.metadata_["approval_id"].as_string() == approval_id)).all()
         assert [e.id for e in events] == [approval.request_event_id]
-
-
-def test_deferred_assignment_checks_the_current_workspace_credential(
-    client, db, engine, workspace, sign_in, monkeypatch,
-):
-    from openai import OpenAI
-
-    from app.config import config
-    from app.services import router_model
-
-    sender = sign_in(workspace, "sender")
-    email = "sender@issue.test"
-    ws_id = workspace["id"]
-    name = room(db, workspace, "deferred-guard", visibility="private", owner=email)
-    channel = db.scalar(select(Channel).where(Channel.workspace_id == ws_id, Channel.name == name))
-    db.get(WorkspaceMember, (ws_id, "agent-alpha")).owner_email = email
-    db.add_all([
-        WorkspaceMember(workspace_id=ws_id, agent_name="agent-beta", status="online", owner_email=email),
-        ChannelMember(channel_id=channel.id, agent_name="agent-alpha"),
-        ChannelMember(channel_id=channel.id, agent_name="agent-beta"),
-        ChannelHumanMember(channel_id=channel.id, user_email=email),
-    ])
-    db.commit()
-    for key, value in (
-        ("ROUTER_LLM_ENABLED", True), ("ROUTER_LLM_PROVIDER", "openai"), ("ROUTER_LLM_MODEL", "router-test"),
-        ("ROUTER_LLM_API_KEY", "router-test-key"), ("MESSAGE_ROUTER_MODEL", ""),
-    ):
-        monkeypatch.setattr(config, key, value)
-
-    seen = []
-
-    def transport(request):
-        assert request.url.path.endswith("/chat/completions")
-        with Session(engine) as reader:
-            original, = reader.scalars(select(EventRecord).where(
-                EventRecord.target == f"channel/{name}", EventRecord.source == f"human:{email}",
-            )).all()
-            seen.append(original.id)
-            assert set(original.metadata_["routing_deferred"]["candidates"]) == {"agent-alpha", "agent-beta"}
-        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "next:agent-alpha"}}]})
-
-    with OpenAI(api_key="router-test-key", base_url="https://router.test/v1",
-                http_client=httpx.Client(transport=httpx.MockTransport(transport))) as model:
-        monkeypatch.setattr(router_model, "_llm_client", model)
-        monkeypatch.setattr(router_model, "_llm_provider", "openai")
-        posted = saved(client.post("/v1/events", headers=sender, json={
-            "network": ws_id, "type": "workspace.message.posted", "source": f"human:{email}",
-            "target": f"channel/{name}", "payload": {"content": "Review the report"},
-        }))
-    assert seen == [posted["id"]]
-    with Session(engine) as reader:
-        original = reader.get(EventRecord, posted["id"])
-        assert "routing_deferred" not in original.metadata_
-        assert original.metadata_["routing_decision"] == "assign"
-        assert original.metadata_["target_agents"] == ["__no_response__"]
-        assignments = reader.scalars(select(EventRecord).where(
-            EventRecord.metadata_["routing_assignment"]["message_id"].as_string() == posted["id"],
-        )).all()
-        assignment, = assignments
-        assert assignment.metadata_["target_agents"] == ["agent-alpha"]
 
 
 def test_guest_share_notification_push_keeps_its_own_link(

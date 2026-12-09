@@ -305,9 +305,13 @@ def test_only_live_correlated_replies_start_completion(facts, status, stopped, w
     assert ("legacy", False) not in facts.trace
 
 
-def test_an_uncorrelated_agent_post_in_a_task_room_still_asks_the_classifier(facts):
+@pytest.mark.parametrize("metadata", [
+    pytest.param({}, id="uncorrelated"),
+    pytest.param({"status_kind": "completed", "in_reply_to": "root"}, id="completed-reply"),
+])
+def test_an_agent_post_in_a_task_room_still_asks_the_classifier(facts, metadata):
     facts.channel = replace(facts.channel, name="task:one")
-    plan = prepare(facts, source="openagents:writer")
+    plan = prepare(facts, source="openagents:writer", **metadata)
 
     assert plan.classify_task
     assert not plan.route_completion

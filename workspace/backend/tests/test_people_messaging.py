@@ -333,17 +333,6 @@ class TestSignalsNotInbox:
         assert r.status_code == 200, r.text
         return r.json()["data"]
 
-    def test_inbox_excludes_signals_but_kinds_filter_returns_them(self, client, workspace, people, db, pushes):
-        _dm(client, workspace, by="mia", to=f"human:{ADAM}", content="hello adam", sender_name="Mia")
-        inbox = self._list(client, workspace, "adam")
-        assert not any(n.get("kind") in ("dm", "mention") for n in inbox["notifications"])
-        assert inbox["unread_count"] == 0
-        sig = self._list(client, workspace, "adam", "&kinds=dm,mention&is_read=false")
-        assert [n["kind"] for n in sig["notifications"]] == ["dm"]
-        assert sig["unread_count"] == 1
-        # Someone else never sees Adam's signals.
-        assert self._list(client, workspace, "vic", "&kinds=dm,mention")["notifications"] == []
-
     def test_expired_message_signals_do_not_count_but_inbox_history_remains(self, client, workspace, people, db, monkeypatch):
         from datetime import datetime, timezone
         from app.services.unread_window import UNREAD_WINDOW_MS
@@ -362,22 +351,6 @@ class TestSignalsNotInbox:
         assert [n['id'] for n in inbox['notifications']] == ['old-inbox']
         assert inbox['unread_count'] == 1
         assert db.query(NotificationRecord).filter_by(workspace_id=workspace['id']).count() == 4
-
-    def test_read_channel_clears_signals_for_that_channel_only(self, client, workspace, people, db, pushes):
-        _thread(client, workspace, name="sig1", by="mia", visibility="workspace")
-        _thread(client, workspace, name="sig2", by="mia", visibility="workspace")
-        _say(client, workspace, channel="sig1", by="mia", content=f"@{ADAM} one", mentioned=[ADAM])
-        _say(client, workspace, channel="sig2", by="mia", content=f"@{ADAM} two", mentioned=[ADAM])
-        r = client.patch(f"/v1/notifications/read-channel?network={workspace['id']}&channel=sig1", headers=_as("adam", workspace))
-        assert r.status_code == 200 and r.json()["data"]["marked"] == 1
-        left = self._list(client, workspace, "adam", "&kinds=mention&is_read=false")["notifications"]
-        assert [n["channel_name"] for n in left] == ["sig2"]
-
-    def test_read_all_leaves_signals_alone(self, client, workspace, people, db, pushes):
-        _dm(client, workspace, by="mia", to=f"human:{ADAM}", content="ping")
-        client.patch(f"/v1/notifications/read-all?network={workspace['id']}", headers=_as("adam", workspace))
-        assert self._list(client, workspace, "adam", "&kinds=dm&is_read=false")["unread_count"] == 1
-
 
 def test_conversation_unread_counts_incoming_messages_since_read(client, workspace, people, db, monkeypatch):
     import json

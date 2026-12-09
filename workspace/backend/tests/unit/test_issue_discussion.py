@@ -5,7 +5,7 @@ import pytest
 from app.business.issue_discussion import (
     RESULT_NOT_FOUND, WORK_FAILED, CommentDraft, FileView, IssueCopyCollision, KnowledgeView,
     ParticipantEntry, ParticipantFact, RequestRight,
-    effective_roster, mentioned_issue_agents, request_access_from_facts,
+    effective_roster, issue_followers, mentioned_issue_agents, request_access_from_facts,
 )
 from app.business.issues import IssueAttachmentReader, IssueAuthor, IssueFileFact, IssueKnowledgeFact, IssueRejected
 
@@ -61,6 +61,25 @@ def test_passive_comments_keep_the_author_and_text_without_starting_work(text, a
     assert operation.discussion.appended == [(author, text, [], None)]
     assert work.commits == [["comment", "activity"] if author.source.startswith("human:") else ["comment"]]
     assert issues.issue.status == "open" and issues.room_links["issue"] == [] and operation.rooms.posts == []
+
+
+def test_bot_comment_stages_activity_for_the_issues_people(monkeypatch):
+    operation, work, issues = issue_service()
+    issues.issue.assignee = ALICE.source
+    text = "\u0e15\u0e23\u0e27\u0e08\u0e41\u0e25\u0e49\u0e27 \u0e22\u0e2d\u0e14\u0e15\u0e01\u0e40\u0e1e\u0e23\u0e32\u0e30 Shopee \u0e1b\u0e34\u0e14\u0e23\u0e49\u0e32\u0e19 @agent-alpha"
+    recipients = []
+    stage = operation.signals.activity
+
+    def activity(issue, author, content, action):
+        recipients.append(issue_followers(issue))
+        stage(issue, author, content, action)
+
+    monkeypatch.setattr(operation.signals, "activity", activity)
+    operation.bot_comment("#12", "agent-alpha", text)
+
+    assert recipients == [{ALICE.source.removeprefix("human:")}]
+    assert operation.signals.activities == [("issue", BOT, text, "commented on")]
+    assert work.commits == [["comment", "activity"]]
 
 
 def test_only_agents_on_the_roster_start_work_and_closed_issues_refuse_the_request():

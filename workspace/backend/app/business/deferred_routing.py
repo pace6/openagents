@@ -1,11 +1,13 @@
 """Finish routing a message that was saved before the model was asked."""
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import Protocol
 
 from app.business.conversations import AppendedMessage, AsyncEffect, Delivery, Message, UnitOfWork
+from app.business.room_routing import routing_choice
 
 
 @dataclass(frozen=True)
@@ -22,6 +24,27 @@ class DeferredDecision:
 
 
 @dataclass(frozen=True)
+class DeferredAssignment:
+    type: str
+    source: str
+    target: str
+    visibility: str
+    payload: dict
+    metadata: dict
+
+
+def deferred_assignment(record: Message, room_id: str | None, targets: tuple[str, ...]) -> DeferredAssignment:
+    return DeferredAssignment(
+        record.type, record.source, record.target, record.visibility or "channel",
+        {**deepcopy(record.payload or {}), "message_type": "chat"},
+        {"routing_assignment": {
+            "message_id": record.id, "agent": targets[0], "agents": list(targets), "thread_id": room_id,
+            "automatic": True,
+        }, "acting_for": record.source.removeprefix("human:").lower(), "target_agents": list(targets)},
+    )
+
+
+@dataclass(frozen=True)
 class DeferredUpdate:
     message: Message
     assignment: AppendedMessage | None
@@ -33,6 +56,7 @@ class DeferredStore(Protocol):
     def end_read(self) -> None: ...
 
     async def save(self, request: DeferredRouting, decision: DeferredDecision | None,
+                   make_assignment: Callable[[Message, str | None, tuple[str, ...]], DeferredAssignment],
                    after_commit: Callable[[Callable[[], None]], None]) -> DeferredUpdate | None: ...
 
     def publish_effect(self, update: DeferredUpdate) -> Callable[[], None]: ...
@@ -59,12 +83,19 @@ class RouteDeferred:
             if request is None:
                 return None
             should_route = request.room_id and request.candidates and not request.message.metadata.get("recalled")
-            decision = await self.model.choose(request) if should_route else None
+            decision = None
+            if should_route:
+                result = await self.model.choose(request)
+                targets = tuple(name for name in result.targets if name in request.candidates)
+                metadata = dict(result.metadata)
+                if not targets and metadata.get("routing_decision") != "stop":
+                    routing_choice(replace(request.message, metadata=metadata), request.candidates)
+                decision = DeferredDecision(targets, metadata)
         finally:
             self.store.end_read()
         self.work.open()
         try:
-            update = await self.store.save(request, decision, self.work.after_commit)
+            update = await self.store.save(request, decision, deferred_assignment, self.work.after_commit)
             if update is not None:
                 self.work.after_commit(self.store.publish_effect(update))
                 if update.assignment is not None:

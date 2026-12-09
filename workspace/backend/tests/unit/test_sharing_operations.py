@@ -5,8 +5,8 @@ from types import SimpleNamespace
 import pytest
 
 from app.business.access import DecisionActor, ScopedMessageCredential, SharedMessageCredential, authorized_message
-from app.business.agent_consent import AgentConsent, ConsentScope
-from app.business.agent_sharing import SharingRefused, grant_budget, grant_expiry
+from app.business.agent_consent import AgentConsent, ConsentRequest, ConsentScope
+from app.business.agent_sharing import AgentSharing, SharingActor, SharingRefused, grant_budget, grant_expiry
 from app.business.approval_cards import STATUS_APPROVED, STATUS_PENDING, STATUS_REJECTED
 from app.business.conversations import Message
 from app.business.room_approval import THREAD_KIND, RequestReviewer
@@ -14,6 +14,7 @@ from app.business.sharing import (
     GuestLinkFacts, HeldWork, RoomRequestAccess, SharingDecisionRefused, StartRefused, StarterAccess,
     agent_service_right, directory_hidden_agents, stage_held_work,
 )
+from tests.fakes.issues import MemoryWork
 
 
 @dataclass
@@ -21,6 +22,8 @@ class Agent:
     agent_name: str = "reviewer"
     status: str = "online"
     owner_email: str = "owner@example.test"
+    display_name: str | None = None
+    purpose: str | None = None
 
 
 @dataclass
@@ -351,6 +354,129 @@ def decision_record(kind, status):
         status=status, resolved_by="owner@example.test", resolved_by_role=None, resolved_at=None, note=None,
         request_event_id="card", resolution_event_id=None, expires_at=None, created_at=None,
     )
+
+
+class ConsentRequestMemory(DecisionMemory):
+    def __init__(self):
+        super().__init__()
+        self.setting.mode = "no"
+        self.requests = {}
+
+    def request_access(self, workspace, room, agent, email):
+        return self.room_request_access(workspace, room, agent, email)
+
+    def visible(self, workspace, room):
+        return room is self.room_row
+
+    def people(self, room):
+        return self.persons
+
+    def label(self, email):
+        return email
+
+    def owner(self, workspace, agent):
+        return self.agent_row.owner_email
+
+    def pending(self, workspace, room, agent, person, scope):
+        return self.requests.get((workspace, room, agent, person, scope))
+
+    def create(self, workspace, draft):
+        request = decision_record(draft.scope, STATUS_PENDING)
+        request.id = f"request-{len(self.requests) + 1}"
+        request.channel_name = draft.room
+        request.requested_by = draft.agent
+        request.action = draft.action
+        request.details = draft.details
+        request.assignee_email = draft.owner
+        request.policy_requirements = {"members": [draft.owner], "share_requester": draft.requester}
+        request.request_event_id = None
+        self.requests[workspace, draft.room, draft.agent, draft.requester, draft.scope] = request
+        return request
+
+    def request_card(self, request, card_id):
+        request.request_event_id = card_id
+
+    def notify(self, workspace, draft):
+        return None
+
+
+def test_direct_consent_reuses_the_pending_owner_request_without_a_deadline():
+    memory = ConsentRequestMemory()
+    operations = AgentConsent(MemoryWork(), memory, memory, memory, memory, memory, memory)
+    workspace = SimpleNamespace(id="workspace")
+    query = ConsentRequest("general", "reviewer", "caller@example.test", ConsentScope.DIRECT)
+
+    first = operations.request_agent_access(workspace, query)
+    repeated = operations.request_agent_access(workspace, query)
+
+    [saved] = memory.requests.values()
+    assert repeated["id"] == first["id"] == saved.id
+    assert (first["kind"], first["status"], first["assignee_email"], first["expires_at"]) == (
+        ConsentScope.DIRECT, STATUS_PENDING, "owner@example.test", None,
+    )
+
+
+class DirectGrantsMemory:
+    def __init__(self, grantee):
+        self.member_agent = Agent()
+        self.grantee = grantee
+        self.grants = set()
+
+    def agent(self, workspace, agent):
+        return self.member_agent if agent == self.member_agent.agent_name else None
+
+    def member(self, workspace, email):
+        return email == self.grantee
+
+    def personal(self, workspace, agent):
+        return False
+
+    personal_agent = personal
+
+    def labels(self, people):
+        return {person: person for person in people}
+
+    def has_direct_grant(self, workspace, agent, email):
+        return (workspace, agent, email) in self.grants
+
+    def grant_agent(self, workspace, agent, email, actor, note):
+        self.grants.add((workspace, agent, email))
+
+    def revoke_agent(self, workspace, agent, email, actor):
+        self.grants.remove((workspace, agent, email))
+
+    def agent_direct_start(self, workspace, agent):
+        return self.has_direct_grant(workspace, agent.agent_name, self.grantee)
+
+    def notify(self, workspace, draft):
+        return None
+
+
+def test_only_the_agent_owner_can_grant_and_revoke_and_revoke_stops_new_starts():
+    grantee = "caller@example.test"
+    memory = DirectGrantsMemory(grantee)
+    sharing = AgentSharing(MemoryWork(), memory, memory, memory, memory)
+    starter = StarterAccess(memory)
+    workspace = SimpleNamespace(id="workspace")
+    owner = SharingActor("human", "owner@example.test", None)
+    other = SharingActor("human", "other-admin@example.test", None)
+    agent = memory.member_agent.agent_name
+    body = "Review the report"
+
+    with pytest.raises(SharingRefused) as denied_grant:
+        sharing.grant_agent(workspace, other, agent, grantee, None)
+    assert denied_grant.value.status == 403 and memory.grants == set()
+
+    sharing.grant_agent(workspace, owner, agent, grantee, None)
+    with pytest.raises(SharingRefused) as denied_revoke:
+        sharing.revoke_agent(workspace.id, other, agent, grantee)
+    assert denied_revoke.value.status == 403
+    assert starter.authorize_agent_start(workspace.id, grantee, agent, body) == (memory.member_agent, body)
+
+    sharing.revoke_agent(workspace.id, owner, agent, grantee)
+    with pytest.raises(StartRefused, match="You do not have access to this agent") as start:
+        starter.authorize_agent_start(workspace.id, grantee, agent, body)
+    assert start.value.status == 403 and memory.grants == set()
 
 
 @pytest.mark.parametrize("status", [STATUS_APPROVED, STATUS_REJECTED])

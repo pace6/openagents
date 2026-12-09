@@ -106,27 +106,6 @@ def test_a_run_lists_the_issues_open_ones_first_by_board_and_by_asker(client, wo
     assert "Cursor:" not in two
 
 
-def test_a_run_closes_moves_and_reassigns_an_issue_by_number(client, workspace, db):
-    from app.models import IssueComment
-    cfg = _team(db, workspace)
-    ref = bot_issues.run_reference(cfg, "channel/general", f"human:{ASKER}")
-    _post(client, {"reference": ref, "tool": "workspace_create_issue", "args": {"title": "ยอดตก", "board": "เว็บ", "create_board": True}})
-    upd = lambda args: _post(client, {"reference": ref, "tool": "workspace_update_issue", "args": args})
-
-    got = upd({"number": 1, "status": "closed", "board": "Team issues", "assignee": "asker"})
-    assert got["ok"] is True and "#1" in got["text"] and "open → closed" in got["text"]
-    db.expire_all()
-    issue = db.execute(select(Issue).where(Issue.workspace_id == workspace["id"])).scalar_one()
-    assert issue.status == "closed" and issue.board_id is None and issue.assignee == f"human:{ASKER}"
-    kinds = {c.kind for c in db.execute(select(IssueComment).where(IssueComment.issue_id == issue.id)).scalars()}
-    assert {"status", "activity"} <= kinds
-    assert "nothing changed" in upd({"number": 1, "status": "closed"})["text"]
-    assert "#1" in upd({"number": "#1", "status": "open"})["text"]
-    assert upd({"number": 99, "status": "closed"})["ok"] is False
-    assert upd({"number": 1, "status": "gone"})["ok"] is False
-    assert upd({"number": 1, "board": "ไม่มี"})["ok"] is False
-
-
 def test_a_run_may_not_give_away_an_issue_neither_it_nor_its_asker_holds(client, workspace, db):
     cfg = _team(db, workspace)
     db.add(Issue(workspace_id=workspace["id"], number=1, title="ของคนอื่น", created_by="human:other@team.test"))
@@ -177,32 +156,6 @@ def test_a_connector_agent_opens_one_with_its_token(client, workspace, db):
 
 
 # -- Comments and the description (Pixel Team #47) ---------------------------
-
-@pytest.mark.smoke
-def test_a_run_comments_on_an_issue_and_its_people_are_told(client, workspace, db):
-    """The signed bot comment persists one row with its configured display name and commits its notice."""
-    from app.database import SessionLocal
-    from app.models import IssueComment, NotificationRecord
-
-    cfg = _team(db, workspace)
-    ref = bot_issues.run_reference(cfg, "channel/general", f"human:{ASKER}")
-    _post(client, {"reference": ref, "tool": "workspace_create_issue", "args": {"title": "ยอดตก", "assignee": "asker"}})
-    text = "ตรวจแล้ว ยอดตกเพราะ Shopee ปิดร้าน @nok"
-    got = _post(client, {"reference": ref, "tool": "workspace_comment_issue",
-                         "args": {"number": "#1", "text": text}})
-    assert got["ok"] is True and "#1" in got["text"]
-    with SessionLocal() as reader:
-        issue = reader.execute(select(Issue).where(Issue.workspace_id == workspace["id"])).scalar_one()
-        (comment,) = reader.execute(select(IssueComment).where(IssueComment.issue_id == issue.id,
-                                                           IssueComment.kind == "comment")).scalars()
-        assert (comment.author, comment.author_name, comment.content) == ("openagents:nok", "นก", text)
-        told = reader.execute(select(NotificationRecord).where(NotificationRecord.recipient_email == ASKER,
-                                                           NotificationRecord.kind == "issue")).scalar_one()
-        assert told.title == "นก commented on ยอดตก"
-        # A bot's @nok hands no one work: no thread is started for it.
-        assert reader.execute(select(Channel).where(Channel.workspace_id == workspace["id"],
-                                                Channel.name.startswith("issue-work-"))).first() is None
-
 
 def test_a_run_rewrites_a_description_and_reads_the_issue_back(client, workspace, db):
     cfg = _team(db, workspace)

@@ -14,7 +14,6 @@ from app.infrastructure.postgres.access import PostgresSharedEventAccess
 from app.business.approvals import HeldApprovalStaging
 from app.business.conversations import Message
 from app.business.deferred_routing import DeferredDecision, DeferredRouting, DeferredUpdate
-from app.business.room_routing import routing_choice
 from app.business.notifications import NotificationStaging
 from app.infrastructure.postgres.conversations import _message, _scope_state
 from app.infrastructure.postgres.held_work import gate_requests
@@ -59,18 +58,15 @@ class PostgresDeferredRouting:
         metadata.pop(PENDING, None)
         event = replace(message, payload=deepcopy(message.payload or {}), metadata=metadata)
         candidates = list(request.candidates)
-        targets = tuple(name for name in await room_routing.route_with_llm(
+        targets = await room_routing.route_with_llm(
             channel, event, db, workspace, allow_human_stop=True, allowed_agents=candidates,
-        ) if name in candidates)
-        if not targets and metadata.get("routing_decision") != "stop":
-            routing_choice(event, candidates)
-            metadata["routing_decision"] = "ask"
-        return DeferredDecision(targets, metadata)
+        )
+        return DeferredDecision(tuple(targets), metadata)
 
     def end_read(self):
         _scope_state.get().store.db.rollback()
 
-    async def save(self, request, decision, after_commit):
+    async def save(self, request, decision, make_assignment, after_commit):
         store = _scope_state.get().store
         message_id = request.message.id
         record = store.get_events(MessageIds((message_id,)), RowConsistency.FOR_UPDATE).get(message_id)
@@ -86,23 +82,22 @@ class PostgresDeferredRouting:
             key: decision.metadata[key] for key in ("routing_decision", "router_unavailable", "routing_choice")
             if key in decision.metadata
         }}
-        assignment = await self._assignment(store, record, request.room_id, decision.targets, after_commit) if decision.targets else None
+        saved = None
+        if decision.targets:
+            saved = await self._assignment(store, record, request.room_id, decision.targets, make_assignment, after_commit)
         logger.info("deferred_routing: %s -> %s", message_id, decision.targets or record.metadata_.get("routing_decision"))
-        return DeferredUpdate(_message(record), assignment)
+        return DeferredUpdate(_message(record), saved)
 
-    async def _assignment(self, store, record, channel_id, targets, after_commit):
+    async def _assignment(self, store, record, channel_id, targets, make_assignment, after_commit):
         db = store.db
         workspace = db.get(Workspace, store.workspace_id)
         if not PostgresSharedEventAccess(db).event_write_allowed(workspace):
             logger.warning("deferred_routing: %s not delivered: rejected by guard", record.id)
             return None
+        draft = make_assignment(_message(record), channel_id, targets)
         event = Event(
-            type=record.type, source=record.source, target=record.target, visibility=record.visibility or "channel",
-            payload={**deepcopy(record.payload or {}), "message_type": "chat"},
-            metadata={"routing_assignment": {
-                "message_id": record.id, "agent": targets[0], "agents": list(targets), "thread_id": channel_id,
-                "automatic": True,
-            }, "acting_for": record.source.removeprefix("human:").lower(), "target_agents": list(targets)},
+            type=draft.type, source=draft.source, target=draft.target, visibility=draft.visibility,
+            payload=draft.payload, metadata=draft.metadata,
         )
         context = EventContext(network_id=store.workspace_id, agent_address=event.source, db=db,
                                   workspace=workspace, token=workspace.password_hash)

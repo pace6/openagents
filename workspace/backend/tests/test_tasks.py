@@ -8,7 +8,6 @@ in the workspace-mod progress hook.
 """
 
 
-import pytest
 from sqlalchemy import select
 
 from app.business.room_routing import HumanMentionRule
@@ -326,40 +325,6 @@ class TestProgressHook:
         db.expire_all()
         row = db.execute(select(KanbanTask).where(KanbanTask.id == task["id"])).scalar_one()
         assert row.status == "in_progress"
-
-    @pytest.mark.parametrize("correlated", [False, True])
-    def test_assigned_agent_post_classifies_after_its_commit(self, client, workspace, db, monkeypatch, correlated):
-        from app.database import SessionLocal
-        from app.models import EventRecord
-        from app.services import kanban_progress
-
-        task, _, channel = self._setup_assigned(client, workspace, db)
-        target = f"channel/{channel.name}"
-        message = "Work is complete."
-        classifications = []
-
-        def classify(prompt, task_id):
-            with SessionLocal() as session:
-                staged = session.execute(select(EventRecord).where(
-                    EventRecord.network_id == workspace["id"], EventRecord.target == target,
-                    EventRecord.source == "openagents:agent-alpha",
-                )).scalars().all()
-                classifications.append((task_id, [row.payload["content"] for row in staged]))
-            return "done"
-
-        monkeypatch.setattr(kanban_progress, "classify_task_prompt", classify)
-        db.commit()
-        metadata = {"status_kind": "completed", "in_reply_to": "the-task"} if correlated else {}
-        response = client.post("/v1/events", json={
-            "network": workspace["id"], "type": "workspace.message.posted", "source": "openagents:agent-alpha",
-            "target": target, "payload": {"content": message}, "metadata": metadata,
-        }, headers=_headers(workspace))
-        assert response.status_code == 200, response.text
-        row = db.get(KanbanTask, task["id"])
-        db.refresh(row)
-        assert classifications == [(row.id, [message])]
-        assert row.status == "done"
-
 
 class TestIssueWork:
     def _issue(self, client, workspace):

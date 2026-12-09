@@ -563,21 +563,47 @@ def test_issue_label_suggestions_keep_the_first_spelling_and_sort(ports):
     assert IssueOperations(*ports).list_labels() == ["API", "Bug", "暂停"]
 
 
-def test_bot_issue_create_and_update_explain_unknown_assignees_without_writing(ports):
+def test_bot_issue_create_explains_an_unknown_assignee_without_writing(ports):
     work, issues, _, signals, *_ = ports
+    operations = IssueOperations(*ports)
+    wanted = "absent@issue.test"
+
+    with pytest.raises(IssueRejected) as refused:
+        operations.bot_open_issue("agent-alpha", "human:author@test", BotIssueDraft("Refused", "", "", wanted, False, ""))
+
+    assert str(refused.value) == (
+        f'"{wanted}" is not a person of this team. Use "asker", a team member\'s email, or leave assignee out.'
+    )
+    assert not (issues.issues or issues.records or signals.signals or work.committed)
+
+
+@pytest.mark.parametrize(("number", "change", "reason", "message"), [
+    pytest.param(99, {"status": "closed"}, "missing",
+                 "There is no issue #99. List the issues to find its number.", id="unknown-number"),
+    pytest.param(1, {"status": "gone"}, "invalid",
+                 "status is one of open, in_progress, paused, verifying, closed.", id="unknown-status"),
+    pytest.param(1, {"board": "\u0e44\u0e21\u0e48\u0e21\u0e35"}, "missing",
+                 'No board is named "\u0e44\u0e21\u0e48\u0e21\u0e35". List the boards, or call again with create_board true.',
+                 id="unknown-board"),
+    pytest.param(1, {"assignee": "absent@issue.test"}, "invalid",
+                 '"absent@issue.test" is not a person of this team. Use "asker", a team member\'s email, or "none".',
+                 id="unknown-assignee"),
+])
+def test_bot_issue_update_refuses_invalid_changes_without_writing(ports, number, change, reason, message):
+    work, issues, boards, signals, *_ = ports
     operations = IssueOperations(*ports)
     asker = "human:author@test"
     issue = issues.issues["card"] = Card("card", 1, None, created_by=asker)
-    wanted = "absent@issue.test"
-    prefix = f'"{wanted}" is not a person of this team. Use "asker", a team member\'s email, '
-    with pytest.raises(IssueRejected) as create:
-        operations.bot_open_issue("agent-alpha", asker, BotIssueDraft("Refused", "", "", wanted, False, ""))
-    with pytest.raises(IssueRejected) as update:
-        operations.bot_update_issue("agent-alpha", asker, 1, BotIssueChange("", "", "", "", wanted, False))
-    assert (str(create.value), str(update.value)) == (prefix + "or leave assignee out.", prefix + 'or "none".')
-    assert (list(issues.issues), issue.assignee, issues.records, signals.signals, work.committed) == (
-        [issue.id], None, [], [], 0,
-    )
+    before = vars(issue).copy()
+    draft = BotIssueChange(**{"title": "", "description": "", "status": "", "board": "",
+                              "assignee": "", "create_board": False, **change})
+
+    with pytest.raises(IssueRejected) as refused:
+        operations.bot_update_issue("agent-alpha", asker, number, draft)
+
+    assert (refused.value.reason, str(refused.value)) == (reason, message)
+    assert (list(issues.issues), vars(issue)) == ([issue.id], before)
+    assert not (boards.boards or issues.records or signals.signals or work.committed or work.written)
 
 
 def test_bot_assigns_to_the_asker_when_the_asker_opened_the_issue(ports):

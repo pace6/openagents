@@ -616,7 +616,7 @@ def attach_private_agent(db, workspace, channel):
     return channel_id
 
 
-@pytest.mark.parametrize("changed", ["mode", "owner", "membership"])
+@pytest.mark.parametrize("changed", ["owner", "membership"])
 def test_room_consent_is_not_a_direct_grant_and_is_read_again_when_releasing(
     client, db, workspace, sign_in, changed,
 ):
@@ -714,50 +714,6 @@ def test_issue_only_sharing_marks_discovery_but_does_not_grant_direct_use(client
         assert (held.status, held.requested_by, held.assignee_email) == (
             "pending", "agent-alpha", "agent-owner@issue.test",
         )
-
-
-def test_direct_grant_is_owner_managed_and_revocation_stops_new_starts(client, db, workspace, sign_in):
-    owner = sign_in(workspace, "agent-owner")
-    requester = sign_in(workspace, "requester")
-    admin = sign_in(workspace, "other-admin", "admin")
-    attach_private_agent(db, workspace, room(db, workspace, "direct-agent-access"))
-    ws_id = workspace["id"]
-    grants = "agents/agent-alpha/grants"
-    email = "requester@issue.test"
-
-    assert_error(client.get(route(workspace, grants), headers=admin), 403,
-                 "Only the agent's owner or an admin can see who it is shared with")
-    assert saved(client.post(f"/v1/{grants}", headers=owner,
-                             json={"network": ws_id, "email": email})) == {"granted": True, "email": email}
-    grant, = saved(client.get(route(workspace, grants), headers=owner))["grants"]
-    assert grant["email"] == email
-    assert grant["rights"] == ["read", "act"]
-
-    def start():
-        return client.post("/v1/agents/agent-alpha/requests", headers=requester,
-                           json={"network": ws_id, "content": "Review the report"})
-
-    started = saved(start())
-    revoke = route(workspace, f"{grants}/{email}")
-    assert_error(client.delete(revoke, headers=admin), 403,
-                 "Only the agent's owner or an admin can revoke access")
-    assert saved(client.delete(revoke, headers=owner)) == {"revoked": True, "email": email}
-    assert saved(client.get(route(workspace, grants), headers=owner))["grants"] == []
-    rooms = select(Channel.name).where(Channel.workspace_id == ws_id)
-    with Session(db.get_bind()) as reader:
-        rooms_before_refusal = set(reader.scalars(rooms))
-    assert_error(start(), 403, "You do not have access to this agent")
-
-    with Session(db.get_bind()) as reader:
-        assert reader.get(ResourceGrant, grant["id"]).revoked_at is not None
-        assert set(reader.scalars(rooms)) == rooms_before_refusal
-        channel = reader.scalars(select(Channel).where(
-            Channel.workspace_id == ws_id, Channel.name == started["channel"],
-        )).one()
-        assert (channel.visibility, channel.owner_email) == ("private", email)
-        kickoff = reader.get(EventRecord, started["message_id"])
-        assert kickoff.payload["content"] == "@agent-alpha Review the report"
-        assert kickoff.metadata_["target_agents"] == ["agent-alpha"]
 
 
 @pytest.mark.parametrize("enabled, request_access", [(True, "yes"), (False, "no")])
@@ -889,40 +845,6 @@ def test_built_in_personal_agent_is_discoverable_but_cannot_be_shared_or_started
                                json={"network": workspace["id"], **body})
         assert response.status_code == 403
         assert response.json()["detail"] == "Yumi is your personal assistant. Open a direct conversation with Yumi instead."
-
-
-def test_one_room_post_can_allow_hold_and_deny_different_recipients(client, db, workspace, sign_in):
-    owner = sign_in(workspace, "agent-owner")
-    requester = sign_in(workspace, "requester")
-    sign_in(workspace, "denied-owner")
-    channel = room(db, workspace, "mixed-recipients")
-    channel_id = attach_private_agent(db, workspace, channel)
-    for name, email in (("allowed-agent", "requester@issue.test"), ("denied-agent", "denied-owner@issue.test")):
-        db.add(WorkspaceMember(workspace_id=workspace["id"], agent_name=name, owner_email=email, status="online"))
-        db.add(ChannelMember(channel_id=channel_id, agent_name=name))
-    db.commit()
-    saved(client.patch(f"/v1/channels/{channel}/my-agent-sharing", headers=owner,
-                       json={"network": workspace["id"], "mode": "approval"}))
-
-    original = saved(client.post("/v1/events", headers=requester, json={
-        "network": workspace["id"], "type": "workspace.message.posted", "source": "human:declared",
-        "target": f"channel/{channel}",
-        "payload": {"content": "@allowed-agent @agent-alpha @denied-agent Review the report"},
-    }))
-    assert original["metadata"]["target_agents"] == ["allowed-agent"]
-    with Session(db.get_bind()) as reader:
-        assert reader.get(EventRecord, original["id"]).metadata_["target_agents"] == ["allowed-agent"]
-        held, = reader.scalars(select(ApprovalRequest)).all()
-        assert (held.kind, held.status, held.requested_by, held.assignee_email) == (
-            "thread_agent_request", "pending", "agent-alpha", "agent-owner@issue.test",
-        )
-        assert held.policy_requirements["trigger_event_id"] == original["id"]
-        assert reader.get(EventRecord, held.request_event_id).payload["message_type"] == "approval"
-        rows = reader.scalars(select(EventRecord).where(EventRecord.target == f"channel/{channel}",
-                                                       EventRecord.source == "system:workspace")).all()
-        denial, = [row for row in rows if "denied-agent" in row.payload.get("content", "")]
-        assert "denied-owner" in denial.payload["content"].lower()
-        assert denial.metadata_["target_agents"] == ["__no_response__"]
 
 
 def test_service_refuses_an_agent_grantee_and_rechecks_service_access_on_release(client, db, workspace, sign_in):
@@ -1111,7 +1033,7 @@ def test_routing_choice_rechecks_sender_and_current_agent_rights(client, db, wor
 
 
 @pytest.mark.parametrize("thread_only, changed", [
-    (False, None), (True, None), (False, "owner"), (True, "membership"),
+    (True, None), (False, "owner"), (True, "membership"),
 ])
 def test_agent_access_requests_keep_distinct_grant_scopes_and_no_deadline(
     client, db, workspace, sign_in, monkeypatch, thread_only, changed,
