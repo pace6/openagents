@@ -38,11 +38,9 @@ async def run_scheduler(maintenance, onboarding, *, sleep=asyncio.sleep) -> None
             await run_due_pass()
             cycle += 1
             if cycle % 3 == 0:
-                from app.services import run_ledger
-                from app.services.cloud_agent import _cloud_executor
+                from app.boundary import hosted_runs
 
-                for claimed in await asyncio.to_thread(run_ledger.claim_stale):
-                    _cloud_executor.submit(run_ledger.resume_in_worker, claimed)
+                await asyncio.to_thread(hosted_runs.resume_runs)
             if cycle % MAINTENANCE_EVERY_N_CYCLES == 0:
                 await asyncio.to_thread(maintenance)
                 await asyncio.to_thread(onboarding)

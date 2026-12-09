@@ -105,7 +105,7 @@ class EventRecord(Base):
 class PendingBotRun(Base):
     """A bot run this server started and is following (Pixel Bot, Hermes, Erawan
     OPS), kept while it runs so another server can pick it up when this one
-    stops in a deploy (services/run_ledger.py, Pixel Team #43). `holder` is the
+    stops in a deploy (business/hosted_runs.py, Pixel Team #43). `holder` is the
     process following it; `heartbeat_at` moves while it does."""
     __tablename__ = "pending_bot_runs"
     id = Column(Text, primary_key=True)                      # the trigger's event id

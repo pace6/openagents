@@ -363,6 +363,17 @@ def bind_read_ports():
     )
     lifecycle = PostgresAgentLifecycle()
     bind_agent_lifecycle(AgentLifecycle(work, lifecycle, rooms), open_read_scope)
+    from app.boundary import hosted_runs as hosted_run_entries
+    from app.business.hosted_runs import HostedRuns
+    from app.infrastructure.hosted_runners import CloudErrors, CloudRunners
+    from app.infrastructure.postgres.hosted_runs import PostgresHostedConfigs, PostgresHostedPresence, PostgresRunRecords
+
+    hosted_configs = PostgresHostedConfigs()
+    hosted_run_entries.bind_hosted_runs(
+        HostedRuns(work, hosted_configs, CloudRunners(), PostgresHostedPresence(), PostgresRunRecords(),
+                   CloudErrors(), lifecycle, hosted_run_entries.submit_resume),
+        open_read_scope,
+    )
     bind_agent_stream(AgentStreamGate(lifecycle))
     room_lifecycle = RoomLifecycle(work, rooms, room_access, room_access, room_access, agents, access)
     bind_room_lifecycle(room_lifecycle, open_read_scope)
@@ -433,7 +444,7 @@ def bind_read_ports():
     cloud_agent.bind_assistant_reply(post_assistant_reply)
     cloud_agent.bind_direct_reply(post_hosted_direct_reply)
     cloud_agent.bind_post_audience(tell_about_posted)
-    delivery = RoomDelivery(invoke_hosted)
+    delivery = RoomDelivery(invoke_hosted, hosted_configs)
     run_routing = partial(run_with_async_effects, _background_scope)
     bind_sharing_reads(open_room_request_scope, open_sharing_projections)
     bind_starter_access(StarterAccess(PostgresStarterFacts(), agents, access), open_read_scope)

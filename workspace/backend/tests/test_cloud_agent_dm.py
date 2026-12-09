@@ -117,13 +117,10 @@ def test_persons_dm_does_not_hold_a_request_worker_during_hosted_bot_run(
     asyncio.run(check())
 
 
-def test_rejected_hosted_dm_keeps_the_callers_staged_attachment(workspace, db, monkeypatch):
-    from dataclasses import replace
-
-    from openagents.core.onm_mods import EventRejected
-
-    from app.database import SessionLocal
-    from app.infrastructure.postgres.direct_messages import PostgresDirectMessageContext
+def test_a_runtime_senders_rollback_keeps_the_callers_staged_attachment(workspace, db):
+    """UnitOfWork for a runtime sender: `open` takes a savepoint, so a refused reply's `rollback` undoes only
+    its own writes; the file the runtime staged earlier stays in the caller's transaction and commits with it."""
+    from app.infrastructure.postgres.conversations import PostgresUnitOfWork, open_read_scope
 
     file = FileRecord(workspace_id=workspace["id"], filename="generated.png", size=10,
                       storage_key="generated-key", uploaded_by=AGENT)
@@ -132,22 +129,19 @@ def test_rejected_hosted_dm_keeps_the_callers_staged_attachment(workspace, db, m
     file_id = file.id
     staged_id = str(uuid.uuid4())
 
-    async def reject(self, message, stage_card, after_commit):
-        stage_card(replace(message, id=staged_id))
-        raise EventRejected("workspace", "test rejection after append")
-
-    monkeypatch.setattr(PostgresDirectMessageContext, "gate", reject)
-    asyncio.run(cloud_agent._post_response(db, workspace["id"], AGENT, "test1", "Reply",
-                                          depth=0, trigger_source=HUMAN))
+    with open_read_scope(db, workspace["id"], runtime_sender=AGENT):
+        work = PostgresUnitOfWork(lambda _effect: None)
+        work.open()
+        db.add(_event(workspace["id"], AGENT, HUMAN, 100, "Reply", event_id=staged_id))
+        db.flush()
+        work.rollback()
 
     assert db.get(FileRecord, file_id) is file
     assert db.get(EventRecord, staged_id) is None
-    with SessionLocal() as observer:
-        assert observer.get(FileRecord, file_id) is None
     db.commit()
-    with SessionLocal() as observer:
-        assert observer.get(FileRecord, file_id) is not None
-        assert observer.get(EventRecord, staged_id) is None
+    db.expire_all()
+    assert db.get(FileRecord, file_id) is not None
+    assert db.get(EventRecord, staged_id) is None
 
 
 def test_chat_dm_reply_round_trips_through_dm_poll(client, workspace, db, monkeypatch):

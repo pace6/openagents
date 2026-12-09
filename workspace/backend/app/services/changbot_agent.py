@@ -67,14 +67,18 @@ def _ops_target(token: str) -> RunTarget:
                      approvals="owner", own_errors=True, room_facts=True)
 
 
-async def invoke_changbot_agent(db, workspace_id: str, event_data: dict, cloud_config, depth: int) -> None:
+async def invoke_changbot_agent(db, workspace_id: str, event_data: dict, cloud_config, depth: int, *,
+                                hooks=None) -> None:
     """Run the addressed Pixel Bot on the trigger message and post its answer."""
-    await invoke_run_agent(db, workspace_id, event_data, cloud_config, depth, _pixelbot_target(cloud_config.api_key))
+    await invoke_run_agent(db, workspace_id, event_data, cloud_config, depth, _pixelbot_target(cloud_config.api_key),
+                           hooks=hooks)
 
 
-async def invoke_erawanops_agent(db, workspace_id: str, event_data: dict, cloud_config, depth: int) -> None:
+async def invoke_erawanops_agent(db, workspace_id: str, event_data: dict, cloud_config, depth: int, *,
+                                 hooks=None) -> None:
     """Run Erawan OPS on the trigger message; the platform decides whether this room may have an answer."""
-    await invoke_run_agent(db, workspace_id, event_data, cloud_config, depth, _ops_target(cloud_config.api_key))
+    await invoke_run_agent(db, workspace_id, event_data, cloud_config, depth, _ops_target(cloud_config.api_key),
+                           hooks=hooks)
 
 
 async def probe(token: str) -> Optional[str]:

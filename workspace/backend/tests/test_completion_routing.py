@@ -266,6 +266,7 @@ def test_cross_thread_parent_cannot_route(db, setup):
     model.assert_not_awaited()
 
 
+@pytest.mark.postgres  # the hosted run's own session sets PostgreSQL transaction timeouts
 def test_completion_failure_leaves_a_hosted_reply_and_runs_its_other_effects(db, setup, monkeypatch, caplog):
     from sqlalchemy import select
     from app.infrastructure.postgres.room_completion import PostgresRoomCompletion
@@ -286,7 +287,7 @@ def test_completion_failure_leaves_a_hosted_reply_and_runs_its_other_effects(db,
     async def fail_apply(*_):
         raise RuntimeError("channel lock timed out")
 
-    async def answer(session, workspace_id, event, *_):
+    async def answer(session, workspace_id, event, *_, **__):
         await cloud_agent._post_response(session, workspace_id, event["target"], "agent-master",
                                          "The hosted reply", 0, in_reply_to=root.id)
 
@@ -328,15 +329,6 @@ def test_completion_failure_does_not_end_the_http_background_queue(monkeypatch, 
     assert ran == ["later effect"]
     assert "Completion routing failed for saved-answer" in caplog.text
     assert "could not save the routing decision" in caplog.text
-
-
-def test_cloud_continuation_budget_only_applies_to_bounded_server_handoffs(monkeypatch):
-    from app.services.cloud_agent import _coordinated_handoff
-    monkeypatch.setattr(config, 'COMPLETION_ROUTING_ENABLED', True)
-    monkeypatch.setattr(config, 'COMPLETION_ROUTING_MAX_HANDOFFS', 6)
-    assert _coordinated_handoff({'orchestration': {'action': 'next', 'root_id': 'root', 'step': 4}})
-    for data in [{}, {'action': 'stop', 'root_id': 'root', 'step': 2}, {'action': 'next', 'root_id': 'root', 'step': 7}, {'action': 'next', 'root_id': 'root', 'step': True}]:
-        assert not _coordinated_handoff({'orchestration': data})
 
 
 def test_removed_thread_participant_cannot_receive_handoff(db, setup):

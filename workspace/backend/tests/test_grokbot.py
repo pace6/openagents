@@ -9,7 +9,6 @@ from sqlalchemy import select
 
 from app.config import config
 from app.models import CloudAgentConfig, EventRecord, WorkspaceMember
-from app.services import cloud_agent
 from app.services import grokbot_agent as grok
 from app.services.hermes_agent import AgentRunError
 from tests.fakes.knowledge_writes import knowledge_write_port  # noqa: F401
@@ -349,11 +348,12 @@ def test_somebody_elses_key_cannot_use_a_reference(client, workspace, db, monkey
 
 
 @pytest.mark.parametrize("status", [200, 403], ids=["delivered-without-read-or-reply", "refused"])
-def test_grok_posts_an_error_only_when_delivery_fails(client, workspace, db, monkeypatch, caplog, status):
+def test_grok_fails_only_when_delivery_is_refused(client, workspace, db, monkeypatch, caplog, status):
+    """The Grok runner: a taken wake with no read or reply by the deadline posts nothing; a refused one
+    fails with the room's wording, which the hosted run posts as is (tests/unit/test_hosted_runs.py)."""
     _add_grok(client, workspace)
-    _route(db, "grok")
+    cfg = _route(db, "grok")
     event = _trigger(db, workspace)
-    event["metadata"]["target_agents"] = ["grok"]
     room_posts = select(EventRecord).where(
         EventRecord.network_id == workspace["id"], EventRecord.target == CHANNEL,
         EventRecord.type == "workspace.message.posted",
@@ -370,18 +370,39 @@ def test_grok_posts_an_error_only_when_delivery_fails(client, workspace, db, mon
     monkeypatch.setattr(grok.httpx, "AsyncClient", lambda **kwargs: make_client(transport=transport, **kwargs))
     monkeypatch.setattr(grok, "_REPLY_TIMEOUT", 0)
 
+    run = grok.invoke_grokbot_agent(db, workspace["id"], event, cfg, 0)
     with caplog.at_level("INFO", logger=grok.__name__):
-        asyncio.run(cloud_agent.invoke_cloud_agents(workspace["id"], event))
+        if status == 200:
+            asyncio.run(run)
+        else:
+            with pytest.raises(AgentRunError, match="Grok Bot refused the routine key."):
+                asyncio.run(run)
 
     assert sent == [httpx.URL(WEBHOOK)]
-    posts = [post for post in db.scalars(room_posts) if post.id not in before]
-    if status == 200:
-        assert posts == []
-        assert "no read or reply" in caplog.text
-    else:
-        (error,) = posts
-        assert error.source == "openagents:grok"
-        assert "Grok Bot refused the routine key." in error.payload["content"]
+    assert [post for post in db.scalars(room_posts) if post.id not in before] == []
+    assert ("no read or reply" in caplog.text) is (status == 200)
+
+
+@pytest.mark.postgres  # the wait's database probe reads the JSONB in_reply_to of the bot's posts
+@pytest.mark.parametrize("read", [True, False], ids=["read-mark", "missing-redis-touch"])
+def test_only_a_read_or_a_reply_ends_the_wait_for_a_note(workspace, monkeypatch, read):
+    """The wake's wait: with Redis down the note's touch is never seen, so it is no progress;
+    the read mark still ends the wait."""
+    from fastapi import HTTPException
+
+    from app.business.room_names import ASSISTANT_ROOM_PREFIX
+    from app.services import virtual_rooms
+
+    def redis_down():
+        raise HTTPException(503, "Virtual rooms are temporarily unavailable")
+
+    monkeypatch.setattr(grok, "_REPLY_TIMEOUT", 0.2)
+    monkeypatch.setattr(grok, "_POLL_SECONDS", 0.05)
+    monkeypatch.setattr(virtual_rooms, "_redis", redis_down)
+    fields = {"a": "cfg-1", "c": f"channel/{ASSISTANT_ROOM_PREFIX}abc-1", "s": HUMAN, "e": "evt-1", "ts": 0}
+    if read:
+        grok.note_read(fields)
+    assert asyncio.run(grok._wait_for_wake(workspace["id"], "grok", fields)) is read
 
 
 def test_a_grok_that_read_the_message_and_posted_nothing_chose_not_to_answer(client, workspace, db, monkeypatch):

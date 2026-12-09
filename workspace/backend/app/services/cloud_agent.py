@@ -152,13 +152,9 @@ def speaker_label(source: str, payload: Optional[dict] = None) -> str:
 
 def _coordinated_handoff(metadata):
     # The posting entry strips any client-supplied copy of this metadata.
-    handoff = metadata.get('orchestration') or {}
-    if not isinstance(handoff, dict):
-        return False
-    step = handoff.get('step')
-    return (config.COMPLETION_ROUTING_ENABLED and handoff.get('action') == 'next'
-            and bool(handoff.get('root_id')) and type(step) is int
-            and 1 <= step <= config.COMPLETION_ROUTING_MAX_HANDOFFS)
+    from app.boundary.hosted_runs import limits
+    from app.business.hosted_runs import coordinated_handoff
+    return coordinated_handoff(metadata.get('orchestration'), limits())
 
 
 async def invoke_cloud_agents(workspace_id: str, event_data: dict) -> None:
@@ -183,60 +179,19 @@ def _run_cloud_invocation(workspace_id: str, event_data: dict) -> None:
 
 
 async def _invoke_cloud_agents(workspace_id: str, event_data: dict) -> None:
-    metadata = event_data.get("metadata") or {}
-    target_agents = metadata.get("target_agents") or []
+    from app.boundary import hosted_runs
 
-    if not target_agents or target_agents == ["__no_response__"]:
-        return
-
-    depth = metadata.get("cloud_agent_depth", 0)
-    if depth >= config.CLOUD_AGENT_MAX_DEPTH and not _coordinated_handoff(metadata):
-        logger.warning("cloud_agent: max depth %d reached, skipping", depth)
-        return
-
-    agents = dict.fromkeys(name for name in target_agents if name != "__no_response__")
+    agents, depth = hosted_runs.targets_of(event_data)
     await asyncio.gather(*(_invoke_target(workspace_id, event_data, name, depth) for name in agents))
 
 
 async def _invoke_target(workspace_id: str, event_data: dict, agent_name: str, depth: int) -> None:
     # Each target owns its transaction while other targets may be running.
+    from app.boundary import hosted_runs
+
     db = SessionLocal()
     try:
-        cloud_config = db.execute(
-            select(CloudAgentConfig).where(
-                CloudAgentConfig.workspace_id == workspace_id,
-                CloudAgentConfig.agent_name == agent_name,
-                CloudAgentConfig.status == "active",
-            )
-        ).scalar_one_or_none()
-        if not cloud_config:
-            return
-
-        try:
-            from app.services.bot_presence import running
-            async with running(workspace_id, agent_name, event_data.get("target", "")):
-                await _invoke_single(db, workspace_id, event_data, cloud_config, depth)
-        except asyncio.CancelledError:
-            from app.services.virtual_rooms import is_virtual_target
-            if is_virtual_target(event_data.get("target")) and cloud_config.provider in ("hermes", "changbot"):
-                db.rollback()
-                await _post_error_message(workspace_id, event_data, agent_name, "The run was cancelled")
-            raise
-        except Exception as exc:
-            logger.exception("cloud_agent: failed to invoke %s (%s/%s)",
-                             agent_name, cloud_config.provider, cloud_config.model)
-            from app.services.bot_reactions import reaction_of
-            if reaction_of(event_data):
-                return  # A reaction is feedback that a bot may leave unanswered.
-            from app.services.hermes_agent import AgentRunError
-            if isinstance(exc, AgentRunError):
-                message = str(exc)[:500]
-            else:
-                error_detail = str(exc)[:200] if str(exc) else "Unknown error"
-                message = f"Failed to get a response from {cloud_config.provider}/{cloud_config.model}: {error_detail}"
-            # Error posting owns a fresh session after a failed invocation.
-            db.rollback()
-            await _post_error_message(workspace_id, event_data, agent_name, message)
+        await hosted_runs.run_target(db, workspace_id, event_data, agent_name, depth)
     finally:
         db.close()
 
@@ -247,8 +202,11 @@ async def _invoke_single(
     event_data: dict,
     cloud_config: CloudAgentConfig,
     depth: int,
+    *,
+    hooks=None,
 ) -> None:
-    """Invoke a single cloud agent and post the response."""
+    """Invoke a single cloud agent and post the response. `hooks` frame the
+    runs that are recorded (hermes_agent.RunHooks)."""
     from app.services.yumi import YUMI_PROVIDER
     from app.services.personal_assistant import may_invoke
     from app.services.hermes_agent import HERMES_PROVIDER, invoke_hermes_agent
@@ -261,11 +219,11 @@ async def _invoke_single(
         logger.info("Yumi: ignoring invocation outside a personal conversation")
         return
     if cloud_config.provider == HERMES_PROVIDER:
-        await invoke_hermes_agent(db, workspace_id, event_data, cloud_config, depth)
+        await invoke_hermes_agent(db, workspace_id, event_data, cloud_config, depth, hooks=hooks)
     elif cloud_config.provider == CHANGBOT_PROVIDER:
-        await invoke_changbot_agent(db, workspace_id, event_data, cloud_config, depth)
+        await invoke_changbot_agent(db, workspace_id, event_data, cloud_config, depth, hooks=hooks)
     elif cloud_config.provider == ERAWANOPS_PROVIDER:
-        await invoke_erawanops_agent(db, workspace_id, event_data, cloud_config, depth)
+        await invoke_erawanops_agent(db, workspace_id, event_data, cloud_config, depth, hooks=hooks)
     elif cloud_config.provider == GROKBOT_PROVIDER:
         await invoke_grokbot_agent(db, workspace_id, event_data, cloud_config, depth)
     elif cloud_config.provider == DOTS_PROVIDER:

@@ -324,20 +324,15 @@ def test_a_dot_that_read_the_message_and_posted_nothing_chose_not_to_answer(clie
 
     async def deliver_and_read(session, cfg, data):
         await deliver(session, cfg, data)
-        db.expire_all()
-        assert db.get(WorkspaceMember, (workspace["id"], "dot")).busy_channels == ["general"]
         assert _call(client, key, "workspace_read_thread", {"reference": data["reference"]})["isError"] is False
 
     monkeypatch.setattr(dots, "_deliver", deliver_and_read)
-    event = _trigger(db, workspace)
-    event["metadata"]["target_agents"] = ["dot"]
 
     async def invoke():
-        await asyncio.wait_for(cloud_agent._invoke_cloud_agents(workspace["id"], event), timeout=1)
+        await asyncio.wait_for(dots.invoke_dots_agent(db, workspace["id"], _trigger(db, workspace), _cfg(db), 0),
+                               timeout=1)
 
     asyncio.run(invoke())
-    db.expire_all()
-    assert db.get(WorkspaceMember, (workspace["id"], "dot")).busy_channels == []
     assert _posts(db) == []
 
 
@@ -345,12 +340,11 @@ def test_a_delivered_dot_wake_without_a_read_or_reply_posts_nothing(client, work
     _add_dot(client, workspace)
     _subscribe(client, _key(_setup(client, workspace)))
     event = _trigger(db, workspace)
-    event["metadata"]["target_agents"] = ["dot"]
     before = _room_post_ids(db, workspace)
     monkeypatch.setattr(grok, "_REPLY_TIMEOUT", 0)
 
     with caplog.at_level("INFO", logger=dots.__name__):
-        asyncio.run(cloud_agent.invoke_cloud_agents(workspace["id"], event))
+        asyncio.run(dots.invoke_dots_agent(db, workspace["id"], event, _cfg(db), 0))
 
     (sent,) = chatgpt.events
     assert sent["data"]["text"] == event["payload"]["content"]
@@ -382,15 +376,12 @@ def test_a_delivered_dot_reaction_does_not_wait_or_post(client, workspace, chatg
     _subscribe(client, _key(_setup(client, workspace)))
     previous = _trigger(db, workspace, source="openagents:dot", content="Reviewed the changes.")
     event = _trigger(db, workspace, content="Founder reacted 👍")
-    event["metadata"] = {
-        "target_agents": ["dot"],
-        "reaction": {"message_id": previous["id"], "text": event["payload"]["content"]},
-    }
+    event["metadata"] = {"reaction": {"message_id": previous["id"], "text": event["payload"]["content"]}}
     before = _room_post_ids(db, workspace)
     wait_for_wake = AsyncMock(return_value=False)
     monkeypatch.setattr(grok, "_wait_for_wake", wait_for_wake)
 
-    asyncio.run(cloud_agent.invoke_cloud_agents(workspace["id"], event))
+    asyncio.run(dots.invoke_dots_agent(db, workspace["id"], event, _cfg(db), 0))
 
     (sent,) = chatgpt.events
     assert sent["data"]["text"] == "Founder reacted 👍"
@@ -399,26 +390,25 @@ def test_a_delivered_dot_reaction_does_not_wait_or_post(client, workspace, chatg
 
 
 @pytest.mark.parametrize("reaction", [False, True], ids=["message", "reaction"])
-def test_dot_delivery_refusal_only_posts_an_error_for_a_message(client, workspace, chatgpt, db, monkeypatch, reaction):
+def test_dot_delivery_refusal_fails_with_the_rooms_wording(client, workspace, chatgpt, db, monkeypatch, reaction):
+    """The dot runner: a refused delivery fails with the room's wording and posts nothing itself; the hosted
+    run posts it as is for a message and nothing for a reaction (tests/unit/test_hosted_runs.py)."""
     _add_dot(client, workspace)
     _subscribe(client, _key(_setup(client, workspace)))
     chatgpt.status = 403
     event = _trigger(db, workspace)
-    event["metadata"]["target_agents"] = ["dot"]
     if reaction:
         event["metadata"]["reaction"] = {"message_id": event["id"], "text": "Founder reacted 👍"}
     monkeypatch.setattr(grok, "_REPLY_TIMEOUT", 0)
 
-    asyncio.run(cloud_agent.invoke_cloud_agents(workspace["id"], event))
+    with pytest.raises(AgentRunError, match=r"ChatGPT did not take the message for the dot \(HTTP 403\)\."):
+        asyncio.run(dots.invoke_dots_agent(db, workspace["id"], event, _cfg(db), 0))
 
     assert len(chatgpt.events) == 1
-    if reaction:
-        assert _posts(db) == []
-    else:
-        (error,) = _posts(db)
-        assert "ChatGPT did not take the message for the dot (HTTP 403)." in error.payload["content"]
+    assert _posts(db) == []
 
 
+@pytest.mark.postgres  # the wait's database probe reads the JSONB in_reply_to of the bot's posts
 def test_a_referenced_post_in_another_room_satisfies_the_wake(client, workspace, chatgpt, db, monkeypatch):
     _add_dot(client, workspace)
     key = _key(_setup(client, workspace))

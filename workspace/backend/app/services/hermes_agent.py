@@ -36,6 +36,7 @@ import logging
 import os
 import time
 from dataclasses import dataclass, field
+from collections.abc import Awaitable, Callable
 from typing import AsyncIterator, Optional
 
 import httpx
@@ -115,8 +116,17 @@ class RunTarget:
     # far side's capabilities say "mcp": true (the Pixel Bot gateway): the URL
     # and the run's token, sent with the run start as "mcp".
     run_mcp: Optional[dict] = None
-    # Called with the run id once the far side took the run (run_ledger.started).
+    # Awaited with the run id once the far side took the run (RunHooks.started).
     on_started: Optional[object] = None
+
+
+@dataclass(frozen=True)
+class RunHooks:
+    """The hosted run's frame (business/hosted_runs.py): `started` is awaited with
+    the run id once the far side took the run; `finished` is called when the run
+    ends, before its answer is posted."""
+    started: Callable[[str], Awaitable[None]]
+    finished: Callable[[], None]
 
 
 def api_base(base_url: Optional[str]) -> str:
@@ -128,17 +138,18 @@ def api_base(base_url: Optional[str]) -> str:
     return base
 
 
-async def invoke_hermes_agent(db, workspace_id: str, event_data: dict, cloud_config, depth: int) -> None:
+async def invoke_hermes_agent(db, workspace_id: str, event_data: dict, cloud_config, depth: int, *,
+                              hooks: Optional[RunHooks] = None) -> None:
     """Run the addressed Hermes on the trigger message and post its answer."""
     base = api_base(cloud_config.base_url)
     if not base:
         raise ValueError("this Hermes agent has no API server address")
     target = RunTarget(root=f"{base}/v1", api_key=cloud_config.api_key)
-    await invoke_run_agent(db, workspace_id, event_data, cloud_config, depth, target)
+    await invoke_run_agent(db, workspace_id, event_data, cloud_config, depth, target, hooks=hooks)
 
 
 async def invoke_run_agent(db, workspace_id: str, event_data: dict, cloud_config, depth: int,
-                           target: RunTarget) -> None:
+                           target: RunTarget, *, hooks: Optional[RunHooks] = None) -> None:
     """The trigger message as a run on ``target``; its answer posted in the thread."""
     from app.services.cloud_agent import (
         _build_conversation_context,
@@ -251,16 +262,16 @@ async def invoke_run_agent(db, workspace_id: str, event_data: dict, cloud_config
                 event_data.get("id"), channel_target, target.root)
 
     notes: list[str] = []
-    # Written down while it runs, so another server picks it up if this one
-    # stops in a deploy (services/run_ledger.py, Pixel Team #43).
-    from app.services import run_ledger
+    # Recorded while it runs, so another server picks it up if this one stops
+    # in a deploy (business/hosted_runs.py, Pixel Team #43).
     trigger_id = event_data.get("id")
-
-    target.on_started = lambda run_id: run_ledger.started(workspace_id, agent_name, event_data, run_id, depth)
+    if hooks is not None:
+        target.on_started = hooks.started
     try:
-        answer = await run_ledger.heartbeat_while(trigger_id, _run(target, text, session_key, trigger_id, notes))
+        answer = await _run(target, text, session_key, trigger_id, notes)
     finally:
-        run_ledger.finished(trigger_id)
+        if hooks is not None:
+            hooks.finished()
     from app.services.reply_rule import is_no_reply
     if notes and not (virtual and is_no_reply(answer)):
         answer = (answer + "\n\n" if answer else "") + "\n".join(notes)
@@ -270,7 +281,7 @@ async def invoke_run_agent(db, workspace_id: str, event_data: dict, cloud_config
 async def deliver_answer(db, workspace_id: str, event_data: dict, cloud_config, depth: int,
                          target: "RunTarget", answer: str, notes: list, picked_up: bool = False) -> None:
     """Post a finished run's answer in the thread, as the run's follower would
-    (also for a run picked up after a restart: services/run_ledger.py)."""
+    (also for a run picked up after a restart: follow_picked_up)."""
     from app.services.cloud_agent import _post_response
 
     agent_name = cloud_config.agent_name
@@ -355,6 +366,27 @@ async def post_interrupted(db, workspace_id: str, event_data: dict, cloud_config
     )
 
 
+async def follow_picked_up(db, cloud_config, target: "RunTarget", record) -> None:
+    """A run another server followed until it stopped (business/hosted_runs.py):
+    poll it to its end and post its answer once, or say it was cut off."""
+    agent_name = record.agent
+    trigger = record.trigger
+    logger.info("run_ledger: picking up %s's run %s on %s", agent_name, record.run_id, record.trigger_id)
+    session_key = f"openagents:{record.workspace}:{trigger.get('target', '')}"
+    status, output, _error = await poll_run(target, record.run_id, session_key)
+    if status == "completed":
+        await deliver_answer(db, record.workspace, trigger, cloud_config, record.depth, target, output or "", [],
+                             picked_up=True)
+        return
+    from app.services.bot_reactions import reaction_of
+    from app.services.virtual_rooms import is_virtual_target
+    # A note is told regardless; elsewhere a reaction or an answered trigger gets nothing.
+    if is_virtual_target(trigger.get("target")) or (
+        not reaction_of(trigger) and not answered_already(db, record.workspace, agent_name, trigger)
+    ):
+        await post_interrupted(db, record.workspace, trigger, cloud_config, record.depth, target)
+
+
 def target_for(cloud_config) -> Optional["RunTarget"]:
     """Where a run of this bot goes, as invoke_*_agent builds it (to pick one up)."""
     from app.services.changbot_agent import CHANGBOT_PROVIDER, ERAWANOPS_PROVIDER, _ops_target, _pixelbot_target
@@ -437,7 +469,7 @@ async def _run(target: RunTarget, text: str, session_key: str,
         if not run_id:
             raise RuntimeError(f"{target.label} did not return a run id")
         if target.on_started is not None:
-            await asyncio.to_thread(target.on_started, run_id)
+            await target.on_started(run_id)
 
         deltas: list[str] = []
         try:

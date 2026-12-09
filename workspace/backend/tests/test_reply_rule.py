@@ -10,7 +10,7 @@ import pytest
 from sqlalchemy import select
 
 from app.config import config
-from app.models import CloudAgentConfig, EventRecord
+from app.models import EventRecord
 from app.services import cloud_agent, dots_agent, hermes_agent, reply_rule, yumi
 from app.services import grokbot_agent as grok
 
@@ -199,13 +199,21 @@ def test_no_reply_inside_a_sentence_is_a_reply(db, workspace, monkeypatch):
     ([{"role": "assistant", "content": "", "finish_reason": "content_filter"}], "content filter"),
     ([_TOOL_CALL, _TOOL_CALL], "still calling tools after 2 rounds"),
 ])
-def test_an_empty_answer_for_any_other_reason_is_an_error_in_the_room(db, workspace, monkeypatch, answers, said):
+def test_an_empty_answer_for_any_other_reason_is_a_failed_run(db, workspace, monkeypatch, answers, said):
+    """HostedRunners.run: the assistant's empty answer that did not stop is a failure, not shown as is;
+    run_hosted frames and posts it (tests/unit/test_hosted_runs.py)."""
+    from app.business.hosted_runs import Failed, HostedConfig, HostedItem
+    from app.infrastructure.hosted_runners import CloudRunners
+    from app.infrastructure.postgres.conversations import open_read_scope
+
     _assistant(monkeypatch, answers, max_iters=2)
-    db.add(CloudAgentConfig(workspace_id=workspace["id"], agent_name=BOT, provider="openai", model="test-model",
-                            api_key="k", category="assistant", status="active"))
-    db.commit()
-    asyncio.run(cloud_agent._invoke_cloud_agents(workspace["id"], _trigger()))
-    (error,) = _posted(db, workspace)
-    assert error.payload["content"].startswith("[Error] Failed to get a response from openai/test-model: ")
-    assert said in error.payload["content"]
-    assert (error.metadata_ or {}).get("status_kind") == "failed"
+
+    async def started(_run_id):
+        pass
+
+    with open_read_scope(db, workspace["id"]):
+        outcome = asyncio.run(CloudRunners().run(
+            HostedConfig(BOT, "openai", "test-model", _cfg("assistant")), HostedItem(workspace["id"], _trigger(), 0),
+            started, lambda: None))
+    assert isinstance(outcome, Failed) and not outcome.as_is and said in outcome.text
+    assert _posted(db, workspace) == []

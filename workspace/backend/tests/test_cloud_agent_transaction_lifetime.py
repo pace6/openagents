@@ -27,14 +27,14 @@ def test_concurrent_cloud_replies_do_not_deadlock_event_loop(monkeypatch):
 
         def execute(self, query):
             assert threading.get_ident() == self.owner
-            agent = SimpleNamespace(provider="test", model="test")
-            return SimpleNamespace(scalar_one_or_none=lambda: agent)
+            agent = SimpleNamespace(agent_name="agent", provider="test", model="test")
+            return SimpleNamespace(scalars=lambda: [agent])
 
         def close(self):
             assert threading.get_ident() == self.owner
             self.closed = True
 
-    async def reply(*args):
+    async def reply(*args, **_hooks):
         if not channel_lock.acquire(timeout=0.5):
             raise RuntimeError("Another reply blocked the lock holder's event loop")
         try:

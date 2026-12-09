@@ -1,12 +1,10 @@
 """Drive the lifespan job cadence without real clock waits or workers."""
 
 import asyncio
-from types import SimpleNamespace
 
 import pytest
 
-from app.boundary import browser_maintenance, jobs
-from app.services import cloud_agent, run_ledger
+from app.boundary import browser_maintenance, hosted_runs, jobs
 
 
 class EndClock(Exception):
@@ -28,13 +26,8 @@ async def test_scheduler_orders_subjobs_by_successful_cycles_and_does_not_overla
         if ticks == 2:
             raise RuntimeError("failed tick must not advance the cadence")
 
-    def claim():
+    def resume_runs():
         calls.append((ticks, "reclaim"))
-        return [f"run-{ticks}"]
-
-    def submit(function, claimed):
-        assert function is run_ledger.resume_in_worker
-        assert claimed == f"run-{ticks}"
         calls.append((ticks, "resume"))
 
     async def browser():
@@ -54,8 +47,7 @@ async def test_scheduler_orders_subjobs_by_successful_cycles_and_does_not_overla
             raise EndClock
 
     monkeypatch.setattr(jobs, "run_due_pass", due)
-    monkeypatch.setattr(run_ledger, "claim_stale", claim)
-    monkeypatch.setattr(cloud_agent, "_cloud_executor", SimpleNamespace(submit=submit))
+    monkeypatch.setattr(hosted_runs, "resume_runs", resume_runs)
     monkeypatch.setattr(browser_maintenance, "sweep_browser_tabs", browser)
     with pytest.raises(EndClock):
         await jobs.run_scheduler(lambda: calls.append((ticks, "maintenance")),

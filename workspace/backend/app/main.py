@@ -158,10 +158,10 @@ async def lifespan(app: FastAPI):
 
 
     # A bot the workspace runs is "working" only while its run is open; a
-    # restart ends every run (app/services/bot_presence.py).
+    # restart ends every run (app/business/hosted_runs.py).
     try:
-        from app.services.bot_presence import clear_cloud
-        await asyncio.to_thread(clear_cloud)
+        from app.boundary.hosted_runs import clear_presence
+        await asyncio.to_thread(clear_presence)
     except Exception as e:
         logger.error("LIFESPAN: bot presence clear failed: %s", e)
 

@@ -937,7 +937,7 @@ OPS runs are followed by the process that started them. Now each is written
 to `pending_bot_runs` while it runs (migration e105) with a heartbeat every
 20 s; the timer loop claims any whose heartbeat is 90 s stale, polls it to
 its end on the bot's side and posts the answer once
-(`services/run_ledger.py`). One the bot's side no longer knows gets a short
+(`business/hosted_runs.py`). One the bot's side no longer knows gets a short
 line in the room instead of silence. Grok Bots and dots post their own
 answers over MCP, so a deploy loses nothing of theirs. Live streams still
 drop and reconnect.

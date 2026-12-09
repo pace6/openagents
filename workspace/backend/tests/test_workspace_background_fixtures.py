@@ -53,9 +53,7 @@ def test_tracks_hosted_agent_termination(drain_workspace_executors, monkeypatch)
 
     def fail(hosted_id):
         assert hosted_id == "hosted-test"
-        with SessionLocal() as db:
-            db.connection()
-            raise error
+        raise error
 
     monkeypatch.setattr(hosted_agents, "finish_termination", fail)
     hosted_agents.schedule_termination("hosted-test")
