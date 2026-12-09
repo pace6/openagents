@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.config import config
 from app.models import Channel, ChannelMember, CloudAgentConfig, EventRecord, Node, Workspace, WorkspaceMember
-from app.services import bot_issues, dots_agent, grokbot_agent
+from app.services import bot_issues, dots_agent
 from tests.postgres_helpers import worker_pg  # noqa: F401
 
 
@@ -54,26 +54,6 @@ def _result(response):
 
 def _posts(workspace_id):
     return select(EventRecord).where(EventRecord.network_id == workspace_id, EventRecord.type == POSTED)
-
-
-def test_grok_commits_contact_even_when_the_resolved_tool_refuses(db, worker_pg, team, client):
-    """characterization; split in P2–P4"""
-    _bot_config(db, team, "grokbot")
-    key = grokbot_agent.connection_key(team, OWNER)
-    headers = {grokbot_agent.KEY_HEADER: key}
-    listed = client.post("/v1/mcp/grok", headers=headers, json=_rpc("workspace_list_rooms", {}))
-    is_error, rooms = _result(listed)
-    assert not is_error and "#Parity (parity)" in rooms
-    with Session(worker_pg) as reader:
-        assert reader.get(WorkspaceMember, (team, BOT)).last_heartbeat is None
-
-    response = client.post("/v1/mcp/grok", headers=headers,
-                           json=_rpc("workspace_post_reply", {"room": "parity", "text": "   "}))
-
-    assert _result(response) == (True, "Nothing to post: text is empty.")
-    with Session(worker_pg) as reader:
-        assert reader.get(WorkspaceMember, (team, BOT)).last_heartbeat is not None
-        assert reader.scalars(_posts(team)).all() == []
 
 
 def test_dot_acknowledges_a_reply_the_cloud_guard_does_not_save(db, worker_pg, team, client, caplog):

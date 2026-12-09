@@ -4,7 +4,7 @@ from dataclasses import replace
 
 import pytest
 
-from app.business.bot_posts import BotAnswerTarget, BotPostingRoom, BotPosts, BotPostReceipt
+from app.business.bot_posts import BotAnswerTarget, BotPostingRoom, BotPosts, BotPostReceipt, BotPostRefused
 from app.business.bot_room_reads import BotRoomReads
 from app.business.bot_tools import (
     BotChoiceRefused, BotRoomName, BotToolAccess, BotToolActor, ConnectorAccess, ConnectorBotMembership,
@@ -100,6 +100,7 @@ class MemoryBotPosting:
         self.receipts = []
         self.known_messages = {}
         self.used_keys = set()
+        self.refusal = None
 
     def joined_rooms(self, bot):
         return (SALES,) if bot == BOT else ()
@@ -123,6 +124,8 @@ class MemoryBotPosting:
         self.effects.append(("contact", bot))
 
     async def post(self, delivery, *, reply):
+        if self.refusal is not None:
+            raise self.refusal
         self.receipts.append((delivery, reply))
         self.effects.append("deliver")
 
@@ -133,6 +136,26 @@ def posting():
     ports = MemoryBotPosting(effects)
     now = 90_000_000
     return BotPosts(MemoryWork(effects), ports, ports, ports, ports, lambda: now), ports, effects, now
+
+
+def test_free_context_refuses_an_unjoined_room_before_touching_contact(posting):
+    posts, ports, effects, _ = posting
+
+    assert posts.free_context(BOT, "Board", "", needs_room=True) == BotPostReceipt(
+        "You are not in a room called Board. Your rooms: #Sales (sales).", True,
+    )
+    assert ports.receipts == []
+    assert effects == ["commit"]
+
+
+@pytest.mark.asyncio
+async def test_reply_returns_the_runtime_refusal(posting):
+    posts, ports, _, _ = posting
+    ports.refusal = BotPostRefused("target must be a room (channel/…), a person (human:…) or a bot (openagents:…)")
+    target = BotAnswerTarget("openagents:dot", "core", "wake", 0)
+
+    assert await posts.reply(BOT, target, "A reply.", None) == BotPostReceipt(str(ports.refusal), True)
+    assert ports.receipts == []
 
 
 @pytest.mark.asyncio
@@ -167,6 +190,9 @@ async def test_free_post_refusal_for_unjoined_room_does_not_deliver(posting):
 @pytest.mark.asyncio
 async def test_free_context_touches_contact_before_an_empty_reply_is_refused(posting):
     posts, ports, effects, _ = posting
+    assert posts.list_rooms(BOT) == (SALES,)
+    assert effects == ["commit"]
+    effects.clear()
     ports.known_messages[BOT.workspace_id, "wake"] = wake = message("wake")
     ports.known_messages[BOT.workspace_id, "private"] = message("private", room="not-joined")
     refused = posts.free_context(BOT, "", "private", needs_room=True)

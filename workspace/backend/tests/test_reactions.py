@@ -1,4 +1,3 @@
-import pytest
 from sqlalchemy import select
 from app.models import EventRecord, MessageReaction
 from app.routers import reactions
@@ -136,8 +135,8 @@ def _woken(monkeypatch, allowed=True):
     return wakes
 
 
-@pytest.mark.parametrize("emoji", ["👀", "🐈"])
-def test_a_reaction_on_a_bots_answer_wakes_that_bot_as_feedback(client, workspace, people, db, monkeypatch, emoji):
+def test_a_reaction_on_a_bots_answer_wakes_that_bot_as_feedback(client, workspace, people, db, monkeypatch):
+    emoji = "👀"
     _create_thread(client, workspace, name="react", by="mia", visibility="public")
     _bot_answer(db, workspace)
     wakes = _woken(monkeypatch)

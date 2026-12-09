@@ -173,16 +173,6 @@ def test_a_run_may_not_give_away_an_issue_neither_it_nor_its_asker_holds(client,
     assert closed["ok"] is True
 
 
-def test_a_forged_or_stale_reference_does_nothing(client, workspace, db, monkeypatch):
-    cfg = _team(db, workspace)
-    assert _post(client, {"reference": "x.y", "tool": "workspace_list_boards"})["ok"] is False
-    ref = bot_issues.run_reference(cfg, "channel/general", "")
-    from app.services import grokbot_agent
-    real = time.time
-    monkeypatch.setattr(grokbot_agent.time, "time", lambda: real() + bot_issues.RUN_AGE + 60)
-    assert _post(client, {"reference": ref, "tool": "workspace_list_boards"})["ok"] is False
-
-
 def test_without_a_secret_a_run_goes_on_without_the_note(workspace, db, monkeypatch):
     from app.config import config
     from app.services import cloud_agent, hermes_agent

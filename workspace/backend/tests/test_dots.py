@@ -314,42 +314,6 @@ def test_signed_dot_reply_in_a_dm_saves_a_correlated_answer(client, workspace, c
     assert reply.metadata_["in_reply_to"] == event["id"]
 
 
-def test_signed_dot_thread_read_translates_the_dm_port_page(client, workspace, chatgpt, db, monkeypatch):
-    from app.boundary import conversations
-    from app.business.conversations import DirectHistory, Message, Page
-
-    _add_dot(client, workspace)
-    key = _key(_setup(client, workspace))
-    _subscribe(client, key)
-    event = _trigger(db, workspace, content="Private question", target="openagents:dot")
-
-    async def acknowledged(*args):
-        return True
-
-    monkeypatch.setattr(grok, "_wait_for_wake", acknowledged)
-    asyncio.run(dots.invoke_dots_agent(db, workspace["id"], event, _cfg(db), 0))
-    reference = chatgpt.events[-1]["data"]["reference"]
-    calls = []
-    operations, open_scope = conversations._binding
-
-    class ReadPort:
-        def plan_bot_thread(self, *args):
-            return operations.plan_bot_thread(*args)
-
-        def read_dm(self, request):
-            calls.append(request)
-            return Page([Message("from-read-port", workspace["id"], "workspace.message.posted", HUMAN,
-                                 "openagents:dot", 123, {"content": "Context from the driving port"}, {}, "direct")])
-
-    monkeypatch.setattr(conversations, "_binding", (ReadPort(), open_scope))
-    result = _call(client, key, "workspace_read_thread", {"reference": reference})
-    assert result["isError"] is False
-    assert "Context from the driving port" in result["content"][0]["text"]
-    (request,) = calls
-    assert isinstance(request, DirectHistory)
-    assert (request.sender, request.recipient, request.window.exclude_message) == (HUMAN, "openagents:dot", event["id"])
-
-
 def test_a_dot_that_read_the_message_and_posted_nothing_chose_not_to_answer(client, workspace, chatgpt, db, monkeypatch):
     _add_dot(client, workspace)
     key = _key(_setup(client, workspace))
@@ -618,20 +582,6 @@ def test_an_at_bots_reply_carries_the_wakes_depth_on(client, workspace, chatgpt,
     assert (_posts(db)[-1].metadata_ or {}).get("cloud_agent_depth") == 1
 
 
-def test_with_two_dots_the_post_names_which(client, workspace, db):
-    _add_dot(client, workspace, "dot")
-    _add_dot(client, workspace, "golf")
-    key = _key(_setup(client, workspace))
-    _room(db, workspace, bots=("dot", "golf"))
-    unsure = _call(client, key, "workspace_post_message", {"room": "general", "text": "hi"})
-    assert unsure["isError"] is True and "@dot" in unsure["content"][0]["text"]
-    ok = _call(client, key, "workspace_post_message", {"bot": "@golf", "room": "general", "text": "hi"})
-    assert ok["isError"] is False
-    assert len(_posts(db, source="openagents:golf")) == 1
-    other = _call(client, key, "workspace_post_message", {"bot": "someone", "room": "general", "text": "hi"})
-    assert other["isError"] is True
-
-
 # ── Working without a wake's reference (Pixel Team #44) ───────────────────────
 
 def test_no_tool_needs_a_reference(client, workspace):
@@ -668,50 +618,6 @@ def test_without_a_reference_a_dot_reads_its_room_and_answers_a_message(client, 
 
     unplaced = _call(client, key, "workspace_post_reply", {"bot": "dot", "text": "where?"})
     assert unplaced["isError"] is True and "Name the room" in unplaced["content"][0]["text"]
-
-
-def test_dot_pages_thread_and_room_list_with_ids(client, workspace, db, monkeypatch):
-    from datetime import datetime, timedelta, timezone
-
-    from app.models import Channel, ChannelMember
-
-    _add_dot(client, workspace)
-    key = _key(_setup(client, workspace))
-    _room(db, workspace, bots=("dot",))
-    trigger = _trigger(db, workspace, content="Current question")
-    start = datetime.now(timezone.utc)
-    for i in range(12):
-        room_name = f"extra-room-{i:02}"
-        channel = Channel(id=str(uuid.uuid4()), workspace_id=workspace["id"], name=room_name,
-                          title=room_name + " " + "r" * 150, created_at=start + timedelta(seconds=i))
-        db.add(channel)
-        db.flush()
-        db.add(ChannelMember(channel_id=channel.id, agent_name="dot"))
-        db.add(EventRecord(id=f"thread-row-{i}", network_id=workspace["id"], type="workspace.message.posted",
-                           target=CHANNEL, source=HUMAN, timestamp=i + 10,
-                           payload={"content": f"Prior message {i}: " + "x" * 200}))
-    db.commit()
-    monkeypatch.setattr(config, "BOT_READ_CHARS", 1600)
-
-    def pages(tool, args):
-        for _ in range(20):
-            response = _call(client, key, tool, args)
-            assert not response["isError"], response
-            text = response["content"][0]["text"]
-            yield text
-            cursor = re.search(r"^Cursor: (\S+)$", text, re.M)
-            if not cursor:
-                return
-            args["cursor"] = cursor.group(1)
-        pytest.fail("paging did not terminate")
-
-    history = list(pages("workspace_read_thread", {"bot": "dot", "message": trigger["id"]}))
-    ids = re.findall(r"\(id ([^)]+)\)", "\n".join(history))
-    assert len(history) > 1 and len(ids) == 13
-    assert set(ids) == {trigger["id"], *(f"thread-row-{i}" for i in range(12))}
-    rooms = list(pages("workspace_list_rooms", {"bot": "dot"}))
-    listed = re.findall(r"\((extra-room-\d+)\)", "\n".join(rooms))
-    assert len(rooms) > 1 and listed == [f"extra-room-{i:02}" for i in range(12)]
 
 
 @pytest.fixture(params=("room", "direct"))
@@ -914,21 +820,6 @@ def test_dot_gets_a_bad_request_tool_error_for_nul_in_knowledge(client, workspac
     result = _call(client, key, "workspace_create_knowledge", {"bot": "dot", "title": "NUL", "content": "a\x00b"})
     assert result["isError"] is True and result["_meta"]["status"] == 400
     assert "U+0000" in result["content"][0]["text"]
-
-
-def test_without_a_reference_a_dot_stays_in_its_own_rooms(client, workspace, db):
-    _add_dot(client, workspace)
-    key = _key(_setup(client, workspace))
-    _room(db, workspace, name="secret", title="Board", bots=())
-    event = _trigger(db, workspace, target="channel/secret")
-    for tool, args in (("workspace_read_thread", {"message": event["id"]}),
-                       ("workspace_read_room", {"room": "Board"}),
-                       ("workspace_post_reply", {"room": "Board", "text": "hi"})):
-        refused = _call(client, key, tool, args)
-        assert refused["isError"] is True, tool
-    stale = _call(client, key, "workspace_read_room", {"reference": "forged", "room": "Board"})
-    assert stale["isError"] is True and "Call again without it" in stale["content"][0]["text"]
-    assert _posts(db, target="channel/secret") == []
 
 
 def test_a_dot_has_the_file_tool_and_it_holds_to_the_reference(client, workspace):

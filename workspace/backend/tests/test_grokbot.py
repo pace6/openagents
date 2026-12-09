@@ -2,7 +2,6 @@
 
 import asyncio
 import uuid
-from time import time
 
 import httpx
 import pytest
@@ -288,31 +287,6 @@ def _trigger(db, ws, content="@grok what changed?", target=CHANNEL, source=HUMAN
     db.commit()
     return {"id": event.id, "source": source, "target": target, "timestamp": 1_000,
             "payload": event.payload, "metadata": {}}
-
-
-def test_reply_to_a_bare_dm_address_returns_the_target_error(client, workspace, db):
-    """End-to-end smoke for a signed reply and RoomMessageStore.append."""
-    _add_grok(client, workspace)
-    key = _setup(client, workspace)["connectionKey"]
-    cfg = db.scalar(select(CloudAgentConfig).where(
-        CloudAgentConfig.workspace_id == workspace["id"], CloudAgentConfig.agent_name == "grok",
-    ))
-    trigger = _trigger(db, workspace, target="openagents:grok", source="core")
-    reference = grok._sign("grokbot-wake", {
-        "a": cfg.id, "c": trigger["target"], "s": trigger["source"],
-        "e": trigger["id"], "ts": trigger["timestamp"], "d": 0, "t": int(time()),
-    })
-
-    result = _call(client, key, "workspace_post_reply", {"reference": reference, "text": "A reply."})
-
-    assert result == {"isError": True, "content": [{
-        "type": "text",
-        "text": "target must be a room (channel/…), a person (human:…) or a bot (openagents:…)",
-    }]}
-    assert db.scalar(select(EventRecord.id).where(
-        EventRecord.network_id == workspace["id"], EventRecord.type == "workspace.message.posted",
-        EventRecord.target == "core",
-    )) is None
 
 
 def test_a_mention_wakes_grok_which_reads_the_thread_and_answers_in_it(client, workspace, db, monkeypatch):
