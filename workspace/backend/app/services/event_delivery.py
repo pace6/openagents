@@ -1,18 +1,12 @@
-"""Snapshots, publication and notification shared by message entry paths."""
+"""Snapshots and publication shared by message entry paths."""
 
 import hashlib
 import json
-import logging
 
 from app import cache
 from app.business.conversations import Message
 from app.business.network_events import NetworkEvent
-from app.database import SessionLocal
-from app.models import Workspace
 from app.services.virtual_rooms import public_metadata
-
-
-logger = logging.getLogger(__name__)
 
 
 def publish_notices(workspace_id, notices):
@@ -152,20 +146,6 @@ def invalidate_poll_cache(workspace_id: str, event_type: str = ""):
             pass
 
 
-def notify_posted_people(workspace_id, snapshot):
-    # Bot-addressed notifications still run through the existing fanout path.
-    if not snapshot["source"].startswith("openagents:"):
-        try:
-            from app.services.people_notify import notify_people_for_event
-
-            with SessionLocal() as db:
-                workspace = db.get(Workspace, workspace_id)
-                if workspace is not None:
-                    notify_people_for_event(db, workspace, snapshot)
-        except Exception:
-            logger.exception("Could not write notifications for posted event")
-
-
 def publish_event_snapshot(workspace_id, snapshot, notices=(), *, invalidate=True):
     if invalidate:
         try:
@@ -176,17 +156,3 @@ def publish_event_snapshot(workspace_id, snapshot, notices=(), *, invalidate=Tru
         publish_message_feed(workspace_id, snapshot, notices)
     except Exception:
         pass
-
-
-def notify_hosted_reply(workspace_id, snapshot):
-    try:
-        from app.services.push import fanout_for_event
-
-        fanout_for_event(workspace_id, snapshot)
-    except Exception:
-        logger.exception("cloud_agent: push fan-out failed for %s", snapshot["source"])
-
-
-def deliver_posted_snapshot(workspace_id, snapshot, notices):
-    notify_posted_people(workspace_id, snapshot)
-    publish_event_snapshot(workspace_id, snapshot, notices)

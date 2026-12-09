@@ -99,7 +99,7 @@ def delivery(monkeypatch):
 
     monkeypatch.setattr(cloud_agent, "invoke_cloud_agents", record_invocation)
     monkeypatch.setattr(cloud_agent, "_invoke_target", record_target)
-    monkeypatch.setattr(push, "fanout_for_event", lambda workspace_id, snapshot: effects.pushes.append(snapshot))
+    monkeypatch.setattr(push, "deliver_room_push", lambda workspace_id, room_push: effects.pushes.append(room_push))
     monkeypatch.setattr(notify, "_dispatch", effects.notifications.append)
     monkeypatch.setattr(agent_stream.cache, "publish_event",
                         lambda channel, value: effects.events.append((channel, json.loads(value))))

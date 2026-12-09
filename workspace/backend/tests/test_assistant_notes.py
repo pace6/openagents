@@ -55,7 +55,7 @@ def scene(monkeypatch, db, workspace):
     wake = AsyncMock()
     monkeypatch.setattr(cloud_agent, "invoke_cloud_agents", wake)
     push = Mock()
-    monkeypatch.setattr("app.services.push.fanout_for_event", push)
+    monkeypatch.setattr("app.boundary.post_audience.tell_about_posted", push)
     emitted = []
     monkeypatch.setattr("app.cache.publish_event", lambda topic, data: emitted.append((topic, json.loads(data))))
     owner = User(email="owner@demo.test")
@@ -165,7 +165,7 @@ def test_note_does_not_run_room_side_effects_or_leak(scene, client, db):
     mention = Mock()
     monkey = pytest.MonkeyPatch()
     monkey.setattr("app.services.link_previews.first_link", preview)
-    monkey.setattr("app.services.people_notify.notify_people_for_event", mention)
+    monkey.setattr("app.read_composition.PostAudienceRunner.tell", mention)
     try:
         assert _note(client, scene, "golf", "@other@demo.test https://example.test/").status_code == 200
     finally:
@@ -396,7 +396,7 @@ def test_virtual_state_is_read_from_redis_in_a_fresh_session(scene, client, monk
     from functools import partial
 
     from app.business.agent_lifecycle import apply_presence_detail
-    from app.services.people_notify import dm_session_id
+    from app.business.direct_messages import dm_session_id
     from tests.conftest import TestingSessionLocal
 
     assert _note(client, scene).status_code == 200

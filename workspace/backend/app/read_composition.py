@@ -4,6 +4,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable
+from datetime import datetime, timezone
 from contextlib import contextmanager
 from functools import partial
 from inspect import iscoroutinefunction
@@ -32,6 +33,7 @@ from app.boundary.conversations import (
     post_hosted_direct_reply, post_hosted_room_reply, route_room_completion, stage_produced_message,
 )
 from app.boundary import network_events
+from app.boundary.post_audience import bind_post_audience
 from app.business.agent_lifecycle import AgentLifecycle
 from app.business.agent_consent import AgentConsent
 from app.business.agent_sharing import AgentSharing
@@ -56,6 +58,7 @@ from app.business.issues import IssueOperations
 from app.business.issue_discussion import IssueDiscussions
 from app.business.network_events import RoomAgentWork, WorkspaceEvents
 from app.business.notifications import NotificationStager
+from app.business.post_audience import PostAudience, PostAudiencePort
 from app.business.public_shares import PublicShareDecisionStaging, PublicShareOperations, StagePublicLinks
 from app.business.owned_changes import BrowserChanges, EntryChanges, FileChanges
 from app.business.room_completion import RoomCompletion, RoomCompletionPort
@@ -113,6 +116,7 @@ from app.infrastructure.postgres.notifications import (
     PostgresNotificationDelivery, PostgresNotifications, notification_operations,
 )
 from app.infrastructure.postgres.owned_changes import PostgresBrowserTabs, PostgresEntries, PostgresFiles
+from app.infrastructure.postgres.post_audience import PostgresDmNotices, PostgresPostAudienceFacts
 from app.infrastructure.postgres.room_completion import PostgresRoomCompletion
 from app.business.room_recipient_selection import RoomRecipientSelection
 from app.infrastructure.room_recipient_model import RoomRecipientProvider
@@ -140,7 +144,8 @@ from app.infrastructure.postgres.request_rights import (
 )
 from app.infrastructure.postgres.held_work import PostgresHeldReleaseFacts, PostgresHeldTasks, PostgresSharingMessages
 from app.services import room_completion
-from app.services.event_delivery import notify_hosted_reply, notify_posted_people, publish_event_snapshot
+from app.services.event_delivery import publish_event_snapshot
+from app.services.push import RoomPushDevices
 from app.services.message_staging import bind_message_writes
 from app.boundary.owned_change_recording import bind_owned_change_recording
 
@@ -224,6 +229,24 @@ class RoomFollowUpRunner:
             await self.run(self.tasks.classify_post, message.network_id, message)
         except Exception:
             logger.exception("Kanban task progress hook failed for %s", message.id)
+
+
+class PostAudienceRunner:
+    """Tell people about a committed message in its own session, after the post's commit."""
+
+    def __init__(self, audience: PostAudiencePort):
+        self.audience = audience
+
+    def tell(self, message: Message, *, person_notices: bool = True) -> None:
+        effects = []
+        try:
+            with SessionLocal() as db, open_read_scope(db, message.network_id, schedule=effects.append):
+                self.audience.tell(message, person_notices=person_notices)
+            for effect in effects:
+                effect()
+        except Exception:
+            # The message is committed; a lost notice must not fail the post's other effects.
+            logger.exception("Could not tell people about message %s", message.id)
 
 
 class WatchFollowUpRunner:
@@ -325,8 +348,13 @@ def bind_read_ports():
     approvals, notifications = PostgresApprovals(), PostgresNotifications()
     notification_staging = NotificationStager(notifications, PostgresNotificationDelivery())
     context = PostgresDirectMessageContext(approvals, notification_staging)
-    http = DirectPostEffects(notify_posted_people, publish_event_snapshot)
-    hosted = DirectPostEffects(notify_hosted_reply, partial(publish_event_snapshot, invalidate=False))
+    audience = PostAudienceRunner(PostAudience(
+        work, PostgresPostAudienceFacts(), notification_staging, PostgresDmNotices(), RoomPushDevices(),
+        lambda: datetime.now(timezone.utc),
+    ))
+    bind_post_audience(audience)
+    http = DirectPostEffects(audience, publish_event_snapshot)
+    hosted = DirectPostEffects(audience, partial(publish_event_snapshot, invalidate=False))
     direct = DirectMessages(work, messages, context, context, context)
     bind_direct_messages(
         direct,
@@ -362,7 +390,7 @@ def bind_read_ports():
 
     bind_routing_adapter(deferred_model_scope)
     recipient_selection = RoomRecipientSelection(PostgresRoomRecipientFacts(current_room_scope), recipient_model)
-    room = PostgresRoomPosting(follow_ups, approvals, notification_staging, messages)
+    room = PostgresRoomPosting(follow_ups, approvals, notification_staging, messages, audience)
     posts = RoomMessages(work, messages, RoomPostRules(room, recipient_selection), room, room)
     workspace_access = PostgresWorkspaceAccess()
     approval_access = PostgresApprovalAccess()

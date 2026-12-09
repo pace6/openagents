@@ -1,0 +1,471 @@
+"""Decide who is told about a posted message, then write the notices and send the room push.
+
+A posted message can tell people in three ways:
+
+* an inbox notice to one person (a direct message, or a mention in a room),
+  whose push goes to that person's devices;
+* an "issue_completed" notice to the person who asked an issue's agent for the work;
+* a room push to the people who joined the room.
+
+Who is told is decided here. Reading the facts, writing the notices and
+sending to devices are the driven ports' work.
+"""
+
+import re
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from functools import partial
+from typing import Protocol
+
+from app.business.conversations import Message, UnitOfWork
+from app.business.direct_messages import (
+    COMPLETED_STATUS_KINDS, FAILED_STATUS_KINDS, dm_session_id, structured_status_kind,
+)
+from app.business.message_identity import human_sender_email
+from app.business.notifications import NotificationDraft, NotificationStaging
+from app.business.room_routing import has_all_mention
+
+MESSAGE_POSTED = "workspace.message.posted"
+SNIPPET_MAX = 240
+DM_BURST_WINDOW = timedelta(minutes=10)
+
+_EMAIL_MENTION = re.compile(r"@([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})")
+_HANDLE_MENTION = re.compile(r"@([\w][\w\-_]{0,63})")
+
+# Session-control phrases that end an agent's turn (the Swift client's isTerminalStatus).
+_TERMINAL_STATUS_PATTERNS = ("stopped", "stopping failed", "session restarted", "restart failed")
+# Intermediate process output: tool calls, legacy step markers, runtime placeholders.
+_INTERMEDIATE_STEP = re.compile(
+    r"^(?:[A-Za-z_][\w\-]*\s*›|\*\*(?:Using tool|Running|Editing|Thinking):\*\*"
+    r"|thinking\.{3}?$|Compacting conversation|processing queued message"
+    r"|message queued)",
+    re.IGNORECASE,
+)
+
+
+# ---------------------------------------------------------------------------
+# What the decision returns
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class DmRefresh:
+    """Another direct message while the sender's earlier notice is unread: refresh it, push nothing."""
+    notice_id: str
+    title: str
+    message: str
+    channel_name: str
+
+
+@dataclass(frozen=True)
+class PushSender:
+    """Who a push names: kind "bot" with the agent name, or "person" with the email."""
+    kind: str
+    id: str
+
+
+@dataclass(frozen=True)
+class RoomPush:
+    message: Message
+    reason: str
+    recipients: frozenset[str]
+    sender_email: str | None
+    sender: PushSender | None
+
+
+Notice = NotificationDraft | DmRefresh
+
+
+@dataclass(frozen=True)
+class Audience:
+    notices: tuple[Notice, ...] = ()
+    room_push: RoomPush | None = None
+
+
+# ---------------------------------------------------------------------------
+# Driven ports
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class AudienceRoom:
+    title: str | None
+
+
+@dataclass(frozen=True)
+class UnreadDm:
+    id: str
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class LinkedIssue:
+    id: str
+    title: str
+    number: int | None
+
+
+@dataclass(frozen=True)
+class IssueRoom:
+    name: str
+    issues: tuple[LinkedIssue, ...]
+
+
+class PostAudienceFacts(Protocol):
+    def person_keys(self) -> Mapping[str, str]:
+        """What a person can be @-named by (email local part, display-name slug, first name) → email."""
+
+    def agent_names(self) -> frozenset[str]: ...
+
+    def display_name(self, email: str) -> str | None: ...
+
+    def is_member(self, email: str) -> bool: ...
+
+    def can_view(self, email: str, room: str) -> bool: ...
+
+    def room(self, name: str) -> AudienceRoom | None: ...
+
+    def joined_people(self, room: str) -> tuple[str, ...]: ...
+
+    def unread_dm(self, recipient: str, sender: str) -> UnreadDm | None:
+        """The latest unread, active "dm" notice from this sender address to the recipient."""
+
+    def persisted_post(self, message_id: str) -> Message | None:
+        """The saved message, locked until commit so a second delivery of it waits."""
+
+    def issue_room(self, room: str) -> IssueRoom | None:
+        """The room, unless deleted, with the issues it works on."""
+
+    def can_view_issue_room(self, email: str, room: IssueRoom) -> bool: ...
+
+    def workspace_ref(self) -> str:
+        """The workspace's slug, or its id when it has none: the first part of an issue link."""
+
+    def completion_sent(self, ref: str, requester: str) -> bool: ...
+
+
+class DmNotices(Protocol):
+    def refresh_dm(self, refresh: DmRefresh, when: datetime) -> None: ...
+
+
+class RoomPushDelivery(Protocol):
+    def push(self, workspace: str, push: RoomPush) -> None:
+        """Send to the recipients' devices, after their own device preferences."""
+
+
+class PostAudiencePort(Protocol):
+    def tell(self, message: Message, *, person_notices: bool = True) -> None: ...
+
+
+# ---------------------------------------------------------------------------
+# Rules on text and addresses
+# ---------------------------------------------------------------------------
+
+def snippet(content) -> str:
+    text = str(content or "").strip()
+    if len(text) > SNIPPET_MAX:
+        text = text[: SNIPPET_MAX - 1] + "…"
+    return text or "(no content)"
+
+
+def readable_mentions(content, display_name: Callable[[str], str | None]) -> str:
+    """`@sam@acme.test` → `@Sam Okafor`, the way the web app renders it."""
+
+    def name(match):
+        email = match.group(1).lower()
+        return "@" + (display_name(email) or email)
+
+    return _EMAIL_MENTION.sub(name, str(content or ""))
+
+
+def handles(content: str) -> set[str]:
+    return {m.group(1).lower() for m in _HANDLE_MENTION.finditer(content or "")}
+
+
+def _norm(email) -> str | None:
+    value = email.strip().lower() if isinstance(email, str) else ""
+    return value or None
+
+
+def mentioned_emails(payload: dict, person_keys: Callable[[], Mapping[str, str]]) -> set[str]:
+    """People a message names: the composer's list, `@email` and `@key` (not yet filtered by access)."""
+    out: set[str] = set()
+    raw = payload.get("mentioned_humans")
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            email = _norm(item)
+            if email and "@" in email:
+                out.add(email)
+    content = str(payload.get("content") or "")
+    if content:
+        out.update(m.group(1).lower() for m in _EMAIL_MENTION.finditer(content))
+        if "@" in content:
+            keys = person_keys()
+            out.update(keys[key] for key in handles(content) if key not in ("all", "bots") and key in keys)
+    return out
+
+
+def is_intermediate_step(content: str) -> bool:
+    return bool(_INTERMEDIATE_STEP.match(content.lstrip()))
+
+
+def _person_email(address: str) -> str | None:
+    """`human:<email>` → email; anything else (agents, `human:user`) → None."""
+    if not isinstance(address, str) or not address.startswith("human:"):
+        return None
+    rest = _norm(address[len("human:"):])
+    return rest if rest and "@" in rest else None
+
+
+def _notice_sender_email(message: Message) -> str | None:
+    """The person a notice is from: the address's email, else the email the client sent."""
+    email = _person_email(message.source)
+    if email:
+        return email
+    if message.source.startswith("human:"):
+        return human_sender_email(message.payload, message.metadata)
+    return None
+
+
+def _push_sender_email(message: Message) -> str | None:
+    """The signed-in sender of a person's post, whose own devices a room push skips."""
+    if not message.source.startswith("human:"):
+        return None
+    return human_sender_email(message.payload, message.metadata)
+
+
+def push_sender(source: str, sender_email: str | None) -> PushSender | None:
+    """A push names its sender: an agent by name, a person by email; the system names no one."""
+    kind, _, ident = str(source or "").partition(":")
+    if kind == "openagents" and ident:
+        return PushSender("bot", ident)
+    email = str(sender_email or (ident if kind == "human" else "")).strip().lower()
+    return PushSender("person", email) if "@" in email else None
+
+
+def _sender_name(message: Message, sender_email: str | None, facts: PostAudienceFacts) -> str:
+    name = (message.payload or {}).get("sender_name")
+    if isinstance(name, str) and name.strip():
+        return name.strip()
+    if sender_email:
+        return facts.display_name(sender_email) or sender_email
+    source = message.source or ""
+    return source.split(":", 1)[1] if ":" in source else (source or "Someone")
+
+
+def _is_chat(message: Message) -> bool:
+    return (message.payload or {}).get("message_type") in (None, "", "chat")
+
+
+# ---------------------------------------------------------------------------
+# The decision
+# ---------------------------------------------------------------------------
+
+def notices_replace_the_room_push(message: Message) -> bool:
+    """An agent's chat that told someone is not pushed to the room as well.
+
+    A person's post keeps its room push even when it told someone; only an
+    @-handle that names a person stops it (`room_push_reason`).
+    """
+    return message.source.startswith("openagents:") and _is_chat(message)
+
+
+def decide(message: Message, facts: PostAudienceFacts, now: datetime, *, person_notices: bool = True) -> Audience:
+    """Who is told about `message`, and how.
+
+    `person_notices` False: the entry runs for a person's post whose own post
+    effects did not run (a copy or a request staged by another operation);
+    that post tells only the room, never named people.
+    """
+    if message.type != MESSAGE_POSTED:
+        return Audience()
+    agent = message.source.startswith("openagents:")
+    notices: tuple[Notice, ...] = ()
+    told: frozenset[str] = frozenset()
+    if (agent and notices_replace_the_room_push(message)) or (not agent and person_notices):
+        notices, told = _tell_people(message, facts, now)
+    addressed = told if notices_replace_the_room_push(message) else frozenset()
+
+    handled, completions = _issue_completion(message, facts, addressed)
+    if handled:
+        return Audience(notices + completions)
+    if addressed:
+        return Audience(notices)
+    return Audience(notices, _room_push(message, facts))
+
+
+def _tell_people(message: Message, facts: PostAudienceFacts, now: datetime) -> tuple[tuple[Notice, ...], frozenset[str]]:
+    if not _is_chat(message):
+        return (), frozenset()
+    target = message.target or ""
+    if message.visibility == "direct" and target.startswith("human:"):
+        return _tell_dm_recipient(message, facts, now)
+    if target.startswith("channel/"):
+        return _tell_named_people(message, facts)
+    return (), frozenset()
+
+
+def _tell_dm_recipient(message: Message, facts: PostAudienceFacts, now: datetime):
+    source, target = message.source, message.target
+    recipient = _person_email(target)
+    if not recipient:
+        return (), frozenset()
+    sender_email = _notice_sender_email(message)
+    if sender_email == recipient or source == target or not facts.is_member(recipient):
+        return (), frozenset()
+    title = f"{_sender_name(message, sender_email, facts)} ส่งข้อความถึงคุณ"
+    text = snippet(readable_mentions((message.payload or {}).get("content"), facts.display_name))
+    session = dm_session_id(source, target)
+    latest = facts.unread_dm(recipient, source)
+    if latest is not None and now - latest.created_at <= DM_BURST_WINDOW:
+        return (DmRefresh(latest.id, title, text, session),), frozenset({recipient})
+    draft = NotificationDraft(source=source, title=title, message=text, channel_name=session, reason="mention",
+                              push=True, recipient_email=recipient, kind="dm")
+    return (draft,), frozenset({recipient})
+
+
+def _tell_named_people(message: Message, facts: PostAudienceFacts):
+    payload = message.payload or {}
+    content = str(payload.get("content") or "")
+    recipients = mentioned_emails(payload, facts.person_keys)
+    sender_email = _notice_sender_email(message)
+    room_name = message.target[len("channel/"):]
+    room = facts.room(room_name)
+    if room is not None and has_all_mention(content):
+        recipients.update(_norm(email) for email in facts.joined_people(room_name))
+        recipients.discard(None)
+    if sender_email:
+        recipients.discard(sender_email)
+    if not recipients:
+        return (), frozenset()
+    room_title = (room.title if room is not None and room.title else None) or room_name
+    title = f"{_sender_name(message, sender_email, facts)} พูดถึงคุณใน {room_title}"
+    text = snippet(readable_mentions(payload.get("content"), facts.display_name))
+    drafts = tuple(
+        NotificationDraft(source=message.source, title=title, message=text, channel_name=room_name,
+                          reason="mention", push=True, recipient_email=email, kind="mention")
+        for email in sorted(recipients)
+        if facts.is_member(email) and facts.can_view(email, room_name)
+    )
+    return drafts, frozenset(draft.recipient_email for draft in drafts)
+
+
+def _issue_completion(message: Message, facts: PostAudienceFacts,
+                      addressed: frozenset[str]) -> tuple[bool, tuple[Notice, ...]]:
+    """An agent's answer in an issue's room tells the person who asked for the work.
+
+    Returns whether the answer completes issue work (then no room push follows,
+    even with no one left to tell) and the notices. The saved message decides,
+    so a caller's copy cannot name another requester.
+    """
+    if message.type != MESSAGE_POSTED or not message.source.startswith("openagents:"):
+        return False, ()
+    record = facts.persisted_post(message.id)
+    if record is None or record.type != MESSAGE_POSTED or not record.source.startswith("openagents:"):
+        return False, ()
+    payload = record.payload or {}
+    content = str(payload.get("content") or "").strip()
+    kind = structured_status_kind(payload, record.metadata)
+    if (payload.get("message_type", "chat") != "chat" or not content or is_intermediate_step(content)
+            or (kind and kind not in COMPLETED_STATUS_KINDS)):
+        return False, ()
+    if not record.target.startswith("channel/"):
+        return False, ()
+    room = facts.issue_room(record.target[len("channel/"):])
+    if room is None or not room.issues:
+        return False, ()
+    requester = str((record.metadata or {}).get("requester_email") or "").strip().lower()
+    if not requester or not facts.can_view_issue_room(requester, room):
+        return True, ()
+    name = record.source.split(":", 1)[1]
+    notices = []
+    for issue in room.issues:
+        ref = f"{record.id}:{issue.id}"
+        if facts.completion_sent(ref, requester):
+            continue
+        notices.append(NotificationDraft(
+            source=record.source, title=f"{name} finished work on your issue",
+            message=f"{issue.title}\n{content[:240]}", channel_name=room.name,
+            link_url=f"/{facts.workspace_ref()}/issues/{issue.number or issue.id}",
+            recipient_email=requester, kind="issue_completed", action_ref=ref,
+            # The person's mention notice already pushed; one push, not two.
+            push=requester not in addressed,
+        ))
+    return True, tuple(notices)
+
+
+def room_push_reason(message: Message, facts: PostAudienceFacts) -> tuple[bool, str, str | None]:
+    """Whether the room is pushed, its reason, and the person an @-handle names (who stops it)."""
+    payload = message.payload or {}
+    message_type = str(payload.get("message_type") or "chat")
+    content = str(payload.get("content")) if payload.get("content") else ""
+    if message_type == "thinking" or is_intermediate_step(content):
+        return False, "", None
+
+    mentions = handles(content)
+    if mentions:
+        if mentions & {name.lower() for name in facts.agent_names()}:
+            return True, "mention", None
+        keys = facts.person_keys()
+        for mention in mentions:
+            if mention in keys:
+                return True, "mention", keys[mention]
+
+    status = structured_status_kind(message.payload, message.metadata)
+    if status in COMPLETED_STATUS_KINDS:
+        return True, "task_completed", None
+    if status in FAILED_STATUS_KINDS or message_type == "error":
+        return True, "error", None
+    if message_type == "chat":
+        # An agent's visible reply counts as a completion for default phone preferences.
+        return True, ("task_completed" if message.source.startswith("openagents:") else "chat"), None
+    if message_type == "status" and any(p in content.lower() for p in _TERMINAL_STATUS_PATTERNS):
+        return True, "status", None
+    return False, "", None
+
+
+def _room_push(message: Message, facts: PostAudienceFacts) -> RoomPush | None:
+    should, reason, named_person = room_push_reason(message, facts)
+    if not should or named_person:
+        # A person named by @-handle is told by their own notice.
+        return None
+    target = message.target or ""
+    room = target[len("channel/"):] if target.startswith("channel/") else ""
+    sender_email = _push_sender_email(message)
+    recipients = frozenset(email for email in (facts.joined_people(room) if room else ()) if email) - {sender_email}
+    if not recipients:
+        return None
+    return RoomPush(message, reason, recipients, sender_email, push_sender(message.source, sender_email))
+
+
+# ---------------------------------------------------------------------------
+# The operation
+# ---------------------------------------------------------------------------
+
+class PostAudience:
+    def __init__(self, work: UnitOfWork, facts: PostAudienceFacts, staging: NotificationStaging,
+                 dm_notices: DmNotices, devices: RoomPushDelivery, clock: Callable[[], datetime]):
+        self.work = work
+        self.facts = facts
+        self.staging = staging
+        self.dm_notices = dm_notices
+        self.devices = devices
+        self.clock = clock
+
+    def tell(self, message: Message, *, person_notices: bool = True) -> None:
+        now = self.clock()
+        self.work.open()
+        try:
+            audience = decide(message, self.facts, now, person_notices=person_notices)
+            for notice in audience.notices:
+                if isinstance(notice, DmRefresh):
+                    self.dm_notices.refresh_dm(notice, now)
+                else:
+                    self.staging.notify(message.network_id, notice, after_commit=self.work.after_commit)
+            if audience.notices:
+                self.work.write()
+            if audience.room_push is not None:
+                self.work.after_commit(partial(self.devices.push, message.network_id, audience.room_push))
+            self.work.commit()
+        except Exception:
+            self.work.rollback()
+            raise

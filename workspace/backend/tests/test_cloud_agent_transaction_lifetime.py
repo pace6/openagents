@@ -89,7 +89,7 @@ def test_event_request_session_released_before_cloud_background_task(client, wor
     monkeypatch.setitem(app.dependency_overrides, get_db, request_db)
     monkeypatch.setattr(cloud_agent, "invoke_cloud_agents", cloud_background)
     for path in (
-        "app.services.push.fanout_for_event", "app.services.workflow.advance_workflow",
+        "app.services.push.deliver_room_push", "app.services.workflow.advance_workflow",
         "app.services.integrations.relay_for_event", "app.read_composition.WatchFollowUpRunner.wake_watchers",
     ):
         monkeypatch.setattr(path, lambda *args, **kwargs: None)
@@ -154,7 +154,7 @@ def test_cloud_worker_finishes_without_waiting_for_watch_hook(workspace, monkeyp
     monkeypatch.setattr(cloud_agent, "_invoke_cloud_agents", invocation)
     monkeypatch.setattr("app.read_composition.WatchFollowUpRunner.wake_watchers", watch_hook)
     for path in (
-        "app.services.push.fanout_for_event", "app.services.workflow.advance_workflow",
+        "app.services.push.deliver_room_push", "app.services.workflow.advance_workflow",
         "app.services.integrations.relay_for_event",
     ):
         monkeypatch.setattr(path, lambda *args, **kwargs: None)

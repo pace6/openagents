@@ -583,7 +583,7 @@ def quiet_background(monkeypatch):
     def noop(*args, **kwargs):
         return None
 
-    monkeypatch.setattr(push, "fanout_for_event", noop)
+    monkeypatch.setattr(push, "deliver_room_push", noop)
     monkeypatch.setattr(cloud_agent, "invoke_cloud_agents", noop)
     monkeypatch.setattr(workflow, "advance_workflow", noop)
     monkeypatch.setattr(integrations, "relay_for_event", noop)
@@ -904,7 +904,7 @@ class TestBuiltinPresence:
         ch = _make_thread(client, data, "No Yumi here", ["agent-alpha"], master="agent-alpha")
         effects = []
         monkeypatch.setattr(cache, "publish_event", lambda *args: effects.append("publish"))
-        monkeypatch.setattr(push, "fanout_for_event", lambda *args: effects.append("push"))
+        monkeypatch.setattr(push, "deliver_room_push", lambda *args: effects.append("push"))
 
         async def wake(*args):
             effects.append("wake")

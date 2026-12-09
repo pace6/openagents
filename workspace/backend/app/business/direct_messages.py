@@ -164,8 +164,7 @@ class DirectMessages:
         if supported_ingress:
             if not hosted_sender and (message.metadata or {}).get("session_error") == "session_revoked":
                 raise DirectMessageRejected(SESSION_REVOKED)
-            if hosted_sender or not posted.message.source.startswith("openagents:"):
-                self.work.after_commit(self.notifications.notification_effect(posted.message))
+            self.work.after_commit(self.notifications.notification_effect(posted.message))
             self.work.after_commit(self.delivery.delivery_effect(posted))
         return posted
 

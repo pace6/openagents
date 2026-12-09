@@ -5,13 +5,11 @@ to the two sides, and people are notified (inbox + push to *their* devices)
 when someone DMs or @mentions them.
 """
 
-import asyncio
 import uuid
 
 import app.access as access
 import pytest
-from app.models import Channel, ChannelHumanMember, DeviceToken, EventRecord, NotificationRecord, User, WorkspaceMembership
-from app.services.push import fanout_for_event
+from app.models import DeviceToken, EventRecord, NotificationRecord, User, WorkspaceMembership
 from sqlalchemy import select
 
 ADAM, MIA, VIC = "adam@acme.test", "mia@acme.test", "vic@acme.test"
@@ -22,9 +20,7 @@ def quiet_side_effects(monkeypatch):
     import app.routers.events as events_mod
     import app.services.cloud_agent as cloud_mod
     import app.services.integrations as integ_mod
-    import app.services.push as push_mod
     from app.read_composition import WatchFollowUpRunner
-    monkeypatch.setattr(push_mod, "fanout_for_event", lambda *a, **k: None)
     noop = lambda *a, **k: None  # noqa: E731
     for mod, name in ((events_mod, "invoke_cloud_agents"), (cloud_mod, "invoke_cloud_agents"),
                       (integ_mod, "relay_for_event"), (WatchFollowUpRunner, "wake_watchers")):
@@ -39,27 +35,6 @@ def pushes(monkeypatch):
     captured = []
     monkeypatch.setattr(notify_mod, "_dispatch", lambda snap: captured.append(snap))
     return captured
-
-
-@pytest.fixture
-def device_pushes(db, workspace, people, monkeypatch):
-    from app.services import notify, push, workflow
-
-    for email in (ADAM, MIA, VIC):
-        db.add(DeviceToken(workspace_id=workspace["id"], user_email=email,
-                           fcm_token=email, device_type="android"))
-    db.commit()
-    sent = []
-
-    def capture(tokens, alert, data):
-        sent.extend((token, data["reason"]) for token in tokens)
-        return [], []
-
-    monkeypatch.setattr(push, "send_push", capture)
-    monkeypatch.setattr(push, "fanout_for_event", fanout_for_event)
-    monkeypatch.setattr(notify, "_dispatch", push.fanout_for_notification)
-    monkeypatch.setattr(workflow, "advance_workflow", lambda *_: None)
-    return sent
 
 
 @pytest.fixture
@@ -137,64 +112,6 @@ def _notifs(db, **where):
     for k, v in where.items():
         q = q.where(getattr(NotificationRecord, k) == v)
     return db.execute(q).scalars().all()
-
-
-@pytest.mark.parametrize(("sender", "content", "expected"), [
-    ("bot", "@adam please review", [(ADAM, "mention")]),
-    ("bot", "@agent-alpha @adam@acme.test please review", [(ADAM, "mention")]),
-    ("connector", "@adam please review", [(ADAM, "mention")]),
-    ("bot", "The report is ready.", [(ADAM, "task_completed"), (MIA, "task_completed")]),
-    ("mia", "@adam please review", [(ADAM, "mention")]),
-])
-def test_room_message_pushes_once_per_recipient(
-    client, workspace, db, device_pushes, sender, content, expected
-):
-    from app.services.cloud_agent import _post_response
-
-    _thread(client, workspace, name="push-room", by="mia")
-    channel_id = db.scalar(select(Channel.id).where(
-        Channel.workspace_id == workspace["id"], Channel.name == "push-room",
-    ))
-    db.add(ChannelHumanMember(channel_id=channel_id, user_email=ADAM))
-    db.commit()
-
-    if sender == "bot":
-        asyncio.run(_post_response(
-            db, workspace["id"], "channel/push-room", "agent-alpha", content, 0,
-            explicit_targets=[],
-        ))
-    elif sender == "connector":
-        response = client.post("/v1/events", json={
-            "type": "workspace.message.posted",
-            "source": "openagents:agent-alpha",
-            "target": "channel/push-room",
-            "network": workspace["id"],
-            "payload": {"content": content, "message_type": "chat"},
-            "metadata": {"target_agents": ["__no_response__"]},
-        }, headers=_tok(workspace))
-        assert response.status_code == 200, response.text
-    else:
-        _say(client, workspace, channel="push-room", by=sender, content=content)
-
-    assert sorted(device_pushes) == expected
-    assert [(row.recipient_email, row.channel_name) for row in _notifs(db, kind="mention")] == [
-        (email, "push-room") for email, reason in expected if reason == "mention"
-    ]
-
-
-def test_bot_dm_pushes_once_and_collapses_the_burst(workspace, db, device_pushes):
-    from app.services.cloud_agent import _post_response
-
-    for content in ("first answer", "second answer"):
-        asyncio.run(_post_response(
-            db, workspace["id"], "openagents:agent-alpha", "agent-alpha", content, 0,
-            trigger_source=f"human:{ADAM}",
-        ))
-
-    assert device_pushes == [(ADAM, "mention")]
-    assert [(row.recipient_email, row.channel_name, row.message) for row in _notifs(db, kind="dm")] == [
-        (ADAM, f"dm:human:{ADAM},openagents:agent-alpha", "second answer")
-    ]
 
 
 def _conv(client, ws, viewer, a, b):
@@ -314,21 +231,6 @@ class TestDirectMessages:
 # ---------------------------------------------------------------------------
 
 class TestMentions:
-    def test_mention_one_person(self, client, workspace, people, db, pushes):
-        _thread(client, workspace, name="t1", by="mia")
-        _say(client, workspace, channel="t1", by="mia", content="@adam can you look?")
-        rows = _notifs(db, kind="mention")
-        assert [(r.recipient_email, r.channel_name) for r in rows] == [(ADAM, "t1")]
-        assert rows[0].title == "Mia พูดถึงคุณใน Title t1"
-        assert [p["recipient_email"] for p in pushes] == [ADAM]
-
-    def test_mention_two_people_one_notification_each(self, client, workspace, people, db, pushes):
-        _thread(client, workspace, name="t2", by="mia")
-        _say(client, workspace, channel="t2", by="mia", content=f"@adam and @{VIC} please review",
-             mentioned=[ADAM])
-        rows = _notifs(db, kind="mention")
-        assert sorted(r.recipient_email for r in rows) == [ADAM, VIC]
-
     def test_no_notification_when_recipient_cannot_see_private_thread(self, client, workspace, people, db, pushes):
         _thread(client, workspace, name="t3", by="mia", visibility="private")
         _say(client, workspace, channel="t3", by="mia", content="@adam secret stuff", mentioned=[ADAM])
@@ -377,20 +279,6 @@ class TestPushScoping:
         sent = self._run(monkeypatch, self._snap(workspace, recipient_email="", sender_email=MIA))
         assert sent == [["tok-0", "tok-2", "tok-3"]]
 
-    def test_event_path_skips_human_only_mentions(self, client, workspace, people, db, monkeypatch):
-        import app.services.push as push_mod
-        from tests.conftest import TestingSessionLocal
-        self._devices(db, workspace)
-        sent = []
-        monkeypatch.setattr(push_mod, "SessionLocal", TestingSessionLocal)
-        monkeypatch.setattr(push_mod, "send_push",
-                            lambda tokens, alert, data: (sent.append(tokens), ([], []))[1])
-        push_mod._fanout_impl(workspace["id"], {
-            "type": "workspace.message.posted", "source": f"human:{MIA}", "target": "channel/x",
-            "payload": {"content": "@adam look", "message_type": "chat", "sender_email": MIA},
-        })
-        assert sent == []
-
 
 class TestAgentDmPrivacy:
     """Identified agents read only their own DMs and their owner's."""
@@ -425,13 +313,6 @@ class TestAgentDmPrivacy:
         assert self._agent_conv(client, workspace, "agent-alpha", v, "openagents:agent-alpha") == ["for the agent"]
 
 
-def test_mention_snippet_uses_display_names(client, workspace, people, db, pushes):
-    _thread(client, workspace, name="snip", by="adam", visibility="workspace")
-    _say(client, workspace, channel="snip", by="adam", content=f"@{MIA} please review", mentioned=[MIA])
-    rows = _notifs(db, recipient_email=MIA, kind="mention")
-    assert rows and rows[-1].message == "@Mia please review"
-
-
 def _post_plain(client, ws, *, channel, by, content, mentioned=None):
     payload = {"content": content, "sender_email": f"{by}@acme.test", "message_type": "chat"}
     if mentioned is not None:
@@ -442,14 +323,6 @@ def _post_plain(client, ws, *, channel, by, content, mentioned=None):
     }, headers=_as(by, ws))
     assert r.status_code == 200, r.text
     return (r.json()["data"].get("metadata") or {}).get("target_agents")
-
-
-
-def test_pinging_a_person_creates_a_mention_notice(client, workspace, people, db, pushes):
-    _thread(client, workspace, name="ping", by="adam", visibility="workspace")
-    _post_plain(client, workspace, channel="ping", by="adam",
-                content=f"@{MIA} can you review?", mentioned=[MIA])
-    assert _notifs(db, recipient_email=MIA, kind="mention")
 
 
 class TestSignalsNotInbox:
@@ -543,23 +416,6 @@ def test_conversation_unread_counts_incoming_messages_since_read(client, workspa
     assert all(c['unread_count'] == 0 for c in r.json()['data']['conversations'])
     r = client.get('/v1/events/conversations', params={'network': workspace['id'], 'read_at': '[]'}, headers=_as('adam', workspace))
     assert r.status_code == 400
-
-@pytest.mark.parametrize('visibility', ['workspace', 'private'])
-def test_all_notifies_only_joined_people_without_waking_agents(client, workspace, people, db, pushes, visibility):
-    from app.models import Channel, ChannelHumanMember
-    _thread(client, workspace, name='all-ping', by='adam', visibility=visibility)
-    channel = db.query(Channel).filter_by(workspace_id=workspace['id'], name='all-ping').one()
-    db.add(ChannelHumanMember(channel_id=channel.id, user_email=MIA))
-    db.commit()
-    targets = _post_plain(client, workspace, channel='all-ping', by='adam', content='@everyone please read')
-    assert not targets or targets == ['__no_response__']
-    assert len(_notifs(db, recipient_email=MIA, kind='mention')) == 1
-    assert not _notifs(db, recipient_email=VIC, kind='mention')
-    assert not _notifs(db, recipient_email=ADAM, kind='mention')
-    # Explicit and all mentions do not duplicate the notification.
-    _post_plain(client, workspace, channel='all-ping', by='adam', content=f'@all @{MIA} update', mentioned=[MIA])
-    assert len(_notifs(db, recipient_email=MIA, kind='mention')) == 2
-
 
 @pytest.mark.parametrize('content,expected', [
     ('@all', True), ('@All hello', True), ('hello @ALL!', True), ('@all.', True),

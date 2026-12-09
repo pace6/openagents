@@ -224,7 +224,7 @@ def upload_room(workspace_id: str, name: str | None, bot: str | None):
 def presence_room(workspace_id: str, name: str, bot: str) -> str | None:
     if not is_assistant_room(name):
         return name
-    from app.services.people_notify import dm_session_id
+    from app.business.direct_messages import dm_session_id
 
     room = find(workspace_id, name, best_effort=True)
     return dm_session_id(f"human:{room.owner}", f"openagents:{bot}") if room and room.bot == bot else None

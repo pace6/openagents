@@ -17,7 +17,7 @@ def post_from_connector(db, workspace, body, token, authorization, background_ta
     from app.services.access_model import agent_name_from_source
     from app.services.message_attachments import payload_without_credentials
     from app.services.message_delivery import prepare_delivery
-    from app.services.push import fanout_for_event
+    from app.boundary.post_audience import tell_about_posted
     from app.services.visibility import resolve_viewer
 
     name = agent_name_from_source(body.source)
@@ -44,5 +44,5 @@ def post_from_connector(db, workspace, body, token, authorization, background_ta
             return success_response(rooms.snapshot(receipt))
     receipt, dm = asyncio.run(deliver(db, workspace, event))
     if dm is not None:
-        background_tasks.add_task(fanout_for_event, str(workspace.id), dm)
+        background_tasks.add_task(tell_about_posted, str(workspace.id), dm)
     return success_response(receipt)

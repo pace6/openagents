@@ -1059,8 +1059,8 @@ async def _post_response(
         return
 
     if virtual:
+        from app.boundary.post_audience import tell_about_posted
         from app.services.virtual_replies import deliver
-        from app.services.push import fanout_for_event
 
         payload = {"content": content, "message_type": "chat"}
         if attachments:
@@ -1069,7 +1069,7 @@ async def _post_response(
                       payload=payload, metadata={"status_kind": status_kind}, visibility="channel", network=workspace_id)
         _, dm = await deliver(db, workspace, event, only_if_unanswered=only_if_unanswered)
         if dm is not None:
-            await asyncio.to_thread(fanout_for_event, workspace_id, dm)
+            await asyncio.to_thread(tell_about_posted, workspace_id, dm)
         return
 
     route = _reply_route(channel_target, trigger_source)

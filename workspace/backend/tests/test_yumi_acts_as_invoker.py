@@ -32,7 +32,7 @@ def no_background(monkeypatch):
     import app.services.push as push_mod
     from app.read_composition import WatchFollowUpRunner
     monkeypatch.setattr(notify_mod, "_dispatch", lambda snapshot: None)
-    monkeypatch.setattr(push_mod, "fanout_for_event", lambda *a, **k: None)
+    monkeypatch.setattr(push_mod, "deliver_room_push", lambda *a, **k: None)
     wake_watchers = WatchFollowUpRunner.wake_watchers
     monkeypatch.setattr(WatchFollowUpRunner, "wake_watchers", lambda *a, **k: None)
     monkeypatch.setattr(events_mod, "_run_cloud_agents_in_thread", lambda *a, **k: None, raising=False)

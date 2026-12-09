@@ -380,12 +380,12 @@ async def _post_attachment_message(
         },
     )
     if virtual:
-        from app.services.push import fanout_for_event
+        from app.boundary.post_audience import tell_about_posted
         from app.services.virtual_replies import deliver
 
         _, dm = await deliver(db, workspace, event)
         if dm:
-            await asyncio.to_thread(fanout_for_event, str(workspace.id), dm)
+            await asyncio.to_thread(tell_about_posted, str(workspace.id), dm)
     elif await try_stage_message(event, workspace, db, token=token or workspace.password_hash,
                                 mention_rule=mention_rule) is not None:
         db.commit()

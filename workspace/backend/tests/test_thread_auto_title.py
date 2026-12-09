@@ -11,7 +11,7 @@ def no_side_effects(monkeypatch):
     import app.services.notify as notify_mod
     import app.services.push as push_mod
     monkeypatch.setattr(notify_mod, "_dispatch", lambda snapshot: None)
-    monkeypatch.setattr(push_mod, "fanout_for_event", lambda *a, **k: None)
+    monkeypatch.setattr(push_mod, "deliver_room_push", lambda *a, **k: None)
     import app.routers.events as events_mod
     import app.services.cloud_agent as cloud_mod
     import app.services.integrations as integ_mod

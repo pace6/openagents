@@ -205,15 +205,15 @@ def test_push(
 
     Exists because "the notification didn't arrive" has six or seven
     distinct causes spread across three systems, and the ordinary path
-    (post an event → `push.fanout_for_event`) silently collapses most of
-    them into "nothing happened": an unconfigured deployment, a device
-    that was never registered, a `prefs` switch left off, and a message
-    `_should_push` declined all look identical from the outside. This
+    (post a message → `business/post_audience.py` decides the push) silently
+    collapses most of them into "nothing happened": an unconfigured deployment,
+    a device that was never registered, a `prefs` switch left off, and a message
+    the decision declined all look identical from the outside. This
     endpoint answers each of those questions separately in its response
     body, so one button tap in the app localizes the fault.
 
     What it deliberately does *not* do is reimplement the fan-out. It
-    skips `_should_push` (the caller has already decided they want a
+    skips the push decision (the caller has already decided they want a
     push) and it skips the `prefs` gate — but it *reports* what the
     prefs gate would have done, which is the diagnostic half of it. A
     test push that got suppressed by a switch the user forgot they

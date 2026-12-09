@@ -35,7 +35,8 @@ from app.infrastructure.postgres.stop_history import PostgresStopHistory
 from app.services.workspace_people import upsert_human_collaborator
 from app.infrastructure.postgres.access_resources import can_use_service, resolve_principal
 from app.services.agent_sessions import validate_session
-from app.services.event_delivery import deliver_posted_snapshot, event_payload, notify_hosted_reply, publish_event_snapshot, publish_notices
+from app.business.post_audience import PostAudiencePort
+from app.services.event_delivery import event_payload, publish_event_snapshot, publish_notices
 from app.services.guest_identity import is_guest_agent, is_guest_source
 from app.services.message_identity import human_sender_email
 from app.infrastructure.postgres.access_resources import can_view_channel, hidden_agent_names
@@ -88,11 +89,12 @@ def _members():
 
 class PostgresRoomPosting:
     def __init__(self, follow_ups: RoomFollowUps, approvals: HeldApprovalStaging,
-                 notifications: NotificationStaging, notices: RoomNoticeStore):
+                 notifications: NotificationStaging, notices: RoomNoticeStore, audience: PostAudiencePort):
         self.follow_ups = follow_ups
         self.approvals = approvals
         self.notifications = notifications
         self.notices = notices
+        self.audience = audience
 
     def session_revoked(self, message):
         if not message.source.startswith("openagents:"):
@@ -292,7 +294,7 @@ class PostgresRoomPosting:
             if plan.route_completion:
                 effects.append(AsyncEffect(partial(self.follow_ups.complete_room, message)))
             return tuple(effects)
+        tell = partial(self.audience.tell, message)
         if _entry.get().runtime_sender == message.source:
-            return (partial(notify_hosted_reply, workspace_id, snapshot),
-                    partial(publish_event_snapshot, workspace_id, snapshot, posted.notices, invalidate=False))
-        return (partial(deliver_posted_snapshot, workspace_id, snapshot, posted.notices),)
+            return (tell, partial(publish_event_snapshot, workspace_id, snapshot, posted.notices, invalidate=False))
+        return (tell, partial(publish_event_snapshot, workspace_id, snapshot, posted.notices))

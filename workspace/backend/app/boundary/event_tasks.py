@@ -3,10 +3,7 @@
 from starlette.background import BackgroundTasks
 
 
-def schedule_event_fanout(background_tasks: BackgroundTasks, workspace_id, snapshot):
-    from app.services.push import fanout_for_event
-
-    background_tasks.add_task(fanout_for_event, workspace_id, snapshot)
+def schedule_deferred_routing(background_tasks: BackgroundTasks, workspace_id, snapshot):
     if (snapshot["metadata"] or {}).get("routing_deferred"):
         from app.boundary.conversations import route_deferred
         background_tasks.add_task(route_deferred, workspace_id, snapshot["id"])

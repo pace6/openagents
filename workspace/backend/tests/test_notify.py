@@ -199,7 +199,7 @@ class TestNotificationEndpoints:
         import app.services.push as push_mod
         from app.read_composition import WatchFollowUpRunner
         noop = lambda *a, **k: None  # noqa: E731
-        monkeypatch.setattr(push_mod, "fanout_for_event", noop)
+        monkeypatch.setattr(push_mod, "deliver_room_push", noop)
         for mod, name in ((events_mod, "invoke_cloud_agents"), (cloud_mod, "invoke_cloud_agents"),
                           (integ_mod, "relay_for_event"), (WatchFollowUpRunner, "wake_watchers")):
             if hasattr(mod, name):

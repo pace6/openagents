@@ -31,7 +31,7 @@ from app.boundary.conversations import (
     classify_task_post, conversation_reads, post_direct_event, post_room_event, route_room_completion,
     stage_produced_message,
 )
-from app.boundary.event_tasks import schedule_event_fanout, schedule_message_followups
+from app.boundary.event_tasks import schedule_deferred_routing, schedule_message_followups
 from app.business.agent_lifecycle import AGENT_LIFECYCLE_EVENTS, AgentLifecycleKind, AgentLifecycleRejected
 from app.business.room_lifecycle import RoomLifecycleRejected
 from app.business.rooms import RAW_ROOM_LIFECYCLE_EVENTS
@@ -401,7 +401,7 @@ def _post_http_direct_message(event, context, background_tasks, key):
         # Register on the request's async background queue after the commit
         # has queued its sync notification and feed effects.
         workspace_id = result.message.network_id
-        schedule_event_fanout(background_tasks, workspace_id, snapshot)
+        schedule_deferred_routing(background_tasks, workspace_id, snapshot)
         schedule_message_followups(background_tasks, workspace_id, snapshot)
     response = {k: v for k, v in snapshot.items() if k != "visibility"}
     return _scrub_if_guest_agent(
@@ -435,7 +435,7 @@ def _post_http_room_message(event, context, background_tasks, key, preview_url):
         from app.routers.erawan_builder import forward_progress
 
         workspace_id = result.message.network_id
-        schedule_event_fanout(background_tasks, workspace_id, snapshot)
+        schedule_deferred_routing(background_tasks, workspace_id, snapshot)
         if result.classify_task and result.message.source.startswith("openagents:"):
             background_tasks.add_task(classify_task_post, result.message)
         schedule_message_followups(background_tasks, workspace_id, snapshot, builder_progress=forward_progress)
@@ -493,7 +493,7 @@ def _process_event(event, context, background_tasks):
         "visibility": getattr(getattr(result, "visibility", None), "value", None)
         or str(getattr(result, "visibility", None) or event.visibility or "channel"),
     }
-    schedule_event_fanout(background_tasks, workspace_id, event_snapshot)
+    schedule_deferred_routing(background_tasks, workspace_id, event_snapshot)
     publish_event_snapshot(workspace_id, event_snapshot)
 
     return _scrub_if_guest_agent(db, workspace, result.source, success_response({
@@ -756,10 +756,10 @@ def resolve_routing_choice(
             publish_message_feed(str(workspace.id), snapshot)
     except Exception:
         pass
+    from app.boundary.post_audience import tell_about_posted
     from app.services.cloud_agent import invoke_cloud_agents
-    from app.services.push import fanout_for_event
     background_tasks.add_task(invoke_cloud_agents, str(workspace.id), snapshot)
-    background_tasks.add_task(fanout_for_event, str(workspace.id), snapshot)
+    background_tasks.add_task(tell_about_posted, str(workspace.id), snapshot)
     return success_response(updated)
 
 

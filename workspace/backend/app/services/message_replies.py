@@ -1,7 +1,7 @@
 """Resolve reply citations from stored messages, never client-supplied excerpts."""
 from openagents.core.onm_mods import EventRejected
 from app.services.event_store import EventStore, MessageIds, Service
-from app.services.people_notify import dm_session_id
+from app.business.direct_messages import dm_session_id
 
 
 def attach_reply(event, db, workspace, channel=None):

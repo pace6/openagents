@@ -20,9 +20,8 @@ def no_push(monkeypatch):
     import app.services.notify as notify_mod
     import app.services.push as push_mod
     monkeypatch.setattr(notify_mod, "_dispatch", lambda snapshot: None)
-    # The post-commit push fan-out opens its own engine (real Postgres); keep
-    # the unit tests on SQLite.
-    monkeypatch.setattr(push_mod, "fanout_for_event", lambda *a, **k: None)
+    # The post-commit room push opens its own session; not under test.
+    monkeypatch.setattr(push_mod, "deliver_room_push", lambda *a, **k: None)
     # Post-message background hooks that open their own SessionLocal (real
     # Postgres): cloud-agent invocation, Slack relay, watches. Not under test.
     import app.routers.events as events_mod

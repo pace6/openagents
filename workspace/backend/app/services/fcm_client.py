@@ -332,9 +332,8 @@ def send_push(
     """Send `alert` to every token; return (sent_ok, dead).
 
     Synchronous and blocking — the Admin SDK's messaging API is sync. The
-    only caller is `push.fanout_for_event`, a plain `def` handed to FastAPI
-    BackgroundTasks, which Starlette runs in a threadpool. Do not call this
-    from a coroutine without `asyncio.to_thread`.
+    callers are `push.send_to_devices`'s users, which run after commit on a
+    worker thread. Do not call this from a coroutine without `asyncio.to_thread`.
 
     `dead` is the subset of tokens FCM permanently rejected; callers should
     delete those rows. Transient failures are logged and the token left

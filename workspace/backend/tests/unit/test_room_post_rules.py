@@ -295,9 +295,11 @@ def test_only_live_correlated_replies_start_completion(facts, status, stopped, w
     facts.is_stopped = stopped
     facts.has_completion = True
     plan = prepare(facts, source="openagents:writer", status_kind=status, in_reply_to="root",
-                   orchestration={"agent": "forged"})
+                   orchestration={"agent": "forged"}, requester_email="spoofed@acme.test")
 
     assert plan.route_completion is will_route
+    # A reply cannot choose its requester: it gets the requester of the request it answers.
+    assert plan.message.metadata["requester_email"] == "alice@example.test"
     assert plan.message.metadata["target_agents"] == ["__no_response__"]
     assert "orchestration" not in plan.message.metadata
     assert ("legacy", False) not in facts.trace

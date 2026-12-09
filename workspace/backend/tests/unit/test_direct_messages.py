@@ -252,8 +252,7 @@ def test_answer_records_the_item_and_preserves_the_dm_wake_rule(ports, hosted, q
     assert answer.metadata.get("loop_guard") == ("agent_dm" if quiet else None)
     assert not effects.calls
     work.run_effects()
-    expected = [("notify", answer), ("deliver", answer)] if hosted else [("deliver", answer)]
-    assert effects.calls == expected
+    assert effects.calls == [("notify", answer), ("deliver", answer)]
 
 
 @pytest.mark.parametrize("answer", [False, True])
@@ -272,7 +271,7 @@ def test_retry_returns_the_saved_receipt_and_does_not_schedule_again(ports, answ
     assert work.commits == 1
     assert list(work.saved.values()) == [first]
     work.run_effects()
-    assert effects.calls == [("deliver", first)]
+    assert effects.calls == [("notify", first), ("deliver", first)]
 
 
 def test_failed_commit_leaves_no_answer_or_effect(ports):

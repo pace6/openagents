@@ -27,7 +27,7 @@ def quiet_side_effects(monkeypatch):
     from app.read_composition import WatchFollowUpRunner
     import app.services.workflow as workflow
 
-    monkeypatch.setattr(push, "fanout_for_event", lambda *_a, **_k: None)
+    monkeypatch.setattr(push, "deliver_room_push", lambda *_a, **_k: None)
     monkeypatch.setattr(workflow, "advance_workflow", lambda *_a, **_k: None)
     monkeypatch.setattr(integrations, "relay_for_event", lambda *_a, **_k: None)
     monkeypatch.setattr(WatchFollowUpRunner, "wake_watchers", lambda *_a, **_k: None)
