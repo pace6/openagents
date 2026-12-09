@@ -1,7 +1,8 @@
 """PostgreSQL cases of the event-store reads behind GET /v1/events.
 
 The inbox recipient filter, the event-type skip scan and the message-type filter exist
-only as PostgreSQL SQL, so these cases run on PostgreSQL with their original inputs.
+only as PostgreSQL SQL, so these cases run on PostgreSQL with their original inputs,
+against the read the poll route reaches.
 """
 import time
 from uuid import uuid4
@@ -10,8 +11,10 @@ import pytest
 from sqlalchemy import event as sa_event
 
 from app.boundary.conversations import conversation_reads
+from app.boundary.network_events import poll_network_events
 from app.business.conversations import Poll
 from app.models import EventRecord
+from app.services.access_model import Principal
 
 pytestmark = pytest.mark.postgres
 
@@ -20,15 +23,25 @@ def now_ms():
     return int(time.time() * 1000)
 
 
-def token(workspace):
-    return {"X-Workspace-Token": workspace["token"]}
+def query(event_type=None, *, channel=None, after=None, before=None, sort=None, limit=50, exclude=None):
+    return Poll(channel, None, None, None, after, before, sort, limit, event_type, None, exclude, set(), None)
 
 
-def poll_type(client, workspace, event_type, **params):
-    response = client.get("/v1/events", params={"network": workspace["id"], "type": event_type, **params},
-                          headers=token(workspace))
-    assert response.status_code == 200
-    return [e["payload"]["content"] for e in response.json()["data"]["events"]]
+def machine(workspace):
+    return Principal("machine", workspace_id=workspace["id"])
+
+
+def network_rows(db, workspace, request):
+    return poll_network_events(db, workspace["id"], machine(workspace), request).rows[:request.limit]
+
+
+def room_rows(db, workspace, request):
+    with conversation_reads(db, workspace["id"], viewer=machine(workspace), head=lambda: None) as reads:
+        return reads.read_room(request).rows[:request.limit]
+
+
+def contents(rows):
+    return [row.payload.get("content") for row in rows]
 
 
 def inbox_poll(after, event_type=None, limit=20):
@@ -94,6 +107,7 @@ def test_inbox_returns_only_rows_naming_the_agent_after_its_cursor(db, workspace
 
 
 def test_a_message_saved_late_and_stamped_earlier_still_reaches_its_agent(client, workspace, db):
+    # Through GET /v1/events until the inbox next_cursor moves out of the router (#139 group 2, 3.1).
     net, ch = workspace["id"], f"channel/{workspace['channel']['name']}"
     now = now_ms()
 
@@ -107,7 +121,8 @@ def test_a_message_saved_late_and_stamped_earlier_still_reaches_its_agent(client
         params = {"network": net, "type": "workspace.message.posted", "target_agents": "alpha"}
         if after:
             params["after"] = after
-        return client.get("/v1/events", params=params, headers=token(workspace)).json()["data"]
+        return client.get("/v1/events", params=params,
+                          headers={"X-Workspace-Token": workspace["token"]}).json()["data"]
 
     add("ev-old", ["alpha"], now - 60_000)
     first = poll()
@@ -118,7 +133,7 @@ def test_a_message_saved_late_and_stamped_earlier_still_reaches_its_agent(client
     assert "ev-late" in [e["id"] for e in third["events"]]
 
 
-def test_a_type_prefix_matches_with_like_semantics(client, db, workspace):
+def test_a_type_prefix_matches_with_like_semantics(db, workspace):
     from app.services.event_store import _workspace_types_matching as workspace_types_matching
     for i, kind in enumerate(["workspace.message.posted", "workspace.messageX", "workspace.user.heartbeat",
                               "workspace.toolXresult", "workspace.tool_result"]):
@@ -130,23 +145,21 @@ def test_a_type_prefix_matches_with_like_semantics(client, db, workspace):
     # '_' is a single-character wildcard in LIKE, as before.
     assert set(workspace_types_matching(db, workspace["id"], "workspace.tool_")) == {
         "workspace.toolXresult", "workspace.tool_result"}
-    assert set(poll_type(client, workspace, "workspace.message")) >= {"workspace.message.posted", "workspace.messageX"}
-    assert poll_type(client, workspace, "workspace.nothing") == []
+    assert set(contents(network_rows(db, workspace, query("workspace.message")))) >= {
+        "workspace.message.posted", "workspace.messageX"}
+    assert contents(network_rows(db, workspace, query("workspace.nothing"))) == []
 
-    channel_name = workspace["channel"]["name"]
-    for etype in ("workspace.message.posted", "workspace.session.created"):
-        client.post("/v1/events", json={
-            "type": etype, "source": "openagents:agent-alpha", "target": f"channel/{channel_name}",
-            "payload": {}, "network": workspace["id"],
-        }, headers=token(workspace))
-    response = client.get("/v1/events", params={"network": workspace["id"], "type": "workspace.session"},
-                          headers=token(workspace))
-    events = response.json()["data"]["events"]
+    channel = f"channel/{workspace['channel']['name']}"
+    for i, kind in enumerate(("workspace.message.posted", "workspace.session.created")):
+        db.add(EventRecord(id=str(uuid4()), network_id=workspace["id"], type=kind, source="openagents:agent-alpha",
+                           target=channel, payload={}, timestamp=now_ms() + 10 + i))
+    db.commit()
+    events = network_rows(db, workspace, query("workspace.session"))
     assert len(events) == 1
-    assert events[0]["type"] == "workspace.session.created"
+    assert events[0].type == "workspace.session.created"
 
 
-def test_cursor_ties_keep_exactly_the_newer_or_older_rows(client, db, workspace):
+def test_cursor_ties_keep_exactly_the_newer_or_older_rows(db, workspace):
     base = now_ms()
     # Two events share the cursor's timestamp: only the one with the larger id is newer.
     for event_id, ts, content in [("a-tie", base, "cursor"), ("b-tie", base, "same-ms-after"),
@@ -158,13 +171,13 @@ def test_cursor_ties_keep_exactly_the_newer_or_older_rows(client, db, workspace)
                        timestamp=base + 3, type="workspace.user.heartbeat", visibility="channel",
                        payload={"content": "hb"}))
     db.commit()
-    assert poll_type(client, workspace, "workspace.message", after="a-tie") == [
+    assert contents(network_rows(db, workspace, query("workspace.message", after="a-tie"))) == [
         "same-ms-after", "newer-1", "newer-2"]
-    assert poll_type(client, workspace, "workspace.message", before="d", sort="desc") == [
+    assert contents(network_rows(db, workspace, query("workspace.message", before="d", sort="desc"))) == [
         "same-ms-after", "cursor", "older"]
 
 
-def test_a_room_read_merges_per_type_scans_and_a_workspace_read_keeps_the_prefix_filter(client, db, workspace):
+def test_a_room_read_merges_per_type_scans_and_a_workspace_read_keeps_the_prefix_filter(db, workspace):
     base = now_ms()
     rows = [("mt-0", "workspace.message.posted", "general", base),
             ("mt-1", "workspace.message.status", "general", base + 1),
@@ -178,9 +191,9 @@ def test_a_room_read_merges_per_type_scans_and_a_workspace_read_keeps_the_prefix
 
     seen, stop = capture_event_selects(db)
     try:
-        newest = poll_type(client, workspace, "workspace.message", channel="general", sort="desc")
-        oldest_two = poll_type(client, workspace, "workspace.message", channel="general", limit=2)
-        after = poll_type(client, workspace, "workspace.message", channel="general", after="mt-1")
+        newest = contents(room_rows(db, workspace, query("workspace.message", channel="general", sort="desc")))
+        oldest_two = contents(room_rows(db, workspace, query("workspace.message", channel="general", limit=2)))
+        after = contents(room_rows(db, workspace, query("workspace.message", channel="general", after="mt-1")))
     finally:
         stop()
     assert newest == ["mt-4", "mt-2", "mt-1", "mt-0"]
@@ -191,53 +204,46 @@ def test_a_room_read_merges_per_type_scans_and_a_workspace_read_keeps_the_prefix
 
     seen, stop = capture_event_selects(db)
     try:
-        got = poll_type(client, workspace, "workspace.message", sort="desc")
+        got = contents(network_rows(db, workspace, query("workspace.message", sort="desc")))
     finally:
         stop()
     assert got[:2] == ["mt-4", "mt-3"]
     assert any("LIKE" in q for q in seen) and not any("UNION" in q for q in seen)
 
 
-def post_message(client, workspace, content, message_type=None):
+def add_message(db, workspace, content, message_type=None, *, order):
     payload = {"content": content}
     if message_type is not None:
         payload["message_type"] = message_type
-    response = client.post("/v1/events", json={
-        "type": "workspace.message.posted", "source": "openagents:agent-alpha",
-        "target": f"channel/{workspace['channel']['name']}", "payload": payload, "network": workspace["id"],
-    }, headers=token(workspace))
-    assert response.status_code == 200
-
-
-def message_contents(client, workspace, *, status=200, **params):
-    response = client.get("/v1/events", params={"network": workspace["id"], "type": "workspace.message", **params},
-                          headers=token(workspace))
-    if status is not None:
-        assert response.status_code == status
-    return [e["payload"].get("content") for e in response.json()["data"]["events"]]
+    db.add(EventRecord(id=str(uuid4()), network_id=workspace["id"], type="workspace.message.posted",
+                       source="openagents:agent-alpha", target=f"channel/{workspace['channel']['name']}",
+                       payload=payload, timestamp=now_ms() + order))
 
 
 @pytest.mark.parametrize("case", ["listed-types", "limit-window", "blank-list"])
-def test_listed_message_types_are_left_out_of_the_page(client, workspace, case):
+def test_listed_message_types_are_left_out_of_the_page(db, workspace, case):
     if case == "listed-types":
-        post_message(client, workspace, "real question", "chat")
-        post_message(client, workspace, "step 1", "thinking")
-        post_message(client, workspace, "running tool", "status")
-        post_message(client, workspace, "todo list", "todos")
-        post_message(client, workspace, "no explicit type")
-        contents = message_contents(client, workspace, exclude_message_types="thinking,status,todos")
-        assert "real question" in contents
-        assert "no explicit type" in contents
-        assert "step 1" not in contents
-        assert "running tool" not in contents
-        assert "todo list" not in contents
+        for order, (content, kind) in enumerate([("real question", "chat"), ("step 1", "thinking"),
+                                                 ("running tool", "status"), ("todo list", "todos"),
+                                                 ("no explicit type", None)]):
+            add_message(db, workspace, content, kind, order=order)
+        db.commit()
+        seen = contents(network_rows(db, workspace, query("workspace.message", exclude="thinking,status,todos")))
+        assert "real question" in seen
+        assert "no explicit type" in seen
+        assert "step 1" not in seen
+        assert "running tool" not in seen
+        assert "todo list" not in seen
     elif case == "limit-window":
-        post_message(client, workspace, "user question", "chat")
+        add_message(db, workspace, "user question", "chat", order=0)
         for i in range(10):
-            post_message(client, workspace, f"status {i}", "status")
-        assert "user question" not in message_contents(client, workspace, status=None, sort="desc", limit=5)
-        assert "user question" in message_contents(client, workspace, status=None, sort="desc", limit=5,
-                                                    exclude_message_types="thinking,status,todos")
+            add_message(db, workspace, f"status {i}", "status", order=1 + i)
+        db.commit()
+        assert "user question" not in contents(
+            network_rows(db, workspace, query("workspace.message", sort="desc", limit=5)))
+        assert "user question" in contents(network_rows(db, workspace, query(
+            "workspace.message", sort="desc", limit=5, exclude="thinking,status,todos")))
     else:
-        post_message(client, workspace, "hello", "status")
-        assert "hello" in message_contents(client, workspace, exclude_message_types=" , ")
+        add_message(db, workspace, "hello", "status", order=0)
+        db.commit()
+        assert "hello" in contents(network_rows(db, workspace, query("workspace.message", exclude=" , ")))
