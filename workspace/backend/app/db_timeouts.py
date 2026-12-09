@@ -32,6 +32,4 @@ def transaction_timeouts_sql() -> str:
 
 
 def apply_transaction_timeouts(session, transaction, connection) -> None:
-    if connection.dialect.name != "postgresql":
-        return
     connection.exec_driver_sql(transaction_timeouts_sql()).close()

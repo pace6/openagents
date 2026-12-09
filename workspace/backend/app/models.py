@@ -91,12 +91,10 @@ class EventRecord(Base):
         # signed-in reads stay index-only despite the partial predicate.
         Index("idx_events_dm_history", "network_id", "source", "target", timestamp.desc(), id.desc(),
               postgresql_include=["visibility"],
-              postgresql_where=text("visibility = 'direct' AND type = 'workspace.message.posted'"),
-              sqlite_where=text("visibility = 'direct' AND type = 'workspace.message.posted'")),
+              postgresql_where=text("visibility = 'direct' AND type = 'workspace.message.posted'")),
         # Growth analytics: human-sent messages over created_at windows.
         Index("idx_events_human_message_created_at", "created_at",
-              postgresql_where=text("type = 'workspace.message.posted' AND source LIKE 'human:%'"),
-              sqlite_where=text("type = 'workspace.message.posted' AND source LIKE 'human:%'")),
+              postgresql_where=text("type = 'workspace.message.posted' AND source LIKE 'human:%'")),
     )
 
 
@@ -784,7 +782,6 @@ class PublicShare(Base):
         Index(
             "uq_public_shares_live", "resource_kind", "resource_id", unique=True,
             postgresql_where=text("revoked_at IS NULL"),
-            sqlite_where=text("revoked_at IS NULL"),
         ),
     )
 

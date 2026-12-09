@@ -405,8 +405,7 @@ def bootstrap_builtin_registry() -> None:
     with _BOOTSTRAP_LOCK:
         db = SessionLocal()
         try:
-            if db.get_bind().dialect.name == "postgresql":
-                db.execute(text("SELECT pg_advisory_xact_lock(hashtext('openagents.skill_registry.bootstrap.v1'))"))
+            db.execute(text("SELECT pg_advisory_xact_lock(hashtext('openagents.skill_registry.bootstrap.v1'))"))
             sync_builtin_registry(db)
             db.commit()
             logger.info("Skill registry catalog bootstrap complete")

@@ -49,7 +49,7 @@ def previews(query_db, rows, prefix='workspace.message', human=False):
     if human:
         filters = [events.c.target != 'channel/private',
                    ClauseAdapter(events, adapt_on_names=True).traverse(_dm_privacy_clause(ME))]
-    query = latest_channel_query(WID, prefix, filters, postgres=postgres, events=events)
+    query = latest_channel_query(WID, prefix, filters, events=events)
     return {r.target: dict(r._mapping) for r in conn.execute(query)}
 
 

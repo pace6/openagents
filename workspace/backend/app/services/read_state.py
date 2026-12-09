@@ -111,11 +111,7 @@ def merged_for_viewer(db, workspace_id, viewer, sent, keep=lambda key: True):
 
 def _upsert(db, values):
     table = ReadMarker.__table__
-    name = db.get_bind().dialect.name
-    if name == 'postgresql':
-        from sqlalchemy.dialects.postgresql import insert as _insert
-    else:
-        from sqlalchemy.dialects.sqlite import insert as _insert
+    from sqlalchemy.dialects.postgresql import insert as _insert
     stmt = _insert(table).values(**values)
     stmt = stmt.on_conflict_do_update(
         index_elements=['workspace_id', 'user_email', 'session_id'],

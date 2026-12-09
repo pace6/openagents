@@ -75,9 +75,6 @@ def _write(key, value, ttl=TTL_SECONDS):
 @contextmanager
 def _statement_timeout(db, ms):
     """Raise the transaction's statement_timeout for one query, then restore it."""
-    if db.get_bind().dialect.name != "postgresql":
-        yield
-        return
     from app.db_timeouts import STATEMENT_TIMEOUT_MS
     db.execute(text(f"SET LOCAL statement_timeout = {int(ms)}"))
     yield

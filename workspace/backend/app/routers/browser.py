@@ -680,11 +680,10 @@ def _lock_browser_lifecycle(db: Session, tab_id: str) -> BrowserTab:
         raise HTTPException(409, "This browser is already being changed. Retry shortly.")
     if tab is None:
         raise HTTPException(404, "Browser tab not found")
-    if db.get_bind().dialect.name == "postgresql":
-        # Creation includes several provider calls (each has a 60s I/O timeout).
-        # Allow them to finish without releasing the lock mid-operation; keep
-        # the ordinary application transaction limits unchanged.
-        db.execute(text("SET LOCAL idle_in_transaction_session_timeout = 300000"))
+    # Creation includes several provider calls (each has a 60s I/O timeout).
+    # Allow them to finish without releasing the lock mid-operation; keep
+    # the ordinary application transaction limits unchanged.
+    db.execute(text("SET LOCAL idle_in_transaction_session_timeout = 300000"))
     return tab
 
 

@@ -156,16 +156,6 @@ async def lifespan(app: FastAPI):
     anyio.to_thread.current_default_thread_limiter().total_tokens = tokens
     logger.info("LIFESPAN: threadpool capped at %d tokens (= DB pool capacity)", tokens)
 
-    # Auto-create tables for SQLite (dev mode) — production uses Alembic.
-    try:
-        from app.database import engine, Base, _is_sqlite
-        logger.info("LIFESPAN: database imported, _is_sqlite=%s", _is_sqlite)
-        if _is_sqlite:
-            from app import models  # noqa: F401 — ensure all models are registered
-            Base.metadata.create_all(bind=engine)
-            logger.info("SQLite: auto-created tables")
-    except Exception as e:
-        logger.error("LIFESPAN: database import failed: %s", e)
 
     # A bot the workspace runs is "working" only while its run is open; a
     # restart ends every run (app/services/bot_presence.py).
@@ -579,8 +569,7 @@ def readiness():
 
     try:
         with engine.connect() as connection:
-            if engine.dialect.name == "postgresql":
-                connection.execute(text("SET LOCAL statement_timeout = '1000ms'"))
+            connection.execute(text("SET LOCAL statement_timeout = '1000ms'"))
             connection.execute(text("SELECT 1"))
     except SQLAlchemyError:
         return JSONResponse(

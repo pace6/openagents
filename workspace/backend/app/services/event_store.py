@@ -613,17 +613,12 @@ def _workspace_types_matching(db, workspace_id, prefix):
     timestamp); a LIKE with a bound parameter cannot, so a poll for a rare
     type used to read every heartbeat event in the workspace.
     """
-    if db.bind.dialect.name == "postgresql":
-        rows = db.execute(_TYPES_SKIP_SCAN, {"w": str(workspace_id)}).scalars().all()
-    else:
-        rows = db.execute(select(EventRecord.type).where(
-            EventRecord.network_id == workspace_id).distinct()).scalars().all()
+    rows = db.execute(_TYPES_SKIP_SCAN, {"w": str(workspace_id)}).scalars().all()
     pattern = _like_prefix_regex(prefix)
     return sorted(t for t in rows if pattern.match(t))
 
 
-def _latest_channel_query(workspace_id, event_type, visibility_filters=(), *,
-                         postgres=False, events=None):
+def _latest_channel_query(workspace_id, event_type, visibility_filters=(), *, events=None):
     events = events if events is not None else EventRecord.__table__
     e = events.c
     # Keep this literal predicate identical to the partial index predicate.
@@ -634,29 +629,20 @@ def _latest_channel_query(workspace_id, event_type, visibility_filters=(), *,
     if event_type:
         filters += (e.type.startswith(event_type),)
 
-    if postgres:
-        # A loose index scan jumps to the next target instead of DISTINCT over
-        # every historical event. Deriving targets from events also preserves
-        # previews for legacy channels missing from the channels projection.
-        targets = (select(e.target).where(*scope).order_by(e.target).limit(1)
-                   .cte('preview_targets', recursive=True))
-        following = (select(e.target).where(*scope, e.target > targets.c.target)
-                     .order_by(e.target).limit(1).correlate(targets).lateral())
-        targets = targets.union_all(
-            select(following.c.target).select_from(targets.join(following, true())))
-        latest = (select(e.id).where(*filters, e.target == targets.c.target)
-                  .order_by(e.timestamp.desc(), e.id.desc()).limit(1)
-                  .correlate(targets).lateral())
-        winners = (select(latest.c.id).select_from(targets.join(latest, true()))
-                   .cte('preview_winners'))
-    else:
-        # SQLite has no LATERAL. Rank only narrow IDs, then fetch the payloads
-        # of winning rows. Use the same deterministic tie-break as PostgreSQL.
-        ranked = select(e.id, func.row_number().over(
-            partition_by=e.target,
-            order_by=(e.timestamp.desc(), e.id.desc()),
-        ).label('rn')).where(*filters).subquery()
-        winners = select(ranked.c.id).where(ranked.c.rn == 1).cte('preview_winners')
+    # A loose index scan jumps to the next target instead of DISTINCT over
+    # every historical event. Deriving targets from events also preserves
+    # previews for legacy channels missing from the channels projection.
+    targets = (select(e.target).where(*scope).order_by(e.target).limit(1)
+               .cte('preview_targets', recursive=True))
+    following = (select(e.target).where(*scope, e.target > targets.c.target)
+                 .order_by(e.target).limit(1).correlate(targets).lateral())
+    targets = targets.union_all(
+        select(following.c.target).select_from(targets.join(following, true())))
+    latest = (select(e.id).where(*filters, e.target == targets.c.target)
+              .order_by(e.timestamp.desc(), e.id.desc()).limit(1)
+              .correlate(targets).lateral())
+    winners = (select(latest.c.id).select_from(targets.join(latest, true()))
+               .cte('preview_winners'))
 
     return select(events).join(winners, e.id == winners.c.id)
 
@@ -990,8 +976,7 @@ class EventStore:
         e = EventRecord
         if isinstance(rooms, DiscoveredChannels) and isinstance(pick, LatestEvent):
             filters = self._visibility_conditions()
-            query = _latest_channel_query(self.workspace_id, pick.type_prefix, filters,
-                                         postgres=self.db.get_bind().dialect.name == "postgresql")
+            query = _latest_channel_query(self.workspace_id, pick.type_prefix, filters)
             return self.db.execute(query).all()
         if isinstance(rooms, Channels) and isinstance(pick, LatestMessage):
             ranked = select(
@@ -1005,38 +990,13 @@ class EventStore:
         raise TypeError("Channel discovery requires a raw event type prefix")
 
     def read_room_activity(self, markers: dict[str, int], cutoff: int, cap: int):
-        from app.services.thread_activity import sender_email
-
         result = {name: {"read_at": at, "unread_count": 0, "completion_at": None} for name, at in markers.items()}
         if not markers:
             return result
         viewer_email = (self.authority.principal.email or "").lower() if isinstance(self.authority, Viewer) else ""
-        if self.db.get_bind().dialect.name == "postgresql":
-            query, params = _unread_summary_query(self.workspace_id, markers, viewer_email, cutoff, cap)
-            for target, count, completion in self.db.execute(text(query), params):
-                result[target.removeprefix("channel/")].update(unread_count=count, completion_at=completion)
-            return result
-
-        e = EventRecord
-        events = self.db.execute(select(e).where(
-            e.network_id == self.workspace_id,
-            e.type == POSTED,
-            e.visibility != "direct",
-            e.timestamp >= cutoff,
-            or_(*(and_(e.target == f"channel/{name}", e.timestamp > at) for name, at in markers.items())),
-        ).order_by(e.timestamp.desc())).scalars()
-        for event in events:
-            payload = event.payload or {}
-            if (payload.get("message_type") or "chat") != "chat" or not payload.get("content"):
-                continue
-            if viewer_email and sender_email(event) == viewer_email:
-                continue
-            entry = result[event.target.removeprefix("channel/")]
-            if entry["unread_count"] >= cap:
-                continue
-            entry["unread_count"] += 1
-            if event.source.startswith("openagents:") and viewer_email and (event.metadata_ or {}).get("requester_email") == viewer_email:
-                entry["completion_at"] = max(entry["completion_at"] or 0, event.timestamp)
+        query, params = _unread_summary_query(self.workspace_id, markers, viewer_email, cutoff, cap)
+        for target, count, completion in self.db.execute(text(query), params):
+            result[target.removeprefix("channel/")].update(unread_count=count, completion_at=completion)
         return result
 
     def list_conversations(self, request: ConversationRequest):
@@ -1254,15 +1214,7 @@ class EventStore:
                 )
 
         if target_agents:
-            if db.bind.dialect.name == "postgresql":
-                query = query.where(EventRecord.metadata_.contains({"target_agents": [target_agents]}))
-            else:
-                path = "$.target_agents"
-                recipients = func.json_each(EventRecord.metadata_, path).table_valued("value", "type")
-                has_recipient = select(1).select_from(recipients).where(
-                    recipients.c.type == "text", recipients.c.value == target_agents,
-                ).exists()
-                query = query.where(func.json_type(EventRecord.metadata_, path) == "array", has_recipient)
+            query = query.where(EventRecord.metadata_.contains({"target_agents": [target_agents]}))
 
         if search:
             # Search within payload JSON for content field (works with both JSONB and JSON)

@@ -97,16 +97,8 @@ def get_or_create_builtin_groups(db: Session, workspace_id: str) -> Dict[str, Se
 def _insert_ignore(connection, table, values: dict, conflict_cols: Sequence[str]) -> None:
     """INSERT … ON CONFLICT DO NOTHING through Core (so column types — the
     UUID columns in particular — get their bind processing on every dialect)."""
-    name = connection.dialect.name
-    if name == "postgresql":
-        from sqlalchemy.dialects.postgresql import insert as _insert
-        stmt = _insert(table).values(**values).on_conflict_do_nothing(index_elements=list(conflict_cols))
-    elif name == "sqlite":
-        from sqlalchemy.dialects.sqlite import insert as _insert
-        stmt = _insert(table).values(**values).on_conflict_do_nothing(index_elements=list(conflict_cols))
-    else:  # pragma: no cover - other dialects: best effort
-        from sqlalchemy import insert as _insert
-        stmt = _insert(table).values(**values)
+    from sqlalchemy.dialects.postgresql import insert as _insert
+    stmt = _insert(table).values(**values).on_conflict_do_nothing(index_elements=list(conflict_cols))
     connection.execute(stmt)
 
 

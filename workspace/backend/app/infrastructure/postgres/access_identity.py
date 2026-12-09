@@ -1,7 +1,6 @@
 """PostgreSQL facts for the general Workspace credential reads."""
 
 import re
-import sqlite3
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -200,11 +199,7 @@ def _insert_user_or_get_winner(db: Session, candidate: User) -> tuple[User, bool
     """
     # begin_nested flushes pending caller writes. Keep that outside the handler
     # so failures in those writes are never mistaken for our insertion race.
-    connection = db.connection()
-    if connection.dialect.name == "sqlite" and not connection.connection.driver_connection.in_transaction:
-        # SQLite's legacy transaction mode does not BEGIN for SELECT/SAVEPOINT.
-        # Releasing a first savepoint must not commit the user behind the caller.
-        connection.exec_driver_sql("BEGIN")
+    db.connection()
     savepoint = db.begin_nested()
     try:
         with savepoint:
@@ -212,10 +207,7 @@ def _insert_user_or_get_winner(db: Session, candidate: User) -> tuple[User, bool
             db.flush()
     except IntegrityError as exc:
         constraint = getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
-        email_conflict = constraint == "uq_users_email" or (
-            isinstance(exc.orig, sqlite3.IntegrityError)
-            and str(exc.orig) == "UNIQUE constraint failed: users.email"
-        )
+        email_conflict = constraint == "uq_users_email"
         if not email_conflict:
             raise
         winner = db.execute(select(User).where(User.email == candidate.email)).scalar_one_or_none()

@@ -26,6 +26,11 @@ def pytest_addoption(parser):
 
 
 def pytest_collection_modifyitems(config, items):
+    from tests.sqlite_removed import SQLITE_REMOVED
+
+    for item in items:
+        if (place := SQLITE_REMOVED.get(item.nodeid)) is not None:
+            item.add_marker(pytest.mark.skip(reason=f"sqlite-removed: {place}"))
     if config.getoption("--run-liveness"):
         return
     liveness = [item for item in items if item.get_closest_marker("liveness")]
@@ -45,10 +50,13 @@ background_stopping = False
 def bind_inactive_database():
     from app import database
 
-    # Use the SQLite shims installed by the dev server for the test engine.
     global _inactive_database
     _inactive_database = create_engine("sqlite://", creator=_refuse_database_connection)
-    database.install_sqlite_compat()
+    # The app has no SQLite support. The SQLite test schema needs the two
+    # PostgreSQL column types compiled to types SQLite has.
+    from sqlalchemy.dialects.sqlite.base import SQLiteTypeCompiler
+    SQLiteTypeCompiler.visit_JSONB = lambda self, type_, **kw: "JSON"
+    SQLiteTypeCompiler.visit_UUID = lambda self, type_, **kw: "TEXT"
     database.engine = _inactive_database
     database.SessionLocal.configure(bind=_inactive_database)
 

@@ -55,9 +55,8 @@ class PostgresIssueBoards:
 
     def lock_order(self, board):
         db, workspace = _db()
-        if db.get_bind().dialect.name == "postgresql":
-            # A board move must not take a key lock that blocks notification inserts.
-            db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(f"issue-kanban/{workspace}/{board}", 0))))
+        # A board move must not take a key lock that blocks notification inserts.
+        db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(f"issue-kanban/{workspace}/{board}", 0))))
 
     def keep_destination(self, board_id):
         db, workspace = _db()
@@ -92,8 +91,7 @@ class PostgresIssues:
 
     def share_workspace_key(self):
         db, workspace = _db()
-        if db.get_bind().dialect.name == "postgresql":
-            db.execute(select(Workspace.id).where(Workspace.id == workspace).with_for_update(read=True, key_share=True))
+        db.execute(select(Workspace.id).where(Workspace.id == workspace).with_for_update(read=True, key_share=True))
 
     def highest_number(self):
         db, workspace = _db()

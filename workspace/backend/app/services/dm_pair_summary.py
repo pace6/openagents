@@ -32,7 +32,7 @@ import os
 import random
 import time
 
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 
 from app.models import DmPairSummary, DmSummaryBackfill
 
@@ -96,17 +96,14 @@ def backfill_workspace(engine, workspace_id, statement_timeout_ms: int = BACKFIL
     """Add a workspace's full history to its rows, exactly once. Idempotent:
     a workspace that is already backfilled is left untouched."""
     ws = str(workspace_id)
-    postgres = engine.dialect.name == "postgresql"
 
     # 1. Aggregate A and current rows C from one snapshot.
     read_conn = engine.connect()
     try:
-        if postgres:
-            read_conn = read_conn.execution_options(isolation_level="REPEATABLE READ")
+        read_conn = read_conn.execution_options(isolation_level="REPEATABLE READ")
         with read_conn.begin():
-            if postgres:
-                read_conn.execute(text("SET TRANSACTION READ ONLY"))
-                read_conn.execute(text(f"SET LOCAL statement_timeout = {int(statement_timeout_ms)}"))
+            read_conn.execute(text("SET TRANSACTION READ ONLY"))
+            read_conn.execute(text(f"SET LOCAL statement_timeout = {int(statement_timeout_ms)}"))
             if read_conn.execute(select(DmSummaryBackfill.workspace_id).where(
                     DmSummaryBackfill.workspace_id == ws)).first() is not None:
                 return {"workspace_id": ws, "skipped": "already backfilled"}
@@ -121,10 +118,7 @@ def backfill_workspace(engine, workspace_id, statement_timeout_ms: int = BACKFIL
 
     # 2. Apply A - C on top of the live rows; claim the workspace first so a
     #    concurrent or repeated backfill can never add the history twice.
-    if postgres:
-        from sqlalchemy.dialects.postgresql import insert
-    else:
-        from sqlalchemy.dialects.sqlite import insert
+    from sqlalchemy.dialects.postgresql import insert
     with engine.begin() as conn:
         claim = insert(DmSummaryBackfill).values(workspace_id=ws).on_conflict_do_nothing(
             index_elements=["workspace_id"]).returning(DmSummaryBackfill.workspace_id)
@@ -145,13 +139,9 @@ def backfill_workspace(engine, workspace_id, statement_timeout_ms: int = BACKFIL
             stmt = stmt.on_conflict_do_update(
                 index_elements=["workspace_id", "agent_a", "agent_b"],
                 set_={"msg_count": DmPairSummary.msg_count + stmt.excluded.msg_count,
-                      "last_ts": _greatest(postgres, DmPairSummary.last_ts, stmt.excluded.last_ts)})
+                      "last_ts": func.greatest(DmPairSummary.last_ts, stmt.excluded.last_ts)})
             conn.execute(stmt)
             changed += 1
     _backfilled[ws] = time.time()
     return {"workspace_id": ws, "pairs": len(history), "changed": changed, "aggregate_seconds": round(seconds, 1)}
 
-
-def _greatest(postgres, a, b):
-    from sqlalchemy import func
-    return func.greatest(a, b) if postgres else func.max(a, b)

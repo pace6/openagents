@@ -31,7 +31,7 @@ def describe_delivery(workspace_id, message, key) -> DeliveryIdentity:
 
 
 def find_delivery(db, workspace_id, identity, *, claim=False):
-    if claim and db.get_bind().dialect.name == "postgresql":
+    if claim:
         db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": identity.lock_id})
     existing = EventStore(db, workspace_id, Service()).get_events(
         ReceiptId(identity.message_id),

@@ -127,8 +127,7 @@ def touch_confirmed_read(workspace_id: str, name: str, bot: str, note_id: str) -
     # record under it so a delayed touch cannot overwrite a newer post.
     try:
         with SessionLocal() as db:
-            if db.get_bind().dialect.name == "postgresql":
-                db.execute(text("SET LOCAL lock_timeout = '200ms'"))
+            db.execute(text("SET LOCAL lock_timeout = '200ms'"))
             room, _ = EventStore(db, workspace_id, Service()).virtual_source(name, bot, lock=True)
             if room is not None and room.note == note_id:
                 touch(workspace_id, room, read=True)

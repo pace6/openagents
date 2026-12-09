@@ -23,7 +23,6 @@ ONLINE_SECONDS = 120
 # The unit tests' SQLite shares one connection between sessions, so a commit
 # here would commit the request's own transaction too: off there unless a
 # test turns it on (tests/test_presence.py).
-ON_SQLITE = False
 
 _noted: Dict[Tuple[str, str], float] = {}
 _lock = threading.Lock()
@@ -45,12 +44,8 @@ def note_seen(workspace_id, email: str) -> None:
         from app.models import User, WorkspaceMembership
 
         with SessionLocal() as db:
-            sqlite = db.get_bind().dialect.name == "sqlite"
-            if sqlite and not ON_SQLITE:
-                return
-            if not sqlite:
-                # Never wait on a row the request itself may hold: skip this minute instead.
-                db.execute(text("SET LOCAL lock_timeout = '200ms'"))
+            # Never wait on a row the request itself may hold: skip this minute instead.
+            db.execute(text("SET LOCAL lock_timeout = '200ms'"))
             db.execute(
                 update(WorkspaceMembership)
                 .where(
