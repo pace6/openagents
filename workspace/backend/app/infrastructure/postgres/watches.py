@@ -17,7 +17,12 @@ from app.business.watches import (
     WatchEnrollment, WatchRecord, WatchSubject, WATCH_SOURCE,
 )
 from app.models import AgentWatch, Channel, KanbanTask, Workspace, WorkspaceMember
-from app.services.access_model import Principal, can_use_agent, can_view_channel, channel_participant_emails
+from app.infrastructure.postgres.access_resources import (
+    Principal,
+    can_use_agent,
+    can_view_channel,
+    channel_participant_emails,
+)
 from app.services.guest_identity import is_guest_agent
 from app.services.personal_assistant import ACTING_FOR, is_personal_channel
 from openagents.core.onm_events import Event

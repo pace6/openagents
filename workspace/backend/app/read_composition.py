@@ -8,6 +8,10 @@ from contextlib import contextmanager
 from functools import partial
 from inspect import iscoroutinefunction
 
+# Register permission commit hooks before binding the access readers.
+import app.infrastructure.postgres.permission_cache  # noqa: F401
+from app.boundary.access import bind_access_reads
+from app.access import bind_workspace_access_reads
 from app.boundary.files import bind_file_publications, bind_files
 from app.boundary.issues import bind_issues
 from app.boundary.approvals import bind_approvals
@@ -226,7 +230,23 @@ class WatchFollowUpRunner:
 
 
 def bind_read_ports():
-    from app.services import cloud_agent
+    from app.infrastructure.postgres import access_identity, access_resources
+    from app.services import access_model, bot_reactions, cloud_agent
+
+    bind_access_reads(access_resources)
+    bot_reactions.bind_reaction_access(access_resources.can_use_agent)
+    access_model.bind_access_resource_reads(access_resources)
+    bind_workspace_access_reads(
+        signed_role=access_identity.resolve_user_role,
+        email_role=access_identity._role_for_email,
+        machine_token=access_identity.resolve_machine_token,
+        workspace_gate=access_identity.verify_workspace_access,
+        signed_person=access_identity.resolve_current_user,
+        profile_hydration=access_identity.get_or_create_user,
+        profile_insert=access_identity._insert_user_or_get_winner,
+        workspace_lookup=access_identity.resolve_workspace,
+        workspace_filter_query=access_identity.workspace_filter,
+    )
 
     async def invoke_hosted(workspace_id, event):
         await cloud_agent.invoke_cloud_agents(workspace_id, event)

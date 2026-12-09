@@ -8,7 +8,7 @@ from app.access import verify_workspace_access
 from app.business.watches import (
     DEFAULT_EXPIRY_BATCH, WatchCaller, WatchFollowUp, WatchItem, WatchPort, WatchRecord, expire_watch_batch,
 )
-from app.services.visibility import resolve_viewer
+from app.boundary.access import resolve_viewer
 from app.services.workspace_directory import resolve_workspace
 
 

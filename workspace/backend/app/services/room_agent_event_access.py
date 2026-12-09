@@ -1,51 +1,9 @@
 """Read an existing guest-agent credential and restrict its event."""
 
-from datetime import datetime, timezone
-
-from sqlalchemy import select
-from sqlalchemy.orm import Session
-
 from app.business.access import scoped_post_fields
-from app.models import Channel, ChannelMember, Node, ThreadGuest, ThreadGuestLink, WorkspaceMember
-from app.services.guest_identity import is_guest_email
-
-
-def guest_agent_id(email: str | None) -> str | None:
-    local = (email or "").strip().lower().split("@", 1)[0]
-    return local[len("guest-"):] if is_guest_email(email) and local.startswith("guest-") else None
-
-
-def guest_agent_live(db: Session, workspace_id, channel_name: str, member: WorkspaceMember | None) -> bool:
-    if member is None or member.status == "removed":
-        return False
-    gid = guest_agent_id(member.owner_email)
-    guest = db.get(ThreadGuest, gid) if gid else None
-    if guest is None or guest.revoked_at is not None:
-        return False
-    link = db.get(ThreadGuestLink, guest.link_id)
-    if (link is None or link.revoked_at is not None or str(link.workspace_id) != str(workspace_id)
-            or link.channel_name != channel_name or not link.can_post or not link.allow_guest_agents):
-        return False
-    expires_at = link.expires_at
-    if expires_at is not None:
-        if expires_at.tzinfo is None:
-            expires_at = expires_at.replace(tzinfo=timezone.utc)
-        if expires_at <= datetime.now(timezone.utc):
-            return False
-    channel = db.execute(select(Channel).where(
-        Channel.workspace_id == str(workspace_id), Channel.name == channel_name)).scalar_one_or_none()
-    return channel is not None and db.get(ChannelMember, (channel.id, member.agent_name)) is not None
-
-
-def scoped_node(db: Session, workspace_id, token: str | None) -> Node | None:
-    if not token or len(token) > 256:
-        return None
-    node = db.execute(select(Node).where(Node.token == token, Node.workspace_id == str(workspace_id),
-                                         Node.scope_channel.isnot(None))).scalar_one_or_none()
-    if node is None:
-        return None
-    member = db.get(WorkspaceMember, (str(workspace_id), node.scope_agent))
-    return node if guest_agent_live(db, workspace_id, node.scope_channel, member) else None
+from app.models import Node
+from app.services.access_model import guest_agent_live as guest_agent_live, scoped_node as scoped_node
+from app.services.guest_identity import guest_agent_id as guest_agent_id
 
 
 def scoped_event_allowed(node: Node, event) -> bool:

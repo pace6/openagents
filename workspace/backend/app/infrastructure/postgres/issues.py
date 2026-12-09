@@ -21,7 +21,8 @@ from app.models import (
     Channel, FileRecord, Issue, IssueBoard, IssueComment, IssueThread, KnowledgeEntry,
     User, WorkflowRun, Workspace, WorkspaceMember, WorkspaceMembership,
 )
-from app.services.access_model import Principal, can_read_knowledge
+from app.infrastructure.postgres.access_resources import Principal
+from app.services.access_model import can_read_knowledge
 
 logger = logging.getLogger("app.routers.issues")
 

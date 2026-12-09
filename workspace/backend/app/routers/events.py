@@ -218,7 +218,7 @@ def _attribute_direct_sender(db, workspace, token, authorization, source, payloa
     """Return (source, payload) for a direct message, rewritten to the
     signed-in person's own address when the caller is a person."""
     from app.services.access_model import agent_name_from_source
-    from app.services.visibility import resolve_viewer
+    from app.boundary.access import resolve_viewer
     try:
         viewer = resolve_viewer(db, workspace, token, authorization,
                                 agent_name=agent_name_from_source(source))
@@ -281,7 +281,7 @@ def send_event(
     _viewer = None
     if body.target and str(body.target).startswith("channel/"):
         from app.services.access_model import agent_name_from_source
-        from app.services.visibility import can_view_channel_name, resolve_viewer
+        from app.boundary.access import can_view_channel_name, resolve_viewer
         _viewer = resolve_viewer(db, workspace, x_workspace_token, authorization,
                                  agent_name=agent_name_from_source(body.source))
         if _viewer.is_human and not can_view_channel_name(
@@ -307,13 +307,13 @@ def send_event(
             # Always bind a new thread to the authenticated creator, even when
             # its selected human_participants list omits them. Never trust an
             # owner supplied by a signed-in client over that identity.
-            from app.services.visibility import resolve_viewer
+            from app.boundary.access import resolve_viewer
             creator = resolve_viewer(db, workspace, x_workspace_token, authorization)
             if creator.kind == "human" and creator.email:
                 payload = dict(payload or {})
                 payload["creator_email"] = creator.email
                 payload["owner_email"] = creator.email
-                from app.services.access_model import can_start_agent_thread
+                from app.boundary.access import can_start_agent_thread
                 from app.models import WorkspaceMember
                 names = list(payload.get("participants") or [])
                 if payload.get("master"):
@@ -330,7 +330,7 @@ def send_event(
     metadata = {k: v for k, v in (body.metadata or {}).items() if k not in server_metadata}
     preview_url = None
     if body.type == "workspace.message.posted":
-        from app.services.visibility import resolve_viewer
+        from app.boundary.access import resolve_viewer
         sender = _viewer or resolve_viewer(db, workspace, x_workspace_token, authorization)
         if sender.kind == "human" and sender.email:
             metadata[ACTING_FOR] = sender.email
@@ -527,7 +527,7 @@ def recall_message(
     import time
     from fastapi import HTTPException
     from app.models import ApprovalRequest
-    from app.services.visibility import resolve_viewer, can_view_channel
+    from app.boundary.access import resolve_viewer, can_view_channel
     workspace = db.execute(select(Workspace).where(_workspace_filter(network))).scalar_one_or_none()
     if not workspace or not _verify_workspace_access(workspace, x_workspace_token, authorization):
         raise HTTPException(403, "No access to this workspace")
@@ -604,7 +604,7 @@ class AssistantNoteRequest(BaseModel):
 
 def _note_viewer(db, network, token, authorization):
     from fastapi import HTTPException
-    from app.services.visibility import resolve_viewer
+    from app.boundary.access import resolve_viewer
 
     workspace = db.scalar(select(Workspace).where(_workspace_filter(network)))
     if workspace is None or not _verify_workspace_access(workspace, token, authorization):
@@ -663,7 +663,7 @@ def resolve_routing_choice(
     from copy import deepcopy
     from fastapi import HTTPException
     from app.models import WorkspaceMember
-    from app.services.visibility import resolve_viewer, can_view_channel
+    from app.boundary.access import resolve_viewer, can_view_channel
     from app.boundary.sharing import room_request_access
     from app.services.workflow import get_active_run
     workspace = db.execute(select(Workspace).where(_workspace_filter(network))).scalar_one_or_none()
@@ -851,7 +851,8 @@ def _poll_events_impl(
     # Machines (token-only callers: agents, daemons) are exempt. Deny a
     # single-thread read up front; for cross-thread reads exclude the hidden
     # targets and key the poll cache on the hidden set (below).
-    from app.services.visibility import hidden_channel_targets, resolve_viewer
+    from app.boundary.access import resolve_viewer
+    from app.services.visibility import hidden_channel_targets
     from app.services.access_model import Principal, get_request_agent_name
     viewer = (Principal("machine", workspace_id=workspace_id,
                         agent_name=get_request_agent_name() if _SCOPED_POLL.get() is None else None) if legacy_machine else
@@ -1127,7 +1128,7 @@ def list_conversations(
     except (ValueError, TypeError):
         return json_response(ResponseCode.BAD_REQUEST, "Invalid DM read markers")
 
-    from app.services.visibility import resolve_viewer
+    from app.boundary.access import resolve_viewer
     viewer = resolve_viewer(db, workspace, x_workspace_token, authorization)
     # Totals come from one incrementally maintained, workspace-wide summary;
     # visibility depends only on each pair's participants, so filter per viewer.
@@ -1217,7 +1218,7 @@ def latest_per_channel(
     # Visibility: a person gets no preview of a private thread they cannot
     # see, nor of a DM they are not a side of (same rules as GET /v1/events).
     # Machines / identified agents keep every channel. No response cache here.
-    from app.services.visibility import resolve_viewer
+    from app.boundary.access import resolve_viewer
 
     viewer = resolve_viewer(db, workspace, x_workspace_token, authorization)
     authority = Viewer(viewer) if viewer.kind == "human" else Service()
@@ -1282,7 +1283,7 @@ def _event_visible_to(event: dict, viewer_email: Optional[str], hidden_channels)
 def _load_hidden_channel_names(workspace_id: str, viewer) -> set:
     db = SessionLocal()
     try:
-        from app.services.visibility import hidden_channel_names
+        from app.boundary.access import hidden_channel_names
         return set(hidden_channel_names(db, workspace_id, viewer))
     finally:
         db.close()
@@ -1525,7 +1526,7 @@ def _authorize_event_stream(network, effective_token, authorization, channel=Non
         if not _verify_workspace_access(workspace, effective_token, authorization):
             return None, json_response(ResponseCode.UNAUTHORIZED, "Invalid credentials")
         workspace_id = str(workspace.id)
-        from app.services.visibility import hidden_channel_names, resolve_viewer
+        from app.boundary.access import hidden_channel_names, resolve_viewer
         viewer = resolve_viewer(db, workspace, effective_token, authorization)
         dm_scope = _dm_viewer_scope(viewer) if getattr(viewer, "kind", None) == "human" else None
         hidden = set(hidden_channel_names(db, workspace_id, viewer)) if dm_scope else set()

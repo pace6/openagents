@@ -27,6 +27,7 @@ from sqlalchemy.orm import Session
 from app.boundary.sharing import agent_sharing_operations
 from app.business.agent_sharing import AgentGrantResource, GrantResource, ResourceGrantInput, ServiceGrantResource, SharingRefused
 from app.database import get_db
+from app.boundary.access import can_manage, explain, groups_and_grants_for_viewer, load_resource
 from app.models import ResourceGrant, SecurityGroup, WorkspaceMember
 from app.response import ResponseCode, json_response, success_response
 from app.routers.sharing import _Ctx, _actor_name, _actor_source, _is_workspace_member, _load, _norm
@@ -35,18 +36,12 @@ from app.services.access_model import (
     RESOURCE_KINDS,
     RIGHTS,
     Resource,
-    can_manage,
     create_grant,
-    explain,
     grant_candidates,
     grant_preview,
     grantee_label,
-    grants_for_pairs,
-    load_resource,
     normalize_rights,
-    principal_group_ids,
     revoke_grant,
-    _identity_pairs,
 )
 from app.services.notify import notify
 
@@ -402,22 +397,12 @@ def my_access(
     ctx, err = _load(db, network, x_workspace_token, authorization)
     if err:
         return err
-    group_ids = principal_group_ids(db, ctx.wid, ctx.viewer)
-    groups = []
-    if group_ids:
-        groups = [{"id": g.id, "name": g.name, "kind": g.kind, "builtin": g.kind != "custom"} for g in db.execute(
-            select(SecurityGroup).where(SecurityGroup.id.in_(list(group_ids)))
-        ).scalars().all()]
-    grants = []
-    if not ctx.viewer.machine:
-        pairs = _identity_pairs(db, ctx.wid, ctx.viewer)
-        grants = [{**serialize_grant(db, ctx.wid, g), "via": g.grantee_kind}
-                  for g in grants_for_pairs(db, ctx.wid, pairs)]
+    groups, grants = groups_and_grants_for_viewer(db, ctx.wid, ctx.viewer)
     return success_response({
         "principal": {"kind": ctx.viewer.kind, "email": ctx.viewer.email, "agent_name": ctx.viewer.agent_name,
                       "role": ctx.role},
-        "groups": groups,
-        "grants": grants,
+        "groups": [{"id": g.id, "name": g.name, "kind": g.kind, "builtin": g.kind != "custom"} for g in groups],
+        "grants": [{**serialize_grant(db, ctx.wid, g), "via": g.grantee_kind} for g in grants],
     })
 
 

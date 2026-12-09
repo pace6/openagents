@@ -8,7 +8,13 @@ from app.business.rooms import RoomLifecycleKind
 from app.infrastructure.postgres.conversations import _scope_state
 from app.infrastructure.postgres.network_events import _append_event
 from app.models import Channel, ChannelHumanMember, ChannelMember, SecurityGroup, Workspace, WorkspaceCollaborator, WorkspaceMember
-from app.services.access_model import agent_name_from_source, can_use_agent, can_view_channel, create_grant, is_workspace_member, resolve_principal
+from app.infrastructure.postgres.access_resources import (
+    can_use_agent,
+    can_view_channel,
+    is_workspace_member,
+    resolve_principal,
+)
+from app.services.access_model import agent_name_from_source, create_grant
 from app.services.personal_assistant import is_yumi
 
 

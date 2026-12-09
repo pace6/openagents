@@ -19,13 +19,18 @@ from app.config import config
 from app.infrastructure.postgres.access import workspace_access_snapshot
 from app.infrastructure.postgres.conversations import PostgresUnitOfWork, _scope_state
 from app.models import Channel, FileRecord, KnowledgeEntry, PublicShare, Workspace, WorkspaceMember
-from app.services.access_model import (
-    Principal, can_manage, can_read_file, can_read_knowledge, resource_for_file, resource_for_knowledge,
+from app.infrastructure.postgres.access_resources import (
+    Principal,
+    can_manage,
+    can_read_file,
+    resource_for_file,
+    resource_for_knowledge,
     workspace_human_role,
 )
+from app.services.access_model import can_read_knowledge
 from app.services.knowledge_body import read as read_knowledge_body
 from app.services.web_project_archive import InvalidProjectArchive, open_archive, valid_path
-from app.services.workspace_directory import resolve_workspace
+from app.infrastructure.postgres.access_identity import resolve_workspace
 from app.storage import get_file_store
 
 

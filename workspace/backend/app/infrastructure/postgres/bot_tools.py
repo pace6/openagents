@@ -6,11 +6,10 @@ from sqlalchemy import select
 
 from app.business.bot_posts import BotPostingRoom
 from app.business.bot_tools import BotRoomName, BotToolActor, ConnectorBotMembership, RunBotMembership
+from app.infrastructure.postgres.access_resources import can_view_channel, resolve_message_sender
 from app.infrastructure.postgres.conversations import _message, _scope_state
 from app.models import Channel, ChannelMember, CloudAgentConfig, Node, WorkspaceMember
 from app.services.event_store import Channels, ChatKind, EventMatch, ExactTarget, Latest, Order, POSTED, Projection, ReceiptId, Since
-from app.services.message_attachments import resolve_sender
-from app.services.visibility import can_view_channel
 
 
 class PostgresBotToolIdentityFacts:
@@ -45,9 +44,8 @@ _ROOM_CHAT = EventMatch(chat=ChatKind.INCLUDING_MISSING, exclude_routing=True, u
 
 class PostgresBotRoomReads:
     def rooms(self, bot, requester, *, bot_self):
-        """Keep the legacy sender and room visibility facts until Sharing/Workspace P2."""
         db = _scope_state.get().store.db
-        who = resolve_sender(db, bot.workspace_id, requester)
+        who = resolve_message_sender(db, bot.workspace_id, requester)
         if not bot_self and (who is None or (who.kind == "human" and not who.role)):
             return ()
         rows = db.scalars(select(Channel).join(ChannelMember, Channel.id == ChannelMember.channel_id).where(

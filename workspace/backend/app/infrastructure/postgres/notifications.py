@@ -16,7 +16,7 @@ from app.infrastructure.postgres.conversations import PostgresUnitOfWork, _scope
 from app.models import NotificationRecord, Workspace
 from app.services.notify import schedule_push
 from app.services.unread_window import unread_cutoff_ms
-from app.services.visibility import hidden_channel_names
+from app.infrastructure.postgres.access_resources import hidden_channel_names
 
 
 def notification_cutoff() -> datetime:

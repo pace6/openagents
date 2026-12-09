@@ -155,7 +155,7 @@ def _mask_bf_key(key: str | None) -> str | None:
 
 def _format_workspace(ws: Workspace, members: list, now: datetime, token=None, authorization=None) -> dict:
     from sqlalchemy.orm import object_session
-    from app.services.access_model import resolve_principal, hidden_agent_names
+    from app.boundary.access import resolve_principal, hidden_agent_names
     db = object_session(ws)
     viewer = resolve_principal(db, ws, token, authorization)
     hidden = hidden_agent_names(db, str(ws.id), viewer, members)
@@ -648,7 +648,7 @@ def _connection_management_error(db, workspace, member, token, authorization):
             return json_response(ResponseCode.FORBIDDEN, "Only the connection owner can manage this agent")
     elif authorization and member.owner_email:
         # Unpairing a device does not make its agents available for takeover.
-        from app.services.visibility import resolve_viewer
+        from app.boundary.access import resolve_viewer
         viewer = resolve_viewer(db, workspace, token, authorization)
         if viewer.email != member.owner_email.strip().lower():
             return json_response(ResponseCode.FORBIDDEN, "Only the agent owner can manage this agent")
@@ -800,7 +800,7 @@ def update_member(
         from app.access import resolve_user_role, role_at_least
         from app.boundary.sharing import agent_sharing_operations
         from app.business.agent_sharing import SharingRefused
-        from app.services.visibility import resolve_viewer
+        from app.boundary.access import resolve_viewer
         viewer = resolve_viewer(db, workspace, x_workspace_token, authorization)
         role = resolve_user_role(db, workspace, authorization) if viewer.is_human else None
         with agent_sharing_operations(db, workspace.id, viewer) as (sharing, actor):
@@ -817,7 +817,7 @@ def update_member(
                     "required_inputs", "shared_instructions", "allowed_knowledge", "cost_owner")
     if any(getattr(body, f) is not None for f in owner_fields):
         from app.access import resolve_user_role, role_at_least
-        from app.services.visibility import resolve_viewer
+        from app.boundary.access import resolve_viewer
         _viewer = resolve_viewer(db, workspace, x_workspace_token, authorization)
         _role = resolve_user_role(db, workspace, authorization) if _viewer.is_human else "owner"
         _is_owner = bool(_viewer.email) and (member.owner_email or "").lower() == _viewer.email
@@ -1937,7 +1937,7 @@ def get_channel(
     if not channel:
         return json_response(ResponseCode.NOT_FOUND, "Channel not found")
 
-    from app.services.visibility import resolve_viewer, can_view_channel
+    from app.boundary.access import resolve_viewer, can_view_channel
     viewer = resolve_viewer(db, workspace, x_workspace_token, authorization)
     if not can_view_channel(db, str(workspace.id), viewer, channel):
         return json_response(ResponseCode.FORBIDDEN, "No access to this thread")
@@ -1975,10 +1975,12 @@ def update_channel(
     if not channel:
         return json_response(ResponseCode.NOT_FOUND, "Channel not found")
 
-    from app.services.access_model import (
-        add_channel_participant, can_view_channel, resolve_principal as resolve_viewer,
-        can_manage_thread_settings, normalize_visibility,
+    from app.boundary.access import (
+        can_view_channel,
+        resolve_principal as resolve_viewer,
+        can_manage_thread_settings,
     )
+    from app.services.access_model import add_channel_participant, normalize_visibility
     viewer = resolve_viewer(db, workspace, x_workspace_token, authorization)
     if not can_view_channel(db, str(workspace.id), viewer, channel):
         return json_response(ResponseCode.FORBIDDEN, "No access to this thread")

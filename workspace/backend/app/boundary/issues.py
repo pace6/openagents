@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from app.access import resolve_current_user, role_at_least, verify_workspace_access
 from app.business.issue_discussion import IssueDiscussionPort, LinkedIssueRoom, RequestAgent, SharingMode
 from app.business.issues import IssueAttachmentReader, IssueAuthor, IssueRecord, IssueRejected, IssuesPort, IssueViewer
-from app.services.visibility import resolve_viewer
+from app.boundary.access import resolve_viewer
 from app.services.workspace_directory import resolve_workspace
 
 _operations: IssuesPort

@@ -14,7 +14,7 @@ from app.infrastructure.postgres.access import PostgresSharedEventAccess
 from app.infrastructure.postgres.conversations import _scope_state, open_read_scope
 from app.infrastructure.postgres.request_rights import PostgresIssueRequestFacts, room_request_access
 from app.models import AgentService, Channel, ChannelMember, WorkspaceMember
-from app.services.access_model import can_use_service, channel_participant_emails
+from app.infrastructure.postgres.access_resources import can_use_service, channel_participant_emails
 from app.services.approval_cards import linked_task
 from app.services.message_identity import human_sender_email
 from app.services.room_notices import blocked_notice

@@ -128,11 +128,11 @@ def _bot_answer(db, workspace, room="react", bot="nok", text="ยอดขาย
 def _woken(monkeypatch, allowed=True):
     from unittest.mock import Mock
 
-    from app.services import access_model, bot_reactions, cloud_agent
+    from app.services import bot_reactions, cloud_agent
     wakes = Mock()
     monkeypatch.setattr(cloud_agent._cloud_executor, "submit", wakes)
     monkeypatch.setattr(bot_reactions, "_first_wake", lambda *a: True)
-    monkeypatch.setattr(access_model, "can_use_agent", lambda *a: allowed)
+    monkeypatch.setattr(bot_reactions, "_can_use_agent", lambda *a: allowed)
     return wakes
 
 
@@ -197,8 +197,7 @@ def _run_on_reaction(client, workspace, people, db, monkeypatch, answer):
     _create_thread(client, workspace, name="react", by="mia", visibility="public")
     _bot_answer(db, workspace)
     monkeypatch.setattr(bot_reactions, "_first_wake", lambda *a: True)
-    from app.services import access_model
-    monkeypatch.setattr(access_model, "can_use_agent", lambda *a: True)
+    monkeypatch.setattr(bot_reactions, "_can_use_agent", lambda *a: True)
     agent, trigger = bot_reactions.trigger_for(db, workspace["id"], db.get(EventRecord, "bot-msg"), "mia@acme.test", "👍")
     told = []
 

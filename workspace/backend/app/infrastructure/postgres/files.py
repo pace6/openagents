@@ -7,18 +7,32 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import case, delete, func, or_, select, update
 
-from app.access import verify_workspace_access
+from app.infrastructure.postgres.access_identity import verify_workspace_access
 from app.business.file_publications import PublicationRoom, TicketGrant
 from app.business.files import (
     AgentReader, FileReader, FileRejected, MachineReader, PersonReader, RightFact, RoomAudience, StorageUsage,
     reader_of,
 )
 from app.infrastructure.postgres.conversations import _scope_state
-from app.models import Channel, FileRecord, Node, ProjectPreviewTicket, User, Workspace, WorkspaceMember
-from app.services.access_model import (
-    Principal, _owner_principal, agent_usable_by, can_manage, can_read_file, can_view_channel,
-    channel_participant_emails, explain, file_metadata_many, file_read_clause, filter_files, resource_for_channel,
-    resource_for_file, resource_meta, role_for_email, workspace_human_roles,
+from app.models import Channel, FileRecord, Node, ProjectPreviewTicket, User, Workspace
+from app.infrastructure.postgres.access_resources import workspace_agent
+from app.infrastructure.postgres.access_resources import (
+    Principal,
+    _owner_principal,
+    agent_usable_by,
+    can_manage,
+    can_read_file,
+    can_view_channel,
+    channel_participant_emails,
+    explain,
+    file_metadata_many,
+    file_read_clause,
+    filter_files,
+    resource_for_channel,
+    resource_for_file,
+    resource_meta,
+    role_for_email,
+    workspace_human_roles,
 )
 from app.services.event_store import POSTED, AddressPair, EventMatch, EventStore, Latest, Order, Projection, Service
 
@@ -336,9 +350,7 @@ class PostgresFileAccess:
             return self.person(address[len("human:"):])
         if address.startswith("openagents:"):
             name = address[len("openagents:"):]
-            member = db.execute(select(WorkspaceMember).where(
-                WorkspaceMember.workspace_id == workspace, WorkspaceMember.agent_name == name,
-            )).scalar_one_or_none()
+            member = workspace_agent(db, workspace, name)
             if member is not None:
                 return _reader(Principal("agent", agent_name=name, owner_email=member.owner_email))
         return None
@@ -416,9 +428,7 @@ class PostgresPreviewTickets:
 
     def agent_owner(self, workspace_id, agent_name):
         db, _ = _db()
-        member = db.execute(select(WorkspaceMember).where(
-            WorkspaceMember.workspace_id == db.get(Workspace, workspace_id).id, WorkspaceMember.agent_name == agent_name,
-        )).scalar_one_or_none()
+        member = workspace_agent(db, db.get(Workspace, workspace_id).id, agent_name)
         return (member is not None, member.owner_email if member is not None else None)
 
     def readable(self, workspace_id, reader, record):

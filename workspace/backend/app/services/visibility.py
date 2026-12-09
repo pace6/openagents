@@ -19,11 +19,10 @@ from __future__ import annotations
 
 from typing import Optional, Set
 
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.business.access import WorkspaceAccessSnapshot
-from app.models import Channel, Workspace
+from app.models import Workspace
 from app.services import access_model as _am
 from app.services.access_model import (  # noqa: F401  (re-exported)
     Principal,
@@ -74,15 +73,7 @@ def resolve_viewer(db: Session, workspace: Workspace | WorkspaceAccessSnapshot |
 # ---------------------------------------------------------------------------
 
 def can_view_channel_name(db: Session, workspace_id: str, viewer: Principal, channel_name: Optional[str]) -> bool:
-    """Name-based variant; unknown channels are visible (nothing to protect)."""
-    if viewer.machine or not channel_name:
-        return True
-    ch = db.execute(
-        select(Channel).where(Channel.workspace_id == workspace_id, Channel.name == channel_name)
-    ).scalar_one_or_none()
-    if ch is None:
-        return True
-    return can_view_channel(db, workspace_id, viewer, ch)
+    return _am.can_view_channel_name(db, workspace_id, viewer, channel_name)
 
 
 def hidden_channel_targets(db: Session, workspace_id: str, viewer: Principal) -> Set[str]:

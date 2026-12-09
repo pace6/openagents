@@ -80,8 +80,6 @@ BOT_TOOL_ADAPTER_EDGE_EXCEPTIONS = {
      ("app.services.virtual_replies", "app.boundary.files")): "Agent runtimes (P23–P25).",
     ("app.infrastructure.bot_post_runtime", "app.services.cloud_agent",
      ("app.services.yumi", "app.main")): "Agent runtimes (P23–P25).",
-    ("app.infrastructure.postgres.bot_tools", "app.services.message_attachments",
-     ("app.services.message_attachments", "app.boundary.files")): "Sharing/Workspace push 2.",
 }
 ADAPTER_EDGE_EXCEPTIONS.update(BOT_TOOL_ADAPTER_EDGE_EXCEPTIONS)
 LEGACY_ADAPTER_IMPORTS = {
@@ -94,10 +92,6 @@ LEGACY_ADAPTER_IMPORTS = {
 }
 # These imports are permitted by the tier rules and tracked until their owners move them.
 TEMPORARY_IMPORTS = {
-    ("app.infrastructure.postgres.bot_tools", "app.services.message_attachments", "resolve_sender"):
-        "Sharing/Workspace push 2: project the signed sender for BotRoomReadFacts.rooms.",
-    ("app.infrastructure.postgres.bot_tools", "app.services.visibility", "can_view_channel"):
-        "Sharing/Workspace push 2: read the requester's existing room visibility for BotRoomReadFacts.rooms.",
     ("app.infrastructure.bot_post_runtime", "app.services.grokbot_agent", "touch_contact"):
         "Agent runtimes (P23–P25): commit contact before dispatching a tool with free context.",
     ("app.infrastructure.bot_post_runtime", "app.services.cloud_agent", "_post_response"):
@@ -114,89 +108,14 @@ TEMPORARY_IMPORTS = {
         "Room recipient selection (P21): check the current root before manual continuation.",
     ("app.infrastructure.postgres.room_messages", "app.services.review_handoff", "reviewer_targets"):
         "Workflow slice: review handoff reads the owned request right.",
-    ("app.infrastructure.postgres.scheduled_messages", "app.access", "verify_workspace_access"):
-        "Sharing/Workspace push 2: the Access fact for scheduled event writes.",
-    ("app.infrastructure.postgres.access", "app.access", "approval_decision_actor"):
-        "Sharing/Workspace push 2: the role and profile fact after the approval lock.",
-    ("app.infrastructure.postgres.access", "app.access", "verify_workspace_access"):
-        "Sharing/Workspace push 2: Workspace facts for policy replacement, notification id operations, Routine requests and shared event staging.",
-    ("app.infrastructure.postgres.approvals", "app.access", "resolve_current_user"):
-        "Sharing/Workspace push 2: the profile read for the policy editor.",
     ("app.infrastructure.postgres.approvals", "app.services.approval_cards", "linked_task"):
         "Tasks slice: the linked task read before approval parking or restoration.",
     ("app.infrastructure.postgres.held_work", "app.services.approval_cards", "linked_task"):
         "Tasks slice: look up the linked task before parking or releasing held work.",
-    ("app.infrastructure.postgres.agent_sharing", "app.services.access_model", "can_manage"):
-        "Sharing/Workspace push 2: the resource-management fact for grant operations.",
-    ("app.infrastructure.postgres.agent_sharing", "app.services.access_model", "grantee_label"):
-        "Sharing/Workspace push 2: the grantee label and identifier fallback for grant previews.",
-    ("app.infrastructure.postgres.held_work", "app.services.access_model", "can_use_service"):
-        "Sharing/Workspace push 2: the fresh service act fact before held release.",
-    ("app.infrastructure.postgres.request_rights", "app.services.access_model", "can_use_service"):
-        "Sharing/Workspace push 2: service act for starter authorization and service listings.",
-    ("app.infrastructure.postgres.room_messages", "app.services.access_model", "can_use_service"):
-        "Sharing/Workspace push 2: service act for room message routing.",
-    ("app.infrastructure.postgres.request_rights", "app.services.access_model", "can_start_agent_thread"):
-        "Sharing/Workspace push 2: the explicit-start fact for agent starter authorization.",
-    ("app.routers.events", "app.services.access_model", "can_start_agent_thread"):
-        "Sharing/Workspace push 2: explicit start for raw room creation.",
-    ("app.routers.network", "app.services.access_model", "can_start_agent_thread"):
-        "Sharing/Workspace push 2: explicit start in discovery capabilities.",
-    ("app.infrastructure.postgres.request_rights", "app.services.access_model", "explicit_agent_access"):
-        "Sharing/Workspace push 2: explicit act facts for the bulk room roster.",
-    ("app.infrastructure.postgres.request_rights", "app.services.access_model", "explain"):
-        "Sharing/Workspace push 2: explicit act without room sharing for a single room request.",
-    ("app.infrastructure.postgres.watches", "app.services.access_model", "can_use_agent"):
-        "Sharing/Workspace push 2: the agent act fact used by Watch.",
-    ("app.routers.network", "app.services.access_model", "agent_usable_by"):
-        "Sharing/Workspace push 2: bulk live act in discovery.",
-    ("app.routers.sharing", "app.services.access_model", "agent_usable_by"):
-        "Sharing/Workspace push 2: bulk live act in the room roster and agent directory.",
-    ("app.routers.agent_profile", "app.services.access_model", "agent_usable_by"):
-        "Sharing/Workspace push 2: bulk live act for the agent profile.",
-    ("app.routers.agent_profile", "app.services.visibility", "can_use_agent"):
-        "Sharing/Workspace push 2: generic agent act for the agent profile.",
-    ("app.routers.sharing", "app.services.visibility", "can_use_agent"):
-        "Sharing/Workspace push 2: generic agent act for pinning an agent.",
-    ("app.infrastructure.postgres.rooms", "app.services.access_model", "can_use_agent"):
-        "Sharing/Workspace push 2: generic agent act for room lifecycle and raw room members.",
-    ("app.services.bot_reactions", "app.services.access_model", "can_use_agent"):
-        "Sharing/Workspace push 2: generic agent act at the bot reaction entry.",
-    ("app.infrastructure.postgres.issue_discussion", "app.services.access_model", "explain"):
-        "Sharing/Workspace push 2: the explicit agent act fact used by Issues.",
-    ("app.routers.network", "app.services.visibility", "hidden_agent_names"):
-        "Sharing/Workspace push 2: bulk directory visibility in discovery.",
-    ("app.routers.sharing", "app.services.visibility", "hidden_agent_names"):
-        "Sharing/Workspace push 2: bulk visibility in the agent directory.",
-    ("app.routers.workspaces", "app.services.access_model", "hidden_agent_names"):
-        "Sharing/Workspace push 2: bulk visibility in Workspace reads.",
-    ("app.infrastructure.postgres.room_messages", "app.services.visibility", "hidden_agent_names"):
-        "Sharing/Workspace push 2: bulk visibility in room routing.",
-    ("app.infrastructure.postgres.access", "app.services.room_agent_event_access", "scoped_node"):
-        "Sharing/Workspace push 2: the scoped connection lookup for an event write.",
-    ("app.infrastructure.postgres.notifications", "app.services.visibility", "hidden_channel_names"):
-        "Sharing/Workspace push 2: the room visibility fact for the notification inbox.",
-    ("app.infrastructure.postgres.public_shares", "app.services.workspace_directory", "resolve_workspace"):
-        "Sharing/Workspace push 2: locate the named Workspace before checking artifact credentials.",
-    ("app.infrastructure.postgres.public_shares", "app.services.access_model", "workspace_human_role"):
-        "Sharing/Workspace push 2: current membership of the link creator or approver.",
-    ("app.infrastructure.postgres.public_shares", "app.services.access_model", "can_manage"):
-        "Sharing/Workspace push 2: the artifact and embedded-image management facts.",
-    ("app.infrastructure.postgres.public_shares", "app.services.access_model", "can_read_file"):
-        "Sharing/Workspace push 2: file readability in the artifact link and embedded-image checks.",
     ("app.infrastructure.postgres.public_shares", "app.services.access_model", "can_read_knowledge"):
         "Knowledge slice: entry readability in the artifact link check.",
     ("app.infrastructure.postgres.public_shares", "app.services.knowledge_body", "read"):
         "Knowledge slice: the current entry body for copies and digests.",
-    ("app.infrastructure.postgres.files", "app.access", "verify_workspace_access"):
-        "Sharing/Workspace push 2: the Access facts for a file event's credential (FileEvents) "
-        "and a file move's member check (FileAccess.credential_holds).",
-    ("app.infrastructure.postgres.files", "app.services.access_model", "workspace_human_roles"):
-        "Access: the PreviewTickets adapter reads a person's Workspace role itself, to rebuild a "
-        "preview ticket's reader (PreviewTickets.role).",
-    ("app.infrastructure.postgres.files", "app.models", "WorkspaceMember"):
-        "Access: the PreviewTickets adapter reads an agent's membership itself, to rebuild a "
-        "preview ticket's reader (PreviewTickets.agent_owner).",
     ("app.services.web_project_archive", "app.business.file_publications", "open_bundle"):
         "Sharing/Workspace: public shares open a web project's bundle through this forwarding module "
         "until they read bundles through Files' port.",

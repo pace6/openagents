@@ -588,13 +588,13 @@ class TestPollResolveCache:
         params = {'network': workspace['id'], 'type': 'workspace.message.posted'}
         headers = {'X-Workspace-Token':workspace['token']}
         assert client.get('/v1/events', params=params, headers=headers).status_code == 200
-        from app.services import visibility
-        original = visibility.resolve_viewer
+        from app.boundary import access
+        original = access.resolve_viewer
         calls = []
         def resolve(*args, **kwargs):
             calls.append(True)
             return original(*args, **kwargs)
-        monkeypatch.setattr(visibility, 'resolve_viewer', resolve)
+        monkeypatch.setattr(access, 'resolve_viewer', resolve)
         client.get('/v1/events', params=params, headers={**headers, **extra_headers})
         assert calls
 

@@ -7,7 +7,12 @@ from app.infrastructure.postgres.approvals import agent_owner_email
 from app.infrastructure.postgres.conversations import _scope_state
 from app.infrastructure.postgres.request_rights import room_request_access
 from app.models import ApprovalRequest, Channel, ChannelMember, User, WorkspaceMember
-from app.services.access_model import can_view_channel, channel_participant_emails, create_grant, is_workspace_member
+from app.infrastructure.postgres.access_resources import (
+    can_view_channel,
+    channel_participant_emails,
+    is_workspace_member,
+)
+from app.services.access_model import create_grant
 
 
 def _store():

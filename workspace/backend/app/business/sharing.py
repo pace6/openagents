@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import Literal, Protocol
 
 from app.business.access import SharedEventAccess, authorized_message
+from app.business.access import agent_service_right as agent_service_right
 from app.business.approval_cards import STATUS_APPROVED, request_text, serialize
 from app.business.approvals import ApprovalRecord, ApprovalWorkspace, HeldApprovalStaging, TaskSubject, held_approval_draft
 from app.business.conversations import Message
@@ -25,81 +26,6 @@ class SharingDecisionRefused(ValueError):
     def __init__(self, status: int, message: str):
         super().__init__(message)
         self.status = status
-
-
-@dataclass(frozen=True, slots=True)
-class Explanation:
-    allowed: bool
-    reason: str
-    text: str
-
-    def as_dict(self) -> dict:
-        return {"allowed": self.allowed, "reason": self.reason, "text": self.text}
-
-
-class ResourceGrantFact(Protocol):
-    grantee_kind: str
-    grantee_id: str
-    granted_by: str | None
-    rights: list[str] | None
-
-
-class AgentRights(Protocol):
-    def assistant(self) -> bool | None: ...
-
-    def owns_resource(self) -> bool: ...
-
-    def grants(self) -> Collection[ResourceGrantFact]: ...
-
-    def group_label(self, group: str) -> str: ...
-
-    def shared_in_room(self) -> bool: ...
-
-    def owner_access(self) -> tuple[str, Explanation] | None: ...
-
-
-def grants_right(rights, right: str) -> bool:
-    rights = rights or []
-    return right in rights or (right == "read" and "act" in rights)
-
-
-def agent_service_right(facts: AgentRights, *, kind: str, principal: str, admin: bool,
-                        visibility: str | None, right: str, workspace: bool, inherit: bool,
-                        include_thread_sharing: bool) -> Explanation:
-    if principal == "machine":
-        return Explanation(True, "machine", "Machine credential without agent identity (legacy full access).")
-    assistant = facts.assistant() if kind == "agent" else None
-    if assistant is not None:
-        return Explanation(assistant and right in ("read", "act"), "personal",
-                           "Yumi is a personal assistant and cannot be shared.")
-    if facts.owns_resource():
-        return Explanation(True, "owner", "You own this.")
-    if visibility == "public" and right in ("read", "act"):
-        return Explanation(True, "public", "This is public to everyone in the workspace.")
-    if workspace:
-        grants = facts.grants()
-        direct = next((grant for grant in grants if grant.grantee_kind != "group" and grants_right(grant.rights, right)), None)
-        if direct:
-            if principal == "agent" and direct.grantee_kind == "human":
-                return Explanation(True, "inherited_from_owner",
-                                   f"Your owner ({direct.grantee_id}) was granted access, and you inherit it.")
-            return Explanation(True, "grant", f"You were granted access by {direct.granted_by or 'the owner'}.")
-        group = next((grant for grant in grants if grant.grantee_kind == "group" and grants_right(grant.rights, right)), None)
-        if group:
-            name = facts.group_label(group.grantee_id)
-            return Explanation(True, f"group:{name}", f"Granted to the group “{name}”, which includes you.")
-    if include_thread_sharing and kind == "agent" and right in ("read", "act") and workspace and facts.shared_in_room():
-        return Explanation(True, "thread_sharing", "The owner shared this agent with the people in your thread.")
-    if principal == "agent" and inherit:
-        owner = facts.owner_access()
-        if owner is not None:
-            email, inherited = owner
-            if inherited.allowed:
-                return Explanation(True, "inherited_from_owner",
-                                   f"Your owner ({email}) can access this ({inherited.reason}); you inherit it.")
-    if admin and principal == "human":
-        return Explanation(False, "admin_metadata", "Admins see only metadata of private things; the owner can share it.")
-    return Explanation(False, "denied", "You do not have access to this.")
 
 
 def service_agent_available(agent: RequestAgent | None, owner: str) -> bool:

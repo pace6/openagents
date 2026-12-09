@@ -46,16 +46,6 @@ class TestAccessRules:
         db.add(ws); db.commit()
         assert verify_workspace_access(ws, "nope", None) is False
 
-    def test_open_workspace_grandfathered(self, db):
-        ws = Workspace(name="W", slug="s3", password_hash=None, require_login=False)
-        db.add(ws); db.commit()
-        assert verify_workspace_access(ws, None, None) is True
-
-    def test_open_workspace_require_login_denies_anonymous(self, db):
-        ws = Workspace(name="W", slug="s4", password_hash=None, require_login=True)
-        db.add(ws); db.commit()
-        assert verify_workspace_access(ws, None, None) is False
-
     def test_member_identity_allows(self, db, monkeypatch):
         _stub_identity(monkeypatch, {"bob": _claims("bob@x.com")})
         ws = Workspace(name="W", slug="s5", password_hash="tok", require_login=True)

@@ -24,14 +24,18 @@ from app.models import (
     Channel, FileRecord, Issue, IssueAgentSharing, IssueComment, IssueThread, KanbanTask,
     KnowledgeEntry, User, Workspace, WorkspaceMember, WorkspaceMembership,
 )
-from app.services.access_model import (
-    Principal, can_read_knowledge, explain, resource_for_agent, resource_for_channel,
+from app.infrastructure.postgres.access_resources import (
+    Principal,
+    explain,
+    resource_for_agent,
+    resource_for_channel,
 )
+from app.services.access_model import can_read_knowledge
 from app.services.event_store import (
     Channels, ChatKind, EventMatch, LatestMessage, ReceiptId, StartsWith,
 )
 from app.services.personal_assistant import is_yumi
-from app.services.visibility import can_view_channel_name
+from app.infrastructure.postgres.access_resources import can_view_channel_name
 
 
 def _store():

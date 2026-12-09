@@ -17,3 +17,8 @@ def is_guest_email(email: Optional[str]) -> bool:
 
 def is_guest_agent(member) -> bool:
     return member is not None and is_guest_email(getattr(member, "owner_email", None))
+
+
+def guest_agent_id(email: str | None) -> str | None:
+    local = (email or "").strip().lower().split("@", 1)[0]
+    return local[len("guest-"):] if is_guest_email(email) and local.startswith("guest-") else None

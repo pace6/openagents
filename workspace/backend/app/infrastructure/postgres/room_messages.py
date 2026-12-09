@@ -35,12 +35,13 @@ from app.services.room_membership import join_channel_as_human
 from app.services.room_notices import blocked_notice_text, stage_system_notice
 from app.infrastructure.postgres.stop_history import PostgresStopHistory
 from app.services.workspace_people import upsert_human_collaborator
-from app.services.access_model import can_use_service, resolve_principal
+from app.infrastructure.postgres.access_resources import can_use_service, resolve_principal
 from app.services.agent_sessions import validate_session
 from app.services.event_delivery import deliver_posted_snapshot, event_payload, notify_hosted_reply, publish_event_snapshot, publish_notices
 from app.services.guest_identity import is_guest_agent, is_guest_source
 from app.services.message_identity import human_sender_email
-from app.services.visibility import Viewer, can_view_channel, hidden_agent_names
+from app.infrastructure.postgres.access_resources import can_view_channel, hidden_agent_names
+from app.services.visibility import Viewer
 
 
 @dataclass(frozen=True)

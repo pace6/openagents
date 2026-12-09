@@ -7,7 +7,7 @@ from sqlalchemy import text, update
 
 from app import cache
 from app.models import Channel, ChannelHumanMember, EventRecord, User, WorkspaceMember, WorkspaceMembership
-import app.services.access_model as access_model
+from app.infrastructure.postgres import access_resources
 from app.services.access_model import Principal, hidden_channel_names
 from tests.test_people_messaging import people, quiet_side_effects, _as  # noqa: F401
 
@@ -26,12 +26,12 @@ def memory_cache(monkeypatch):
 def computed(monkeypatch):
     """Counts real (uncached) hidden-thread computations."""
     calls = SimpleNamespace(n=0)
-    real = access_model._hidden_channel_names
+    real = access_resources._hidden_channel_names
 
     def counting(*args, **kwargs):
         calls.n += 1
         return real(*args, **kwargs)
-    monkeypatch.setattr(access_model, '_hidden_channel_names', counting)
+    monkeypatch.setattr(access_resources, '_hidden_channel_names', counting)
     return calls
 
 

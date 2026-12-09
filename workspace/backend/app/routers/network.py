@@ -475,7 +475,7 @@ def discover(
 
     # v1.1 visibility: a signed-in person does not see private threads they
     # are not in, nor personal agents they were not granted. Machines see all.
-    from app.services.visibility import hidden_agent_names, hidden_channel_names, resolve_viewer
+    from app.boundary.access import hidden_agent_names, hidden_channel_names, resolve_viewer
     viewer = resolve_viewer(db, workspace, x_workspace_token, authorization)
 
     # Hide removed agents — removal is a soft-delete (status='removed') so a
@@ -503,7 +503,8 @@ def discover(
     hidden_agents = hidden_agent_names(db, str(workspace.id), viewer, members)
     # Runtime (device) liveness for the "runtime offline" signal.
     runtime_by_id = runtime_status_by_node(db, workspace, now)
-    from app.services.access_model import agent_usable_by, legacy_agent_visibility, normalize_visibility, can_start_agent_thread
+    from app.boundary.access import agent_usable_by, legacy_agent_visibility, can_start_agent_thread
+    from app.services.access_model import normalize_visibility
     usable = agent_usable_by(db, str(workspace.id), [m.agent_name for m in members])
     from app.boundary.sharing import shared_agent_names
     thread_shared = shared_agent_names(db, workspace.id)

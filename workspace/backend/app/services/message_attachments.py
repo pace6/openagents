@@ -26,9 +26,8 @@ from app.services.event_store import BetweenTimes, EventMatch, EventStore, Exact
 import base64
 import logging
 
-from sqlalchemy import select
-
 from app.business.files import MAX_ATTACHED_FILES
+from app.services.access_model import resolve_message_sender as resolve_sender
 
 logger = logging.getLogger(__name__)
 
@@ -44,25 +43,6 @@ _TEXT_SUFFIXES = (".txt", ".md", ".csv", ".tsv", ".json", ".yaml", ".yml", ".xml
 def is_text_file(content_type: str, filename: str) -> bool:
     ct = (content_type or "").split(";")[0].strip().lower()
     return ct.startswith("text/") or ct in _TEXT_TYPES or (filename or "").lower().endswith(_TEXT_SUFFIXES)
-
-
-def resolve_sender(db, workspace_id: str, source: str):
-    """The principal who sent the message, for the read check."""
-    from app.models import Workspace, WorkspaceMember
-    from app.services.access_model import Principal, role_for_email
-    wid = str(workspace_id)
-    if source.startswith("human:") and "@" in source:
-        email = source[len("human:"):]
-        ws = db.get(Workspace, wid)
-        return Principal("human", email=email, role=role_for_email(db, ws, email) if ws else None, workspace_id=wid)
-    if source.startswith("openagents:"):
-        name = source[len("openagents:"):]
-        m = db.execute(select(WorkspaceMember).where(
-            WorkspaceMember.workspace_id == wid, WorkspaceMember.agent_name == name,
-        )).scalar_one_or_none()
-        if m is not None:
-            return Principal("agent", agent_name=name, owner_email=m.owner_email, workspace_id=wid)
-    return None
 
 
 def _items(payload) -> list:

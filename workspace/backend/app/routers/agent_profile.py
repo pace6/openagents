@@ -148,7 +148,7 @@ def _grant_count(db: Session, workspace_id: str, agent: str) -> int:
 def _resolve(db, network, agent, x_workspace_token, authorization):
     """Common prelude: workspace → access → viewer → member (visibility-aware).
     Returns (workspace, viewer, member, error_response)."""
-    from app.services.visibility import can_use_agent, resolve_viewer
+    from app.boundary.access import can_use_agent, resolve_viewer
     workspace = _resolve_workspace(db, network)
     if not workspace:
         return None, None, None, json_response(ResponseCode.NOT_FOUND, "Network not found")
@@ -196,7 +196,7 @@ def agent_profile(
     authorization: Optional[str] = Header(None),
 ):
     from app.access import resolve_user_role, role_at_least
-    from app.services.visibility import is_agent_owner
+    from app.boundary.access import is_agent_owner
 
     workspace, viewer, member, err = _resolve(db, network, agent, x_workspace_token, authorization)
     if err is not None:
@@ -209,7 +209,7 @@ def agent_profile(
         can_manage = is_agent_owner(viewer, member)
 
     knowledge = _knowledge_by_slugs(db, workspace.id, member.allowed_knowledge or [])
-    from app.services.access_model import agent_usable_by, legacy_agent_visibility
+    from app.boundary.access import agent_usable_by, legacy_agent_visibility
     usable = agent_usable_by(db, str(workspace.id), [member.agent_name]).get(member.agent_name, {})
     profile = {
         "agent_name": member.agent_name,

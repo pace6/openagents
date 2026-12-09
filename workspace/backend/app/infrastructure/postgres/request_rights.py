@@ -16,13 +16,20 @@ from app.models import (
     AgentService, Channel, ChannelAgentSharing, ChannelHumanMember, ChannelMember, ThreadGuest, ThreadGuestLink, User,
     WorkspaceMember, WorkspaceMembership,
 )
-from app.services.access_model import (
-    Principal, active_grants, can_start_agent_thread, can_use_service, channel_participant_emails,
-    explicit_agent_access, explain, grants_for_pairs, resource_for_agent,
+from app.infrastructure.postgres.access_resources import (
+    Principal,
+    active_grants,
+    can_start_agent_thread,
+    can_use_service,
+    channel_participant_emails,
+    explicit_agent_access,
+    explain,
+    grants_for_pairs,
+    resource_for_agent,
 )
 from app.services.guest_identity import GUEST_CAPABILITY, is_guest_agent, is_guest_email
 from app.services.personal_assistant import is_personal_channel, is_yumi
-from app.services.room_agent_event_access import guest_agent_live
+from app.infrastructure.postgres.access_resources import guest_agent_live
 
 
 @dataclass(frozen=True)

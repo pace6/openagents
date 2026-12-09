@@ -9,7 +9,7 @@ from openagents.core.onm_events import Event
 from openagents.core.onm_mods import EventRejected
 from sqlalchemy import func, select
 
-from app.access import resolve_current_user
+from app.infrastructure.postgres.access_identity import resolve_current_user
 from app.business.approval_cards import STATUS_PENDING, serialize
 from app.business.approval_policy import RISKS, normalize_email
 from app.business.approvals import HeldApprovalKind, PublicArtifactApproval, SpecialApprovalKind

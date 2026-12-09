@@ -2,7 +2,7 @@
 
 from sqlalchemy import select
 
-from app.access import verify_workspace_access
+from app.infrastructure.postgres.access_identity import verify_workspace_access
 from app.business.room_messages import RoomAddress, RoomMessageStaging, RoomPostMessage
 from app.business.scheduling import RoutinePost
 from app.infrastructure.postgres.conversations import _scope_state

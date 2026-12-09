@@ -29,6 +29,11 @@ _ONCE_PER_S = 60
 _QUOTE_CHARS = 300
 
 
+def bind_reaction_access(can_use_agent):
+    global _can_use_agent
+    _can_use_agent = can_use_agent
+
+
 def reaction_of(event_data: dict):
     """The reaction a trigger stands for, or None for an ordinary message."""
     meta = event_data.get("metadata") or {}
@@ -51,7 +56,6 @@ def _first_wake(event_id: str, email: str, emoji: str) -> bool:
 def trigger_for(db, workspace_id: str, message, email: str, emoji: str):
     """(agent name, trigger event) the reaction wakes, or None when it wakes nobody."""
     from app.models import CloudAgentConfig, WorkspaceMember
-    from app.services.access_model import can_use_agent
     from app.services.cloud_agent import speaker_label
     from app.services.message_attachments import resolve_sender
 
@@ -70,7 +74,7 @@ def trigger_for(db, workspace_id: str, message, email: str, emoji: str):
         return None
     person = f"human:{email}"
     principal = resolve_sender(db, wid, person)
-    if principal is None or not can_use_agent(db, wid, principal, member):
+    if principal is None or not _can_use_agent(db, wid, principal, member):
         return None
     who = speaker_label(person, {})
     said = " ".join(((message.payload or {}).get("content") or "").split())

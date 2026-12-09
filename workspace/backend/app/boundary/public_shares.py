@@ -4,7 +4,7 @@ from contextlib import contextmanager
 
 from app.access import verify_workspace_access
 from app.business.public_shares import PublicLinkStaging, PublicSharePort, PublicShareRefused
-from app.services.visibility import resolve_viewer
+from app.boundary.access import resolve_viewer
 
 
 _operations: PublicSharePort

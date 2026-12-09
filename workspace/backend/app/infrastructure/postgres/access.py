@@ -1,12 +1,12 @@
 """Use the request's session and Access's existing credential and profile rules."""
 
 from dataclasses import replace
-from app.access import approval_decision_actor, verify_workspace_access
 from app.business.access import (
     DecisionActor, ScopedMessageCredential, SharedMessageCredential, WorkspaceAccessSnapshot, WorkspaceCollaboratorAccess,
 )
+from app.infrastructure.postgres.access_identity import approval_decision_actor, verify_workspace_access
 from app.infrastructure.postgres.conversations import _scope_state
-from app.services.room_agent_event_access import scoped_node
+from app.infrastructure.postgres.access_resources import scoped_node
 
 
 def workspace_access_snapshot(workspace):

@@ -52,7 +52,7 @@ from app.business.agent_sharing import AgentInvitation, SharingRefused, valid_em
 from app.database import get_db
 from app.models import AgentPin, Channel, ChannelHumanMember, ChannelMember, FileRecord, User, Workspace, WorkspaceMember
 from app.response import ResponseCode, json_response, success_response
-from app.services.access_model import is_workspace_member as _is_workspace_member
+from app.boundary.access import is_workspace_member as _is_workspace_member
 from app.services.message_staging import try_stage_message_blocking
 from app.routers.network import (
     _resolve_workspace,
@@ -62,13 +62,9 @@ from app.routers.network import (
     runtime_status_by_node,
 )
 from app.services.notify import notify
-from app.services.access_model import (
-    agent_usable_by,
-    legacy_agent_visibility,
-    normalize_visibility,
-    resource_for_channel,
-)
-from app.services.access_model import can_manage as _can_manage_resource
+from app.boundary.access import agent_usable_by, legacy_agent_visibility
+from app.services.access_model import normalize_visibility, resource_for_channel
+from app.boundary.access import can_manage as _can_manage_resource
 from app.services.event_store import (
     Channel as EventChannel,
     EventMatch,
@@ -78,16 +74,18 @@ from app.services.event_store import (
     Service,
     Whole,
 )
+from app.boundary.access import (
+    can_use_agent,
+    can_view_channel,
+    hidden_agent_names,
+    is_agent_owner,
+    resolve_viewer,
+)
 from app.services.visibility import (
     Viewer,
     add_channel_participant,
-    can_use_agent,
-    can_view_channel,
     channel_participant_emails,
-    hidden_agent_names,
-    is_agent_owner,
     remove_channel_participant,
-    resolve_viewer,
 )
 from openagents.core.onm_events import Event
 
@@ -214,7 +212,7 @@ def _can_manage_channel(db: Session, ctx: _Ctx, channel: Channel) -> bool:
     from app.services.personal_assistant import is_personal_channel
     if is_personal_channel(db, channel):
         return False
-    from app.services.access_model import can_manage_thread_settings
+    from app.boundary.access import can_manage_thread_settings
     if can_manage_thread_settings(db, ctx.viewer, channel):
         return True
     participant = bool(ctx.viewer.email and ctx.viewer.email in channel_participant_emails(db, channel))
@@ -319,7 +317,7 @@ def list_participants(
         })
 
     from app.models import ChannelAgentSharing
-    from app.services.access_model import can_manage_thread_settings
+    from app.boundary.access import can_manage_thread_settings
     participant = bool(ctx.viewer.email and ctx.viewer.email in people)
     manage = can_manage_thread_settings(db, ctx.viewer, ch, people=people)
     own_agents = [a for a in agents if ctx.viewer.email and _norm(a["owner_email"]) == ctx.viewer.email]
@@ -413,7 +411,7 @@ def remove_participant(
         return json_response(ResponseCode.BAD_REQUEST, "A valid email is required")
     is_self = bool(ctx.viewer.email) and ctx.viewer.email == email
     is_owner = bool(ctx.viewer.email) and ctx.viewer.email == _norm(ch.owner_email)
-    from app.services.access_model import can_manage_thread_settings
+    from app.boundary.access import can_manage_thread_settings
     if not is_self and not can_manage_thread_settings(db, ctx.viewer, ch):
         return json_response(ResponseCode.FORBIDDEN, "Only the thread owner or an admin can remove other people")
     if email == _norm(ch.owner_email):

@@ -12,7 +12,8 @@ from app.config import config
 from app.infrastructure.postgres.agent_consent import PostgresConsentAccess
 from app.infrastructure.postgres.conversations import _scope_state
 from app.models import ChannelAgentSharing, SecurityGroup, User, WorkspaceInvite, WorkspaceMember, WorkspaceMembership
-from app.services.access_model import Resource, active_grants, can_manage, create_grant, grantee_label, revoke_grant, revoke_grants
+from app.infrastructure.postgres.access_resources import Resource, active_grants, can_manage, grantee_label
+from app.services.access_model import create_grant, revoke_grant, revoke_grants
 from app.services.personal_assistant import is_yumi
 
 
