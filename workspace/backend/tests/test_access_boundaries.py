@@ -90,6 +90,13 @@ def test_token_resolve_maps_a_lookup_miss_to_the_not_found_message(client, acces
     assert "Invalid or expired" in response.json()["message"]
 
 
+def test_token_resolve_maps_the_found_workspace(client, access_http):
+    """A machine credential that finds a Workspace returns its id, slug and name."""
+    workspace, _ = access_http
+    found = saved(client.post("/v1/token/resolve", json={"token": workspace.password_hash}))
+    assert (found["workspace_id"], found["slug"], found["name"]) == (str(workspace.id), "credentials", "Credentials")
+
+
 def test_token_resolve_requires_a_token_field(client, access_http):
     """A missing required token is a validation error."""
     assert client.post("/v1/token/resolve", json={}).status_code == 422

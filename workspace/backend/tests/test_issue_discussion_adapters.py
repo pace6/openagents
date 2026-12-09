@@ -1,6 +1,7 @@
 """Checks of issue discussion and signal ports."""
 
 import asyncio
+import logging
 from contextlib import nullcontext
 from datetime import date, datetime, timedelta, timezone
 from unittest.mock import Mock
@@ -16,13 +17,14 @@ from app.business.room_messages import RoomAddress, RoomChanges, RoomMessageRece
 from app.business.room_post_rules import ActiveRoomWorkflow, RoomPostingIdentity
 from app.business.room_routing import HumanMentionRule
 from app.business.rooms import RoomLifecyclePort
+from app.infrastructure.postgres.approvals import PostgresApprovals
 from app.infrastructure.postgres.conversations import PostgresMessages, PostgresUnitOfWork, open_read_scope
 from app.infrastructure.postgres.issue_discussion import PostgresIssueDiscussionStore, PostgresIssueWorkRooms
 from app.infrastructure.postgres.issues import PostgresIssueBoards, PostgresIssueSignals, PostgresIssues
 from app.infrastructure.postgres.notifications import PostgresNotifications
 from app.infrastructure.postgres.room_messages import PostgresRoomPosting, open_room_post_scope
 from app.models import (
-    Channel, ChannelMember, EventRecord, Issue, IssueBoard, IssueComment, IssueThread,
+    ApprovalRequest, Channel, ChannelMember, EventRecord, Issue, IssueBoard, IssueComment, IssueThread,
     KanbanTask, NotificationRecord, User, WorkflowRun, Workspace, WorkspaceMember, WorkspaceMembership,
 )
 
@@ -62,6 +64,45 @@ def test_discussion_reads_the_saved_comments_without_rooms(db, member_issue):
     comments = [(entry["id"], entry["content"]) for entry in discussion if entry["kind"] == "comment"]
     assert comments[:1] == [("human", "Please check the release.")]
     assert discussion[-1]["author"] == "openagents:agent-alpha"
+
+
+def test_discussion_shows_work_room_agent_replies_as_results_in_time_then_id_order(db, member_issue):
+    """IssueDiscussionStore.discussion adds a work room's agent chat as results, not thinking or team-room chat."""
+    issue = member_issue
+    at = datetime(2026, 2, 10, 9, tzinfo=timezone.utc)
+    work = Channel(workspace_id=issue.workspace_id, name="historical-work", visibility="public")
+    team = Channel(workspace_id=issue.workspace_id, name="linked-chat", visibility="public", is_channel=True)
+    db.add_all([work, team, IssueComment(id="b-comment", issue_id=issue.id, author=issue.created_by,
+                                         kind="comment", content="My note", created_at=at)])
+    for name, kind, origin in (("a-reply", "chat", work), ("hidden", "thinking", work), ("not-work", "chat", team)):
+        db.add(EventRecord(id=name, network_id=issue.workspace_id, target=f"channel/{origin.name}",
+                           source="openagents:agent-alpha", type="workspace.message.posted",
+                           timestamp=int(at.timestamp() * 1000), payload={"content": name, "message_type": kind}))
+    db.commit()
+
+    with open_read_scope(db, issue.workspace_id):
+        discussion = PostgresIssueDiscussionStore().discussion(issue, [work, team])
+
+    assert [(entry["id"], entry["kind"]) for entry in discussion] == [("a-reply", "result"), ("b-comment", "comment")]
+    assert discussion[0]["reply_channel_name"] == "historical-work"
+
+
+def test_approval_discussion_selects_issue_requests_in_the_named_rooms(db, member_issue):
+    """Approvals.discussion returns this Workspace's issue agent requests held in the linked rooms."""
+    here = member_issue.workspace_id
+    other = Workspace(name="Other")
+    db.add(other)
+    db.flush()
+    for key, workspace, room, kind in (("held", here, "work", "issue_agent_request"),
+                                       ("elsewhere", here, "general", "issue_agent_request"),
+                                       ("other-kind", here, "work", "agent_action"),
+                                       ("foreign", other.id, "work", "issue_agent_request")):
+        db.add(ApprovalRequest(id=key, workspace_id=workspace, channel_name=room, requested_by="agent-alpha",
+                               kind=kind, action="Review"))
+    db.commit()
+
+    with open_read_scope(db, here):
+        assert [row.id for row in PostgresApprovals().discussion(here, ["work"])] == ["held"]
 
 
 def test_issue_save_round_trips_then_clears_a_calendar_date(db, engine,member_issue):
@@ -139,8 +180,8 @@ def test_delete_removes_the_board_row_on_commit(db, engine,member_issue):
         assert reader.get(IssueBoard, "shipping") is None
 
 
-def test_issue_delete_clears_comments_and_room_links_but_keeps_the_task(db, engine,member_issue):
-    """Issues.delete applies the issue foreign keys when the caller commits."""
+def test_issue_delete_clears_comments_and_room_links_but_keeps_the_task(db, engine, member_issue, caplog):
+    """Issues.delete writes the audit line and applies the issue foreign keys when the caller commits."""
     workspace_id, issue_id = member_issue.workspace_id, member_issue.id
     room = Channel(workspace_id=workspace_id, name="issue-work-existing", status="active")
     db.add(room)
@@ -156,10 +197,12 @@ def test_issue_delete_clears_comments_and_room_links_but_keeps_the_task(db, engi
     note_id, room_id = note.id, room.id
     db.commit()
 
-    with open_read_scope(db, workspace_id):
-        PostgresIssues().delete(member_issue, [], "alice@issue.test")
+    with open_read_scope(db, workspace_id), caplog.at_level(logging.INFO, logger="app.routers.issues"):
+        PostgresIssues().delete(member_issue, [room], "alice@issue.test")
         db.commit()
 
+    assert [record.getMessage() for record in caplog.records if record.name == "app.routers.issues"] == [
+        f"issue deleted ws={workspace_id} id=card title='100%_ready' by=alice@issue.test retired=['issue-work-existing']"]
     with Session(engine) as reader:
         assert reader.get(Issue, issue_id) is None
         assert reader.get(IssueComment, note_id) is None

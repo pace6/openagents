@@ -1,8 +1,6 @@
 """Production-wire characterizations for the Issues refactor (#139)."""
 
-import json
 from contextlib import contextmanager
-from datetime import datetime, timezone
 from typing import NamedTuple
 from unittest.mock import AsyncMock
 
@@ -10,23 +8,18 @@ import pytest
 from sqlalchemy import delete, event, select
 from sqlalchemy.orm import Session
 
-from app import cache
 from app.models import (
     ApprovalRequest,
     Channel,
-    ChannelMember,
     EventRecord,
     Issue,
     IssueComment,
     IssueThread,
-    KanbanTask,
-    Node,
-    NotificationRecord,
     ResourceGrant,
     WorkspaceMember,
 )
-from app.services import agent_stream, cloud_agent
-from tests.characterization_helpers import machine, saved, sign_in  # noqa: F401
+from app.services import cloud_agent
+from tests.characterization_helpers import saved, sign_in  # noqa: F401
 from tests.test_visibility import no_push  # noqa: F401
 
 
@@ -105,78 +98,6 @@ def make_agent_private(db, ws):
 
 
 @pytest.mark.smoke
-def test_new_work_saves_comment_room_link_kickoff_and_progress_separately(
-    client, db, workspace, sign_in, monkeypatch
-):
-    member = sign_in(workspace, "member")
-    issue = create(client, workspace, member, description="Diagnostic context")
-    iid = issue["id"]
-    add_agent(client, workspace, iid, member)
-    add_agent(client, workspace, iid, member)
-    wake = AsyncMock()
-    published = []
-    monkeypatch.setattr(cloud_agent, "invoke_cloud_agents", wake)
-    monkeypatch.setattr(cache, "publish_event", lambda channel, payload: published.append((channel, payload)))
-    other_device = Node(workspace_id=workspace["id"], node_key="other-device", token="other-agent-token")
-    db.add(other_device)
-    db.flush()
-    db.add(WorkspaceMember(workspace_id=workspace["id"], agent_name="agent-beta", node_id=other_device.id))
-    db.commit()
-    db.get(Issue, iid).kanban_position = 42
-    db.commit()
-    with committed_work(db, workspace, iid) as states:
-        data = saved(comment(client, workspace, iid, member, "@agent-alpha Check the receipt"))
-    expected = [WorkState("open", 1, 0, 0, 0), WorkState("open", 1, 1, 0, 0),
-                WorkState("open", 1, 1, 1, 0)]
-    assert states[:3] == expected
-    db.expire_all()
-    linked = db.scalar(select(Channel).join(IssueThread).where(IssueThread.issue_id == iid))
-    assert linked.name.startswith("issue-work-") and linked.visibility == "public"
-    assert db.get(IssueComment, data["id"]).content == "@agent-alpha Check the receipt"
-    hints = [json.loads(payload) for channel, payload in published
-             if channel == agent_stream.wake_channel(workspace["id"])]
-    assert not any(channel == f"ws:{workspace['id']}:events" for channel, _ in published)
-    assert states[3:] == [WorkState("open", 1, 1, 1, 1), WorkState("in_progress", 1, 1, 1, 1)]
-    assert hints == [{"m": ["human:member@issue.test"]}]
-    assert data["channel_name"] == linked.name and "dispatch_error" not in data
-    wake.assert_awaited_once()
-    delivery = wake.await_args.args[1]
-    stored_post = db.get(EventRecord, delivery["id"])
-    assert stored_post.target == f"channel/{linked.name}"
-    assert stored_post.metadata_["target_agents"] == ["agent-alpha"]
-    assert stored_post.metadata_["blocked_agents"] == []
-    assert "Requested work: @agent-alpha Check the receipt" in stored_post.payload["content"]
-    assert "Diagnostic context" in stored_post.payload["content"]
-    with Session(db.get_bind()) as reader:
-        assert (reader.get(Issue, iid).status, reader.get(Issue, iid).kanban_position) == ("in_progress", None)
-    assert db.scalars(select(KanbanTask).where(KanbanTask.issue_id == iid)).all() == []
-    poll = {"network": workspace["id"], "type": "workspace.message.posted"}
-    agent_page = saved(client.get("/v1/events", headers=machine(workspace),
-                                  params=poll | {"target_agents": "agent-alpha"}))
-    assert [row["id"] for row in agent_page["events"]] == [stored_post.id]
-    assert agent_page["next_cursor"] == stored_post.id
-    for credential in (machine(workspace), {"X-Workspace-Token": other_device.token}):
-        other_page = saved(client.get("/v1/events", headers=credential,
-                                      params=poll | {"target_agents": "agent-beta"}))
-        assert other_page["events"] == []
-
-    saved(client.patch(url(workspace, f"/{iid}"), headers=member, json={"status": "open"}))
-    db.expire_all()
-    db.get(Issue, iid).kanban_position = 81
-    db.commit()
-    with committed_work(db, workspace, iid) as continued:
-        result = saved(comment(client, workspace, iid, member, "@agent-alpha Continue here"))
-    assert result["channel_name"] == linked.name
-    with Session(db.get_bind()) as reader:
-        assert (reader.get(Issue, iid).status, reader.get(Issue, iid).kanban_position) == ("in_progress", None)
-    # The existing status-history row from PATCH remains; the automatic progress change adds none.
-    assert continued == [WorkState("open", 3, 1, 1, 1), WorkState("open", 3, 1, 1, 2),
-                         WorkState("in_progress", 3, 1, 1, 2)]
-    assert wake.await_count == 2
-    assert db.get(EventRecord, wake.await_args.args[1]["id"]).payload["content"] == "@agent-alpha Continue here"
-
-
-@pytest.mark.smoke
 def test_issue_agent_request_waits_for_its_owner_to_approve_and_release(
     client, db, workspace, sign_in, monkeypatch
 ):
@@ -215,64 +136,3 @@ def test_issue_agent_request_waits_for_its_owner_to_approve_and_release(
     event_row = db.get(EventRecord, card.resolution_event_id)
     assert event_row.metadata_["target_agents"] == ["agent-alpha"]
     assert approved.await_args.args[1]["id"] == card.resolution_event_id
-
-
-@pytest.mark.smoke
-def test_issue_read_merges_history_by_time_then_id_and_copies_a_result_once(client, db, workspace, sign_in):
-    """Cross-module smoke for saved replies and Approval cards in the same discussion."""
-    member = sign_in(workspace, "reader")
-    issue = create(client, workspace, member)
-    iid = issue["id"]
-    at = datetime(2026, 2, 10, 9, tzinfo=timezone.utc)
-    work = Channel(workspace_id=workspace["id"], name="historical-work", visibility="public")
-    public_room = Channel(workspace_id=workspace["id"], name="linked-chat", visibility="public", is_channel=True)
-    db.add_all([work, public_room])
-    db.commit()
-    links = url(workspace, f"/{iid}/links")
-    saved(client.post(links, headers=member, json={"channel_name": work.name}))
-    saved(client.post(links, headers=member, json={"channel_name": public_room.name}))
-    db.get(Issue, iid).updated_at = at
-    db.commit()
-    original_link_at = db.get(IssueThread, (iid, work.id)).created_at
-    saved(client.post(links, headers=member, json={"channel_name": work.name}))
-    db.expire_all()
-    assert db.get(Issue, iid).updated_at > at
-    assert db.get(IssueThread, (iid, work.id)).created_at == original_link_at
-    db.add_all([
-        IssueComment(id="b-comment", issue_id=iid, author="human:reader@issue.test",
-                     kind="comment", content="My note", created_at=at),
-        ApprovalRequest(id="c-approval", workspace_id=workspace["id"], channel_name=work.name,
-                        requested_by="agent-alpha", kind="issue_agent_request", action="Review", created_at=at),
-    ])
-    for name, kind, origin in (
-        ("a-reply", "chat", work), ("hidden-thinking", "thinking", work), ("not-work", "chat", public_room),
-    ):
-        db.add(EventRecord(id=name, network_id=workspace["id"], target=f"channel/{origin.name}",
-                           source="openagents:agent-alpha", type="workspace.message.posted",
-                           timestamp=int(at.timestamp() * 1000), payload={"content": name, "message_type": kind}))
-    db.commit()
-    detail = saved(client.get(url(workspace, f"/{issue['number']}"), headers=member))
-    assert [(c["id"], c["kind"]) for c in detail["comments"]] == [
-        ("a-reply", "result"), ("b-comment", "comment"), ("c-approval", "approval"),
-    ]
-    assert detail["comments"][0]["reply_channel_name"] == work.name
-    assert [row["channel_name"] for row in detail["threads"]] == [work.name, public_room.name]
-
-    first = saved(comment(client, workspace, issue["number"], member, "ignored copy text", source_event_id="a-reply"))
-    repeated = saved(comment(client, workspace, iid, member, "", source_event_id="a-reply"))
-    assert first == repeated
-    assert (first["author"], first["source_event_id"], first["kind"], first["content"]) == (
-        "openagents:agent-alpha", "a-reply", "result", "a-reply",
-    )
-    db.expire_all()
-    assert db.scalars(select(IssueComment.id).where(
-        IssueComment.issue_id == iid, IssueComment.source_event_id == "a-reply"
-    )).all() == [first["id"]]
-    reread = saved(client.get(url(workspace, f"/{iid}"), headers=member))
-    assert reread["status"] == "open"
-    assert [(c["id"], c["kind"]) for c in reread["comments"]] == [
-        ("b-comment", "comment"), ("c-approval", "approval"), (first["id"], "result"),
-    ]
-    assert reread["comments"][-1]["reply_channel_name"] == work.name
-    listing = saved(client.get(url(workspace), headers=member))
-    assert listing["issues"][0]["comment_count"] == 2

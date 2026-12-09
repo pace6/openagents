@@ -547,6 +547,25 @@ def test_issue_discussion_comment_link_and_roster_wire(issue_http, sign_in):
     assert issue_http.work.committed == 6
 
 
+def test_issue_read_merges_approval_cards_into_the_discussion_by_time_then_id(issue_http):
+    """The issue read adds each linked-room approval as a card and orders the discussion by time, then id."""
+    work = issue_http.issues.room_catalog["shipping-room"]
+    issue_http.issues.room_links["card"].append(work)
+    saved(issue_http.request("POST", "/card/comments", body={"content": "My note"}))
+    note = issue_http.issues.comments["card"][0]
+    card = {"id": "c-approval", "status": "pending"}
+    issue_http.discussion.approvals.approval_rows["shipping-room"] = [
+        SimpleNamespace(id="~approval", action="Review", created_at=note.created_at, approval=card)]
+
+    comments = saved(issue_http.request("GET", "/card"))["comments"]
+
+    assert [(item["id"], item["kind"]) for item in comments] == [
+        ("reply-shipping-room-id", "result"), (note.id, "comment"), ("~approval", "approval")]
+    assert comments[-1] == {"id": "~approval", "author": "system:approval", "author_name": "Approval",
+                            "kind": "approval", "content": "Review", "source_event_id": None,
+                            "created_at": note.created_at.isoformat(), "approval": card}
+
+
 def test_empty_source_event_reaches_the_comment_write_unchanged(issue_http, client):
     """An explicit empty source event follows the ordinary append and surfaces its failure."""
     comment = issue_http.discussion.comment

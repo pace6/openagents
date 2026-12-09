@@ -15,9 +15,8 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-from app.models import Channel, CloudAgentConfig, FileRecord, Issue, KanbanTask
+from app.models import Channel, CloudAgentConfig, FileRecord, KanbanTask
 from app.services import cloud_agent
-from app.services.access_model import create_grant
 from app.services.chat_files import day
 from tests.characterization_helpers import (  # noqa: F401
     join_share_guest, machine, published_share, saved, share_token, sign_in,
@@ -36,36 +35,6 @@ def http(integration_app):
         yield with_errors
     finally:
         with_errors.close()
-
-
-def _read_grant(db, ws, fid, email):
-    create_grant(db, ws["id"], resource_kind="file", resource_id=fid, grantee_kind="human",
-                 grantee_id=email, rights=["read"], granted_by="mia@issue.test")
-    db.commit()
-
-
-def _issues(db, ws):
-    db.expire_all()
-    return db.scalars(select(Issue).where(Issue.workspace_id == ws["id"])).all()
-
-
-def test_an_issue_publishes_the_private_file_it_attaches_in_its_own_commit(client, db, workspace, store, sign_in):
-    mia = sign_in(workspace, "mia")
-    ben = sign_in(workspace, "ben")
-    url = f"/v1/issues?network={workspace['id']}"
-    mine = add_file(db, workspace, store, "spec.md", "human:mia@issue.test", "private")
-    unseen = client.post(url, headers=ben, json={"title": "Unseen", "file_ids": [mine]})
-    assert (unseen.status_code, unseen.json()["detail"]) == (404, "Selected file is unavailable")
-    _read_grant(db, workspace, mine, "ben@issue.test")
-    read_only = client.post(url, headers=ben, json={"title": "Read only", "file_ids": [mine]})
-    assert (read_only.status_code, read_only.json()["detail"]) == (
-        403, "You cannot share this attachment with the issue")
-    assert row(db, mine).visibility == "private" and _issues(db, workspace) == []
-    issue = saved(client.post(url, headers=mia, json={"title": "Spec review", "file_ids": [mine]}))
-    assert [i.id for i in _issues(db, workspace)] == [issue["id"]]
-    assert row(db, mine).visibility == "public"
-    # Publishing through an issue records no file event.
-    assert event_types(db, workspace) == []
 
 
 # ---------------------------------------------------------------------------

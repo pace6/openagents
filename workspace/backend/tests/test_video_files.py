@@ -1,6 +1,7 @@
 """Authenticated progressive downloads and the media tab used by the phone player."""
 from io import BytesIO
 import sys
+import uuid
 from unittest.mock import Mock
 
 import pytest
@@ -8,9 +9,20 @@ import pytest
 from app import storage
 from app.models import FileRecord
 from app.storage import FallbackFileStore, LocalFileStore, S3FileStore
-from tests.test_file_rights import _add
 from tests.test_shared_in_chat import _get, _say
 from tests.test_visibility import _bearer, _create_thread, people, no_push  # noqa: F401
+
+
+def _add(db, ws, filename, owner, visibility, content_type="text/plain"):
+    fid = str(uuid.uuid4())
+    db.add(FileRecord(
+        id=fid, workspace_id=ws["id"], filename=filename, content_type=content_type, size=3,
+        storage_key=f"{ws['id']}/{fid}/{filename.rsplit('/', 1)[-1]}",
+        uploaded_by=f"human:{owner}@acme.test", owner=f"human:{owner}@acme.test",
+        visibility=visibility, status="active",
+    ))
+    db.commit()
+    return fid
 
 
 @pytest.fixture

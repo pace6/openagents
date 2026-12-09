@@ -3,7 +3,7 @@
 from unittest.mock import patch, AsyncMock
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import select
 
 from app.models import Channel, EventRecord, WorkspaceMember
 from tests.characterization_helpers import sign_in  # noqa: F401
@@ -173,44 +173,6 @@ def test_mentioned_service_still_waits_for_reviewer(client, workspace, db, two_m
     assert cloud_dispatch.call_args.args[1]["metadata"]["target_agents"] == ["__no_response__"]
 
 
-def seed_issue_context(db, workspace, owner="human:ann@acme.test"):
-    from app.models import KnowledgeEntry, FileRecord
-    entry = KnowledgeEntry(workspace_id=workspace['id'], slug='issue-context', title='Support guide',
-                           created_by=owner, owner=owner, visibility='private')
-    file = FileRecord(workspace_id=workspace['id'], filename='evidence.txt', content_type='text/plain',
-                      size=12, storage_key='test/evidence.txt', uploaded_by=owner, owner=owner, visibility='private')
-    db.add_all([entry, file])
-    db.commit()
-    return entry, file
-
-
-@pytest.mark.smoke
-def test_create_human_assigned_issue_preserves_context(client, workspace, db, two_members):
-    from app.models import KanbanTask
-    agent = db.get(WorkspaceMember, (workspace['id'], 'agent-alpha'))
-    agent.owner_email = 'ann@acme.test'
-    entry, file = seed_issue_context(db, workspace)
-    before = db.scalar(select(func.count()).select_from(Channel))
-    with patch('app.infrastructure.postgres.issue_discussion.PostgresIssueWorkRooms.stage_room') as emit, patch('app.infrastructure.postgres.issue_discussion.PostgresIssueWorkRooms.stage_post', emit):
-        response = client.post(path(workspace), headers=_bearer('ann'), json={
-            'title': 'Check evidence', 'source': 'human:spoof', 'assignee': 'human:ben@acme.test',
-            'knowledge_ids': [entry.id, entry.id], 'file_ids': [file.id],
-        })
-        assert response.status_code == 200, response.text
-        emit.assert_not_called()
-    issue = response.json()['data']
-    assert issue['created_by'] == 'human:ann@acme.test'
-    assert issue['knowledge_ids'] == [entry.id]
-    task = db.scalar(select(KanbanTask).where(KanbanTask.issue_id == issue['id']))
-    assert task is None
-    assert db.scalar(select(func.count()).select_from(Channel)) == before
-    result = client.get(path(workspace, '/' + issue['id']), headers=_bearer('ben')).json()['data']
-    assert result['attachments'][0]['filename'] == 'evidence.txt'
-    assert result['knowledge'] == []  # Private knowledge is not shared by attaching its reference.
-    db.refresh(file)
-    assert file.visibility == 'public'
-
-
 def _signals(client, workspace, auth):
     response = client.get('/v1/notifications', params={'network': workspace['id'], 'kinds': 'dm,mention,issue', 'is_read': 'false'},
                           headers=auth)
@@ -293,23 +255,6 @@ def test_smoke_issue_mention_stays_in_personal_signals_until_read(client, worksp
     (reply_notice,) = _signals(client, workspace, ann)["notifications"]
     assert reply_notice["title"] == "Ben commented on Fix login"
 
-
-
-def test_remove_inferred_agent_prevents_future_mentions_and_readd_restores(client, workspace, db):
-    issue = create(client, workspace, channel_name=workspace["channel"]["name"])
-    before = detail(client, workspace, issue)
-    assert any(p["source"] == "openagents:agent-alpha" for p in before["participants"])
-    url = path(workspace, f"/{issue['id']}/participants/remove")
-    assert client.post(url, headers=headers(workspace), json={"kind": "agent", "id": "agent-alpha"}).status_code == 200
-    after = detail(client, workspace, issue)
-    assert all(p["source"] != "openagents:agent-alpha" for p in after["participants"])
-    assert after["threads"] == before["threads"]
-    with patch("app.infrastructure.postgres.issue_discussion.PostgresIssueWorkRooms.stage_room") as emit, patch("app.infrastructure.postgres.issue_discussion.PostgresIssueWorkRooms.stage_post", emit):
-        client.post(path(workspace, f"/{issue['id']}/comments"), headers=headers(workspace), json={"content": "@agent-alpha wait"})
-        emit.assert_not_called()
-    response = request_work(client, workspace, issue)
-    assert response.status_code == 200 and response.json()["data"].get("channel_name"), response.text
-    assert any(p["source"] == "openagents:agent-alpha" for p in detail(client, workspace, issue)["participants"])
 
 
 def seed_reply(

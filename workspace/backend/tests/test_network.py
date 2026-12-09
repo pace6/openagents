@@ -95,22 +95,6 @@ class TestJoinNetwork:
         assert join_event["source"] == "openagents:agent-beta"
 
 
-class TestTokenResolve:
-    """POST /v1/token/resolve — resolve workspace from token."""
-
-    def test_resolve_valid_token(self, client, workspace):
-        """Valid token returns workspace info."""
-        resp = client.post("/v1/token/resolve", json={
-            "token": workspace["token"],
-        })
-        assert resp.status_code == 200
-        data = resp.json()["data"]
-        assert data["workspace_id"] == workspace["id"]
-        assert data["slug"] == workspace["slug"]
-        assert data["name"] == "Test Workspace"
-
-
-
 class TestJoinTokenOnly:
     """POST /v1/join — token-only join (no network field)."""
 
