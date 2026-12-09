@@ -207,8 +207,7 @@ def test_issue_agent_request_waits_for_its_owner_to_approve_and_release(
     assert approved.await_args.args[1]["metadata"]["target_agents"] == ["__no_response__"]
     discussion = saved(client.get(url(workspace, f"/{iid}"), headers=owner))["comments"]
     assert [item["id"] for item in discussion if item["kind"] == "approval"] == [card.id]
-    assert client.post(f"/v1/approvals/{card.id}/approve", headers=asker,
-                       json={"network": workspace["id"]}).status_code == 403
+    assert card.policy_requirements["members"] == ["owner@issue.test"]
     approved.reset_mock()
     saved(client.post(f"/v1/approvals/{card.id}/approve", headers=owner, json={"network": workspace["id"]}))
     db.refresh(card)

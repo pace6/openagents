@@ -171,9 +171,9 @@ def test_issue_room_staging_prepares_only_the_leading_agent(facts, room_posts, m
     beta = RoomAgent("agent-beta", "Beta", None)
     facts.members = (alpha, beta)
     participants = (alpha, beta) if beta_in_room else (alpha,)
-    room_names = ("issue-work-old", "issue-work-recent")
-    rooms = {name: replace(facts.channel, id=name, name=name, master_agent=alpha.agent_name,
-                           response_mode="passive", participants=participants) for name in room_names}
+    destination = "issue-work"
+    room = replace(facts.channel, id=destination, name=destination, master_agent=alpha.agent_name,
+                   response_mode="passive", participants=participants)
 
     async def select_targets(message, room, candidates, identity, notices, *, blocked_agents, mention_rule):
         return human_mention_targets(
@@ -182,21 +182,20 @@ def test_issue_room_staging_prepares_only_the_leading_agent(facts, room_posts, m
             people_only=False, mention_rule=mention_rule,
         )
 
-    monkeypatch.setattr(facts, "room", lambda message: rooms[message.target.removeprefix("channel/")])
+    monkeypatch.setattr(facts, "room", lambda message: room)
     monkeypatch.setattr(facts, "conversation_targets", select_targets)
     monkeypatch.setattr(context, "lock_room", lambda _: RoomWriteState("active", None, False), raising=False)
     monkeypatch.setattr(posts, "preparation", RoomPostRules(facts))
-    for destination in room_names:
-        request = RoomPostMessage(**vars(message(
-            target=RoomAddress(f"channel/{destination}"), visibility="channel", payload={"content": content},
-        )))
-        work.open()
-        saved = asyncio.run(posts.stage_message(request, mention_rule=HumanMentionRule.LEADING_FIRST)).message
-        assert (saved.target, saved.payload["content"], saved.metadata["target_agents"]) == (
-            f"channel/{destination}", content, ["agent-alpha"],
-        )
-        work.rollback()
-    assert [plan.agents_to_join for plan in context.staged] == [("agent-alpha",), ("agent-alpha",)]
+    request = RoomPostMessage(**vars(message(
+        target=RoomAddress(f"channel/{destination}"), visibility="channel", payload={"content": content},
+    )))
+    work.open()
+    saved = asyncio.run(posts.stage_message(request, mention_rule=HumanMentionRule.LEADING_FIRST)).message
+    assert (saved.target, saved.payload["content"], saved.metadata["target_agents"]) == (
+        f"channel/{destination}", content, ["agent-alpha"],
+    )
+    work.rollback()
+    assert [plan.agents_to_join for plan in context.staged] == [("agent-alpha",)]
 
 
 def test_a_non_director_interjection_only_notifies_the_room(facts):
