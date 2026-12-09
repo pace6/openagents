@@ -1,8 +1,6 @@
 """Room recipient choices at the real HTTP and model transaction boundaries."""
 
 import json
-from concurrent.futures import ThreadPoolExecutor
-from threading import Event
 
 import httpx
 import pytest
@@ -72,120 +70,6 @@ def model(monkeypatch):
     yield use
     for client in clients:
         client.close()
-
-
-def _pick(agent):
-    return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": f"next:{agent}"}}]})
-
-
-@pytest.mark.parametrize("competing_action", ["recall", "reassign"])
-def test_deferred_choice_applies_after_a_competing_signed_request(
-    routing_room, worker_pg, client, model, competing_action,
-):
-    """characterization; split in P2–P4"""
-    workspace_id, _, target, auth = routing_room
-    asked = Event()
-    release = Event()
-
-    def transport(request):
-        assert request.url.path == "/v1/chat/completions"
-        asked.set()
-        if not release.wait(8):
-            raise TimeoutError("Test did not release the deferred routing model")
-        return _pick("alpha")
-
-    model(transport)
-    with ThreadPoolExecutor(max_workers=1) as request_worker:
-        request = request_worker.submit(_post, client, workspace_id, target, auth)
-        try:
-            assert asked.wait(8)
-            with Session(worker_pg) as reader:
-                original = reader.scalars(_messages(workspace_id, target)).one()
-                original_id = original.id
-                assert original.payload["content"] == TEXT
-                assert original.metadata_["target_agents"] == ["__no_response__"]
-                assert set(original.metadata_["routing_deferred"]["candidates"]) == {"alpha", "beta"}
-            if competing_action == "recall":
-                recall = client.post(f"/v1/events/{original_id}/recall", headers=auth, params={"network": workspace_id})
-                assert saved(recall) == {"message_id": original_id, "recalled": True}
-            else:
-                choice = client.post(f"/v1/events/{original_id}/routing", headers=auth,
-                                     params={"network": workspace_id}, json={"agent": "beta", "reclassify": True})
-                manual = saved(choice)
-                assert manual["status"] == "assigned" and manual["agent"] == "beta"
-            with Session(worker_pg) as reader:
-                if competing_action == "recall":
-                    assert reader.get(EventRecord, original_id).payload["content"] == ""
-                else:
-                    assert reader.get(EventRecord, manual["assignment_event_id"]).metadata_["target_agents"] == ["beta"]
-            assert not request.done()
-        finally:
-            release.set()
-        assert saved(request.result(timeout=8))["id"] == original_id
-
-    with Session(worker_pg) as reader:
-        original = reader.get(EventRecord, original_id)
-        assert "routing_deferred" not in original.metadata_
-        assignments = reader.scalars(_messages(workspace_id, target).where(
-            EventRecord.metadata_["routing_assignment"]["message_id"].as_string() == original_id)).all()
-        if competing_action == "recall":
-            assert original.metadata_["recalled"] is True
-            assert "routing_decision" not in original.metadata_
-            assert assignments == []
-        else:
-            # Reassign leaves the pending marker, so both the manual and model assignment survive.
-            assert original.metadata_["routing_choice"] == manual
-            assert original.metadata_["routing_decision"] == "assign"
-            assert {tuple(row.metadata_["target_agents"]) for row in assignments} == {("alpha",), ("beta",)}
-            assert len(assignments) == 2
-
-
-def test_inline_model_precedes_the_post_and_its_target_is_checked_again(
-    db, worker_pg, routing_room, client, model, monkeypatch,
-):
-    """characterization; split in P2–P4"""
-    workspace_id, room_id, target, auth = routing_room
-    db.get(Channel, room_id).director_email = OTHER_OWNER
-    db.get(WorkspaceMember, (workspace_id, "beta")).owner_email = OTHER_OWNER
-    db.add(ChannelHumanMember(channel_id=room_id, user_email=OTHER_OWNER))
-    db.add(ChannelAgentSharing(channel_id=room_id, owner_email=OTHER_OWNER, mode="yes"))
-    db.commit()
-    published = []
-    observed = []
-
-    def publish(topic, data):
-        event = json.loads(data)
-        if topic == f"ws:{workspace_id}:events" and event.get("target") == target:
-            with Session(worker_pg) as reader:
-                committed = reader.get(EventRecord, event["id"])
-                published.append((event["id"], committed.metadata_["target_agents"] if committed else None))
-
-    monkeypatch.setattr(cache, "publish_event", publish)
-
-    def transport(request):
-        assert request.url.path == "/v1/chat/completions"
-        assert "beta" in request.content.decode()
-        with Session(worker_pg) as writer:
-            assert writer.scalars(_messages(workspace_id, target)).all() == []
-            writer.delete(writer.get(ChannelAgentSharing, (room_id, OTHER_OWNER)))
-            writer.commit()
-        observed.append(request.url.path)
-        return _pick("beta")
-
-    model(transport)
-    original = saved(_post(client, workspace_id, target, auth))
-    assert observed == ["/v1/chat/completions"]
-    assert original["metadata"]["from_non_director"] is True
-    assert original["metadata"]["target_agents"] == ["__no_response__"]
-    with Session(worker_pg) as reader:
-        rows = reader.scalars(_messages(workspace_id, target)).all()
-        post, = [row for row in rows if row.id == original["id"]]
-        notice, = [row for row in rows if row.id != post.id]
-        assert post.payload["content"] == TEXT
-        assert post.metadata_["target_agents"] == ["__no_response__"]
-        assert notice.metadata_["system_notice"] == "agent_access_required"
-        assert notice.metadata_["target_agents"] == ["__no_response__"]
-        assert published == [(post.id, ["__no_response__"]), (notice.id, ["__no_response__"])]
 
 
 def test_room_http_keeps_missing_targets_distinct_from_no_response_but_poll_excludes_both(
@@ -258,9 +142,8 @@ def test_post_and_approval_card_are_committed_before_the_agent_hint(
                               [(original["id"], card.id, "pending")])]
 
 
-@pytest.mark.parametrize("change", [None, "rights", "stop", "new_root"])
 def test_completion_validates_current_work_after_the_model_and_publishes_committed_rows(
-    db, worker_pg, routing_room, client, model, monkeypatch, change,
+    db, worker_pg, routing_room, client, model, monkeypatch,
 ):
     """characterization; split in P2–P4"""
     workspace_id, room_id, target, auth = routing_room
@@ -290,18 +173,6 @@ def test_completion_validates_current_work_after_the_model_and_publishes_committ
             at_model.append(reply.id)
             assert reply.metadata_["target_agents"] == ["__no_response__"]
             assert "orchestration" not in reply.metadata_
-            if change == "rights":
-                session.delete(session.get(ChannelAgentSharing, (room_id, OTHER_OWNER)))
-                session.commit()
-        if change == "stop":
-            stop = saved(client.post("/v1/events", headers=auth, json={
-                "network": workspace_id, "type": "workspace.agent.control", "source": f"human:{AUTHOR}",
-                "target": target, "payload": {"action": "stop", "channel": target.removeprefix("channel/")},
-            }))
-            with Session(worker_pg) as reader:
-                assert reader.get(EventRecord, stop["id"]).payload["action"] == "stop"
-        if change == "new_root":
-            saved(_post(client, workspace_id, target, auth, "@alpha replace this with the new plan"))
         choice = json.dumps({"action": "next", "agent": "beta", "task": "Check the rollout plan",
                              "human_input_required": False})
         return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": choice}}]})
@@ -324,17 +195,9 @@ def test_completion_validates_current_work_after_the_model_and_publishes_committ
         assert state["consumed"] == [f"{root['id']}:alpha"]
         copies = reader.scalars(_messages(workspace_id, target).where(
             EventRecord.metadata_["routing_assignment"]["message_id"].as_string() == answer.id)).all()
-        if change is None:
-            copy, = copies
-            assert answer.metadata_["orchestration"]["action"] == "next"
-            assert copy.metadata_["target_agents"] == ["beta"]
-            assert copy.timestamp > answer.timestamp
-            assert state["expected_event_id"] == copy.id
-            assert commits[2:] == [(copy.id, copy.metadata_)]
-        else:
-            assert copies == [] and len(commits) == 2
-            assert answer.metadata_["orchestration"]["action"] == "wait"
-            assert state["finished"] is True
-            expected = ("Access changed while choosing the next agent." if change == "rights" else
-                        "The request was stopped or superseded.")
-            assert answer.metadata_["orchestration"]["reason"] == expected
+        copy, = copies
+        assert answer.metadata_["orchestration"]["action"] == "next"
+        assert copy.metadata_["target_agents"] == ["beta"]
+        assert copy.timestamp > answer.timestamp
+        assert state["expected_event_id"] == copy.id
+        assert commits[2:] == [(copy.id, copy.metadata_)]
