@@ -95,12 +95,19 @@ def test_only_agents_on_the_roster_start_work_and_closed_issues_refuse_the_reque
     assert operation.rooms.posts == []
 
 
-def test_link_existing_issue_room_does_not_start_agent_work():
+@pytest.mark.parametrize("status", ["active", "deleted"])
+def test_link_existing_issue_room_does_not_start_agent_work(status):
     operation, work, issues = issue_service()
-    channel = room("existing-work")
+    channel = room("existing-work", status=status)
     issues.room_catalog[channel.name] = channel
     operation.room_access.viewable_rooms.add((READER, channel.name))
 
+    if status == "deleted":
+        # A deleted room counts as missing, even for a reader who may see it.
+        with pytest.raises(IssueRejected, match="Thread not found"):
+            operation.link_room("issue", READER, channel.name)
+        assert issues.room_links["issue"] == [] and work.commits == []
+        return
     operation.link_room("issue", READER, channel.name)
     operation.link_room("issue", READER, channel.name)
 
