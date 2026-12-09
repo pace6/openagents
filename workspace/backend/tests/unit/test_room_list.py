@@ -122,21 +122,29 @@ class MemoryRoomDirectory:
     """The Workspace's rooms with the agents stored in each, as the PostgreSQL adapter reads them."""
 
     def __init__(self):
-        self.agents = {"general": ["agent-alpha"]}
+        self.agents = {"general": ["agent-alpha"], "secret-2": []}
+        self.private = {"secret-2": MIA}
 
     def rooms(self, pinned_by):
         return [RoomListing(
             name=name, title=None, icon=None, master_agent=None, orchestration_mode=None, response_mode=None,
             orchestration_instruction=None, workflow_id=None, agents=tuple(agents), created_at=None,
-            last_event_at=None, status="active", starred=None, pinned=False, is_channel=None, visibility="public",
-            owner_email=None, participants_can_invite=None, members_can_add_agents=None, director_email=None,
+            last_event_at=None, status="active", starred=None, pinned=False, is_channel=None,
+            visibility="private" if name in self.private else "public", owner_email=self.private.get(name),
+            participants_can_invite=None, members_can_add_agents=None, director_email=None,
             created_by=None, forked_from=None, personal=False, people=0,
         ) for name, agents in self.agents.items()]
 
 
-def test_discover_lists_an_agent_added_to_a_room_among_its_participants():
+@pytest.mark.parametrize("hidden,expected", [
+    ((), [("general", ("agent-alpha", "agent-beta")), ("secret-2", ())]),
+    (("secret-2",), [("general", ("agent-alpha", "agent-beta"))]),
+], ids=["visible", "hidden"])
+def test_discover_lists_the_rooms_access_shows_with_an_added_agent_among_its_participants(hidden, expected):
     directory = MemoryRoomDirectory()
-    rooms = RoomList(MemoryAccess(), MemoryMessages(), lambda: 0, directory=directory, agents=MemoryAgents())
+    access = MemoryAccess()
+    access.hidden[person(ADAM)] = frozenset(hidden)
+    rooms = RoomList(access, MemoryMessages(), lambda: 0, directory=directory, agents=MemoryAgents())
     directory.agents["general"].append("agent-beta")
     found = rooms.discover_rooms(person(ADAM), {})
-    assert [(room.room.name, room.room.agents) for room in found] == [("general", ("agent-alpha", "agent-beta"))]
+    assert [(room.room.name, room.room.agents) for room in found] == expected

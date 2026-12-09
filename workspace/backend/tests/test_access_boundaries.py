@@ -6,7 +6,7 @@ import pytest
 
 from app import access
 from app.boundary import access as boundary_access
-from app.models import Channel, ResourceGrant, SecurityGroup, Workspace, WorkspaceMember
+from app.models import ResourceGrant, SecurityGroup, Workspace, WorkspaceMember
 from tests.characterization_helpers import saved
 from tests.fakes.access import MemoryBrowserExplain, MemoryDirectoryAccess, MemoryGroupAccess, MemoryWorkspaceAccess
 
@@ -100,19 +100,6 @@ def test_token_resolve_maps_the_found_workspace(client, access_http):
 def test_token_resolve_requires_a_token_field(client, access_http):
     """A missing required token is a validation error."""
     assert client.post("/v1/token/resolve", json={}).status_code == 422
-
-
-@pytest.mark.parametrize("visible", [True, False], ids=["visible", "hidden"])
-def test_discover_serializes_only_rooms_access_shows(client, db, access_http, monkeypatch, visible):
-    """The route includes or omits the room using Access's existing hidden set."""
-    workspace, _ = access_http
-    db.add(Channel(workspace_id=workspace.id, name="secret-2", visibility="private",
-                   owner_email="mia@acme.test"))
-    db.commit()
-    monkeypatch.setattr(boundary_access, "_reads", MemoryDirectoryAccess(rooms=() if visible else ("secret-2",)))
-    data = saved(client.get("/v1/discover", params={"network": workspace.id}))
-    rooms = {row["address"] for row in data["channels"]}
-    assert ("channel/secret-2" in rooms) is visible
 
 
 @pytest.mark.parametrize("visible", [True, False], ids=["granted", "revoked"])
