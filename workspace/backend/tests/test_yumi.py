@@ -649,9 +649,12 @@ class TestBuiltinPresence:
         from app import cache
         from app.models import IntegrationBinding
         from app.read_composition import _effects
-        from app.services import cloud_agent
+        from app.services import cloud_agent, integrations
         from app.services.integrations import ingest_external_message
+        from tests.conftest import TestingSessionLocal
 
+        # The bridge ingest opens its own session, as test_integrations sets it up.
+        monkeypatch.setattr(integrations, "SessionLocal", TestingSessionLocal)
         data = _create_workspace(client)
         wid = data["workspaceId"]
         binding = IntegrationBinding(workspace_id=wid, platform="telegram", bot_token="test-token",

@@ -34,6 +34,7 @@ def send(client, ws, room, text='Publish this blog'):
     return response.json()['data']
 
 
+@pytest.mark.postgres  # the deferred routing's own session sets PostgreSQL transaction timeouts
 @pytest.mark.liveness
 def test_deferred_routing_releases_the_request_worker_before_the_hosted_run(
     integration_app, workspace, router_on, db, monkeypatch,

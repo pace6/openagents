@@ -1,5 +1,6 @@
 """Incident regressions: free connections before I/O and keep liveness responsive."""
 import asyncio
+import os
 import sqlite3
 import threading
 
@@ -72,10 +73,11 @@ def test_database_errors_are_retryable_and_readable_by_browser(client, monkeypat
     assert 'private detail' not in response.text and 'SELECT secret' not in response.text
 
 
+@pytest.mark.postgres  # readiness sets a PostgreSQL statement timeout
 @pytest.mark.liveness
 def test_readiness_fails_for_exhausted_pool_while_liveness_remains_responsive(monkeypatch):
-    engine = create_engine('sqlite://', poolclass=QueuePool, pool_size=1, max_overflow=0,
-                           pool_timeout=0.2, connect_args={'check_same_thread': False})
+    engine = create_engine(os.environ['OPENAGENTS_TEST_POSTGRES_SCRATCH_URL'], poolclass=QueuePool,
+                           pool_size=1, max_overflow=0, pool_timeout=0.2)
     held = engine.connect()
     waiting = threading.Event()
     connect = engine.connect
