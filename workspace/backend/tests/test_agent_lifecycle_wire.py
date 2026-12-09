@@ -72,8 +72,54 @@ def test_raw_session_revoked_metadata_rolls_back_a_lifecycle_write(client, db, w
     assert published == []
 
 
-@pytest.mark.parametrize("entry", ["raw", "dedicated", "raw-nameless", "raw-ping", "raw-revoked-ping"])
-def test_lifecycle_entries_call_the_workspace_port_with_their_receipt_policy(client, db, workspace, monkeypatch, entry):
+@pytest.mark.parametrize("entry", ["raw", "dedicated", "raw-nameless"])
+def test_join_entries_call_the_workspace_port_with_their_receipt_policy(client, workspace, monkeypatch, entry):
+    calls = []
+    publications = []
+    raw = entry != "dedicated"
+    nameless = entry == "raw-nameless"
+
+    def connect(event, token, *, rollback_revoked):
+        calls.append((event, token, rollback_revoked))
+        if not nameless:
+            event.metadata.update(role="observer", session_id="port-session")
+        return event
+
+    def publish(network, snapshot):
+        assert len(calls) == 1
+        publications.append((network, snapshot))
+
+    monkeypatch.setattr("app.boundary.agent_lifecycle._lifecycle", SimpleNamespace(connect_agent=connect))
+    monkeypatch.setattr("app.routers.events.publish_event_snapshot", publish)
+    network, token = workspace["id"], workspace["token"]
+    name = "legacy" if nameless else "new-runtime"
+    if raw:
+        payload = {"opaque": True} if nameless else {"agent_name": name}
+        response = client.post("/v1/events", headers={"X-Workspace-Token": token}, json={
+            "network": network, "type": "network.agent.join", "source": f"openagents:{name}",
+            "target": "core", "payload": payload,
+        })
+        receipt = response.json()["data"]
+        assert receipt["metadata"] == ({} if nameless else {"role": "observer", "session_id": "port-session"})
+        if nameless:
+            assert calls[0][0].payload == payload
+            assert publications == [(network, {**receipt, "visibility": "channel"})]
+    else:
+        response = client.post("/v1/join", json={"network": network, "token": token, "agent_name": name})
+        assert response.json()["data"]["role"] == "observer"
+        assert response.json()["data"]["session_id"] == "port-session"
+    assert response.status_code == 200, response.text
+    [(joined, supplied_token, rollback_revoked)] = calls
+    assert (joined.type, joined.target, joined.source, joined.network_id) == (
+        AgentLifecycleKind.JOIN, "core", f"openagents:{name}", network,
+    )
+    assert (supplied_token, rollback_revoked) == (token, raw)
+
+
+@pytest.mark.parametrize("revoked", [False, True], ids=["accepted", "revoked"])
+def test_raw_noop_ping_commits_its_sign_in_once_and_a_revoked_one_not_at_all(
+    client, db, workspace, monkeypatch, revoked,
+):
     from app.business.agent_lifecycle import AgentLifecycleRejected
     from app.config import config
     from app.database import get_db
@@ -83,40 +129,22 @@ def test_lifecycle_entries_call_the_workspace_port_with_their_receipt_policy(cli
     calls = []
     publications = []
     order = []
-    raw = entry != "dedicated"
-    nameless = entry == "raw-nameless"
-    ping = entry in ("raw-ping", "raw-revoked-ping")
-    revoked = entry == "raw-revoked-ping"
-    kind = AgentLifecycleKind.PING if ping else AgentLifecycleKind.JOIN
-    network, token = workspace["id"], workspace["token"]
-    name = "unregistered-agent" if ping else "legacy" if nameless else "new-runtime"
-    source = "human:user" if ping else f"openagents:{name}"
-    headers = {"X-Workspace-Token": token}
-    if ping:
-        db.add(User(email="test@example.com", last_login_at=datetime(2020, 1, 1, tzinfo=timezone.utc)))
-        db.commit()
-        monkeypatch.setattr(config, "WORKSPACE_SESSION_SECRET", "isolated-ping-test-session-secret-with-sufficient-length")
-        bearer, _ = mint_workspace_session({
-            "email": "test@example.com", "firebase_uid": "signed-in-ping-caller", "display_name": "Ping Caller",
-        })
-        headers = {"Authorization": f"Bearer {bearer}"}
-        commit = db.commit
+    network = workspace["id"]
+    db.add(User(email="test@example.com", last_login_at=datetime(2020, 1, 1, tzinfo=timezone.utc)))
+    db.commit()
+    monkeypatch.setattr(config, "WORKSPACE_SESSION_SECRET", "isolated-ping-test-session-secret-with-sufficient-length")
+    bearer, _ = mint_workspace_session({
+        "email": "test@example.com", "firebase_uid": "signed-in-ping-caller", "display_name": "Ping Caller",
+    })
 
-        def commit_request():
-            commit()
-            order.append("commit")
+    commit = db.commit
 
-        monkeypatch.setattr(db, "commit", commit_request)
-        monkeypatch.setitem(client.app.dependency_overrides, get_db, lambda: db)
-
-    def connect(event, token, *, rollback_revoked):
-        calls.append((event, token, rollback_revoked))
-        if not nameless:
-            event.metadata.update(role="observer", session_id="port-session")
-        return event
+    def commit_request():
+        commit()
+        order.append("commit")
 
     def record_presence(event, *, rollback_revoked):
-        calls.append((event, None, rollback_revoked))
+        calls.append((event, rollback_revoked))
         order.append("presence")
         if event.metadata.get("session_error") == "session_revoked" and rollback_revoked:
             db.rollback()
@@ -128,42 +156,35 @@ def test_lifecycle_entries_call_the_workspace_port_with_their_receipt_policy(cli
         publications.append((network, snapshot))
         order.append("publish")
 
-    monkeypatch.setattr("app.boundary.agent_lifecycle._lifecycle", SimpleNamespace(
-        connect_agent=connect, record_agent_presence=record_presence,
-    ))
+    monkeypatch.setattr(db, "commit", commit_request)
+    monkeypatch.setitem(client.app.dependency_overrides, get_db, lambda: db)
+    monkeypatch.setattr("app.boundary.agent_lifecycle._lifecycle", SimpleNamespace(record_agent_presence=record_presence))
     monkeypatch.setattr("app.routers.events.publish_event_snapshot", publish)
-    if raw:
-        payload = {"opaque": True} if nameless else {"agent_name": name}
-        metadata = {"session_error": "session_revoked"} if revoked else {}
-        response = client.post("/v1/events", headers=headers, json={
-            "network": network, "type": kind.value, "source": source, "target": "core", "payload": payload,
-            **({"visibility": "direct", "metadata": metadata} if ping else {}),
-        })
-    else:
-        response = client.post("/v1/join", json={"network": network, "token": token, "agent_name": name})
+    payload = {"agent_name": "unregistered-agent"}
+    response = client.post("/v1/events", headers={"Authorization": f"Bearer {bearer}"}, json={
+        "network": network, "type": AgentLifecycleKind.PING.value, "source": "human:user",
+        "target": "core", "payload": payload, "visibility": "direct",
+        "metadata": {"session_error": "session_revoked"} if revoked else {},
+    })
 
     assert response.status_code == (401 if revoked else 200), response.text
-    [(called, supplied_token, rollback_revoked)] = calls
-    expected_source = "human:test@example.com" if ping else source
-    assert (called.type, called.target, called.source, called.network_id) == (kind, "core", expected_source, network)
-    assert (supplied_token, rollback_revoked) == (None if ping else token, raw)
+    [(called, rollback_revoked)] = calls
+    assert (called.type, called.target, called.source, called.network_id) == (
+        AgentLifecycleKind.PING, "core", "human:test@example.com", network,
+    )
+    assert rollback_revoked is True
     if revoked:
         assert "session_revoked" in response.json()["message"]
         assert order == ["presence"]
         assert publications == []
-    elif raw:
-        receipt = response.json()["data"]
-        assert receipt["metadata"] == ({} if nameless or ping else {"role": "observer", "session_id": "port-session"})
-        if nameless or ping:
-            assert called.payload == (payload if nameless else {
-                **payload, "sender_email": "test@example.com", "sender_id": "test@example.com",
-            })
-            assert publications == [(network, {**receipt, "visibility": "direct" if ping else "channel"})]
-        if ping:
-            assert order == ["presence", "commit", "publish"]
     else:
-        assert response.json()["data"]["role"] == "observer"
-        assert response.json()["data"]["session_id"] == "port-session"
+        receipt = response.json()["data"]
+        assert receipt["metadata"] == {}
+        assert called.payload == {
+            **payload, "sender_email": "test@example.com", "sender_id": "test@example.com",
+        }
+        assert publications == [(network, {**receipt, "visibility": "direct"})]
+        assert order == ["presence", "commit", "publish"]
 
 
 @pytest.mark.parametrize(("claim", "expected_status"), [("malformed", 401), ("ordinary", 200), ("migrated", 200)])
