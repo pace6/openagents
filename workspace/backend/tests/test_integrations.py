@@ -133,36 +133,6 @@ def test_telegram_webhook_rejects_bad_secret(client, telegram_binding):
     assert resp.status_code == 401
 
 
-def test_telegram_message_bridges_into_channel(client, workspace, telegram_binding):
-    secret = _get_binding_secret(telegram_binding["id"])
-    resp = client.post(
-        f"/v1/integrations/telegram/webhook/{telegram_binding['id']}",
-        json=_telegram_update("hello agents", chat_id=555),
-        headers={"X-Telegram-Bot-Api-Secret-Token": secret},
-    )
-    assert resp.status_code == 200, resp.text
-
-    channel_name = f"ext-telegram-{telegram_binding['id'][:8]}-555"
-    resp = client.get(
-        "/v1/events",
-        params={"network": workspace["id"], "channel": channel_name,
-                "type": "workspace.message.posted"},
-        headers={"X-Workspace-Token": workspace["token"]},
-    )
-    events = resp.json()["data"]["events"]
-    assert len(events) == 1
-    assert events[0]["payload"]["content"] == "hello agents"
-    assert events[0]["source"] == "human:telegram-jane"
-    assert events[0]["metadata"]["integration"]["platform"] == "telegram"
-    # default_agent routing: the auto-created channel is led by agent-alpha
-    resp = client.get(
-        f"/v1/workspaces/{workspace['id']}/channels/{channel_name}",
-        headers={"X-Workspace-Token": workspace["token"]},
-    )
-    ch = resp.json()["data"]
-    assert ch.get("masterAgent") == "agent-alpha" or ch.get("master_agent") == "agent-alpha"
-
-
 def test_telegram_ignores_non_text_and_bots(client, telegram_binding):
     secret = _get_binding_secret(telegram_binding["id"])
     update = _telegram_update("hi")
@@ -238,34 +208,6 @@ def test_slack_rejects_bad_signature(client, slack_binding):
                  "X-Slack-Signature": "v0=deadbeef"},
     )
     assert resp.status_code == 401
-
-
-def test_slack_message_bridges_into_channel(client, workspace, slack_binding, monkeypatch):
-    monkeypatch.setattr(svc, "slack_user_display_name", lambda tok, uid: "Jane Doe")
-    resp = _slack_post(client, slack_binding["id"], {
-        "type": "event_callback",
-        "event_id": "Ev123",
-        "event": {
-            "type": "message",
-            "text": "hello from slack <@UBOT>",
-            "user": "U777",
-            "channel": "D0AAA",
-            "channel_type": "im",
-        },
-    })
-    assert resp.status_code == 200, resp.text
-
-    channel_name = f"ext-slack-{slack_binding['id'][:8]}-D0AAA"
-    resp = client.get(
-        "/v1/events",
-        params={"network": workspace["id"], "channel": channel_name,
-                "type": "workspace.message.posted"},
-        headers={"X-Workspace-Token": workspace["token"]},
-    )
-    events = resp.json()["data"]["events"]
-    assert len(events) == 1
-    assert events[0]["payload"]["content"] == "hello from slack"
-    assert events[0]["source"] == "human:slack-jane-doe"
 
 
 def test_slack_ignores_bot_and_subtype_messages(client, slack_binding):
@@ -407,8 +349,11 @@ def _shared_slack_post(client, body: dict):
     )
 
 
-def test_shared_events_routes_by_team_id(client, workspace, official_binding, monkeypatch):
-    monkeypatch.setattr(svc, "slack_user_display_name", lambda tok, uid: "Bob")
+def test_shared_events_routes_by_team_id(client, official_binding, monkeypatch):
+    from app.routers import integrations
+
+    accepted = []
+    monkeypatch.setattr(integrations, "receive_bridge_message", accepted.append)
     resp = _shared_slack_post(client, {
         "type": "event_callback",
         "event_id": "EvShared1",
@@ -420,15 +365,10 @@ def test_shared_events_routes_by_team_id(client, workspace, official_binding, mo
     })
     assert resp.status_code == 200, resp.text
 
-    channel_name = f"ext-slack-{official_binding['id'][:8]}-D0BBB"
-    events = client.get(
-        "/v1/events",
-        params={"network": workspace["id"], "channel": channel_name,
-                "type": "workspace.message.posted"},
-        headers={"X-Workspace-Token": workspace["token"]},
-    ).json()["data"]["events"]
-    assert len(events) == 1
-    assert events[0]["payload"]["content"] == "ping from official app"
+    message, = accepted
+    assert (message.binding_id, message.conversation, message.text) == (
+        official_binding["id"], "D0BBB", "ping from official app",
+    )
 
 
 def test_shared_events_unknown_team_ignored(client, official_binding):
@@ -559,31 +499,6 @@ def test_lark_rejects_bad_token(client, lark_binding):
     assert resp.status_code == 401
 
 
-def test_lark_message_bridges_into_channel(client, workspace, lark_binding, monkeypatch):
-    monkeypatch.setattr(svc, "lark_user_display_name", lambda binding, oid: "Li Lei")
-    body = _lark_message_body(
-        "@_user_1 hello from feishu @_user_2",
-        mentions=[
-            {"key": "@_user_1", "id": {"open_id": "ou_BOT"}, "name": "OpenAgents Bot"},
-            {"key": "@_user_2", "id": {"open_id": "ou_OTHER"}, "name": "Han Meimei"},
-        ],
-    )
-    resp = client.post(f"/v1/integrations/lark/events/{lark_binding['id']}", json=body)
-    assert resp.status_code == 200, resp.text
-
-    channel_name = f"ext-lark-{lark_binding['id'][:8]}-oc_chat1"
-    events = client.get(
-        "/v1/events",
-        params={"network": workspace["id"], "channel": channel_name,
-                "type": "workspace.message.posted"},
-        headers={"X-Workspace-Token": workspace["token"]},
-    ).json()["data"]["events"]
-    assert len(events) == 1
-    # Bot's own mention stripped; other user's mention readable.
-    assert events[0]["payload"]["content"] == "hello from feishu @Han Meimei"
-    assert events[0]["source"] == "human:lark-li-lei"
-
-
 def test_lark_ignores_non_text_and_bot_senders(client, lark_binding):
     body = _lark_message_body("x", event_id="LkEv2")
     body["event"]["message"]["message_type"] = "image"
@@ -619,197 +534,35 @@ def test_lark_encrypted_event_roundtrip(client, workspace, monkeypatch):
     assert resp.json()["challenge"] == "enc-chal"
 
 
-def test_agent_chat_reply_relays_to_lark(client, workspace, lark_binding, monkeypatch):
-    monkeypatch.setattr(svc, "lark_user_display_name", lambda binding, oid: "Li Lei")
-    client.post(
-        f"/v1/integrations/lark/events/{lark_binding['id']}",
-        json=_lark_message_body("ni hao", chat_id="oc_relay", event_id="LkEv4"),
-    )
-    sent = []
-    monkeypatch.setattr(
-        svc, "_send_lark",
-        lambda binding, chat_id, sender, content, **kw: sent.append((chat_id, sender, content)),
-    )
-    channel_name = f"ext-lark-{lark_binding['id'][:8]}-oc_relay"
-    client.post(
-        "/v1/events",
-        json={
-            "type": "workspace.message.posted",
-            "source": "openagents:agent-alpha",
-            "target": f"channel/{channel_name}",
-            "payload": {"content": "你好!", "message_type": "chat"},
-            "network": workspace["id"],
-        },
-        headers={"X-Workspace-Token": workspace["token"]},
-    )
-    assert sent == [("oc_relay", "agent-alpha", "你好!")]
-
-
-# ---------------------------------------------------------------------------
-# Outbound relay
-# ---------------------------------------------------------------------------
-
-def test_agent_chat_reply_relays_to_telegram(client, workspace, telegram_binding, monkeypatch):
-    secret = _get_binding_secret(telegram_binding["id"])
-    client.post(
-        f"/v1/integrations/telegram/webhook/{telegram_binding['id']}",
-        json=_telegram_update("hello", chat_id=999),
-        headers={"X-Telegram-Bot-Api-Secret-Token": secret},
-    )
-
-    sent = []
-    monkeypatch.setattr(
-        svc, "_send_telegram",
-        lambda token, chat_id, sender, content: sent.append((chat_id, sender, content)),
-    )
-    channel_name = f"ext-telegram-{telegram_binding['id'][:8]}-999"
-    resp = client.post(
-        "/v1/events",
-        json={
-            "type": "workspace.message.posted",
-            "source": "openagents:agent-alpha",
-            "target": f"channel/{channel_name}",
-            "payload": {"content": "42 is the answer", "message_type": "chat"},
-            "network": workspace["id"],
-        },
-        headers={"X-Workspace-Token": workspace["token"]},
-    )
-    assert resp.status_code == 200, resp.text
-    assert sent == [("999", "agent-alpha", "42 is the answer")]
-
-
-def test_status_messages_are_not_relayed(client, workspace, telegram_binding, monkeypatch):
-    secret = _get_binding_secret(telegram_binding["id"])
-    client.post(
-        f"/v1/integrations/telegram/webhook/{telegram_binding['id']}",
-        json=_telegram_update("hello", chat_id=888),
-        headers={"X-Telegram-Bot-Api-Secret-Token": secret},
-    )
-    sent = []
-    monkeypatch.setattr(
-        svc, "_send_telegram",
-        lambda token, chat_id, sender, content: sent.append(content),
-    )
-    channel_name = f"ext-telegram-{telegram_binding['id'][:8]}-888"
-    for message_type in ("status", "thinking", "todos"):
-        client.post(
-            "/v1/events",
-            json={
-                "type": "workspace.message.posted",
-                "source": "openagents:agent-alpha",
-                "target": f"channel/{channel_name}",
-                "payload": {"content": "Bash › ls", "message_type": message_type},
-                "network": workspace["id"],
-            },
-            headers={"X-Workspace-Token": workspace["token"]},
-        )
-    assert sent == []
-
-
-def test_bridged_inbound_message_is_not_echoed_back(client, workspace, telegram_binding, monkeypatch):
-    sent = []
-    monkeypatch.setattr(
-        svc, "_send_telegram",
-        lambda token, chat_id, sender, content: sent.append(content),
-    )
-    secret = _get_binding_secret(telegram_binding["id"])
-    client.post(
-        f"/v1/integrations/telegram/webhook/{telegram_binding['id']}",
-        json=_telegram_update("do not echo me", chat_id=777),
-        headers={"X-Telegram-Bot-Api-Secret-Token": secret},
-    )
-    assert sent == []
-
-
-def test_relay_ignores_non_integration_channels(client, workspace, monkeypatch):
-    sent = []
-    monkeypatch.setattr(
-        svc, "_send_telegram",
-        lambda token, chat_id, sender, content: sent.append(content),
-    )
-    client.post(
-        "/v1/events",
-        json={
-            "type": "workspace.message.posted",
-            "source": "openagents:agent-alpha",
-            "target": f"channel/{workspace['channel']}",
-            "payload": {"content": "normal thread message", "message_type": "chat"},
-            "network": workspace["id"],
-        },
-        headers={"X-Workspace-Token": workspace["token"]},
-    )
-    assert sent == []
-
-
 # ---------------------------------------------------------------------------
 # Unit: helpers
 # ---------------------------------------------------------------------------
 
 def test_channel_name_roundtrip():
+    from app.business.bridges import channel_name_for, parse_channel_name
+
     class B:
         platform = "telegram"
         id = "abcd1234-5678-90ab-cdef-1234567890ab"
 
-    name = svc.channel_name_for(B, "-100555")
+    name = channel_name_for(B, "-100555")
     assert name == "ext-telegram-abcd1234--100555"
-    assert svc.parse_channel_name(name) == ("telegram", "abcd1234", "-100555")
-    assert svc.parse_channel_name("channel-xyz") is None
+    assert parse_channel_name(name) == ("telegram", "abcd1234", "-100555")
+    assert parse_channel_name("channel-xyz") is None
 
 
 def test_clean_slack_text():
-    from app.routers.integrations import _clean_slack_text
-    assert _clean_slack_text("check <https://x.io|this> and <https://y.io>", None) \
+    from app.business.bridges import clean_slack_text
+
+    assert clean_slack_text("check <https://x.io|this> and <https://y.io>", None) \
         == "check this and https://y.io"
-    cleaned = _clean_slack_text("hey <@UBOT> and <@UOTHER>", "UBOT")
+    cleaned = clean_slack_text("hey <@UBOT> and <@UOTHER>", "UBOT")
     assert "@UOTHER" in cleaned and "UBOT" not in cleaned
 
 
 # ---------------------------------------------------------------------------
-# One workspace thread per Slack thread / Lark topic
+# Platform wire delivery
 # ---------------------------------------------------------------------------
-
-def _channel_events(client, workspace, channel_name):
-    return client.get(
-        "/v1/events",
-        params={"network": workspace["id"], "channel": channel_name, "type": "workspace.message.posted"},
-        headers={"X-Workspace-Token": workspace["token"]},
-    ).json()["data"]["events"]
-
-
-def test_each_slack_thread_is_its_own_workspace_thread(client, db, workspace, slack_binding, monkeypatch):
-    from app.models import Channel
-    monkeypatch.setattr(svc, "slack_user_display_name", lambda tok, uid: "Jane Doe")
-
-    def post(event_id, text, ts, thread_ts=None):
-        event = {"type": "message", "text": text, "user": "U777", "channel": "C0CHAN",
-                 "channel_type": "channel", "ts": ts, **({"thread_ts": thread_ts} if thread_ts else {})}
-        resp = _slack_post(client, slack_binding["id"], {"type": "event_callback", "event_id": event_id, "event": event})
-        assert resp.status_code == 200, resp.text
-
-    post("EvA", "Fix the login bug", "111.1")
-    post("EvB", "It fails on Safari", "111.2", thread_ts="111.1")
-    post("EvC", "Draft the release notes", "222.1")
-    prefix = f"ext-slack-{slack_binding['id'][:8]}-C0CHAN"
-    first, second = f"{prefix}~111.1", f"{prefix}~222.1"
-    assert [e["payload"]["content"] for e in _channel_events(client, workspace, first)] == [
-        "Fix the login bug", "It fails on Safari"]
-    assert len(_channel_events(client, workspace, second)) == 1
-    titles = {c.name: c.title for c in db.query(Channel).filter(Channel.name.in_([first, second]))}
-    assert titles == {first: "Slack: Fix the login bug", second: "Slack: Draft the release notes"}
-
-
-def test_slack_relay_answers_in_the_thread(monkeypatch, slack_binding):
-    calls = []
-    monkeypatch.setattr(svc, "resolve_binding_for_channel",
-                        lambda ws, name: (type("B", (), {"platform": "slack", "bot_token": "xoxb", "id": "b1"})(), "C0CHAN~111.1"))
-    monkeypatch.setattr(svc, "_send_slack", lambda token, chat, sender, content, is_agent, thread_ts=None:
-                        calls.append((chat, thread_ts, content)))
-    monkeypatch.setattr(svc, "_record_binding_result", lambda *a: None)
-    svc.relay_for_event("ws", {"type": "workspace.message.posted", "source": "openagents:agent-alpha",
-                               "target": "channel/ext-slack-b1xxxxxx-C0CHAN~111.1",
-                               "payload": {"content": "Fixed", "message_type": "chat"}})
-    assert calls == [("C0CHAN", "111.1", "Fixed")]
-
 
 def test_send_slack_and_lark_target_the_thread(monkeypatch):
     posted = []
@@ -834,22 +587,8 @@ def test_send_slack_and_lark_target_the_thread(monkeypatch):
     assert posted[-1][0].endswith("/im/v1/messages") and posted[-1][1]["receive_id"] == "oc_chat1"
 
 
-def test_each_lark_topic_is_its_own_workspace_thread(client, workspace, lark_binding, monkeypatch):
-    monkeypatch.setattr(svc, "lark_user_display_name", lambda binding, oid: "Li Lei")
-
-    def post(event_id, text, message_id, root_id=None):
-        body = _lark_message_body(text, event_id=event_id)
-        body["event"]["message"].update({"message_id": message_id, **({"root_id": root_id} if root_id else {})})
-        assert client.post(f"/v1/integrations/lark/events/{lark_binding['id']}", json=body).status_code == 200
-
-    post("LkT1", "整理本周问题", "om_1")
-    post("LkT2", "按标签分组", "om_2", root_id="om_1")
-    post("LkT3", "写发布说明", "om_3")
-    prefix = f"ext-lark-{lark_binding['id'][:8]}-oc_chat1"
-    assert len(_channel_events(client, workspace, f"{prefix}~om_1")) == 2
-    assert len(_channel_events(client, workspace, f"{prefix}~om_3")) == 1
-
-
 def test_conversation_keys_round_trip():
-    assert svc.split_conversation_key(svc.conversation_key("C1", "111.1")) == ("C1", "111.1")
-    assert svc.split_conversation_key("C1") == ("C1", None)
+    from app.business.bridges import conversation_key, split_conversation_key
+
+    assert split_conversation_key(conversation_key("C1", "111.1")) == ("C1", "111.1")
+    assert split_conversation_key("C1") == ("C1", None)

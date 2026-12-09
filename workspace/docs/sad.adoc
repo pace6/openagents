@@ -310,6 +310,7 @@ endlegend
 |Inbox |The items waiting for an agent: messages and issue comments addressed to it |No |Inbox
 |Watch |A watch on another participant's progress |No |Watches, WatchAccess, WatchSubjects, WatchMessages, WatchDelivery, WatchWork
 |Glance |A person's card of what matters now, who picks it and what they put away |No |GlanceSettings, GlanceBots, GlanceModel, GlanceCards, GlanceHistory, GlanceWork
+|Bridges |Messages crossing Slack, Telegram or Lark |No |Bindings, BridgeRooms, BridgePosts, BridgeEffects, BridgePlatforms, BridgeWork
 |Hosted runs |A run of a hosted agent on an item, and its record while the far side works |No |HostedConfigs, HostedRunners, HostedPresence, RunRecords, HostedErrors
 |Issues |Board, issue, comment |Yes |Boards, Issues, IssueAttachments, IssueSignals, IssueBridges, IssueDiscussionStore, IssueDiscussionAccess, IssueWorkRooms
 |Files |File and folder |Yes |Files, FileRecords, FileContent, FileAccess, FileLinks, FilePlacement, UploadNotes, FileDownloads, FileEvents
@@ -1147,6 +1148,19 @@ Boundary requires a signed-in human with an email and Workspace member, admin or
 
 The card reads active rooms the person may see, excluding direct chats, routine rooms and service rooms. It reads up to 48 hours of eligible chat and checks the backing message for each kept item. The first card needs eligible chat. A later Workspace refresh needs a newer message and waits at least one hour after the last answer. The bot window is three hours, with the bot's advertised input limit. An attempt claims a slot for ten minutes on Workspace or one hour on a bot. A failure records its time and retains the previous card. A selected bot that cannot answer is never replaced by the Workspace picker. The person can turn the card off. A card keeps up to three items and the person can dismiss one in their own settings and undo this later.
 
+*G6. Person, through a Service: take part in a room from a chat platform.*
+
+[cols=",,",options="header",]
+|===
+|Sub use case |Driving port |Driven ports
+|Person: send a chat message through Slack, Telegram or Lark |`BridgePort.receive(message)` |`BridgePlatforms.display++_++name`, `BridgeWork.session`, `Bindings.binding`, `BridgeRooms.room`, `Agents.builtin++_++assistant`, `BridgeRooms.provision`, `BridgePosts.stage`, `UnitOfWork`, `BridgeEffects.after++_++post`, `Bindings.record++_++result`
+|System: relay a saved room reply to the platform |`BridgePort.relay(message)` |`Bindings.for++_++room`, `BridgePlatforms.send`, `Bindings.record++_++result`
+|===
+
+The receiving entry verifies the platform credential, handles challenges and deduplication, and queues admitted text. Slack threads and Lark topics get one Workspace room per root. Telegram uses the chat. The worker resolves a sender name before opening the ingest session. It uses a live binding and Workspace, reuses the mapped room, or stages a new room with the configured default agent as master and participant, excluding the built-in assistant. Room staging uses the shared Workspace credential. The worker commits the room and chat together. It then tries poll-cache invalidation, feed publication, hosted work and workflow advancement in that order, while the ingest session is open. A Room refusal rolls back. The binding result is saved on its own session after the ingest session closes.
+
+The ordinary event follow-up and the hosted reply follow-up each submit relay after their post commits. Relay takes posted chat with text and a person or agent sender in a bridged room. It leaves out inbound integration-marked messages. It closes its binding read session before sending to the chat or topic and records the result separately. A failed send leaves the committed post in the room.
+
 [[14-driven-ports-and-their-contracts]]
 === 1.4 Driven ports and their contracts
 
@@ -1296,6 +1310,12 @@ For a raw event, a presented person’s bearer identity takes precedence over th
 |GlanceCards: `kept`, `save++_++kept`, `failed`, `save++_++failed`, `claim` |A person's cached card and refresh attempt |Reads and saves the card and failure timestamp under the supplied keys and expiry. Claims a refresh once for the supplied interval. |The cache being available or a claimed attempt succeeding.
 |GlanceHistory: `rooms`, `recent`, `still` |Active non-service rooms and candidate messages |Reads the active room titles, time-scoped posted candidates in the selected rooms and the non-recalled backing IDs. |A stored item remaining visible to the person.
 |GlanceWork: `reading` |The refresh input's own database session |Opens a Workspace read scope and closes its session at scope exit, before asking the model. |Any database commit in a refresh.
+|Bindings: `binding`, `for++_++room`, `record++_++result` |Chat-platform bindings |`binding` reads an active binding with its live Workspace for receiving. `for++_++room` reads the active bridge binding for a mapped room in the Workspace and releases the read session before delivering. `record++_++result` records the event time and last error on its own session. |A binding remaining active after it is read.
+|BridgeRooms: `room`, `provision` |Rooms mapped to a platform chat or topic |`room` reports whether the Workspace already has that room name. `provision` stages the supplied room name, title and master and attaches the master as a member in the receive transaction. |A room committed before the post.
+|BridgePosts: `stage` |A platform message as a Room post |Uses the loaded Workspace shared credential and the existing Room stage. Returns the recorded post and notices or the Room refusal. |A commit or delivery.
+|BridgeEffects: `after++_++post` |Effects of a committed incoming post |Tries poll cache, feed, hosted run and workflow, separately and in order, while the ingest session is open. |Receipt by a feed subscriber or completion by an agent.
+|BridgePlatforms: `display++_++name`, `send` |Provider name lookup and chat delivery |`display++_++name` reads the name using the platform's cached lookup. Slack uses the receiving credential. Lark reads and releases the binding before lookup and reports a missing binding to receive. `send` uses the resolved binding to deliver to the supplied chat or topic. |A provider receiving a message on timeout.
+|BridgeWork: `session` |The receive worker's session |Opens and closes the session used for the binding, room, stage and post-commit effects. |A commit merely from closing the session.
 |===
 
 [[15-rules-the-operations-carry-from-the-vision]]

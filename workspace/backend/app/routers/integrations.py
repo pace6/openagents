@@ -23,7 +23,6 @@ import hashlib
 import hmac
 import json as _json
 import logging
-import re
 import secrets
 import time
 from datetime import datetime, timezone
@@ -37,6 +36,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.access import resolve_current_user, verify_workspace_access
+from app.boundary.bridges import receive_bridge_message
+from app.business.bridges import parse_lark, parse_slack, parse_telegram
 from app.config import config
 from app.database import get_db
 from app.models import IntegrationBinding, Workspace
@@ -486,8 +487,7 @@ def telegram_webhook(
     sender = message.get("from") or {}
     if sender.get("is_bot"):
         return success_response({"ignored": True})
-    sender_name = sender.get("username") or sender.get("first_name") or "user"
-    chat_title = chat.get("title") or sender_name
+    bridged = parse_telegram(binding_id, chat_id, chat, sender, text)
 
     if text.strip().startswith("/start"):
         # Greet directly; don't bridge the command into the workspace.
@@ -496,15 +496,7 @@ def telegram_webhook(
         )
         return success_response({"ok": True})
 
-    background_tasks.add_task(
-        svc.ingest_external_message,
-        binding_id,
-        str(chat_id),
-        chat_title,
-        sender_name,
-        text,
-        {"telegramUserId": sender.get("id")},
-    )
+    background_tasks.add_task(receive_bridge_message, bridged)
     return success_response({"ok": True})
 
 
@@ -539,20 +531,6 @@ def _verify_slack_signature(signing_secret: str, timestamp: str, body: bytes,
     return hmac.compare_digest(expected, signature or "")
 
 
-_SLACK_MENTION_RE = re.compile(r"<@([A-Z0-9]+)(?:\|[^>]*)?>")
-
-
-def _clean_slack_text(text: str, bot_user_id: Optional[str]) -> str:
-    """Strip the bot's own mention; keep other mentions readable."""
-    def repl(m):
-        return "" if bot_user_id and m.group(1) == bot_user_id else f"@{m.group(1)}"
-    cleaned = _SLACK_MENTION_RE.sub(repl, text or "")
-    # <https://url|label> → label, <https://url> → url
-    cleaned = re.sub(r"<(https?://[^>|]+)\|([^>]+)>", r"\2", cleaned)
-    cleaned = re.sub(r"<(https?://[^>]+)>", r"\1", cleaned)
-    return cleaned.strip()
-
-
 def _process_slack_event_callback(
     binding: IntegrationBinding, body: dict, background_tasks: BackgroundTasks,
 ) -> dict:
@@ -579,22 +557,11 @@ def _process_slack_event_callback(
     if event.get("user") and event.get("user") == bot_user_id:
         return success_response({"ignored": True})
 
-    text = _clean_slack_text(event.get("text", ""), bot_user_id)
-    if not text:
+    bridged = parse_slack(str(binding.id), binding.bot_token, bot_user_id, event)
+    if bridged is None:
         return success_response({"ignored": True})
 
-    background_tasks.add_task(
-        _ingest_slack_message,
-        str(binding.id),
-        binding.bot_token,
-        event.get("channel"),
-        event.get("channel_type"),
-        event.get("user") or "unknown",
-        text,
-        # A top-level message starts a thread rooted at itself; a reply
-        # continues the thread it belongs to.
-        event.get("thread_ts") or event.get("ts"),
-    )
+    background_tasks.add_task(receive_bridge_message, bridged)
     return success_response({"ok": True})
 
 
@@ -697,49 +664,9 @@ async def slack_events_shared(
     return results[0] if results else success_response({"ignored": True})
 
 
-def _topic_title(text: str) -> str:
-    line = " ".join((text or "").split())
-    return line if len(line) <= 60 else line[:59] + "…"
-
-
-def _ingest_slack_message(binding_id: str, bot_token: str, channel_id: str,
-                          channel_type: Optional[str], user_id: str, text: str,
-                          thread_ts: Optional[str] = None) -> None:
-    sender_name = svc.slack_user_display_name(bot_token, user_id)
-    if thread_ts:
-        # Each Slack thread is its own workspace thread, titled by its first message.
-        chat_title = _topic_title(text)
-    else:
-        chat_title = sender_name if channel_type == "im" else f"#{channel_id}"
-    svc.ingest_external_message(
-        binding_id, svc.conversation_key(channel_id, thread_ts), chat_title, sender_name, text,
-        {"slackUserId": user_id, "slackChannelType": channel_type, "slackThreadTs": thread_ts},
-    )
-
-
 # ---------------------------------------------------------------------------
 # Lark / Feishu events webhook
 # ---------------------------------------------------------------------------
-
-def _lark_text_from_message(message: dict, bot_open_id: Optional[str]) -> str:
-    """Extract plain text; swap @_user_N placeholders for readable @names and
-    drop the bot's own mention (it's routing noise once bridged)."""
-    try:
-        text = _json.loads(message.get("content") or "{}").get("text") or ""
-    except Exception:
-        return ""
-    for mention in message.get("mentions") or []:
-        key = mention.get("key")
-        if not key:
-            continue
-        mention_open_id = ((mention.get("id") or {}).get("open_id"))
-        if bot_open_id and mention_open_id == bot_open_id:
-            replacement = ""
-        else:
-            replacement = f"@{mention.get('name') or 'user'}"
-        text = text.replace(key, replacement)
-    return text.strip()
-
 
 @router.post("/integrations/lark/events/{binding_id}")
 async def lark_events(
@@ -801,41 +728,9 @@ async def lark_events(
     ):
         return success_response({"ignored": True})
 
-    text = _lark_text_from_message(message, bot_open_id)
-    if not text:
+    bridged = parse_lark(binding_id, bot_open_id, sender_open_id, message)
+    if bridged is None:
         return success_response({"ignored": True})
 
-    background_tasks.add_task(
-        _ingest_lark_message,
-        binding_id,
-        message.get("chat_id"),
-        message.get("chat_type"),
-        sender_open_id or "unknown",
-        text,
-        # A new message starts a topic rooted at itself; a reply continues
-        # the topic of its root message.
-        message.get("root_id") or message.get("message_id"),
-    )
+    background_tasks.add_task(receive_bridge_message, bridged)
     return success_response({"ok": True})
-
-
-def _ingest_lark_message(binding_id: str, chat_id: str, chat_type: Optional[str],
-                         open_id: str, text: str, root_id: Optional[str] = None) -> None:
-    # svc.SessionLocal (not app.database's) so tests patching the service's
-    # session factory cover this path too.
-    db = svc.SessionLocal()
-    try:
-        binding = db.get(IntegrationBinding, binding_id)
-    finally:
-        db.close()
-    if binding is None:
-        return
-    sender_name = svc.lark_user_display_name(binding, open_id) if open_id != "unknown" else "user"
-    if root_id:
-        chat_title = _topic_title(text)
-    else:
-        chat_title = sender_name if chat_type == "p2p" else f"Group {chat_id[-6:]}"
-    svc.ingest_external_message(
-        binding_id, svc.conversation_key(chat_id, root_id), chat_title, sender_name, text,
-        {"larkOpenId": open_id, "larkChatType": chat_type, "larkRootId": root_id},
-    )

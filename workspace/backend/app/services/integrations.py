@@ -1,40 +1,8 @@
 # -*- coding: utf-8 -*-
-"""
-Chat-platform bridge — Slack & Telegram.
+"""Platform API helpers and the legacy bridge entry points."""
 
-Two directions:
-
-Inbound  (platform → workspace): the webhook routes in ``routers/integrations``
-    verify the request, then call :func:`ingest_external_message` in a
-    background task. The message enters Workspace as a
-    ``human:<platform>-<user>`` source, so routing (@mentions, leader, LLM
-    router) applies unchanged. Each external conversation maps to a
-    deterministic channel: ``ext-<platform>-<first 8 of binding id>-<chat id>``
-    — no per-conversation mapping table.
-
-Outbound (workspace → platform): ``routers/events.send_event`` and the cloud
-    agent's ``_post_response`` schedule :func:`relay_for_event` (same pattern
-    as push fan-out). It relays only final ``chat`` messages posted into an
-    ``ext-…`` channel — never ``status``/``thinking`` spam — back to the
-    platform conversation. On Slack the agent's name is carried via the
-    ``username`` per-message override (needs ``chat:write.customize``; falls
-    back to a ``*name*:`` prefix without it); Telegram has no per-message
-    identity, so the name is always prefixed.
-
-Browser previews (workspace → Slack): when an agent drives the shared cloud
-    browser inside a Slack-bridged thread, ``services/browser_preview`` posts
-    a screenshot + live-view link into the bound Slack conversation using the
-    ``resolve_binding_for_channel`` / ``slack_upload_file`` /
-    ``slack_post_blocks`` helpers below.
-
-Failures are logged and recorded on the binding (``last_error``) but never
-raised back into the request that triggered them.
-"""
-
-import asyncio
 import hashlib
 import logging
-import re
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -42,55 +10,22 @@ import httpx
 from sqlalchemy import select
 
 from app import cache
+from app.business.bridges import (
+    BridgedMessage, NamedSender, _display_name as _display_name, channel_name_for as channel_name_for,
+    conversation_key as conversation_key, parse_channel_name as parse_channel_name,
+    split_conversation_key as split_conversation_key,
+)
 from app.database import SessionLocal
-from app.models import Channel, ChannelMember, IntegrationBinding, Workspace
+from app.models import IntegrationBinding
 
 logger = logging.getLogger(__name__)
 
-CHANNEL_PREFIX = "ext-"
 
 # Telegram hard limit is 4096 chars/message; we chunk up to 3 messages.
 _TELEGRAM_CHUNK = 4000
 _TELEGRAM_MAX_CHUNKS = 3
 # Slack's hard limit is ~40k; stay well under it.
 _SLACK_MAX_CHARS = 12000
-
-
-# Slack threads and Lark topics each get their own workspace thread: the
-# conversation key is "<chat id>~<thread root id>". Keys without a root (older
-# channels, Telegram) cover the whole chat.
-THREAD_SEPARATOR = "~"
-
-
-def conversation_key(chat_id: str, thread_root: Optional[str] = None) -> str:
-    return f"{chat_id}{THREAD_SEPARATOR}{thread_root}" if thread_root else chat_id
-
-
-def split_conversation_key(key: str) -> tuple[str, Optional[str]]:
-    """(chat id, thread root id or None) — the inverse of :func:`conversation_key`."""
-    chat_id, _, root = (key or "").partition(THREAD_SEPARATOR)
-    return chat_id, root or None
-
-
-def channel_name_for(binding: IntegrationBinding, external_chat_id: str) -> str:
-    """Deterministic workspace channel name for one external conversation."""
-    return f"{CHANNEL_PREFIX}{binding.platform}-{str(binding.id)[:8]}-{external_chat_id}"
-
-
-def parse_channel_name(name: str) -> Optional[tuple[str, str, str]]:
-    """Inverse of :func:`channel_name_for` → (platform, binding8, chat_id)."""
-    if not name.startswith(CHANNEL_PREFIX):
-        return None
-    parts = name[len(CHANNEL_PREFIX):].split("-", 2)
-    if len(parts) != 3 or not all(parts[:2]):
-        return None
-    return parts[0], parts[1], parts[2]
-
-
-def _slug(text: str) -> str:
-    """Human-source slug: 'Jane Doe' → 'jane-doe' (mention-safe charset)."""
-    slug = re.sub(r"[^\w\-]+", "-", (text or "").strip()).strip("-").lower()
-    return slug[:48] or "user"
 
 
 def _seen_before(key: str) -> bool:
@@ -122,160 +57,16 @@ def _record_binding_result(binding_id: str, error: Optional[str]) -> None:
         db.close()
 
 
-# ---------------------------------------------------------------------------
-# Inbound: platform message → Workspace room post
-# ---------------------------------------------------------------------------
-
-def _ensure_channel(db, workspace, binding: IntegrationBinding,
-                    external_chat_id: str, chat_title: str) -> Channel:
-    name = channel_name_for(binding, external_chat_id)
-    channel = db.execute(
-        select(Channel).where(
-            Channel.workspace_id == str(workspace.id),
-            Channel.name == name,
-        )
-    ).scalar_one_or_none()
-    if channel is not None:
-        return channel
-
-    if binding.platform == "slack":
-        platform_label = "Slack"
-    elif binding.platform == "lark":
-        platform_label = "Feishu" if (binding.config or {}).get("domain", "feishu") == "feishu" else "Lark"
-    else:
-        platform_label = "Telegram"
-    from app.services.personal_assistant import is_yumi
-    default_agent = None if is_yumi(db, workspace.id, binding.default_agent) else binding.default_agent
-    channel = Channel(
-        workspace_id=str(workspace.id),
-        name=name,
-        title=f"{platform_label}: {chat_title}" if chat_title else f"{platform_label} chat",
-        created_by=f"system:integration-{binding.platform}",
-        master_agent=default_agent,
-        status="active",
-    )
-    db.add(channel)
-    db.flush()
-    if default_agent:
-        # Append via the relationship (not a bare db.add) so the routing
-        # mod's membership auto-add — which reads channel.participants —
-        # sees this row and doesn't insert a duplicate.
-        channel.participants.append(ChannelMember(agent_name=default_agent))
-        db.flush()
-    return channel
+def bind_bridge_entries(receive, relay):
+    global _receive_bridge, _relay_bridge
+    _receive_bridge, _relay_bridge = receive, relay
 
 
-def ingest_external_message(
-    binding_id: str,
-    external_chat_id: str,
-    chat_title: str,
-    sender_name: str,
-    text: str,
-    external_meta: Optional[dict] = None,
-) -> None:
-    """Bridge one inbound platform message into the workspace.
-
-    Runs in a background task (threadpool) — opens its own DB session and
-    follows the post with a commit, poll-
-    cache invalidation, Redis publish, cloud-agent + workflow hooks.
-    """
-    from app.services.event_delivery import invalidate_poll_cache, publish_message_feed
-    from app.services.message_staging import stage_message
-    from openagents.core.onm_events import Event
-    from openagents.core.onm_mods import EventRejected
-
-    if not (text or "").strip():
-        return
-
-    db = SessionLocal()
-    error: Optional[str] = None
-    try:
-        binding = db.get(IntegrationBinding, binding_id)
-        if binding is None or binding.status != "active":
-            return
-        workspace = db.get(Workspace, binding.workspace_id)
-        if workspace is None or workspace.status == "deleted":
-            return
-
-        channel = _ensure_channel(db, workspace, binding, external_chat_id, chat_title)
-
-        event = Event(
-            type="workspace.message.posted",
-            source=f"human:{binding.platform}-{_slug(sender_name)}",
-            target=f"channel/{channel.name}",
-            payload={"content": text, "message_type": "chat"},
-            metadata={
-                # Marks the event as bridged-in so relay_for_event never
-                # echoes it back to the platform it came from.
-                "integration": {
-                    "binding_id": str(binding.id),
-                    "platform": binding.platform,
-                    "chat_id": external_chat_id,
-                    **(external_meta or {}),
-                },
-            },
-            visibility="channel",
-            network=str(workspace.id),
-        )
-        notices = []
-        try:
-            asyncio.run(stage_message(event, workspace, db, token=workspace.password_hash, notices=notices))
-        except EventRejected as exc:
-            logger.warning("integrations: inbound event rejected: %s", exc.reason)
-            error = f"event rejected: {exc.reason}"
-            db.rollback()
-            return
-        db.commit()
-
-        snapshot = {
-            "id": event.id,
-            "type": event.type,
-            "source": event.source,
-            "target": event.target,
-            "payload": event.payload,
-            "metadata": event.metadata,
-            "timestamp": event.timestamp,
-        }
-        try:
-            invalidate_poll_cache(str(workspace.id), event.type)
-        except Exception:
-            pass
-        try:
-            publish_message_feed(str(workspace.id), snapshot, notices)
-        except Exception:
-            pass
-
-        # Cloud agents / workflow runs never poll — invoke them like the
-        # POST /v1/events route does.
-        try:
-            from app.services.cloud_agent import invoke_cloud_agents
-            asyncio.run(invoke_cloud_agents(str(workspace.id), snapshot))
-        except Exception:
-            logger.exception("integrations: cloud agent invoke failed")
-        try:
-            from app.services.workflow import advance_workflow
-            advance_workflow(str(workspace.id), snapshot)
-        except Exception:
-            logger.exception("integrations: workflow advance failed")
-    except Exception as exc:
-        logger.exception("integrations: inbound ingest failed for %s", binding_id)
-        error = str(exc)
-    finally:
-        db.close()
-        _record_binding_result(binding_id, error)
-
-
-# ---------------------------------------------------------------------------
-# Outbound: workspace chat message → platform
-# ---------------------------------------------------------------------------
-
-def _display_name(source: str) -> Optional[str]:
-    """'openagents:coder' → 'coder'; 'human:jane' → 'jane'; system → None."""
-    if source.startswith("openagents:"):
-        return source[len("openagents:"):]
-    if source.startswith("human:"):
-        return source[len("human:"):]
-    return None
+def ingest_external_message(binding_id: str, external_chat_id: str, chat_title: str,
+                            sender_name: str, text: str, external_meta: Optional[dict] = None) -> None:
+    _receive_bridge(BridgedMessage(
+        binding_id, external_chat_id, NamedSender(sender_name, chat_title), text, external_meta or {},
+    ))
 
 
 def resolve_binding_for_channel(
@@ -314,50 +105,7 @@ def resolve_binding_for_channel(
 
 
 def relay_for_event(workspace_id: str, event: dict) -> None:
-    """Relay a workspace message to the external platform, if applicable.
-
-    Scheduled as a background task on every posted event (cheap no-op for the
-    ~all of them that aren't chat messages in an ``ext-…`` channel).
-    """
-    if event.get("type") != "workspace.message.posted":
-        return
-    payload = event.get("payload") or {}
-    if (payload.get("message_type") or "chat") != "chat":
-        return
-    target = str(event.get("target") or "")
-    if not target.startswith("channel/" + CHANNEL_PREFIX):
-        return
-    metadata = event.get("metadata") or {}
-    if metadata.get("integration"):
-        return  # bridged in from the platform — never echo back
-    source = str(event.get("source") or "")
-    sender = _display_name(source)
-    if sender is None:
-        return  # system chatter (timers etc.) stays internal
-    content = str(payload.get("content") or "").strip()
-    if not content:
-        return
-
-    resolved = resolve_binding_for_channel(workspace_id, target[len("channel/"):])
-    if resolved is None:
-        return
-    binding, key = resolved
-    chat_id, thread_root = split_conversation_key(key)
-    platform = binding.platform
-
-    error: Optional[str] = None
-    try:
-        if platform == "telegram":
-            _send_telegram(binding.bot_token, chat_id, sender, content)
-        elif platform == "slack":
-            _send_slack(binding.bot_token, chat_id, sender, content,
-                        is_agent=source.startswith("openagents:"), thread_ts=thread_root)
-        elif platform == "lark":
-            _send_lark(binding, chat_id, sender, content, root_message_id=thread_root)
-    except Exception as exc:
-        logger.exception("integrations: relay to %s failed", platform)
-        error = str(exc)
-    _record_binding_result(str(binding.id), error)
+    _relay_bridge(workspace_id, event)
 
 
 def _send_telegram(bot_token: str, chat_id: str, sender: str, content: str) -> None:
