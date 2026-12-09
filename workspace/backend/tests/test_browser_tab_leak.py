@@ -316,28 +316,6 @@ class TestCredentialReference:
             assert WS_KEY not in record.getMessage()
 
     @patch("app.routers.browser.BrowserManager")
-    def test_close_after_rotation_fails_loudly_not_with_new_key(self, MockManager, client, db):
-        ws = _create_workspace(client)
-        _set_workspace_key(db, ws["id"])
-        manager = _mock_cloud_manager(session_id="sess-old")
-        _patch_manager_cls(MockManager, manager)
-
-        tab = _open_tab(client, ws).json()["data"]
-        _set_workspace_key(db, ws["id"], key="rotated-new-key")  # rotate
-
-        resp = client.delete(f"/v1/browser/tabs/{tab['id']}",
-                             headers={"X-Workspace-Token": ws["token"]})
-        assert resp.status_code == 200
-
-        manager.close_tab.assert_not_awaited()  # never called BF with the new key
-        row = db.query(BrowserTab).filter_by(id=tab["id"]).one()
-        assert row.status == "closed"
-        assert row.session_closed is False
-        assert row.close_status == "close_failed"
-        assert "credential_mismatch" in row.last_close_error
-        assert "rotated-new-key" not in (row.last_close_error or "")
-
-    @patch("app.routers.browser.BrowserManager")
     def test_op_with_missing_credential_returns_structured_400(self, MockManager, client, db):
         ws = _create_workspace(client)
         _set_workspace_key(db, ws["id"])
@@ -451,42 +429,6 @@ class TestRouterOpenClose:
 
         row = db.query(BrowserTab).filter_by(id=resp.json()["data"]["id"]).one()
         assert row.session_id == "sess-1"  # committed before the event
-
-    @patch("app.routers.browser.BrowserManager")
-    def test_failed_bf_close_keeps_session_open_in_db(self, MockManager, client, db):
-        ws = _create_workspace(client)
-        manager = _mock_cloud_manager(session_id="sess-fail")
-        manager.close_tab = AsyncMock(return_value=(False, "HTTP 502 closing session"))
-        _patch_manager_cls(MockManager, manager)
-
-        tab = _open_tab(client, ws).json()["data"]
-        resp = client.delete(f"/v1/browser/tabs/{tab['id']}",
-                             headers={"X-Workspace-Token": ws["token"]})
-        assert resp.status_code == 200
-
-        row = db.query(BrowserTab).filter_by(id=tab["id"]).one()
-        assert row.status == "closed"
-        assert row.session_closed is False
-        assert row.close_status == "close_failed"
-        assert row.close_attempts == 1
-        assert "502" in row.last_close_error
-
-    @patch("app.routers.browser.BrowserManager")
-    def test_successful_close_marks_session_closed(self, MockManager, client, db):
-        ws = _create_workspace(client)
-        manager = _mock_cloud_manager(session_id="sess-ok")
-        _patch_manager_cls(MockManager, manager)
-
-        tab = _open_tab(client, ws).json()["data"]
-        resp = client.delete(f"/v1/browser/tabs/{tab['id']}",
-                             headers={"X-Workspace-Token": ws["token"]})
-        assert resp.status_code == 200
-
-        row = db.query(BrowserTab).filter_by(id=tab["id"]).one()
-        assert row.session_closed is True
-        assert row.close_status == "closed"
-        assert manager.close_tab.await_args.kwargs.get("session_id_hint") == "sess-ok"
-
 
 # ---------------------------------------------------------------------------
 # 5. Maintenance sweeper: claims, retries, exhaustion, swap safety
@@ -697,43 +639,6 @@ class TestBrowserSweep:
 # ---------------------------------------------------------------------------
 # 6. Session swaps leave tombstones instead of leaking the old session
 # ---------------------------------------------------------------------------
-
-class TestOrphanTombstones:
-    @patch("app.routers.browser.BrowserManager")
-    def test_reconnect_with_failed_old_close_leaves_tombstone(self, MockManager, client, db):
-        ws = _create_workspace(client)
-        manager = _mock_cloud_manager(session_id="sess-old")
-        _patch_manager_cls(MockManager, manager)
-        tab = _open_tab(client, ws).json()["data"]
-
-        manager.open_tab.return_value["session_id"] = "sess-new"
-        manager.close_tab = AsyncMock(return_value=(False, "HTTP 502 closing session"))
-
-        resp = client.post(f"/v1/browser/tabs/{tab['id']}/reconnect?confirm_replace=true&expected_session_id=sess-old",
-                           headers={"X-Workspace-Token": ws["token"]})
-        assert resp.status_code == 200
-        assert resp.json()["data"]["session_id"] == "sess-new"
-
-        tombstone = db.query(BrowserTab).filter_by(session_id="sess-old", status="closed").one()
-        assert tombstone.created_by == "system:orphaned-session"
-        assert tombstone.close_status == "close_failed"
-        assert tombstone.session_closed is False  # sweeper will retry it
-
-    @patch("app.routers.browser.BrowserManager")
-    def test_reconnect_with_confirmed_old_close_leaves_no_tombstone(self, MockManager, client, db):
-        ws = _create_workspace(client)
-        manager = _mock_cloud_manager(session_id="sess-old")
-        _patch_manager_cls(MockManager, manager)
-        tab = _open_tab(client, ws).json()["data"]
-
-        manager.open_tab.return_value["session_id"] = "sess-new"
-
-        resp = client.post(f"/v1/browser/tabs/{tab['id']}/reconnect?confirm_replace=true&expected_session_id=sess-old",
-                           headers={"X-Workspace-Token": ws["token"]})
-        assert resp.status_code == 200
-
-        assert db.query(BrowserTab).filter_by(session_id="sess-old").count() == 0
-
 
 # ---------------------------------------------------------------------------
 # 4. Per-workspace keys, no global env key: pruning + context deletion

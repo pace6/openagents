@@ -29,24 +29,27 @@ from typing import Literal, Optional
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, Query, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select, text, update
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import OperationalError
+from app.business.browser import (
+    BrowserOpenFailed, BrowserRefused, ReconnectRequest, default_context_name, unique_context_name,
+)
 from app.business.owned_changes import BrowserChange, BrowserChangeKind
+from app.boundary import browser_lifecycle
 from app.boundary.owned_change_recording import record_browser_change, stage_browser_change
 from app.access import resolve_current_user
 from starlette.concurrency import run_in_threadpool
 
 from app import cache
-from app.browser import BLANK_PAGE, BROWSERFABRIC_API_KEY, BrowserManager, BrowserReactivationError
+from app.browser import BROWSERFABRIC_API_KEY, BrowserManager, BrowserReactivationError, connect_session
 from app.boundary.browser_maintenance import BROWSER_TAB_IDLE_MINUTES
 from app.services.browser_frame import standard_browser_frame
 from app.browser_creds import (
-    SOURCE_GLOBAL,
-    SOURCE_WORKSPACE,
     BrowserCredentialError,
     key_fingerprint,
     resolve_tab_key,
+    resolve_workspace_key,
 )
 from app.database import get_db
 from app.net_security import UnsafeURLError
@@ -125,95 +128,9 @@ def _stored_bf_key(workspace) -> Optional[str]:
 
 
 async def _resolve_bf_key(workspace: Workspace, db: Session) -> tuple:
-    """Resolve the BF API key for a workspace, for creating NEW sessions.
-
-    Returns (key, source) where source is 'workspace' | 'global' | None.
-    Priority (unchanged from the original deployment behaviour):
-      1. Custom key stored in workspace settings (user-provided)
-      2. Auto-provisioned key stored in workspace settings
-      3. Global BROWSERFABRIC_API_KEY env var (fallback)
-      4. Auto-provision a new key from BF and store it
-    """
-    settings = workspace.settings or {}
-    stored_key = settings.get("browserfabric_api_key")
-    if stored_key:
-        return stored_key, SOURCE_WORKSPACE
-
-    if BROWSERFABRIC_API_KEY:
-        return BROWSERFABRIC_API_KEY, SOURCE_GLOBAL
-
-    # Auto-provision from BF server
-    new_key = await BrowserManager.provision_workspace_key(str(workspace.id))
-    if new_key:
-        current = dict(workspace.settings or {})
-        current["browserfabric_api_key"] = new_key
-        workspace.settings = current
-        db.commit()
-        logger.info("Auto-provisioned BF API key for workspace %s", workspace.id)
-        return new_key, SOURCE_WORKSPACE
-
-    return None, None
-
-
-def _stamp_credential(tab: BrowserTab, key: Optional[str], source: Optional[str]) -> None:
-    """Record the credential reference for a freshly created session.
-    Stores source + fingerprint only — never the key itself."""
-    tab.bf_key_source = source if key else None
-    tab.bf_key_fingerprint = key_fingerprint(key)
-    tab.session_closed = False
-    tab.close_status = "open"
-    tab.close_attempts = 0
-    tab.last_close_error = None
-
-
-def _record_close_outcome(tab: BrowserTab, released: bool, error: Optional[str]) -> None:
-    """Apply the result of a BF close attempt to the tab's release state.
-    A failed/unknown outcome keeps session_closed=False so the maintenance
-    sweeper retries; only a confirmed release marks the session closed."""
-    now = datetime.now(timezone.utc)
-    if not tab.session_id:
-        tab.session_closed = True
-        tab.close_status = "none"
-        return
-    tab.close_attempts = (tab.close_attempts or 0) + 1
-    tab.last_close_attempt_at = now
-    if released:
-        tab.session_closed = True
-        tab.close_status = "closed"
-        tab.last_close_error = None
-    else:
-        tab.session_closed = False
-        tab.close_status = "close_failed"
-        tab.last_close_error = error or "unknown close failure"
-
-
-def _orphan_session_tombstone(db: Session, tab: BrowserTab, error: str) -> None:
-    """When a tab's old remote session could not be confirmed released before
-    being replaced (reconnect/persist swap), record it as a closed tab row so
-    the maintenance sweeper keeps retrying the release instead of the session
-    silently leaking against the per-key quota."""
-    if not tab.session_id:
-        return
-    now = datetime.now(timezone.utc)
-    db.add(BrowserTab(
-        id=str(uuid.uuid4()),
-        workspace_id=tab.workspace_id,
-        url=tab.url or "about:blank",
-        title=tab.title,
-        status="closed",
-        created_by="system:orphaned-session",
-        shared_with=[],
-        session_id=tab.session_id,
-        bf_key_source=tab.bf_key_source,
-        bf_key_fingerprint=tab.bf_key_fingerprint,
-        session_closed=False,
-        close_status="close_failed",
-        close_attempts=1,
-        last_close_attempt_at=now,
-        last_close_error=error,
-        last_active_at=now,
-    ))
-    logger.warning("browser.session.orphaned tab=%s session=%s: %s", tab.id, tab.session_id, error)
+    """Resolve the BF API key for a workspace, for creating NEW sessions:
+    (key, source) where source is 'workspace' | 'global' | None. Provisioning commits."""
+    return await resolve_workspace_key(workspace, db, BROWSERFABRIC_API_KEY, BrowserManager.provision_workspace_key)
 
 
 # ---------------------------------------------------------------------------
@@ -557,21 +474,14 @@ def _read_activity(tab_id: str) -> Optional[dict]:
 
 def _unique_context_name(db: Session, workspace_id: str, wanted: str) -> str:
     """Return `wanted`, or `wanted (2)`, `wanted (3)`… — whichever is free."""
-    base = (wanted or "").strip()[:80] or "Tab"
-    taken = set(
+    return unique_context_name(wanted, lambda base: set(
         db.execute(
             select(BrowserContext.name)
             .where(BrowserContext.workspace_id == workspace_id)
             .where(BrowserContext.status == "active")
             .where(BrowserContext.name.like(f"{base}%"))
         ).scalars().all()
-    )
-    if base not in taken:
-        return base
-    n = 2
-    while f"{base} ({n})" in taken:
-        n += 1
-    return f"{base} ({n})"
+    ))
 
 
 def _default_context_name(url: Optional[str], title: Optional[str]) -> str:
@@ -580,11 +490,7 @@ def _default_context_name(url: Optional[str], title: Optional[str]) -> str:
         host = urlparse(url or "").hostname
     except Exception:
         host = None
-    if host:
-        return host[4:] if host.startswith("www.") else host
-    if title:
-        return title[:80]
-    return "New tab"
+    return default_context_name(host, title)
 
 
 async def _attach_saved_context(tab, db, manager, *, name=None):
@@ -603,20 +509,6 @@ async def _attach_saved_context(tab, db, manager, *, name=None):
         db.add(context)
         db.flush()
     tab.context_id = context.id
-
-
-async def _open_restored_tab(manager, tab, *, bb_context_id, api_key):
-    """Restore saved display state without navigating to Chromium internals."""
-    # Chromium reports this internal document after a failed navigation. It is
-    # not a restorable target; keep the saved context and start on a blank page.
-    # The normal policy gate still refuses every arbitrary internal URL.
-    error_page = tab.url == "chrome-error://chromewebdata/"
-    url = BLANK_PAGE if error_page else (tab.url or BLANK_PAGE)
-    result = await manager.open_tab(tab.id, url, bb_context_id=bb_context_id, api_key=api_key)
-    if error_page:
-        result = {**result, "warnings": [*(result.get("warnings") or []),
-                  "The previous page failed to load; navigate to a website to continue."]}
-    return result
 
 
 def _release_db(db: Session) -> None:
@@ -642,66 +534,28 @@ async def _ensure_connected(tab: BrowserTab, db: Session = None, workspace: Work
         db.refresh(tab)
     if tab.status != "active":
         raise HTTPException(409, "This browser is no longer open. Refresh the browser list.")
-    manager = BrowserManager.get()
     key = resolve_tab_key(tab, workspace) if tab.session_id else None
-    if tab.session_id:
-        await manager.reconnect(tab.id, tab.session_id, api_key=key)
-    try:
-        probe = await manager.probe_session(tab.id, api_key=key)
-    except Exception:
-        probe = {"status": "unknown"}
-    if probe.get("status") != "alive":
+    page = await connect_session(BrowserManager.get(), tab.id, tab.session_id, key)
+    if page is None:
         raise HTTPException(
             503,
             "Browser temporarily unavailable. Its session has not been replaced. "
             "Retry; replacing a browser loses unsaved page content.",
             headers={"Retry-After": "2"},
         )
-    if probe.get("url"):
-        tab.url = probe["url"]
-    if probe.get("title"):
-        tab.title = probe["title"]
+    if page.get("url"):
+        tab.url = page["url"]
+    if page.get("title"):
+        tab.title = page["title"]
 
 
-def _lock_browser_lifecycle(db: Session, tab_id: str) -> BrowserTab:
-    """Re-read and serialize explicit lifecycle changes across workers.
-
-    NOWAIT prevents an async worker from blocking its event loop while another
-    request holds the row during provider I/O. Callers must not commit until
-    the lifecycle change is complete. Normal actions never acquire this lock.
-    """
-    try:
-        tab = db.execute(
-            select(BrowserTab).where(BrowserTab.id == tab_id)
-            .execution_options(populate_existing=True).with_for_update(nowait=True)
-        ).scalar_one_or_none()
-    except OperationalError:
-        db.rollback()
-        raise HTTPException(409, "This browser is already being changed. Retry shortly.")
-    if tab is None:
-        raise HTTPException(404, "Browser tab not found")
-    # Creation includes several provider calls (each has a 60s I/O timeout).
-    # Allow them to finish without releasing the lock mid-operation; keep
-    # the ordinary application transaction limits unchanged.
-    db.execute(text("SET LOCAL idle_in_transaction_session_timeout = 300000"))
-    return tab
-
-
-def _replace_session_mapping(db, tab, expected_session_id, expected_status, session_id, live_url):
-    """CAS the mapping before any ORM assignment can flush over a newer one."""
-    with db.no_autoflush:
-        changed = db.execute(
-            update(BrowserTab).where(
-                BrowserTab.id == tab.id,
-                BrowserTab.session_id == expected_session_id,
-                BrowserTab.status == expected_status,
-            ).values(session_id=session_id, live_url=live_url)
-            .execution_options(synchronize_session=False)
-        ).rowcount
-    if changed != 1:
-        raise HTTPException(409, "Browser session changed. Refresh before replacing it.")
-    # Refresh just the CAS fields; retain a newly saved context on this object.
-    db.refresh(tab, attribute_names=["session_id", "live_url"])
+def _refused(refusal: BrowserRefused):
+    """Today's answer to a lifecycle refusal: an HTTP error detail, or a JSON error body."""
+    if refusal.detail:
+        raise HTTPException(refusal.status, refusal.message,
+                            headers={"Retry-After": refusal.retry_after} if refusal.retry_after else None)
+    data = {"error_code": refusal.error_code} if refusal.error_code is not None else None
+    return json_response(ResponseCode(refusal.status), refusal.message, data=data)
 
 
 def _live_preview_conflict(db: Session, workspace, url: Optional[str], source: Optional[str]):
@@ -1302,7 +1156,7 @@ async def reconnect_tab(
     db: Session = Depends(get_db),
 ):
     tab = _get_tab(db, tab_id)
-    if not tab or (tab.status != "active" and not (reopen and tab.status == "closed")):
+    if not tab:
         return json_response(ResponseCode.NOT_FOUND, "Tab not found")
 
     workspace = _resolve_workspace(db, str(tab.workspace_id))
@@ -1311,121 +1165,21 @@ async def reconnect_tab(
     if not _verify_workspace_access(workspace, x_workspace_token, authorization):
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
 
-    # Resolve/provision credentials before taking a lifecycle lock: provisioning
-    # may commit. After the lock, no helper may release this transaction.
-    bf_key, bf_source = await _resolve_bf_key(workspace, db)
-    tab = _lock_browser_lifecycle(db, tab_id)
-    if tab.status != "active" and not (reopen and tab.status == "closed"):
-        return json_response(ResponseCode.NOT_FOUND, "Tab not found")
-    was_closed = tab.status == "closed"
-    if reopen and not was_closed:
-        # A concurrent reopen already completed. Never replace its new session.
-        return success_response(_tab_to_dict(tab))
-    if not was_closed and not confirm_replace:
-        return json_response(ResponseCode.BAD_REQUEST,
-                             "Replacing this browser loses unsaved page content and JavaScript state. "
-                             "Use reactivate to retry, or explicitly confirm replacement.")
-    if not was_closed and expected_session_id != tab.session_id:
-        raise HTTPException(409, "Browser session changed. Refresh before replacing it.")
-    original_session_id, original_status = tab.session_id, tab.status
-
-    if was_closed and tab.context_id:
-        existing = db.execute(select(BrowserTab).where(
-            BrowserTab.workspace_id == tab.workspace_id,
-            BrowserTab.context_id == tab.context_id,
-            BrowserTab.status == "active",
-            BrowserTab.id != tab.id,
-        )).scalars().first()
-        if existing:
-            return json_response(ResponseCode.BAD_REQUEST, "This saved browser is already open in another tab")
-
-    manager = BrowserManager.get()
-
-    # Capture a legacy tab's current login before replacing its remote session.
-    # This is an on-demand operation on this tab, not a database backfill.
-    if not was_closed and tab.session_id and not tab.context_id:
-        try:
-            old_key = resolve_tab_key(tab, workspace)
-            await manager.reconnect(tab.id, tab.session_id, api_key=old_key)
-            await _attach_saved_context(tab, db, manager)
-        except Exception:
-            return json_response(ResponseCode.BAD_REQUEST, "Could not save the current browser session. Retry before reconnecting to avoid losing login state.")
-
-    # Release the old session with ITS OWN credential; if the release can't
-    # be confirmed (failure or rotated key), leave a tombstone so the
-    # sweeper keeps the old session tracked instead of leaking it.
-    db.refresh(tab, attribute_names=["session_id", "status"])
-    if (tab.session_id, tab.status) != (original_session_id, original_status):
-        raise HTTPException(409, "Browser session changed. Refresh before replacing it.")
-    if tab.session_id:
-        try:
-            old_key = resolve_tab_key(tab, workspace)
-            released, close_err = await manager.close_tab(tab_id, session_id_hint=tab.session_id, api_key=old_key)
-        except BrowserCredentialError as e:
-            released, close_err = False, str(e)
-            manager._sessions.pop(tab_id, None)
-            manager._live_urls.pop(tab_id, None)
-            manager._tab_keys.pop(tab_id, None)
-        if not released:
-            _orphan_session_tombstone(db, tab, close_err or "close failed during reconnect")
-
-    # Resolve persistent context if any
-    bb_context_id = None
-    if tab.context_id:
-        ctx = db.execute(
-            select(BrowserContext)
-            .where(BrowserContext.id == tab.context_id)
-            .where(BrowserContext.workspace_id == tab.workspace_id)
-            .where(BrowserContext.status == "active")
-        ).scalar_one_or_none()
-        if ctx:
-            bb_context_id = ctx.bb_context_id
-
-    # Re-read under the held lock immediately before replacing. Never act on
-    # a session selected by an earlier request or the process cache.
-    db.refresh(tab, attribute_names=["session_id", "status"])
-    if (tab.session_id, tab.status) != (original_session_id, original_status):
-        raise HTTPException(409, "Browser session changed. Refresh before replacing it.")
-    # Create a new session only for this explicit replacement/reopen request.
     try:
-        result = await _open_restored_tab(manager, tab, bb_context_id=bb_context_id, api_key=bf_key)
-    except UnsafeURLError as e:
-        db.commit()  # keep any tombstone recorded above
-        return json_response(ResponseCode.BAD_REQUEST, str(e), data={"error_code": e.code})
-    except Exception as e:
-        db.commit()  # keep any tombstone recorded above
-        limited = _tab_limit_response(db, workspace, e, exclude_tab=tab.id)
+        reconnected = await browser_lifecycle.reconnect_tab(
+            db, workspace, tab_id, ReconnectRequest(reopen, confirm_replace, expected_session_id))
+    except BrowserRefused as refusal:
+        return _refused(refusal)
+    except BrowserOpenFailed as failure:
+        limited = _tab_limit_response(db, workspace, failure.cause, exclude_tab=tab_id)
         if limited:
             return limited
-        logger.error("Reconnect failed: %s", e)
+        logger.error("Reconnect failed: %s", failure.cause)
         return json_response(ResponseCode.INTERNAL_ERROR, "Failed to reconnect browser tab")
 
-    # Save the creation response, not the cache a concurrent validator can
-    # overwrite with the previous DB mapping while open_tab awaits I/O.
-    _replace_session_mapping(db, tab, original_session_id, original_status,
-                             result.get("session_id"), result.get("live_url"))
-    _stamp_credential(tab, bf_key, bf_source)
-    tab.url = result.get("url", tab.url)
-    tab.title = result.get("title", tab.title)
-    warnings = result.get("warnings") or []
-    if db is not None and not tab.context_id and manager.is_cloud_for(bf_key):
-        try:
-            await _attach_saved_context(tab, db, manager)
-        except Exception:
-            warnings.append("context_save_failed: retry saving this browser context")
-    tab.last_error = "; ".join(warnings) if warnings else None
-    tab.status = "active"
-    _touch(tab)
-    if was_closed:
-        db.add(BrowserUsage(
-            workspace_id=str(workspace.id), tab_id=tab.id,
-            session_id=tab.session_id, opened_by="human:user",
-        ))
-    db.commit()
-
-    data = _tab_to_dict(tab)
-    if warnings:
-        data["warnings"] = warnings
+    data = _tab_to_dict(_get_tab(db, tab_id))
+    if reconnected.warnings:
+        data["warnings"] = list(reconnected.warnings)
     return success_response(data)
 
 
@@ -1881,7 +1635,7 @@ async def persist_tab(
     The user must provide a name (e.g. "LinkedIn Account").
     """
     tab = _get_tab(db, tab_id)
-    if not tab or tab.status != "active":
+    if not tab:
         return json_response(ResponseCode.NOT_FOUND, "Tab not found")
 
     workspace = _resolve_workspace(db, str(tab.workspace_id))
@@ -1890,76 +1644,13 @@ async def persist_tab(
     if not _verify_workspace_access(workspace, x_workspace_token, authorization):
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
 
-    if tab.context_id:
-        return json_response(ResponseCode.BAD_REQUEST, "Tab is already persistent")
-
-    # Check for duplicate name in this workspace
-    existing = db.execute(
-        select(BrowserContext)
-        .where(BrowserContext.workspace_id == str(workspace.id))
-        .where(BrowserContext.name == body.name)
-        .where(BrowserContext.status == "active")
-    ).scalar_one_or_none()
-    if existing:
-        return json_response(ResponseCode.BAD_REQUEST, f"A persistent context named '{body.name}' already exists")
-
-    # Extract domain from current tab URL
-    domain = None
     try:
-        from urllib.parse import urlparse
-        parsed = urlparse(tab.url)
-        if parsed.hostname:
-            domain = parsed.hostname
-    except Exception:
-        pass
-
-    # Save current session state and create persistent context
-    manager = BrowserManager.get()
-    bf_key, bf_source = await _resolve_bf_key(workspace, db)
-    bb_context_id = None
-    if manager.is_cloud_for(bf_key):
-        try:
-            await _ensure_connected(tab, db, workspace)
-            bb_context_id = await manager.create_bb_context(session_id=tab.session_id, tab_id=tab_id)
-        except HTTPException:
-            raise
-        except BrowserCredentialError as e:
-            return json_response(ResponseCode.BAD_REQUEST, str(e))
-        except UnsafeURLError as e:
-            return json_response(ResponseCode.BAD_REQUEST, str(e), data={"error_code": e.code})
-        except Exception as e:
-            logger.error("Failed to create persistent context: %s", e)
-            return json_response(ResponseCode.INTERNAL_ERROR, "Failed to create persistent context")
-
-    # Saving login state must not replace the live page. The context will be
-    # restored on a future explicit reopen; unsaved editor state stays intact.
-
-    context = BrowserContext(
-        workspace_id=str(workspace.id),
-        name=body.name,
-        bb_context_id=bb_context_id,
-        domain=domain,
-        created_by=tab.created_by,
-        shared_with=tab.shared_with or [],
-    )
-    db.add(context)
-    db.flush()
-
-    tab.context_id = context.id
-    _touch(tab)
-
-    event = BrowserChange(
-        type=BrowserChangeKind.CONTEXT_CREATED,
-        source=tab.created_by,
-        target="core",
-        payload={"context_id": context.id, "name": body.name, "tab_id": tab_id, "domain": domain},
-    )
-    if stage_browser_change(db, workspace, event, token=x_workspace_token or workspace.password_hash):
-        db.commit()
-
+        saved = await browser_lifecycle.save_context(db, workspace, tab_id, body.name, x_workspace_token)
+    except BrowserRefused as refusal:
+        return _refused(refusal)
     return success_response({
-        "tab": _tab_to_dict(tab),
-        "context": _context_to_dict(context),
+        "tab": _tab_to_dict(_get_tab(db, tab_id)),
+        "context": _context_to_dict(db.get(BrowserContext, saved.context_id)),
     })
 
 
@@ -2114,7 +1805,7 @@ async def close_tab(
     db: Session = Depends(get_db),
 ):
     tab = _get_tab(db, tab_id)
-    if not tab or tab.status != "active":
+    if not tab:
         return json_response(ResponseCode.NOT_FOUND, "Tab not found")
 
     workspace = _resolve_workspace(db, str(tab.workspace_id))
@@ -2123,75 +1814,13 @@ async def close_tab(
     if not _verify_workspace_access(workspace, x_workspace_token, authorization):
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
 
-    result = await close_tab_now(db, workspace, tab_id, x_workspace_token)
+    try:
+        result = await browser_lifecycle.close_tab(db, workspace, tab_id, x_workspace_token)
+    except BrowserRefused as refusal:
+        return _refused(refusal)
     if result is None:
         return json_response(ResponseCode.NOT_FOUND, "Tab not found")
     return success_response({"id": tab_id, "status": "closed", "context_preserved": result})
-
-
-async def close_tab_now(db: Session, workspace, tab_id: str, token: Optional[str]) -> Optional[bool]:
-    """Close an active tab and release its session. None if it was not open;
-    otherwise whether its saved context survives."""
-    tab = _lock_browser_lifecycle(db, tab_id)
-    if tab.status != "active":
-        return None
-    tab.status = "closed"
-
-    # Finalize usage record
-    usage = db.execute(
-        select(BrowserUsage)
-        .where(BrowserUsage.tab_id == tab_id)
-        .where(BrowserUsage.ended_at.is_(None))
-    ).scalar_one_or_none()
-    if usage:
-        now = datetime.now(timezone.utc)
-        usage.ended_at = now
-        if usage.started_at:
-            started = usage.started_at
-            # Ensure both are offset-aware for subtraction (SQLite may store naive)
-            if started.tzinfo is None:
-                started = started.replace(tzinfo=timezone.utc)
-            usage.duration_seconds = int((now - started).total_seconds())
-
-    # If the tab has a persistent context, BrowserBase will auto-save
-    # cookies/storage back to the context when the session ends (persist=True).
-    # The context itself survives — only the session is released.
-    is_persistent = bool(tab.context_id)
-
-    manager = BrowserManager.get()
-    try:
-        close_key = resolve_tab_key(tab, workspace)
-        released, close_err = await manager.close_tab(tab_id, session_id_hint=tab.session_id, api_key=close_key)
-    except BrowserCredentialError as e:
-        # Never touch the old session with a wrong/rotated key. Record the
-        # failure; the sweeper will surface it as retry_exhausted.
-        released, close_err = False, str(e)
-        manager._sessions.pop(tab_id, None)
-        manager._live_urls.pop(tab_id, None)
-        manager._tab_keys.pop(tab_id, None)
-    # A failed/unknown BF close keeps session_closed=False so the maintenance
-    # sweeper retries — otherwise the session silently eats the per-key
-    # ephemeral quota while the UI shows no open tabs.
-    _record_close_outcome(tab, released, close_err)
-    db.commit()
-
-    payload = {"tab_id": tab_id}
-    if is_persistent:
-        payload["context_id"] = tab.context_id
-        payload["persistent"] = True
-
-    try:
-        event = BrowserChange(
-            type=BrowserChangeKind.TAB_CLOSED,
-            source="system",
-            target="core",
-            payload=payload,
-        )
-        record_browser_change(db, workspace, event, token=token or workspace.password_hash)
-    except Exception as e:
-        logger.warning("tab.closed event failed for %s: %s", tab_id, e)
-
-    return is_persistent
 
 
 # ---------------------------------------------------------------------------

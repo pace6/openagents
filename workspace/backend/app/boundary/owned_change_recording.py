@@ -27,6 +27,11 @@ def _allowed(db, workspace, token) -> bool:
     return False
 
 
+def may_record_change(db, workspace, token) -> bool:
+    """Whether the event credential may record a file or browser change, for an operation that records it."""
+    return _allowed(db, workspace, token)
+
+
 def stage_file_change(db, workspace, change: FileChange, *, token) -> bool:
     if not _allowed(db, workspace, token):
         return False

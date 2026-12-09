@@ -929,3 +929,22 @@ class BrowserManager:
 
     def active_tab_count(self) -> int:
         return len(self._sessions) + len(self._pages)
+
+
+async def connect_session(manager: BrowserManager, tab_id: str, session_id: Optional[str],
+                          api_key: Optional[str]) -> Optional[dict]:
+    """Bind a tab to its saved session, then probe it without waking it.
+
+    Returns the page ({url, title}) when the session is alive, else None. A
+    failed bind propagates; a failed probe counts as not alive. Never replaces
+    the session: cookies and a URL cannot restore unsaved page state.
+    """
+    if session_id:
+        await manager.reconnect(tab_id, session_id, api_key=api_key)
+    try:
+        probe = await manager.probe_session(tab_id, api_key=api_key)
+    except Exception:
+        probe = {"status": "unknown"}
+    if probe.get("status") != "alive":
+        return None
+    return {"url": probe.get("url"), "title": probe.get("title")}

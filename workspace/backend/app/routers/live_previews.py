@@ -18,13 +18,14 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
+from app.boundary.browser_lifecycle import close_agent_tabs_on
 from app.boundary.files import EventRecorder, file_publications, file_reader, rejection_status, stored_live_preview
 from app.business.file_publications import LIVE_PREVIEW_TYPE, LOOPBACK, MAX_PREVIEW_URL as MAX_URL, PreviewRequest
 from app.business.file_writes import FileWriter
 from app.business.files import FileRejected, RequestCredential
 from app.database import get_db
-from app.models import BrowserTab, FileRecord
-from app.net_security import UnsafeURLError, safe_fetch
+from app.models import FileRecord
+from app.net_security import UnsafeURLError, origin_of, safe_fetch
 from app.response import success_response
 from app.routers.files import _viewer_for
 from app.routers.sharing import _load
@@ -60,14 +61,6 @@ def read_preview(row) -> dict:
     except FileRejected as exc:
         raise refused(exc)
     return {'url': preview.url, 'title': preview.title}
-
-
-def origin_of(url: str) -> Optional[str]:
-    try:
-        parts = urlsplit((url or '').strip())
-        return f"{parts.scheme.lower()}://{(parts.hostname or '').lower()}:{parts.port or (443 if parts.scheme == 'https' else 80)}" if parts.hostname else None
-    except ValueError:
-        return None
 
 
 def preview_for_url(db, workspace_id: str, url: str):
@@ -108,34 +101,13 @@ def publish_live_preview(body: PublishLivePreview, preview_id, db, token, author
     return ctx.workspace, ctx.viewer.is_agent, {'id': published.record.id, 'title': published.title, 'url': published.url}
 
 
-async def close_duplicate_tabs(db, workspace, url: str, token) -> list:
-    """Close agents' browser tabs on the previewed site: the preview replaces
-    them, and each one holds one of the workspace's few awake tabs."""
-    from app.routers.browser import close_tab_now
-    origin = origin_of(url)
-    tabs = db.execute(select(BrowserTab).where(BrowserTab.workspace_id == str(workspace.id),
-        BrowserTab.status == 'active', BrowserTab.created_by.like('openagents:%'))).scalars().all()
-    closed = []
-    for tab in tabs:
-        if origin_of(tab.url) != origin:
-            continue
-        try:
-            if await close_tab_now(db, workspace, tab.id, token) is not None:
-                closed.append(tab.id)
-        except Exception as exc:  # the preview is already saved; a stuck tab is swept later
-            logger.warning('Could not close browser tab %s duplicating a live preview: %s', tab.id, exc)
-    return closed
-
-
 async def publish_and_tidy(body, preview_id, db, token, authorization):
     # Bundle storage and the separate file change record use synchronous I/O.
     result = await run_in_threadpool(publish_live_preview, body, preview_id, db, token, authorization)
     if not isinstance(result, tuple):
         return result
     workspace, by_agent, data = result
-    # An agent's preview replaces its tabs on that site; a page a person opens
-    # in the panel leaves agents' tabs alone.
-    data['closed_browser_tabs'] = await close_duplicate_tabs(db, workspace, data['url'], token) if by_agent else []
+    data['closed_browser_tabs'] = await close_agent_tabs_on(db, workspace, by_agent, data['url'], token)
     return success_response(data)
 
 

@@ -77,6 +77,36 @@ def _current_key_for_source(source: Optional[str], workspace) -> Optional[str]:
     return None
 
 
+async def resolve_workspace_key(workspace, db, global_key: Optional[str], provision) -> tuple:
+    """Resolve the BF API key a workspace creates NEW sessions with.
+
+    Returns (key, source) where source is 'workspace' | 'global' | None.
+    Priority (unchanged from the original deployment behaviour):
+      1. Custom key stored in workspace settings (user-provided)
+      2. Auto-provisioned key stored in workspace settings
+      3. The global key (BROWSERFABRIC_API_KEY env var)
+      4. Auto-provision a new key with `provision(workspace_id)`, store it and commit
+    """
+    settings = workspace.settings or {}
+    stored_key = settings.get("browserfabric_api_key")
+    if stored_key:
+        return stored_key, SOURCE_WORKSPACE
+
+    if global_key:
+        return global_key, SOURCE_GLOBAL
+
+    new_key = await provision(str(workspace.id))
+    if new_key:
+        current = dict(workspace.settings or {})
+        current["browserfabric_api_key"] = new_key
+        workspace.settings = current
+        db.commit()
+        logger.info("Auto-provisioned BF API key for workspace %s", workspace.id)
+        return new_key, SOURCE_WORKSPACE
+
+    return None, None
+
+
 def resolve_tab_key(tab, workspace) -> Optional[str]:
     """Resolve the real BF API key for an existing tab's session.
 

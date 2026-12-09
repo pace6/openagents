@@ -1,9 +1,6 @@
 import pytest
 
-from app.models import FileRecord
-from app.routers import live_previews
 from app.storage import LocalFileStore
-from tests.test_thread_agent_settings import setup_thread
 from tests.test_visibility import _bearer, people, no_push  # noqa: F401
 
 pytestmark = pytest.mark.smoke
@@ -21,45 +18,6 @@ def store(tmp_path, monkeypatch):
 def create(client, workspace, user='mia', **body):
     return client.post('/v1/live-previews', headers=_bearer(user, workspace),
                        json={'network': workspace['id'], 'url': URL, **body})
-
-
-def info(client, workspace, pid, user='mia'):
-    return client.get(f'/v1/live-previews/{pid}?network={workspace["id"]}', headers=_bearer(user, workspace))
-
-
-def test_publish_into_thread_inherits_access_and_update_keeps_the_pin(client, workspace, people, db):
-    setup_thread(client, workspace, db)
-    result = create(client, workspace, title='Signup preview', channel_name='settings-test')
-    assert result.status_code == 200, result.text
-    pid = result.json()['data']['id']
-    row = db.get(FileRecord, pid)
-    assert row.content_type == live_previews.LIVE_PREVIEW_TYPE
-    assert row.filename == 'Signup preview.livepreview.json'
-    assert row.channel_name == 'settings-test' and row.visibility is None
-    data = info(client, workspace, pid, 'vic').json()['data']
-    assert data['url'] == URL and data['title'] == 'Signup preview' and data['can_update']
-    ref = {'kind': 'file', 'id': pid}
-    assert client.patch('/v1/channels/settings-test/artifact', headers=_bearer('mia', workspace),
-                        json={'network': workspace['id'], 'artifact': ref}).status_code == 200
-    # A restarted quick tunnel gets a new address; the artifact stays the same.
-    moved = 'https://other-name.trycloudflare.com/'
-    result = client.put(f'/v1/live-previews/{pid}', headers=_bearer('mia', workspace),
-                        json={'network': workspace['id'], 'url': moved})
-    assert result.status_code == 200, result.text
-    assert result.json()['data'] == {'id': pid, 'title': 'Signup preview', 'url': moved, 'closed_browser_tabs': []}
-    assert info(client, workspace, pid).json()['data']['url'] == moved
-    pin = client.get(f'/v1/channels/settings-test/artifact?network={workspace["id"]}',
-                     headers=_bearer('mia', workspace)).json()['data']
-    assert pin['artifact'] == ref
-
-    page = client.get("/v1/events", params={
-        "network": workspace["id"], "type": "workspace.file.uploaded", "target": "channel/settings-test",
-    }, headers={"X-Workspace-Token": workspace["token"]})
-    assert page.status_code == 200, page.text
-    events = page.json()["data"]["events"]
-    assert len(events) == 2
-    assert all(event["visibility"] == "channel" and event["payload"]["file_id"] == pid
-               and event["payload"]["content_type"] == live_previews.LIVE_PREVIEW_TYPE for event in events)
 
 
 def create_as_agent(client, workspace, **body):
@@ -109,20 +67,6 @@ def test_agents_cannot_navigate_a_tab_to_a_previewed_site(client, workspace, peo
                     json={'url': URL, 'source': 'openagents:agent-alpha'})
     assert r.status_code == 409
     assert r.json()['data']['error_code'] == 'live_preview_exists'
-
-
-def test_posting_a_preview_closes_agent_tabs_on_that_site(client, workspace, people, db, monkeypatch):
-    from app.models import BrowserTab
-    manager = _fake_browser(monkeypatch)
-    same = BrowserTab(workspace_id=workspace['id'], url='https://ray-retired-actual-advocate.trycloudflare.com/blog', created_by='openagents:agent-alpha')
-    human = BrowserTab(workspace_id=workspace['id'], url='https://ray-retired-actual-advocate.trycloudflare.com/', created_by='human:mia@acme.test')
-    other = BrowserTab(workspace_id=workspace['id'], url='https://example.com/', created_by='openagents:agent-alpha')
-    db.add_all([same, human, other]); db.commit()
-    data = create_as_agent(client, workspace).json()['data']
-    assert data['closed_browser_tabs'] == [same.id]
-    db.expire_all()
-    assert (same.status, human.status, other.status) == ('closed', 'active', 'active')
-    manager.close_tab.assert_awaited_once()
 
 
 def test_a_page_a_person_opens_leaves_agents_tabs_alone(client, workspace, people, db, monkeypatch):

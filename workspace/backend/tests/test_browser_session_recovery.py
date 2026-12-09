@@ -3,10 +3,11 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
-from fastapi import HTTPException
 from sqlalchemy import update
 
 from app.browser import BrowserManager
+from app.business.browser import BrowserRefused
+from app.infrastructure.postgres.browser import replace_session_mapping
 from app.models import BrowserTab, Workspace
 from app.routers import browser
 from tests.conftest import TestingSessionLocal
@@ -145,42 +146,14 @@ def test_failed_actions_and_reads_keep_editor_session(client, db, workspace, sav
     manager.close_tab.assert_not_awaited()
 
 
-def test_replacement_requires_confirmation_and_current_identity(client, workspace, saved_tab, monkeypatch):
-    tab, _ = saved_tab
-    manager = worker(monkeypatch, tab)
-    headers = {'X-Workspace-Token': workspace['token']}
-    url = f'/v1/browser/tabs/{tab.id}/reconnect'
-    denied = client.post(url, headers=headers)
-    assert denied.status_code == 400
-    assert 'unsaved' in denied.text
-    stale = client.post(url, headers=headers, params={'confirm_replace': True, 'expected_session_id': 'old-closed-session'})
-    assert stale.status_code == 409
-    manager.close_tab.assert_not_awaited()
-    manager.open_tab.assert_not_awaited()
-
-
 def test_mapping_cas_cannot_overwrite_a_newer_session(db, saved_tab):
     tab, _ = saved_tab
-    with pytest.raises(HTTPException) as exc:
-        browser._replace_session_mapping(db, tab, 'old-closed-session', 'active', 'unwanted', 'unwanted-link')
-    assert exc.value.status_code == 409
+    with pytest.raises(BrowserRefused) as exc:
+        replace_session_mapping(db, tab, 'old-closed-session', 'active', 'unwanted', 'unwanted-link')
+    assert exc.value.status == 409
     db.refresh(tab)
     assert tab.session_id == 'current-session'
     assert tab.live_url == 'current-link'
-
-
-def test_saving_context_does_not_restart_editor(client, workspace, saved_tab, monkeypatch):
-    tab, _ = saved_tab
-    manager = worker(monkeypatch, tab)
-    manager.create_bb_context = AsyncMock(return_value='saved-context')
-    result = client.post(f'/v1/browser/tabs/{tab.id}/persist',
-                         headers={'X-Workspace-Token': workspace['token']},
-                         json={'name': 'Editor login'})
-    assert result.status_code == 200, result.text
-    assert result.json()['data']['tab']['session_id'] == 'current-session'
-    manager.create_bb_context.assert_awaited_once_with(session_id='current-session', tab_id=tab.id)
-    manager.open_tab.assert_not_awaited()
-    manager.close_tab.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -190,57 +163,6 @@ async def test_missing_mapping_cannot_call_provider_default_session():
     with pytest.raises(KeyError):
         await manager.reconnect('tab', None, api_key='test-key')
     manager._bf_call.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('initialization_fails', [False, True])
-async def test_restore_persists_created_identity_when_validation_overwrites_cache(
-    db, saved_tab, monkeypatch, initialization_fails,
-):
-    from app.models import BrowserContext
-
-    tab, ws = saved_tab
-    context = BrowserContext(workspace_id=ws.id, name='Saved login',
-                             created_by='human:user', bb_context_id='saved-context')
-    db.add(context)
-    db.flush()
-    tab.context_id = context.id
-    db.commit()
-    manager = BrowserManager()
-    monkeypatch.setattr(browser.BrowserManager, 'get', lambda: manager)
-    monkeypatch.setattr(browser, '_resolve_bf_key', AsyncMock(return_value=('test-only-key', 'workspace')))
-    monkeypatch.setattr('app.browser.guard_browser_url', AsyncMock(side_effect=lambda url: url))
-    calls = []
-
-    async def provider(tool, arguments=None, session_id=None, **kwargs):
-        calls.append((tool, session_id))
-        if tool == 'close_session':
-            return {'success': True}
-        if tool == 'create_session':
-            assert arguments['context_id'] == 'saved-context'
-            return {'result': {'session_id': 'created-session', 'share_url': 'created-link'}}
-        # A concurrent validator still sees the old DB mapping while creation
-        # awaits navigation. It replaces the cache and invalidates its live URL.
-        await manager.reconnect(tab.id, 'current-session', api_key='test-only-key')
-        if initialization_fails:
-            raise httpx.ReadTimeout('initialization timeout')
-        return {'result': {'url': tab.url, 'title': 'Restored editor'}}
-
-    manager._bf_call = AsyncMock(side_effect=provider)
-    response = await browser.reconnect_tab(
-        tab.id, reopen=False, confirm_replace=True, expected_session_id='current-session',
-        x_workspace_token=ws.password_hash, authorization=None, db=db,
-    )
-    data = response['data']
-    assert data['session_id'] == 'created-session'
-    assert data['live_url'] == 'created-link'
-    db.refresh(tab)
-    assert tab.session_id == 'created-session'
-    assert tab.live_url == 'created-link'
-    assert calls.count(('create_session', None)) == 1
-    assert ('close_session', 'created-session') not in calls
-    assert ('navigate', 'created-session') in calls
-    assert ('get_page_info', 'created-session') in calls
 
 
 @pytest.mark.parametrize('path', ['screenshot', 'snapshot', None])

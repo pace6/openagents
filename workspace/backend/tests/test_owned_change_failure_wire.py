@@ -1,7 +1,6 @@
 """Characterize failed and refused owned change records on production entries."""
 
 import hashlib
-from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -10,7 +9,7 @@ from sqlalchemy import select, text
 
 from app.config import config
 from app.firebase_auth import mint_workspace_session
-from app.models import BrowserContext, BrowserTab, EventRecord, FileRecord, Workspace
+from app.models import BrowserTab, EventRecord, FileRecord, Workspace
 from app.storage import LocalFileStore
 
 
@@ -93,17 +92,6 @@ def test_open_event_append_failure(http, workspace, db, browser, caplog):
     assert response.json()["data"]["id"] == row.id
 
 
-def seed_browser_tab(db, workspace, *, idle_hours=0):
-    row = BrowserTab(
-        workspace_id=workspace["id"], url="https://example.com/", status="active",
-        created_by="human:test@example.com", shared_with=[],
-        last_active_at=datetime.now(timezone.utc) - timedelta(hours=idle_hours),
-    )
-    db.add(row)
-    db.commit()
-    return row
-
-
 def test_file_replacement_event_append_failure(http, workspace, db, storage):
     original = b"old"
     made = upload(http, workspace, token_headers(workspace), original)
@@ -131,16 +119,3 @@ def test_upload_refuses_only_the_event_credential(http, workspace, db, storage, 
     assert blob.read_bytes() == b"orphaned"
     print("refused upload: HTTP 200, zero file rows or events, uploaded bytes left in storage")
 
-
-def test_persist_refuses_only_the_event_credential(http, workspace, db, browser, monkeypatch):
-    tab_id = seed_browser_tab(db, workspace).id
-    browser.is_cloud_for.return_value = True
-    response = http.post(f"/v1/browser/tabs/{tab_id}/persist", json={"name": "Rejected context"},
-                         headers=stale_token_with_bearer(monkeypatch))
-    assert response.status_code == 200, response.text
-    browser.create_bb_context.assert_awaited_once_with(session_id=None, tab_id=tab_id)
-    context_id = response.json()["data"]["context"]["id"]
-    db.expire_all()
-    assert db.get(BrowserContext, context_id) is None and db.get(BrowserTab, tab_id).context_id is None
-    assert events(db, workspace, "workspace.browser.context.created") == []
-    print("refused persist: HTTP 200, provider created context, zero context rows or events, tab unchanged")

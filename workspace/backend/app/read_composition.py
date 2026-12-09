@@ -183,6 +183,10 @@ from app.services.yumi import bind_acting_people
 from app.services.push import RoomPushDevices
 from app.services.message_staging import bind_message_writes
 from app.boundary.owned_change_recording import bind_owned_change_recording
+from app.boundary.browser_lifecycle import bind_browser_lifecycle
+from app.business.browser import BrowserLifecycle
+from app.infrastructure.browser import ManagedBrowser
+from app.infrastructure.postgres.browser import PostgresBrowserKeys, PostgresBrowserTabStore
 
 
 logger = logging.getLogger(__name__)
@@ -362,11 +366,10 @@ def bind_read_ports():
     issues, issue_signals = PostgresIssues(), PostgresIssueSignals()
     issue_attachments = PostgresIssueAttachmentsWithKnowledge(file_records, file_access, knowledge)
     issue_bridges = PostgresIssueBridges()
-    bind_owned_change_recording(
-        file_changes,
-        BrowserChanges(work, PostgresBrowserTabs()),
-        open_read_scope,
-    )
+    browser_changes = BrowserChanges(work, PostgresBrowserTabs())
+    bind_owned_change_recording(file_changes, browser_changes, open_read_scope)
+    bind_browser_lifecycle(BrowserLifecycle(work, PostgresBrowserTabStore(), ManagedBrowser(), PostgresBrowserKeys(),
+                                            browser_changes), open_read_scope)
     lifecycle = PostgresAgentLifecycle()
     bind_agent_lifecycle(AgentLifecycle(work, lifecycle, rooms), open_read_scope)
     from app.boundary import hosted_runs as hosted_run_entries

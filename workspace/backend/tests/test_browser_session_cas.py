@@ -66,19 +66,19 @@ def test_outcome_write_dropped_when_session_swapped(engine):
 
 
 def test_recovery_mapping_cas_drops_stale_write(engine):
-    from fastapi import HTTPException
     from sqlalchemy import text
     from sqlalchemy.orm import Session
+    from app.business.browser import BrowserRefused
+    from app.infrastructure.postgres.browser import replace_session_mapping
     from app.models import BrowserTab
-    from app.routers.browser import _replace_session_mapping
 
     tab_id = _insert_close_failed_tab(engine, str(uuid.uuid4()))
     with Session(engine, autoflush=False) as stale:
         tab = stale.get(BrowserTab, tab_id)
         with engine.begin() as conn:
             conn.execute(text("UPDATE browser_tabs SET session_id='current-session' WHERE id=:id"), {'id': tab_id})
-        with pytest.raises(HTTPException) as exc:
-            _replace_session_mapping(stale, tab, 'sess-race', 'closed', 'stale-replacement', 'stale-link')
-        assert exc.value.status_code == 409
+        with pytest.raises(BrowserRefused) as exc:
+            replace_session_mapping(stale, tab, 'sess-race', 'closed', 'stale-replacement', 'stale-link')
+        assert exc.value.status == 409
         stale.rollback()
         assert stale.get(BrowserTab, tab_id).session_id == 'current-session'

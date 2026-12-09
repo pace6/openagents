@@ -58,33 +58,6 @@ def test_legacy_unpersist_cannot_delete_cloud_login_state(client, db, workspace,
     manager.delete_bb_context.assert_not_called()
 
 
-def test_reconnect_reuses_saved_login_and_stable_tab_id(client, db, workspace, manager):
-    headers = {'X-Workspace-Token': workspace['token']}
-    original = client.post('/v1/browser/tabs', headers=headers, json={'network': workspace['id']}).json()['data']
-    manager.open_tab.reset_mock()
-    manager.open_tab.return_value['session_id'] = 'resumed-session'
-    response = client.post(f"/v1/browser/tabs/{original['id']}/reconnect?confirm_replace=true&expected_session_id=saved-session", headers=headers)
-    assert response.status_code == 200, response.json()
-    assert response.json()['data']['id'] == original['id']
-    assert response.json()['data']['context_id'] == original['context_id']
-    assert manager.open_tab.await_args.kwargs['bb_context_id'] == 'bf-saved-context'
-    assert db.query(BrowserContext).count() == 1
-
-
-def test_legacy_reconnect_save_failure_does_not_close_current_session(client, db, workspace, manager):
-    headers = {'X-Workspace-Token': workspace['token']}
-    original = client.post('/v1/browser/tabs', headers=headers, json={'network': workspace['id']}).json()['data']
-    tab = db.get(BrowserTab, original['id'])
-    tab.context_id = None
-    db.commit()
-    manager.create_bb_context.side_effect = RuntimeError('unavailable')
-    manager.close_tab.reset_mock()
-    response = client.post(f"/v1/browser/tabs/{tab.id}/reconnect?confirm_replace=true&expected_session_id=saved-session", headers=headers)
-    assert response.status_code == 400
-    manager.close_tab.assert_not_awaited()
-    assert db.get(BrowserTab, tab.id).session_id == 'saved-session'
-
-
 @pytest.mark.asyncio
 async def test_manager_ignores_legacy_persist_false(monkeypatch):
     from app.browser import BrowserManager

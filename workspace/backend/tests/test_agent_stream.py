@@ -177,12 +177,33 @@ class TestPanelTopics:
         _write(db, workspace["id"], "workspace.user.heartbeat", "human:a@example.com", "network")
         assert _topics(published, workspace["id"]) == [["discover"], ["conversations", "discover"]]
 
-    def test_panel_models_wake_their_topic(self, db, workspace, published):
-        from app.models import TodoRecord
-        db.add(TodoRecord(workspace_id=workspace["id"], channel_name="general", created_by="openagents:bot",
-                          assignee="openagents:bot", content="x"))
+    @pytest.mark.parametrize(("write", "topics"), [
+        ("todo", [["todos"]]),
+        # Saving a browser context commits the context, its tab and its event together.
+        ("browser_context", [["browser_contexts", "browser_tabs", "discover"]]),
+    ])
+    def test_panel_models_wake_their_topic(self, db, workspace, published, write, topics):
+        from app.models import BrowserContext, BrowserTab, TodoRecord
+        if write == "todo":
+            db.add(TodoRecord(workspace_id=workspace["id"], channel_name="general", created_by="openagents:bot",
+                              assignee="openagents:bot", content="x"))
+        else:
+            tab = BrowserTab(workspace_id=workspace["id"], url="https://linkedin.com/feed", created_by="human:user",
+                             shared_with=[])
+            db.add(tab)
+            db.commit()
+            published.clear()
+            context = BrowserContext(workspace_id=workspace["id"], name="LinkedIn Account", domain="linkedin.com",
+                                     created_by="human:user", shared_with=[])
+            db.add(context)
+            db.flush()
+            tab.context_id = context.id
+            db.add(EventRecord(id=str(uuid.uuid4()), network_id=workspace["id"],
+                               type="workspace.browser.context.created", source="human:user", target="core",
+                               payload={"context_id": context.id}, metadata_={}, timestamp=1, visibility="channel"))
         db.commit()
-        assert _topics(published, workspace["id"]) == [["todos"]]
+        assert _topics(published, workspace["id"]) == topics
+        assert not [data for channel, data in published if channel == f"ws:{workspace['id']}:events"]
 
     def test_heartbeat_updates_do_not_wake_discover(self, db, workspace, published):
         from datetime import datetime, timezone

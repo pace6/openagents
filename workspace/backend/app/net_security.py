@@ -33,7 +33,7 @@ import logging
 import os
 from http.cookiejar import CookieJar
 from typing import Callable, Optional
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlsplit
 
 import httpx
 
@@ -74,6 +74,15 @@ def _parse_port_allowlist() -> frozenset:
 
 
 ALLOWED_PORTS = _parse_port_allowlist()
+
+
+def origin_of(url: str) -> Optional[str]:
+    """A URL's scheme, host and port, lower case with the default port filled in; None when it names no host."""
+    try:
+        parts = urlsplit((url or '').strip())
+        return f"{parts.scheme.lower()}://{(parts.hostname or '').lower()}:{parts.port or (443 if parts.scheme == 'https' else 80)}" if parts.hostname else None
+    except ValueError:
+        return None
 
 
 class UnsafeURLError(Exception):
