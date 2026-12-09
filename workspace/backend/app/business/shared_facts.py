@@ -1,11 +1,14 @@
 """Workspace facts shared by Business Logic operations."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
-from app.business.access import Principal
-from app.business.conversations import Message
+if TYPE_CHECKING:
+    from app.business.access import Principal
+    from app.business.conversations import Message
 
 
 @dataclass(frozen=True)

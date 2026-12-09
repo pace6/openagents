@@ -1,14 +1,12 @@
-"""PostgreSQL reads for the shared Agent, Message and Access ports."""
+"""PostgreSQL reads for the shared Agent and Access ports."""
 
 from sqlalchemy import select
 
 from app.business.access import Principal
-from app.business.conversations import Message
 from app.business.shared_facts import Agent, Room
 from app.infrastructure.postgres.access_resources import can_use_agent, can_view_channel, hidden_channel_names
-from app.infrastructure.postgres.conversations import _message, _scope_state
+from app.infrastructure.postgres.conversations import _scope_state
 from app.models import WorkspaceMember
-from app.services.event_store import EventStore, RawEventIds, RowConsistency, Service
 from app.services.guest_identity import is_guest_agent
 from app.services.personal_assistant import is_yumi
 
@@ -38,15 +36,6 @@ class PostgresAgents:
     def builtin_assistant(self) -> bool:
         store = _scope_state.get().store
         return is_yumi(store.db, store.workspace_id, "yumi")
-
-
-class PostgresMessageFacts:
-    def get(self, message_id: str, *, lock: bool = False) -> Message | None:
-        scope = _scope_state.get().store
-        store = EventStore(scope.db, scope.workspace_id, Service())
-        consistency = RowConsistency.FOR_UPDATE if lock else RowConsistency.SNAPSHOT
-        row = store.get_events(RawEventIds((message_id,)), consistency).get(message_id)
-        return _message(row) if row is not None else None
 
 
 class PostgresAccess:

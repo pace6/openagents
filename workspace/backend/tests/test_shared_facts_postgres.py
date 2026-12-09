@@ -4,9 +4,9 @@ import pytest
 from sqlalchemy import event, update
 
 from app.business.access import Principal
-from app.infrastructure.postgres.conversations import open_read_scope
+from app.infrastructure.postgres.conversations import PostgresMessages, PostgresUnitOfWork, open_read_scope
 from app.infrastructure.postgres.rooms import PostgresRooms
-from app.infrastructure.postgres.shared_facts import PostgresAgents, PostgresMessageFacts
+from app.infrastructure.postgres.shared_facts import PostgresAgents
 from app.models import Channel, EventRecord, WorkspaceMember
 from tests.test_scheduler_adapters import networks  # noqa: F401
 
@@ -69,7 +69,7 @@ def test_messages_get_locks_an_event_without_viewer_filtering(db, networks, stat
 
     viewer = Principal("human", email="outsider@example.test", workspace_id=here)
     with open_read_scope(db, here, viewer=viewer):
-        message = PostgresMessageFacts().get("room-edit", lock=True)
+        message = PostgresMessages(PostgresUnitOfWork(lambda _: None)).get("room-edit", lock=True)
 
     assert message.id == "room-edit" and message.type == "workspace.message.edited"
     assert any("FROM events" in query and query.rstrip().endswith("FOR UPDATE") for query in statements)

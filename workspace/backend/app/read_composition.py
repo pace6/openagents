@@ -90,8 +90,8 @@ from app.infrastructure.postgres.approvals import (
 )
 from app.infrastructure.postgres.conversations import _effects as _effects
 from app.infrastructure.postgres.conversations import (
-    PostgresAssistantNotes, PostgresInbox, PostgresMessages, PostgresUnitOfWork, _scope_state, open_read_scope,
-    schedule_effects,
+    PostgresAssistantNotes, PostgresDirectMessageStore, PostgresInbox, PostgresMessages, PostgresUnitOfWork,
+    _scope_state, open_read_scope, schedule_effects,
 )
 from app.infrastructure.postgres.direct_messages import PostgresDirectMessageContext
 from app.infrastructure.postgres.knowledge import PostgresKnowledgeAccess, PostgresKnowledgeEntries
@@ -367,7 +367,7 @@ def bind_read_ports():
     bind_post_audience(audience)
     http = DirectPostEffects(audience, publish_event_snapshot)
     hosted = DirectPostEffects(audience, partial(publish_event_snapshot, invalidate=False))
-    direct = DirectMessages(work, messages, context, context, context)
+    direct = DirectMessages(work, PostgresDirectMessageStore(work), context, context, context)
     bind_direct_messages(
         direct,
         partial(open_read_scope, direct_effects=http),

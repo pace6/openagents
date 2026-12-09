@@ -25,7 +25,7 @@ from app.services import read_state
 from app.services.event_store import (
     After, Agent, Before, BeforeTime, Channel, ChatKind, Cursor, DirectPair, EventMatch,
     EventStore, GuestAnchor, Latest, Like, MessageIds, PollMatch, PollResult, PollScope,
-    PollWindow, ReceiptId, Service, Viewer, VirtualRoom, Visibility,
+    PollWindow, RawEventIds, ReceiptId, RowConsistency, Service, Viewer, VirtualRoom, Visibility,
 )
 from app.services.poll_queries import stream_head
 
@@ -243,8 +243,11 @@ class PostgresMessages:
     def __init__(self, work: PostgresUnitOfWork):
         self.work = work
 
-    def get(self, message_id):
-        row = _scope_state.get().store.get_events(MessageIds((message_id,))).get(message_id)
+    def get(self, message_id: str, *, lock: bool = False) -> Message | None:
+        scope = _scope_state.get().store
+        store = EventStore(scope.db, scope.workspace_id, Service())
+        consistency = RowConsistency.FOR_UPDATE if lock else RowConsistency.SNAPSHOT
+        row = store.get_events(RawEventIds((message_id,)), consistency).get(message_id)
         return _message(row) if row is not None else None
 
     def receipt(self, message, key, *, claim):
@@ -352,6 +355,13 @@ class PostgresMessages:
         effective, changed = read_state.stage_markers(store.db, workspace, person, markers)
         self.work.after_commit(lambda: read_state.publish_changes(workspace, person, changed))
         return effective, changed
+
+
+class PostgresDirectMessageStore(PostgresMessages):
+    # Temporary until step 2: DM reply citations still use the posted-only, viewer-scoped lookup.
+    def get(self, message_id):
+        row = _scope_state.get().store.get_events(MessageIds((message_id,))).get(message_id)
+        return _message(row) if row is not None else None
 
 
 class PostgresInbox:

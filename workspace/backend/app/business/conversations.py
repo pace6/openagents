@@ -4,6 +4,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from typing import Protocol, TypeVar
 
+from app.business.shared_facts import Messages as MessageReads
+
 
 Result = TypeVar("Result")
 
@@ -212,7 +214,7 @@ class Delivery(Protocol):
     async def deliver(self, item: Message) -> None: ...
 
 
-class Messages(Protocol):
+class Messages(MessageReads, Protocol):
     def append(self, message: Message) -> AppendedMessage: ...
 
     def append_history(self, message: Message) -> None: ...
