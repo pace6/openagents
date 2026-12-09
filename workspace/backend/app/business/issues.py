@@ -10,7 +10,7 @@ from typing import Literal, Protocol
 from app.business.approvals import IssueApprovalStaging
 from app.business.conversations import UnitOfWork
 from app.business.notifications import NotificationStaging
-from app.business.rooms import Room, Rooms
+from app.business.rooms import RoomRecord, Rooms
 
 TEAM_BOARD = "team"
 TEAM_NAME = "Team issues"
@@ -209,7 +209,7 @@ class Issues(Protocol):
     def save(self, issue) -> None: ...
     def room_is_shared(self, issue, room) -> bool: ...
     def touch(self, issue) -> None: ...
-    def delete(self, issue: IssueRecord, retired_rooms: list[Room], email: str | None) -> None: ...
+    def delete(self, issue: IssueRecord, retired_rooms: list[RoomRecord], email: str | None) -> None: ...
 
 
 class IssueRoomAccess(Protocol):
@@ -242,7 +242,7 @@ def select_issue_attachments(attachments: IssueAttachments, knowledge_ids, file_
 
 
 class IssueBridges(Protocol):
-    def cancel_workflow(self, room: Room) -> None: ...
+    def cancel_workflow(self, room: RoomRecord) -> None: ...
 
 
 class IssueSignals(Protocol):

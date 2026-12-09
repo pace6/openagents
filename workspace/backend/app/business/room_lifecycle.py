@@ -119,7 +119,7 @@ class RoomLifecycle:
         previous = self.rooms.room(name) if name else None
         if previous is None:
             return
-        if self._personal(previous):
+        if previous.personal:
             raise RoomLifecycleRejected(PERSONAL_ONLY)
         if previous.visibility != "private":
             return
@@ -133,11 +133,6 @@ class RoomLifecycle:
         if not people.issubset(self.rooms.human_emails(previous.id)):
             raise RoomLifecycleRejected("private_resume")
 
-    def _personal(self, room):
-        return bool(room.owner_email
-                    and set(self.rooms.agent_names(room.id)) - {NO_AGENT} == {"yumi"}
-                    and self.rooms.builtin_assistant())
-
     def _member_room(self, change, *, adding):
         payload = change.payload or {}
         name = payload.get("channel")
@@ -149,7 +144,7 @@ class RoomLifecycle:
         room = self.rooms.room(name)
         if room is None:
             raise RoomLifecycleRejected("channel_not_found")
-        if (adding and agent == "yumi" and self.rooms.builtin_assistant()) or self._personal(room):
+        if (adding and agent == "yumi" and self.rooms.builtin_assistant()) or room.personal:
             raise RoomLifecycleRejected(PERSONAL_ONLY)
         return room, agent
 

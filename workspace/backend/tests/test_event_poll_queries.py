@@ -175,24 +175,23 @@ def test_cursor_ties_keep_exactly_the_newer_or_older_rows(db, workspace):
         "same-ms-after", "cursor", "older"]
 
 
-@pytest.mark.parametrize("case", ["type-prefix", "hidden-room-search"])
-def test_a_room_read_merges_per_type_scans_and_a_workspace_read_keeps_the_prefix_filter(db, workspace, case):
-    """The adapter uses PostgreSQL per-type scans and casts JSONB to text for search."""
-    if case == "hidden-room-search":
-        private = "channel/secret-3"
-        public = "channel/general"
-        for i, (target, content) in enumerate(((private, "the launch codes"), (public, "launch schedule"))):
-            db.add(EventRecord(id=str(uuid4()), network_id=workspace["id"], source="human:mia@acme.test",
-                               target=target, timestamp=1_000 + i, type="workspace.message.posted",
-                               visibility="channel", payload={"content": content}))
-        db.commit()
-        request = replace(query("workspace.message"), search="launch")
-        outsider = Principal("human", email="adam@acme.test", workspace_id=workspace["id"])
-        outsider_page = poll_network_events(db, workspace["id"], outsider, replace(request, hidden_targets={private}))
-        assert [row.target for row in outsider_page.rows] == [public]
-        assert [row.target for row in network_rows(db, workspace, request)] == [private, public]
-        return
+def test_workspace_search_respects_the_viewers_hidden_rooms(db, workspace):
+    """NetworkEvents.page combines the hidden-room filter with a PostgreSQL JSONB search."""
+    private = "channel/secret-3"
+    public = "channel/general"
+    for i, (target, content) in enumerate(((private, "the launch codes"), (public, "launch schedule"))):
+        db.add(EventRecord(id=str(uuid4()), network_id=workspace["id"], source="human:mia@acme.test",
+                           target=target, timestamp=1_000 + i, type="workspace.message.posted",
+                           visibility="channel", payload={"content": content}))
+    db.commit()
+    request = replace(query("workspace.message"), search="launch")
+    outsider = Principal("human", email="adam@acme.test", workspace_id=workspace["id"])
+    outsider_page = poll_network_events(db, workspace["id"], outsider, replace(request, hidden_targets={private}))
+    assert [row.target for row in outsider_page.rows] == [public]
+    assert [row.target for row in network_rows(db, workspace, request)] == [private, public]
 
+
+def test_a_room_read_merges_per_type_scans_and_a_workspace_read_keeps_the_prefix_filter(db, workspace):
     base = now_ms()
     rows = [("mt-0", "workspace.message.posted", "general", base),
             ("mt-1", "workspace.message.status", "general", base + 1),

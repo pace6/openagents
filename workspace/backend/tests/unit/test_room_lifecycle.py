@@ -7,6 +7,8 @@ import pytest
 
 from app.business.room_lifecycle import RoomLifecycle, RoomLifecycleRejected, can_manage_room
 from app.business.rooms import RoomLifecycleEvent, RoomLifecycleKind, RoomTransferStatus
+from app.business.shared_facts import Room
+from tests.unit.shared_facts import MemoryRooms
 
 
 class MemoryWork:
@@ -32,23 +34,30 @@ class MemoryWork:
         self.rollbacks += 1
 
 
-class MemoryRooms:
+class MemoryRoomWrites(MemoryRooms):
     def __init__(self, work):
+        super().__init__()
         self.work = work
-        self.rooms = {}
         self.assistant = False
         self.agents = {}
         self.people = {}
         self.events = []
 
-    def room(self, name):
-        return self.rooms.get(name)
+    def room(self, name, *, lock=False):
+        room = super().room(name, lock=lock)
+        if room is None:
+            return None
+        agents = tuple(self.agent_names(room.id))
+        return replace(room, agents=agents,
+                       personal=bool(room.owner_email and set(agents) - {"__no_response__"} == {"yumi"} and self.assistant))
 
     def builtin_assistant(self):
         return self.assistant
 
     def create(self, draft):
-        room = SimpleNamespace(id="created", **vars(draft), members_can_add_agents=True)
+        room = replace(room_value(draft.name, owner=draft.owner_email, master=draft.master_agent,
+                                  visibility=draft.visibility), id="created", title=draft.title,
+                       title_manually_set=draft.title_manually_set, director_email=draft.director_email)
         self.rooms[room.name] = room
         self.work.mutations += 1
         return room
@@ -77,11 +86,11 @@ class MemoryRooms:
         self.work.mutations += 1
 
     def save_master(self, room, master):
-        self.rooms[room].master_agent = master
+        self.rooms[room] = replace(self.rooms[room], master_agent=master)
         self.work.mutations += 1
 
     def save_owner(self, room, email, *, add_to_roster):
-        self.rooms[room].owner_email = email
+        self.rooms[room] = replace(self.rooms[room], owner_email=email)
         if add_to_roster:
             self.add_person(room, email)
         self.work.mutations += 1
@@ -132,7 +141,7 @@ class MemoryRoomAccess:
 @pytest.fixture
 def ports():
     work = MemoryWork()
-    rooms = MemoryRooms(work)
+    rooms = MemoryRoomWrites(work)
     access = MemoryRoomAccess()
     return RoomLifecycle(work, rooms, access, access, access), work, rooms, access
 
@@ -141,9 +150,12 @@ def change(kind, payload, *, source="human:owner", metadata=None):
     return RoomLifecycleEvent("event-abc", "workspace", kind, source, "core", 10, payload, metadata or {}, "network")
 
 
-def room(name="room", *, owner="owner@example.test", master=None, visibility="public", allows_add=True):
-    return SimpleNamespace(id=name, name=name, owner_email=owner, visibility=visibility,
-                           master_agent=master, members_can_add_agents=allows_add)
+def room_value(name="room", *, owner="owner@example.test", master=None, visibility="public", allows_add=True):
+    return Room(name=name, id=name, title=None, title_manually_set=False, status="active", visibility=visibility,
+                personal=False, owner_email=owner, master_agent=master, director_email=None,
+                members_can_add_agents=allows_add, service_id=None, response_mode="proactive",
+                orchestration_mode="dynamic", orchestration_instruction=None, agents=(), created_at=None,
+                last_event_at=None)
 
 
 def test_room_create_saves_its_initial_roster_and_group_access_in_one_commit(ports):
@@ -188,7 +200,7 @@ def test_room_create_uses_the_explicit_director_instead_of_the_creator(ports):
 def test_room_create_does_not_save_a_refused_room(ports, payload, expected):
     operation, work, rooms, _ = ports
     rooms.assistant = True
-    rooms.rooms["private"] = room("private", visibility="private")
+    rooms.rooms["private"] = room_value("private", visibility="private")
     rooms.people["private"] = {"owner@example.test"}
     with pytest.raises(RoomLifecycleRejected, match=expected):
         operation.create_room(change(RoomLifecycleKind.CREATE, payload))
@@ -205,7 +217,7 @@ def test_room_creation_can_stage_in_a_parents_transaction(ports):
 
 def test_repeat_and_incomplete_membership_changes_still_append_events(ports):
     operation, work, rooms, _ = ports
-    rooms.rooms["room"] = room()
+    rooms.rooms["room"] = room_value()
     addition = change(RoomLifecycleKind.ADD, {"channel": "room", "agent_name": "new"}, source="openagents:new")
     operation.add_member(addition, None, None)
     operation.add_member(addition, None, None)
@@ -220,7 +232,7 @@ def test_repeat_and_incomplete_membership_changes_still_append_events(ports):
 @pytest.mark.parametrize(("names", "successor"), [(["old", "alpha", "zulu"], "alpha"), (["old"], None)])
 def test_removing_the_master_uses_the_first_remaining_member_in_port_order(ports, names, successor):
     operation, work, rooms, _ = ports
-    rooms.rooms["room"] = room(master="old")
+    rooms.rooms["room"] = room_value(master="old")
     rooms.agents["room"] = list(names)
     operation.remove_member(change(RoomLifecycleKind.REMOVE, {"channel": "room", "agent_name": "old"}), None, None)
     assert "old" not in rooms.agents["room"]
@@ -230,7 +242,7 @@ def test_removing_the_master_uses_the_first_remaining_member_in_port_order(ports
 
 def test_transfer_stages_the_owner_and_audit_without_committing_the_parent_transaction(ports):
     operation, work, rooms, access = ports
-    rooms.rooms["room"] = room()
+    rooms.rooms["room"] = room_value()
     access.workspace_people.add("next@example.test")
     event = change(RoomLifecycleKind.TRANSFER, {"to": "next@example.test"})
     assert operation.stage_transfer_room("room", "owner@example.test", "next@example.test", event) is RoomTransferStatus.AUDITED
@@ -242,7 +254,7 @@ def test_transfer_stages_the_owner_and_audit_without_committing_the_parent_trans
 
 def test_transfer_to_someone_outside_the_workspace_stages_nothing(ports):
     operation, work, rooms, _ = ports
-    rooms.rooms["room"] = room()
+    rooms.rooms["room"] = room_value()
     event = change(RoomLifecycleKind.TRANSFER, {"to": "outsider@example.test"})
     with pytest.raises(RoomLifecycleRejected, match="The new owner must be a member"):
         operation.stage_transfer_room("room", "owner@example.test", "outsider@example.test", event)
@@ -278,7 +290,7 @@ def actor(*, email=None, owner_email=None, admin=False, agent=False):
 def test_add_member_uses_room_management_visibility_and_agent_rights(
         ports, who, visible, roster, can_add, agent_access, allowed):
     operation, work, rooms, access = ports
-    rooms.rooms["room"] = room(allows_add=can_add)
+    rooms.rooms["room"] = room_value(allows_add=can_add)
     rooms.people["room"] = roster
     access.participant = who
     access.permitted = visible
@@ -301,7 +313,7 @@ def test_add_member_uses_room_management_visibility_and_agent_rights(
 ])
 def test_machine_room_join_applies_source_and_builtin_manager_rules(ports, source, provider, allowed):
     operation, work, rooms, access = ports
-    rooms.rooms["room"] = room(master="master")
+    rooms.rooms["room"] = room_value(master="master")
     if provider:
         access.agents["unrelated"] = SimpleNamespace(agent_type=provider)
     event = change(RoomLifecycleKind.ADD, {"channel": "room", "agent_name": "joining"}, source=source)
@@ -317,7 +329,7 @@ def test_machine_room_join_applies_source_and_builtin_manager_rules(ports, sourc
 @pytest.mark.parametrize(("visible", "is_owner", "allowed"), [(True, True, True), (False, True, False), (True, False, False)])
 def test_agent_owner_may_remove_their_agent_only_from_a_visible_room(ports, visible, is_owner, allowed):
     operation, work, rooms, access = ports
-    rooms.rooms["room"] = room(master="old")
+    rooms.rooms["room"] = room_value(master="old")
     rooms.agents["room"] = ["old", "helper"]
     access.participant = actor(email="person@example.test")
     access.agents["old"] = SimpleNamespace(

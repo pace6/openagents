@@ -50,13 +50,16 @@ def personal_channels(db, workspace_id):
     )).scalars())
 
 
-def is_personal_channel(db, channel):
+def is_personal_channel(db, channel, *, workspace_id=None, agent_names=None):
     if not channel.owner_email:
         return False
-    names = set(db.execute(select(ChannelMember.agent_name).where(
-        ChannelMember.channel_id == channel.id,
-    )).scalars()) - {"__no_response__"}
-    return names == {"yumi"} and is_yumi(db, channel.workspace_id, "yumi")
+    if agent_names is None:
+        agent_names = db.execute(select(ChannelMember.agent_name).where(
+            ChannelMember.channel_id == channel.id,
+        )).scalars()
+    if set(agent_names) - {"__no_response__"} != {"yumi"}:
+        return False
+    return is_yumi(db, channel.workspace_id if workspace_id is None else workspace_id, "yumi")
 
 
 def require_group_agent(db, workspace_id, name):

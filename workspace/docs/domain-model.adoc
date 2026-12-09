@@ -1,0 +1,151 @@
+= Domain model
+
+แนวคิดของ Workspace ตามที่คนและบอทใช้งาน ไม่ใช่ตารางใน database หรือ class ในโค้ด เอกสารนี้ต่อจาก Vision: Vision บอกว่าทำไมและใช้งานยังไง ส่วนนี้บอกว่าแต่ละอย่าง *คืออะไร* และเกี่ยวกันยังไง การออกแบบ Business Logic (module, driving และ driven port) อยู่ใน `sad.adoc` ข้างกัน และตั้งชื่อตามแนวคิดในนี้
+
+ก่อนแก้หรือออกแบบอะไรใน Workspace ให้เริ่มจากแนวคิดในนี้ ว่าเรื่องนั้นแตะแนวคิดไหน และเปลี่ยนอะไรสำหรับคนหรือบอท ส่วนการเก็บข้อมูลเป็นเรื่องของการ implement
+
+== แนวคิดหลัก
+
+*Workspace* ที่ทำงานของทีมหนึ่ง ทุกอย่างด้านล่างอยู่ใน Workspace ใด Workspace หนึ่ง หลายทีมใช้ระบบเดียวกันได้ แต่ละทีมเห็นแค่ Workspace ของตัวเอง
+
+*ผู้ร่วม (Participant)* ใครก็ตามที่พูดใน Workspace ได้: คน หรือ บอท
+
+* *คน (Person)* บัญชีเดียวใช้ได้หลาย Workspace ในแต่ละ Workspace มี *role* หนึ่งตัว (owner, admin, member, viewer, guest)
+* *บอท (Bot)* agent ที่เข้ามาใน Workspace ส่วนใหญ่มี *เจ้าของ* เป็นคนหนึ่งคน และเป็นผู้ช่วยของคนนั้น
+
+*ห้อง (Room)* ที่คุยกันของผู้ร่วมหลายคน มีสมาชิกเป็นทั้งคนและบอท เป็นห้องเปิด (ทุกคนใน Workspace เข้าได้) หรือห้องส่วนตัว (เฉพาะสมาชิก) "channel" กับ "thread" เป็นห้องแบบเดียวกัน ต่างกันแค่ป้ายที่ใช้จัดหมวดตอนเลือกดู
+
+*แชตส่วนตัว (Direct chat)* การคุยระหว่างผู้ร่วมสองคน เช่น คนกับผู้ช่วยของตัวเอง
+
+*ข้อความ (Message)* สิ่งที่ผู้ร่วมพูดในห้องหรือแชตส่วนตัว อาจ @ ถึงผู้ร่วม ตอบข้อความอื่น แนบไฟล์ และมีคนกด reaction
+
+*โน้ตถึงผู้ช่วย (Assistant note)* คนส่งข้อความหนึ่งในห้องไปให้บอทผู้ช่วยของตัวเอง พร้อมโน้ตว่าอยากให้ทำอะไร คำตอบของบอทกลับไปที่แชตส่วนตัวของคนนั้นกับบอท คนอื่นในห้องไม่เห็น
+
+*Issue* เรื่องที่ทีมต้องติดตามจนจบ มีชื่อ คำอธิบาย สถานะ (open, in progress, paused, verifying, closed) วันครบกำหนด และคนรับผิดชอบ อยู่บน *บอร์ด* หนึ่งบอร์ด issue เป็นที่ทำงานของเรื่องนั้นเอง: การคุยเรื่อง issue อยู่ใน *คอมเมนต์* ของ issue
+
+* *คอมเมนต์ (Comment)* สิ่งที่ผู้ร่วมเขียนใน issue แนบไฟล์ได้
+* *ผู้ร่วมของ issue* คนเปิด คนรับผิดชอบ คนที่คอมเมนต์ และคนที่ถูกเพิ่ม บอทที่ถูกแท็กรับรู้และเสนอความเห็นได้ แต่ไม่ได้รับงานจากการถูกแท็ก
+* issue อ้างถึงความรู้และไฟล์ที่เกี่ยวข้องได้
+
+*บอร์ด (Board)* กลุ่มของ issue ทุก Workspace มีบอร์ดตั้งต้น "Team issues"
+
+*ความรู้ (Knowledge entry)* ข้อความที่ทีมเขียนไว้ให้คนและบอทรู้ เป็น markdown มีชื่อ คำอธิบาย และอยู่ในโฟลเดอร์ บอทค้นและอ่านความรู้ได้ ความรู้คือเนื้อหา ไม่ใช่ไฟล์
+
+*ไฟล์ (File)* เอกสารหรือรูปที่ทีมเก็บไว้ตามที่อัปโหลดมา อยู่ในโฟลเดอร์ของ Files และแนบกับข้อความหรือคอมเมนต์ได้ ต่างจากความรู้ตรงที่ไฟล์เก็บตามต้นฉบับ ส่วนความรู้คือข้อความที่ทีมเขียน
+
+*การแชร์ (Grant)* ห้อง ไฟล์ ความรู้ และบอท มีเจ้าของ เจ้าของแชร์ให้คน บอท หรือกลุ่มได้ ด้วยสิทธิ์ อ่าน ใช้ หรือแชร์ต่อ
+
+* *กลุ่ม (Group)* ชุดของคนใน Workspace ที่แชร์ให้พร้อมกันได้
+
+== แผนภาพ
+
+[plantuml]
+----
+@startuml
+hide empty members
+
+class Workspace
+
+abstract class Participant
+class Person
+class Bot
+Participant <|-- Person
+Participant <|-- Bot
+
+class Membership
+class Role <<enum>> { Owner; Admin; Member; Viewer; Guest }
+Workspace "memberships" *--> "*" Membership
+Membership "person" --> Person
+Membership "role" --> Role
+
+Workspace "bots" *--> "*" Bot
+Bot "owner" --> "0..1" Person
+
+abstract class Conversation
+class Room { title; visibility; channel label }
+class DirectChat
+Conversation <|-- Room
+Conversation <|-- DirectChat
+Workspace "rooms" *--> "*" Room
+Room "members" --> "*" Participant
+DirectChat "between" --> "2" Participant
+
+class Message { text }
+Conversation "messages" *--> "*" Message
+Message "author" --> Participant
+Message "mentions" --> "*" Participant
+Message "reply to" --> "0..1" Message
+Message "attachments" --> "*" File
+
+class AssistantNote { note }
+AssistantNote "about" --> Message
+AssistantNote "from" --> Person
+AssistantNote "to" --> Bot
+
+class Board { name }
+class Issue { number; title; description; status; due date }
+class Comment { text }
+Workspace "boards" *--> "*" Board
+Board "issues" *--> "*" Issue
+Issue "assignee" --> "0..1" Person
+Issue "creator, participants" --> "*" Participant
+Issue "comments" *--> "*" Comment
+Issue "knowledge" --> "*" KnowledgeEntry
+Issue "files" --> "*" File
+Comment "author" --> Participant
+Comment "attachments" --> "*" File
+
+class KnowledgeEntry { title; description; folder; body }
+class File { path; type; size }
+Workspace "knowledge" *--> "*" KnowledgeEntry
+Workspace "files" *--> "*" File
+
+abstract class Shareable { visibility }
+Shareable <|-- Room
+Shareable <|-- KnowledgeEntry
+Shareable <|-- File
+Shareable <|-- Bot
+Shareable "owner" --> "0..1" Participant
+class Grant
+class Right <<enum>> { Read; Act; Share }
+class Group
+Shareable "grants" *--> "*" Grant
+Grant "to" --> "0..1" Participant
+Grant "to group" --> "0..1" Group
+Grant "right" --> Right
+Workspace "groups" *--> "*" Group
+Group "people" --> "*" Person
+@enduml
+----
+
+== ฟีเจอร์แตะแนวคิดไหนบ้าง (คร่าวๆ)
+
+ใช้ตอนวางแผนงาน: งานที่แก้ฟีเจอร์ไหนต้องคิดถึงแนวคิดในแถวนั้น งานที่เพิ่มหรือเปลี่ยนแนวคิดต้องแก้เอกสารนี้ด้วย
+
+[cols="1,2",options="header"]
+|===
+|ฟีเจอร์ |แนวคิดที่แตะ
+|คุยในห้อง (โพสต์ @ ตอบ reaction ถอนข้อความ อ่านแล้ว) |Room, Message, Participant
+|บอทเลือกว่าใครตอบ (routing) และส่งงานต่อหลังคำตอบ |Room, Message, Bot (ยังไม่ตัดสินว่าเข้ากับ Vision ดู Vision หัวข้อฟีเจอร์ที่ยังไม่ชัด)
+|แจ้งคนเมื่อมีข้อความหรือถูก @ (notice, push) |Message, Person, Room
+|แชตส่วนตัว |Direct chat, Message, Participant
+|ส่งข้อความให้ผู้ช่วยพร้อมโน้ต |Assistant note, Message, Person, Bot, Direct chat
+|agent อ่านงานที่ถึงตัวเอง (inbox, poll, wake stream) |Message, Bot, Room
+|Issue, คอมเมนต์ และบอร์ด |Issue, Comment, Board, Participant, Knowledge entry, File
+|ไฟล์ |File, Grant
+|คลังความรู้ |Knowledge entry, Grant
+|แชร์และกลุ่ม |Grant, Group, Shareable, Participant
+|เชิญคนและ role |Workspace, Membership, Role, Person
+|บอทเข้าห้องและเจ้าของบอท |Bot, Room, Person
+|Routine และ timer |Room, Message, Bot (ยังไม่มีในแผนภาพ)
+|การขออนุมัติ |ยังไม่ตัดสิน (คำถามเปิดข้อ 5)
+|ใช้ agent ของตัวเองจากแอปอื่น (agent hub) |Bot, Room, Message, Person
+|===
+
+== คำถามที่ยังเปิด
+
+. *issue กับห้อง:* ตอนนี้ issue ผูกกับห้องได้ (สืบมาจาก OpenAgents และเครื่องมือของบอทผูกเสมอ) ตาม Vision issue เป็นที่ทำงานของตัวเอง การผูกกับห้องยังมีความหมายไหม เช่น "issue นี้เกิดจากห้องไหน" หรือไม่มีเลย
+. *บอทที่ไม่มีเจ้าของ:* บอทของทีมที่ไม่มีใครเป็นเจ้าของ ยังเป็นส่วนของ product ไหม ใครรับผิดชอบมัน
+. *guest:* เป็น role หนึ่งใน Workspace หรือเป็นคนอีกแบบ ที่เข้ามาทางลิงก์แล้วเห็นแค่ห้องที่แชร์ให้
+. *บริการของบอท (agent service):* การแชร์บอทส่วนตัวเป็นบริการให้คนอื่นในทีมขอใช้ เป็นส่วนของ product ไหม
+. *การขออนุมัติ:* ยังไม่ได้ตัดสินว่าเข้ากับ Vision ไหม (ดู Vision หัวข้อฟีเจอร์ที่ยังไม่ชัด) จึงยังไม่ใส่ในแผนภาพ

@@ -19,6 +19,7 @@ from app.business.room_lifecycle import can_manage_room
 from app.business.room_names import VISIBILITY_ALIASES as _VISIBILITY_ALIASES
 from app.business.room_names import normalize_visibility
 from app.business.sharing import acts_as_agent, agent_owned_by, directory_hidden_agents, service_agent_available
+from app.business.shared_facts import Agent, Room
 from app.models import (
     AgentService, Channel, ChannelHumanMember, ChannelMember, FileRecord, KnowledgeEntry, Node,
     ResourceGrant, SecurityGroup, SecurityGroupMember, ThreadGuest, ThreadGuestLink, User, Workspace, WorkspaceCollaborator,
@@ -311,13 +312,13 @@ def principal_owner_string(principal: Principal) -> Optional[str]:
     return None
 
 
-def resource_for_channel(channel: Channel) -> Resource:
+def resource_for_channel(channel: Channel | Room) -> Resource:
     owner = f"human:{_norm(channel.owner_email)}" if _norm(channel.owner_email) else None
     return Resource("channel", channel.name, owner, normalize_visibility(channel.visibility, "public") or "public",
                     channel_name=channel.name, obj=channel)
 
 
-def resource_for_agent(member: WorkspaceMember) -> Resource:
+def resource_for_agent(member: WorkspaceMember | Agent) -> Resource:
     owner = f"human:{_norm(member.owner_email)}" if _norm(member.owner_email) else None
     return Resource("agent", member.agent_name, owner, None, obj=member)
 
@@ -484,7 +485,7 @@ def _owner_matches(db: Session, workspace_id: str, principal: Principal, owner: 
     return owns_resource(principal, owner, agent_owner)
 
 
-def _is_participant(db: Session, principal: Principal, channel: Channel) -> bool:
+def _is_participant(db: Session, principal: Principal, channel: Channel | Room) -> bool:
     if principal.kind == "human" and principal.email:
         row = db.execute(
             select(ChannelHumanMember.user_email).where(
@@ -576,7 +577,7 @@ def can_manage(db: Session, principal: Principal, resource: Resource, workspace_
     return manages_resource(facts, principal, resource.kind, workspace=bool(wid))
 
 
-def can_view_channel(db: Session, workspace_id: str, principal: Principal, channel: Channel) -> bool:
+def can_view_channel(db: Session, workspace_id: str, principal: Principal, channel: Channel | Room) -> bool:
     if principal.machine:
         return True
     return allowed(db, principal, resource_for_channel(channel), "read", workspace_id)
@@ -653,11 +654,13 @@ def explicit_agent_access(db, workspace_id, principal, members):
                       if _owner_matches(db, workspace_id, principal, resource.owner)}
 
 
-def can_use_agent(db: Session, workspace_id: str, principal: Principal, member: WorkspaceMember) -> bool:
+def can_use_agent(db: Session, workspace_id: str, principal: Principal, member: WorkspaceMember | Agent,
+                  *, include_thread_sharing: bool = True) -> bool:
     """May this principal see/mention/start requests with the agent?"""
     if acts_as_agent(principal.kind, principal.agent_name, member.agent_name):
         return True
-    return allowed(db, principal, resource_for_agent(member), "act", workspace_id)
+    return explain(db, principal, resource_for_agent(member), "act", workspace_id,
+                   include_thread_sharing=include_thread_sharing).allowed
 
 
 def hidden_agent_names(db: Session, workspace_id: str, principal: Principal,
@@ -1025,7 +1028,8 @@ class _ResourceFacts:
         from app.services.personal_assistant import is_personal_channel
 
         room = self.resource.obj
-        if room is not None and is_personal_channel(self.db, room):
+        workspace_id = self.workspace if isinstance(room, Room) else None
+        if room is not None and is_personal_channel(self.db, room, workspace_id=workspace_id):
             return PersonalRoom(room.owner_email)
         return None
 

@@ -7,7 +7,7 @@ from typing import Protocol
 
 from app.business.conversations import AsyncEffect, Delivery, Message, UnitOfWork
 from app.business.direct_messages import NO_RESPONSE
-from app.business.rooms import Room, RoomAgent
+from app.business.rooms import RoomAgent, RoomRecord
 
 
 def bounded(value, limit=12000):
@@ -101,7 +101,7 @@ class CompletionStore(Protocol):
 
 
 class CompletionAccess(Protocol):
-    def __call__(self, room: Room, agent: RoomAgent, requester: str) -> str: ...
+    def __call__(self, room: RoomRecord, agent: RoomAgent, requester: str) -> str: ...
 
 
 class CompletionModel(Protocol):
