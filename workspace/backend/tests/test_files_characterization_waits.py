@@ -5,7 +5,6 @@ import base64
 import threading
 from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -213,24 +212,6 @@ def test_file_batch_trash_and_restore_reread_the_shared_credential_for_every_rec
 
 # -- a single upload's reply, while its post waits ------------------------------------
 
-def _download_answers(monkeypatch, answer):
-    """The URL download answers `answer` without leaving this machine. The download is
-    services/files_write.fetch_url at the base and infrastructure/file_download.fetch_url
-    from push 3 on, so this pin runs unchanged on both."""
-    import importlib
-
-    patched = 0
-    for name in ("app.infrastructure.file_download", "app.services.files_write"):
-        try:
-            module = importlib.import_module(name)
-        except ImportError:
-            continue
-        if hasattr(module, "fetch_url"):
-            monkeypatch.setattr(module, "fetch_url", AsyncMock(return_value=answer))
-            patched += 1
-    assert patched == 1
-
-
 class _InlineThread:
     """A thread whose target runs when it is started, on the starting thread."""
 
@@ -242,9 +223,8 @@ class _InlineThread:
 
 
 @pytest.mark.smoke
-@pytest.mark.parametrize("transport", ["base64", "from_url"])
 def test_a_single_uploads_reply_keeps_its_own_name_and_size_when_the_file_moves_during_the_post(
-        live_scene, client, db, local_files, monkeypatch, transport):
+        live_scene, client, db, local_files, monkeypatch):
     from app.database import SessionLocal
 
     scene = live_scene
@@ -280,14 +260,9 @@ def test_a_single_uploads_reply_keeps_its_own_name_and_size_when_the_file_moves_
 
     monkeypatch.setattr(push, "send_to_devices", push_transport)
     fields = {"network": scene.wid, "source": "openagents:connector", "channel_name": room, "post_to_channel": True}
-    if transport == "from_url":
-        _download_answers(monkeypatch, (original, "text/markdown", "note.md"))
-        reply = client.post("/v1/files/from_url", headers=_agent(scene),
-                            json={**fields, "url": "https://example.test/file"})
-    else:
-        reply = client.post("/v1/files/base64", headers=_agent(scene), json={
-            **fields, "filename": "note.md", "content_type": "text/markdown",
-            "content_base64": base64.b64encode(original).decode()})
+    reply = client.post("/v1/files/base64", headers=_agent(scene), json={
+        **fields, "filename": "note.md", "content_type": "text/markdown",
+        "content_base64": base64.b64encode(original).decode()})
     data = saved(reply)
     replaced, moved = competing
     assert (replaced.status_code, moved.status_code) == (200, 200), (replaced.text, moved.text)

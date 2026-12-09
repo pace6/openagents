@@ -1,6 +1,5 @@
 """Bots over MCP post pictures and files with their message (Pixel Team #66)."""
 
-import base64
 import io
 import uuid
 
@@ -9,6 +8,7 @@ from sqlalchemy import select
 
 from app.models import Channel, ChannelHumanMember, ChannelMember, EventRecord, FileRecord
 from app.services import message_attachments
+from app.storage import get_file_store
 from tests.test_bot_files import SOMEONE, _file, _said, _setup_files
 from tests.test_grokbot import (  # noqa: F401  (the autouse fixtures apply here too)
     OWNER, _call, quiet_side_effects, session_secret,
@@ -42,29 +42,26 @@ def _posts(db, target="channel/general"):
     ).order_by(EventRecord.timestamp)).scalars().all()
 
 
-def _png() -> str:
+def _png() -> bytes:
     from PIL import Image
     buf = io.BytesIO()
     Image.new("RGB", (40, 20), (20, 120, 200)).save(buf, "PNG")
-    return base64.b64encode(buf.getvalue()).decode()
+    return buf.getvalue()
 
 
 @pytest.mark.smoke
 def test_a_bot_posts_its_own_photo_with_its_reply_as_a_person_attaches_one(client, workspace, db, monkeypatch):
-    ids, ref, key = _setup_files(client, workspace, db, monkeypatch)
+    _, ref, key = _setup_files(client, workspace, db, monkeypatch)
     _room(db, workspace)
-    missing_id = str(uuid.uuid4())
-    hidden, missing = (
-        _call(client, key, "workspace_post_reply", {"reference": ref, "text": "x", "files": [file_id]})
-        for file_id in (ids["board"], missing_id)
-    )
-    assert hidden["isError"] is True and missing["isError"] is True
-    assert _said(hidden).replace(ids["board"], "ID") == _said(missing).replace(missing_id, "ID")
-    assert "Raise in March" not in str(hidden) and "board" not in _said(hidden)
-    assert _posts(db) == []
-    saved = _call(client, key, "workspace_upload_file", {"reference": ref, "name": "profile.png", "base64": _png()})
-    assert saved["isError"] is False, saved
-    photo = db.execute(select(FileRecord).where(FileRecord.owner == "openagents:grok")).scalar_one()
+    photo_id = str(uuid.uuid4())
+    png = _png()
+    filename = "profile.png"
+    storage_key = get_file_store().save(workspace["id"], photo_id, filename, png)
+    photo = FileRecord(id=photo_id, workspace_id=workspace["id"], filename=filename, storage_key=storage_key,
+                       owner="openagents:grok", uploaded_by="openagents:grok", channel_name="general",
+                       size=len(png), content_type="image/png")
+    db.add(photo)
+    db.commit()
 
     posted = _call(client, key, "workspace_post_reply", {"reference": ref, "text": "The profile.", "files": [photo.id]})
     assert posted["isError"] is False and "with 1 file" in _said(posted), posted

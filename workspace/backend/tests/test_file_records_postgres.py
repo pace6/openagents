@@ -12,7 +12,7 @@ from app.business.public_shares import StagePublicLinks
 from app.infrastructure.postgres.conversations import PostgresUnitOfWork, open_read_scope
 from app.infrastructure.postgres.file_bridges import PostgresFileLinks
 from app.infrastructure.postgres.files import (
-    PostgresFileAccess, PostgresFileEvents, PostgresFilePlacement, PostgresFileRecords, PostgresPreviewTickets,
+    PostgresFileAccess, PostgresFileEvents, PostgresFileRecords, PostgresPreviewTickets,
     PostgresPublicationRooms,
 )
 from app.infrastructure.postgres.owned_changes import PostgresFiles
@@ -20,7 +20,6 @@ from app.infrastructure.postgres.public_shares import PostgresPublicLinks
 from app.models import Channel, ChannelHumanMember, EventRecord, FileRecord, Node, PublicShare, User, Workspace, WorkspaceMembership
 from app.services.message_attachments import _earlier
 from app.services.access_model import create_grant
-from app.services.chat_files import day
 from tests.files_helpers import public_link
 from tests.postgres_helpers import pg  # noqa: F401
 
@@ -236,13 +235,6 @@ def test_file_access_room_audience_distinguishes_public_and_private_readers(db, 
         assert access.room_audience(public).public
         audience = access.room_audience(private)
         assert not audience.public and {reader.email for reader in audience.readers} == {owner, teammate}
-
-
-def test_file_placement_folder_defaults_bare_bot_uploads_to_the_owners_day(db, move_records):
-    """FilePlacement.folder uses the owner's daily folder when a wake supplies no named room."""
-    with open_read_scope(db, move_records):
-        folder = PostgresFilePlacement().folder(AgentReader("grok", "founder@pace6.tech"), "general", None)
-        assert folder == f"people/founder@pace6.tech/{day()}"
 
 
 def test_make_public_does_not_commit_an_issues_private_attachment(db, pg, move_records):

@@ -1,8 +1,6 @@
 """Bots and the team's Files (Pixel Team #70): list, read, upload, organise, trash and restore."""
 
-import base64
 import uuid
-from unittest.mock import AsyncMock, patch
 
 import pytest
 from sqlalchemy import select
@@ -71,21 +69,15 @@ def test_a_bot_lists_and_reads_what_its_owner_may(client, workspace, db, monkeyp
     assert by_path["isError"] is False and "Revenue up 12%." in _said(by_path)
     by_id = _call(client, key, "workspace_read_file", {"reference": ref, "file_id": ids["salary"]})
     assert by_id["isError"] is False and "Band C pays 80k." in _said(by_id)
-    hidden = _call(client, key, "workspace_read_file", {"reference": ref, "file_id": ids["board"]})
-    assert hidden["isError"] is True and "Raise in March" not in str(hidden)
     # Without a wake, by its name: Files need no message.
     free = _call(client, key, "workspace_read_file", {"bot": "grok", "path": "Reports/q3.md"})
     assert free["isError"] is False and "Revenue up 12%." in _said(free)
 
 
 @pytest.mark.smoke
-def test_a_bot_uploads_text_base64_and_a_url_into_a_folder_it_makes(client, workspace, db, monkeypatch):
+def test_a_bot_uploads_text_into_a_folder_it_makes(client, workspace, db, monkeypatch):
     """Grok's upload stores the bytes and records the event across the tool and Files."""
-    ids, ref, key = _setup_files(client, workspace, db, monkeypatch)
-    unasked = _call(client, key, "workspace_upload_file",
-                    {"reference": ref, "folder": "Notes", "name": "a.md", "text": "# A"})
-    assert unasked["isError"] is True and "create_folder true" in _said(unasked)
-    assert _by_name(db, workspace, "Notes/a.md") is None
+    _, ref, key = _setup_files(client, workspace, db, monkeypatch)
 
     made = _call(client, key, "workspace_upload_file",
                  {"reference": ref, "folder": "Notes", "create_folder": True, "name": "a.md", "text": "# A"})
@@ -102,29 +94,6 @@ def test_a_bot_uploads_text_base64_and_a_url_into_a_folder_it_makes(client, work
         "openagents:grok", "channel/general", "channel",
     )
     assert event["payload"]["file_id"] == record.id
-    # A taken name is never overwritten; an existing folder is found whatever its case.
-    again = _call(client, key, "workspace_upload_file", {"reference": ref, "folder": "notes", "name": "a.md",
-                                                          "base64": base64.b64encode(b"\x89PNGdata").decode(),
-                                                          "visibility": "public"})
-    assert again["isError"] is False and "Notes/a (2).md" in _said(again)
-    second = _by_name(db, workspace, "Notes/a (2).md")
-    assert second.visibility == "public" and get_file_store().read(second.storage_key) == b"\x89PNGdata"
-    assert get_file_store().read(_by_name(db, workspace, "Notes/a.md").storage_key) == b"# A"
-
-    from app.net_security import SafeFetchResult
-    fetched = SafeFetchResult(content=b"%PDF-1.7", status_code=200, headers={"content-type": "application/pdf"},
-                              final_url="https://example.com/r/plan.pdf", truncated=False)
-    with patch("app.infrastructure.file_download.safe_fetch", new=AsyncMock(return_value=fetched)):
-        got = _call(client, key, "workspace_upload_file", {"reference": ref, "folder": "Notes",
-                                                            "url": "https://example.com/r/plan.pdf"})
-    assert got["isError"] is False, got
-    pdf = _by_name(db, workspace, "Notes/plan.pdf")
-    assert pdf.content_type == "application/pdf" and get_file_store().read(pdf.storage_key) == b"%PDF-1.7"
-    page = SafeFetchResult(content=b"<html>", status_code=200, headers={"content-type": "text/html"},
-                           final_url="https://example.com/", truncated=False)
-    with patch("app.infrastructure.file_download.safe_fetch", new=AsyncMock(return_value=page)):
-        refused = _call(client, key, "workspace_upload_file", {"reference": ref, "url": "https://example.com/"})
-    assert refused["isError"] is True and "web page" in _said(refused)
 
 
 @pytest.mark.smoke

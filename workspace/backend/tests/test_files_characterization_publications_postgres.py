@@ -58,7 +58,7 @@ def test_file_lock_waits_then_returns_the_previous_publishers_committed_revision
 
 
 def test_file_add_can_stage_two_projects_of_one_title(db, pg):
-    """Files.add retains both project records when two publications use the same name."""
+    """Files.add stages both same-title records and leaves durability to the caller."""
     workspace = Workspace(name="Concurrent creates")
     db.add(workspace)
     db.flush()
@@ -72,6 +72,9 @@ def test_file_add_can_stage_two_projects_of_one_title(db, pg):
 
     with open_read_scope(db, wid):
         first = PostgresFileRecords().add(publication("a"), flush=False)
+    db.flush()
+    with Session(pg) as observer:
+        assert observer.get(FileRecord, first.id) is None
     with Session(pg) as competing, open_read_scope(competing, wid):
         second = PostgresFileRecords().add(publication("b"), flush=False)
         assert first.id != second.id

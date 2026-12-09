@@ -729,6 +729,31 @@ def test_a_bots_upload_takes_a_free_name_and_its_room_or_asked_visibility(log):
     assert commits(log) == 2 and len(in_room.changes) == 1
 
 
+def test_a_bots_base64_upload_keeps_the_taken_name_and_writes_the_decoded_bytes(log):
+    original = File("first", "Notes/a.md", visibility="public")
+    ops, _, content = writes(log, original, roles={"alice@test": "member"})
+    content.stored[original.storage_key] = b"# A"
+    upload = _upload(folder="notes", text=None, base64="iVBOR2RhdGE=", visibility="public")
+
+    result = run(ops.bot_upload("grok", "alice@test", BotWake("general", ""), upload))
+
+    assert (result.target, result.record.visibility) == ("Notes/a (2).md", "public")
+    assert content.stored[result.record.storage_key] == b"\x89PNGdata"
+    assert content.stored[original.storage_key] == b"# A"
+
+
+def test_a_bots_url_upload_uses_the_downloads_filename_type_and_bytes(log):
+    url = "https://example.com/r/plan.pdf"
+    ops, _, content = writes(log, File("first", "Notes/a.md"), roles={"alice@test": "member"},
+                             downloads=MemoryDownloads(log, (b"%PDF-1.7", "application/pdf", "plan.pdf")))
+    upload = _upload(folder="Notes", name=None, text=None, url=url)
+
+    result = run(ops.bot_upload("grok", "alice@test", BotWake("general", ""), upload))
+
+    assert (result.target, result.record.content_type) == ("Notes/plan.pdf", "application/pdf")
+    assert content.stored[result.record.storage_key] == b"%PDF-1.7"
+
+
 def test_a_bots_upload_into_an_assistant_note_is_private_and_records_no_event(log):
     notes = MemoryNotes(log, {"note-1": Note("writer", "bee@test")})
     ops, _, _ = writes(log, roles={"alice@test": "member"}, notes=notes)
