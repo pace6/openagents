@@ -7,9 +7,10 @@ from typing import Protocol
 
 from app.business.conversations import AppendedMessage, ApprovedTarget, Message, UnitOfWork
 from app.business.direct_messages import SESSION_REVOKED
+from app.business.message_delivery import check_delivery_fingerprint, delivery_fingerprint, delivery_id
 from app.business.room_approval import RoomApproval, RoomApprovalFacts, plan_approval, request_targets
 from app.business.room_routing import HumanMentionRule, title_from_message
-from app.business.shared_facts import Rooms
+from app.business.shared_facts import Messages, Rooms
 from app.business.task_progress import TaskProgressState
 
 
@@ -90,9 +91,7 @@ class RoomNoticeStore(Protocol):
     def stage_notice(self, room_name: str, notice: RoomNotice, *, trigger_id: str) -> None: ...
 
 
-class RoomMessageStore(Protocol):
-    def receipt(self, message: RoomPostMessage, key: str, *, claim: bool) -> tuple[RoomPostMessage, Message | None]: ...
-
+class RoomMessageStore(Messages, Protocol):
     def append(self, message: Message) -> AppendedMessage: ...
 
     def append_notice(self, notice: Message) -> AppendedMessage: ...
@@ -183,9 +182,15 @@ class RoomMessages:
         if key:
             if self.context.session_revoked(request):
                 raise RoomMessageRejected(SESSION_REVOKED)
-            message, saved = self.messages.receipt(request, key, claim=False)
+            message_id = delivery_id(request.network_id, request.source, key)
+            fingerprint = delivery_fingerprint(request)
+            saved = self.messages.get(message_id)
             if saved is not None:
+                check_delivery_fingerprint(saved.metadata, fingerprint)
                 return RoomMessageReceipt(saved)
+            message = replace(request, id=message_id, metadata={
+                **(request.metadata or {}), "_delivery_hash": fingerprint,
+            })
         else:
             message = request
 
@@ -194,8 +199,11 @@ class RoomMessages:
         try:
             if key:
                 # Claim the original request, before room changes or the append.
-                _, saved = self.messages.receipt(request, key, claim=True)
+                fingerprint = delivery_fingerprint(request)
+                self.messages.claim_key(request.source, key)
+                saved = self.messages.get(message.id)
                 if saved is not None:
+                    check_delivery_fingerprint(saved.metadata, fingerprint)
                     self.work.rollback()
                     return RoomMessageReceipt(saved)
             posted = await self._save(plan)

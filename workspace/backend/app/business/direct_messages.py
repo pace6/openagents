@@ -5,7 +5,9 @@ from dataclasses import dataclass, replace
 from typing import Protocol
 
 from app.business.conversations import AppendedMessage, ApprovedTarget, Message, UnitOfWork
-from app.business.shared_facts import Agents, Messages as MessageReads
+from app.business.message_delivery import DeliveryConflict as DeliveryConflict
+from app.business.message_delivery import check_delivery_fingerprint, delivery_fingerprint, delivery_id
+from app.business.shared_facts import Agents, Messages
 
 
 NO_RESPONSE = "__no_response__"
@@ -55,10 +57,6 @@ class DirectMessageRejected(ValueError):
     pass
 
 
-class DeliveryConflict(ValueError):
-    pass
-
-
 @dataclass(frozen=True)
 class DirectMessageReceipt:
     message: Message
@@ -67,10 +65,8 @@ class DirectMessageReceipt:
 DirectPostResult = AppendedMessage | DirectMessageReceipt
 
 
-class DirectMessageStore(MessageReads, Protocol):
+class DirectMessageStore(Messages, Protocol):
     def append(self, message: Message) -> AppendedMessage: ...
-
-    def receipt(self, message: Message, key: str, *, claim: bool) -> tuple[Message, Message | None]: ...
 
 
 class DirectMessageContext(Protocol):
@@ -139,13 +135,20 @@ class DirectMessages:
             if key:
                 if self.context.session_revoked(message):
                     raise DirectMessageRejected(SESSION_REVOKED)
-                _, existing = self.messages.receipt(message, key, claim=False)
+                message_id = delivery_id(message.network_id, message.source, key)
+                fingerprint = delivery_fingerprint(message)
+                existing = self.messages.get(message_id)
                 if existing is None:
                     # Serialize at the write boundary and return the winner on retry.
-                    message, existing = self.messages.receipt(message, key, claim=True)
+                    self.messages.claim_key(message.source, key)
+                    existing = self.messages.get(message_id)
                 if existing is not None:
+                    check_delivery_fingerprint(existing.metadata, fingerprint)
                     self.work.rollback()
                     return DirectMessageReceipt(existing)
+                message = replace(message, id=message_id, metadata={
+                    **(message.metadata or {}), "_delivery_hash": fingerprint,
+                })
 
             posted = await self._save(message, supported_ingress=True)
             self.work.commit()

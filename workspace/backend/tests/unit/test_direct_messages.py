@@ -21,8 +21,7 @@ class MemoryWork:
     def __init__(self):
         self.saved = {}
         self.writes = {}
-        self.claims = {}
-        self.receipts = {}
+        self.claims = set()
         self.pending_effects = []
         self.committed_effects = []
         self.fail_commit = False
@@ -35,7 +34,6 @@ class MemoryWork:
         if self.fail_commit:
             raise RuntimeError("commit failed")
         self.saved.update(self.writes)
-        self.receipts.update(self.claims)
         self.committed_effects.extend(self.pending_effects)
         self.commits += 1
         self.rollback()
@@ -69,17 +67,12 @@ class MemoryDirectMessages(MemoryMessages):
     def append_notice(self, message):
         return self.append(message)
 
-    def receipt(self, message, key, *, claim):
-        self.receipt_reads.append(claim)
-        identity = f"{message.network_id}/{message.source}/{key}"
-        fingerprint = (message.type, message.target, dict(message.payload or {}),
-                       dict(message.metadata or {}), message.visibility)
-        existing = self.get(identity)
-        if existing is not None and self.work.receipts[identity] != fingerprint:
-            raise DeliveryConflict("delivery key already used for another message")
-        if claim and existing is None:
-            self.work.claims[identity] = fingerprint
-        return replace(message, id=identity), existing
+    def get(self, message_id, *, lock=False):
+        self.receipt_reads.append(message_id)
+        return super().get(message_id, lock=lock)
+
+    def claim_key(self, source, key):
+        self.work.claims.add((source, key))
 
 
 class MemoryContext:

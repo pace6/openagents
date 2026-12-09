@@ -4,6 +4,7 @@ from dataclasses import replace
 import pytest
 
 from app.business.conversations import ApprovedTarget
+from app.business.message_delivery import DeliveryConflict
 from app.business.room_approval import ApprovalCandidate, RoomApprovalFacts, RequestReviewer, plan_approval
 from app.business.room_messages import (
     PreparedRoomPost, RecordedNotice, RoomAddress, RoomChanges, RoomMessageReceipt, RoomMessageRejected,
@@ -27,9 +28,10 @@ class RoomPorts:
         self.task = None
         self.resumed = []
         self.staged = []
+        self.revoked = False
 
     def session_revoked(self, message):
-        return False
+        return self.revoked
 
     def allow_stale_session(self, message):
         return False
@@ -76,25 +78,58 @@ def room_posts():
     return RoomMessages(work, messages, ports, ports, ports, MemoryRooms()), work, messages, ports
 
 
-def test_room_post_prepares_before_the_claim_and_a_retry_reads_the_saved_row(room_posts):
-    posts, work, _, ports = room_posts
+@pytest.mark.parametrize("revoked", [False, True], ids=["current-session", "revoked-session"])
+def test_room_post_prepares_before_the_claim_and_a_retry_reads_the_saved_row(room_posts, revoked):
+    posts, work, messages, ports = room_posts
     handoff = {"from": "agent-alpha", "to": "agent-beta", "request": "please deploy the eval model",
                "context": "model id m-42, cluster staging", "output": "artifacts uploaded to /files/eval.tgz",
                "next_owner": "agent-beta"}
     request = message(target="channel/room", visibility="channel")
     request = replace(request, payload={**request.payload, "handoff": handoff})
+    if revoked:
+        request = replace(request, source="openagents:agent-alpha", metadata={"session_id": "old-session"})
     posted = asyncio.run(posts.post_message(request, key="retry")).message
     assert work.saved[posted.id].payload["handoff"] == handoff
-    work.saved[posted.id] = replace(posted, metadata={"orchestration": {"action": "next"}})
-    retry = asyncio.run(posts.post_message(request, key="retry"))
-
-    assert retry == RoomMessageReceipt(work.saved[posted.id])
+    work.saved[posted.id] = replace(posted, metadata={**posted.metadata, "orchestration": {"action": "next"}})
+    ports.revoked = revoked
+    if revoked:
+        messages.receipt_reads.clear()
+        with pytest.raises(RoomMessageRejected, match="session_revoked"):
+            asyncio.run(posts.post_message(request, key="retry"))
+        assert messages.receipt_reads == []
+    else:
+        assert asyncio.run(posts.post_message(request, key="retry")) == RoomMessageReceipt(work.saved[posted.id])
     assert ports.preparations == 1
     assert ports.staged == [RoomChanges(unarchive=True)]
     assert work.commits == 1
     assert ports.effects == []
     work.run_effects()
     assert ports.effects == [posted.id]
+
+
+@pytest.mark.parametrize(("key", "changes", "result"), [
+    pytest.param("retry", {"payload": {"content": "different"}}, "conflict", id="different-payload"),
+    pytest.param("retry", {"target": RoomAddress("channel/another-channel")}, "conflict", id="different-target"),
+    pytest.param("retry", {"source": "openagents:agent-beta"}, "new", id="different-sender"),
+    pytest.param("retry", {"metadata": {"session_id": "new-session"}}, "receipt", id="new-session"),
+    pytest.param(None, {}, "new", id="unkeyed"),
+])
+def test_room_delivery_key_names_one_message_per_sender(room_posts, key, changes, result):
+    posts, work, _, _ = room_posts
+    metadata = {"session_id": "old-session"} if "metadata" in changes else {}
+    request = message(id="first-attempt", source="openagents:agent-alpha", visibility="channel", metadata=metadata)
+    first = asyncio.run(posts.post_message(request, key=key)).message
+    retry = replace(request, id="second-attempt", **changes)
+
+    if result == "conflict":
+        with pytest.raises(DeliveryConflict, match="Idempotency key already used for a different message"):
+            asyncio.run(posts.post_message(retry, key=key))
+        assert list(work.saved) == [first.id]
+    elif result == "receipt":
+        assert asyncio.run(posts.post_message(retry, key=key)) == RoomMessageReceipt(first)
+    else:
+        second = asyncio.run(posts.post_message(retry, key=key)).message
+        assert first.id != second.id
 
 
 def test_room_answer_records_the_item_and_stages_its_card_in_the_same_commit(room_posts):

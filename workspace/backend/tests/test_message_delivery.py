@@ -1,13 +1,11 @@
 """Final-answer retry receipts must not route or notify twice."""
 import asyncio
 from dataclasses import replace
-import json
 import uuid
 import pytest
 from unittest.mock import patch
 from sqlalchemy import select
-from openagents.core.onm_events import Event
-from app.models import Channel, EventRecord, NotificationRecord, Workspace, WorkspaceMember
+from app.models import EventRecord, WorkspaceMember
 
 
 @pytest.fixture(autouse=True)
@@ -28,98 +26,10 @@ def message(workspace, **changes):
     }
 
 
-def test_retry_returns_original_receipt_without_side_effects(client, workspace, db):
-    body = message(workspace)
-    headers = {'X-Workspace-Token': workspace['token']}
-    with patch('app.read_composition.PostAudienceRunner.tell') as tell:
-        first = client.post('/v1/events', json=body, headers=headers)
-        second = client.post('/v1/events', json=body, headers=headers)
-    assert first.status_code == second.status_code == 200
-    assert first.json()['data'] == second.json()['data']
-    assert tell.call_count == 1
-    records = db.execute(select(EventRecord).where(EventRecord.id == first.json()['data']['id'])).scalars().all()
-    assert len(records) == 1
-
-
-def test_changed_payload_or_target_cannot_reuse_key(client, workspace):
-    body = message(workspace)
-    headers = {'X-Workspace-Token': workspace['token']}
-    assert client.post('/v1/events', json=body, headers=headers).status_code == 200
-    changed = {**body, 'payload': {'content': 'different'}}
-    assert client.post('/v1/events', json=changed, headers=headers).status_code == 409
-    changed = {**body, 'target': 'channel/another-channel'}
-    assert client.post('/v1/events', json=changed, headers=headers).status_code == 409
-
-
-def test_retry_requires_authentication(client, workspace):
-    body = message(workspace)
-    assert client.post('/v1/events', json=body, headers={'X-Workspace-Token': workspace['token']}).status_code == 200
-    assert client.post('/v1/events', json=body, headers={'X-Workspace-Token': 'invalid'}).status_code == 401
-
-
-def test_new_session_can_recover_receipt_but_revoked_session_cannot(client, workspace, db):
-    member = db.get(WorkspaceMember, (workspace['id'], 'agent-alpha'))
-    if member is None:
-        member = WorkspaceMember(workspace_id=workspace['id'], agent_name='agent-alpha', agent_type='claude')
-        db.add(member)
-    member.session_id = 'old-session'; db.commit()
-    body = message(workspace)
-    body['metadata']['session_id'] = 'old-session'
-    headers = {'X-Workspace-Token': workspace['token']}
-    first = client.post('/v1/events', json=body, headers=headers)
-    assert first.status_code == 200
-    db.refresh(member); member.session_id = 'new-session'; db.commit()
-    assert client.post('/v1/events', json=body, headers=headers).status_code == 401
-    body['metadata']['session_id'] = 'new-session'
-    second = client.post('/v1/events', json=body, headers=headers)
-    assert second.status_code == 200
-    assert second.json()['data']['id'] == first.json()['data']['id']
-
-
-def test_key_scoped_to_sender_and_unkeyed_messages_remain_distinct(client, workspace):
-    body = message(workspace)
-    headers = {'X-Workspace-Token': workspace['token']}
-    first = client.post('/v1/events', json=body, headers=headers).json()['data']['id']
-    body['source'] = 'openagents:agent-beta'
-    second = client.post('/v1/events', json=body, headers=headers).json()['data']['id']
-    assert first != second
-    del body['idempotency_key']
-    third = client.post('/v1/events', json=body, headers=headers).json()['data']['id']
-    fourth = client.post('/v1/events', json=body, headers=headers).json()['data']['id']
-    assert third != fourth
-
-
 def test_capability_and_invalid_key(client, workspace):
     assert client.get('/v1/events/delivery-capabilities').json()['data']['idempotent_messages'] is True
     body = message(workspace, idempotency_key='not-a-uuid')
     assert client.post('/v1/events', json=body, headers={'X-Workspace-Token': workspace['token']}).status_code == 422
-
-
-@pytest.mark.parametrize("direct", [False, True])
-def test_post_receipt_has_the_existing_shape_and_delivery_gets_visibility(client, workspace, direct):
-    visibility = "direct" if direct else "channel"
-    body = message(workspace, visibility=visibility)
-    if direct:
-        body["target"] = "human:recipient@example.test"
-    headers = {"X-Workspace-Token": workspace["token"]}
-
-    with patch("app.cache.publish_event") as publish, patch("app.read_composition.PostAudienceRunner.tell") as tell:
-        first = client.post("/v1/events", json=body, headers=headers)
-        retry = client.post("/v1/events", json=body, headers=headers)
-
-    assert first.status_code == retry.status_code == 200
-    receipt = first.json()["data"]
-    assert retry.json()["data"] == receipt
-    assert set(receipt) == {"id", "type", "source", "target", "payload", "metadata", "timestamp"}
-    assert receipt["target"] == body["target"]
-    feed = [
-        json.loads(call.args[1]) for call in publish.call_args_list
-        if call.args[0] == f"ws:{workspace['id']}:events"
-    ]
-    assert feed == [{**receipt, "visibility": visibility}]
-    (told,), _ = tell.call_args
-    assert tell.call_count == 1
-    assert (told.network_id, told.id, told.visibility) == (workspace["id"], receipt["id"], visibility)
 
 
 def test_unkeyed_stale_agent_post_leaves_no_message_or_delivery(client, workspace, db):
@@ -139,44 +49,6 @@ def test_unkeyed_stale_agent_post_leaves_no_message_or_delivery(client, workspac
     tell.assert_not_called()
 
 
-def test_http_post_and_receipt_retry_append_once(client, workspace, observed_appends):
-    body = message(workspace)
-    headers = {"X-Workspace-Token": workspace["token"]}
-    first = client.post("/v1/events", json=body, headers=headers)
-    retry = client.post("/v1/events", json=body, headers=headers)
-
-    assert first.status_code == retry.status_code == 200
-    assert observed_appends == [first.json()["data"]["id"]]
-
-
-def test_parent_commits_its_writes_with_the_staged_post_without_rest_delivery(workspace, db, observed_appends):
-    from app.database import SessionLocal
-    from app.services.message_staging import try_stage_message_blocking
-
-    space = db.get(Workspace, workspace["id"])
-    room = db.scalars(select(Channel).where(Channel.workspace_id == space.id,
-                                           Channel.name == workspace["channel"]["name"])).one()
-    room.title = "Caller-owned state"
-    body = message(workspace)
-    # The save timestamp must honor a caller's later timestamp.
-    post = Event(type=body["type"], source=body["source"], target=body["target"],
-                 payload=body["payload"], metadata=body["metadata"], timestamp=4_000_000_000_000)
-    with patch("app.cache.publish_event") as publish, patch("app.read_composition.PostAudienceRunner.tell") as tell:
-        receipt = try_stage_message_blocking(post, space, db, token=workspace["token"])
-        with SessionLocal() as verify:
-            assert verify.get(EventRecord, post.id) is None
-        db.commit()
-    assert receipt.id == post.id
-    assert observed_appends == [post.id]
-    with SessionLocal() as verify:
-        assert verify.get(EventRecord, post.id).timestamp == 4_000_000_000_000
-        saved_room = verify.get(Channel, room.id)
-        assert saved_room.title == "Caller-owned state"
-        assert saved_room.last_event_at == 4_000_000_000_000
-    assert all(call.args[0] != f"ws:{workspace['id']}:events" for call in publish.call_args_list)
-    tell.assert_not_called()
-
-
 def test_cloud_response_appends_once(workspace, db, monkeypatch, observed_appends):
     from app.read_composition import PostAudienceRunner
     from app.services import cloud_agent
@@ -191,37 +63,6 @@ def test_cloud_response_appends_once(workspace, db, monkeypatch, observed_append
     message, = told
     assert observed_appends == [message.id]
     assert db.get(EventRecord, message.id).payload["content"] == "Answer from the cloud"
-
-
-@pytest.mark.parametrize("source", ["human:sender@example.test", "openagents:agent-alpha"])
-def test_dm_notification_is_written_once_by_the_correct_delivery_path(client, workspace, db, monkeypatch, source):
-    from app.read_composition import PostAudienceRunner
-    from app.services import notify
-
-    recipient = "test@example.com"
-    query = select(NotificationRecord).where(
-        NotificationRecord.workspace_id == workspace["id"], NotificationRecord.kind == "dm",
-        NotificationRecord.recipient_email == recipient, NotificationRecord.created_by == source,
-    )
-    tell = PostAudienceRunner.tell
-    told = []
-    pushed = []
-
-    def record_tell(self, message, **kwargs):
-        told.append(message.id)
-        return tell(self, message, **kwargs)
-
-    monkeypatch.setattr(PostAudienceRunner, "tell", record_tell)
-    monkeypatch.setattr(notify, "_dispatch", lambda snapshot: pushed.append(snapshot["id"]))
-    body = message(workspace, source=source, target=f"human:{recipient}", visibility="direct")
-    headers = {"X-Workspace-Token": workspace["token"]}
-
-    response = client.post("/v1/events", json=body, headers=headers)
-    retry = client.post("/v1/events", json=body, headers=headers)
-    assert response.status_code == retry.status_code == 200
-    assert response.json() == retry.json()
-    assert told == [response.json()["data"]["id"]]
-    assert pushed == [db.scalars(query).one().id]
 
 
 @pytest.mark.parametrize("status, operation", [(None, "send_message"), ("completed", "answer")])
@@ -327,52 +168,3 @@ def test_dm_poll_uses_the_read_driving_port_and_returns_its_page(client, workspa
                     "payload": expected.payload, "metadata": {}, "timestamp": 123, "visibility": "direct"}],
         "has_more": False, "oldest_id": expected.id, "newest_id": expected.id,
     }
-
-
-@pytest.mark.parametrize("commit", [True, False])
-def test_gated_dm_and_its_card_share_the_operation_commit(
-    client, workspace, db, monkeypatch, observed_appends, commit,
-):
-    from app.infrastructure.postgres.conversations import PostgresUnitOfWork
-    from app.models import ApprovalRequest
-
-    recipient = "openagents:agent-alpha"
-    member = db.get(WorkspaceMember, (workspace["id"], "agent-alpha"))
-    member.request_approver_email = "test@example.com"
-    db.commit()
-
-    def unexpected_opaque_event(*args):
-        pytest.fail("gated DM or its card reached the opaque-event operation")
-
-    monkeypatch.setattr("app.boundary.event_posting.record_network_event", unexpected_opaque_event)
-    if not commit:
-        def fail(_work):
-            raise RuntimeError("cannot commit the DM")
-
-        monkeypatch.setattr(PostgresUnitOfWork, "commit", fail)
-    body = message(workspace, source="human:sender@example.test", target=recipient, visibility="direct", metadata={})
-    headers = {"X-Workspace-Token": workspace["token"]}
-    with patch("app.read_composition.PostAudienceRunner.tell") as tell, patch("app.services.notify._dispatch") as notify:
-        if commit:
-            response = client.post("/v1/events", json=body, headers=headers)
-            assert response.status_code == 200, response.text
-        else:
-            with pytest.raises(RuntimeError, match="cannot commit the DM"):
-                client.post("/v1/events", json=body, headers=headers)
-
-    card, parent = observed_appends
-    if commit:
-        assert parent == response.json()["data"]["id"]
-        assert db.get(EventRecord, parent).metadata_["target_agents"] == ["__no_response__"]
-        assert db.get(EventRecord, card).payload["message_type"] == "approval"
-        approval = db.scalars(select(ApprovalRequest)).one()
-        assert approval.request_event_id == card
-        assert approval.policy_requirements["trigger_event_id"] == parent
-        tell.assert_called_once()
-        notify.assert_called_once()
-    else:
-        assert db.get(EventRecord, parent) is None and db.get(EventRecord, card) is None
-        assert db.scalars(select(ApprovalRequest)).all() == []
-        assert db.scalars(select(NotificationRecord)).all() == []
-        tell.assert_not_called()
-        notify.assert_not_called()

@@ -8,7 +8,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from inspect import iscoroutinefunction
 
 from sqlalchemy import event, update
@@ -18,7 +18,8 @@ from app.business.conversations import (
     AppendedMessage, AssistantHistory, AsyncEffect, DirectHistory, GuestHistory, HistoryAnchor, HistorySelection,
     Message, Page, Poll, RoomHistory, RoomUnread, SnapshotHistory, UnknownHistoryCursor,
 )
-from app.business.direct_messages import DeliveryConflict, NO_RESPONSE
+from app.business.direct_messages import NO_RESPONSE
+from app.business.message_delivery import delivery_key_material
 from app.infrastructure.direct_message_effects import DirectPostEffects
 from app.models import ApprovalRequest, Channel as ChannelRecord, EventRecord, PublicShare, TimerRecord, Workspace
 from app.services import read_state
@@ -275,19 +276,11 @@ class PostgresMessages:
             row.metadata_ = message.metadata
         self.work.write()
 
-    def receipt(self, message, key, *, claim):
-        from app.services.message_delivery import describe_delivery, find_delivery
+    def claim_key(self, source: str, key: str) -> None:
+        from app.services.message_delivery import claim_delivery_key
 
         store = _scope_state.get().store
-        identity = describe_delivery(store.workspace_id, message, key)
-        try:
-            row = find_delivery(store.db, store.workspace_id, identity, claim=claim)
-        except ValueError as exc:
-            raise DeliveryConflict(str(exc)) from exc
-        prepared = replace(message, id=identity.message_id, metadata={
-            **(message.metadata or {}), "_delivery_hash": identity.fingerprint,
-        })
-        return prepared, _message(row) if row is not None else None
+        claim_delivery_key(store.db, delivery_key_material(store.workspace_id, source, key))
 
     def append(self, message: Message) -> AppendedMessage:
         # A slow routing decision must not save the message behind a reader's cursor.

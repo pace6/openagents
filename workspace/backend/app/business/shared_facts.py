@@ -66,6 +66,10 @@ class Messages(Protocol):
         """Read any physical event type in the Workspace, without a viewer filter."""
         ...
 
+    def claim_key(self, source: str, key: str) -> None:
+        """Hold the sender's delivery key in the Workspace until the unit of work ends."""
+        ...
+
 
 class Access(Protocol):
     def can_view_room(self, viewer: Principal, room: Room) -> bool:

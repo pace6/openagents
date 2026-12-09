@@ -4,7 +4,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import Protocol, TypeVar
 
-from app.business.shared_facts import Messages as MessageReads
+from app.business.shared_facts import Messages as SharedMessages
 
 
 Result = TypeVar("Result")
@@ -235,7 +235,7 @@ class Delivery(Protocol):
     async def deliver(self, item: Message) -> None: ...
 
 
-class Messages(MessageReads, Protocol):
+class Messages(SharedMessages, Protocol):
     def citing(self, message_id: str) -> tuple[Message, ...]: ...
 
     def rewrite(self, messages: tuple[Message, ...]) -> None: ...
