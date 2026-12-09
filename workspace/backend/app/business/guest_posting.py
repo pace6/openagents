@@ -1,0 +1,409 @@
+"""Guests and the link's owner post in a shared room (OpenAgents Share).
+
+A guest link opens one room of a Workspace. A guest posts there under their
+own address; the link's owner posts from the owner's light room. Recipient
+routing is the room's ordinary posting (RoomMessages.stage_message); this
+module decides who may post, the text, the delivery key, the posting budgets
+and the owner's approval hold.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Literal, Protocol
+
+from app.business.conversations import AppendedMessage, Message, UnitOfWork
+from app.business.message_delivery import check_delivery_fingerprint, delivery_fingerprint, delivery_id
+from app.business.room_messages import RoomAddress, RoomMessageStaging, RoomPostMessage
+from app.business.room_post_rules import PrivateRoomPostRefused
+from app.business.shared_facts import Agents, Messages, Rooms
+
+MAX_MESSAGE_CHARS = 8000
+MAX_KEY_CHARS = 128
+MAX_TOKEN_CHARS = 128
+
+FullBudget = Literal["guest", "link"]
+Person = Callable[[], str | None]
+
+_MENTION = re.compile(r"(?<![\w@.])@([\w-]+)")
+
+
+@dataclass(frozen=True)
+class GuestBudgetLimits:
+    """Posting budgets. A guest link may be forwarded beyond the people it was
+    meant for; these keep a leaked link from flooding the owner's agent."""
+
+    guest_per_hour: int = 60
+    link_per_hour: int = 300
+    window: timedelta = timedelta(hours=1)
+
+
+@dataclass(frozen=True)
+class GuestLink:
+    id: str
+    workspace: str
+    room: str
+    revoked: bool
+    workspace_live: bool
+    room_live: bool
+    expired: bool
+    access: str
+    invited: tuple[str, ...]
+    can_post: bool
+    approval_mode: str
+    workspace_token: bool
+    require_login: bool
+
+
+@dataclass(frozen=True)
+class Guest:
+    id: str
+    name: str
+    address: str
+    removed: bool
+    saved: bool
+    email: str | None = None
+
+
+@dataclass(frozen=True)
+class LinkOwnerRoom:
+    """The room a link's owner posts in, in its Workspace."""
+    workspace: str
+    name: str
+    workspace_token: bool
+    require_login: bool
+
+
+@dataclass(frozen=True)
+class BudgetCheck:
+    full: FullBudget | None
+    guest_at: datetime
+    link_at: datetime
+
+
+@dataclass(frozen=True)
+class GuestRequest:
+    id: str
+    link: GuestLink
+    guest: Guest
+    message_id: str
+    content: str
+
+
+class GuestLinks(Protocol):
+    def live(self, token: str) -> GuestLink | None: ...
+
+    def owns(self, link: GuestLink, person: str) -> bool: ...
+
+    def guest(self, link: GuestLink, session: str | None) -> Guest | None: ...
+
+    def invited_guest(self, link: GuestLink, person: str) -> Guest: ...
+
+
+class GuestBudgets(Protocol):
+    def available(self, guest: Guest, link: GuestLink, limits: GuestBudgetLimits) -> BudgetCheck: ...
+
+    def charge(self, guest: Guest, link: GuestLink, limits: GuestBudgetLimits, check: BudgetCheck) -> FullBudget | None: ...
+
+
+class GuestRequests(Protocol):
+    def add(self, request: GuestRequest) -> None: ...
+
+
+class GuestPostRefused(Exception):
+    """A refusal Boundary words with today's status and text."""
+
+
+class LinkUnavailable(GuestPostRefused): ...
+class LinkExpired(GuestPostRefused): ...
+class InviteSignInRequired(GuestPostRefused): ...
+
+
+class NotInvited(GuestPostRefused):
+    def __init__(self, person: str):
+        super().__init__(person)
+        self.person = person
+
+
+class LinkReadOnly(GuestPostRefused): ...
+class GuestRemoved(GuestPostRefused): ...
+class GuestSessionEnded(GuestPostRefused): ...
+class EmptyMessage(GuestPostRefused): ...
+class MessageTooLong(GuestPostRefused): ...
+class OtherAgentNamed(GuestPostRefused): ...
+class KeyTooLong(GuestPostRefused): ...
+
+
+class KeyConflict(GuestPostRefused):
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+class BudgetFull(GuestPostRefused):
+    def __init__(self, budget: FullBudget):
+        super().__init__(budget)
+        self.budget = budget
+
+
+class NotDelivered(GuestPostRefused): ...
+
+
+@dataclass(frozen=True)
+class SavedReceipt:
+    """An earlier post under the same delivery key."""
+    message: Message
+
+
+@dataclass(frozen=True)
+class GuestPost:
+    """The new post as staged (for the after-commit hooks) and as read back after the commit."""
+    posted: AppendedMessage
+    current: Message | None
+    guest: Guest | None
+    content: str
+
+
+class _Receipt(Exception):
+    def __init__(self, message: Message):
+        self.message = message
+
+
+@dataclass(frozen=True)
+class _Key:
+    key: str
+    message_id: str
+    fingerprint: str
+
+
+class GuestPosting:
+    def __init__(self, work: UnitOfWork, links: GuestLinks, budgets: GuestBudgets, requests: GuestRequests,
+                 messages: Messages, staging: RoomMessageStaging, rooms: Rooms, agents: Agents,
+                 limits: GuestBudgetLimits = GuestBudgetLimits()):
+        self.work = work
+        self.links = links
+        self.budgets = budgets
+        self.requests = requests
+        self.messages = messages
+        self.staging = staging
+        self.rooms = rooms
+        self.agents = agents
+        self.limits = limits
+
+    def open_link(self, token: str, person: Person) -> GuestLink:
+        """The live link of a token, or why it cannot be used."""
+        if not token or len(token) > MAX_TOKEN_CHARS:
+            raise LinkUnavailable()
+        link = self.links.live(token)
+        if link is None or link.revoked or not link.workspace_live:
+            raise LinkUnavailable()
+        if link.expired:
+            raise LinkExpired()
+        if not link.room_live:
+            raise LinkUnavailable()
+        if link.access == "invited":
+            email = person()
+            if not email:
+                raise InviteSignInRequired()
+            if email not in link.invited and not self.links.owns(link, email):
+                raise NotInvited(email)
+        return link
+
+    async def post_as_guest(self, link: GuestLink, session: str | None, person: Person, content: str,
+                            key: str | None) -> GuestPost | SavedReceipt:
+        if not link.can_post:
+            raise LinkReadOnly()
+        found = self.links.guest(link, session)
+        guest = found if found is not None and not found.removed else None
+        if guest is None and link.access == "invited":
+            guest = self.links.invited_guest(link, person())
+            if guest.removed:
+                raise GuestRemoved()
+        if guest is None:
+            if found is not None:
+                raise GuestRemoved()
+            raise GuestSessionEnded()
+        text = self._text(content)
+        room = self.rooms.room(link.room)
+        agents = room.agents if room else ()
+        text = self._address_by_name(agents, text)
+        self._check_mentions(agents, text)
+
+        message = _message(link.workspace, f"human:{guest.address}", link.room, {
+            "content": text, "message_type": "chat", "sender_type": "human",
+            "sender_name": guest.name, "sender_display_name": f"{guest.name} (guest)",
+            "sender_email": guest.address,
+        }, {"sender_email": guest.address, "guest": {"id": guest.id, "name": guest.name},
+            "guest_link_id": link.id})
+        self.work.open()
+        try:
+            delivery = _delivery_key(message, key)
+            if delivery is not None:
+                message = _keyed(message, delivery)
+                if (saved := self._receipt(delivery)) is not None:
+                    self.work.rollback()
+                    return SavedReceipt(saved)
+            try:
+                check = self.budgets.available(guest, link, self.limits)
+            except BaseException:
+                if (saved := self._later_receipt(delivery)) is not None:
+                    self.work.rollback()
+                    return SavedReceipt(saved)
+                raise
+            if (saved := self._later_receipt(delivery)) is not None:
+                self.work.rollback()
+                return SavedReceipt(saved)
+            if check.full is not None:
+                raise BudgetFull(check.full)
+
+            def charge():
+                self._claim(message.source, delivery)
+                full = self.budgets.charge(guest, link, self.limits, check)
+                if full is not None:
+                    raise BudgetFull(full)
+
+            hold = None
+            if link.approval_mode == "owner" and _addressed(agents, text):
+                hold = str(uuid.uuid4())
+                message.metadata["share_hold"] = hold
+                message.metadata["share_request"] = {"id": hold, "status": "pending"}
+            posted = await self._stage(message, charge, link.workspace_token, link.require_login)
+            self.work.commit()
+        except _Receipt as existing:
+            self.work.rollback()
+            return SavedReceipt(existing.message)
+        except BaseException:
+            self.work.rollback()
+            raise
+        if hold is not None:
+            self.work.open()
+            self.requests.add(GuestRequest(hold, link, guest, posted.message.id, text))
+            self.work.write()
+            self.work.commit()
+        return GuestPost(posted, self.messages.get(posted.message.id), guest, text)
+
+    async def post_as_link_owner(self, room: LinkOwnerRoom, owner_name: str, content: str,
+                                 key: str | None) -> GuestPost | SavedReceipt:
+        text = (content or "").strip()
+        if not text or len(text) > MAX_MESSAGE_CHARS:
+            raise EmptyMessage()
+        current = self.rooms.room(room.name)
+        text = self._address_by_name(current.agents if current else (), text)
+        message = _message(room.workspace, "human:owner", room.name, {
+            "content": text, "message_type": "chat", "sender_type": "human",
+            "sender_name": owner_name, "sender_display_name": owner_name,
+        }, {"share_owner": True})
+        self.work.open()
+        try:
+            delivery = _delivery_key(message, key)
+            if delivery is not None:
+                message = _keyed(message, delivery)
+                if (saved := self._receipt(delivery)) is not None:
+                    self.work.rollback()
+                    return SavedReceipt(saved)
+            posted = await self._stage(message, lambda: self._claim(message.source, delivery), room.workspace_token,
+                                       room.require_login)
+            self.work.commit()
+        except _Receipt as existing:
+            self.work.rollback()
+            return SavedReceipt(existing.message)
+        except BaseException:
+            self.work.rollback()
+            raise
+        return GuestPost(posted, self.messages.get(posted.message.id), None, text)
+
+    def _text(self, content: str) -> str:
+        text = (content or "").strip()
+        if not text:
+            raise EmptyMessage()
+        if len(text) > MAX_MESSAGE_CHARS:
+            raise MessageTooLong()
+        return text
+
+    def _address_by_name(self, room_agents: tuple[str, ...], content: str) -> str:
+        """Turn "@Claude Code …" into "@pr-reviewer …" for this room's agents.
+
+        People address an agent by the name they see; routing matches the
+        agent's handle. Longest names first, so "@Claude Code Pro" never half-matches.
+        """
+        names = {}
+        for name in room_agents:
+            agent = self.agents.agent(name)
+            if agent is not None and agent.display_name and agent.display_name != agent.agent_name:
+                names[agent.display_name] = agent.agent_name
+        for display in sorted(names, key=len, reverse=True):
+            content = re.sub(r"(?<![\w@.])@" + re.escape(display) + r"(?![\w-])", "@" + names[display],
+                             content, flags=re.IGNORECASE)
+        return content
+
+    def _check_mentions(self, room_agents: tuple[str, ...], content: str) -> None:
+        """A guest may address only the agents in this room."""
+        names = set(_MENTION.findall(content))
+        if not names:
+            return
+        if any(self.agents.agent(name) is not None for name in sorted(names - set(room_agents))):
+            raise OtherAgentNamed()
+
+    def _receipt(self, delivery: _Key) -> Message | None:
+        saved = self.messages.get(delivery.message_id)
+        if saved is not None:
+            try:
+                check_delivery_fingerprint(saved.metadata, delivery.fingerprint)
+            except ValueError as exc:
+                raise KeyConflict(str(exc)) from exc
+        return saved
+
+    def _later_receipt(self, delivery: _Key | None) -> Message | None:
+        # A concurrent retry may have finished while this post waited on the budgets.
+        return self._receipt(delivery) if delivery is not None else None
+
+    def _claim(self, source: str, delivery: _Key | None) -> None:
+        if delivery is None:
+            return
+        self.messages.claim_key(source, delivery.key)
+        if (saved := self._receipt(delivery)) is not None:
+            raise _Receipt(saved)
+
+    async def _stage(self, message: RoomPostMessage, parent: Callable[[], None], workspace_token: bool,
+                     require_login: bool) -> AppendedMessage:
+        # Rule 8: today's event guard, which can refuse here only a Workspace with no token that
+        # requires login (an old row).
+        if not workspace_token and require_login:
+            raise NotDelivered()
+        try:
+            return await self.staging.stage_message(message, stage_parent=parent)
+        except PrivateRoomPostRefused as exc:
+            raise NotDelivered() from exc
+
+
+def _message(workspace: str, source: str, room: str, payload: dict, metadata: dict) -> RoomPostMessage:
+    return RoomPostMessage(str(uuid.uuid4()), workspace, "workspace.message.posted", source,
+                           RoomAddress(f"channel/{room}"), int(time.time() * 1000), payload, metadata, "channel")
+
+
+def _delivery_key(message: RoomPostMessage, raw: str | None) -> _Key | None:
+    key = (raw or "").strip()
+    if not key:
+        return None
+    if len(key) > MAX_KEY_CHARS:
+        raise KeyTooLong()
+    # The guest page reconciles the receipt and any earlier poll using this key.
+    message.metadata["client_key"] = key
+    return _Key(key, delivery_id(message.network_id, message.source, key), delivery_fingerprint(message))
+
+
+def _keyed(message: RoomPostMessage, delivery: _Key) -> RoomPostMessage:
+    message.metadata["_delivery_hash"] = delivery.fingerprint
+    return RoomPostMessage(delivery.message_id, message.network_id, message.type, message.source, message.target,
+                           message.timestamp, message.payload, message.metadata, message.visibility)
+
+
+def _addressed(room_agents: tuple[str, ...], content: str) -> list[str]:
+    """The room's agents a message addresses (@handle anywhere)."""
+    names = set(_MENTION.findall(content or ""))
+    return [name for name in room_agents if name in names]

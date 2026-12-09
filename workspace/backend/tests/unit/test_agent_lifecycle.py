@@ -232,8 +232,11 @@ def test_shared_credential_uses_the_members_established_connection_before_the_cl
     assert ("claim", connection.id) in trace and ("claim", "ignored") not in trace
 
 
+@pytest.mark.parametrize(("reconnect_capabilities", "kept"), [(["c"], ["c"]), (None, [])],
+                         ids=["capabilities", "no-capabilities"])
 @pytest.mark.parametrize("then_leave", [False, True], ids=["connect", "then-leave"])
-def test_connect_and_reconnect_save_receipts_and_keep_the_established_role(ports, then_leave):
+def test_connect_and_reconnect_save_receipts_and_keep_the_established_role(ports, then_leave,
+                                                                           reconnect_capabilities, kept):
     operation, store, trace = ports
     first = operation.connect_agent(
         change(AgentLifecycleKind.JOIN, role=["invalid"], capabilities=["a", "a", "b", 4], working_dir="a"),
@@ -246,11 +249,11 @@ def test_connect_and_reconnect_save_receipts_and_keep_the_established_role(ports
     assert first.metadata == {"role": "member", "network_id": "workspace", "session_id": saved.session_id}
     saved.presence_state, saved.busy_channels, saved.queue_depth = "working", ["prior"], 1
     second = operation.connect_agent(
-        change(AgentLifecycleKind.JOIN, role="master", capabilities=["c"], agent_type="codex"),
+        change(AgentLifecycleKind.JOIN, role="master", capabilities=reconnect_capabilities, agent_type="codex"),
         None, rollback_revoked=False,
     )
     assert second.metadata["session_id"] != first.metadata["session_id"]
-    assert (saved.role, saved.agent_type, saved.working_dir, saved.capabilities) == ("member", "codex", "a", ["c"])
+    assert (saved.role, saved.agent_type, saved.working_dir, saved.capabilities) == ("member", "codex", "a", kept)
     assert (saved.presence_state, saved.busy_channels, saved.queue_depth) == (None, [], 0)
     assert store.activity == saved.last_heartbeat
     assert store.events == [first, second]

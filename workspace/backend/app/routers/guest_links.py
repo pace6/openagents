@@ -53,11 +53,15 @@ from app.access import resolve_current_user, verify_workspace_access
 from app.boundary.routines import shared_routine_summaries
 from app.database import get_db
 from app.response import ResponseCode, json_response, success_response
+from app.boundary import guest_posting
+from app.business.guest_posting import (
+    MAX_MESSAGE_CHARS, BudgetFull, EmptyMessage, GuestPostRefused, GuestRemoved, GuestSessionEnded,
+    InviteSignInRequired, KeyConflict, KeyTooLong, LinkExpired, LinkReadOnly, LinkUnavailable, MessageTooLong,
+    NotDelivered, NotInvited, OtherAgentNamed, SavedReceipt,
+)
 from app.services.message_staging import try_stage_message_blocking
 from app.routers.network import _resolve_workspace
 from app.services import guest_links as svc
-from app.services.event_store import EventStore, ReceiptId, Service
-from app.services.message_delivery import describe_delivery, find_delivery
 from openagents.core.onm_events import Event
 
 logger = logging.getLogger(__name__)
@@ -335,34 +339,40 @@ def guest_messages(token: str, after: Optional[str] = Query(None), before: Optio
         return _fail(e)
 
 
-class _GuestReceipt(Exception):
-    def __init__(self, row):
-        self.row = row
+_GUEST_REFUSALS = {
+    LinkUnavailable: (404, "This link doesn't exist or was turned off"),
+    LinkExpired: (410, "This link has expired"),
+    InviteSignInRequired: (401, "This jam is invite-only. Sign in with the email it was shared with."),
+    NotInvited: (403, "You don't have access to this jam. Ask the person who shared it to invite you."),
+    LinkReadOnly: (403, "This link is read-only"),
+    GuestRemoved: (403, "The owner removed you from this conversation. You can still read it."),
+    GuestSessionEnded: (401, "Your guest session ended. Enter your name again to post."),
+    EmptyMessage: (400, "Message is empty"),
+    MessageTooLong: (400, f"Messages are limited to {MAX_MESSAGE_CHARS} characters"),
+    OtherAgentNamed: (403, "Guests can only ask the agents in this thread"),
+    KeyTooLong: (400, "idempotency_key is too long"),
+    NotDelivered: (502, "Your message couldn't be delivered. Try again."),
+}
+_FULL_BUDGETS = {
+    "guest": "You're posting too fast. Try again in a while.",
+    "link": "This thread is busy. Try again in a while.",
+}
 
 
-def _guest_delivery_identity(event, raw_key):
-    key = (raw_key or "").strip()
-    if not key:
-        return None
-    if len(key) > 128:
-        raise svc.LinkError(400, "idempotency_key is too long")
-    # The guest UI reconciles the receipt and any earlier poll using this key.
-    event.metadata["client_key"] = key
-    delivery = describe_delivery(event.network, event, key)
-    event.id = delivery.message_id
-    event.metadata["_delivery_hash"] = delivery.fingerprint
-    return delivery
-
-
-def _check_guest_receipt(db, event, delivery, *, claim=False):
-    if delivery is None:
-        return
-    try:
-        row = find_delivery(db, event.network, delivery, claim=claim)
-    except ValueError as exc:
-        raise svc.LinkError(409, str(exc)) from exc
-    if row is not None:
-        raise _GuestReceipt(row)
+def _refused(refusal: GuestPostRefused, *, owner=False):
+    if isinstance(refusal, KeyConflict):
+        return _fail(svc.LinkError(409, refusal.reason))
+    if isinstance(refusal, BudgetFull):
+        return _fail(svc.LinkError(429, _FULL_BUDGETS[refusal.budget]))
+    if owner and isinstance(refusal, EmptyMessage):
+        return _fail(svc.LinkError(400, "Message is empty or too long"))
+    status, message = _GUEST_REFUSALS[type(refusal)]
+    data = None
+    if isinstance(refusal, InviteSignInRequired):
+        data = {"access": "invited"}
+    elif isinstance(refusal, NotInvited):
+        data = {"access": "invited", "email": refusal.person}
+    return _fail(svc.LinkError(status, message, data=data))
 
 
 @router.post("/guest-links/public/{token}/messages")
@@ -370,81 +380,21 @@ def guest_post(token: str, body: GuestMessage, background_tasks: BackgroundTasks
                db: Session = Depends(get_db, scope="function"), x_guest_session: Optional[str] = Header(None),
                authorization: Optional[str] = Header(None)):
     try:
-        link, workspace, channel, guest, content = svc.prepare_guest_post(db, token, x_guest_session, body.content,
-                                                                          authorization)
-    except svc.LinkError as e:
-        return _fail(e)
-
-    address = svc.guest_address(guest.id)
-    event = Event(
-        type="workspace.message.posted",
-        source=f"human:{address}",
-        target=f"channel/{channel.name}",
-        payload={"content": content, "message_type": "chat", "sender_type": "human",
-                 "sender_name": guest.display_name, "sender_display_name": f"{guest.display_name} (guest)",
-                 "sender_email": address},
-        metadata={"sender_email": address, "guest": {"id": guest.id, "name": guest.display_name},
-                  "guest_link_id": link.id},
-        visibility="channel",
-        network=str(workspace.id),
-    )
-    try:
-        delivery = _guest_delivery_identity(event, body.idempotency_key)
-        _check_guest_receipt(db, event, delivery)
-        try:
-            checked_at = svc.prepare_post_charge(db, link, guest)
-        finally:
-            # A concurrent retry may have finished while we waited on the quota.
-            _check_guest_receipt(db, event, delivery)
-    except _GuestReceipt as existing:
-        db.rollback()
-        return _ok(svc.serialize_event(existing.row))
-    except svc.LinkError as e:
-        db.rollback()
-        return _fail(e)
-
-    def stage_charge():
-        _check_guest_receipt(db, event, delivery, claim=True)
-        svc.charge_post(db, link, guest, checked_at)
-
-    # The owner approves each request: the message is posted (and seen) now,
-    # but held from the agent until they decide.
-    hold_id = None
-    if svc.needs_approval(link, channel, content):
-        import uuid as _uuid
-        hold_id = str(_uuid.uuid4())
-        event.metadata["share_hold"] = hold_id
-        event.metadata["share_request"] = {"id": hold_id, "status": "pending"}
-
-    notices = []
-    try:
-        posted = try_stage_message_blocking(
-            event, workspace, db, token=workspace.password_hash, notices=notices, stage_parent=stage_charge,
-        )
-    except _GuestReceipt as existing:
-        db.rollback()
-        return _ok(svc.serialize_event(existing.row))
-    except svc.LinkError as e:
-        db.rollback()
-        return _fail(e)
-    if posted is None:
-        db.rollback()
-        return _fail(svc.LinkError(502, "Your message couldn't be delivered. Try again."))
-    db.commit()
-    if hold_id:
-        from app.models import ThreadGuestRequest
-        db.add(ThreadGuestRequest(id=hold_id, link_id=link.id, guest_id=guest.id, event_id=posted.id))
-        svc.notify_owner_of_request(db, workspace, channel, guest.display_name, content)
-        db.commit()
+        result = guest_posting.post_as_guest(db, token, x_guest_session, authorization, body.content,
+                                             body.idempotency_key)
+    except GuestPostRefused as refusal:
+        return _refused(refusal)
+    if isinstance(result, SavedReceipt):
+        return _ok(svc.serialize_event(result.message))
+    posted, guest = result.posted.message, result.guest
     from app.routers.sharing import _after_message_hooks
-    _after_message_hooks(background_tasks, str(workspace.id), posted, notices)
+    _after_message_hooks(background_tasks, posted.network_id, posted, list(result.posted.notices))
 
-    record = EventStore(db, workspace.id, Service()).get_events(ReceiptId(posted.id)).get(posted.id)
-    if record is not None:
-        return _ok(svc.serialize_event(record))
+    if result.current is not None:
+        return _ok(svc.serialize_event(result.current))
     return _ok({"id": posted.id, "type": posted.type, "source": posted.source, "target": posted.target,
-                "payload": {"content": content, "sender_name": guest.display_name, "message_type": "chat"},
-                "metadata": {"guest": {"id": guest.id, "name": guest.display_name}},
+                "payload": {"content": result.content, "sender_name": guest.name, "message_type": "chat"},
+                "metadata": {"guest": {"id": guest.id, "name": guest.name}},
                 "timestamp": posted.timestamp})
 
 
@@ -494,39 +444,18 @@ def owner_room_post(network: str, body: GuestMessage, background_tasks: Backgrou
         workspace, channel = svc.owner_room(db, network, x_workspace_token, authorization)
     except svc.LinkError as e:
         return _fail(e)
-    content = (body.content or "").strip()
-    if not content or len(content) > svc.MAX_GUEST_MESSAGE_CHARS:
-        return _fail(svc.LinkError(400, "Message is empty or too long"))
-    name = svc.owner_name_for(db, workspace, channel)
-    content = svc.address_agents_by_name(db, workspace, channel, content)
-    event = Event(
-        type="workspace.message.posted", source="human:owner", target=f"channel/{channel.name}",
-        payload={"content": content, "message_type": "chat", "sender_type": "human",
-                 "sender_name": name, "sender_display_name": name},
-        metadata={"share_owner": True}, visibility="channel", network=str(workspace.id),
-    )
-    notices = []
     try:
-        delivery = _guest_delivery_identity(event, body.idempotency_key)
-        _check_guest_receipt(db, event, delivery)
-        posted = try_stage_message_blocking(
-            event, workspace, db, token=workspace.password_hash, notices=notices,
-            stage_parent=lambda: _check_guest_receipt(db, event, delivery, claim=True),
-        )
-    except _GuestReceipt as existing:
-        db.rollback()
-        return _ok(svc.serialize_event(existing.row))
-    except svc.LinkError as e:
-        db.rollback()
-        return _fail(e)
-    if posted is None:
-        db.rollback()
-        return _fail(svc.LinkError(502, "Your message couldn't be delivered. Try again."))
-    db.commit()
+        result = guest_posting.post_as_link_owner(db, workspace, channel.name,
+                                                  svc.owner_name_for(db, workspace, channel), body.content,
+                                                  body.idempotency_key)
+    except GuestPostRefused as refusal:
+        return _refused(refusal, owner=True)
+    if isinstance(result, SavedReceipt):
+        return _ok(svc.serialize_event(result.message))
+    posted = result.posted.message
     from app.routers.sharing import _after_message_hooks
-    _after_message_hooks(background_tasks, str(workspace.id), posted, notices)
-    record = EventStore(db, workspace.id, Service()).get_events(ReceiptId(posted.id)).get(posted.id)
-    return _ok(svc.serialize_event(record) if record is not None else {"id": posted.id})
+    _after_message_hooks(background_tasks, str(workspace.id), posted, list(result.posted.notices))
+    return _ok(svc.serialize_event(result.current) if result.current is not None else {"id": posted.id})
 
 
 @router.post("/guest-links/import")

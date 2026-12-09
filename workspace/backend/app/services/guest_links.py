@@ -31,10 +31,10 @@ import re
 import secrets
 import time
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import List, Optional, Tuple
 
-from sqlalchemy import inspect, or_, select, update
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -71,14 +71,7 @@ AGENT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
 MAX_EXCERPTS = 40
 MAX_EXCERPT_CHARS = 8000
 MAX_TOTAL_EXCERPT_CHARS = 60000
-MAX_GUEST_MESSAGE_CHARS = 8000
 MAX_GUESTS_PER_LINK = 200
-
-# Posting budgets. A guest link may be forwarded beyond the people it was
-# meant for; these keep a leaked link from flooding the owner's agent.
-GUEST_POSTS_PER_HOUR = 60
-LINK_POSTS_PER_HOUR = 300
-WINDOW = timedelta(hours=1)
 
 
 class LinkError(Exception):
@@ -612,120 +605,6 @@ def serialize_event(r: EventRecord | Message) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Posting
-# ---------------------------------------------------------------------------
-
-def _take_budget(db: Session, model, row_id: str, per_hour: int, now: datetime) -> bool:
-    """Count one post against a rolling hourly window; False when it's spent."""
-    window_start = now - WINDOW
-    reset = db.execute(update(model).where(
-        model.id == row_id,
-        (model.post_window_started_at.is_(None)) | (model.post_window_started_at < window_start),
-    ).values(post_window_started_at=now, post_window_count=1))
-    if reset.rowcount:
-        return True
-    took = db.execute(update(model).where(
-        model.id == row_id, model.post_window_count < per_hour,
-    ).values(post_window_count=model.post_window_count + 1))
-    return bool(took.rowcount)
-
-
-def _budget_available(db: Session, model, row_id: str, per_hour: int, now: datetime) -> bool:
-    available = or_(model.post_window_started_at.is_(None), model.post_window_started_at < now - WINDOW,
-                    model.post_window_count < per_hour)
-    return bool(db.scalar(select(available).where(model.id == row_id).with_for_update(key_share=True)))
-
-
-_MENTION = re.compile(r"(?<![\w@.])@([\w-]+)")
-
-
-def address_agents_by_name(db: Session, workspace: Workspace, channel: Channel, content: str) -> str:
-    """Turn "@Claude Code …" into "@pr-reviewer …" for this thread's agents.
-
-    People address an agent by the name they see; routing matches the agent's
-    handle. Longest names first, so "@Claude Code Pro" never half-matches.
-    """
-    names = {}
-    for m in db.execute(select(WorkspaceMember).where(
-        WorkspaceMember.workspace_id == workspace.id,
-        WorkspaceMember.agent_name.in_([p.agent_name for p in (channel.participants or [])]),
-    )).scalars():
-        if m.display_name and m.display_name != m.agent_name:
-            names[m.display_name] = m.agent_name
-    for display in sorted(names, key=len, reverse=True):
-        content = re.sub(r"(?<![\w@.])@" + re.escape(display) + r"(?![\w-])", "@" + names[display],
-                         content, flags=re.IGNORECASE)
-    return content
-
-
-def check_mentions(db: Session, workspace: Workspace, channel: Channel, content: str) -> None:
-    """A guest may address only the agents in this thread."""
-    names = set(_MENTION.findall(content))
-    if not names:
-        return
-    allowed = {m.agent_name for m in (channel.participants or [])}
-    others = db.execute(select(WorkspaceMember.agent_name).where(
-        WorkspaceMember.workspace_id == workspace.id,
-        WorkspaceMember.agent_name.in_(names - allowed),
-    )).scalars().all()
-    if others:
-        raise LinkError(403, "Guests can only ask the agents in this thread")
-
-
-def prepare_guest_post(db: Session, token: str, session: Optional[str], content: str,
-                       authorization: Optional[str] = None):
-    """Authorize a guest post; returns (link, workspace, channel, guest, content)."""
-    link, workspace, channel = live_link(db, token, authorization)
-    if not link.can_post:
-        raise LinkError(403, "This link is read-only")
-    guest = guest_for_session(db, link, session)
-    if guest is None and (link.access or "link") == "invited":
-        email = viewer_email(db, authorization)
-        guest = guest_for_user(db, link, email) or _new_invited_guest(link, email)
-        if guest.revoked_at is not None:
-            raise LinkError(403, "The owner removed you from this conversation. You can still read it.")
-    if guest is None:
-        removed = db.execute(select(ThreadGuest).where(
-            ThreadGuest.session_hash == _sha(session or ""))).scalar_one_or_none() if session else None
-        if removed is not None and removed.link_id == link.id and removed.revoked_at is not None:
-            raise LinkError(403, "The owner removed you from this conversation. You can still read it.")
-        raise LinkError(401, "Your guest session ended. Enter your name again to post.")
-    text = (content or "").strip()
-    if not text:
-        raise LinkError(400, "Message is empty")
-    if len(text) > MAX_GUEST_MESSAGE_CHARS:
-        raise LinkError(400, f"Messages are limited to {MAX_GUEST_MESSAGE_CHARS} characters")
-    text = address_agents_by_name(db, workspace, channel, text)
-    check_mentions(db, workspace, channel, text)
-    return link, workspace, channel, guest, text
-
-
-def prepare_post_charge(db: Session, link: ThreadGuestLink, guest: ThreadGuest) -> tuple[datetime, datetime]:
-    """Check both locked quotas before routing, without recording a charge yet."""
-    guest_time = _now()
-    if not inspect(guest).transient and not _budget_available(db, ThreadGuest, guest.id, GUEST_POSTS_PER_HOUR, guest_time):
-        raise LinkError(429, "You're posting too fast. Try again in a while.")
-    link_time = _now()
-    if not _budget_available(db, ThreadGuestLink, link.id, LINK_POSTS_PER_HOUR, link_time):
-        raise LinkError(429, "This thread is busy. Try again in a while.")
-    return guest_time, link_time
-
-
-def charge_post(db: Session, link: ThreadGuestLink, guest: ThreadGuest, checked_at: tuple[datetime, datetime]) -> None:
-    guest_time, link_time = checked_at
-    if inspect(guest).transient:
-        db.add(guest)
-        db.flush()
-    if not _take_budget(db, ThreadGuest, guest.id, GUEST_POSTS_PER_HOUR, guest_time):
-        db.rollback()
-        raise LinkError(429, "You're posting too fast. Try again in a while.")
-    if not _take_budget(db, ThreadGuestLink, link.id, LINK_POSTS_PER_HOUR, link_time):
-        db.rollback()
-        raise LinkError(429, "This thread is busy. Try again in a while.")
-    guest.last_seen_at = link_time
-
-
-# ---------------------------------------------------------------------------
 # Owner management
 # ---------------------------------------------------------------------------
 
@@ -1114,16 +993,6 @@ def accept_relocation(db: Session, source: Workspace, token: Optional[str], agen
 # Owner approval of guests' requests
 # ---------------------------------------------------------------------------
 
-def addressed_agents(channel: Channel, content: str) -> List[str]:
-    """The thread's agents a message addresses (@handle anywhere)."""
-    names = set(_MENTION.findall(content or ""))
-    return [p.agent_name for p in (channel.participants or []) if p.agent_name in names]
-
-
-def needs_approval(link: ThreadGuestLink, channel: Channel, content: str) -> bool:
-    return (link.approval_mode or "none") == "owner" and bool(addressed_agents(channel, content))
-
-
 def _notice(db: Session, workspace: Workspace, channel: Channel, content: str, metadata: dict) -> None:
     """A small system line in the thread (an approval decision)."""
     import asyncio
@@ -1256,24 +1125,6 @@ def fork_for_guest(db: Session, token: str, user, target_id: Optional[str], auth
     logger.info("share: guest copied a shared thread into workspace %s", target.id)
     return {"workspace": {"id": str(target.id), "slug": target.slug, "name": target.name},
             "channel": {"name": name, "title": copy_channel.title}}
-
-
-def notify_owner_of_request(db: Session, workspace: Workspace, channel: Channel, guest_name: str, content: str) -> None:
-    """Tell the person who kept the workspace that a guest request waits (inbox + push).
-
-    An anonymous owner has no inbox; they see the request in their jam.
-    """
-    owner = (workspace.creator_email or "").strip().lower()
-    if not owner:
-        return
-    try:
-        from app.services.notify import notify
-        notify(db, str(workspace.id), source="system:share",
-               title=f"{guest_name} is waiting for your approval",
-               message=(content or "")[:200], priority="high", channel_name=channel.name,
-               reason="share_request", recipient_email=owner, kind="share_request")
-    except Exception:
-        logger.warning("share: could not notify the owner of a guest request", exc_info=True)
 
 
 # ---------------------------------------------------------------------------

@@ -524,7 +524,19 @@ def bind_read_ports():
         partial(open_routing_choice_scope, open_room_post_scope), schedule_parent_post,
     )
     bind_message_staging(posts, direct, open_read_scope, schedule_parent_post)
-    issue_access = PostgresIssueDiscussionFacts(file_access, knowledge)
+    from app.boundary.guest_posting import bind_guest_posting
+    from app.business.guest_posting import GuestPosting
+    from app.infrastructure.postgres.guest_links import (
+        PostgresGuestBudgets, PostgresGuestLinks, PostgresGuestRequests,
+    )
+
+    bind_guest_posting(
+        GuestPosting(work, PostgresGuestLinks(), PostgresGuestBudgets(), PostgresGuestRequests(), messages, posts,
+                     rooms, agents),
+        open_read_scope,
+        partial(open_room_post_scope, parent_owns_commit=True, schedule=schedule_parent_post),
+    )
+    issue_access =PostgresIssueDiscussionFacts(file_access, knowledge)
     discussion = IssueDiscussions(PostgresIssueDiscussionWork(schedule_effects), issues,
                                   PostgresIssueDiscussion(knowledge), issue_access,
                                   issue_attachments, issue_signals, issue_approvals,

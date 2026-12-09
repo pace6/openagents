@@ -130,17 +130,18 @@ def test_guest_owned_agent_requires_live_connection_and_both_capabilities_for_ot
     assert facts.calls == []
 
 
-def test_guest_requester_needs_live_link_with_turns_and_a_listed_agent():
+@pytest.mark.parametrize(("approval_mode", "listed"), [("require", "yes"), ("off", "no")])
+def test_guest_requester_needs_live_link_with_turns_and_a_listed_agent(approval_mode, listed):
     facts = RoomFacts()
     reads = RoomRequestAccess(facts, facts, facts)
     requester = "guest-caller@guest.invalid"
     room, agent = Room(agents=()), Agent()
     assert reads.room_request_access("workspace", room, agent, requester) == "no"
-    facts.link = GuestLinkFacts("workspace", room.name, False, True, None, "require")
+    facts.link = GuestLinkFacts("workspace", room.name, False, True, None, approval_mode)
     facts.guest_turns = True
     assert reads.room_request_access("workspace", room, agent, requester) == "no"
     room = Room()
-    assert reads.room_request_access("workspace", room, agent, requester) == "yes"
+    assert reads.room_request_access("workspace", room, agent, requester) == listed
     facts.guest_turns = False
     assert reads.room_request_access("workspace", room, agent, requester) == "no"
     facts.guest_turns = True

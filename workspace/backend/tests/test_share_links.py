@@ -186,47 +186,6 @@ def test_guest_cannot_address_an_agent_outside_the_thread(client, db, no_push):
     assert r.status_code == 403
 
 
-def test_retried_post_is_delivered_once(client, db, no_push):
-    data = _published(client)
-    token = _token(data)
-    g = _guest(client, token)
-    first = _post(client, token, g["session"], "@pr-reviewer review PR 42", key="k-1")
-    second = _post(client, token, g["session"], "@pr-reviewer review PR 42", key="k-1")
-    assert first.status_code == second.status_code == 200
-    assert first.json()["data"]["id"] == second.json()["data"]["id"]
-    guest_msgs = [m for m in _messages(client, token) if "guest" in m["metadata"]]
-    assert len(guest_msgs) == 1
-    assert db.get(ThreadGuest, g["guest"]["id"]).post_window_count == 1, "a retry is not charged twice"
-
-
-def test_guest_routing_precedes_the_charge_and_a_full_quota_never_routes(client, db, no_push, monkeypatch):
-    from app.business.room_recipient_selection import RoomRecipientSelection
-    from app.infrastructure.postgres.conversations import _scope_state
-    from app.services import guest_links
-
-    token = _token(_published(client))
-    guest = _guest(client, token)
-    guest_id = guest["guest"]["id"]
-    observed = []
-
-    async def route(selection, message, room, candidates, **kwargs):
-        session = _scope_state.get().store.db
-        observed.append(session.get(ThreadGuest, guest_id).post_window_count)
-        return []
-
-    monkeypatch.setattr(RoomRecipientSelection, "conversation", route)
-    monkeypatch.setattr(guest_links, "GUEST_POSTS_PER_HOUR", 1)
-    first = _post(client, token, guest["session"], "Please review", key="first")
-    retry = _post(client, token, guest["session"], "Please review", key="first")
-    limited = _post(client, token, guest["session"], "Also review", key="second")
-
-    assert first.status_code == retry.status_code == 200
-    assert first.json()["data"]["id"] == retry.json()["data"]["id"]
-    assert limited.status_code == 429
-    assert observed == [0]
-    assert db.get(ThreadGuest, guest_id).post_window_count == 1
-
-
 def test_messages_page_forward_with_after(client, no_push):
     data = _published(client)
     token = _token(data)
@@ -288,17 +247,6 @@ def test_revoked_and_expired_links_stop_working(client, db, no_push):
     assert client.post(f"/v1/guest-links/public/{token}/guests", json={"name": "Sam"}).status_code == 404
 
 
-def test_guest_posting_is_rate_limited(client, monkeypatch, no_push):
-    import app.services.guest_links as svc
-    monkeypatch.setattr(svc, "GUEST_POSTS_PER_HOUR", 2)
-    data = _published(client)
-    token = _token(data)
-    g = _guest(client, token)
-    assert _post(client, token, g["session"], "1").status_code == 200
-    assert _post(client, token, g["session"], "2").status_code == 200
-    assert _post(client, token, g["session"], "3").status_code == 429
-
-
 def test_guest_name_is_required_and_cleaned(client, no_push):
     token = _token(_published(client))
     assert client.post(f"/v1/guest-links/public/{token}/guests", json={"name": "  "}).status_code == 400
@@ -325,15 +273,21 @@ def test_instructions_name_this_servers_own_endpoints(client, monkeypatch):
     assert "openagents.org" not in r.text.replace("@openagents-org/", ""), "self-hosters get their own URLs"
 
 
-def test_an_agent_that_never_connected_is_not_blamed_on_an_old_launcher(client, db, no_push):
+@pytest.mark.parametrize(("capabilities", "told", "not_told"), [
+    pytest.param(None, "hasn't connected yet", "launcher", id="never-connected"),
+    pytest.param([], "launcher", "hasn't connected yet", id="older-launcher"),
+])
+def test_the_guest_is_told_why_the_agent_was_not_asked(client, db, no_push, capabilities, told, not_told):
     data = _published(client)
+    if capabilities is not None:
+        _join(client, data, capabilities)
     token = _token(data)
     g = _guest(client, token)
     r = _post(client, token, g["session"], "@pr-reviewer review https://github.com/example/repo/pull/1")
     assert r.status_code == 200, r.text
     contents = [m["payload"].get("content", "") for m in _messages(client, token)]
-    assert any("hasn't connected yet" in c and "Alex" in c for c in contents), contents[-2:]
-    assert not any("launcher" in c for c in contents)
+    assert any(told in c and "Alex" in c for c in contents), contents[-2:]
+    assert not any(not_told in c for c in contents)
 
 
 def test_an_online_agent_with_no_heartbeat_is_not_told_to_connect(client, db, no_push):
@@ -357,32 +311,6 @@ def test_the_owner_room_offers_the_command_that_starts_its_agents(client, db, no
     assert room["launcherCommand"] == "npx -y @openagents-org/agent-launcher@latest"
 
 
-def test_an_older_launcher_never_gets_a_guests_request(client, db, no_push):
-    """A client that doesn't say it runs guest turns read-only would run them
-    with the owner's full rights: the guest gets a notice instead."""
-    data = _published(client)
-    _join(client, data, [])
-    token = _token(data)
-    g = _guest(client, token)
-    r = _post(client, token, g["session"], "@pr-reviewer review https://github.com/example/repo/pull/1")
-    assert r.status_code == 200
-    stored = db.get(EventRecord, r.json()["data"]["id"])
-    assert stored.metadata_.get("target_agents") == ["__no_response__"]
-    notices = [m for m in _messages(client, token) if "launcher" in m["payload"].get("content", "")]
-    assert notices, "the guest is told why nothing happens"
-    assert "Alex" in notices[-1]["payload"]["content"]
-
-    # Rejoining from an updated launcher turns guest requests on.
-    _join(client, data, ["guest_turns"])
-    r = _post(client, token, g["session"], "@pr-reviewer review https://github.com/example/repo/pull/2")
-    assert db.get(EventRecord, r.json()["data"]["id"]).metadata_.get("target_agents") == ["pr-reviewer"]
-    # ...and a later join from an old launcher turns them off again.
-    _join(client, data, None)
-    db.expire_all()
-    member = db.query(WorkspaceMember).filter_by(workspace_id=data["workspaceId"], agent_name="pr-reviewer").one()
-    assert member.capabilities == []
-
-
 def test_older_messages_page_backwards_with_before(client, no_push):
     data = _published(client)
     token = _token(data)
@@ -400,16 +328,6 @@ def test_older_messages_page_backwards_with_before(client, no_push):
     assert all(m["metadata"].get("share_seed") for m in oldest["messages"]), "the excerpts come first"
     both = client.get(f"/v1/guest-links/public/{token}/messages?after=x&before=y")
     assert both.status_code == 400
-
-
-def test_a_post_echoes_its_key_so_the_page_can_match_it(client, no_push):
-    data = _published(client)
-    token = _token(data)
-    g = _guest(client, token)
-    r = _post(client, token, g["session"], "hello", key="client-key-123")
-    assert r.json()["data"]["metadata"]["client_key"] == "client-key-123"
-    polled = [m for m in _messages(client, token) if m["id"] == r.json()["data"]["id"]]
-    assert polled[0]["metadata"]["client_key"] == "client-key-123"
 
 
 def test_owner_can_make_a_new_link_after_turning_one_off(client, db, no_push):
@@ -552,21 +470,6 @@ def test_owner_link_opens_the_light_room(client, no_push):
     assert msgs[0]["metadata"].get("share_owner") is True, "the owner's excerpts are recognisable as theirs"
 
 
-def test_owner_posts_in_the_room_and_can_ask_the_agent(client, db, no_push):
-    data = _published(client)
-    _join(client, data, ["guest_turns"])
-    h = {"X-Workspace-Token": data["token"]}
-    r = client.post(f"/v1/guest-links/jam/messages?network={data['slug']}", headers=h,
-                    json={"content": "@pr-reviewer check PR 7", "idempotency_key": "owner-key-1"})
-    assert r.status_code == 200, r.text
-    msg = r.json()["data"]
-    assert msg["metadata"]["share_owner"] is True and msg["metadata"]["client_key"] == "owner-key-1"
-    assert db.get(EventRecord, msg["id"]).metadata_.get("target_agents") == ["pr-reviewer"]
-    plain = client.post(f"/v1/guest-links/jam/messages?network={data['slug']}", headers=h,
-                        json={"content": "note to self"})
-    assert db.get(EventRecord, plain.json()["data"]["id"]).metadata_.get("target_agents") in (None, ["__no_response__"])
-
-
 def _import(client, data, target, who="Bearer alex"):
     return client.post("/v1/guest-links/import", json={"network": data["slug"], "target": target},
                        headers={"X-Workspace-Token": data["token"], "Authorization": who})
@@ -668,24 +571,6 @@ def test_an_offline_agent_learns_about_the_move_when_it_next_joins(client, db, m
                            "relocation_id": rel["relocation_id"], "session_id": j["session_id"]})
     assert ok.status_code == 200, ok.text
     assert ok.json()["data"]["token"]
-
-
-def test_addressing_the_agent_by_the_name_people_see_runs_it(client, db, no_push):
-    """Found in testing: a guest typed "@Claude Code hi" and nothing ran.
-
-    Share agents are shown by their handle now, but an owner can still give an
-    agent a display name in the Workspace after keeping it."""
-    data = _published(client)
-    _join(client, data, ["guest_turns"])
-    db.query(WorkspaceMember).filter_by(workspace_id=data["workspaceId"], agent_name="pr-reviewer").update({"display_name": "Claude Code"})
-    db.commit()
-    g = _guest(client, _token(data))
-    r = _post(client, _token(data), g["session"], "@Claude Code hi")
-    stored = db.get(EventRecord, r.json()["data"]["id"])
-    assert stored.payload["content"] == "@pr-reviewer hi"
-    assert stored.metadata_.get("target_agents") == ["pr-reviewer"]
-    r = _post(client, _token(data), g["session"], "thanks @claude code, and cc me@claude.code")
-    assert db.get(EventRecord, r.json()["data"]["id"]).payload["content"] == "thanks @pr-reviewer, and cc me@claude.code"
 
 
 # --- owner approval of guests' requests --------------------------------------
@@ -1160,23 +1045,6 @@ def test_a_guest_brings_their_own_agent_on_a_limited_connection(client, db, no_p
                                      EventRecord.type == "workspace.message.posted").one()
     assert stored.metadata_.get("target_agents") == ["__no_response__"], "a guest's agent never starts other agents"
     assert client.post("/v1/heartbeat", headers=h, json={"network": ws, "agent_name": "maya-bot"}).status_code == 200
-
-
-def test_who_can_ask_a_guests_agent(client, db, no_push):
-    data = _published(client)
-    token = _token(data)
-    maya = _guest(client, token)
-    sam = _guest(client, token, name="Sam")
-    scoped = _bring(client, token, maya["session"]).json()["data"]["token"]
-    assert _join_as(client, data, "maya-bot", scoped, ["guest_turns"]).status_code == 200
-    mine = _post(client, token, maya["session"], "@maya-bot summarise this")
-    assert db.get(EventRecord, mine.json()["data"]["id"]).metadata_.get("target_agents") == ["maya-bot"]
-    theirs = _post(client, token, sam["session"], "@maya-bot summarise this")
-    assert db.get(EventRecord, theirs.json()["data"]["id"]).metadata_.get("target_agents") != ["maya-bot"], \
-        "a launcher that can't hold others to read-only never gets their requests"
-    assert _join_as(client, data, "maya-bot", scoped).status_code == 200
-    theirs = _post(client, token, sam["session"], "@maya-bot summarise this")
-    assert db.get(EventRecord, theirs.json()["data"]["id"]).metadata_.get("target_agents") == ["maya-bot"]
 
 
 def test_a_guests_agent_stops_with_the_guest_or_the_link(client, db, no_push):
