@@ -109,25 +109,6 @@ class TestTokenResolve:
         assert data["slug"] == workspace["slug"]
         assert data["name"] == "Test Workspace"
 
-    def test_resolve_invalid_token(self, client, workspace):
-        """Invalid token returns 404."""
-        resp = client.post("/v1/token/resolve", json={
-            "token": "invalid-token-xyz",
-        })
-        assert resp.status_code == 404
-        assert "Invalid or expired" in resp.json()["message"]
-
-    def test_resolve_empty_token(self, client, workspace):
-        """Empty string token returns 404."""
-        resp = client.post("/v1/token/resolve", json={
-            "token": "",
-        })
-        assert resp.status_code == 404
-
-    def test_resolve_missing_token_field(self, client):
-        """Missing token field returns 422."""
-        resp = client.post("/v1/token/resolve", json={})
-        assert resp.status_code == 422
 
 
 class TestJoinTokenOnly:

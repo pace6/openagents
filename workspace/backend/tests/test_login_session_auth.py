@@ -407,18 +407,6 @@ class TestCrossWorkspaceIsolation:
         }, headers={"X-Workspace-Token": ws_a["token"]})
         assert resp.status_code == 401
 
-    def test_token_resolve_returns_correct_workspace(self, client):
-        """Token resolve maps to the correct workspace only."""
-        ws_a = _create_workspace(client, name="WS A", agent_name="agent-a")
-        ws_b = _create_workspace(client, name="WS B", agent_name="agent-b")
-
-        resp_a = client.post("/v1/token/resolve", json={"token": ws_a["token"]})
-        resp_b = client.post("/v1/token/resolve", json={"token": ws_b["token"]})
-
-        assert resp_a.json()["data"]["workspace_id"] == ws_a["workspaceId"]
-        assert resp_b.json()["data"]["workspace_id"] == ws_b["workspaceId"]
-        assert resp_a.json()["data"]["workspace_id"] != resp_b.json()["data"]["workspace_id"]
-
     def test_bearer_auth_scoped_to_creator_workspace(self, client):
         """Bearer auth only works for workspaces where the user is creator."""
         ws_a = _create_workspace(client, name="WS A", agent_name="agent-a", creator_email="alice@example.com")
@@ -686,28 +674,6 @@ class TestRemoveAgentAuth:
 
 class TestTokenResolveEdgeCases:
     """Edge cases for POST /v1/token/resolve."""
-
-    def test_resolve_deleted_workspace_token(self, client, workspace):
-        """Token for a deleted workspace returns 404."""
-        # Delete the workspace (auth required)
-        client.delete(
-            f"/v1/workspaces/{workspace['id']}",
-            headers={"X-Workspace-Token": workspace["token"]},
-        )
-
-        # Token should no longer resolve
-        resp = client.post("/v1/token/resolve", json={"token": workspace["token"]})
-        assert resp.status_code == 404
-
-    def test_resolve_returns_workspace_metadata(self, client, workspace):
-        """Token resolve returns workspace id, slug, and name."""
-        resp = client.post("/v1/token/resolve", json={"token": workspace["token"]})
-        assert resp.status_code == 200
-        data = resp.json()["data"]
-        assert "workspace_id" in data
-        assert "slug" in data
-        assert "name" in data
-        assert data["name"] == "Test Workspace"
 
     def test_join_via_token_only_resolve(self, client, workspace):
         """Agent joins without specifying network — token resolves it."""

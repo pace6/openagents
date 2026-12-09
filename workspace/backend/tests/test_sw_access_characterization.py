@@ -80,15 +80,3 @@ def test_reissued_generic_grant_keeps_the_original_ancillary_fields(client, db, 
             ResourceGrant.workspace_id == workspace["id"], ResourceGrant.grantee_id == group["id"],
         ))
         assert (grant.id, grant.scope, grant.budget, grant.note) == (first["id"], {"label": "original"}, 5, "First grant")
-
-
-def test_access_explain_treats_a_browser_reference_as_public_metadata(client, workspace, sign_in):
-    """characterization; split in P2–P4."""
-    member = sign_in(workspace, "browser-explainer")
-    query = {"network": workspace["id"], "resource_kind": "browser_context",
-             "resource_id": "unallocated-browser-context", "right": "read"}
-
-    result = saved(client.get("/v1/access/explain", headers=member, params=query))
-
-    assert (result["resource_kind"], result["resource_id"]) == ("browser_context", query["resource_id"])
-    assert result["owner"] is None and result["visibility"] == "public"

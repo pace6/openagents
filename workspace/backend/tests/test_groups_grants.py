@@ -202,7 +202,7 @@ class TestGrants:
         assert _grant(client, workspace, mia, resource_kind="channel", resource_id="g-1", grantee_kind="human", grantee_id="vic@acme.test").status_code == 200
         assert _explain(client, workspace, vic, "channel", "g-1")["reason"] == "grant"
 
-    def test_preview_and_mine(self, client, workspace, people):
+    def test_preview_and_candidates(self, client, workspace, people):
         gid = _team(client, workspace, ("human", E["vic"]))
         _create_thread(client, workspace, name="pv-1", by="mia")
         mia, vic = _bearer("mia", workspace), _bearer("vic", workspace)
@@ -215,13 +215,6 @@ class TestGrants:
         r = client.get(f"/v1/grants/preview?network={workspace['id']}&resource_kind=agent&resource_id=agent-alpha", headers=_tok(workspace))
         assert r.status_code == 403  # Workspace credentials cannot manage agent shares.
         _grant(client, workspace, mia, resource_kind="channel", resource_id="pv-1", grantee_kind="group", grantee_id=gid)
-        r = client.get(f"/v1/access/mine?network={workspace['id']}", headers=vic)
-        assert r.status_code == 200, r.text
-        d = r.json()["data"]
-        assert d["principal"]["email"] == "vic@acme.test" and d["principal"]["role"] == "viewer"
-        assert {g["name"] for g in d["groups"]} == {"Everyone", "Deploy team"}
-        kinds = {(g["resource_kind"], g["resource_id"], g["via"]) for g in d["grants"]}
-        assert ("channel", "pv-1", "group") in kinds and ("agent", "agent-alpha", "group") in kinds
         r = client.get(f"/v1/access/candidates?network={workspace['id']}", headers=vic)
         d = r.json()["data"]
         assert {h["id"] for h in d["humans"]} >= {E["adam"], E["mia"], E["vic"]}

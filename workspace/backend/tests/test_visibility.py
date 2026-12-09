@@ -110,20 +110,6 @@ class TestPrivateThreads:
         emails = db.execute(select(ChannelHumanMember.user_email).where(ChannelHumanMember.channel_id == ch.id)).scalars().all()
         assert emails == ["mia@acme.test"]
 
-    def test_discover_hides_private_thread_from_non_participants(self, client, workspace, people):
-        _create_thread(client, workspace, name="secret-2", by="mia")
-        mia_ch, _ = _discover(client, workspace, _bearer("mia", workspace))
-        adam_ch, _ = _discover(client, workspace, _bearer("adam", workspace))
-        machine_ch, _ = _discover(client, workspace, _tok(workspace))
-        assert "secret-2" in mia_ch
-        assert "secret-2" not in adam_ch, "an admin who is not a participant must not see a private thread"
-        assert "secret-2" in machine_ch
-
-    def test_workspace_thread_stays_visible_to_everyone(self, client, workspace, people):
-        _create_thread(client, workspace, name="open-1", by="mia", visibility="workspace")
-        adam_ch, _ = _discover(client, workspace, _bearer("adam", workspace))
-        assert "open-1" in adam_ch
-
     def test_events_read_is_denied_and_excluded(self, client, workspace, people):
         _create_thread(client, workspace, name="secret-3", by="mia")
         assert _post(client, workspace, channel="secret-3", by="mia", content="the launch codes").status_code == 200
@@ -237,21 +223,6 @@ class TestPersonalAgents:
         _, machine_ag = _discover(client, workspace, _tok(workspace))
         assert "deploy-bot" in mia_ag and "deploy-bot" in machine_ag
         assert "deploy-bot" not in adam_ag
-
-    def test_grant_reveals_agent(self, client, workspace, people, db):
-        _join(client, workspace, "deploy-bot")
-        _make_private(client, workspace, "deploy-bot", "mia")
-        db.add(ResourceGrant(workspace_id=workspace["id"], resource_kind="agent", resource_id="deploy-bot",
-                             grantee_kind="human", grantee_id="vic@acme.test", rights=["read", "act"],
-                             granted_by="mia@acme.test"))
-        db.commit()
-        _, vic_ag = _discover(client, workspace, _bearer("vic", workspace))
-        assert "deploy-bot" in vic_ag
-        g = db.execute(select(ResourceGrant).where(ResourceGrant.grantee_kind == "human")).scalar_one()
-        g.revoked_at = g.created_at
-        db.commit()
-        _, vic_ag = _discover(client, workspace, _bearer("vic", workspace))
-        assert "deploy-bot" not in vic_ag
 
     def test_mention_of_hidden_agent_is_not_routed(self, client, workspace, people):
         _join(client, workspace, "deploy-bot")

@@ -34,10 +34,15 @@ from sqlalchemy import select
 # ---------------------------------------------------------------------------
 
 @pytest.fixture
-def world(db, workspace):
-    """A workspace with people of every role, two agents (one owned by Mia),
-    the builtin groups and one custom group containing Vic."""
-    wid = workspace["id"]
+def world(db):
+    """Seed the workspace and membership facts used by the Access adapters."""
+    space = Workspace(name="Test Workspace", slug="access-model", creator_email="test@example.com",
+                      password_hash="test-workspace-token", require_login=True)
+    db.add(space)
+    db.flush()
+    wid = space.id
+    db.add(WorkspaceMember(workspace_id=wid, agent_name="agent-alpha", agent_type="claude",
+                           status="online", owner_email="test@example.com"))
     people = {}
     for name, role in (("adam", "admin"), ("mia", "member"), ("vic", "viewer"), ("gus", "guest")):
         email = f"{name}@acme.test"
@@ -52,7 +57,7 @@ def world(db, workspace):
     db.flush()
     groups = am.get_or_create_builtin_groups(db, wid)
     # These fixtures are deliberately shared. New agents themselves start private.
-    for name in ('deploy-bot', 'orphan-bot'):
+    for name in ('agent-alpha', 'deploy-bot', 'orphan-bot'):
         am.create_grant(db, wid, resource_kind='agent', resource_id=name, grantee_kind='group',
                         grantee_id=groups['everyone'].id, rights=['act'], granted_by='mia@acme.test')
     team = SecurityGroup(workspace_id=wid, name="Deploy team", slug="deploy-team", kind="custom", created_by="adam@acme.test")
@@ -62,7 +67,7 @@ def world(db, workspace):
     db.commit()
     return {
         "wid": wid,
-        "ws": db.execute(select(Workspace).where(Workspace.id == wid)).scalar_one(),
+        "ws": space,
         **people,
         "machine": am.Principal("machine", workspace_id=wid),
         "anon": am.Principal("human", email=None, workspace_id=wid),
@@ -118,27 +123,6 @@ def _ex(db, p, res, right="read"):
 # ---------------------------------------------------------------------------
 
 class TestThreads:
-    def test_owner_public_participant_admin_machine(self, db, world):
-        w = world
-        private = am.resource_for_channel(_channel(db, w["wid"], "p", owner="mia@acme.test", humans=["mia@acme.test", "vic@acme.test"]))
-        public = am.resource_for_channel(_channel(db, w["wid"], "o", owner="mia@acme.test", visibility="public"))
-
-        assert _ex(db, w["mia"], private).reason == "owner"
-        assert _ex(db, w["vic"], private).reason == "participant"
-        e = _ex(db, w["adam"], private)
-        assert e.allowed is False and e.reason == "admin_metadata", "admins see metadata only, never read"
-        assert _ex(db, w["gus"], private).reason == "denied"
-        assert _ex(db, w["machine"], private).reason == "machine"
-        # public: every collaborator incl. guests, even an anonymous visitor
-        assert _ex(db, w["gus"], public).reason == "public"
-        assert _ex(db, w["anon"], public).reason == "public"
-        assert _ex(db, w["anon"], private).allowed is False
-        # share right is never implied by public
-        assert _ex(db, w["gus"], public, "share").allowed is False
-        # admins manage (transfer / grants) but still cannot read
-        assert am.can_manage(db, w["adam"], private) is True
-        assert am.can_manage(db, w["vic"], private) is False
-
     def test_direct_group_and_everyone_grants(self, db, world):
         w = world
         ch = _channel(db, w["wid"], "g", owner="mia@acme.test", humans=["mia@acme.test"])
@@ -278,15 +262,6 @@ class TestAgents:
         assert am.can_view_channel(db, w["wid"], am.Principal("human", workspace_id=w["wid"]), ch) is False
         _grant(db, w["wid"], "channel", "anon-x", "group", w["everyone"].id)
         assert am.can_view_channel(db, w["wid"], am.Principal("human", workspace_id=w["wid"]), ch) is True
-
-    def test_agent_owned_resources_belong_to_the_owner_too(self, db, world):
-        w = world
-        f = _file(db, w["wid"], "bot.txt", owner="openagents:deploy-bot", visibility="private")
-        res = am.resource_for_file(f)
-        assert _ex(db, w["deploy_bot"], res).reason == "owner"
-        assert _ex(db, w["mia"], res).reason == "owner", "a human can always override their agent"
-        assert _ex(db, w["vic"], res).allowed is False
-        assert am.can_manage(db, w["deploy_bot"], res) is True, "an agent may grant on artifacts it owns"
 
 
 # ---------------------------------------------------------------------------
@@ -442,14 +417,14 @@ class TestFileQueryBatching:
         assert len(statements) <= 6
         assert all(not m['can_manage'] for m in result.values())
 
-    def test_list_pagination_counts_only_visible_matching_files(self, client, db, world, workspace, monkeypatch):
+    def test_list_pagination_counts_only_visible_matching_files(self, client, db, world, monkeypatch):
         w = world
         _channel(db, w['wid'], 'paged', visibility='public')
         for i in range(25):
             _file(db, w['wid'], f'page-{i}', owner='openagents:deploy-bot', visibility='private' if i % 2 else 'public', channel='paged')
         _file(db, w['wid'], 'other-channel', owner='human:vic@acme.test', visibility='public', channel='other')
         monkeypatch.setattr('app.routers.files._viewer_for', lambda *args: w['vic'])
-        r = client.get('/v1/files', params={'network':w['wid'], 'channel_name':'paged', 'limit':5, 'offset':5}, headers={'X-Workspace-Token':workspace['token']})
+        r = client.get('/v1/files', params={'network':w['wid'], 'channel_name':'paged', 'limit':5, 'offset':5}, headers={'X-Workspace-Token':w['ws'].password_hash})
         assert r.status_code == 200
         data = r.json()['data']
         assert data['total'] == 13

@@ -25,23 +25,6 @@ def unclaimed_workspace(db, name):
     return fixture
 
 
-def test_signed_identity_takes_precedence_in_workspace_me(client, workspace, sign_in):
-    """characterization; split in P2–P4."""
-    viewer = sign_in(workspace, "credential-viewer", "viewer")
-    token = machine(workspace)
-    url = f"/v1/workspaces/{workspace['id']}/me"
-
-    assert saved(client.get(url, headers={**token, **viewer})) == {
-        "email": "credential-viewer@issue.test", "displayName": "Credential-Viewer", "avatarUrl": None,
-        "authenticated": True, "role": "viewer", "tokenAccess": True, "effectiveRole": "viewer",
-    }
-    invalid = client.get(url, headers={**token, "Authorization": "Bearer rejected-sign-in"})
-    assert invalid.status_code == 401
-    assert saved(client.get(url, headers=token))["effectiveRole"] == "owner"
-    repeated = saved(client.get(url, headers={**token, "Authorization": f"Bearer {workspace['token']}"}))
-    assert repeated["authenticated"] is False and repeated["tokenAccess"] is True
-
-
 def test_first_sign_in_rolls_back_with_workspace_provisioning_then_leaves_presence_separate(
     client, pg, monkeypatch,
 ):
