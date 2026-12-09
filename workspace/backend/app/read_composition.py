@@ -376,7 +376,12 @@ def bind_read_ports():
     hosted_run_entries.bind_hosted_runs(hosted_runs)
     hosted_runtime.bind_hosted_runs(hosted_runs, open_read_scope)
     bind_agent_stream(AgentStreamGate(lifecycle))
-    room_lifecycle = RoomLifecycle(work, rooms, room_access, room_access, room_access, agents, access)
+    from app.infrastructure.postgres.rooms import PostgresRoomDirectory, PostgresRoomIcons
+
+    room_lifecycle = RoomLifecycle(work, rooms, room_access, room_access, room_access, agents, access,
+                                   icons=PostgresRoomIcons(),
+                                   notifications=NotificationStager(PostgresNotifications(),
+                                                                    PostgresNotificationDelivery()))
     bind_room_lifecycle(room_lifecycle, open_read_scope)
     routines = PostgresRoutines()
     bind_routines(RoutineOperations(work, routines, PostgresAgents(), rooms,
@@ -403,7 +408,8 @@ def bind_read_ports():
                       open_read_scope)
     bind_agent_hub(AgentHub(rooms, PostgresHubFacts(), PostgresAccess(), conversation_reads,
                            lambda: int(time.time() * 1000)), open_read_scope)
-    bind_room_list(RoomList(PostgresAccess(), messages, unread_cutoff_ms), open_read_scope)
+    bind_room_list(RoomList(PostgresAccess(), messages, unread_cutoff_ms, directory=PostgresRoomDirectory(),
+                            agents=agents), open_read_scope)
     bind_bot_room_reads(BotRoomReads(work, PostgresBotRoomReads(), conversation_reads), open_read_scope)
     approvals, notifications = PostgresApprovals(), PostgresNotifications()
     notification_staging = NotificationStager(notifications, PostgresNotificationDelivery())

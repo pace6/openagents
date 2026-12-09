@@ -16,7 +16,7 @@
 import logging
 from typing import Literal, Optional
 
-from fastapi import APIRouter, Depends, Header, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -24,21 +24,18 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models import Channel, ChannelHumanMember
 from app.response import ResponseCode, json_response, success_response
-from app.boundary.room_lifecycle import stage_transfer_room
+from app.boundary.room_lifecycle import update_room_settings
 from app.boundary.sharing import agent_sharing_operations, consent_operations
 from app.business.agent_consent import ConsentRefused, ConsentRequest, ConsentScope
 from app.business.agent_sharing import SharingRefused
-from app.business.room_lifecycle import RoomLifecycleRejected
-from app.business.rooms import RoomTransferStatus
+from app.business.rooms import PersonalRoomNotShareable, RoomSettingsCaller, RoomSettingsChanges, RoomSettingsRefused
 from app.routers.sharing import (
     _Ctx,
     _actor_name,
-    _actor_source,
     _display_names,
     _get_channel,
     _load,
     _norm,
-    _valid_email,
 )
 from app.services.access_model import (
     add_channel_participant,
@@ -48,8 +45,6 @@ from app.services.access_model import (
     normalize_visibility,
 )
 from app.services.event_store import Channels, EventStore, POSTED, Service
-from app.services.notify import notify
-from openagents.core.onm_events import Event
 
 logger = logging.getLogger(__name__)
 
@@ -100,116 +95,19 @@ def update_thread_access(
     ctx, err = _load(db, body.network, x_workspace_token, authorization)
     if err:
         return err
-    ch = _get_channel(db, ctx, channel)
-    if ch is None:
-        return json_response(ResponseCode.NOT_FOUND, "Thread not found")
-    can_read = can_view_channel(db, ctx.wid, ctx.viewer, ch)
-    if not can_read and not ctx.is_admin:
-        return json_response(ResponseCode.NOT_FOUND, "Thread not found")
-    owner = is_channel_owner(ctx, ch)
-    is_admin = ctx.is_admin
-    from app.services.access_model import can_manage_thread_settings
-    manage = can_manage_thread_settings(db, ctx.viewer, ch)
-    from app.services.personal_assistant import is_personal_channel, require_shareable_channel
-    if is_personal_channel(db, ch) and (
-        body.visibility is not None or body.owner_email is not None
-        or body.participants_can_invite is not None or body.members_can_add_agents is not None
-    ):
-        require_shareable_channel(db, ch)
-    changed = {}
-
-    if 'icon' in body.model_fields_set:
-        if not ctx.viewer.is_human or not owner:
-            return json_response(ResponseCode.FORBIDDEN, 'Only the thread owner can change its icon')
-        icon = body.icon.strip() if body.icon else None
-        from app.services import pictures
-        if icon and any(ord(c) < 32 for c in icon):
-            return json_response(ResponseCode.BAD_REQUEST, 'Invalid thread icon')
-        if icon and not (pictures.WAVES.match(icon) or pictures.is_ours(db, icon, ctx.wid)
-                         or (len(icon) <= 32 and ":" not in icon and "/" not in icon)):
-            return json_response(ResponseCode.BAD_REQUEST,
-                                 'A thread icon is waves:<seed>, a picture uploaded here, or an emoji')
-        ch.icon = icon or None
-        changed['icon'] = ch.icon
-
-    if body.visibility is not None:
-        vis = normalize_visibility(body.visibility)
-        if vis not in ("private", "public"):
-            return json_response(ResponseCode.BAD_REQUEST, "visibility must be 'private' or 'public'")
-        if not manage:
-            return json_response(ResponseCode.FORBIDDEN, "Only the thread's owner or an admin can change its visibility")
-        if vis != (normalize_visibility(ch.visibility, "public") or "public"):
-            ch.visibility = vis
-            changed["visibility"] = vis
-            if vis == "private":
-                # Whoever locks it must not lock themselves out; the owner stays in.
-                if ctx.viewer.email:
-                    add_channel_participant(db, ch, ctx.viewer.email)
-                if _norm(ch.owner_email):
-                    add_channel_participant(db, ch, ch.owner_email)
-
-    if body.participants_can_invite is not None:
-        if not manage:
-            return json_response(ResponseCode.FORBIDDEN, "Only the thread's owner or an admin can change this switch")
-        if bool(body.participants_can_invite) != bool(ch.participants_can_invite):
-            ch.participants_can_invite = bool(body.participants_can_invite)
-            changed["participants_can_invite"] = ch.participants_can_invite
-
-    if body.members_can_add_agents is not None:
-        if not manage:
-            return json_response(ResponseCode.FORBIDDEN, "Only the thread's owner or an admin can change this switch")
-        if body.members_can_add_agents != ch.members_can_add_agents:
-            ch.members_can_add_agents = body.members_can_add_agents
-            changed["members_can_add_agents"] = ch.members_can_add_agents
-
-    if body.owner_email is not None:
-        new_owner = _norm(body.owner_email)
-        if not _valid_email(new_owner):
-            return json_response(ResponseCode.BAD_REQUEST, "owner_email must be a valid email")
-        if not (owner or is_admin):
-            return json_response(ResponseCode.FORBIDDEN, "Only the thread's owner can hand it over; an admin can force a transfer")
-        previous = _norm(ch.owner_email)
-        forced = not owner
-        evt = Event(
-            type="network.channel.transfer",
-            source=_actor_source(ctx),
-            target=f"channel/{ch.name}",
-            payload={
-                "channel": ch.name,
-                "from": previous,
-                "to": new_owner,
-                "by": ctx.viewer.email or ctx.viewer.label,
-                "forced": forced,
-            },
-            metadata={"sender_email": ctx.viewer.email} if ctx.viewer.email else {},
-        )
-        try:
-            transfer = stage_transfer_room(db, ctx.workspace, ch, previous, new_owner, evt)
-        except RoomLifecycleRejected as exc:
-            return json_response(ResponseCode.BAD_REQUEST, str(exc))
-        if transfer is not RoomTransferStatus.UNCHANGED:
-            changed["owner_email"] = new_owner
-            if transfer is RoomTransferStatus.AUDITED:
-                try:
-                    db.commit()
-                except Exception:
-                    logger.warning("thread_access: transfer event failed for %s", ch.name, exc_info=True)
-            if new_owner != ctx.viewer.email:
-                notify(
-                    db, ctx.wid,
-                    source=_actor_source(ctx),
-                    title=f"{_actor_name(db, ctx)} made you the owner of {ch.title or ch.name}",
-                    message="You now control who can see this thread.",
-                    recipient_email=new_owner,
-                    kind="share",
-                    channel_name=ch.name,
-                    action_ref=f"channel:{ch.name}",
-                )
-            logger.info("thread_access: %s transferred %s from %s to %s (forced=%s)",
-                        ctx.viewer.email or ctx.viewer.label, ch.name, previous, new_owner, forced)
-
-    db.commit()
-    return success_response({**channel_access_summary(db, ch), "changed": changed})
+    caller = RoomSettingsCaller(ctx.viewer, ctx.is_admin, _actor_name(db, ctx))
+    changes = RoomSettingsChanges(
+        icon_given='icon' in body.model_fields_set, icon=body.icon, visibility=body.visibility,
+        participants_can_invite=body.participants_can_invite, members_can_add_agents=body.members_can_add_agents,
+        owner_email=body.owner_email,
+    )
+    try:
+        changed = update_room_settings(db, ctx.workspace, channel, caller, changes)
+    except PersonalRoomNotShareable as refusal:
+        raise HTTPException(refusal.status, refusal.message) from refusal
+    except RoomSettingsRefused as refusal:
+        return json_response(refusal.status, refusal.message)
+    return success_response({**channel_access_summary(db, _get_channel(db, ctx, channel)), "changed": changed})
 
 
 @router.post("/channels/{channel}/join")

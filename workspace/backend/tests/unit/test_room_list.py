@@ -5,8 +5,8 @@ import pytest
 from app.business.access import Principal
 from app.business.conversations import Message, RoomUnread
 from app.business.direct_chats import dm_pair_visible
-from app.business.room_list import RoomList
-from tests.unit.shared_facts import MemoryAccess
+from app.business.room_list import RoomList, RoomListing
+from tests.unit.shared_facts import MemoryAccess, MemoryAgents
 
 WID = "11111111-1111-4111-8111-111111111111"
 ADAM, MIA, VIC = "adam@acme.test", "mia@acme.test", "vic@acme.test"
@@ -116,3 +116,27 @@ def test_only_markers_of_rooms_asked_about_and_not_hidden_count_and_activity_is_
     sent = {"general": 100, "not-visible": 0, "hidden": 0}
     activity = RoomList(access, messages, lambda: 0).read_room_activity(person(who), sent, ["general", "hidden"])
     assert activity == {"general": expected}
+
+
+class MemoryRoomDirectory:
+    """The Workspace's rooms with the agents stored in each, as the PostgreSQL adapter reads them."""
+
+    def __init__(self):
+        self.agents = {"general": ["agent-alpha"]}
+
+    def rooms(self, pinned_by):
+        return [RoomListing(
+            name=name, title=None, icon=None, master_agent=None, orchestration_mode=None, response_mode=None,
+            orchestration_instruction=None, workflow_id=None, agents=tuple(agents), created_at=None,
+            last_event_at=None, status="active", starred=None, pinned=False, is_channel=None, visibility="public",
+            owner_email=None, participants_can_invite=None, members_can_add_agents=None, director_email=None,
+            created_by=None, forked_from=None, personal=False, people=0,
+        ) for name, agents in self.agents.items()]
+
+
+def test_discover_lists_an_agent_added_to_a_room_among_its_participants():
+    directory = MemoryRoomDirectory()
+    rooms = RoomList(MemoryAccess(), MemoryMessages(), lambda: 0, directory=directory, agents=MemoryAgents())
+    directory.agents["general"].append("agent-beta")
+    found = rooms.discover_rooms(person(ADAM), {})
+    assert [(room.room.name, room.room.agents) for room in found] == [("general", ("agent-alpha", "agent-beta"))]

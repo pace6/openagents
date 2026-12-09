@@ -1,20 +1,33 @@
 """Create rooms and change their owners and agent memberships."""
 
+import logging
+import time
+import uuid
 from collections.abc import Collection
 from contextlib import contextmanager
 from dataclasses import replace
 
-from app.business.access import Principal
+from app.business.access import Principal, normalized_email
+from app.business.agent_sharing import valid_email
 from app.business.conversations import UnitOfWork
 from app.business.message_identity import human_sender_email
+from app.business.notifications import NotificationDraft, NotificationStaging
+from app.business.pictures import WAVES
 from app.business.room_names import PERSONAL_ONLY, is_assistant_room, normalize_visibility
 from app.business.rooms import (
-    Grants, RoomAccess, RoomCreation, RoomDraft, RoomLifecycleEvent, Rooms, RoomTransferStatus, WorkspaceCollaborators,
+    Grants, PersonalRoomNotShareable, RoomAccess, RoomCreation, RoomDraft, RoomIcons, RoomLifecycleEvent,
+    RoomLifecycleKind, Rooms, RoomSettingsCaller, RoomSettingsChanges, RoomSettingsRefused, RoomSettingsTarget,
+    RoomTransferStatus, WorkspaceCollaborators,
 )
 from app.business.shared_facts import Access, Agents
 
+# The loggers today's settings PATCH and its audit staging used, so their records keep their names.
+logger = logging.getLogger("app.routers.thread_access")
+_audit_logger = logging.getLogger("app.boundary.room_lifecycle")
+
 NO_AGENT = "__no_response__"
 ROUTINE_LOCKED = "routine_channel_locked: membership of routines:* is managed by the system"
+PERSONAL_NOT_SHAREABLE = "Personal Yumi conversations cannot be shared or have participants added."
 
 
 class RoomLifecycleRejected(Exception):
@@ -30,9 +43,20 @@ def can_manage_room(email: str | None, owner_email: str | None, *, is_admin: boo
     return bool(email and (email == owner_email or (is_admin and email in people)))
 
 
+def _owns(viewer: Principal, owner_email: str | None) -> bool:
+    """The caller owns the room: the person, or the owner of the agent that calls."""
+    owner = normalized_email(owner_email)
+    if not owner:
+        return False
+    if viewer.is_agent:
+        return viewer.owner_email == owner
+    return bool(viewer.email) and viewer.email == owner
+
+
 class RoomLifecycle:
     def __init__(self, work: UnitOfWork, rooms: Rooms, room_access: RoomAccess, grants: Grants,
-                 collaborators: WorkspaceCollaborators, agents: Agents, access: Access):
+                 collaborators: WorkspaceCollaborators, agents: Agents, access: Access,
+                 icons: RoomIcons | None = None, notifications: NotificationStaging | None = None):
         self.work = work
         self.rooms = rooms
         self.room_access = room_access
@@ -40,6 +64,8 @@ class RoomLifecycle:
         self.access = access
         self.grants = grants
         self.collaborators = collaborators
+        self.icons = icons
+        self.notifications = notifications
 
     @contextmanager
     def _transaction(self):
@@ -229,8 +255,137 @@ class RoomLifecycle:
         with self._transaction():
             return self._append_and_commit(change)
 
-    def stage_transfer_room(self, room_id: str, previous_owner: str | None, new_owner: str,
-                            audit: RoomLifecycleEvent | None) -> RoomTransferStatus:
+    def update_room_settings(self, caller: RoomSettingsCaller, target: RoomSettingsTarget,
+                             changes: RoomSettingsChanges) -> dict:
+        """Change a room's icon, visibility, switches and owner, in today's order; returns what changed.
+
+        A refusal saves nothing. An audited transfer commits before its notice is staged, so a failing
+        notice leaves the change saved; an unaudited transfer stages its notice before the only commit.
+        """
+        viewer = caller.viewer
+        with self._transaction():
+            room = self.rooms.room(target.name)
+            if room is None or room.status == "deleted":
+                raise RoomSettingsRefused(404, "Thread not found")
+            if not self.access.can_view_room(viewer, room) and not caller.admin:
+                raise RoomSettingsRefused(404, "Thread not found")
+            owner = _owns(viewer, room.owner_email)
+            manage = self._can_manage_settings(viewer, room)
+            if room.personal and (
+                changes.visibility is not None or changes.owner_email is not None
+                or changes.participants_can_invite is not None or changes.members_can_add_agents is not None
+            ):
+                raise PersonalRoomNotShareable(403, PERSONAL_NOT_SHAREABLE)
+            changed: dict = {}
+            settings: dict = {}
+
+            if changes.icon_given:
+                if not viewer.is_human or not owner:
+                    raise RoomSettingsRefused(403, "Only the thread owner can change its icon")
+                icon = changes.icon.strip() if changes.icon else None
+                if icon and any(ord(c) < 32 for c in icon):
+                    raise RoomSettingsRefused(400, "Invalid thread icon")
+                if icon and not (WAVES.match(icon) or self.icons.uploaded_here(icon)
+                                 or (len(icon) <= 32 and ":" not in icon and "/" not in icon)):
+                    raise RoomSettingsRefused(400, "A thread icon is waves:<seed>, a picture uploaded here, or an emoji")
+                settings["icon"] = changed["icon"] = icon or None
+
+            if changes.visibility is not None:
+                visibility = normalize_visibility(changes.visibility)
+                if visibility not in ("private", "public"):
+                    raise RoomSettingsRefused(400, "visibility must be 'private' or 'public'")
+                if not manage:
+                    raise RoomSettingsRefused(403, "Only the thread's owner or an admin can change its visibility")
+                if visibility != (normalize_visibility(room.visibility, "public") or "public"):
+                    settings["visibility"] = changed["visibility"] = visibility
+                    if visibility == "private":
+                        # Whoever locks it must not lock themselves out; the owner stays in.
+                        for person in (normalized_email(viewer.email), normalized_email(room.owner_email)):
+                            if person and person not in self.rooms.human_emails(room.id):
+                                self.rooms.add_person(room.id, person, flush=True)
+                                self.work.write()
+
+            if changes.participants_can_invite is not None:
+                if not manage:
+                    raise RoomSettingsRefused(403, "Only the thread's owner or an admin can change this switch")
+                if bool(changes.participants_can_invite) != bool(room.participants_can_invite):
+                    settings["participants_can_invite"] = changed["participants_can_invite"] = bool(
+                        changes.participants_can_invite)
+
+            if changes.members_can_add_agents is not None:
+                if not manage:
+                    raise RoomSettingsRefused(403, "Only the thread's owner or an admin can change this switch")
+                if changes.members_can_add_agents != room.members_can_add_agents:
+                    settings["members_can_add_agents"] = changed["members_can_add_agents"] = (
+                        changes.members_can_add_agents)
+
+            if settings:
+                self.rooms.save_settings(room.id, settings)
+                self.work.write()
+
+            if changes.owner_email is not None:
+                self._transfer(caller, target, room, owner, changes.owner_email, changed)
+
+            self.work.commit()
+            return changed
+
+    def _can_manage_settings(self, viewer: Principal, room) -> bool:
+        """Normal room controls require ownership, or an admin who has joined; a machine credential passes."""
+        if viewer.machine:
+            return True
+        email = viewer.owner_email if viewer.is_agent else viewer.email
+        owner = normalized_email(room.owner_email)
+        people = self.rooms.human_emails(room.id) if email and email != owner and viewer.is_admin else ()
+        return can_manage_room(email, owner, is_admin=viewer.is_admin, people=people)
+
+    def _transfer(self, caller, target, room, owner, requested, changed):
+        viewer = caller.viewer
+        new_owner = normalized_email(requested)
+        if not valid_email(new_owner):
+            raise RoomSettingsRefused(400, "owner_email must be a valid email")
+        if not (owner or caller.admin):
+            raise RoomSettingsRefused(403, "Only the thread's owner can hand it over; an admin can force a transfer")
+        previous = normalized_email(room.owner_email)
+        forced = not owner
+        source = f"human:{viewer.email}" if viewer.email else "system:sharing"
+        audit = None
+        # Today's event guard on the audit: it passes with the Workspace's own token, or with none when the
+        # Workspace does not require sign-in. A sign-in-only Workspace without a token transfers unaudited.
+        if target.workspace_token or not target.require_login:
+            audit = RoomLifecycleEvent(
+                str(uuid.uuid4()), target.workspace, RoomLifecycleKind.TRANSFER, source, f"channel/{room.name}",
+                int(time.time() * 1000),
+                {"channel": room.name, "from": previous, "to": new_owner, "by": viewer.email or viewer.label,
+                 "forced": forced},
+                {"sender_email": viewer.email} if viewer.email else {}, "channel",
+            )
+        try:
+            status = self._stage_transfer(room.id, previous, new_owner, audit)
+        except RoomLifecycleRejected as exc:
+            raise RoomSettingsRefused(400, str(exc)) from exc
+        except RoomTransferAuditFailed:
+            _audit_logger.warning("thread_access: transfer event failed for %s", room.name, exc_info=True)
+            status = RoomTransferStatus.STAGED
+        if status is RoomTransferStatus.UNCHANGED:
+            return
+        changed["owner_email"] = new_owner
+        if status is RoomTransferStatus.AUDITED:
+            try:
+                self.work.commit()
+            except Exception:
+                logger.warning("thread_access: transfer event failed for %s", room.name, exc_info=True)
+        if new_owner != viewer.email:
+            self.notifications.notify(target.workspace, NotificationDraft(
+                source=source, title=f"{caller.actor_name} made you the owner of {room.title or room.name}",
+                message="You now control who can see this thread.", channel_name=room.name,
+                recipient_email=new_owner, kind="share", action_ref=f"channel:{room.name}",
+            ))
+            self.work.write()
+        logger.info("thread_access: %s transferred %s from %s to %s (forced=%s)",
+                    viewer.email or viewer.label, room.name, previous, new_owner, forced)
+
+    def _stage_transfer(self, room_id: str, previous_owner: str | None, new_owner: str,
+                        audit: RoomLifecycleEvent | None) -> RoomTransferStatus:
         if not self.room_access.workspace_member(new_owner):
             raise RoomLifecycleRejected("The new owner must be a member of this workspace")
         if previous_owner == new_owner:
@@ -242,7 +397,7 @@ class RoomLifecycle:
         try:
             self._record(audit)
         except Exception as exc:
-            # The caller still owns the settings transaction if staging the audit fails.
+            # The settings change stays staged if staging the audit fails.
             raise RoomTransferAuditFailed(room_id) from exc
         return RoomTransferStatus.AUDITED
 

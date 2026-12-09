@@ -1,18 +1,18 @@
 """Bind Room lifecycle operations to their raw and trusted request entries."""
 
-import logging
-
 from openagents.core.onm_events import Event
 from openagents.core.onm_mods import EventRejected
 from app.event_context import EventContext
 from app.boundary.event_access import authorize_event
 
 from app.business.access import Principal
-from app.business.room_lifecycle import RoomLifecycleRejected, RoomTransferAuditFailed
-from app.business.rooms import RoomCreation, RoomLifecycleEvent, RoomLifecycleKind, RoomLifecyclePort, RoomTransferStatus
+from app.business.room_lifecycle import RoomLifecycleRejected
+from app.business.rooms import (
+    RoomCreation, RoomLifecycleEvent, RoomLifecycleKind, RoomLifecyclePort, RoomSettingsCaller, RoomSettingsChanges,
+    RoomSettingsTarget,
+)
 
 
-logger = logging.getLogger(__name__)
 _rooms: RoomLifecyclePort
 
 
@@ -73,13 +73,7 @@ def stage_trusted_room(db, workspace, *, token, source: str, creation: RoomCreat
             return None
 
 
-def stage_transfer_room(db, workspace, room, previous_owner, new_owner, event):
-    with _open_scope(db, str(workspace.id), parent_owns_commit=True):
-        audit = authorize_event(event, _context(event, workspace, db, workspace.password_hash))
-        try:
-            return _rooms.stage_transfer_room(
-                room.id, previous_owner, new_owner, _change(audit) if audit is not None else None,
-            )
-        except RoomTransferAuditFailed:
-            logger.warning("thread_access: transfer event failed for %s", room.name, exc_info=True)
-            return RoomTransferStatus.STAGED
+def update_room_settings(db, workspace, room: str, caller: RoomSettingsCaller, changes: RoomSettingsChanges) -> dict:
+    target = RoomSettingsTarget(str(workspace.id), room, bool(workspace.password_hash), bool(workspace.require_login))
+    with _open_scope(db, str(workspace.id)):
+        return _rooms.update_room_settings(caller, target, changes)

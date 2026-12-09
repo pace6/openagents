@@ -25,11 +25,10 @@ from typing import Optional
 
 from sqlalchemy import select
 
+from app.business.pictures import BEAM as BEAM, WAVES as WAVES
+
 SIDE = 256
 MAX_UPLOAD = 3 * 1024 * 1024
-_SEED = r"[^\s]{1,64}"
-WAVES = re.compile(rf"^waves:{_SEED}$")
-BEAM = re.compile(rf"^beam:{_SEED}$")
 _URL = re.compile(r"^https://[^/\s]+/v1/pictures/([0-9a-f]{32})\.jpg$")
 ID = re.compile(r"^([0-9a-f]{32})\.jpg$")
 

@@ -37,47 +37,6 @@ def post_room_event(client, workspace, headers, kind, payload, *, source="human:
     })
 
 
-def test_transfer_commits_before_notification_failure(client, workspace, room_identities, monkeypatch):
-    owner, member, headers, _ = room_identities
-    made = post_room_event(client, workspace, headers, "create", {"name": "transfer-room"})
-    assert made.status_code == 200, made.text
-    room_id = made.json()["data"]["metadata"]["channel_id"]
-
-    def fail_to_notify(*args, **kwargs):
-        raise RuntimeError("notification unavailable")
-
-    monkeypatch.setattr("app.routers.thread_access.notify", fail_to_notify)
-    with pytest.raises(RuntimeError, match="notification unavailable"):
-        client.patch("/v1/channels/transfer-room", headers=headers, json={
-            "network": workspace["id"], "owner_email": member, "visibility": "public",
-        })
-    with SessionLocal() as reader:
-        channel = reader.get(Channel, room_id)
-        assert (channel.owner_email, channel.visibility) == (member, "public")
-        saved = reader.scalar(select(EventRecord).where(
-            EventRecord.network_id == workspace["id"], EventRecord.type == "network.channel.transfer",
-        ))
-        assert saved.payload == {"channel": "transfer-room", "from": owner, "to": member, "by": owner, "forced": False}
-
-
-def test_rejected_transfer_rolls_back_the_other_settings(client, workspace, room_identities):
-    owner, _, headers, _ = room_identities
-    made = post_room_event(client, workspace, headers, "create", {"name": "rejected-transfer"})
-    assert made.status_code == 200, made.text
-    room_id = made.json()["data"]["metadata"]["channel_id"]
-    response = client.patch("/v1/channels/rejected-transfer", headers=headers, json={
-        "network": workspace["id"], "owner_email": "outsider@example.test", "visibility": "public",
-    })
-    assert response.status_code == 400, response.text
-    assert "The new owner must be a member of this workspace" in response.text
-    with SessionLocal() as reader:
-        channel = reader.get(Channel, room_id)
-        assert (channel.owner_email, channel.visibility) == (owner, "private")
-        assert reader.scalar(select(EventRecord.id).where(
-            EventRecord.network_id == workspace["id"], EventRecord.type == "network.channel.transfer",
-        )) is None
-
-
 def created_room_after_failure(network, prefix, *, title=None):
     with SessionLocal() as reader:
         query = select(Channel).where(Channel.workspace_id == network, Channel.name.startswith(prefix))
@@ -178,22 +137,3 @@ def test_task_parent_preserves_its_earlier_room_after_kickoff_error(
     with SessionLocal() as reader:
         assert reader.get(KanbanTask, task["id"]).channel_name is None
         assert reader.get(ChannelMember, (room.id, "agent-alpha")) is not None
-
-
-def test_owner_can_transfer_on_a_sign_in_only_workspace_without_a_transfer_event(client, db, workspace, room_identities):
-    _, member, headers, _ = room_identities
-    made = post_room_event(client, workspace, headers, "create", {"name": "no-trusted-token"})
-    room_id = made.json()["data"]["metadata"]["channel_id"]
-    ws = db.get(Workspace, workspace["id"])
-    ws.password_hash = None
-    ws.require_login = True
-    db.commit()
-    response = client.patch("/v1/channels/no-trusted-token", headers=headers, json={
-        "network": workspace["id"], "owner_email": member,
-    })
-    assert response.status_code == 200 and response.json()["data"]["changed"] == {"owner_email": member}
-    with SessionLocal() as reader:
-        assert reader.get(Channel, room_id).owner_email == member
-        assert reader.scalar(select(EventRecord.id).where(
-            EventRecord.target == "channel/no-trusted-token", EventRecord.type == "network.channel.transfer",
-        )) is None

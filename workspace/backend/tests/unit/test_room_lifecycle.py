@@ -7,7 +7,9 @@ import pytest
 
 from app.business.access import Principal
 from app.business.room_lifecycle import RoomLifecycle, RoomLifecycleRejected, can_manage_room
-from app.business.rooms import RoomLifecycleEvent, RoomLifecycleKind, RoomTransferStatus
+from app.business.rooms import (
+    RoomLifecycleEvent, RoomLifecycleKind, RoomSettingsCaller, RoomSettingsChanges, RoomSettingsRefused, RoomSettingsTarget,
+)
 from app.business.shared_facts import Room
 from tests.unit.shared_facts import MemoryAccess, MemoryAgents, MemoryRooms, agent_value
 
@@ -93,6 +95,10 @@ class MemoryRoomWrites(MemoryRooms):
             self.add_person(room, email)
         self.work.mutations += 1
 
+    def save_settings(self, room, settings):
+        self.rooms[room] = replace(self.rooms[room], **{k: v for k, v in settings.items() if k != "icon"})
+        self.work.mutations += 1
+
     def append_lifecycle_event(self, event):
         self.work.mutations += 1
         saved = replace(event, timestamp=50)
@@ -126,12 +132,30 @@ class MemoryRoomAccess(MemoryAccess):
         return self.participant
 
 
+class MemoryTransferNotices:
+    """Records each notice with the commits made before it; can fail like a broken notice."""
+
+    def __init__(self, work):
+        self.work = work
+        self.sent = []
+        self.fail = False
+
+    def notify(self, workspace, draft, *, after_commit=None):
+        self.sent.append((draft.recipient_email, self.work.commits))
+        self.work.mutations += 1
+        if self.fail:
+            raise RuntimeError("notification unavailable")
+
+
 @pytest.fixture
 def ports():
     work = MemoryWork()
     access = MemoryRoomAccess()
     rooms = MemoryRoomWrites(work, access.agents)
-    return RoomLifecycle(work, rooms, access, access, access, access.agents, access), work, rooms, access
+    access.notices = MemoryTransferNotices(work)
+    operation = RoomLifecycle(work, rooms, access, access, access, access.agents, access,
+                              icons=None, notifications=access.notices)
+    return operation, work, rooms, access
 
 
 def change(kind, payload, *, source="human:owner", metadata=None):
@@ -292,26 +316,53 @@ def test_raw_transfer_records_only_the_audit(ports):
     assert work.commits == 1
 
 
-def test_transfer_stages_the_owner_and_audit_without_committing_the_parent_transaction(ports):
+def settings_owner(access):
+    owner = Principal("human", "owner@example.test", "member")
+    access.viewable_rooms.add((owner, "room"))
+    return RoomSettingsCaller(owner, False, "Owner")
+
+
+@pytest.mark.parametrize(("workspace_token", "notice_fails", "commits_before_notice", "audited"), [
+    pytest.param(True, False, 1, True, id="audited"),
+    pytest.param(False, False, 0, False, id="sign-in-only-workspace-unaudited"),
+    pytest.param(True, True, 1, True, id="notice-fails-after-the-audited-commit"),
+])
+def test_transfer_saves_the_owner_and_audits_it_when_the_workspace_credential_allows(
+        ports, workspace_token, notice_fails, commits_before_notice, audited):
     operation, work, rooms, access = ports
     rooms.rooms["room"] = room_value()
     access.workspace_people.add("next@example.test")
-    event = change(RoomLifecycleKind.TRANSFER, {"to": "next@example.test"})
-    assert operation.stage_transfer_room("room", "owner@example.test", "next@example.test", event) is RoomTransferStatus.AUDITED
+    access.notices.fail = notice_fails
+    caller = settings_owner(access)
+    target = RoomSettingsTarget("workspace", "room", workspace_token, True)
+    changes = RoomSettingsChanges(owner_email="Next@example.test")
+
+    if notice_fails:
+        with pytest.raises(RuntimeError, match="notification unavailable"):
+            operation.update_room_settings(caller, target, changes)
+        assert work.rollbacks == 1
+    else:
+        assert operation.update_room_settings(caller, target, changes) == {"owner_email": "next@example.test"}
     assert rooms.rooms["room"].owner_email == "next@example.test"
     assert rooms.people["room"] == {"next@example.test"}
-    assert [audit.payload for audit in rooms.events] == [{"to": "next@example.test"}]
-    assert work.marked and work.commits == 0
+    assert [audit.payload for audit in rooms.events] == ([{
+        "channel": "room", "from": "owner@example.test", "to": "next@example.test", "by": "owner@example.test",
+        "forced": False,
+    }] if audited else [])
+    assert access.notices.sent == [("next@example.test", commits_before_notice)]
+    assert work.commits == (1 if notice_fails or not audited else 2)
 
 
-def test_transfer_to_someone_outside_the_workspace_stages_nothing(ports):
-    operation, work, rooms, _ = ports
+@pytest.mark.parametrize("visibility", [None, "private"], ids=["owner-only", "with-visibility"])
+def test_transfer_to_someone_outside_the_workspace_saves_nothing(ports, visibility):
+    operation, work, rooms, access = ports
     rooms.rooms["room"] = room_value()
-    event = change(RoomLifecycleKind.TRANSFER, {"to": "outsider@example.test"})
-    with pytest.raises(RoomLifecycleRejected, match="The new owner must be a member"):
-        operation.stage_transfer_room("room", "owner@example.test", "outsider@example.test", event)
-    assert rooms.rooms["room"].owner_email == "owner@example.test"
-    assert work.commits == 0 and not rooms.events
+    target = RoomSettingsTarget("workspace", "room", True, True)
+    changes = RoomSettingsChanges(owner_email="outsider@example.test", visibility=visibility)
+    with pytest.raises(RoomSettingsRefused, match="The new owner must be a member") as refused:
+        operation.update_room_settings(settings_owner(access), target, changes)
+    assert refused.value.status == 400
+    assert work.commits == 0 and work.rollbacks == 1 and not rooms.events and not access.notices.sent
 
 
 @pytest.mark.parametrize(("email", "admin", "joined", "allowed"), [

@@ -4,6 +4,7 @@ from dataclasses import asdict
 
 from sqlalchemy import select
 
+from app.business.room_list import RoomListing
 from app.business.rooms import RoomLifecycleKind
 from app.business.shared_facts import Room
 from app.infrastructure.postgres.conversations import _scope_state
@@ -38,6 +39,7 @@ def room_value(db, row) -> Room:
         agents=agents,
         created_at=row.created_at,
         last_event_at=row.last_event_at,
+        participants_can_invite=row.participants_can_invite,
     )
 
 
@@ -106,6 +108,13 @@ class PostgresRooms:
             db.add(ChannelHumanMember(channel_id=room, user_email=email))
         db.flush()
 
+    def save_settings(self, room, settings):
+        db = _scope_state.get().store.db
+        row = db.get(Channel, room)
+        for name in ("icon", "visibility", "participants_can_invite", "members_can_add_agents"):
+            if name in settings:
+                setattr(row, name, settings[name])
+
     def reassign_master(self, removed, successor):
         store = _scope_state.get().store
         rooms = store.db.execute(select(Channel).where(
@@ -120,6 +129,47 @@ class PostgresRooms:
         if event.type == RoomLifecycleKind.CREATE:
             _scope_state.get().store.db.flush()
         return _append_event(event)
+
+
+class PostgresRoomIcons:
+    def uploaded_here(self, icon):
+        from app.services.pictures import is_ours
+
+        store = _scope_state.get().store
+        return is_ours(store.db, icon, store.workspace_id)
+
+
+class PostgresRoomDirectory:
+    def rooms(self, pinned_by):
+        from sqlalchemy import func
+
+        from app.models import ThreadPin
+        from app.services.personal_assistant import personal_channels
+
+        store = _scope_state.get().store
+        db, workspace = store.db, store.workspace_id
+        rows = db.execute(select(Channel).where(
+            Channel.workspace_id == workspace, Channel.status != "deleted",
+        )).scalars().all()
+        people = dict(db.execute(select(ChannelHumanMember.channel_id, func.count()).where(
+            ChannelHumanMember.channel_id.in_([row.id for row in rows]),
+        ).group_by(ChannelHumanMember.channel_id)).all())
+        pinned = set(db.execute(select(ThreadPin.channel_id).join(Channel).where(
+            Channel.workspace_id == workspace, ThreadPin.user_email == pinned_by,
+        )).scalars()) if pinned_by else set()
+        personal = {row.name for row in personal_channels(db, workspace)}
+        return [RoomListing(
+            name=row.name, title=row.title, icon=row.icon, master_agent=row.master_agent,
+            orchestration_mode=row.orchestration_mode, response_mode=row.response_mode,
+            orchestration_instruction=row.orchestration_instruction, workflow_id=row.workflow_id,
+            agents=tuple(member.agent_name for member in (row.participants or [])),
+            created_at=row.created_at, last_event_at=row.last_event_at, status=row.status, starred=row.starred,
+            pinned=row.id in pinned, is_channel=row.is_channel, visibility=row.visibility,
+            owner_email=row.owner_email, participants_can_invite=row.participants_can_invite,
+            members_can_add_agents=row.members_can_add_agents, director_email=row.director_email,
+            created_by=row.created_by, forked_from=row.forked_from, personal=row.name in personal,
+            people=people.get(row.id, 0),
+        ) for row in rows]
 
 
 class PostgresRoomAccess:

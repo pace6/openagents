@@ -31,6 +31,7 @@ class Room:
     agents: tuple[str, ...]
     created_at: datetime | None
     last_event_at: int | None
+    participants_can_invite: bool | None = None
 
 
 @dataclass(frozen=True)

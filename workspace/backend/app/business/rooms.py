@@ -1,5 +1,6 @@
 """The Room module's persistence and access ports."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol, TypedDict
@@ -88,6 +89,54 @@ class RoomMembership(Protocol):
     agent_name: str
 
 
+@dataclass(frozen=True)
+class RoomSettingsTarget:
+    """The room a settings change names, with the Workspace facts that decide whether its transfer is audited."""
+    workspace: str
+    name: str
+    workspace_token: bool
+    require_login: bool
+
+
+@dataclass(frozen=True)
+class RoomSettingsCaller:
+    """Who changes a room's settings.
+
+    `admin` is the caller's Workspace role (admin or owner, or a machine credential); `actor_name` is how a
+    notice names the caller.
+    """
+    viewer: Principal
+    admin: bool
+    actor_name: str
+
+
+@dataclass(frozen=True)
+class RoomSettingsChanges:
+    """The settings a request asks to change; None leaves a setting as it is. `icon_given` says the request
+    named an icon, so a None icon there clears it."""
+    icon_given: bool = False
+    icon: str | None = None
+    visibility: str | None = None
+    participants_can_invite: bool | None = None
+    members_can_add_agents: bool | None = None
+    owner_email: str | None = None
+
+
+class RoomSettingsRefused(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+class PersonalRoomNotShareable(RoomSettingsRefused):
+    """A personal Yumi room is never shared."""
+
+
+class RoomIcons(Protocol):
+    def uploaded_here(self, icon: str) -> bool: ...
+
+
 class Rooms(RoomReads, Protocol):
     def create(self, draft: RoomDraft) -> RoomRecord: ...
     def retire(self, room: RoomRecord) -> None: ...
@@ -99,6 +148,7 @@ class Rooms(RoomReads, Protocol):
     def remove_agent(self, member: RoomMembership) -> None: ...
     def save_master(self, room: str, master: str | None) -> None: ...
     def save_owner(self, room: str, email: str, *, add_to_roster: bool) -> None: ...
+    def save_settings(self, room: str, settings: Mapping[str, str | bool | None]) -> None: ...
     def reassign_master(self, removed: str, successor: str | None) -> None: ...
     def append_lifecycle_event(self, event: RoomLifecycleEvent) -> RoomLifecycleEvent: ...
 
@@ -124,5 +174,5 @@ class RoomLifecyclePort(Protocol):
     def add_member(self, change: RoomLifecycleEvent, token: str | None, bearer: str | None) -> RoomLifecycleEvent: ...
     def remove_member(self, change: RoomLifecycleEvent, token: str | None, bearer: str | None) -> RoomLifecycleEvent: ...
     def record_transfer(self, change: RoomLifecycleEvent) -> RoomLifecycleEvent: ...
-    def stage_transfer_room(self, room_id: str, previous_owner: str | None, new_owner: str,
-                            audit: RoomLifecycleEvent | None) -> RoomTransferStatus: ...
+    def update_room_settings(self, caller: RoomSettingsCaller, room: RoomSettingsTarget,
+                             changes: RoomSettingsChanges) -> dict: ...

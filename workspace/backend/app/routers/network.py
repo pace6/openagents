@@ -17,13 +17,13 @@ from typing import List, Optional
 
 from fastapi import APIRouter, Depends, Header, Query
 from pydantic import BaseModel
-from sqlalchemy import select, func
+from sqlalchemy import select
 from sqlalchemy.orm import Session, object_session
 
 from app.boundary.agent_lifecycle import emit_agent_lifecycle
 from app.config import config
 from app.database import get_db
-from app.models import Channel, CloudAgentConfig, Workspace, WorkspaceMember
+from app.models import CloudAgentConfig, Workspace, WorkspaceMember
 from app.response import ResponseCode, json_response, success_response
 from app.services.workspace_directory import (
     AGENT_TIMEOUT, effective_agent_status, resolve_workspace as _resolve_workspace, workspace_filter as _workspace_filter,
@@ -475,7 +475,7 @@ def discover(
 
     # v1.1 visibility: a signed-in person does not see private threads they
     # are not in, nor personal agents they were not granted. Machines see all.
-    from app.boundary.access import hidden_agent_names, hidden_channel_names, resolve_viewer
+    from app.boundary.access import hidden_agent_names, resolve_viewer
     viewer = resolve_viewer(db, workspace, x_workspace_token, authorization)
 
     # Hide removed agents — removal is a soft-delete (status='removed') so a
@@ -504,7 +504,6 @@ def discover(
     # Runtime (device) liveness for the "runtime offline" signal.
     runtime_by_id = runtime_status_by_node(db, workspace, now)
     from app.boundary.access import agent_usable_by, legacy_agent_visibility, can_start_agent_thread
-    from app.services.access_model import normalize_visibility
     usable = agent_usable_by(db, str(workspace.id), [m.agent_name for m in members])
     from app.boundary.sharing import shared_agent_names
     thread_shared = shared_agent_names(db, workspace.id)
@@ -551,56 +550,32 @@ def discover(
             **agent_runtime_fields(m, runtime_by_id, viewer),
         })
 
-    hidden_channels = hidden_channel_names(db, str(workspace.id), viewer)
-    channels_rows = db.execute(
-        select(Channel).where(
-            Channel.workspace_id == workspace.id,
-            Channel.status != "deleted",
-        )
-    ).scalars().all()
-
-    visible_channels = [c for c in channels_rows if c.name not in hidden_channels]
     from app.boundary.conversations import room_list
     with room_list(db, workspace.id) as rooms:
-        activity = {name: {"read_at": room.read_at, "unread_count": room.unread_count,
-                           "completion_at": room.completion_at}
-                    for name, room in rooms.read_room_activity(
-                        viewer, markers, [c.name for c in channels_rows]).items()}
-    from app.models import ThreadPin, ChannelHumanMember
-    human_counts = dict(db.execute(select(ChannelHumanMember.channel_id, func.count()).where(
-        ChannelHumanMember.channel_id.in_([c.id for c in visible_channels])
-    ).group_by(ChannelHumanMember.channel_id)).all())
-    pinned_channels = set(db.execute(select(ThreadPin.channel_id).join(Channel).where(
-        Channel.workspace_id == workspace.id, ThreadPin.user_email == viewer.email,
-    )).scalars()) if viewer.kind == "human" and viewer.email else set()
-    from app.services.personal_assistant import personal_channels, is_yumi
-    personal_names = {c.name for c in personal_channels(db, workspace.id)}
-    builtin_yumi = is_yumi(db, workspace.id, "yumi")
+        discovered = rooms.discover_rooms(viewer, markers)
     channels = []
-    for c in channels_rows:
-        if c.name in hidden_channels:
-            continue
-        target_key = f"channel/{c.name}"
-        created_at_ts = int(c.created_at.timestamp() * 1000) if c.created_at else None
+    for found in discovered:
+        c, activity = found.room, found.activity
         channels.append({
-            "address": target_key,
-            **activity.get(c.name, {}),
+            "address": f"channel/{c.name}",
+            **({"read_at": activity.read_at, "unread_count": activity.unread_count,
+                "completion_at": activity.completion_at} if activity is not None else {}),
             "title": c.title,
             "icon": c.icon,
-            "human_count": human_counts.get(c.id, 0),
-            "master": None if builtin_yumi and c.master_agent == "yumi" and c.name not in personal_names else c.master_agent,
+            "human_count": c.people,
+            "master": c.master_agent,
             "orchestration_mode": "workflow" if c.orchestration_mode == "workflow" else "dynamic",
             "response_mode": c.response_mode or "proactive",
             "orchestration_instruction": c.orchestration_instruction,
             "workflow_id": c.workflow_id,
-            "participants": [p.agent_name for p in (c.participants or []) if not (builtin_yumi and p.agent_name == "yumi" and c.name not in personal_names)],
-            "created_at": created_at_ts,
+            "participants": list(c.agents),
+            "created_at": int(c.created_at.timestamp() * 1000) if c.created_at else None,
             "last_event_at": c.last_event_at,
             "status": c.status or "active",
             "starred": bool(c.starred) if c.starred is not None else False,
-            "pinned": c.id in pinned_channels,
+            "pinned": c.pinned,
             "is_channel": bool(c.is_channel),
-            "visibility": "private" if c.name in personal_names else normalize_visibility(c.visibility, "public") or "public",
+            "visibility": c.visibility,
             "owner_email": c.owner_email,
             "participants_can_invite": bool(c.participants_can_invite),
             "members_can_add_agents": bool(c.members_can_add_agents),
