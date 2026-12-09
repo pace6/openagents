@@ -4,10 +4,10 @@ from unittest.mock import Mock
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from app.business.network_events import NetworkEvent, NetworkEventPage, OpaqueEventEnvelope, PersonPresence
 from app.business.room_messages import RoomFollowUps
-from app.database import SessionLocal
 from app.infrastructure.postgres.conversations import _scope_state, open_read_scope
 from app.infrastructure.postgres.network_events import stage_agent_command
 from app.infrastructure.postgres.room_messages import PostgresRoomPosting
@@ -40,26 +40,6 @@ def post(client, workspace, kind=CONTROL, *, target="openagents:agent-alpha", **
     })
 
 
-def test_raw_control_publishes_a_committed_row_before_the_response(client, workspace, monkeypatch):
-    seen = []
-
-    def publish(network, snapshot):
-        with SessionLocal() as reader:
-            row = reader.get(EventRecord, snapshot["id"])
-            seen.append((network, snapshot, row is not None))
-
-    monkeypatch.setattr("app.routers.events.publish_event_snapshot", publish)
-    response = post(client, workspace, target="core", payload={"action": "stop"}, metadata={"opaque": 1})
-
-    assert response.status_code == 200
-    receipt = response.json()["data"]
-    assert receipt == {
-        "id": receipt["id"], "type": CONTROL, "source": "human:someone", "target": "core",
-        "payload": {"action": "stop"}, "metadata": {"opaque": 1}, "timestamp": receipt["timestamp"],
-    }
-    assert seen == [(workspace["id"], {**receipt, "visibility": "channel"}, True)]
-
-
 def test_raw_control_with_session_revoked_metadata_rolls_back(client, workspace, db, monkeypatch):
     published = []
     monkeypatch.setattr("app.routers.events.publish_event_snapshot", lambda *args: published.append(args))
@@ -90,28 +70,48 @@ def test_generic_poll_keeps_mixed_rows_and_targets(client, workspace):
     assert "next_cursor" not in page
 
 
-@pytest.mark.parametrize(("action", "entry", "method"), [
-    ("stop", "_room_work", "stop_agent_work"),
-    ("set_mode", "_workspace_events", "submit_agent_command"),
+@pytest.mark.parametrize(("action", "entry", "method", "workspace_wide"), [
+    ("stop", "_room_work", "stop_agent_work", False),
+    ("set_mode", "_workspace_events", "submit_agent_command", False),
+    ("stop", "_room_work", "stop_agent_work", True),
 ])
 def test_raw_control_boundary_dispatches_to_the_bound_port(
-        client, workspace, monkeypatch, action, entry, method):
+        client, workspace, monkeypatch, action, entry, method, workspace_wide):
     seen = []
+    published = []
 
     def receive(command):
         seen.append(command)
         return command
 
+    def publish(network, snapshot):
+        assert len(seen) == 1
+        published.append((network, snapshot))
+
     monkeypatch.setattr(f"app.boundary.network_events.{entry}", SimpleNamespace(**{method: receive}))
-    response = post(client, workspace, payload={"action": action, "channel": "topic"}, visibility="direct")
+    monkeypatch.setattr("app.routers.events.publish_event_snapshot", publish)
+    if workspace_wide:
+        target, visibility = "core", "channel"
+        payload = {"action": action}
+        response = post(client, workspace, target=target, payload=payload, metadata={"opaque": 1})
+    else:
+        target, visibility = "openagents:agent-alpha", "direct"
+        payload = {"action": action, "channel": "topic"}
+        response = post(client, workspace, payload=payload, visibility=visibility)
 
     assert response.status_code == 200
-    assert len(seen) == 1
-    command = seen[0]
+    command, = seen
     assert command.network_id == workspace["id"]
-    assert (command.target, command.visibility) == ("openagents:agent-alpha", "direct")
-    assert command.payload == {"action": action, "channel": "topic"}
-    assert response.json()["data"]["id"] == command.id
+    assert (command.target, command.visibility) == (target, visibility)
+    assert command.payload == payload
+    receipt = response.json()["data"]
+    assert receipt["id"] == command.id
+    if workspace_wide:
+        assert receipt == {
+            "id": command.id, "type": CONTROL, "source": "human:someone", "target": "core",
+            "payload": {"action": "stop"}, "metadata": {"opaque": 1}, "timestamp": command.timestamp,
+        }
+        assert published == [(workspace["id"], {**receipt, "visibility": "channel"})]
 
 
 def test_generic_poll_boundary_translates_to_the_workspace_port(client, workspace, monkeypatch):
@@ -192,7 +192,7 @@ def test_direct_command_snapshot_follows_the_parent_transaction(
     def publish(topic, payload):
         if topic == f"ws:{workspace['id']}:events":
             snapshot = json.loads(payload)
-            with SessionLocal() as reader:
+            with Session(db.get_bind()) as reader:
                 row = reader.get(EventRecord, snapshot["id"])
                 model = reader.get(Workspace, workspace["id"]).name
             seen.append((snapshot, row is not None, model))

@@ -4,11 +4,12 @@ from collections.abc import Collection
 from contextlib import contextmanager
 from dataclasses import replace
 
+from app.business.access import Principal
 from app.business.conversations import UnitOfWork
 from app.business.message_identity import human_sender_email
 from app.business.room_names import PERSONAL_ONLY, is_assistant_room, normalize_visibility
 from app.business.rooms import (
-    Grants, RoomAccess, RoomDraft, RoomLifecycleEvent, Rooms, RoomTransferStatus, WorkspaceCollaborators,
+    Grants, RoomAccess, RoomCreation, RoomDraft, RoomLifecycleEvent, Rooms, RoomTransferStatus, WorkspaceCollaborators,
 )
 from app.business.shared_facts import Access, Agents
 
@@ -48,6 +49,21 @@ class RoomLifecycle:
         except Exception:
             self.work.rollback()
             raise
+
+    def check_room_create(self, person: Principal, request: RoomCreation) -> RoomCreation:
+        """Bind a signed creator and check direct rights before staging a room."""
+        email = person.email
+        assert email is not None
+        names = list(request.get("participants") or [])
+        if master := request.get("master"):
+            names.append(master)
+        for name in names:
+            agent = self.agents.agent(name)
+            if agent is None or agent.status == "removed" or not self.access.can_use_agent(
+                person, agent, room_sharing=False,
+            ):
+                raise RoomLifecycleRejected("You do not have direct access to this agent")
+        return {**request, "creator_email": email, "owner_email": email}
 
     def create_room(self, change: RoomLifecycleEvent) -> RoomLifecycleEvent:
         with self._transaction():

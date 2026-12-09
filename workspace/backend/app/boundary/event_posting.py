@@ -14,7 +14,7 @@ from app.boundary.agent_lifecycle import post_agent_lifecycle
 from app.boundary.conversations import classify_task_post, post_room_event, route_room_completion
 from app.boundary.event_tasks import schedule_deferred_routing, schedule_message_followups
 from app.boundary.network_events import post_control_event, record_network_event
-from app.boundary.room_lifecycle import post_room_lifecycle
+from app.boundary.room_lifecycle import check_room_create, post_room_lifecycle
 from app.business.agent_lifecycle import AGENT_LIFECYCLE_EVENTS, AgentLifecycleKind, AgentLifecycleRejected
 from app.business.direct_messages import SESSION_REVOKED, DeliveryConflict
 from app.business.network_events import CONTROL_EVENT, CommandSessionRevoked
@@ -104,25 +104,13 @@ def prepare_event_post(body: SendEventRequest, db, workspace, x_workspace_token,
         source, payload = _attribute_direct_sender(db, workspace, x_workspace_token, authorization,
                                                    source, payload)
         if body.type == "network.channel.create":
-            # The browser's generic human:user source is not an identity.
-            # Always bind a new thread to the authenticated creator, even when
-            # its selected human_participants list omits them. Never trust an
-            # owner supplied by a signed-in client over that identity.
             from app.boundary.access import resolve_viewer
             creator = resolve_viewer(db, workspace, x_workspace_token, authorization)
             if creator.kind == "human" and creator.email:
-                payload = dict(payload or {})
-                payload["creator_email"] = creator.email
-                payload["owner_email"] = creator.email
-                from app.boundary.access import can_start_agent_thread
-                from app.models import WorkspaceMember
-                names = list(payload.get("participants") or [])
-                if payload.get("master"):
-                    names.append(payload["master"])
-                for name in names:
-                    member = db.get(WorkspaceMember, (str(workspace.id), name))
-                    if not member or member.status == "removed" or not can_start_agent_thread(db, str(workspace.id), creator, member):
-                        raise EventPostRefused(ResponseCode.FORBIDDEN, "You do not have direct access to this agent")
+                try:
+                    payload = check_room_create(db, str(workspace.id), creator, payload or {})
+                except RoomLifecycleRejected as exc:
+                    raise EventPostRefused(ResponseCode.FORBIDDEN, str(exc)) from exc
 
     # Who Yumi acts for is the server's to say: drop any client copy, then
     # record the signed-in sender of a message.

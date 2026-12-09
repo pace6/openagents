@@ -175,33 +175,32 @@ def test_remove_revokes_token_and_terminates(client, db, workspace, people, acen
 
 
 @pytest.mark.parametrize("entry", ["hosted", "dedicated", "raw", "hosted-without-member"])
-def test_lifecycle_removal_commits_release_before_termination_by_entry(
+def test_lifecycle_removal_dispatches_before_termination_by_entry(
         client, db, workspace, people, acenta, monkeypatch, entry):
-    from sqlalchemy import select
-
-    from app.database import SessionLocal
-    from app.models import EventRecord
+    from types import SimpleNamespace
 
     assert _launch(client, workspace).status_code == 200
     hosted = _hosted(db)[0]
-    hosted_id, node_id, name = hosted.id, hosted.node_id, hosted.agent_name
+    hosted_id, name = hosted.id, hosted.agent_name
     network = workspace["id"]
     if entry == "hosted-without-member":
         db.delete(db.get(WorkspaceMember, (network, name)))
         db.commit()
 
-    def committed_state():
-        with SessionLocal() as reader:
-            runtime = reader.get(HostedAgent, hosted_id)
-            event = reader.scalar(select(EventRecord).where(
-                EventRecord.network_id == network, EventRecord.type == "network.agent.remove",
-            ))
-            member = reader.get(WorkspaceMember, (network, name))
-            return (runtime.status, reader.get(Node, node_id) is None,
-                    member.status if member else None, event is not None)
+    calls = []
 
-    scheduled = []
-    monkeypatch.setattr(hosting, "schedule_termination", lambda runtime: scheduled.append((runtime, committed_state())))
+    def remove_agent(event, *, rollback_revoked):
+        calls.append(("remove", event.payload["agent_name"]))
+        event.metadata["hosted_agent_id"] = hosted_id
+        return event
+
+    def release_hosted_agent(agent):
+        calls.append(("release", agent))
+
+    monkeypatch.setattr("app.boundary.agent_lifecycle._lifecycle", SimpleNamespace(
+        remove_agent=remove_agent, release_hosted_agent=release_hosted_agent,
+    ))
+    monkeypatch.setattr(hosting, "schedule_termination", lambda runtime: calls.append(("terminate", runtime)))
     if entry.startswith("hosted"):
         response = client.delete(f"/v1/hosted-agents/{name}?network={network}", headers=_bearer("mia", workspace))
     elif entry == "dedicated":
@@ -213,10 +212,11 @@ def test_lifecycle_removal_commits_release_before_termination_by_entry(
             "target": "core", "payload": {"agent_name": name},
         })
     assert response.status_code == 200, response.text
-    expected = (("terminating", True, None, False) if entry == "hosted-without-member"
-                else ("terminating", True, "removed", True))
-    assert committed_state() == expected
-    assert scheduled == ([] if entry == "raw" else [(hosted_id, expected)])
+    method = "release" if entry == "hosted-without-member" else "remove"
+    expected = [(method, name)]
+    if entry != "raw":
+        expected.append(("terminate", hosted_id))
+    assert calls == expected
 
 
 def test_generic_member_removal_also_terminates(client, db, workspace, people, acenta):

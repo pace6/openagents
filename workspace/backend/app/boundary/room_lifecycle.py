@@ -7,6 +7,7 @@ from openagents.core.onm_mods import EventRejected
 from app.event_context import EventContext
 from app.boundary.event_access import authorize_event
 
+from app.business.access import Principal
 from app.business.room_lifecycle import RoomLifecycleRejected, RoomTransferAuditFailed
 from app.business.rooms import RoomCreation, RoomLifecycleEvent, RoomLifecycleKind, RoomLifecyclePort, RoomTransferStatus
 
@@ -19,6 +20,11 @@ def bind_room_lifecycle(operations: RoomLifecyclePort, open_scope):
     global _rooms, _open_scope
     _rooms = operations
     _open_scope = open_scope
+
+
+def check_room_create(db, workspace_id: str, person: Principal, request: RoomCreation) -> RoomCreation:
+    with _open_scope(db, workspace_id):
+        return _rooms.check_room_create(person, request)
 
 
 def _change(event):

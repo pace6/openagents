@@ -376,7 +376,10 @@ A main use case is an actor's goal and why it matters. Its sub use cases are the
 |===
 |Sub use case |Driving port |Driven ports
 |Participant, Service or System: create a room with its members. If visibility is unspecified, use this default. When the event's source is a person (`human:`) and it names a creator email, the room is private; otherwise it is public. |`create++_++room(participant++_++or++_++service++_++or++_++system, title, visibility, members)` |`Rooms.room`, `Agents.builtin++_++assistant`, `Rooms.agent++_++names`, `Rooms.human++_++emails`, `Rooms.create`, `Rooms.add++_++person`, `Rooms.add++_++agent`, `Rooms.append++_++lifecycle++_++event`, `WorkspaceCollaborators.ensure++_++collaborator`, `Grants.available++_++groups`, `Grants.grant++_++room`
+|Signed person: check a raw room creation request |`check++_++room++_++create(person, request)` |`Agents.agent`, `Access.can++_++use++_++agent` (without room sharing)
 |===
+
+The raw room-create entry calls the read-only check for a signed person. Hub delegation uses the same entry preparation. The request returns with that person as creator and owner. Each named participant and master must exist, have a status other than "removed", and be an agent the person may start directly. Otherwise the entry answers 403 "You do not have direct access to this agent". The check precedes the raw idempotency and event credential checks.
 
 Issue, task, sharing and service entries stage room creation through `stage++_++create++_++room`. Each parent commits the room and its event at its room-creation step. Linking the room or starting work follows in the parent's later transaction or transactions.
 

@@ -146,6 +146,37 @@ def room_value(name="room", *, owner="owner@example.test", master=None, visibili
                 last_event_at=None)
 
 
+@pytest.mark.parametrize(("creation", "status"), [
+    pytest.param({"participants": ["helper"]}, None, id="missing-agent"),
+    pytest.param({"participants": ["helper"]}, "removed", id="removed-agent"),
+    pytest.param({"participants": ["helper"]}, "online", id="room-sharing-only"),
+    pytest.param({"master": "helper"}, None, id="master-only"),
+])
+def test_room_create_check_refuses_an_agent_the_signer_cannot_start_directly(ports, creation, status):
+    operation, work, rooms, access = ports
+    person = Principal("human", email="mia@acme.test", role="member")
+    if status is not None:
+        access.agents.agents["helper"] = agent_value("helper", status=status)
+        rights = access.usable_agents if status == "removed" else access.room_shared_agents
+        rights.add((person, "helper"))
+
+    with pytest.raises(RoomLifecycleRejected, match="You do not have direct access to this agent"):
+        operation.check_room_create(person, creation)
+
+    assert not rooms.rooms and not rooms.events and work.commits == 0
+
+
+def test_room_create_check_uses_the_signer_as_creator_and_owner(ports):
+    operation, work, rooms, _ = ports
+    person = Principal("human", email="mia@acme.test", role="member")
+    request = {"name": "bound-creator", "creator_email": "adam@acme.test", "owner_email": "adam@acme.test"}
+
+    checked = operation.check_room_create(person, request)
+
+    assert checked == {**request, "creator_email": person.email, "owner_email": person.email}
+    assert not rooms.rooms and not rooms.events and work.commits == 0
+
+
 def test_room_create_saves_its_initial_roster_and_group_access_in_one_commit(ports):
     operation, work, rooms, access = ports
     access.groups.add("in-this-workspace")
@@ -180,19 +211,23 @@ def test_room_create_uses_the_explicit_director_instead_of_the_creator(ports):
     assert rooms.rooms["handed"].director_email == "mia@acme.test"
 
 
-@pytest.mark.parametrize(("payload", "expected"), [
-    ({"name": "assistant-note-v1-7c3a8f91-example"}, "reserved_channel_forbidden"),
-    ({"participants": ["yumi"]}, "personal assistant"),
-    ({"resume_from": "private", "creator_email": "outsider@example.test"}, "private_resume"),
+@pytest.mark.parametrize(("payload", "expected", "metadata"), [
+    ({"name": "assistant-note-v1-7c3a8f91-example"}, "reserved_channel_forbidden", {}),
+    ({"participants": ["yumi"]}, "personal assistant", {}),
+    ({"resume_from": "private", "creator_email": "outsider@example.test"}, "private_resume", {}),
+    ({"resume_from": "private", "creator_email": "owner@example.test",
+      "human_participants": ["outsider@example.test"]}, "private_resume", {}),
+    ({"name": "rolled-back-room"}, "session_revoked", {"session_error": "session_revoked"}),
 ])
-def test_room_create_does_not_save_a_refused_room(ports, payload, expected):
+def test_room_create_does_not_save_a_refused_room(ports, payload, expected, metadata):
     operation, work, rooms, _ = ports
     rooms.workspace_agents.agents["yumi"] = agent_value("yumi", builtin_assistant=True)
     rooms.rooms["private"] = room_value("private", visibility="private")
     rooms.people["private"] = {"owner@example.test"}
     with pytest.raises(RoomLifecycleRejected, match=expected):
-        operation.create_room(change(RoomLifecycleKind.CREATE, payload))
-    assert list(rooms.rooms) == ["private"] and rooms.events == []
+        operation.create_room(change(RoomLifecycleKind.CREATE, payload, metadata=metadata))
+    if not metadata:
+        assert list(rooms.rooms) == ["private"] and rooms.events == []
     assert work.commits == 0 and work.rollbacks == 1
 
 
@@ -203,18 +238,33 @@ def test_room_creation_can_stage_in_a_parents_transaction(ports):
     assert work.marked and work.commits == 0 and rooms.events == [event]
 
 
-def test_repeat_and_incomplete_membership_changes_still_append_events(ports):
+@pytest.mark.parametrize("has_master", [False, True], ids=["first-agent", "existing-master"])
+def test_repeat_and_incomplete_membership_changes_still_append_events(ports, has_master):
     operation, work, rooms, _ = ports
-    rooms.rooms["room"] = room_value()
-    addition = change(RoomLifecycleKind.ADD, {"channel": "room", "agent_name": "new"}, source="openagents:new")
-    operation.add_member(addition, None, None)
-    operation.add_member(addition, None, None)
-    operation.remove_member(change(RoomLifecycleKind.REMOVE, {"channel": "room"}), None, None)
-    assert rooms.agents["room"] == ["new"]
-    assert rooms.rooms["room"].master_agent == "new"
-    assert [e.type for e in rooms.events] == [RoomLifecycleKind.ADD, RoomLifecycleKind.ADD, RoomLifecycleKind.REMOVE]
+    agent = "a-agent" if has_master else "new"
+    room = "roster-room" if has_master else "room"
+    rooms.rooms[room] = room_value(room, master="z-agent" if has_master else None)
+    if has_master:
+        rooms.agents[room] = ["z-agent", agent]
+    addition = change(RoomLifecycleKind.ADD, {"channel": room, "agent_name": agent}, source=f"openagents:{agent}")
+    calls = [(operation.add_member, addition), (operation.add_member, addition)]
+    if has_master:
+        incomplete = change(RoomLifecycleKind.ADD, {"channel": room}, source=f"openagents:{agent}")
+        leave = change(RoomLifecycleKind.REMOVE, {"channel": room, "agent_name": "z-agent"}, source="openagents:z-agent")
+        calls.extend([(operation.add_member, incomplete), (operation.remove_member, leave)])
+    else:
+        incomplete = change(RoomLifecycleKind.REMOVE, {"channel": room})
+        calls.append((operation.remove_member, incomplete))
+
+    receipts = [apply(replace(event, id=f"event-{index}"), None, None)
+                for index, (apply, event) in enumerate(calls)]
+
+    assert rooms.agents[room] == [agent]
+    assert rooms.rooms[room].master_agent == agent
+    assert [e.type for e in rooms.events] == [event.type for _, event in calls]
     assert all(e.target == "core" for e in rooms.events)
-    assert work.commits == 3
+    assert len({receipt.id for receipt in receipts}) == len(calls)
+    assert work.commits == len(calls)
 
 
 @pytest.mark.parametrize(("names", "successor"), [(["old", "alpha", "zulu"], "alpha"), (["old"], None)])
@@ -226,6 +276,20 @@ def test_removing_the_master_uses_the_first_remaining_member_in_port_order(ports
     assert "old" not in rooms.agents["room"]
     assert rooms.rooms["room"].master_agent == successor
     assert len(rooms.events) == 1 and work.commits == 1
+
+
+def test_raw_transfer_records_only_the_audit(ports):
+    operation, work, rooms, _ = ports
+    owner = "room-owner@example.test"
+    rooms.rooms["hand-off"] = room_value("hand-off", owner=owner)
+    audit = replace(change(RoomLifecycleKind.TRANSFER, {"to": "room-member@example.test"},
+                           source=f"human:{owner}"), target="channel/hand-off")
+
+    saved = operation.record_transfer(audit)
+
+    assert rooms.rooms["hand-off"].owner_email == owner
+    assert rooms.events == [saved] and saved.payload == audit.payload
+    assert work.commits == 1
 
 
 def test_transfer_stages_the_owner_and_audit_without_committing_the_parent_transaction(ports):

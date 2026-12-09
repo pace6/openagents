@@ -36,9 +36,10 @@ class MemoryRoomPosts:
 
 
 class ExistingRoom:
-    def __init__(self, name, rooms):
+    def __init__(self, name, rooms, check_room_create):
         self.name = name
         self.rooms = rooms
+        self.check_room_create = check_room_create
 
     def create_room(self, change):
         return replace(change, metadata={**change.metadata, "channel_name": self.name})
@@ -57,8 +58,8 @@ def room_posts(monkeypatch, workspace):
     posts = MemoryRoomPosts(workspace["channel"]["name"])
     monkeypatch.setattr(conversations, "_room_posts", (posts, scope))
     monkeypatch.setattr(conversations, "_staging", (posts, None, scope, None))
-    monkeypatch.setattr(room_lifecycle, "_rooms", ExistingRoom(workspace["channel"]["name"], posts.rules.rooms))
-    monkeypatch.setattr(room_lifecycle, "_open_scope", scope)
+    rooms = ExistingRoom(workspace["channel"]["name"], posts.rules.rooms, room_lifecycle._rooms.check_room_create)
+    monkeypatch.setattr(room_lifecycle, "_rooms", rooms)
     return posts
 
 

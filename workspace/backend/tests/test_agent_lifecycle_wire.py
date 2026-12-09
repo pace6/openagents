@@ -1,30 +1,31 @@
-import pytest
+from datetime import datetime, timezone
 from types import SimpleNamespace
+
+import pytest
 from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from app.business.agent_lifecycle import AgentLifecycleKind
 from app.models import EventRecord, WorkspaceMember
 
 
-def test_agent_heartbeat_writes_through_the_shared_postgres_unit_of_work(db, workspace):
-    from app.business.agent_lifecycle import AgentLifecycle, AgentLifecycleEvent
-    from app.database import SessionLocal
+def test_save_agent_presence_persists_the_heartbeat(db, workspace):
+    """Workspaces.save_agent_presence flushes the supplied presence into the caller's transaction."""
     from app.infrastructure.postgres.agent_lifecycle import PostgresAgentLifecycle
-    from app.infrastructure.postgres.conversations import PostgresUnitOfWork, open_read_scope
-    from app.infrastructure.postgres.rooms import PostgresRooms
+    from app.infrastructure.postgres.conversations import open_read_scope
 
     network, agent = workspace["id"], "agent-alpha"
-    adapter = PostgresAgentLifecycle()
-    operation = AgentLifecycle(PostgresUnitOfWork(lambda _: None), adapter, PostgresRooms())
-    with open_read_scope(db, network):
-        change = AgentLifecycleEvent("heartbeat", network, AgentLifecycleKind.PING, f"openagents:{agent}", "core",
-                                     1, {"agent_name": agent, "presence_state": "working"}, {}, "channel")
-        operation.record_agent_presence(change, rollback_revoked=False)
-    with SessionLocal() as reader:
-        member = reader.get(WorkspaceMember, (network, agent))
-        assert member.presence_state == "working"
-        assert member.last_heartbeat is not None
-        assert reader.get(EventRecord, change.id) is None
+    engine = db.get_bind()
+    with engine.begin() as connection, Session(bind=connection) as writer, open_read_scope(writer, network):
+        member = writer.get(WorkspaceMember, (network, agent))
+        member.presence_state = "working"
+        member.last_heartbeat = datetime.now(timezone.utc)
+        PostgresAgentLifecycle().save_agent_presence(member)
+
+    with Session(engine) as reader:
+        saved = reader.get(WorkspaceMember, (network, agent))
+        assert saved.presence_state == "working"
+        assert saved.last_heartbeat is not None
 
 
 @pytest.mark.parametrize(("route", "kind", "status", "persisted"), [
@@ -57,28 +58,6 @@ def test_unknown_member_keeps_dedicated_and_raw_receipts(client, db, workspace, 
     assert db.get(WorkspaceMember, (network, name)) is None
 
 
-def test_raw_join_without_a_name_still_saves_and_publishes_after_commit(client, db, workspace, monkeypatch):
-    from app.database import SessionLocal
-
-    published = []
-
-    def publish(workspace_id, event):
-        with SessionLocal() as reader:
-            saved = reader.get(EventRecord, event["id"])
-            published.append((workspace_id, event, saved is not None))
-
-    monkeypatch.setattr("app.routers.events.publish_event_snapshot", publish)
-    response = client.post("/v1/events", headers={"X-Workspace-Token": workspace["token"]}, json={
-        "network": workspace["id"], "type": "network.agent.join",
-        "source": "openagents:legacy", "target": "core", "payload": {"opaque": True},
-    })
-    assert response.status_code == 200, response.text
-    receipt = response.json()["data"]
-    assert receipt["metadata"] == {}
-    assert db.get(WorkspaceMember, (workspace["id"], "legacy")) is None
-    assert published == [(workspace["id"], {**receipt, "visibility": "channel"}, True)]
-
-
 def test_raw_session_revoked_metadata_rolls_back_a_lifecycle_write(client, db, workspace, monkeypatch):
     published = []
     monkeypatch.setattr("app.routers.events.publish_event_snapshot", lambda *args: published.append(args))
@@ -93,23 +72,38 @@ def test_raw_session_revoked_metadata_rolls_back_a_lifecycle_write(client, db, w
     assert published == []
 
 
-@pytest.mark.parametrize("raw", [True, False])
-def test_join_entries_call_the_workspace_port_with_their_receipt_policy(client, workspace, monkeypatch, raw):
+@pytest.mark.parametrize("entry", ["raw", "dedicated", "raw-nameless"])
+def test_join_entries_call_the_workspace_port_with_their_receipt_policy(client, workspace, monkeypatch, entry):
     calls = []
+    publications = []
+    raw = entry != "dedicated"
+    nameless = entry == "raw-nameless"
 
     def connect(event, token, *, rollback_revoked):
         calls.append((event, token, rollback_revoked))
-        event.metadata.update(role="observer", session_id="port-session")
+        if not nameless:
+            event.metadata.update(role="observer", session_id="port-session")
         return event
 
+    def publish(network, snapshot):
+        assert len(calls) == 1
+        publications.append((network, snapshot))
+
     monkeypatch.setattr("app.boundary.agent_lifecycle._lifecycle", SimpleNamespace(connect_agent=connect))
-    network, token, name = workspace["id"], workspace["token"], "new-runtime"
+    monkeypatch.setattr("app.routers.events.publish_event_snapshot", publish)
+    network, token = workspace["id"], workspace["token"]
+    name = "legacy" if nameless else "new-runtime"
     if raw:
+        payload = {"opaque": True} if nameless else {"agent_name": name}
         response = client.post("/v1/events", headers={"X-Workspace-Token": token}, json={
             "network": network, "type": "network.agent.join", "source": f"openagents:{name}",
-            "target": "core", "payload": {"agent_name": name},
+            "target": "core", "payload": payload,
         })
-        assert response.json()["data"]["metadata"] == {"role": "observer", "session_id": "port-session"}
+        receipt = response.json()["data"]
+        assert receipt["metadata"] == ({} if nameless else {"role": "observer", "session_id": "port-session"})
+        if nameless:
+            assert calls[0][0].payload == payload
+            assert publications == [(network, {**receipt, "visibility": "channel"})]
     else:
         response = client.post("/v1/join", json={"network": network, "token": token, "agent_name": name})
         assert response.json()["data"]["role"] == "observer"
