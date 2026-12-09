@@ -4,7 +4,7 @@ from collections.abc import Callable, Collection, Mapping
 from typing import Protocol
 
 from app.business.access import Principal
-from app.business.conversations import Message, Messages, RoomActivity, merge_read_markers
+from app.business.conversations import Message, Messages, RoomUnread, merge_read_markers
 from app.business.shared_facts import Access
 
 # Clients show "99+" above 99, so a room's unread count stops here.
@@ -20,7 +20,7 @@ class RoomListPort(Protocol):
                            dm_addresses: tuple[str, ...] | None) -> Mapping[str, Message]: ...
 
     def read_room_activity(self, viewer: Principal, sent_markers: Mapping[str, int],
-                           rooms: Collection[str]) -> Mapping[str, RoomActivity]: ...
+                           rooms: Collection[str]) -> Mapping[str, RoomUnread]: ...
 
 
 class RoomList:
@@ -38,7 +38,7 @@ class RoomList:
         return self.messages.latest_per_room(type_prefix, self.access.hidden_rooms(viewer), dm_addresses)
 
     def read_room_activity(self, viewer: Principal, sent_markers: Mapping[str, int],
-                           rooms: Collection[str]) -> Mapping[str, RoomActivity]:
+                           rooms: Collection[str]) -> Mapping[str, RoomUnread]:
         """A room's marker is the newer of the stored and the sent one; only the markers
         of the rooms asked about that are not hidden are counted."""
         markers = dict(sent_markers)

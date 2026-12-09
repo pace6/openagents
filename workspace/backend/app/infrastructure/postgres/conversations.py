@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session, SessionTransaction
 
 from app.business.conversations import (
     AppendedMessage, AssistantHistory, AsyncEffect, DirectHistory, GuestHistory, HistoryAnchor, HistorySelection,
-    Message, Page, Poll, RoomActivity, RoomHistory, SnapshotHistory, UnknownHistoryCursor,
+    Message, Page, Poll, RoomHistory, RoomUnread, SnapshotHistory, UnknownHistoryCursor,
 )
 from app.business.direct_messages import DeliveryConflict, NO_RESPONSE
 from app.infrastructure.direct_message_effects import DirectPostEffects
@@ -397,7 +397,7 @@ class PostgresMessages:
         store = _scope_state.get().store
         activity = EventStore(store.db, store.workspace_id, Service()).read_room_activity(
             markers, viewer_email, cutoff, cap)
-        return {name: RoomActivity(**values) for name, values in activity.items()}
+        return {name: RoomUnread(**values) for name, values in activity.items()}
 
 
 class PostgresDirectMessageStore(PostgresMessages):

@@ -268,14 +268,14 @@ class Messages(MessageReads, Protocol):
         ...
 
     def room_activity(self, markers: Mapping[str, int], viewer_email: str, cutoff: int,
-                      cap: int) -> Mapping[str, "RoomActivity"]:
+                      cap: int) -> Mapping[str, "RoomUnread"]:
         """By marked room: the incoming chat after its marker and inside the window,
         up to the cap, and the newest agent reply among them requested by the viewer."""
         ...
 
 
 @dataclass(frozen=True)
-class RoomActivity:
+class RoomUnread:
     read_at: int
     unread_count: int
     completion_at: int | None

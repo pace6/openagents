@@ -3,7 +3,7 @@
 import pytest
 
 from app.business.access import Principal
-from app.business.conversations import Message, RoomActivity
+from app.business.conversations import Message, RoomUnread
 from app.business.direct_chats import dm_pair_visible
 from app.business.room_list import RoomList
 from tests.unit.shared_facts import MemoryAccess
@@ -50,7 +50,7 @@ class MemoryMessages:
                           key=lambda m: m.timestamp, reverse=True)[:cap]
             done = [m.timestamp for m in rows if viewer_email and m.source.startswith("openagents:")
                     and (m.metadata or {}).get("requester_email") == viewer_email]
-            out[room] = RoomActivity(read_at, len(rows), max(done) if done else None)
+            out[room] = RoomUnread(read_at, len(rows), max(done) if done else None)
         return out
 
 
@@ -102,8 +102,8 @@ def test_a_rooms_marker_is_the_newer_of_the_stored_and_the_sent(who, stored, sen
 
 
 @pytest.mark.parametrize("who,expected", [
-    (ADAM, RoomActivity(100, 1, 150)),
-    (MIA, RoomActivity(100, 2, None)),
+    (ADAM, RoomUnread(100, 1, 150)),
+    (MIA, RoomUnread(100, 2, None)),
 ], ids=["adam", "mia"])
 def test_only_markers_of_rooms_asked_about_and_not_hidden_count_and_activity_is_per_viewer(who, expected):
     messages = MemoryMessages([
