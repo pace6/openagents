@@ -19,6 +19,7 @@ class MemoryApproval:
         self.committed = {}
         self.may_edit = False
         self.wake = None
+        self.messages = []
 
     def open(self):
         self.calls.append("open")
@@ -87,7 +88,9 @@ class MemoryApproval:
 
     def prepare(self, workspace, draft):
         assert workspace is self.workspace_row
-        return SimpleNamespace(id="message", payload=draft.payload)
+        metadata = {"approval_id": draft.approval_id,
+                    "target_agents": list(draft.targets) if draft.targets else ["__no_response__"]}
+        return SimpleNamespace(id="message", source=draft.source, payload=draft.payload, metadata=metadata)
 
     def message_credential(self, workspace):
         assert workspace is self.workspace_row
@@ -96,6 +99,7 @@ class MemoryApproval:
 
     async def stage(self, workspace, message, *, pinned):
         self.calls.append(("stage", pinned, message.payload.get("sender_name")))
+        self.messages.append(message)
         return True
 
     def refused(self, workspace):

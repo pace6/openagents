@@ -4,7 +4,6 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
-import httpx
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import delete, event, select
@@ -21,7 +20,7 @@ from tests.approval_helpers import ask, ask_public, decide, publish_file, upload
 from tests.characterization_helpers import (
     join_share_guest, machine, published_share, saved, share_token, sign_in,  # noqa: F401
 )
-from tests.scheduler_helpers import room, route, run_due_pass
+from tests.scheduler_helpers import room, route
 
 
 def assert_error(response, status, message):
@@ -493,112 +492,6 @@ def test_public_share_failure_keeps_the_approval_pending(
         row = reader.get(ApprovalRequest, approval_id)
         assert (row.status, row.resolved_by, row.resolution_event_id) == ("pending", None, None)
         assert reader.scalar(select(PublicShare.id).where(PublicShare.resource_id == file_id)) is None
-
-
-@pytest.mark.parametrize("decision", ["approve", "reject", "expire", "partial"])
-def test_hosted_decision_delivery_and_connector_poll_are_independent(
-    client, db, workspace, sign_in, monkeypatch, decision,
-):
-    from app.services import hermes_agent
-
-    owner = sign_in(workspace, "bot-owner", "owner")
-    reviewer = sign_in(workspace, "first-reviewer")
-    sign_in(workspace, "second-reviewer")
-    ws_id = workspace["id"]
-    member = db.get(WorkspaceMember, (ws_id, "agent-alpha"))
-    member.owner_email = "bot-owner@issue.test"
-    cfg = CloudAgentConfig(workspace_id=ws_id, agent_name="agent-alpha", provider="changbot",
-                           model="changbot", api_key="test-provider-key", status="active")
-    db.add(cfg)
-    db.commit()
-    channel = workspace["channel"]["name"]
-    reference = run_reference(cfg, f"channel/{channel}", "human:bot-owner@issue.test")
-    response = saved(client.post("/v1/bot-tools", json={
-        "reference": reference, "tool": "workspace_request_approval",
-        "args": {"kind": "external_send", "action": "Ask before sending"},
-    }))
-    assert response["text"].startswith("PENDING:")
-
-    with Session(db.get_bind()) as writer:
-        approval = writer.scalar(select(ApprovalRequest).where(ApprovalRequest.workspace_id == ws_id))
-        approval_id = approval.id
-        if decision == "expire":
-            approval.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
-        if decision == "partial":
-            approval.assignee_email = None
-            approval.policy_requirements = {
-                "members": ["first-reviewer@issue.test", "second-reviewer@issue.test"],
-                "approved_by": [], "role_required": None, "role_approved": False,
-            }
-        writer.commit()
-
-    attempts = []
-    committed_at_start = []
-    monkeypatch.setenv("CHANGBOT_GATEWAY_URL", "https://approval-transport.test")
-
-    def provider(request):
-        attempts.append((request.method, request.url.path, request.headers.get("Idempotency-Key")))
-        if request.url.path.endswith("/capabilities"):
-            return httpx.Response(200, json={})
-        assert request.method == "POST" and request.url.path.endswith("/runs")
-        with Session(db.get_bind()) as reader:
-            approval = reader.get(ApprovalRequest, approval_id)
-            decision_post = reader.get(EventRecord, approval.resolution_event_id) if approval.resolution_event_id else None
-            committed_at_start.append((approval.status, decision_post.id if decision_post else None))
-        return httpx.Response(503, json={"detail": "Characterization provider unavailable"})
-
-    real_client = httpx.AsyncClient
-    monkeypatch.setattr(hermes_agent, "httpx", SimpleNamespace(
-        AsyncClient=lambda **kwargs: real_client(transport=httpx.MockTransport(provider), **kwargs),
-        Timeout=httpx.Timeout,
-    ))
-    if decision == "expire":
-        run_due_pass()
-    else:
-        resolved = saved(decide(client, workspace, approval_id, reviewer if decision == "partial" else owner,
-                               "reject" if decision == "reject" else "approve"))
-        assert resolved["status"] == {"approve": "approved", "reject": "rejected", "partial": "pending"}[decision]
-
-    def poll(target=None):
-        params = {"network": ws_id, "type": "workspace.message.posted"}
-        if target is None:
-            params["channel"] = channel
-        else:
-            params["target_agents"] = target
-        return saved(client.get("/v1/events", headers=machine(workspace), params=params))["events"]
-
-    agent_events = [item for item in poll("agent-alpha") if item["metadata"].get("approval_id") == approval_id]
-    other_events = [item for item in poll("agent-beta") if item["metadata"].get("approval_id") == approval_id]
-    starts = [(method, path, key) for method, path, key in attempts
-              if method != "GET" or not path.endswith("/capabilities")]
-    with Session(db.get_bind()) as reader:
-        approval = reader.get(ApprovalRequest, approval_id)
-        if decision == "partial":
-            assert approval.resolution_event_id is None
-            assert approval.policy_requirements["approved_by"] == ["first-reviewer@issue.test"]
-            assert agent_events == other_events == []
-            (notice,) = [item for item in poll() if item["metadata"].get("approval_id") == approval_id
-                         and item["source"] == "human:first-reviewer@issue.test"]
-            assert notice["payload"]["message_type"] == "approval"
-            assert notice["metadata"]["target_agents"] == ["__no_response__"]
-            assert starts == []
-            return
-        assert other_events == []
-        (wake,) = agent_events
-        assert wake["payload"]["approval"]["status"] == approval.status
-        assert wake["metadata"]["target_agents"] == ["agent-alpha"]
-        if decision == "approve":
-            (method, path, key), = starts
-            assert method == "POST" and path.endswith("/runs") and key == f"openagents-{wake['id']}"
-            assert committed_at_start == [("approved", wake["id"])]
-            assert approval.resolution_event_id == wake["id"]
-        else:
-            assert starts == []
-            if decision == "expire":
-                assert approval.status == "expired"
-                assert approval.resolution_event_id is None
-            else:
-                assert approval.resolution_event_id == wake["id"]
 
 
 def attach_private_agent(db, workspace, channel):

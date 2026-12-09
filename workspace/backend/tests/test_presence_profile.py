@@ -408,14 +408,3 @@ class TestHandoffRouting:
         r = self._post_handoff(client, workspace, ch, "agent-alpha", "agent-beta", {"explicit_targets": ["agent-beta"]})
         assert r.status_code == 200, r.text
         assert r.json()["data"]["metadata"]["target_agents"] == ["agent-beta"]
-
-    def test_handoff_survives_in_event_log(self, client, workspace):
-        _join(client, workspace, "agent-beta")
-        ch = workspace["channel"]["name"]
-        self._post_handoff(client, workspace, ch, "agent-alpha", "agent-beta")
-        r = client.get(f"/v1/events?network={workspace['id']}&channel={ch}&type=workspace.message&sort=desc&limit=50",
-                       headers=_tok(workspace))
-        assert r.status_code == 200
-        handoffs = [e for e in r.json()["data"]["events"] if (e.get("payload") or {}).get("handoff")]
-        assert len(handoffs) == 1
-        assert handoffs[0]["payload"]["handoff"]["request"] == "please deploy the eval model"

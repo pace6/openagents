@@ -53,6 +53,7 @@ def test_uncertain_named_condition_applies_and_partial_vote_keeps_task_parked(ap
     assert "safeguard retained" in initial["note"]
     assert initial["policy_requirements"]["members"] == ["other@test", "reviewer@test"]
     memory.calls.clear()
+    staged_before = len(memory.messages)
     pending = operation.decide_approval(memory.workspace_row, initial["id"], ApprovalCaller("reviewer@test", None, None),
                                         ApprovalDecision(DecisionKind.APPROVE, " note "))
     assert pending.approval["status"] == "pending"
@@ -61,6 +62,11 @@ def test_uncertain_named_condition_applies_and_partial_vote_keeps_task_parked(ap
     assert memory.calls[:3] == ["open", "lock", "actor"]
     assert memory.calls.count(("commit", ("pending",))) == 2
     assert memory.task_row.status == "need_input" and pending.wake is None
+    assert memory.records[0].resolution_event_id is None
+    (notice,) = memory.messages[staged_before:]
+    assert notice.source == "human:reviewer@test"
+    assert notice.payload["message_type"] == "approval"
+    assert notice.metadata["target_agents"] == ["__no_response__"]
 
 
 def test_named_reviewer_and_required_role_both_approve(approvals):
@@ -139,6 +145,10 @@ def test_terminal_decision_uses_current_actor_and_checks_row_before_access(appro
     if first is DecisionKind.APPROVE:
         effects.append(("delivery", True))
     assert memory.calls == effects
+    wake = memory.messages[-1]
+    assert wake.metadata["target_agents"] == ["agent"]
+    assert wake.payload["approval"]["status"] == status
+    assert memory.records[0].resolution_event_id == wake.id
     memory.calls.clear()
     with pytest.raises(ApprovalRefused, match=f"Approval is already {status}") as error:
         operation.decide_approval(memory.workspace_row, initial["id"], caller, ApprovalDecision(second, None))
@@ -178,6 +188,7 @@ def test_refused_unpinned_card_and_expiry_keep_existing_commit_boundaries(approv
     assert memory.calls.count(("commit", ("pending", "pending"))) == 1
     memory.calls.clear()
     memory.accepted = True
+    staged_before = len(memory.messages)
     expired = operation.expire_approvals(datetime.now(timezone.utc) + timedelta(days=2))
     assert expired == [first["id"], second["id"]]
     assert memory.calls == ["open", "flush", "event credential", ("stage", None, None), ("commit", ("expired", "expired")),
@@ -185,6 +196,7 @@ def test_refused_unpinned_card_and_expiry_keep_existing_commit_boundaries(approv
                             ("commit", ("expired", "expired"))]
     assert memory.task_row.status == "need_input"
     assert all(row.resolution_event_id is None for row in memory.records)
+    assert [notice.metadata["target_agents"] for notice in memory.messages[staged_before:]] == [["agent"], ["agent"]]
 
 
 def test_policy_refuses_the_first_invalid_rule_before_looking_up_later_members():

@@ -75,25 +75,6 @@ class TestJoinNetwork:
         })
         assert resp.status_code == 404
 
-    def test_join_creates_event(self, client, workspace):
-        """Joining generates a network.agent.join event in the event store."""
-        client.post("/v1/join", json={
-            "agent_name": "agent-beta",
-            "token": workspace["token"],
-            "network": workspace["id"],
-        })
-
-        # Check event store
-        resp = client.get("/v1/events", params={
-            "network": workspace["id"],
-            "type": "network.agent.join",
-        }, headers={"X-Workspace-Token": workspace["token"]})
-        events = resp.json()["data"]["events"]
-        assert len(events) >= 1
-        join_event = events[-1]
-        assert join_event["type"] == "network.agent.join"
-        assert join_event["source"] == "openagents:agent-beta"
-
 
 class TestJoinTokenOnly:
     """POST /v1/join — token-only join (no network field)."""

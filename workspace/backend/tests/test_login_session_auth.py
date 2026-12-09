@@ -493,42 +493,6 @@ class TestSessionLifecycle:
         # 5 new agents + 1 master (agent-alpha)
         assert len(agents) == 6
 
-    def test_join_generates_event_in_store(self, client, workspace):
-        """Join creates a network.agent.join event that can be polled."""
-        client.post("/v1/join", json={
-            "agent_name": "agent-evented",
-            "token": workspace["token"],
-            "network": workspace["id"],
-        })
-
-        resp = client.get("/v1/events", params={
-            "network": workspace["id"],
-            "type": "network.agent.join",
-        }, headers={"X-Workspace-Token": workspace["token"]})
-        events = resp.json()["data"]["events"]
-        sources = [e["source"] for e in events]
-        assert "openagents:agent-evented" in sources
-
-    def test_leave_generates_event_in_store(self, client, workspace):
-        """Leave creates a network.agent.leave event."""
-        client.post("/v1/join", json={
-            "agent_name": "agent-leaver",
-            "token": workspace["token"],
-            "network": workspace["id"],
-        })
-        client.post("/v1/leave", json={
-            "agent_name": "agent-leaver",
-            "network": workspace["id"],
-        })
-
-        resp = client.get("/v1/events", params={
-            "network": workspace["id"],
-            "type": "network.agent.leave",
-        }, headers={"X-Workspace-Token": workspace["token"]})
-        events = resp.json()["data"]["events"]
-        sources = [e["source"] for e in events]
-        assert "openagents:agent-leaver" in sources
-
     def test_heartbeat_updates_presence_without_storing_an_event(self, client, workspace, db):
         """Heartbeat refreshes last_heartbeat; pings are not kept as events."""
         from app.models import WorkspaceMember

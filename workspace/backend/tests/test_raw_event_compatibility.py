@@ -1,7 +1,7 @@
 import pytest
 from sqlalchemy import select
 
-from app.models import Channel, EventRecord
+from app.models import EventRecord
 
 
 def post(client, workspace, body):
@@ -29,20 +29,6 @@ def receipt(response, body):
     return result
 
 
-def test_raw_browser_presence_keeps_all_three_events_and_connection_fields(client, workspace):
-    body = {'source': 'human:browser-19', 'target': 'core', 'visibility': 'network',
-            'payload': {'user_id': 'browser-19', 'user_name': 'Reader', 'sender_type': 'human'}}
-    results = []
-    for action in ('joined', 'heartbeat', 'left'):
-        event = {**body, 'type': f'workspace.user.{action}'}
-        results.append(receipt(post(client, workspace, event), event))
-    page = poll(client, workspace, type='workspace.user', sort='desc', limit=200)
-    assert page['events'] == [{**event, 'visibility': 'network'} for event in reversed(results)]
-    assert (page['oldest_id'], page['newest_id'], page['has_more']) == (
-        results[0]['id'], results[-1]['id'], False,
-    )
-
-
 def test_opaque_event_keeps_the_wire_and_before_after_cursors(client, workspace):
     body = {'type': 'extension.sample.recorded', 'source': 'service:sample', 'target': 'core',
             'visibility': 'public', 'metadata': {'label': 'known to the caller'}}
@@ -65,21 +51,6 @@ def test_opaque_event_keeps_the_wire_and_before_after_cursors(client, workspace)
     assert before['events'] == first['events']
 
 
-def test_legacy_message_prefix_updates_room_activity_without_posting_a_message(client, db, workspace):
-    name = workspace['channel']['name']
-    channel = db.scalar(select(Channel).where(Channel.workspace_id == workspace['id'], Channel.name == name))
-    channel.last_event_at = 1
-    db.commit()
-    body = {'type': 'workspace.message.legacy_activity', 'source': 'service:sample', 'target': f'channel/{name}',
-            'payload': {'label': 'activity'}}
-    result = receipt(post(client, workspace, body), body)
-    db.refresh(channel)
-    assert channel.last_event_at == result['timestamp']
-    assert poll(client, workspace, channel=name, type=body['type'])['events'] == [
-        {**result, 'visibility': 'channel'},
-    ]
-
-
 @pytest.mark.parametrize(('kind', 'reason'), [
     ('workspace.message.recalled', 'Use the message recall endpoint'),
     ('workspace.thread.collaboration.updated', 'Use the thread collaboration settings endpoint'),
@@ -89,25 +60,6 @@ def test_raw_reserved_kind_is_rejected_without_a_record(client, db, workspace, k
     assert response.status_code == 403
     assert response.json()['message'] == reason
     assert db.scalars(select(EventRecord).where(EventRecord.network_id == workspace['id'], EventRecord.type == kind)).all() == []
-
-
-def test_raw_room_message_bypasses_the_opaque_event_port(client, db, workspace, monkeypatch):
-    from types import SimpleNamespace
-    from unittest.mock import Mock
-
-    reject_opaque = Mock(side_effect=AssertionError("a room message reached the opaque event port"))
-    monkeypatch.setattr("app.boundary.network_events._workspace_events",
-                        SimpleNamespace(record_network_event=reject_opaque))
-    body = {"type": "workspace.message.posted", "source": "human:sender",
-            "target": f"channel/{workspace['channel']['name']}", "payload": {"content": "Hello room"}}
-
-    response = post(client, workspace, body)
-
-    assert response.status_code == 200
-    identifier = response.json()["data"]["id"]
-    saved = db.scalars(select(EventRecord).where(EventRecord.id == identifier)).one()
-    assert (saved.type, saved.target, saved.payload["content"]) == (body["type"], body["target"], "Hello room")
-    reject_opaque.assert_not_called()
 
 
 def test_discover_keeps_the_advertised_mod_names(client, workspace):

@@ -77,8 +77,13 @@ def room_posts():
 
 def test_room_post_prepares_before_the_claim_and_a_retry_reads_the_saved_row(room_posts):
     posts, work, _, ports = room_posts
+    handoff = {"from": "agent-alpha", "to": "agent-beta", "request": "please deploy the eval model",
+               "context": "model id m-42, cluster staging", "output": "artifacts uploaded to /files/eval.tgz",
+               "next_owner": "agent-beta"}
     request = message(target="channel/room", visibility="channel")
+    request = replace(request, payload={**request.payload, "handoff": handoff})
     posted = asyncio.run(posts.post_message(request, key="retry")).message
+    assert work.saved[posted.id].payload["handoff"] == handoff
     work.saved[posted.id] = replace(posted, metadata={"orchestration": {"action": "next"}})
     retry = asyncio.run(posts.post_message(request, key="retry"))
 

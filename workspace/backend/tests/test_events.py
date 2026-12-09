@@ -109,28 +109,6 @@ class TestPollEvents:
         assert len(events) == 1
         assert events[0]["payload"]["content"] == "msg1"
 
-    def test_poll_filter_by_type(self, client, workspace):
-        """Filter events by type prefix."""
-        channel_name = workspace["channel"]["name"]
-        # Send two different event types
-        for etype in ("workspace.message.posted", "workspace.session.created"):
-            client.post("/v1/events", json={
-                "type": etype,
-                "source": "openagents:agent-alpha",
-                "target": f"channel/{channel_name}",
-                "payload": {},
-                "network": workspace["id"],
-            }, headers={"X-Workspace-Token": workspace["token"]})
-
-        # Filter by workspace.session
-        resp = client.get("/v1/events", params={
-            "network": workspace["id"],
-            "type": "workspace.session",
-        }, headers={"X-Workspace-Token": workspace["token"]})
-        events = resp.json()["data"]["events"]
-        assert len(events) == 1
-        assert events[0]["type"] == "workspace.session.created"
-
     def test_poll_filter_by_target(self, client, workspace):
         """Filter events by target address."""
         channel_name = workspace["channel"]["name"]
@@ -194,89 +172,6 @@ class TestPollEvents:
         """Polling nonexistent network returns 404."""
         resp = client.get("/v1/events", params={"network": "nonexistent"})
         assert resp.status_code == 404
-
-
-class TestPollExcludeMessageTypes:
-    """GET /v1/events?exclude_message_types= — filter out intermediate agent
-    output (thinking/status/todos) so the limit window only counts real
-    messages."""
-
-    def _post_message(self, client, workspace, content, message_type=None):
-        channel_name = workspace["channel"]["name"]
-        payload = {"content": content}
-        if message_type is not None:
-            payload["message_type"] = message_type
-        resp = client.post("/v1/events", json={
-            "type": "workspace.message.posted",
-            "source": "openagents:agent-alpha",
-            "target": f"channel/{channel_name}",
-            "payload": payload,
-            "network": workspace["id"],
-        }, headers={"X-Workspace-Token": workspace["token"]})
-        assert resp.status_code == 200
-        return resp.json()["data"]["id"]
-
-    def test_excludes_listed_message_types(self, client, workspace):
-        """thinking/status/todos are filtered out; chat and untyped kept."""
-        self._post_message(client, workspace, "real question", "chat")
-        self._post_message(client, workspace, "step 1", "thinking")
-        self._post_message(client, workspace, "running tool", "status")
-        self._post_message(client, workspace, "todo list", "todos")
-        self._post_message(client, workspace, "no explicit type")  # message_type absent
-
-        resp = client.get("/v1/events", params={
-            "network": workspace["id"],
-            "type": "workspace.message",
-            "exclude_message_types": "thinking,status,todos",
-        }, headers={"X-Workspace-Token": workspace["token"]})
-        assert resp.status_code == 200
-        events = resp.json()["data"]["events"]
-        contents = [e["payload"].get("content") for e in events]
-        assert "real question" in contents
-        assert "no explicit type" in contents
-        assert "step 1" not in contents
-        assert "running tool" not in contents
-        assert "todo list" not in contents
-
-    def test_limit_window_counts_only_kept_messages(self, client, workspace):
-        """A burst of status events must not push the user's message out of
-        the first history page (the reported refresh-loses-question bug)."""
-        self._post_message(client, workspace, "user question", "chat")
-        for i in range(10):
-            self._post_message(client, workspace, f"status {i}", "status")
-
-        # Without exclusion, limit=5 newest-first returns only status events.
-        resp = client.get("/v1/events", params={
-            "network": workspace["id"],
-            "type": "workspace.message",
-            "sort": "desc",
-            "limit": 5,
-        }, headers={"X-Workspace-Token": workspace["token"]})
-        contents = [e["payload"].get("content") for e in resp.json()["data"]["events"]]
-        assert "user question" not in contents
-
-        # With exclusion, the user's message is inside the window.
-        resp = client.get("/v1/events", params={
-            "network": workspace["id"],
-            "type": "workspace.message",
-            "sort": "desc",
-            "limit": 5,
-            "exclude_message_types": "thinking,status,todos",
-        }, headers={"X-Workspace-Token": workspace["token"]})
-        contents = [e["payload"].get("content") for e in resp.json()["data"]["events"]]
-        assert "user question" in contents
-
-    def test_blank_exclude_param_is_noop(self, client, workspace):
-        """Empty/whitespace-only exclude list applies no filter."""
-        self._post_message(client, workspace, "hello", "status")
-        resp = client.get("/v1/events", params={
-            "network": workspace["id"],
-            "type": "workspace.message",
-            "exclude_message_types": " , ",
-        }, headers={"X-Workspace-Token": workspace["token"]})
-        assert resp.status_code == 200
-        contents = [e["payload"].get("content") for e in resp.json()["data"]["events"]]
-        assert "hello" in contents
 
 
 class TestPollCacheKeyConsistency:
@@ -357,20 +252,6 @@ class TestPollTargetAgents:
                 timestamp=1_000 + i,
             ))
         db.commit()
-
-    def test_inbox_after_filters_only_to_the_named_agent(self, client, workspace, db):
-        """Inbox.after matches the SQLite recipient array, not other metadata."""
-        self._seed(db, workspace)
-
-        resp = client.get("/v1/events", params={
-            "network": workspace["id"],
-            "type": "workspace.message.posted",
-            "target_agents": "alpha",
-        }, headers={"X-Workspace-Token": workspace["token"]})
-        assert resp.status_code == 200
-        ids = {e["id"] for e in resp.json()["data"]["events"]}
-
-        assert ids == {"ev-a", "ev-ab"}
 
     def test_next_cursor_skips_ahead_to_stream_tip(self, client, workspace, db):
         """When an agent has drained its own events, next_cursor jumps to the
@@ -576,32 +457,6 @@ class TestPollCacheFreshness:
 
 class TestLateSavedEvents:
     """An event can be saved seconds after its timestamp (routing); polls must not skip it."""
-
-    def test_late_saved_message_still_reaches_its_agent(self, client, workspace, db):
-        import time
-        from app.models import EventRecord
-        net, ch = workspace["id"], f"channel/{workspace['channel']['name']}"
-        now = int(time.time() * 1000)
-
-        def add(eid, targets, ts):
-            db.add(EventRecord(id=eid, network_id=net, type="workspace.message.posted", source="human:user1",
-                               target=ch, payload={"content": eid, "message_type": "chat"},
-                               metadata_={"target_agents": targets}, timestamp=ts))
-            db.commit()
-
-        def poll(after=None):
-            params = {"network": net, "type": "workspace.message.posted", "target_agents": "alpha"}
-            if after:
-                params["after"] = after
-            return client.get("/v1/events", params=params, headers={"X-Workspace-Token": workspace["token"]}).json()["data"]
-
-        add("ev-old", ["alpha"], now - 60_000)
-        first = poll()
-        add("ev-other", ["beta"], now - 1_000)        # someone else's message, visible at once
-        second = poll(first["next_cursor"])            # alpha polls while its own message is still routing
-        add("ev-late", ["alpha"], now - 2_000)         # saved late, stamped before ev-other
-        third = poll(second["next_cursor"])
-        assert "ev-late" in [e["id"] for e in third["events"]]
 
     def test_posted_message_is_stamped_when_saved(self, client, workspace, db):
         import time

@@ -226,7 +226,8 @@ def test_shared_credential_uses_the_members_established_connection_before_the_cl
     assert ("claim", connection.id) in trace and ("claim", "ignored") not in trace
 
 
-def test_connect_and_reconnect_save_receipts_and_keep_the_established_role(ports):
+@pytest.mark.parametrize("then_leave", [False, True], ids=["connect", "then-leave"])
+def test_connect_and_reconnect_save_receipts_and_keep_the_established_role(ports, then_leave):
     operation, store, trace = ports
     first = operation.connect_agent(
         change(AgentLifecycleKind.JOIN, role=["invalid"], capabilities=["a", "a", "b", 4], working_dir="a"),
@@ -248,6 +249,10 @@ def test_connect_and_reconnect_save_receipts_and_keep_the_established_role(ports
     assert store.activity == saved.last_heartbeat
     assert store.events == [first, second]
     assert trace[-3:] == [("save", "helper", "online"), ("event", AgentLifecycleKind.JOIN), "commit"]
+    if then_leave:
+        left = operation.disconnect_agent(change(AgentLifecycleKind.LEAVE), rollback_revoked=False)
+        assert store.events == [first, second, left]
+        assert trace[-3:] == [("save", "helper", "offline"), ("event", AgentLifecycleKind.LEAVE), "commit"]
 
 
 @pytest.mark.parametrize("status", ["online", "removed"])
