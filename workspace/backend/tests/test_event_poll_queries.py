@@ -175,8 +175,23 @@ def test_cursor_ties_keep_exactly_the_newer_or_older_rows(db, workspace):
         "same-ms-after", "cursor", "older"]
 
 
-def test_workspace_search_respects_the_viewers_hidden_rooms(db, workspace):
+@pytest.mark.parametrize("case", ["hidden-room", "other-peoples-dm"])
+def test_workspace_search_respects_the_viewers_hidden_rooms(db, workspace, case):
     """NetworkEvents.page combines the hidden-room filter with a PostgreSQL JSONB search."""
+    if case == "other-peoples-dm":
+        # A plain read or search leaves out a DM between two other people.
+        adam, mia, vic = "human:adam@acme.test", "human:mia@acme.test", "human:vic@acme.test"
+        for i, (source, target, content) in enumerate(((mia, adam, "secret plan"), (adam, mia, "sounds good"))):
+            db.add(EventRecord(id=str(uuid4()), network_id=workspace["id"], source=source, target=target,
+                               timestamp=now_ms() + i, type="workspace.message.posted", visibility="direct",
+                               payload={"content": content}))
+        db.commit()
+        for request in (query("workspace.message"), replace(query("workspace.message"), search="secret")):
+            for viewer, sees in ((vic, False), (adam, True)):
+                principal = Principal("human", email=viewer.removeprefix("human:"), workspace_id=workspace["id"])
+                page = poll_network_events(db, workspace["id"], principal, replace(request, dm_addresses=[viewer]))
+                assert ("secret plan" in contents(page.rows)) is sees
+        return
     private = "channel/secret-3"
     public = "channel/general"
     for i, (target, content) in enumerate(((private, "the launch codes"), (public, "launch schedule"))):

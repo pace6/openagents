@@ -91,22 +91,15 @@ def readers_of(db, workspace_id, session_id, but=None, only=None):
     return dict(db.execute(query).all())
 
 
-def merge_markers(sent, stored):
-    """Newest of the client's local marker and the stored one, per session."""
-    merged = dict(sent)
-    for key, at in stored.items():
-        if key not in merged or at > merged[key]:
-            merged[key] = at
-    return merged
-
-
 def merged_for_viewer(db, workspace_id, viewer, sent, keep=lambda key: True):
     """Client-sent markers merged with the viewer's stored ones (filtered by `keep`)."""
+    from app.business.conversations import merge_read_markers
+
     email = person_email(viewer)
     if not email:
         return sent
     stored = {k: v for k, v in stored_markers(db, workspace_id, email).items() if keep(k)}
-    return merge_markers(sent, stored)
+    return merge_read_markers(sent, stored)
 
 
 def _upsert(db, values):

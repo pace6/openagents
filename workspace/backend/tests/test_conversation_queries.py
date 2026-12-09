@@ -3,6 +3,7 @@ import pytest
 from sqlalchemy import bindparam, cast, select, union_all
 from sqlalchemy.sql.util import ClauseAdapter
 
+from app.business.direct_chats import dm_pair_visible
 from app.models import EventRecord
 from app.services.event_store import _dm_privacy_clause
 from app.services.event_store import _conversation_detail_queries as conversation_detail_queries
@@ -67,6 +68,9 @@ def test_identity_scope_applies_before_limit(query_db, mine, expected):
             message('legacy', 200, source='human:user'), message('agents', 150, source='openagents:a')]
     pairs, previews, _ = summaries(query_db, rows, mine=mine)
     assert {p['payload']['content'] for p in previews.values()} == expected
+    # The Python pair rule the conversation list uses agrees with the SQL clause.
+    unfiltered, _, _ = summaries(query_db, rows, mine=None)
+    assert {tuple(p) for p in unfiltered if dm_pair_visible(p.agent_a, p.agent_b, mine)} == {tuple(p) for p in pairs}
     pairs, previews, _ = summaries(query_db, rows, mine=mine, limit=1)
     expected_latest = 'private' if 'private' in expected else 'legacy'
     assert len(pairs) == 1 and next(iter(previews.values()))['payload']['content'] == expected_latest

@@ -8,9 +8,8 @@ new DM invalidated each viewer's cached list.
 Two observations make this cheap and exact:
 
 * Who may see a conversation depends only on its two participants (see
-  direct-message visibility policy: a row is readable when neither side is a person, or the
-  viewer is one side), so totals can be computed once per workspace for all
-  pairs and filtered per viewer afterwards.
+  dm_pair_visible in app/business/direct_chats.py), so totals can be computed
+  once per workspace for all pairs and filtered per viewer afterwards.
 * History only grows, except for rare edits/deletes (tracked by
   dm_rewrite_generation). Totals = a *base* aggregate over rows with
   timestamp <= W, plus a small *delta* aggregate over rows newer than W.
@@ -208,25 +207,3 @@ def _cached_workspace_pairs(db, workspace_id, generation, rewrite):
     merged = cache.json_singleflight(key + ":" + generation, TTL_SECONDS, compute)
     _write(key, merged)
     return _unpack(merged["pairs"])
-
-
-def _is_person(address):
-    # Mirrors _is_person_address in app/routers/events.py.
-    return address.startswith("human:") and "@" in address
-
-
-def visible_pairs(pairs, viewer_addresses, agent, limit):
-    """Aggregated conversation pairs visible to one viewer.
-
-    viewer_addresses None = unrestricted (machine callers); otherwise a pair
-    is visible when neither side is a person or the viewer is one side."""
-    mine = set(viewer_addresses or ())
-    out = []
-    for (a, b), (ts, n) in pairs.items():
-        if agent and agent not in (a, b):
-            continue
-        if viewer_addresses is not None and (_is_person(a) or _is_person(b)) and not ({a, b} & mine):
-            continue
-        out.append({"agent_a": a, "agent_b": b, "last_ts": ts, "msg_count": n})
-    out.sort(key=lambda r: (-r["last_ts"], r["agent_a"], r["agent_b"]))
-    return out[:limit]

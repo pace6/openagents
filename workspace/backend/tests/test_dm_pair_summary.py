@@ -1,5 +1,6 @@
-"""DM_SUMMARY_TABLE read switch and the backfill (SQLite; the trigger itself
-is covered against PostgreSQL in test_dm_pair_summary_postgres.py)."""
+"""DM_SUMMARY_TABLE read switch and the backfill, against PostgreSQL (the
+backfill is PostgreSQL SQL; the trigger itself is covered in
+test_dm_pair_summary_postgres.py)."""
 import logging
 import time
 from types import SimpleNamespace
@@ -9,10 +10,12 @@ import pytest
 from sqlalchemy import event
 
 from app import cache
-from app.database import engine as app_engine  # noqa: F401  (models registered)
+from app.infrastructure.postgres.conversations import open_read_scope
+from app.infrastructure.postgres.direct_chats import PostgresConversationTotals
 from app.models import DmPairSummary, EventRecord
-from app.services import dm_pair_summary, dm_summary
-from app.services.poll_queries import dm_generation, dm_rewrite_generation
+from app.services import dm_pair_summary
+
+pytestmark = pytest.mark.postgres  # backfill_workspace uses a REPEATABLE READ snapshot and ON CONFLICT
 
 
 @pytest.fixture
@@ -39,8 +42,8 @@ def dm(db, workspace, source, target, ts):
 
 
 def pairs(db, workspace):
-    return dm_summary.workspace_pairs(db, workspace['id'], dm_generation(workspace['id']),
-                                      dm_rewrite_generation(workspace['id']))
+    with open_read_scope(db, workspace['id']):
+        return {(p.agent_a, p.agent_b): [p.last_ts, p.msg_count] for p in PostgresConversationTotals().pairs()}
 
 
 def seed(db, workspace):
@@ -61,36 +64,32 @@ def test_backfill_matches_the_aggregate_and_runs_once(db, workspace, memory_cach
     assert dm_pair_summary.read_pairs(db, workspace['id']) == expected
 
 
-def test_off_by_default_even_when_backfilled(db, workspace, memory_cache, monkeypatch):
-    monkeypatch.delenv('DM_SUMMARY_TABLE', raising=False)
+@pytest.mark.parametrize('mode', ['off', 'on', 'shadow'])
+def test_the_mode_decides_which_source_serves(db, workspace, memory_cache, monkeypatch, caplog, mode):
     seed(db, workspace)
-    dm_pair_summary.backfill_workspace(db.bind, workspace['id'])
-    db.query(DmPairSummary).update({DmPairSummary.msg_count: 99})   # would show if read
-    db.commit()
-    assert all(n < 99 for _, n in pairs(db, workspace).values())
-
-
-def test_on_serves_backfilled_workspaces_from_the_table_without_history_scans(db, workspace, memory_cache, monkeypatch):
-    monkeypatch.setenv('DM_SUMMARY_TABLE', 'on')
-    seed(db, workspace)
-    expected = pairs(db, workspace)                 # not backfilled yet: existing path
-    assert memory_cache.aggregates
-    dm_pair_summary.backfill_workspace(db.bind, workspace['id'])
-    memory_cache.aggregates.clear()
-    memory_cache.store.clear()                      # no cached base: the old path would rescan
-    assert pairs(db, workspace) == expected
-    assert memory_cache.aggregates == [], 'served from the table'
-
-
-def test_shadow_serves_the_existing_path_and_logs_differences(db, workspace, memory_cache, monkeypatch, caplog):
-    monkeypatch.setenv('DM_SUMMARY_TABLE', 'shadow')
-    monkeypatch.setattr(dm_pair_summary, 'SHADOW_SAMPLE', 1.0)
-    seed(db, workspace)
-    dm_pair_summary.backfill_workspace(db.bind, workspace['id'])
-    expected = pairs(db, workspace)
-    db.query(DmPairSummary).update({DmPairSummary.msg_count: 99})
-    db.commit()
-    memory_cache.store.clear()
-    with caplog.at_level(logging.WARNING, logger='app.services.dm_pair_summary'):
+    if mode == 'off':
+        monkeypatch.delenv('DM_SUMMARY_TABLE', raising=False)
+        dm_pair_summary.backfill_workspace(db.bind, workspace['id'])
+        db.query(DmPairSummary).update({DmPairSummary.msg_count: 99})   # would show if read
+        db.commit()
+        assert all(n < 99 for _, n in pairs(db, workspace).values())
+    elif mode == 'on':
+        monkeypatch.setenv('DM_SUMMARY_TABLE', 'on')
+        expected = pairs(db, workspace)                 # not backfilled yet: existing path
+        assert memory_cache.aggregates
+        dm_pair_summary.backfill_workspace(db.bind, workspace['id'])
+        memory_cache.aggregates.clear()
+        memory_cache.store.clear()                      # no cached base: the old path would rescan
         assert pairs(db, workspace) == expected
-    assert 'shadow mismatch' in caplog.text
+        assert memory_cache.aggregates == [], 'served from the table'
+    else:
+        monkeypatch.setenv('DM_SUMMARY_TABLE', 'shadow')
+        monkeypatch.setattr(dm_pair_summary, 'SHADOW_SAMPLE', 1.0)
+        dm_pair_summary.backfill_workspace(db.bind, workspace['id'])
+        expected = pairs(db, workspace)
+        db.query(DmPairSummary).update({DmPairSummary.msg_count: 99})
+        db.commit()
+        memory_cache.store.clear()
+        with caplog.at_level(logging.WARNING, logger='app.services.dm_pair_summary'):
+            assert pairs(db, workspace) == expected
+        assert 'shadow mismatch' in caplog.text

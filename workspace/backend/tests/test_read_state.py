@@ -99,21 +99,6 @@ def test_markers_only_move_forward_and_never_into_the_future(client, workspace, 
     assert db.query(ReadMarker).filter_by(user_email=MIA).count() == 0
 
 
-def test_dm_unread_counts_follow_the_stored_marker(client, workspace, people, db, published):
-    me, agent = f'human:{ADAM}', 'openagents:agent-alpha'
-    session = f'dm:{me},{agent}'
-    for ts in (200_000, 300_000):
-        _message(db, workspace, me, agent, ts, visibility='direct')
-    _mark(client, workspace, 'adam', {session: 200_000})
-    r = client.get('/v1/events/conversations', params={'network': workspace['id']}, headers=_as('adam', workspace))
-    row = next(c for c in r.json()['data']['conversations'] if c['agents'] == [me, agent])
-    assert (row['read_at'], row['unread_count']) == (200_000, 1)
-    r = client.get('/v1/events/conversations', params={'network': workspace['id'], 'read_at': json.dumps({session: 100_000})},
-                   headers=_as('adam', workspace))
-    row = next(c for c in r.json()['data']['conversations'] if c['agents'] == [me, agent])
-    assert (row['read_at'], row['unread_count']) == (200_000, 1)
-
-
 def test_reading_clears_signals_up_to_the_marker_only(client, workspace, people, db, published):
     name = workspace['channel']['name']
     for nid, at in (('older', 150_000), ('newer', 350_000)):

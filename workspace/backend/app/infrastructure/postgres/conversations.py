@@ -356,6 +356,10 @@ class PostgresMessages:
         self.work.after_commit(lambda: read_state.publish_changes(workspace, person, changed))
         return effective, changed
 
+    def read_markers(self, person):
+        store = _scope_state.get().store
+        return read_state.stored_markers(store.db, store.workspace_id, person)
+
 
 class PostgresDirectMessageStore(PostgresMessages):
     # Temporary until step 2: DM reply citations still use the posted-only, viewer-scoped lookup.

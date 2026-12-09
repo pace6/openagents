@@ -1,6 +1,6 @@
 """Reading conversations and keeping a participant's place in them."""
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import Protocol, TypeVar
 
@@ -230,6 +230,19 @@ class Messages(MessageReads, Protocol):
                        selection: HistorySelection) -> HistoryAnchor | None: ...
 
     def save_read_marker(self, person: str, markers: dict[str, int | None]) -> tuple[dict, dict]: ...
+
+    def read_markers(self, person: str) -> Mapping[str, int]:
+        """The person's stored read markers, by conversation."""
+        ...
+
+
+def merge_read_markers(sent: Mapping[str, int], stored: Mapping[str, int]) -> dict[str, int]:
+    """A read marker is the newer of the stored one and the one the client sent."""
+    merged = dict(sent)
+    for key, at in stored.items():
+        if key not in merged or at > merged[key]:
+            merged[key] = at
+    return merged
 
 
 class Inbox(Protocol):

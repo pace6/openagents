@@ -1031,10 +1031,9 @@ class EventStore:
             return can_view_channel_name(self.db, self.workspace_id, principal, row.target[8:])
         if row.visibility != "direct":
             return True
-        allowed = _dm_addresses(principal)
-        if allowed is None or any(address in allowed for address in (row.source, row.target)):
-            return True
-        return not any(address.startswith("human:") and "@" in address for address in (row.source, row.target))
+        from app.business.direct_chats import dm_pair_visible
+
+        return dm_pair_visible(row.source, row.target, _dm_addresses(principal))
 
     def _visibility_conditions(self):
         from app.services.visibility import hidden_channel_targets

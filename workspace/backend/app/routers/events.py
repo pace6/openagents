@@ -12,7 +12,6 @@ import hashlib
 import json as _json
 import logging
 import time
-from types import SimpleNamespace
 from typing import Optional
 from uuid import UUID
 
@@ -56,7 +55,6 @@ from app.services.event_delivery import (
 from app.services.event_store import (
     _dm_addresses,
     Cites,
-    ConversationDetails,
     DiscoveredChannels,
     EventMatch,
     EventStore,
@@ -71,9 +69,7 @@ from app.services.event_store import (
     Whole,
     WorkspaceEvents,
 )
-from app.services.unread_window import unread_cutoff_ms
 from app.services.read_state import stream_allows as read_state_stream_allows
-from app.services.poll_queries import dm_generation
 from openagents.core.onm_events import Event
 from openagents.core.onm_mods import EventRejected
 from app.event_context import EventContext
@@ -855,61 +851,30 @@ def list_conversations(
         return json_response(ResponseCode.BAD_REQUEST, "Invalid DM read markers")
 
     from app.boundary.access import resolve_viewer
+    from app.boundary.conversations import direct_chats, dm_viewer
+    from app.business.direct_chats import ConversationsWarming
     viewer = resolve_viewer(db, workspace, x_workspace_token, authorization)
-    # Totals come from one incrementally maintained, workspace-wide summary;
-    # visibility depends only on each pair's participants, so filter per viewer.
-    from app.services.dm_summary import SummaryWarmingError, visible_pairs, workspace_pairs
-    from app.services.poll_queries import dm_rewrite_generation
     try:
-        all_pairs = workspace_pairs(db, workspace.id, dm_generation(workspace.id), dm_rewrite_generation(workspace.id))
-    except SummaryWarmingError as exc:
-        # Release authentication's transaction immediately; never queue a DB
-        # connection behind a slow history rebuild.
-        db.rollback()
+        with direct_chats(db, workspace.id) as chats:
+            listed = chats.list_conversations(dm_viewer(viewer), read_markers, agent=agent, limit=limit)
+    except ConversationsWarming as exc:
+        # The operation's rollback released authentication's transaction; never
+        # queue a DB connection behind a slow history rebuild.
         from fastapi import HTTPException
         raise HTTPException(503, str(exc), headers={"Retry-After": "5"}) from exc
-    viewer_addresses = _dm_addresses(viewer) if _dm_viewer_scope(viewer) else None
-    pairs = [SimpleNamespace(**row) for row in visible_pairs(all_pairs, viewer_addresses, agent, limit)]
-
-    from app.models import DirectThreadLink, DirectThreadPreference
-    # Stored per-person markers (shared across devices) merge with the ones
-    # older clients still send from local storage; the newer one wins.
-    from app.services.read_state import merged_for_viewer
-    read_markers = merged_for_viewer(db, workspace.id, viewer, read_markers, keep=lambda key: key.startswith('dm:'))
-
-    preferences = {}
-    if viewer.is_human and viewer.email:
-        preferences = {key: pref for key, pref in db.execute(
-            select(DirectThreadLink.session_key, DirectThreadPreference).join(
-                DirectThreadPreference, DirectThreadPreference.thread_id == DirectThreadLink.id
-            ).where(DirectThreadLink.workspace_id == workspace.id, DirectThreadPreference.user_email == viewer.email)
-        ).all()}
-    latest_by_pair, unread_by_pair = EventStore(db, workspace.id, Service()).list_conversations(
-        ConversationDetails(pairs, read_markers, (_dm_addresses(viewer) or []) + ["human:user"], unread_cutoff_ms()),
-    )
-    conversations = []
-    for row in pairs:
-        key = (row.agent_a, row.agent_b)
-        latest_event = latest_by_pair.get(key)
-        if latest_event:
-            payload = latest_event.payload or {}
-            session_id = f"dm:{row.agent_a},{row.agent_b}"
-            last_read = read_markers.get(session_id)
-            unread_count = unread_by_pair.get(key, 0) if last_read is not None else None
-            conversations.append({
-                "agents": [row.agent_a, row.agent_b],
-                "pinned": bool(preferences.get(session_id) and preferences[session_id].pinned),
-                "starred": bool(preferences.get(session_id) and preferences[session_id].starred),
-                "last_message": {
-                    "content": payload.get("content", ""),
-                    "sender": latest_event.source,
-                    "timestamp": latest_event.timestamp,
-                },
-                "message_count": row.msg_count,
-                "unread_count": unread_count,
-                "read_at": last_read,
-            })
-
+    conversations = [{
+        "agents": list(row.agents),
+        "pinned": row.pinned,
+        "starred": row.starred,
+        "last_message": {
+            "content": row.preview.content,
+            "sender": row.preview.sender,
+            "timestamp": row.preview.timestamp,
+        },
+        "message_count": row.message_count,
+        "unread_count": row.unread_count,
+        "read_at": row.read_at,
+    } for row in listed.conversations]
     return success_response({"conversations": conversations})
 
 
@@ -971,10 +936,6 @@ def latest_per_channel(
 # Per-event visibility (shared by the stream; mirrors the SQL filters above)
 # ---------------------------------------------------------------------------
 
-def _is_person_addr(address) -> bool:
-    return isinstance(address, str) and address.startswith("human:") and "@" in address
-
-
 def _event_visible_to(event: dict, viewer_email: Optional[str], hidden_channels) -> bool:
     """Apply the same channel and direct-message visibility rules as the event store.
 
@@ -1000,10 +961,8 @@ def _event_visible_to(event: dict, viewer_email: Optional[str], hidden_channels)
     if vis not in (None, "", "direct"):
         return True
     source = str(event.get("source") or "")
-    me = f"human:{viewer_email}" if viewer_email else None
-    if me and me in (source, target):
-        return True
-    return not (_is_person_addr(source) or _is_person_addr(target))
+    from app.business.direct_chats import dm_pair_visible
+    return dm_pair_visible(source, target, [f"human:{viewer_email}"] if viewer_email else [])
 
 
 def _load_hidden_channel_names(workspace_id: str, viewer) -> set:

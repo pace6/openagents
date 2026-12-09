@@ -29,7 +29,7 @@ from app.boundary.public_shares import bind_public_shares
 from app.boundary.routines import bind_routines, bind_timers
 from app.boundary.watches import bind_watches
 from app.boundary.conversations import (
-    bind_conversation_reads, bind_deferred_routing, bind_direct_messages,
+    bind_conversation_reads, bind_deferred_routing, bind_direct_chats, bind_direct_messages,
     bind_message_staging, bind_room_follow_ups, bind_room_messages, classify_task_post,
     post_hosted_direct_reply, post_hosted_room_reply, route_room_completion, stage_produced_message,
 )
@@ -53,6 +53,7 @@ from app.business.sharing import HeldWork, StarterAccess
 from app.business.services import ServiceAgreements
 from app.business.reactions import Reactions
 from app.business.deferred_routing import RouteDeferred
+from app.business.direct_chats import DirectChats
 from app.business.direct_messages import DirectMessages
 from app.business.file_publications import FilePublications
 from app.business.file_writes import FileWrites
@@ -93,6 +94,7 @@ from app.infrastructure.postgres.conversations import (
     PostgresAssistantNotes, PostgresDirectMessageStore, PostgresInbox, PostgresMessages, PostgresUnitOfWork,
     _scope_state, open_read_scope, schedule_effects,
 )
+from app.infrastructure.postgres.direct_chats import PostgresConversationTotals, PostgresDirectPreferences
 from app.infrastructure.postgres.direct_messages import PostgresDirectMessageContext
 from app.infrastructure.postgres.knowledge import PostgresKnowledgeAccess, PostgresKnowledgeEntries
 from app.infrastructure.postgres.knowledge_writes import (
@@ -356,6 +358,8 @@ def bind_read_ports():
     assistant_notes = PostgresAssistantNotes(work)
     conversation_reads = ConversationReads(work, messages, PostgresInbox(work), assistant_notes)
     bind_conversation_reads(conversation_reads, open_read_scope)
+    bind_direct_chats(DirectChats(work, PostgresConversationTotals(), messages, PostgresDirectPreferences(work)),
+                      open_read_scope)
     bind_bot_room_reads(BotRoomReads(work, PostgresBotRoomReads(), conversation_reads), open_read_scope)
     approvals, notifications = PostgresApprovals(), PostgresNotifications()
     notification_staging = NotificationStager(notifications, PostgresNotificationDelivery())

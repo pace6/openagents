@@ -5,8 +5,6 @@ to the two sides, and people are notified (inbox + push to *their* devices)
 when someone DMs or @mentions them.
 """
 
-import uuid
-
 import app.access as access
 import pytest
 from app.models import DeviceToken, EventRecord, NotificationRecord, User, WorkspaceMembership
@@ -120,26 +118,11 @@ def _conv(client, ws, viewer, a, b):
     return [e["payload"].get("content") for e in r.json()["data"]["events"]]
 
 
-def _pairs(client, ws, viewer):
-    r = client.get(f"/v1/events/conversations?network={ws['id']}", headers=_as(viewer, ws))
-    assert r.status_code == 200, r.text
-    return [sorted(c["agents"]) for c in r.json()["data"]["conversations"]]
-
-
 # ---------------------------------------------------------------------------
 # DMs
 # ---------------------------------------------------------------------------
 
 class TestDirectMessages:
-    def test_self_dm_saves_reloads_and_is_private_to_sender(self, client, workspace, people, db, pushes):
-        address = f"human:{MIA}"
-        _dm(client, workspace, by="mia", to=address, content="personal note")
-        assert _conv(client, workspace, "mia", address, address) == ["personal note"]
-        assert [address, address] in _pairs(client, workspace, "mia")
-        assert _conv(client, workspace, "adam", address, address) == []
-        assert [address, address] not in _pairs(client, workspace, "adam")
-        assert _notifs(db, kind="dm") == []
-
     def test_dm_is_attributed_to_signed_in_sender(self, client, workspace, people, db, pushes):
         data = _dm(client, workspace, by="mia", to=f"human:{ADAM}", content="hi adam")
         assert data["source"] == f"human:{MIA}"
@@ -157,26 +140,6 @@ class TestDirectMessages:
         assert r.status_code == 200
         assert r.json()["data"]["source"] == "openagents:agent-alpha"
 
-    def test_both_sides_see_it_third_member_does_not(self, client, workspace, people, pushes):
-        _dm(client, workspace, by="mia", to=f"human:{ADAM}", content="secret plan")
-        _dm(client, workspace, by="adam", to=f"human:{MIA}", content="sounds good")
-        a, m = f"human:{ADAM}", f"human:{MIA}"
-        assert _conv(client, workspace, "adam", m, a) == ["secret plan", "sounds good"]
-        assert _conv(client, workspace, "mia", a, m) == ["secret plan", "sounds good"]
-        assert _conv(client, workspace, "vic", a, m) == []
-        assert [a, m] in _pairs(client, workspace, "adam")
-        assert [a, m] in _pairs(client, workspace, "mia")
-        assert [a, m] not in _pairs(client, workspace, "vic")
-        # Plain reads and search do not leak it either.
-        for q in ("&type=workspace.message", "&search=secret"):
-            r = client.get(f"/v1/events?network={workspace['id']}{q}", headers=_as("vic", workspace))
-            assert not any("secret plan" == (e["payload"] or {}).get("content") for e in r.json()["data"]["events"])
-            r = client.get(f"/v1/events?network={workspace['id']}{q}", headers=_as("adam", workspace))
-            assert any("secret plan" == (e["payload"] or {}).get("content") for e in r.json()["data"]["events"])
-        # Machines keep full read.
-        r = client.get(f"/v1/events?network={workspace['id']}&conversation={a},{m}", headers=_tok(workspace))
-        assert len(r.json()["data"]["events"]) == 2
-
     def test_cache_is_not_shared_between_people(self, client, workspace, people, pushes, monkeypatch):
         from app import cache
         store = {}
@@ -186,39 +149,6 @@ class TestDirectMessages:
         a, m = f"human:{ADAM}", f"human:{MIA}"
         assert _conv(client, workspace, "adam", a, m) == ["cached secret"]
         assert _conv(client, workspace, "vic", a, m) == []
-
-    def test_legacy_unattributed_dms_stay_visible(self, client, workspace, people, db):
-        db.add(EventRecord(id=str(uuid.uuid4()), network_id=workspace["id"], type="workspace.message.posted",
-                           source="human:user", target="openagents:agent-alpha",
-                           payload={"content": "old dm"}, metadata_={}, timestamp=1, visibility="direct"))
-        db.commit()
-        assert _conv(client, workspace, "vic", "human:user", "openagents:agent-alpha") == ["old dm"]
-        assert ["human:user", "openagents:agent-alpha"] in _pairs(client, workspace, "vic")
-
-    def test_dm_notification_addressed_to_recipient_and_bursts_collapse(self, client, workspace, people, db, pushes):
-        _dm(client, workspace, by="mia", to=f"human:{ADAM}", content="first", sender_name="Mia M")
-        rows = _notifs(db, kind="dm")
-        assert len(rows) == 1
-        n = rows[0]
-        assert n.recipient_email == ADAM
-        assert n.channel_name == f"dm:human:{ADAM},human:{MIA}"
-        assert n.title == "Mia M ส่งข้อความถึงคุณ"
-        assert n.message == "first"
-        assert len(pushes) == 1 and pushes[0]["recipient_email"] == ADAM and pushes[0]["sender_email"] == MIA
-
-        _dm(client, workspace, by="mia", to=f"human:{ADAM}", content="second")
-        rows = _notifs(db, kind="dm")
-        assert len(rows) == 1 and rows[0].message == "second"
-        assert len(pushes) == 1, "a collapsed burst does not buzz again"
-
-        # Once read, the next message is a fresh notification.
-        rows[0].is_read = True
-        db.commit()
-        _dm(client, workspace, by="mia", to=f"human:{ADAM}", content="third")
-        assert len(_notifs(db, kind="dm")) == 2
-
-        # Nobody else got anything.
-        assert not [r for r in _notifs(db) if r.recipient_email != ADAM]
 
     def test_dm_to_self_or_agent_creates_no_person_notification(self, client, workspace, people, db, pushes):
         _dm(client, workspace, by="mia", to=f"human:{MIA}", content="note to self")
@@ -289,18 +219,6 @@ class TestAgentDmPrivacy:
         assert r.status_code == 200, r.text
         return [e["payload"].get("content") for e in r.json()["data"]["events"]]
 
-    def test_agent_not_a_party_cannot_read_peoples_dm(self, client, workspace, people, db, pushes):
-        from app.models import WorkspaceMember
-        member = db.query(WorkspaceMember).filter_by(workspace_id=workspace["id"], agent_name="agent-alpha").one()
-        member.owner_email = None
-        db.commit()
-        _dm(client, workspace, by="mia", to=f"human:{ADAM}", content="people only")
-        a, m = f"human:{ADAM}", f"human:{MIA}"
-        assert self._agent_conv(client, workspace, "agent-alpha", a, m) == []
-        r = client.get(f"/v1/events/conversations?network={workspace['id']}",
-                       headers={**_tok(workspace), "X-Agent-Name": "agent-alpha"})
-        assert [a, m] not in [sorted(c["agents"]) for c in r.json()["data"]["conversations"]]
-
     def test_agent_reads_its_owners_dm_and_its_own(self, client, workspace, people, db, pushes):
         from app.models import WorkspaceMember
         member = db.query(WorkspaceMember).filter_by(workspace_id=workspace["id"], agent_name="agent-alpha").one()
@@ -352,43 +270,6 @@ class TestSignalsNotInbox:
         assert inbox['unread_count'] == 1
         assert db.query(NotificationRecord).filter_by(workspace_id=workspace['id']).count() == 4
 
-def test_conversation_unread_counts_incoming_messages_since_read(client, workspace, people, db, monkeypatch):
-    import json
-    from app.services.unread_window import UNREAD_WINDOW_MS
-    monkeypatch.setattr('app.services.unread_window.time', lambda: (UNREAD_WINDOW_MS + 200) / 1000)
-    me, other = f"human:{ADAM}", f"human:{MIA}"
-    agent = "openagents:agent-alpha"
-    for source, target, ts, event_type in [
-        (other, me, 100, "workspace.message.posted"),
-        (other, me, 199, "workspace.message.posted"),
-        (other, me, 200, "workspace.message.posted"),
-        (other, me, 201, "workspace.message.posted"),
-        (me, other, 202, "workspace.message.posted"),
-        (other, me, 203, "workspace.user.heartbeat"),
-        (agent, me, 204, "workspace.message.posted"),
-        (other, f"human:{VIC}", 205, "workspace.message.posted"),
-    ]:
-        db.add(EventRecord(id=str(uuid.uuid4()), network_id=workspace['id'], source=source,
-                           target=target, timestamp=ts, type=event_type, visibility="direct", payload={"content": "test"}))
-    db.add(EventRecord(id=str(uuid.uuid4()), network_id=workspace['id'], source=agent,
-                       target=me, timestamp=206, type="workspace.message.posted", visibility="direct",
-                       payload={"content": "Thinking…", "message_type": "thinking"}))
-    db.commit()
-    pair_id = lambda a, b: 'dm:' + ','.join(sorted([a, b]))
-    markers = {pair_id(me, other): 100, pair_id(me, agent): 100}
-    r = client.get('/v1/events/conversations', params={'network': workspace['id'], 'read_at': json.dumps(markers)}, headers=_as('adam', workspace))
-    assert r.status_code == 200, r.text
-    rows = {pair_id(*c['agents']): c for c in r.json()['data']['conversations']}
-    assert rows[pair_id(me, other)]['unread_count'] == 2
-    assert rows[pair_id(me, agent)]['unread_count'] == 1
-    assert rows[pair_id(me, other)]['read_at'] == 100
-    assert rows[pair_id(me, other)]['message_count'] == 5  # history still includes old messages
-    assert pair_id(other, f'human:{VIC}') not in rows
-    markers = {key: 300 for key in markers}
-    r = client.get('/v1/events/conversations', params={'network': workspace['id'], 'read_at': json.dumps(markers)}, headers=_as('adam', workspace))
-    assert all(c['unread_count'] == 0 for c in r.json()['data']['conversations'])
-    r = client.get('/v1/events/conversations', params={'network': workspace['id'], 'read_at': '[]'}, headers=_as('adam', workspace))
-    assert r.status_code == 400
 
 @pytest.mark.parametrize('content,expected', [
     ('@all', True), ('@All hello', True), ('hello @ALL!', True), ('@all.', True),

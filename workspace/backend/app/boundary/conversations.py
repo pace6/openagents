@@ -9,6 +9,7 @@ from inspect import iscoroutinefunction
 from app.boundary.event_access import authorize_event
 from app.business.conversations import AppendedMessage, ApprovedTarget, ConversationReadPort, Message
 from app.business.deferred_routing import DeferredRoutingPort
+from app.business.direct_chats import DirectChatPort, DmViewer
 from app.business.direct_messages import DirectMessagePort, DirectMessageStaging
 from app.business.room_messages import (
     RecordedNotice, RoomAddress, RoomFollowUps, RoomMessagePort, RoomMessageStaging, RoomPostMessage, WorkspaceAddress,
@@ -198,6 +199,31 @@ def conversation_reads(session, workspace_id, **scope) -> Iterator[ConversationR
     operations, open_scope = _binding
     with open_scope(session, workspace_id, **scope):
         yield operations
+
+
+_direct_chats: tuple[DirectChatPort, Callable[..., AbstractContextManager]]
+
+
+def bind_direct_chats(operations: DirectChatPort, open_scope: Callable[..., AbstractContextManager]):
+    global _direct_chats
+    _direct_chats = (operations, open_scope)
+
+
+@contextmanager
+def direct_chats(session, workspace_id) -> Iterator[DirectChatPort]:
+    operations, open_scope = _direct_chats
+    with open_scope(session, workspace_id):
+        yield operations
+
+
+def dm_viewer(viewer) -> DmViewer:
+    """The viewer's own DM addresses, worked out as the event reads do, and
+    the signed-in person the read markers and preferences belong to."""
+    from app.services.event_store import _dm_addresses
+    from app.services.read_state import person_email
+
+    addresses = _dm_addresses(viewer)
+    return DmViewer(tuple(addresses) if addresses is not None else None, person_email(viewer))
 
 
 def file_context_for(db, cfg, fields: dict) -> str:

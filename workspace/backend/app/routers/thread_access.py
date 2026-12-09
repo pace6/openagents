@@ -463,20 +463,12 @@ class ThreadLinkRequest(BaseModel):
 
 
 def _direct_link_key(ctx, value):
-    from app.routers.events import _dm_addresses, _dm_viewer_scope
-    if not value.startswith('dm:'):
-        return None
-    pair = value[3:].split(',')
-    if any(p.lower() == 'human:system' for p in pair):
-        return None
-    if len(pair) != 2 or any(not (p.startswith('human:') or p.startswith('openagents:')) or not p.split(':', 1)[1] for p in pair):
-        return None
+    from app.boundary.conversations import dm_viewer
+    from app.business.direct_chats import direct_pair, dm_pair_visible
+    pair = direct_pair(value)
     # Apply the same participant/legacy visibility rule as direct-message reads.
-    if _dm_viewer_scope(ctx.viewer):
-        mine = _dm_addresses(ctx.viewer) or []
-        has_person = any(p.startswith('human:') and '@' in p for p in pair)
-        if has_person and not any(p in mine for p in pair):
-            return None
+    if pair is None or not dm_pair_visible(*pair, dm_viewer(ctx.viewer).addresses):
+        return None
     return 'dm:' + ','.join(sorted(pair))
 
 
@@ -541,36 +533,29 @@ class DirectPreferencePatch(BaseModel):
 def update_direct_preferences(thread_id: str, body: DirectPreferencePatch, db: Session = Depends(get_db),
     x_workspace_token: Optional[str] = Header(None), authorization: Optional[str] = Header(None)):
     from uuid import UUID
-    from app.models import DirectThreadLink, DirectThreadPreference
-    from sqlalchemy.exc import IntegrityError
+    from app.boundary.conversations import direct_chats, dm_viewer
+    from app.business.direct_chats import NotAParty, SignInRequired
+    from app.models import DirectThreadLink
     ctx, err = _load(db, body.network, x_workspace_token, authorization)
     if err:
         return err
-    if not ctx.viewer.is_human or not ctx.viewer.email:
-        return json_response(ResponseCode.FORBIDDEN, 'Sign in to save personal preferences')
+    # The link id is the URL's opaque name for a direct pair; an unknown one names no pair.
+    pair = None
     try:
         thread_id = str(UUID(thread_id))
     except ValueError:
-        return json_response(ResponseCode.NOT_FOUND, 'Thread not found')
-    link = db.execute(select(DirectThreadLink).where(DirectThreadLink.id == thread_id, DirectThreadLink.workspace_id == ctx.wid)).scalar_one_or_none()
-    if link is None or not _direct_link_key(ctx, link.session_key):
-        return json_response(ResponseCode.NOT_FOUND, 'Thread not found')
-    key = {'thread_id': thread_id, 'user_email': ctx.viewer.email}
-    pref = db.get(DirectThreadPreference, key)
-    if pref is None:
-        try:
-            with db.begin_nested():
-                pref = DirectThreadPreference(**key)
-                db.add(pref)
-                db.flush()
-        except IntegrityError:
-            pref = db.get(DirectThreadPreference, key)
-    if body.pinned is not None:
-        pref.pinned = body.pinned
-    if body.starred is not None:
-        pref.starred = body.starred
-    db.commit()
-    return success_response({'pinned': pref.pinned, 'starred': pref.starred})
+        thread_id = None
+    if thread_id is not None:
+        pair = db.execute(select(DirectThreadLink.session_key).where(
+            DirectThreadLink.id == thread_id, DirectThreadLink.workspace_id == ctx.wid)).scalar_one_or_none()
+    try:
+        with direct_chats(db, ctx.wid) as chats:
+            saved = chats.set_dm_preference(dm_viewer(ctx.viewer), pair, body.pinned, body.starred)
+    except SignInRequired as exc:
+        return json_response(ResponseCode.FORBIDDEN, str(exc))
+    except NotAParty as exc:
+        return json_response(ResponseCode.NOT_FOUND, str(exc))
+    return success_response({'pinned': saved.pinned, 'starred': saved.starred})
 
 
 class ThreadAgentInstructions(BaseModel):
