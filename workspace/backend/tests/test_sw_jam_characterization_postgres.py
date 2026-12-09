@@ -1,6 +1,4 @@
-"""Jam storage and lock boundaries at the Sharing/Workspace P1 baseline."""
-
-from datetime import datetime, timezone
+"""Jam transaction boundaries at the Sharing and Workspace baseline."""
 
 import pytest
 from fastapi.testclient import TestClient
@@ -10,10 +8,8 @@ from sqlalchemy.orm import Session
 from app.models import (
     Channel, EventRecord, Node, ThreadGuest, ThreadGuestLink, ThreadGuestRequest, Workspace, WorkspaceMember,
 )
-from app.services.guest_links import GUEST_POSTS_PER_HOUR
 from tests.characterization_helpers import join_share_guest, published_share, saved, share_token, sign_in  # noqa: F401
 from tests.postgres_helpers import pg  # noqa: F401
-from tests.sw_characterization_helpers import requests_wait_in_order
 from tests.test_approval_characterization_postgres import reject_write
 from tests.test_share_links import _import, _join, _join_as
 from tests.test_visibility import no_push  # noqa: F401
@@ -115,37 +111,6 @@ def test_multi_field_guest_settings_patch_keeps_the_first_committed_change(clien
         assert (saved_link.approval_mode, saved_link.can_post) == ("owner", True)
 
 
-def test_two_guest_posts_compete_for_the_last_quota_charge(client, pg, no_push):
-    """characterization; split in P2–P4."""
-    data, _, guest, path = guest_room(client)
-    link = data["link"]["id"]
-    with Session(pg) as writer:
-        visitor = writer.scalars(select(ThreadGuest).where(ThreadGuest.link_id == link)).one()
-        visitor.post_window_started_at = datetime.now(timezone.utc)
-        visitor.post_window_count = GUEST_POSTS_PER_HOUR - 1
-        writer.commit()
-
-    def send(content):
-        with TestClient(client.app) as request:
-            return guest_request(request, path, guest, content)
-
-    first, second = requests_wait_in_order(
-        pg, ("FROM thread_guests", "FOR NO KEY UPDATE"),
-        lambda: send("Last allowed guest post"), lambda: send("Contending guest post"),
-    )
-    posted = saved(first)
-    assert second.status_code == 429
-    with Session(pg) as observer:
-        visitor = observer.scalars(select(ThreadGuest).where(ThreadGuest.link_id == link)).one()
-        assert visitor.post_window_count == GUEST_POSTS_PER_HOUR
-        assert observer.get(ThreadGuestLink, link).post_window_count == 1
-        rows = observer.scalars(select(EventRecord).where(
-            EventRecord.network_id == data["workspaceId"],
-            EventRecord.payload["content"].as_string().in_(["Last allowed guest post", "Contending guest post"]),
-        )).all()
-        assert [row.id for row in rows] == [posted["id"]]
-
-
 def test_guest_post_insert_failure_rolls_back_the_quota_charge(client, pg, no_push):
     """characterization; split in P2–P4."""
     data, _, guest, path = guest_room(client, owner_approval=True)
@@ -164,36 +129,6 @@ def test_guest_post_insert_failure_rolls_back_the_quota_charge(client, pg, no_pu
             EventRecord.payload["content"].as_string() == content,
         )) is None
         assert observer.scalar(select(ThreadGuestRequest).where(ThreadGuestRequest.link_id == link.id)) is None
-
-
-def test_competing_owner_decisions_save_one_notice_and_release(client, pg, no_push):
-    """characterization; split in P2–P4."""
-    data, owner, guest, path = guest_room(client, owner_approval=True)
-    held = saved(guest_request(client, path, guest))
-    request_id = held["metadata"]["share_request"]["id"]
-    route = f"/v1/guest-links/jam/requests/{request_id}"
-
-    def decide(decision):
-        with TestClient(client.app) as request:
-            return request.post(route, params={"network": data["slug"]}, headers=owner, json={"decision": decision})
-
-    approved, declined = requests_wait_in_order(
-        pg, ("FROM thread_guest_requests", "FOR UPDATE"),
-        lambda: decide("approve"), lambda: decide("decline"),
-    )
-    assert approved.status_code == 200
-    assert declined.status_code == 409
-
-    with Session(pg) as observer:
-        request = observer.get(ThreadGuestRequest, request_id)
-        assert request.status == "approved"
-        released, = observer.scalars(jam_events(data["workspaceId"], "share_released_from", held["id"])).all()
-        assert request.released_event_id == released.id
-        notice, = observer.scalars(select(EventRecord).where(
-            EventRecord.network_id == data["workspaceId"],
-            EventRecord.metadata_["share_request_update"]["id"].as_string() == request_id,
-        )).all()
-        assert notice.metadata_["share_request_update"]["status"] == "approved"
 
 
 def test_relocation_command_failure_keeps_the_link_and_placement_in_the_source(

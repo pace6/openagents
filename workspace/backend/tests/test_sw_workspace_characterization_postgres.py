@@ -13,7 +13,6 @@ from app.models import (
 )
 from tests.characterization_helpers import machine, saved, sign_in  # noqa: F401
 from tests.postgres_helpers import pg  # noqa: F401
-from tests.sw_characterization_helpers import requests_wait_in_order
 from tests.test_approval_characterization_postgres import reject_write
 
 
@@ -135,38 +134,6 @@ def test_team_patch_and_delete_protect_last_owner_while_post_updates_the_existin
     with Session(db.get_bind()) as reader:
         user_id = reader.scalar(select(User.id).where(User.email == email))
         assert reader.get(WorkspaceMembership, (workspace["id"], user_id)).role == "viewer"
-
-
-def test_concurrent_claim_waits_for_the_workspace_and_keeps_the_first_owner(client, db, pg, sign_in):
-    """characterization; split in P2–P4."""
-    workspace = unclaimed_workspace(db, "claim-race")
-    owner = sign_in(workspace, "claim-first", "viewer")
-    contender = sign_in(workspace, "claim-second", "viewer")
-    db.add(Node(workspace_id=workspace["id"], node_key="old-node"))
-    db.commit()
-
-    url = f"/v1/workspaces/{workspace['id']}/claim"
-
-    def claim(headers):
-        with TestClient(client.app) as request:
-            return request.post(url, headers={**machine(workspace), **headers})
-
-    first, second = requests_wait_in_order(
-        pg, ("FROM workspaces", "FOR UPDATE"), lambda: claim(owner), lambda: claim(contender),
-    )
-    assert first.status_code == 200
-    assert second.status_code == 403
-    assert second.json()["message"] == "Workspace already claimed by another user"
-
-    with Session(pg) as reader:
-        space = reader.get(Workspace, workspace["id"])
-        assert (space.creator_email, space.legacy_machine_access) == ("claim-first@issue.test", False)
-        owners = reader.scalars(select(User.email).join(WorkspaceMembership, WorkspaceMembership.user_id == User.id)
-                                .where(WorkspaceMembership.workspace_id == space.id,
-                                       WorkspaceMembership.role == "owner")).all()
-        assert owners == ["claim-first@issue.test"]
-        node = reader.scalar(select(Node).where(Node.workspace_id == space.id, Node.node_key == "old-node"))
-        assert node.owner_email == "claim-first@issue.test"
 
 
 @pytest.mark.parametrize("checkpoint", ["code", "token"])

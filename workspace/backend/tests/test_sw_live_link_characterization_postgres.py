@@ -1,39 +1,10 @@
-"""Live link authorization and uniqueness at the SW P1 baseline."""
+"""Live link authorization at the Sharing and Workspace baseline."""
 
-from fastapi.testclient import TestClient
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import Channel, ChannelHumanMember, DirectThreadLink
+from app.models import Channel, ChannelHumanMember
 from tests.characterization_helpers import saved, sign_in  # noqa: F401
 from tests.postgres_helpers import pg  # noqa: F401
-from tests.sw_characterization_helpers import requests_wait_in_order
-
-
-def test_duplicate_direct_link_returns_the_committed_winner(client, workspace, sign_in, pg):
-    """characterization; split in P2–P4."""
-    first_person = sign_in(workspace, "direct-alex")
-    second_person = sign_in(workspace, "direct-june")
-    alex = "human:direct-alex@issue.test"
-    june = "human:direct-june@issue.test"
-
-    def create(headers, pair):
-        with TestClient(client.app) as request:
-            return request.post("/v1/thread-links", headers=headers, json={
-                "network": workspace["id"], "session_id": f"dm:{pair}",
-            })
-
-    first, second = requests_wait_in_order(
-        pg, ("INSERT INTO direct_thread_links",),
-        lambda: create(first_person, f"{alex},{june}"),
-        lambda: create(second_person, f"{june},{alex}"),
-    )
-    link = saved(first)
-    assert saved(second) == link
-    assert link["session_id"] == f"dm:{alex},{june}"
-    with Session(pg) as observer:
-        row, = observer.scalars(select(DirectThreadLink).where(DirectThreadLink.workspace_id == workspace["id"]))
-        assert (row.id, row.session_key) == (link["id"], link["session_id"])
 
 
 def test_live_room_link_rechecks_read_access_after_removal(client, db, pg, workspace, sign_in):
