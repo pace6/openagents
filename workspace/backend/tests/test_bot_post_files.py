@@ -1,5 +1,6 @@
 """Bots over MCP post pictures and files with their message (Pixel Team #66)."""
 
+import base64
 import io
 import uuid
 
@@ -42,11 +43,15 @@ def _posts(db, target="channel/general"):
     ).order_by(EventRecord.timestamp)).scalars().all()
 
 
-def _png() -> bytes:
+def _png_bytes() -> bytes:
     from PIL import Image
     buf = io.BytesIO()
     Image.new("RGB", (40, 20), (20, 120, 200)).save(buf, "PNG")
     return buf.getvalue()
+
+
+def _png() -> str:
+    return base64.b64encode(_png_bytes()).decode("ascii")
 
 
 @pytest.mark.smoke
@@ -54,7 +59,7 @@ def test_a_bot_posts_its_own_photo_with_its_reply_as_a_person_attaches_one(clien
     _, ref, key = _setup_files(client, workspace, db, monkeypatch)
     _room(db, workspace)
     photo_id = str(uuid.uuid4())
-    png = _png()
+    png = _png_bytes()
     filename = "profile.png"
     storage_key = get_file_store().save(workspace["id"], photo_id, filename, png)
     photo = FileRecord(id=photo_id, workspace_id=workspace["id"], filename=filename, storage_key=storage_key,
