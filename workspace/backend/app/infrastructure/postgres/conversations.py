@@ -11,9 +11,11 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from inspect import iscoroutinefunction
 
-from sqlalchemy import event, update
+from fastapi import HTTPException
+from sqlalchemy import event, select, update
 from sqlalchemy.orm import Session, SessionTransaction
 
+from app.business.assistant_notes import ASSISTANTS, AssistantNote, AssistantNoteRefused
 from app.business.conversations import (
     AppendedMessage, AssistantHistory, AsyncEffect, DirectHistory, GuestHistory, HistoryAnchor, HistorySelection,
     Message, Page, Poll, RoomHistory, RoomUnread, SnapshotHistory, UnknownHistoryCursor,
@@ -21,8 +23,9 @@ from app.business.conversations import (
 from app.business.direct_messages import NO_RESPONSE
 from app.business.message_delivery import delivery_key_material
 from app.infrastructure.direct_message_effects import DirectPostEffects
-from app.models import ApprovalRequest, Channel as ChannelRecord, EventRecord, PublicShare, TimerRecord, Workspace
-from app.services import read_state
+from app.models import ApprovalRequest, Channel as ChannelRecord, CloudAgentConfig, EventRecord
+from app.models import PublicShare, TimerRecord, Workspace, WorkspaceMember
+from app.services import read_state, virtual_rooms
 from app.services.event_store import (
     After, Agent, Before, BeforeTime, Channel, ChatKind, Cites, Cursor, DirectPair, DiscoveredChannels, EventMatch,
     EventStore, GuestAnchor, Latest, LatestEvent, Like, MessageIds, PollMatch, PollResult, PollScope,
@@ -58,6 +61,7 @@ class ReadScope:
     public_link_rows: dict[str, PublicShare] = field(default_factory=dict)
     public_approval_rows: dict[str, ApprovalRequest] = field(default_factory=dict)
     message_rows: dict[str, EventRecord] = field(default_factory=dict)
+    assistant_completion_agents: set[str] = field(default_factory=set)
 
 
 _scope_state: ContextVar[ReadScope] = ContextVar("conversation_read_scope")
@@ -248,7 +252,7 @@ class PostgresMessages:
     def get(self, message_id: str, *, lock: bool = False) -> Message | None:
         scope = _scope_state.get()
         store = EventStore(scope.store.db, scope.store.workspace_id, Service())
-        consistency = RowConsistency.FOR_UPDATE if lock else RowConsistency.SNAPSHOT
+        consistency = RowConsistency.FOR_UPDATE_REFRESH if lock else RowConsistency.SNAPSHOT
         row = store.get_events(RawEventIds((message_id,)), consistency).get(message_id)
         if row is None:
             return None
@@ -418,10 +422,58 @@ class PostgresAssistantNotes:
     def __init__(self, work: PostgresUnitOfWork):
         self.work = work
 
-    def append_note(self, note: Message) -> None:
+    def reachable(self, agent_names):
+        scope = _scope_state.get()
+        store = scope.store
+        rows = store.db.execute(select(
+            WorkspaceMember.agent_name, WorkspaceMember.agent_type, CloudAgentConfig.provider, CloudAgentConfig.status,
+        ).outerjoin(CloudAgentConfig, (CloudAgentConfig.workspace_id == WorkspaceMember.workspace_id)
+                    & (CloudAgentConfig.agent_name == WorkspaceMember.agent_name)).where(
+            WorkspaceMember.workspace_id == store.workspace_id, WorkspaceMember.agent_name.in_(agent_names),
+        )).all()
+        # Use the same runtime snapshot for the new note's confirmation mode.
+        scope.assistant_completion_agents = {name for name, _, provider, status in rows
+                                             if status == "active" and provider in ("hermes", "changbot")}
+        return {name for name, agent_type, provider, status in rows
+                if (status == "active" and provider in ("hermes", "changbot", "grokbot", "dots"))
+                or (provider is None and not (agent_type or "").startswith("cloud:"))}
+
+    def live(self, source_id, agent):
         store = _scope_state.get().store
-        store.db.add(_event_row(note, store.workspace_id, note.timestamp))
+        try:
+            room = virtual_rooms.find_source_attempt(store.workspace_id, source_id, agent)
+        except HTTPException as exc:
+            raise AssistantNoteRefused(exc.status_code, exc.detail) from exc
+        return self._note(room) if room is not None else None
+
+    def save(self, draft):
+        scope = _scope_state.get()
+        store = scope.store
+        source = draft.source
+        agent = draft.agent.agent_name
+        chip = ((source.metadata or {}).get(ASSISTANTS) or {}).get(agent) or {}
+        previous_deadline = chip.get("pending_until", 0)
+        created = max(virtual_rooms.now_ms(), previous_deadline - virtual_rooms.LIFETIME_MS + 1)
+        room = virtual_rooms.VirtualRoom(
+            name=virtual_rooms.new_name(source.id, agent), source=source.target.removeprefix("channel/"),
+            anchor=source.id, owner=draft.owner, bot=agent, note=str(uuid4()), created=created,
+            confirm_on_completion=agent in scope.assistant_completion_agents,
+        )
+        try:
+            if not virtual_rooms.save(store.workspace_id, room, create=True):
+                return None
+        except HTTPException as exc:
+            raise AssistantNoteRefused(exc.status_code, exc.detail) from exc
+        note = self._note(room)
+        scope.message_rows[source.id].metadata_ = draft.marked_source(note).metadata
+        store.db.add(_event_row(draft.message(note), store.workspace_id, note.created))
         self.work.write()
+        return note
+
+    @staticmethod
+    def _note(room):
+        return AssistantNote(room.note, room.name, room.source, room.anchor, room.owner, room.bot,
+                             room.created, room.expires)
 
     def read(self, request: AssistantHistory):
         store = _scope_state.get().store

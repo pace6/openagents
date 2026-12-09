@@ -9,8 +9,10 @@ import pytest
 from sqlalchemy import bindparam, cast, create_engine, select, text, union_all
 from sqlalchemy.sql.util import ClauseAdapter
 
+from app.business.room_names import ASSISTANT_ROOM_PREFIX
 from app.models import EventRecord
-from app.services.event_store import _dm_privacy_clause
+from app.services import event_store
+from app.services.event_store import DiscoveredChannels, EventStore, LatestEvent, Service, _dm_privacy_clause
 from app.services.event_store import _latest_channel_query as latest_channel_query
 
 WID = '11111111-1111-4111-8111-111111111111'
@@ -32,7 +34,7 @@ def query_db():
     engine.dispose()
 
 
-def previews(conn, rows, prefix='workspace.message', human=False):
+def preview_events(rows):
     table = EventRecord.__table__
     # Synthetic rows never touch production tables.
     columns = [c for c in table.c if c.name != 'created_at']
@@ -40,7 +42,11 @@ def previews(conn, rows, prefix='workspace.message', human=False):
         param = bindparam(f'r{i}_{c.name}', row[c.name], type_=c.type)
         return cast(param, c.type).label(c.name)
     selects = [select(*(value(i, c, row) for c in columns)) for i, row in enumerate(rows)]
-    events = (union_all(*selects) if len(selects) > 1 else selects[0]).cte('fixture_events')
+    return (union_all(*selects) if len(selects) > 1 else selects[0]).cte('fixture_events')
+
+
+def previews(conn, rows, prefix='workspace.message', human=False):
+    events = preview_events(rows)
     filters = []
     if human:
         filters = [events.c.target != 'channel/private',
@@ -61,7 +67,7 @@ def message(id, target='channel/legacy', timestamp=1, **kw):
     *((prefix, False) for prefix in ('workspace.message', 'workspace.message.posted', '')),
     ('workspace.message', True),
 ])
-def test_latest_visible_event_old_legacy_channels_type_and_workspace(query_db, prefix, human):
+def test_latest_visible_event_old_legacy_channels_type_and_workspace(query_db, prefix, human, monkeypatch):
     rows = [message('old'), message('new', timestamp=2),
             message('private', 'channel/private'),
             message('control', timestamp=10, type='workspace.control'),
@@ -72,9 +78,22 @@ def test_latest_visible_event_old_legacy_channels_type_and_workspace(query_db, p
             message('hidden', 'channel/filter', 2, visibility='direct', source='human:other@example.test'),
             message('mine', 'channel/own', 2, visibility='direct', source='human:' + ME),
             message('unicode', 'channel/你好/child', 1),
-            message('prefix-child', 'channel/subtype', 1, type='workspace.message.posted.extra')]
+            message('prefix-child', 'channel/subtype', 1, type='workspace.message.posted.extra'),
+            message('assistant-note', f'channel/{ASSISTANT_ROOM_PREFIX}private', 50)]
     rows[4]['network_id'] = OTHER
-    got = previews(query_db, rows, prefix, human)
+    events = preview_events(rows)
+
+    def use_fixture_events(workspace_id, type_prefix, visibility_filters):
+        adapter = ClauseAdapter(events, adapt_on_names=True)
+        return latest_channel_query(workspace_id, type_prefix, tuple(map(adapter.traverse, visibility_filters)),
+                                    events=events)
+
+    monkeypatch.setattr(event_store, '_latest_channel_query', use_fixture_events)
+    store = EventStore(query_db, WID, Service())
+    hidden = frozenset({'private'}) if human else None
+    addresses = (f'human:{ME}',) if human else None
+    visible = store.read_latest_by_room(DiscoveredChannels(), LatestEvent(prefix, hidden, addresses))
+    got = {row.target: dict(row._mapping) for row in visible}
     expected = {'channel/legacy': 'new' if prefix else 'control',
                 'channel/filter': 'visible' if human else 'hidden',
                 'channel/own': 'mine', 'channel/你好/child': 'unicode',

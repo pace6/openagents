@@ -14,10 +14,10 @@ from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 
 from app import cache
+from app.business.assistant_notes import ASSISTANTS
 from app.channel_names import ASSISTANT_ROOM_PREFIX as PREFIX, is_assistant_room
 
 TARGET_PREFIX = f"channel/{PREFIX}"
-ASSISTANTS = "assistant_agents"
 LIFETIME_MS = 2 * 60 * 60 * 1000
 IDLE_MS = 10 * 60 * 1000
 CONTEXT_BEFORE = 19
@@ -95,8 +95,8 @@ def find(workspace_id: str, name: str, *, best_effort: bool = False) -> VirtualR
     return room if room is not None and room.name == name else None
 
 
-def pending(workspace_id: str, anchor: str, bot: str) -> bool:
-    return _load(_key(workspace_id, _slot(anchor, bot))) is not None
+def find_source_attempt(workspace_id: str, anchor: str, bot: str) -> VirtualRoom | None:
+    return _load(_key(workspace_id, _slot(anchor, bot)))
 
 
 def save(workspace_id: str, room: VirtualRoom, *, create: bool = False) -> bool:

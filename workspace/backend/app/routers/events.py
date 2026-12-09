@@ -287,10 +287,20 @@ def list_assistants(
     event_id: str, network: str, db: Session = Depends(get_db, scope="function"),
     x_workspace_token: Optional[str] = Header(None), authorization: Optional[str] = Header(None),
 ):
-    from app.services.assistant_notes import candidates
+    from fastapi import HTTPException
+
+    from app.boundary.assistant_notes import assistant_notes
+    from app.business.assistant_notes import AssistantNoteRefused
 
     workspace, viewer = _note_viewer(db, network, x_workspace_token, authorization)
-    return success_response({"bots": candidates(db, workspace, viewer, event_id)})
+    try:
+        with assistant_notes(db, workspace.id) as notes:
+            candidates = notes.assistant_candidates(viewer, event_id)
+    except AssistantNoteRefused as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+    return success_response({"bots": [
+        {"name": agent.agent_name, "display_name": agent.display_name or agent.agent_name} for agent in candidates
+    ]})
 
 
 @router.post("/events/{event_id}/assistant")
@@ -299,15 +309,20 @@ def send_assistant_note(
     db: Session = Depends(get_db, scope="function"),
     x_workspace_token: Optional[str] = Header(None), authorization: Optional[str] = Header(None),
 ):
-    from app.services.assistant_notes import send
-    from app.services.cloud_agent import invoke_cloud_agents
-    from app.services.virtual_rooms import ASSISTANTS, publish_source
+    from fastapi import HTTPException
+
+    from app.boundary.assistant_notes import assistant_notes
+    from app.business.assistant_notes import ASSISTANTS, AssistantNoteRefused
+    from app.services.virtual_rooms import publish_snapshot
 
     workspace, viewer = _note_viewer(db, network, x_workspace_token, authorization)
-    note, source = send(db, workspace, viewer, event_id, body.agent, body.note)
-    background_tasks.add_task(invoke_cloud_agents, str(workspace.id), event_payload(note))
-    publish_source(source)
-    return success_response({"assistant_agents": source.metadata_[ASSISTANTS]})
+    try:
+        with assistant_notes(db, workspace.id, schedule=background_tasks.add_task) as notes:
+            source = notes.hand_to_assistant(viewer, event_id, body.agent, body.note)
+    except AssistantNoteRefused as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+    publish_snapshot(source.network_id, event_payload(source))
+    return success_response({"assistant_agents": source.metadata[ASSISTANTS]})
 
 
 class RoutingChoiceRequest(BaseModel):

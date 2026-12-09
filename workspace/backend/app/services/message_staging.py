@@ -22,23 +22,16 @@ class StageMessage(Protocol):
 
 stage_message: StageMessage
 _append_history: Callable[[object, Message], None]
-_append_assistant_note: Callable[[object, Message], None]
 
 
-def bind_message_writes(entry: StageMessage, history: Callable[[object, Message], None],
-                        assistant_note: Callable[[object, Message], None]) -> None:
-    global stage_message, _append_history, _append_assistant_note
+def bind_message_writes(entry: StageMessage, history: Callable[[object, Message], None]) -> None:
+    global stage_message, _append_history
     stage_message = entry
     _append_history = history
-    _append_assistant_note = assistant_note
 
 
 def append_history(db, message: Message) -> None:
     _append_history(db, message)
-
-
-def append_assistant_note(db, message: Message) -> None:
-    _append_assistant_note(db, message)
 
 
 async def try_stage_message(event: Event, workspace, db, *, token=None, notices=None, stage_parent=None,

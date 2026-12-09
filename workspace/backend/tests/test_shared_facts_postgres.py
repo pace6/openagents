@@ -4,6 +4,7 @@ import pytest
 from sqlalchemy import event, update
 
 from app.business.access import Principal
+from app.business.room_names import ASSISTANT_ROOM_PREFIX
 from app.infrastructure.postgres.conversations import PostgresMessages, PostgresUnitOfWork, open_read_scope
 from app.infrastructure.postgres.rooms import PostgresRooms
 from app.infrastructure.postgres.shared_facts import PostgresAgents
@@ -65,11 +66,16 @@ def test_messages_get_locks_an_event_without_viewer_filtering(db, networks, stat
     db.add(EventRecord(id="room-edit", network_id=here, type="workspace.message.edited",
                        source="human:owner@example.test", target="channel/locked-room", timestamp=1,
                        payload={"content": "edit"}, visibility="channel"))
+    db.add(EventRecord(id="assistant-note", network_id=here, type="workspace.message.posted",
+                       source="human:owner@example.test", target=f"channel/{ASSISTANT_ROOM_PREFIX}private", timestamp=2,
+                       payload={"content": "@other@demo.test https://example.test/"}, visibility="channel"))
     db.flush()
 
     viewer = Principal("human", email="outsider@example.test", workspace_id=here)
     with open_read_scope(db, here, viewer=viewer):
-        message = PostgresMessages(PostgresUnitOfWork(lambda _: None)).get("room-edit", lock=True)
+        messages = PostgresMessages(PostgresUnitOfWork(lambda _: None))
+        message = messages.get("room-edit", lock=True)
+        assert messages.get("assistant-note") is None
 
     assert message.id == "room-edit" and message.type == "workspace.message.edited"
     assert any("FROM events" in query and query.rstrip().endswith("FOR UPDATE") for query in statements)

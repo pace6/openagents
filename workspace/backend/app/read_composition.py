@@ -22,6 +22,7 @@ from app.boundary.bot_rooms import bind_bot_room_reads
 from app.boundary.bot_tool_dispatch import bind_bot_tool_access
 from app.boundary.notifications import bind_notifications
 from app.boundary.agent_hub import bind_agent_hub
+from app.boundary.assistant_notes import bind_assistant_notes
 from app.boundary.message_recall import bind_message_recall
 from app.boundary.reactions import bind_reactions
 from app.boundary.jobs import bind_due_jobs
@@ -51,6 +52,7 @@ from app.business.bot_posts import BotPosts
 from app.business.bot_room_reads import BotRoomReads
 from app.business.bot_tools import BotToolAccess
 from app.business.agent_hub import AgentHub
+from app.business.assistant_notes import AssistantNoteOperations
 from app.business.conversations import ConversationReads, Message
 from app.business.message_recall import MessageRecall
 from app.business.sharing import HeldWork, StarterAccess
@@ -151,7 +153,7 @@ from app.infrastructure.postgres.watches import (
     PostgresWatchAccess, PostgresWatchMessages, PostgresWatchSubjects, PostgresWatches,
     open_watch_scope,
 )
-from app.infrastructure.room_delivery import RoomDelivery
+from app.infrastructure.room_delivery import AssistantNoteDelivery, RoomDelivery
 from app.infrastructure.routing_choice_delivery import RoutingChoiceDelivery
 from app.infrastructure.routine_context import RoutineContextPreparation
 from app.infrastructure.watch_delivery import WatchWakeDelivery
@@ -370,6 +372,12 @@ def bind_read_ports():
     bind_message_recall(MessageRecall(work, messages, rooms, PostgresAccess(), PostgresRecallFacts(),
                                      publish_recall, lambda: int(time.time() * 1000)), open_read_scope)
     assistant_notes = PostgresAssistantNotes(work)
+    bind_assistant_notes(
+        AssistantNoteOperations(
+            work, assistant_notes, messages, rooms, agents, access, AssistantNoteDelivery(invoke_hosted),
+        ),
+        open_read_scope,
+    )
     conversation_reads = ConversationReads(work, messages, PostgresInbox(work), assistant_notes)
     bind_conversation_reads(conversation_reads, open_read_scope)
     bind_direct_chats(DirectChats(work, PostgresConversationTotals(), messages, PostgresDirectPreferences(work)),
@@ -490,11 +498,7 @@ def bind_read_ports():
         with open_read_scope(db, message.network_id):
             messages.append_history(message)
 
-    def append_assistant_note(db, message):
-        with open_read_scope(db, message.network_id):
-            assistant_notes.append_note(message)
-
-    bind_message_writes(stage_produced_message, append_history, append_assistant_note)
+    bind_message_writes(stage_produced_message, append_history)
     deferred = PostgresDeferredRouting(work, messages, approvals, notification_staging)
     bind_deferred_routing(RouteDeferred(work, deferred, deferred, delivery), run_routing)
     cloud_agent.bind_room_reply(post_hosted_room_reply, route_room_completion, classify_task_post)

@@ -2,9 +2,12 @@
 
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
-from typing import Protocol, TypeVar
+from typing import TYPE_CHECKING, Protocol, TypeVar
 
 from app.business.shared_facts import Messages as SharedMessages
+
+if TYPE_CHECKING:
+    from app.business.assistant_notes import AssistantNote, AssistantNoteDraft
 
 
 Result = TypeVar("Result")
@@ -297,7 +300,11 @@ class Inbox(Protocol):
 
 
 class AssistantNotes(Protocol):
-    def append_note(self, note: Message) -> None: ...
+    def reachable(self, agent_names: list[str]) -> set[str]: ...
+
+    def live(self, source_id: str, agent: str) -> "AssistantNote | None": ...
+
+    def save(self, note: "AssistantNoteDraft") -> "AssistantNote | None": ...
 
     def read(self, request: AssistantHistory) -> Page: ...
 

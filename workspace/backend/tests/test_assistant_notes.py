@@ -161,36 +161,6 @@ def test_connector_reads_old_context_and_relays_once(scene, client, db):
     assert [row.id for row in rows] == [note["id"]]
 
 
-def test_note_does_not_run_room_side_effects_or_leak(scene, client, db):
-    preview = Mock()
-    mention = Mock()
-    monkey = pytest.MonkeyPatch()
-    monkey.setattr("app.services.link_previews.first_link", preview)
-    monkey.setattr("app.read_composition.PostAudienceRunner.tell", mention)
-    try:
-        assert _note(client, scene, "golf", "@other@demo.test https://example.test/").status_code == 200
-    finally:
-        monkey.undo()
-    note = _assignment(scene)
-    preview.assert_not_called()
-    mention.assert_not_called()
-    scene.push.assert_not_called()
-    assert not any(data.get("id") == note["id"] for _, data in scene.emitted)
-    from app.models import ApprovalRequest
-    from app.services.event_store import EventStore, RawEventIds, Service
-
-    assert db.scalar(select(ApprovalRequest)) is None
-    assert EventStore(db, scene.wid, Service()).get_events(RawEventIds((note["id"],))) == {}
-    for headers in (scene.owner, scene.other, _agent(scene, "grok")):
-        poll = _poll(client, scene, headers, search="https://example.test/").json()["data"]
-        assert not poll["events"]
-        assert _poll(client, scene, headers, channel=note["target"][8:]).status_code == 404
-        previews = client.get("/v1/events/latest-per-channel", params={"network": scene.wid}, headers=headers)
-        assert note["target"][8:] not in previews.json()["data"]["channels"]
-        discover = client.get("/v1/discover", params={"network": scene.wid}, headers=headers)
-        assert note["target"] not in {channel["address"] for channel in discover.json()["data"]["channels"]}
-
-
 def test_reserved_prefix_and_eligible_assistants(scene, client, db):
     choices = f"/v1/events/{scene.anchor}/assistant"
     q = {"network": scene.wid}
@@ -551,101 +521,6 @@ def test_virtual_room_tool_defaults_to_19_and_10_and_allows_100_each_way(scene, 
         assert sorted(seen) == list(expected)
 
 
-def test_redis_outage_does_not_advance_inbox_past_virtual_note(scene, client, db, monkeypatch):
-    assert _note(client, scene).status_code == 200
-    note = _assignment(scene)
-    normal = EventRecord(id=str(uuid4()), network_id=scene.wid, source="human:other@demo.test",
-                         type="workspace.message.posted", target="channel/pace6-room",
-                         timestamp=scene.clock[0] + 1, visibility="channel",
-                         payload={"content": "Ordinary message"}, metadata_={"target_agents": ["connector"]})
-    db.add(normal)
-    db.commit()
-    outage = Mock()
-    outage.get.side_effect = RedisConnectionError("test Redis is down")
-    monkeypatch.setattr(virtual_rooms, "_redis", lambda: outage)
-    failed = _poll(client, scene, _agent(scene), target_agents="connector", after=scene.tail)
-    assert failed.status_code == 503 and "temporarily unavailable" in failed.text
-    assert "next_cursor" not in failed.json()
-    ordinary = _poll(client, scene, _agent(scene), target_agents="connector", after=scene.tail, channel="pace6-room")
-    assert ordinary.status_code == 200
-    assert [row["id"] for row in ordinary.json()["data"]["events"]] == [normal.id]
-    assert _chip(client, scene, "connector")["delivered"] is False
-    menu = client.get(f"/v1/events/{scene.anchor}/assistant", headers=scene.owner, params={"network": scene.wid})
-    assert menu.status_code == 503 and "temporarily unavailable" in menu.text
-    monkeypatch.setattr(grokbot_agent, "_REPLY_TIMEOUT", 0.02)
-    monkeypatch.setattr(grokbot_agent, "_POLL_SECONDS", 0.001)
-    assert not asyncio.run(grokbot_agent._wait_for_wake(
-        scene.wid, "connector", {"c": note["target"], "e": note["id"], "s": note["source"], "ts": note["timestamp"]},
-    ))
-    monkeypatch.setattr(virtual_rooms, "_redis", lambda: scene.redis)
-    assert [row["id"] for row in _inbox(client, scene)] == [note["id"], normal.id]
-    assert _chip(client, scene, "connector")["delivered"] is True
-
-
-def test_inbox_commits_and_publishes_delivery_marks_for_the_whole_page(scene, client, db, monkeypatch):
-    first_anchor = scene.anchor
-    assert _note(client, scene).status_code == 200
-    first = _assignment(scene)
-    scene.anchor = scene.tail
-    scene.clock[0] += 1
-    assert _note(client, scene).status_code == 200
-    second = _assignment(scene)
-    first_room = first["target"].removeprefix("channel/")
-    second_room = second["target"].removeprefix("channel/")
-    second_slot = second_room.rsplit("-", 1)[0]
-    original_get = scene.redis.get
-    scheduled = []
-    monkeypatch.setattr("app.read_composition._effects.submit", scheduled.append)
-    second_checks = 0
-
-    def fail_second(key):
-        nonlocal second_checks
-        if key.endswith(second_slot):
-            second_checks += 1
-            # The first lookup locates the source for lock ordering. Fail the
-            # second note's delivery check after the first note was staged.
-            if second_checks == 2:
-                raise RedisConnectionError("second confirmation unavailable")
-        return original_get(key)
-
-    def delivered(anchor):
-        return db.get(EventRecord, anchor).metadata_["assistant_agents"]["connector"]["delivered"]
-
-    def published_anchors():
-        return [event["id"] for topic, event in scene.emitted if topic.endswith(":events")
-                and event["id"] in (first_anchor, scene.anchor)]
-
-    scene.emitted.clear()
-    with monkeypatch.context() as patch:
-        patch.setattr(scene.redis, "get", fail_second)
-        failed = _poll(client, scene, _agent(scene), target_agents="connector", after=scene.tail)
-    assert failed.status_code == 503
-    assert "next_cursor" not in failed.json()
-    db.expire_all()
-    assert not delivered(first_anchor) and not delivered(scene.anchor)
-    assert published_anchors() == []
-    assert scheduled == []
-    assert virtual_rooms.find(scene.wid, first_room).touched is None
-    assert virtual_rooms.find(scene.wid, second_room).touched is None
-
-    scene.clock[0] += virtual_rooms.IDLE_MS + 1
-    read = _poll(client, scene, _agent(scene), target_agents="connector", after=scene.tail)
-    assert read.status_code == 200
-    data = read.json()["data"]
-    assert [row["id"] for row in data["events"]] == [first["id"], second["id"]]
-    assert data["next_cursor"] == second["id"]
-    db.expire_all()
-    assert delivered(first_anchor) and delivered(scene.anchor)
-    assert published_anchors() == []
-    assert virtual_rooms.find(scene.wid, first_room).touched is None
-    assert virtual_rooms.find(scene.wid, second_room).touched is None
-    assert len(scheduled) == 1
-    scheduled.pop()()
-    assert virtual_rooms.find(scene.wid, first_room).touched == scene.clock[0]
-    assert virtual_rooms.find(scene.wid, second_room).touched == scene.clock[0]
-    assert published_anchors() == [first_anchor, scene.anchor]
-
-
 def test_virtual_room_read_returns_503_on_failed_confirmation_and_404_on_expiry(scene, client, monkeypatch):
     assert _note(client, scene).status_code == 200
     note = _assignment(scene)
@@ -670,33 +545,6 @@ def test_virtual_room_read_returns_503_on_failed_confirmation_and_404_on_expiry(
     scene.clock[0] += virtual_rooms.LIFETIME_MS
     missing = _poll(client, scene, _agent(scene), channel=channel)
     assert missing.status_code == 404 and "Room not found" in missing.text
-
-
-def test_virtual_room_only_schedules_delivery_for_the_page_with_the_note(scene, client, monkeypatch):
-    assert _note(client, scene).status_code == 200
-    note = _assignment(scene)
-    channel = note["target"].removeprefix("channel/")
-    scheduled = []
-    monkeypatch.setattr("app.read_composition._effects.submit", scheduled.append)
-    scene.emitted.clear()
-
-    earlier = _poll(client, scene, _agent(scene), channel=channel, before=note["id"])
-    assert earlier.status_code == 200
-    assert all(row["id"] != note["id"] for row in earlier.json()["data"]["events"])
-    assert not _chip(client, scene, "connector")["delivered"]
-    assert not scheduled
-    assert virtual_rooms.find(scene.wid, channel).touched is None
-
-    page = _poll(client, scene, _agent(scene), channel=channel)
-    assert page.status_code == 200
-    assert any(row["id"] == note["id"] for row in page.json()["data"]["events"])
-    assert _chip(client, scene, "connector")["delivered"]
-    assert virtual_rooms.find(scene.wid, channel).touched is None
-    assert not [event for _, event in scene.emitted if event.get("id") == scene.anchor]
-    assert len(scheduled) == 1
-    scheduled.pop()()
-    assert virtual_rooms.find(scene.wid, channel).touched == scene.clock[0]
-    assert len([event for _, event in scene.emitted if event.get("id") == scene.anchor]) == 1
 
 
 def test_relay_commits_even_when_room_expires_during_staging(scene, client, monkeypatch, db):

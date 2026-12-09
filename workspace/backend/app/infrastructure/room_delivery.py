@@ -29,3 +29,11 @@ class RoomDelivery:
         agents = [name for name in (item.metadata or {}).get("target_agents", ()) if name != NO_RESPONSE]
         if agents and await asyncio.to_thread(_has_hosted_target, item.network_id, agents):
             await self.invoke(item.network_id, event_payload(item))
+
+
+class AssistantNoteDelivery:
+    def __init__(self, invoke: Callable[[str, dict], Awaitable[None]]):
+        self.invoke = invoke
+
+    async def deliver(self, item: Message) -> None:
+        await self.invoke(item.network_id, event_payload(item))
