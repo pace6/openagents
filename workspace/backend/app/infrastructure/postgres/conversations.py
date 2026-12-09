@@ -24,7 +24,7 @@ from app.services import read_state
 from app.services.event_store import (
     After, Agent, Before, BeforeTime, Channel, ChatKind, Cursor, DirectPair, EventMatch,
     EventStore, GuestAnchor, Latest, Like, MessageIds, PollMatch, PollResult, PollScope,
-    PollWindow, Service, Viewer, VirtualRoom, Visibility,
+    PollWindow, ReceiptId, Service, Viewer, VirtualRoom, Visibility,
 )
 
 logger = logging.getLogger(__name__)
@@ -303,6 +303,10 @@ class PostgresMessages:
         lookup = MessageIds((message_id,), _history_scope(request), _history_match(request.window, selection))
         row = store.get_events(lookup).get(message_id)
         return HistoryAnchor(row.timestamp, row.id) if row is not None else None
+
+    def signed_trigger(self, message_id: str) -> Message | None:
+        row = _scope_state.get().store.get_events(ReceiptId(message_id)).get(message_id)
+        return _message(row) if row is not None else None
 
     def _guest_history(self, store, scope: Channel, query: GuestHistory, where):
         event_id = query.before or query.after

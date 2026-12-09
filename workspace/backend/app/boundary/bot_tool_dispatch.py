@@ -3,20 +3,22 @@
 import asyncio
 import re
 import time
+from collections.abc import Callable
+from contextlib import AbstractContextManager
 from typing import Optional
 
 from app.boundary.issue_tools import call_issue_tool
 from app.boundary.approvals import call_approval_tool
 from app.boundary.bot_change_tools import call_file_tool, call_knowledge_tool
-from app.boundary.bot_resource_access import attachments_for_post
+from app.boundary.bot_post_tools import call_free_post_tool, reply_to_tool_message, resolve_context
+from app.boundary.bot_rooms import call_room_tool, read_assistant_room
 from app.boundary.conversations import conversation_reads, file_context_for, knowledge_context_for
-from app.business.conversations import HistoryAnchor
-from app.models import CloudAgentConfig, WorkspaceMember
-from app.services import bot_approvals, bot_context, bot_files, bot_issues, bot_knowledge, bot_post, bot_rooms
+from app.business.bot_tools import BotToolAccessPort, BotToolActor, ConnectorAccess
+from app.business.bot_posts import BotPostReceipt
+from app.services import bot_approvals, bot_files, bot_issues, bot_knowledge, bot_post, bot_rooms
 from app.services import dots_agent as dots
 from app.services import grokbot_agent as grok
 from app.services.bot_paging import InvalidCursor, Page
-from app.services.event_store import EventStore, ReceiptId, Service
 
 _PROTOCOL_VERSION = "2025-06-18"
 _VERSION_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -26,27 +28,46 @@ def protocol_version(asked: object) -> str:
     return asked if isinstance(asked, str) and _VERSION_RE.match(asked) else _PROTOCOL_VERSION
 
 
+_tool_access: BotToolAccessPort
+_tool_scope: Callable[..., AbstractContextManager]
+
+
+def bind_bot_tool_access(access: BotToolAccessPort, open_scope: Callable[..., AbstractContextManager]) -> None:
+    global _tool_access, _tool_scope
+    _tool_access, _tool_scope = access, open_scope
+
+
+def resolve_run_bot(db, configuration_id: str | None) -> BotToolActor | None:
+    # The signed run names its configuration. The configuration names the Workspace.
+    with _tool_scope(db, None):
+        return _tool_access.resolve_run_bot(configuration_id)
+
+
+def connector_tool_access(db, workspace_id: str, agent_name: str, token: str) -> ConnectorAccess:
+    with _tool_scope(db, workspace_id):
+        return _tool_access.connector_access(workspace_id, agent_name, token)
+
+
 def call_run_tool(db, reference: str, name: str, args: dict) -> dict:
     """A tool for the run a reference names, if it is fresh and its bot is still in the team."""
     fields = grok._unsign(bot_issues.RUN_PURPOSE, reference if isinstance(reference, str) else "", bot_issues.RUN_AGE)
     if not fields or not isinstance(fields.get("c"), str) or name not in (
             bot_issues.NAMES | bot_rooms.NAMES | bot_knowledge.NAMES | bot_approvals.NAMES | bot_files.NAMES):
         return bot_issues.tool_text("This reference has expired or the tool is unknown. Ask again in the thread.", error=True)
-    cfg = db.get(CloudAgentConfig, fields.get("a"))
-    member = db.get(WorkspaceMember, (str(cfg.workspace_id), cfg.agent_name)) if cfg else None
-    if cfg is None or member is None or member.status == "removed":
+    cfg = resolve_run_bot(db, fields.get("a"))
+    if cfg is None:
         return bot_issues.tool_text("This bot is no longer in the team.", error=True)
     args = args if isinstance(args, dict) else {}
     if name in bot_rooms.NAMES:
-        return bot_rooms.call(db, name, cfg, fields, args)
+        return call_room_tool(db, name, cfg, fields, args)
     if name in bot_approvals.NAMES:
         return call_approval_tool(db, name, cfg, fields, args)
     if name in bot_knowledge.NAMES:
         # Run from a threadpool route (app/routers/bot_tools.py), so it may own an event loop.
-        return asyncio.run(call_knowledge_tool(db, name, cfg, member.owner_email, args))
+        return asyncio.run(call_knowledge_tool(db, name, cfg, cfg.owner_email, args))
     if name in bot_files.NAMES:
         # The answer reaches the bot as text only, so a photo is not sent as an image.
-        return asyncio.run(call_file_tool(db, name, cfg, fields, args, member.owner_email, images=False))
+        return asyncio.run(call_file_tool(db, name, cfg, fields, args, cfg.owner_email, images=False))
     return call_issue_tool(db, cfg.workspace_id, cfg.agent_name, name, args,
                            room=fields.get("c") or "", asker=fields.get("s") or "")
 
@@ -62,7 +83,7 @@ def _read_thread(db, cfg, fields, args):
     if is_virtual_target(target):
         tail = ("A reply here goes to your DM with the owner. "
                 f"Call workspace_post_reply with {grok.pass_back(cfg, fields)} and useful text, or exactly NO_REPLY if none is needed.")
-        return bot_rooms.read_assistant_room(db, cfg, target.removeprefix("channel/"), {"cursor": args.get("cursor")}, tail=tail)
+        return read_assistant_room(db, cfg, target.removeprefix("channel/"), {"cursor": args.get("cursor")}, tail=tail)
 
     until_id = args.get("until_id")
     if until_id is not None and not isinstance(until_id, str):
@@ -73,19 +94,17 @@ def _read_thread(db, cfg, fields, args):
         scope += (until_id,)
         scope_modes = ("full", "newer-only")
     page = Page.open(args, *scope, snapshot=int(time.time() * 1000) + 1, scope_modes=scope_modes)
-    store = EventStore(db, cfg.workspace_id, Service())
-    trigger = store.get_events(ReceiptId(fields["e"])).get(fields["e"]) if fields.get("e") else None
     reaction = fields.get("r") if isinstance(fields.get("r"), str) else ""
-    addressed = HistoryAnchor(trigger.timestamp, trigger.id) if trigger is not None and not reaction else None
     with conversation_reads(db, cfg.workspace_id) as reads:
-        history = reads.plan_thread_history(target, source, page.snapshot, addressed, until_id)
+        thread = reads.plan_bot_thread(target, source, page.snapshot, fields.get("e"), reaction, until_id)
+    trigger, history = thread.addressed, thread.history
     if until_id is not None:
         page = page.with_resolved_scope(*scope, "newer-only" if history.after is not None else "full")
     files = file_context_for(db, cfg, fields) if trigger is not None and not reaction else ""
     room = None
     if trigger is not None:
         sender, stamp = (source, {"acting_for": (source or "").removeprefix("human:")}) \
-            if reaction else (trigger.source, trigger.metadata_)
+            if reaction else (trigger.source, trigger.metadata)
         room = safe_room_note(db, cfg.workspace_id, target, cfg.agent_name, sender, stamp)
     room_rules = instructions_for(db, cfg.workspace_id, target, cfg.agent_name)
     knowledge = ""
@@ -110,15 +129,14 @@ async def call_context_tool(db, name: str, cfg, fields: dict, owner: str, args: 
             grok.note_read(fields)
         return grok._tool_text(text)
     if name == "workspace_post_reply":
-        return await grok.post_text(db, cfg, fields, args.get("text"), args.get("files"), owner,
-                                    read_attachments=attachments_for_post)
+        return await reply_to_tool_message(db, cfg, fields, args)
     if name in bot_issues.NAMES:
         return call_issue_tool(db, cfg.workspace_id, cfg.agent_name, name, args,
                            room=fields.get("c") or "", asker=fields.get("s") or "")
     if name in bot_files.NAMES:
         return await call_file_tool(db, name, cfg, fields, args, owner)
     if name in bot_rooms.NAMES:
-        return bot_rooms.call(db, name, cfg, fields, args)
+        return call_room_tool(db, name, cfg, fields, args)
     if name in bot_approvals.NAMES:
         return call_approval_tool(db, name, cfg, fields, args)
     return await call_knowledge_tool(db, name, cfg, owner, args)
@@ -153,12 +171,12 @@ async def handle_grok_message(db, link: grok.Link, message) -> Optional[dict]:
         if name == "workspace_ack":
             return grok._rpc_result(msg_id, grok._ack(db, link, args.get("challenge")))
         if name in bot_post.NAMES:
-            return grok._rpc_result(msg_id, await bot_post.call(db, name, link, grok.GROKBOT_PROVIDER, args, grok._reference,
-                                                                read_attachments=attachments_for_post))
+            return grok._rpc_result(msg_id, await call_free_post_tool(db, name, link, grok.GROKBOT_PROVIDER, args,
+                                                                    grok._reference))
         if name in grok.CONTEXT_TOOLS:
-            found, problem = bot_context.resolve(db, link, grok.GROKBOT_PROVIDER, name, args, grok._reference)
-            if not found:
-                return grok._rpc_result(msg_id, grok._tool_text(problem, error=True))
+            found = resolve_context(db, link, grok.GROKBOT_PROVIDER, name, args, grok._reference)
+            if isinstance(found, BotPostReceipt):
+                return grok._rpc_result(msg_id, grok._tool_text(found.text, error=True))
             return grok._rpc_result(msg_id, await call_context_tool(db, name, *found, link.owner, args))
         return grok._rpc_error(msg_id, -32602, f"Unknown tool: {name}")
     return grok._rpc_error(msg_id, -32601, f"Method not found: {method}")
@@ -197,12 +215,12 @@ async def handle_dots_message(db, link: dots.Link, message) -> Optional[dict]:
         if name == "workspace_ack":
             return grok._rpc_result(msg_id, dots._ack(db, link, args.get("challenge")))
         if name in grok.CONTEXT_TOOLS:
-            found, problem = bot_context.resolve(db, link, dots.DOTS_PROVIDER, name, args, dots._reference)
-            if not found:
-                return grok._rpc_result(msg_id, grok._tool_text(problem, error=True))
+            found = resolve_context(db, link, dots.DOTS_PROVIDER, name, args, dots._reference)
+            if isinstance(found, BotPostReceipt):
+                return grok._rpc_result(msg_id, grok._tool_text(found.text, error=True))
             return grok._rpc_result(msg_id, await call_context_tool(db, name, *found, link.owner, args))
         if name in bot_post.NAMES:
-            return grok._rpc_result(msg_id, await bot_post.call(db, name, link, dots.DOTS_PROVIDER, args, dots._reference,
-                                                                read_attachments=attachments_for_post))
+            return grok._rpc_result(msg_id, await call_free_post_tool(db, name, link, dots.DOTS_PROVIDER, args,
+                                                                    dots._reference))
         return grok._rpc_error(msg_id, -32602, f"Unknown tool: {name}")
     return grok._rpc_error(msg_id, -32601, f"Method not found: {method}")

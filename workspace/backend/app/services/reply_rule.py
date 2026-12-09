@@ -21,11 +21,7 @@ drift apart:
   (cloud_agent._post_response).
 """
 
-NO_REPLY = "NO_REPLY"
-
-
-def is_no_reply(text: str | None) -> bool:
-    return isinstance(text, str) and text.strip() == NO_REPLY
+from app.business.bot_posts import NO_REPLY as NO_REPLY, is_no_reply as is_no_reply
 
 
 _PEOPLE = (

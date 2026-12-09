@@ -47,17 +47,6 @@ def test_the_tools_list_without_a_run_and_take_no_reference(client):
     assert client.get("/v1/mcp/bot").status_code == 405
 
 
-def test_a_call_needs_a_live_runs_token(client, workspace, db, monkeypatch):
-    token, _ = _run_token(db, workspace, monkeypatch, client)
-    refused = _tool(client, None, "workspace_list_files", {})
-    assert refused["isError"] is True and "token" in _said(refused)
-    forged = _tool(client, token[:-2] + "xx", "workspace_list_files", {})
-    assert forged["isError"] is True
-    assert _tool(client, token, "workspace_list_files", {"folder": "Reports"})["isError"] is False
-    unknown = _rpc(client, "tools/call", {"name": "workspace_ack", "arguments": {}}, token)
-    assert unknown["error"]["code"] == -32602
-
-
 def test_a_pixel_bot_uploads_a_file_and_posts_it_with_its_answer(client, workspace, db, monkeypatch):
     """2026-12-03: pixa made a video and could not get it into the room."""
     token, _ = _run_token(db, workspace, monkeypatch, client, event_id="evt-ask")

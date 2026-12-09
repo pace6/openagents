@@ -16,12 +16,13 @@ from redis.exceptions import ConnectionError as RedisConnectionError
 from sqlalchemy import select
 
 from app.boundary.bot_change_tools import call_file_tool
-from app.boundary.bot_resource_access import attachments_for_post
+from app.boundary.bot_rooms import call_room_tool, read_assistant_room
 from app.boundary.bot_tool_dispatch import call_context_tool
+from app.business.bot_tools import BotToolActor
 from app.config import config
 from app.firebase_auth import mint_workspace_session
 from app.models import Channel, ChannelMember, CloudAgentConfig, EventRecord, FileRecord, User, WorkspaceMember, WorkspaceMembership
-from app.services import bot_rooms, cloud_agent, grokbot_agent, hermes_agent, virtual_rooms
+from app.services import cloud_agent, grokbot_agent, hermes_agent, virtual_rooms
 from app.storage import LocalFileStore
 
 
@@ -310,15 +311,13 @@ def test_each_provider_can_read_and_finish_without_duplicate(scene, client, db, 
         assert "Context 22" in transcript
         if bot in ("golf", "grok"):
             fields = {"c": note["target"], "e": note["id"], "s": note["source"], "ts": note["timestamp"]}
-            cfg = SimpleNamespace(workspace_id=scene.wid, agent_name=bot)
+            cfg = BotToolActor("", scene.wid, bot, "owner@demo.test")
             read = asyncio.run(call_context_tool(db, "workspace_read_thread", cfg, fields, "owner@demo.test",
                                                  {"until_id": "not-in-this-thread"}))
             assert "Edited note" in read["content"][0]["text"]
             assert "not-in-this-thread" not in read["content"][0]["text"]
-            posted = asyncio.run(grokbot_agent.post_text(
-                db, cfg, fields, text if expect_reply else text + "\n", owner="owner@demo.test",
-                read_attachments=attachments_for_post,
-            ))
+            posted = asyncio.run(call_context_tool(db, "workspace_post_reply", cfg, fields, "owner@demo.test",
+                                                   {"text": text if expect_reply else text + "\n"}))
             assert not posted["isError"], posted
             if not expect_reply:
                 assert posted["content"][0]["text"] == "Recorded that no reply was needed."
@@ -338,10 +337,10 @@ def test_each_provider_can_read_and_finish_without_duplicate(scene, client, db, 
 def test_pixel_bot_mcp_reply_excludes_a_second_final_answer(scene, client, db):
     assert _note(client, scene, "pixa").status_code == 200
     note = _assignment(scene)
-    cfg = SimpleNamespace(workspace_id=scene.wid, agent_name="pixa")
+    cfg = BotToolActor("", scene.wid, "pixa", "owner@demo.test")
     fields = {"c": note["target"], "e": note["id"], "s": note["source"]}
-    tool_reply = asyncio.run(grokbot_agent.post_text(db, cfg, fields, "Answer from the tool", owner="owner@demo.test",
-                                                     read_attachments=attachments_for_post))
+    tool_reply = asyncio.run(call_context_tool(db, "workspace_post_reply", cfg, fields, "owner@demo.test",
+                                               {"text": "Answer from the tool"}))
     assert not tool_reply["isError"], tool_reply
     asyncio.run(hermes_agent.deliver_answer(db, scene.wid, note, cfg, 0,
                                            SimpleNamespace(run_mcp=True), "Duplicate final", []))
@@ -377,7 +376,7 @@ def test_source_photo_opens_in_mcp_and_connector(scene, client, db, local_files)
     note = _assignment(scene)
     cfg = SimpleNamespace(workspace_id=scene.wid, agent_name="golf")
     fields = {"c": note["target"], "e": note["id"], "s": note["source"], "ts": note["timestamp"]}
-    room = bot_rooms.call(db, "workspace_read_room", cfg, fields,
+    room = call_room_tool(db, "workspace_read_room", cfg, fields,
                           {"room": note["target"][8:], "before": 1, "after": 1})
     transcript = room["content"][0]["text"]
     assert not room["isError"] and file_id in transcript
@@ -473,7 +472,7 @@ def test_virtual_state_is_read_from_redis_in_a_fresh_session(scene, client, monk
     assert member.busy_channels == [dm_session_id("human:owner@demo.test", "openagents:connector")]
     with TestingSessionLocal() as fresh:
         cfg = SimpleNamespace(workspace_id=scene.wid, agent_name="connector")
-        context = bot_rooms.read_assistant_room(fresh, cfg, name, {})
+        context = read_assistant_room(fresh, cfg, name, {})
     assert "Edited note" in context
     scene.clock[0] += virtual_rooms.IDLE_MS + 1
     apply_presence_detail(member, {"busy_channels": [name]}, resolve_room)
@@ -488,7 +487,7 @@ def test_public_chip_has_only_display_name_delivery_and_pending_deadline(scene, 
     assert _chip(client, scene, headers=scene.other) == pending
     note = _assignment(scene)
     cfg = SimpleNamespace(workspace_id=scene.wid, agent_name="golf")
-    bot_rooms.read_assistant_room(db, cfg, note["target"][8:], {})
+    read_assistant_room(db, cfg, note["target"][8:], {})
     delivered = {"display_name": "Golf", "delivered": True}
     assert _chip(client, scene, headers=scene.other) == delivered
     snapshots = [event["metadata"]["assistant_agents"] for _, event in scene.emitted if event.get("id") == scene.anchor]
@@ -577,7 +576,7 @@ def test_long_virtual_room_read_keeps_the_note_before_confirming(scene, client, 
     fields = {"c": note["target"], "e": note["id"], "s": note["source"]}
     assert not _chip(client, scene)["delivered"]
     monkeypatch.setattr(config, "BOT_READ_CHARS", 270)
-    read = bot_rooms.call(db, "workspace_read_room", cfg, fields, {})
+    read = call_room_tool(db, "workspace_read_room", cfg, fields, {})
     text = read["content"][0]["text"]
     assert not read["isError"] and len(text) <= 270
     assert "Remember the whole note." in text and note["id"] in text
@@ -598,7 +597,7 @@ def test_virtual_room_tool_defaults_to_19_and_10_and_allows_100_each_way(scene, 
                            ({"before": 110, "after": 109}, range(10, 211))]:
         seen = []
         for _ in range(10):
-            result = bot_rooms.call(db, "workspace_read_room", cfg, fields, args)
+            result = call_room_tool(db, "workspace_read_room", cfg, fields, args)
             assert not result["isError"], result
             text = result["content"][0]["text"]
             if not args.get("cursor"):

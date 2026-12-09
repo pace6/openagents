@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field, field_validator
 from pydantic_core import PydanticCustomError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from app.business.reactions import ReactionChange, plan_reaction, wakes_reaction_author
 from app.database import get_db
 from app.models import MessageReaction, Channel
 from app.routers.sharing import _load
@@ -106,13 +107,13 @@ def set_reaction(event_id: str, body: ReactionInput, network: str, background_ta
         raise HTTPException(404,'Message not found')
     key=(event_id,ctx.viewer.email,body.emoji)
     existing=db.get(MessageReaction,key)
-    added = body.active and not existing
-    if added:
+    change = plan_reaction(body.active, existing is not None)
+    if change is ReactionChange.ADD:
         db.add(MessageReaction(event_id=event_id,user_email=ctx.viewer.email,emoji=body.emoji))
-    elif not body.active and existing:
+    elif change is ReactionChange.REMOVE:
         db.delete(existing)
     db.commit()
-    if added and event.source.startswith("openagents:"):
+    if change is ReactionChange.ADD and wakes_reaction_author(event.source):
         # The bot learns of it now, as feedback it may answer (Pixel Team #21).
         from app.services.bot_reactions import wake
         background_tasks.add_task(wake, str(ctx.wid), event_id, ctx.viewer.email, body.emoji)

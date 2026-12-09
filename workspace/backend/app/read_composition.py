@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
 from functools import partial
@@ -10,6 +11,9 @@ from inspect import iscoroutinefunction
 from app.boundary.files import bind_file_publications, bind_files
 from app.boundary.issues import bind_issues
 from app.boundary.approvals import bind_approvals
+from app.boundary.bot_post_tools import bind_bot_posts
+from app.boundary.bot_rooms import bind_bot_room_reads
+from app.boundary.bot_tool_dispatch import bind_bot_tool_access
 from app.boundary.notifications import bind_notifications
 from app.boundary.jobs import bind_due_jobs
 from app.boundary.agent_lifecycle import bind_agent_lifecycle
@@ -30,6 +34,9 @@ from app.business.access import DecisionActor
 from app.business.approvals import (
     ApprovalExpiryPort, ApprovalOperations, ApprovalRecord, ApprovalWorkspace, IssueApprovalRecords,
 )
+from app.business.bot_posts import BotPosts
+from app.business.bot_room_reads import BotRoomReads
+from app.business.bot_tools import BotToolAccess
 from app.business.conversations import ConversationReads, Message
 from app.business.sharing import HeldWork, StarterAccess
 from app.business.services import ServiceAgreements
@@ -230,11 +237,17 @@ def bind_read_ports():
         else:
             schedule_effects(effect)
 
+    from app.infrastructure.bot_post_runtime import HostedBotPostRuntime, LegacyBotContact
+    from app.infrastructure.postgres.bot_tools import PostgresBotPostingFacts, PostgresBotRoomReads, PostgresBotToolIdentityFacts
+
     work = PostgresUnitOfWork(schedule_effects)
+    bind_bot_tool_access(BotToolAccess(work, PostgresBotToolIdentityFacts()), open_read_scope)
     rooms, room_access = PostgresRooms(), PostgresRoomAccess()
     file_records, file_content, file_access = PostgresFileRecords(), StoredFileContent(), PostgresFileAccess()
     max_file_size = lambda: config.MAX_FILE_SIZE  # noqa: E731
     file_reads = FileReads(file_records, file_content, file_access, max_file_size)
+    bind_bot_posts(BotPosts(work, PostgresBotPostingFacts(), LegacyBotContact(), HostedBotPostRuntime(),
+                           file_reads, lambda: int(time.time() * 1000)), open_read_scope)
     file_changes = FileChanges(work, PostgresFiles())
     public_links = PostgresPublicLinks()
     public_link_staging = StagePublicLinks(public_links)
@@ -269,10 +282,9 @@ def bind_read_ports():
     )
     messages = PostgresMessages(work)
     assistant_notes = PostgresAssistantNotes(work)
-    bind_conversation_reads(
-        ConversationReads(work, messages, PostgresInbox(work), assistant_notes),
-        open_read_scope,
-    )
+    conversation_reads = ConversationReads(work, messages, PostgresInbox(work), assistant_notes)
+    bind_conversation_reads(conversation_reads, open_read_scope)
+    bind_bot_room_reads(BotRoomReads(work, PostgresBotRoomReads(), conversation_reads), open_read_scope)
     approvals, notifications = PostgresApprovals(), PostgresNotifications()
     notification_staging = NotificationStager(notifications, PostgresNotificationDelivery())
     context = PostgresDirectMessageContext(approvals, notification_staging)

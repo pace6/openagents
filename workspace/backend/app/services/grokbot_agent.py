@@ -72,7 +72,6 @@ _POLL_SECONDS = 3.0
 # How long a wake's reference can still be read and answered.
 _REFERENCE_AGE = 2 * 3600
 _CHALLENGE_AGE = 15 * 60
-_REPLY_CHARS = 16000
 # Where a routine's webhook may point. xAI's docs show the "POST to" address
 # only in the routine itself, never its host, so any public https address is
 # taken; the room POSTs the owner's own key there and nothing more. An
@@ -563,67 +562,6 @@ def pass_back(cfg, fields: dict) -> str:
     said = f'message "{fields["e"]}"' if fields.get("e") else f'room "{fields["c"].removeprefix("channel/")}"'
     return f'bot "{cfg.agent_name}" and {said}'
 
-
-async def post_text(db, cfg, fields: dict, text, files=None, owner: Optional[str] = None, *, read_attachments) -> dict:
-    """Post a bot's answer, with any files from Files, where a wake points (Grok Bot, ChatGPT dots)."""
-    from app.business.files import FileRejected
-    from app.business.room_post_rules import InvalidMessageTarget
-    from app.services.cloud_agent import _post_response
-
-    text = (text or "").strip() if isinstance(text, str) else ""
-    if not text and not files:
-        return _tool_text("Nothing to post: text is empty.", error=True)
-    if len(text) > _REPLY_CHARS:
-        text = text[:_REPLY_CHARS] + "\n\n(cut at 16,000 characters)"
-    target = fields["c"]
-    from app.services import virtual_rooms
-    virtual = virtual_rooms.is_virtual_target(target)
-    channel = None
-    if target.startswith("channel/") and not virtual:
-        from app.models import Channel, ChannelMember
-
-        channel = db.execute(
-            select(Channel).join(ChannelMember, ChannelMember.channel_id == Channel.id).where(
-                Channel.workspace_id == cfg.workspace_id,
-                Channel.name == target.removeprefix("channel/"),
-                Channel.status == "active",
-                ChannelMember.agent_name == cfg.agent_name,
-            )
-        ).scalar_one_or_none()
-    attached = []
-    if files:
-        if target.startswith("channel/") and not virtual and channel is None:
-            return _tool_text("Refused: you are not in this room, so you cannot post files in it.", error=True)
-        try:
-            reader = fields.get("s")
-            if virtual:
-                room = virtual_rooms.find(cfg.workspace_id, target.removeprefix("channel/"))
-                if room is None or room.bot != cfg.agent_name:
-                    return _tool_text("Room no longer exists.", error=True)
-                reader = f"human:{room.owner}"
-            attached = read_attachments(db, cfg, owner, channel, reader, files)
-        except FileRejected as r:
-            return _tool_text(f"Refused: {r.message}", error=True)
-    called = bot_post.called_room_bots(db, channel, cfg.agent_name, text) if channel else None
-    # An @name starts a new request. @bots carries the wake's depth on, so
-    # CLOUD_AGENT_MAX_DEPTH ends bots calling each other with it (Pixel Team #53).
-    fresh = bool(called) and not bot_post.calls_all_bots(text)
-    from fastapi import HTTPException
-    try:
-        await _post_response(
-            db, cfg.workspace_id, target, cfg.agent_name, text or bot_post.files_only_text(attached),
-            0 if fresh else int(fields.get("d") or 0), attachments=attached or None,
-            explicit_targets=called, dispatch_room_mentions=channel is not None,
-            in_reply_to=fields.get("e"), trigger_source=fields.get("s") or None,
-        )
-    except InvalidMessageTarget as exc:
-        return _tool_text(str(exc), error=True)
-    except HTTPException as exc:
-        return _tool_text(str(exc.detail), error=True)
-    if virtual and reply_rule.is_no_reply(text) and not attached:
-        return _tool_text("Recorded that no reply was needed.")
-    destination = "your DM with the owner" if virtual else "the thread"
-    return _tool_text(f"Posted in {destination}" + bot_post.with_files(attached) + ".")
 
 
 def _ack(db, link: Link, challenge) -> dict:

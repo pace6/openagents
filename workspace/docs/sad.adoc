@@ -412,6 +412,14 @@ A message posted to the workspace address instead of a room or a person (the leg
 |Person: mark a room or a DM read |`mark++_++read(person, conversation, message)` |`Messages.save++_++read++_++marker` (with the person's DM and mention signals up to the marker)
 |===
 
+Bot tool Boundary. Signed HTTP tools, hosted MCP, Grok and Dots keep their own credential checks and wire replies. The connector entry accepts only Issue tools. BotToolAccess checks the current bot membership and, for a connector's Node token, whether that Node runs the bot. A supplied wake reference that fails verification does not fall back to a free context. The hosted run does not write provider contact.
+
+BotRoomReads supplies room detail, activity and search for the requester or the bot itself. Another requester sees only the active rooms the bot has joined that the requester may see. The bot itself sees its active non-DM room memberships. BotRoomReadFacts.rooms uses the existing signed-sender projection and room visibility checks until Sharing/Workspace push 2. Room detail and thread history use ConversationReadPort. Messages.signed_trigger reads the verified wake's receipt within its Workspace. ConversationReads plans the history from that receipt, the reaction and the requested cutoff. The tool entry applies the cursor and formats history before the addressed message and its file note. A successful first page calls the provider's existing read acknowledgement.
+
+BotPosts resolves a free context from a joined room or the message being answered. BotContact.touch commits contact after resolving that free context and before the requested tool runs, so a later refusal keeps the contact. Listing rooms does not touch contact. A new room post checks its retry key against the newest 500 of the bot's posts in that room in the last 24 hours. A match reports the prior post without writing a message or recording contact. Otherwise BotPosts asks Files for the attachments, selects the bot's explicit recipients and sends the post through BotPostRuntime. After that call succeeds, it touches contact. A reply's named address starts a new request and a bot-group address carries the original depth. BotPostRuntime preserves the existing hosted Room and DM write, quiet refusal and follow-up order. Agent runtimes (P23–P25) remove the BotContact and BotPostRuntime bridges.
+
+The reaction entry reads the locked message and the person's existing reaction before deciding whether to add, remove or keep it. Business Logic selects a wake only when the reaction is newly added to a bot's message. The entry queues that wake after the reaction commit. The current agent act check remains in the wake path.
+
 *R5. Person: get an agent's help in a room.* Why: the person gets help where the matter is discussed.
 
 [cols=",,",options="header",]

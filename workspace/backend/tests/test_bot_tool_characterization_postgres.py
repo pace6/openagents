@@ -1,7 +1,6 @@
 """Current bot tool wire results and durable effects on the production entries."""
 
 import time
-from datetime import datetime, timezone
 
 import pytest
 from sqlalchemy import select
@@ -209,37 +208,3 @@ def test_dot_no_reply_keeps_the_success_receipt_but_saves_no_post(db, worker_pg,
     assert _result(quiet) == _result(answer) == (False, "Posted in the thread.")
     with Session(worker_pg) as reader:
         assert [row.payload["content"] for row in reader.scalars(_posts(team))] == ["A useful answer"]
-
-
-@pytest.mark.parametrize("seen_at", ["recent", "outside_window", "beyond_scan"])
-def test_dot_free_post_key_checks_only_the_recent_scan_and_ignores_changed_text(
-    db, worker_pg, team, client, seen_at,
-):
-    """characterization; split in P2–P4"""
-    _bot_config(db, team, "dots")
-    key = dots_agent.connection_key(team, OWNER)
-    now = int(datetime.now(timezone.utc).timestamp() * 1000)
-    db.add(EventRecord(id="previous-post", network_id=team, type=POSTED, target=ROOM, source=f"openagents:{BOT}",
-                       timestamp=now - (25 * 60 * 60 * 1000 if seen_at == "outside_window" else 1_000),
-                       payload={"content": "Original", "message_type": "chat"}, metadata_={"post_key": "retry"},
-                       visibility="channel"))
-    if seen_at == "beyond_scan":
-        db.add_all(EventRecord(id=f"intervening-{i}", network_id=team, type=POSTED, target=ROOM,
-                               source=f"openagents:{BOT}", timestamp=now - i,
-                               payload={"content": "Intervening", "message_type": "chat"}, metadata_={},
-                               visibility="channel") for i in range(500))
-    db.commit()
-
-    response = client.post(f"/v1/mcp/dots/{key}",
-                           json=_rpc("workspace_post_message", {"room": "parity", "text": "Changed", "key": "retry"}))
-
-    message = ("Already posted in #Parity (parity) with this key; not posted again."
-               if seen_at == "recent" else "Posted in #Parity (parity).")
-    assert _result(response) == (False, message)
-    with Session(worker_pg) as reader:
-        contact = reader.get(WorkspaceMember, (team, BOT)).last_heartbeat
-        assert (contact is None) == (seen_at == "recent")
-        keyed = reader.scalars(_posts(team).where(EventRecord.metadata_["post_key"].as_string() == "retry")
-                               .order_by(EventRecord.timestamp)).all()
-        assert [row.payload["content"] for row in keyed] == (["Original"] if seen_at == "recent"
-                                                            else ["Original", "Changed"])

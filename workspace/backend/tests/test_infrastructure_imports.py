@@ -25,7 +25,6 @@ STANDING_EDGES = {
 }
 LEGACY_EDGES = {
     ("app.services.guest_links", "app.boundary.conversations"): "Guest chat reads, removed by the Sharing/Access slice.",
-    ("app.services.bot_rooms", "app.boundary.conversations"): "Bot room reads, removed by the bot tools boundary slice.",
     ("app.services.grokbot_agent", "app.boundary.conversations"): "Grok thread-history reads through conversation_reads; removed with the agent runtimes slice.",
     ("app.services.hermes_agent", "app.boundary.conversations"): "Hermes context reads and read receipts; removed with the hosted-agent runtime slice.",
     ("app.services.hermes_agent", "app.routers.bot_mcp"): "Hermes MCP endpoint lookup, removed by the agent runtimes slice.",
@@ -35,7 +34,6 @@ LEGACY_EDGES = {
 # These entry imports converge on the same legacy routing and agent services.
 # Each allowance applies only to the named first import and terminal edge.
 ROOM_ROUTING_EDGES = (
-    ("app.services.bot_rooms", "app.boundary.conversations"),
     ("app.services.grokbot_agent", "app.boundary.conversations"),
     ("app.services.guest_links", "app.boundary.conversations"),
     ("app.services.hermes_agent", "app.boundary.conversations"),
@@ -56,6 +54,36 @@ ADAPTER_EDGE_EXCEPTIONS = {
     for (root, first_import), owner in ADAPTER_ENTRY_OWNERS.items()
     for edge in (WORKFLOW_ROOM_ROUTING_EDGES if first_import == "app.services.workflow" else ROOM_ROUTING_EDGES)
 }
+# The approved bot tool bridges reach only these existing terminal edges.
+BOT_TOOL_ADAPTER_EDGE_EXCEPTIONS = {
+    ("app.infrastructure.bot_post_runtime", "app.services.grokbot_agent",
+     ("app.services.grokbot_agent", "app.boundary.conversations")): "Agent runtimes (P23–P25).",
+    ("app.infrastructure.bot_post_runtime", "app.services.grokbot_agent",
+     ("app.services.hermes_agent", "app.boundary.conversations")): "Agent runtimes (P23–P25).",
+    ("app.infrastructure.bot_post_runtime", "app.services.grokbot_agent",
+     ("app.services.hermes_agent", "app.routers.bot_mcp")): "Agent runtimes (P23–P25).",
+    ("app.infrastructure.bot_post_runtime", "app.services.grokbot_agent",
+     ("app.services.message_attachments", "app.boundary.files")): "Agent runtimes (P23–P25).",
+    ("app.infrastructure.bot_post_runtime", "app.services.grokbot_agent",
+     ("app.services.virtual_replies", "app.boundary.files")): "Agent runtimes (P23–P25).",
+    ("app.infrastructure.bot_post_runtime", "app.services.grokbot_agent",
+     ("app.services.yumi", "app.main")): "Agent runtimes (P23–P25).",
+    ("app.infrastructure.bot_post_runtime", "app.services.cloud_agent",
+     ("app.services.grokbot_agent", "app.boundary.conversations")): "Agent runtimes (P23–P25).",
+    ("app.infrastructure.bot_post_runtime", "app.services.cloud_agent",
+     ("app.services.hermes_agent", "app.boundary.conversations")): "Agent runtimes (P23–P25).",
+    ("app.infrastructure.bot_post_runtime", "app.services.cloud_agent",
+     ("app.services.hermes_agent", "app.routers.bot_mcp")): "Agent runtimes (P23–P25).",
+    ("app.infrastructure.bot_post_runtime", "app.services.cloud_agent",
+     ("app.services.message_attachments", "app.boundary.files")): "Agent runtimes (P23–P25).",
+    ("app.infrastructure.bot_post_runtime", "app.services.cloud_agent",
+     ("app.services.virtual_replies", "app.boundary.files")): "Agent runtimes (P23–P25).",
+    ("app.infrastructure.bot_post_runtime", "app.services.cloud_agent",
+     ("app.services.yumi", "app.main")): "Agent runtimes (P23–P25).",
+    ("app.infrastructure.postgres.bot_tools", "app.services.message_attachments",
+     ("app.services.message_attachments", "app.boundary.files")): "Sharing/Workspace push 2.",
+}
+ADAPTER_EDGE_EXCEPTIONS.update(BOT_TOOL_ADAPTER_EDGE_EXCEPTIONS)
 LEGACY_ADAPTER_IMPORTS = {
     ("app.routers.workspaces", "app.infrastructure.postgres.network_events"): "W4/W5 model and skill commands.",
     ("app.services.guest_links", "app.infrastructure.postgres.network_events"): "Sharing relocation commands.",
@@ -66,20 +94,14 @@ LEGACY_ADAPTER_IMPORTS = {
 }
 # These imports are permitted by the tier rules and tracked until their owners move them.
 TEMPORARY_IMPORTS = {
-    ("app.boundary.bot_tool_dispatch", "app.services", "bot_context"):
-        "Bot tools Boundary (P20): choose the wake or free tool context after the provider's credential prelude.",
-    ("app.boundary.bot_tool_dispatch", "app.services", "bot_post"):
-        "Bot tools Boundary (P20): dispatch free room inventory and posting.",
-    ("app.boundary.bot_tool_dispatch", "app.services", "bot_rooms"):
-        "Bot tools Boundary (P20): bot room reads and assistant history.",
-    ("app.routers.bot_mcp", "app.services", "bot_rooms"):
-        "Bot tools Boundary (P20): take the hosted MCP room tool catalogue from the legacy dispatcher.",
-    ("app.services.bot_context", "app.services.grokbot_agent", "touch_contact"):
-        "Agent runtimes (P23–P25): commit provider contact before a free-context tool dispatch.",
-    ("app.services.bot_post", "app.services.cloud_agent", "_post_response"):
-        "Bot tools Boundary (P20): send a free bot post through the runtime's Room and DM entry.",
-    ("app.services.grokbot_agent", "app.services.cloud_agent", "_post_response"):
-        "Bot tools Boundary (P20): send a context reply through the runtime's Room and DM entry.",
+    ("app.infrastructure.postgres.bot_tools", "app.services.message_attachments", "resolve_sender"):
+        "Sharing/Workspace push 2: project the signed sender for BotRoomReadFacts.rooms.",
+    ("app.infrastructure.postgres.bot_tools", "app.services.visibility", "can_view_channel"):
+        "Sharing/Workspace push 2: read the requester's existing room visibility for BotRoomReadFacts.rooms.",
+    ("app.infrastructure.bot_post_runtime", "app.services.grokbot_agent", "touch_contact"):
+        "Agent runtimes (P23–P25): commit contact before dispatching a tool with free context.",
+    ("app.infrastructure.bot_post_runtime", "app.services.cloud_agent", "_post_response"):
+        "Agent runtimes (P23–P25): deliver free posts and context replies through the hosted runtime.",
     ("app.infrastructure.postgres.room_messages", "app.services", "room_routing"):
         "Room recipient selection (P21): get deterministic and model-based targets from the legacy routing service.",
     ("app.infrastructure.postgres.room_messages", "app.services.room_notices", "stage_system_notice"):
@@ -209,8 +231,6 @@ LEGACY_HOSTED_POST_BRIDGES = {
 HOSTED_POST_BINDINGS = ("_post_direct_reply", "_post_room_reply")
 # Ordinary imports also appear in the post-startup object graph.
 LEGACY_IMPORTED_GLOBALS = {
-    ("app.services.bot_rooms", "conversation_reads",
-     "app.boundary.conversations.conversation_reads"): "Bot tools Boundary.",
     ("app.services.guest_links", "conversation_reads",
      "app.boundary.conversations.conversation_reads"): "Sharing/Access.",
 }

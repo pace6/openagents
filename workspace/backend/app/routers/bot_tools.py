@@ -17,13 +17,12 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.boundary.bot_tool_dispatch import call_run_tool
+from app.boundary.bot_tool_dispatch import call_run_tool, connector_tool_access
 from app.boundary.issue_tools import call_issue_tool
+from app.business.bot_tools import ConnectorAccess
 from app.database import get_db
-from app.models import Node, WorkspaceMember
 from app.response import ResponseCode, json_response, success_response
 from app.routers.network import _resolve_workspace, _verify_workspace_access
 from app.services import bot_issues
@@ -69,11 +68,10 @@ def agent_tool(
     # A machine credential only: a person opens issues through /v1/issues.
     if workspace is None or not x_workspace_token or not _verify_workspace_access(workspace, x_workspace_token, None):
         raise HTTPException(403, "A workspace or node token is needed")
-    member = db.get(WorkspaceMember, (str(workspace.id), body.agent_name))
-    if member is None or member.status == "removed":
+    access = connector_tool_access(db, str(workspace.id), body.agent_name, x_workspace_token)
+    if access is ConnectorAccess.MISSING_BOT:
         raise HTTPException(404, "No such agent in this workspace")
-    node = db.execute(select(Node).where(Node.token == x_workspace_token, Node.workspace_id == workspace.id)).scalar_one_or_none()
-    if node is not None and str(member.node_id or "") != str(node.id):
+    if access is ConnectorAccess.DIFFERENT_NODE:
         raise HTTPException(403, "This computer does not run that agent")
     requester = (body.requester or "").strip().lower()
     asker = f"human:{requester}" if "@" in requester else ""

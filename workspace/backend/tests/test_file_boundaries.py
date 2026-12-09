@@ -1322,9 +1322,15 @@ def test_grok_thread_lists_attachment_names_using_the_senders_rights(grok_file_p
                        target="channel/general", timestamp=1000, payload={"content": "see these", "attachments": attachments},
                        metadata_={}))
     db.commit()
-    monkeypatch.setattr(conversations, "_binding", conversations._binding)
-    conversations.bind_conversation_reads(SimpleNamespace(plan_thread_history=lambda *_: ThreadHistory(None, None, False)),
-                                          lambda *_args, **_kwargs: nullcontext())
+    from app.business.conversations import BotThread
+
+    operations, scope = conversations._binding
+
+    def plan_bot_thread(*args):
+        plan = operations.plan_bot_thread(*args)
+        return BotThread(plan.addressed, ThreadHistory(None, None, False))
+
+    monkeypatch.setattr(conversations, "_binding", (SimpleNamespace(plan_bot_thread=plan_bot_thread), scope))
 
     reply = call("workspace_read_thread", wake_event="grok-wake")
     listed = [line for line in reply["content"][0]["text"].splitlines() if line.startswith("- a")]
@@ -1434,8 +1440,11 @@ def test_grok_lists_the_files_input_on_post_reply(grok_files_http):
 
 @pytest.fixture
 def grok_file_post(grok_files_http, db, monkeypatch):
+    from app.boundary import bot_post_tools
+
     world, call = grok_files_http
     messages = []
+    monkeypatch.setattr(bot_post_tools._binding[0], "files", boundary._operations)
 
     def room(name, visibility="public", member=True):
         channel = Channel(workspace_id=world.workspace, name=name, visibility=visibility)

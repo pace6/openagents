@@ -131,6 +131,12 @@ class ThreadHistory:
 
 
 @dataclass(frozen=True)
+class BotThread:
+    addressed: Message | None
+    history: ThreadHistory
+
+
+@dataclass(frozen=True)
 class Page:
     rows: list[Message]
     after_position: dict | None = None
@@ -171,6 +177,10 @@ class Messages(Protocol):
     def page(self, request: Poll | RoomHistory | DirectHistory,
              selection: HistorySelection = HistorySelection()) -> Page: ...
 
+    def signed_trigger(self, message_id: str) -> Message | None:
+        """Find the physical receipt of a verified wake in its Workspace."""
+        ...
+
     def history_anchor(self, request: RoomHistory | DirectHistory, message_id: str,
                        selection: HistorySelection) -> HistoryAnchor | None: ...
 
@@ -200,6 +210,9 @@ class ConversationReadPort(Protocol):
 
     def plan_thread_history(self, target: str, source: str | None, snapshot: int,
                             addressed: HistoryAnchor | None, until_id: str | None) -> ThreadHistory: ...
+
+    def plan_bot_thread(self, target: str, source: str | None, snapshot: int, message_id: str | None,
+                        reaction: str, until_id: str | None) -> BotThread: ...
 
     def complete_assistant_read(self, room: str, agent: str, note: str) -> bool: ...
 
@@ -269,6 +282,18 @@ class ConversationReads:
 
     def plan_thread_history(self, target: str, source: str | None, snapshot: int,
                             addressed: HistoryAnchor | None, until_id: str | None) -> ThreadHistory:
+        return self._run(self._plan_thread_history, target, source, snapshot, addressed, until_id)
+
+    def plan_bot_thread(self, target: str, source: str | None, snapshot: int, message_id: str | None,
+                        reaction: str, until_id: str | None) -> BotThread:
+        def plan():
+            trigger = self.messages.signed_trigger(message_id) if message_id else None
+            addressed = HistoryAnchor(trigger.timestamp, trigger.id) if trigger is not None and not reaction else None
+            return BotThread(trigger, self._plan_thread_history(target, source, snapshot, addressed, until_id))
+
+        return self._run(plan)
+
+    def _plan_thread_history(self, target, source, snapshot, addressed, until_id):
         window = SnapshotHistory(snapshot, 0, 0, addressed.id if addressed is not None else None)
         request = None
         if target.startswith("channel/"):
@@ -281,7 +306,7 @@ class ConversationReads:
             if addressed is not None and addressed.id == until_id:
                 after = addressed
             elif request is not None and "\x00" not in until_id:
-                anchor = self._run(self.messages.history_anchor, request, until_id, self._history_selection(window))
+                anchor = self.messages.history_anchor(request, until_id, self._history_selection(window))
                 if anchor is not None and anchor.timestamp < snapshot:
                     after = anchor
         return ThreadHistory(request, after, missing_until_id=until_id is not None and after is None)

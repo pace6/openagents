@@ -24,6 +24,7 @@ Grok server: one JSON-RPC message per POST, JSON answers, no event stream.
 
 import json
 import logging
+from dataclasses import replace
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Request, Response
@@ -31,10 +32,9 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
-from app.boundary.bot_resource_access import attachments_for_post
-from app.boundary.bot_tool_dispatch import call_run_tool, protocol_version
+from app.boundary.bot_post_tools import reply_to_tool_message
+from app.boundary.bot_tool_dispatch import call_run_tool, protocol_version, resolve_run_bot
 from app.database import get_db
-from app.models import CloudAgentConfig, WorkspaceMember
 from app.routers.grokbot import _origin_ok
 from app.services import bot_approvals, bot_files, bot_issues, bot_knowledge, bot_rooms
 from app.services import grokbot_agent as grok
@@ -88,18 +88,17 @@ _INSTRUCTIONS = (
 
 
 def _run(db, authorization: Optional[str]):
-    """(token, agent config, member, fields) for a live run's token, else None."""
+    """(token, bot, fields) for a live run's token, else None."""
     token = (authorization or "").strip()
     if token.lower().startswith("bearer "):
         token = token[7:].strip()
     fields = grok._unsign(bot_issues.RUN_PURPOSE, token, bot_issues.RUN_AGE) if token else None
     if not fields or not isinstance(fields.get("c"), str):
         return None
-    cfg = db.get(CloudAgentConfig, fields.get("a"))
-    member = db.get(WorkspaceMember, (str(cfg.workspace_id), cfg.agent_name)) if cfg else None
-    if cfg is None or member is None or member.status == "removed":
+    bot = resolve_run_bot(db, fields.get("a"))
+    if bot is None:
         return None
-    return token, cfg, member, fields
+    return token, bot, fields
 
 
 async def _handle(db, authorization: Optional[str], message) -> Optional[dict]:
@@ -133,12 +132,10 @@ async def _handle(db, authorization: Optional[str], message) -> Optional[dict]:
     if run is None:
         return grok._rpc_result(msg_id, grok._tool_text(
             "This run's token has expired or is not one: answer in your reply instead.", error=True))
-    token, cfg, member, fields = run
+    token, bot, fields = run
     if name == _REPLY["name"]:
-        return grok._rpc_result(msg_id, await grok.post_text(
-            db, cfg, fields, args.get("text"), args.get("files"), grok._owner(member.owner_email),
-            read_attachments=attachments_for_post,
-        ))
+        return grok._rpc_result(msg_id, await reply_to_tool_message(
+            db, replace(bot, owner_email=grok._owner(bot.owner_email)), fields, args))
     # The same path as /v1/bot-tools: a sync call that runs its own event loop where it needs one.
     return grok._rpc_result(msg_id, await run_in_threadpool(call_run_tool, db, token, name, args))
 

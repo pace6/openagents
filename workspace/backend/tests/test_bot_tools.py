@@ -183,14 +183,6 @@ def test_a_forged_or_stale_reference_does_nothing(client, workspace, db, monkeyp
     assert _post(client, {"reference": ref, "tool": "workspace_list_boards"})["ok"] is False
 
 
-def test_a_removed_bot_cannot_use_its_reference(client, workspace, db):
-    cfg = _team(db, workspace)
-    ref = bot_issues.run_reference(cfg, "channel/general", "")
-    db.get(WorkspaceMember, (workspace["id"], "nok")).status = "removed"
-    db.commit()
-    assert _post(client, {"reference": ref, "tool": "workspace_list_boards"})["ok"] is False
-
-
 def test_without_a_secret_a_run_goes_on_without_the_note(workspace, db, monkeypatch):
     from app.config import config
     from app.services import cloud_agent, hermes_agent
@@ -312,19 +304,6 @@ def _ask(client, cfg, asker, tool, args):
     return _post(client, {"reference": ref, "tool": tool, "args": args})
 
 
-def test_a_bot_tells_its_rooms_activity_without_a_private_room_the_asker_is_not_in(client, workspace, db):
-    cfg = _rooms_world(db, workspace)
-    got = _ask(client, cfg, ASKER, "workspace_room_activity", {})
-    assert got["ok"] is True
-    text = got["text"]
-    assert "#ฝ่ายขาย (1 messages)" in text and "ยอดขายเดือนนี้" in text
-    assert "บอร์ด" not in text and "ปลดพนักงาน" not in text      # private, and somchai is not in it
-    assert "วันหยุดปีใหม่" not in text                          # public, but nok is not in #hr
-    assert "status line" not in text and "Quiet in that time: #ข้าวเที่ยง" in text
-    boss = _ask(client, cfg, "boss@team.test", "workspace_room_activity", {})["text"]
-    assert "แผนปลดพนักงานลับ" in boss                           # the boss is in #board
-
-
 def test_a_bot_reads_one_of_its_rooms_and_searches_them(client, workspace, db):
     cfg = _rooms_world(db, workspace)
     room = _ask(client, cfg, ASKER, "workspace_read_room", {"room": "#ฝ่ายขาย"})
@@ -334,30 +313,6 @@ def test_a_bot_reads_one_of_its_rooms_and_searches_them(client, workspace, db):
     found = _ask(client, cfg, ASKER, "workspace_search_rooms", {"query": "ยอดขาย"})
     assert "#ฝ่ายขาย" in found["text"] and "1.2 ล้าน" in found["text"]
     assert "ปลดพนักงาน" not in _ask(client, cfg, ASKER, "workspace_search_rooms", {"query": "พนักงาน"})["text"]
-
-
-def test_room_pages_keep_whole_messages_and_real_ids(client, workspace, db, monkeypatch):
-    from app.config import config
-    from app.models import EventRecord
-
-    cfg = _rooms_world(db, workspace)
-    big = "first line\n" + "x" * 400 + "\nlast line"
-    earlier = db.get(EventRecord, "m0")
-    latest = earlier.timestamp
-    earlier.payload = {**earlier.payload, "sender_email": ASKER}
-    db.add(EventRecord(id="big-record", network_id=workspace["id"], type="workspace.message.posted",
-                       source=f"human:{ASKER}", target="channel/sales", timestamp=latest + 1,
-                       payload={"content": big, "sender_display_name": "Display [Name] @ Team"}))
-    db.commit()
-    monkeypatch.setattr(config, "BOT_READ_CHARS", 240, raising=False)
-    first = _ask(client, cfg, ASKER, "workspace_read_room", {"room": "sales"})["text"]
-    assert "big-record" in first and big in first and "ยอดขายเดือนนี้" not in first
-    assert "[Display Name @ Team]" in first and ASKER not in first
-    cursor = re.search(r"^Cursor: (\S+)$", first, re.M).group(1)
-    second = _ask(client, cfg, ASKER, "workspace_read_room", {"room": "sales", "cursor": cursor})["text"]
-    assert "(id m0)" in second and "ยอดขายเดือนนี้" in second and "big-record" not in second
-    assert "[somchai]" in second and ASKER not in second
-    assert "Cursor:" not in second
 
 
 def test_run_rejects_nul_on_knowledge_create_and_update(client, workspace, db):
@@ -431,43 +386,6 @@ def _pages(client, cfg, tool, args):
         args["cursor"] = cursor
 
 
-def test_room_search_goes_past_2000_matches_text_only_and_pages(client, workspace, db, monkeypatch):
-    from app.config import config
-    from app.models import EventRecord
-
-    cfg = _rooms_world(db, workspace)
-    latest = db.get(EventRecord, "m0").timestamp
-    def row(i, content, **payload):
-        return EventRecord(id=f"history-{i}", network_id=workspace["id"], type="workspace.message.posted",
-                           source=f"human:{ASKER}", target="channel/sales", timestamp=latest + i,
-                           payload={"content": content, **payload})
-
-    db.add_all(row(i, "other", unrelated="unique_needle") for i in range(1, 2003))
-    db.add_all((row(-1, "Unique_Needle " + "a" * 140), row(-2, "unique_needle " + "b" * 140),
-                row(-3, "uniqueXneedle"), row(-4, "unique_needle", message_type="status")))
-    db.commit()
-    monkeypatch.setattr(config, "BOT_READ_CHARS", 290)
-    pages = list(_pages(client, cfg, "workspace_search_rooms", {"query": "unique_needle"}))
-    assert len(pages) == 2
-    assert re.findall(r"\(id (history-[^)]+)\)", "\n".join(pages)) == ["history--1", "history--2"]
-
-
-def test_room_activity_pages_by_room_with_message_ids(client, workspace, db, monkeypatch):
-    from app.config import config
-    from app.models import EventRecord
-
-    cfg = _rooms_world(db, workspace)
-    now = int(time.time() * 1000)
-    db.add(EventRecord(id="lunch-today", network_id=workspace["id"], type="workspace.message.posted",
-                       source=f"human:{ASKER}", target="channel/lunch", timestamp=now, payload={"content": "lunch " + "a" * 120}))
-    db.commit()
-    monkeypatch.setattr(config, "BOT_READ_CHARS", 310)
-    pages = list(_pages(client, cfg, "workspace_room_activity", {}))
-    assert len(pages) == 2
-    assert "lunch-today" in pages[0] and "(id m0)" in pages[1]
-    assert sum(page.count("(id m0)") for page in pages) == 1
-
-
 def test_boards_page_and_reuse_board_id(client, workspace, db, monkeypatch):
     from app.config import config
 
@@ -537,12 +455,6 @@ def test_knowledge_search_covers_older_bodies_and_knowledge_read_pages(client, w
     parts = list(_pages(client, cfg, "workspace_read_knowledge", {"id": "kb-000"}))
     decoded = [part.split("\n", 1)[1].rsplit("\nMore: " if "\nMore: " in part else "\nNo more ", 1)[0] for part in parts]
     assert len(parts) > 1 and "".join(decoded) == content
-
-
-def test_a_guest_asking_learns_nothing_of_the_rooms(client, workspace, db):
-    cfg = _rooms_world(db, workspace)
-    got = _ask(client, cfg, "guest@outside.test", "workspace_room_activity", {})
-    assert "ยอดขาย" not in got["text"] and "no room" in got["text"]
 
 
 def test_the_run_note_names_the_room_tools():

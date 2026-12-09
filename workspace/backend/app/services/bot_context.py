@@ -14,16 +14,6 @@ when that message had woken the bot; with only a room, the bot itself, which
 sees every room it is in (bot_rooms).
 """
 
-from app.services.event_store import EventStore, ReceiptId, Service
-from typing import Optional
-
-from sqlalchemy import select
-
-NEEDS_ROOM = {"workspace_read_thread", "workspace_post_reply", "workspace_request_approval"}
-
-_STALE = ("This reference is not yours or has expired. Call again without it: name yourself (bot) "
-          "and the room, or the message you answer.")
-
 _UNBOUND = {
     "reference": {"type": "string", "description": (
         "The wake's reference, exactly as received. Without one, name yourself (bot) and the room or the message.")},
@@ -48,50 +38,3 @@ def unbound(tools: list) -> list:
             "required": [r for r in schema.get("required") or [] if r != "reference"],
         }})
     return out
-
-
-def _message(db, cfg, wanted: str):
-    """The message ``wanted`` in a room the bot is in, else None."""
-    from app.models import Channel, ChannelMember
-    event = EventStore(db, cfg.workspace_id, Service()).get_events(ReceiptId(wanted)).get(wanted)
-    if (event is None or str(event.network_id) != str(cfg.workspace_id)
-            or event.type != "workspace.message.posted" or not (event.target or "").startswith("channel/")):
-        return None
-    member = db.execute(select(ChannelMember.channel_id).join(Channel, Channel.id == ChannelMember.channel_id).where(
-        Channel.workspace_id == cfg.workspace_id, Channel.name == event.target.removeprefix("channel/"),
-        Channel.status == "active", ChannelMember.agent_name == cfg.agent_name,
-    ).limit(1)).scalar_one_or_none()
-    return event if member is not None else None
-
-
-def resolve(db, link, provider: str, name: str, args: dict, by_reference) -> tuple[Optional[tuple], Optional[str]]:
-    """((cfg, fields), None) for the call, or (None, why not)."""
-    from app.services import bot_post
-    from app.services.grokbot_agent import touch_contact
-
-    reference = args.get("reference")
-    if isinstance(reference, str) and reference.strip():
-        found = by_reference(db, link, reference)
-        return (found, None) if found else (None, _STALE)
-
-    cfg, problem = bot_post._bot(db, link, provider, args.get("bot"))
-    if cfg is None:
-        return None, problem
-    # "free": no reference, so what the bot is told to pass back is its name and the room or message.
-    fields = {"a": cfg.id, "c": "", "s": f"openagents:{cfg.agent_name}", "d": 0, "free": True}
-    wanted = args.get("message").strip() if isinstance(args.get("message"), str) else ""
-    if wanted:
-        event = _message(db, cfg, wanted)
-        if event is None:
-            return None, "No message with that id in a room you are in."
-        fields.update(c=event.target, s=event.source or fields["s"], e=event.id, ts=event.timestamp)
-    elif isinstance(args.get("room"), str) and args["room"].strip():
-        channel, problem = bot_post._room(bot_post._rooms(db, cfg), args["room"])
-        if channel is None:
-            return None, problem
-        fields["c"] = f"channel/{channel.name}"
-    # workspace_read_file without a message opens files in Files only.
-    if name in NEEDS_ROOM and not fields["c"]:
-        return None, "Name the room, or the message you answer, or pass the wake's reference."
-    touch_contact(db, cfg)
-    return (cfg, fields), None
