@@ -8,7 +8,7 @@ from app.business.bot_posts import BotPostingRoom
 from app.business.bot_tools import BotRoomName, BotToolActor, ConnectorBotMembership, RunBotMembership
 from app.infrastructure.postgres.access_resources import can_view_channel, resolve_message_sender
 from app.infrastructure.postgres.conversations import _message, _scope_state
-from app.models import Channel, ChannelMember, CloudAgentConfig, Node, WorkspaceMember
+from app.models import Channel, ChannelMember, CloudAgentConfig, EventRecord, Node, WorkspaceMember
 from app.services.event_store import Channels, ChatKind, EventMatch, ExactTarget, Latest, Order, POSTED, Projection, ReceiptId, Since
 
 
@@ -98,6 +98,19 @@ class PostgresBotPostingFacts:
     def message(self, bot, message_id):
         row = _scope_state.get().store.get_events(ReceiptId(message_id)).get(message_id)
         return _message(row) if row is not None else None
+
+    def assistant_note_message(self, bot, message_id):
+        from app.services import virtual_rooms
+
+        db = _scope_state.get().store.db
+        row = db.scalar(select(EventRecord).where(
+            EventRecord.network_id == bot.workspace_id, EventRecord.id == message_id,
+            EventRecord.type == POSTED, EventRecord.target.startswith(virtual_rooms.TARGET_PREFIX),
+        ))
+        if row is None:
+            return None
+        room = virtual_rooms.find(bot.workspace_id, row.target.removeprefix("channel/"))
+        return _message(row) if room is not None and room.note == message_id else None
 
     def used_key(self, bot, target, key, since, limit):
         rows = _scope_state.get().store.read_events(

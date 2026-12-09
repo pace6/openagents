@@ -102,6 +102,7 @@ class MemoryBotPosting:
         self.effects = effects
         self.receipts = []
         self.known_messages = {}
+        self.note_messages = {}
         self.assistant_notes = {}
         self.used_keys = set()
         self.refusal = None
@@ -117,6 +118,9 @@ class MemoryBotPosting:
 
     def message(self, bot, message_id):
         return self.known_messages.get((bot.workspace_id, message_id))
+
+    def assistant_note_message(self, bot, message_id):
+        return self.note_messages.get((bot.workspace_id, message_id))
 
     def assistant_note(self, bot, room):
         return self.assistant_notes.get((bot.workspace_id, room))
@@ -161,7 +165,7 @@ def test_free_context_opens_the_bots_own_assistant_note_by_room_or_message(posti
     owner = "mia@example.test"
     note = message("note", room=room, source=f"human:{owner}")
     ports.assistant_notes[BOT.workspace_id, room] = (BOT.agent_name, owner)
-    ports.known_messages[BOT.workspace_id, note.id] = note
+    ports.note_messages[BOT.workspace_id, note.id] = note
 
     assert posts.free_context(BOT, room, "", needs_room=True) == BotFreeContext(note.target, f"human:{owner}")
     assert posts.free_context(BOT, "", note.id, needs_room=True) == BotFreeContext(note.target, f"human:{owner}", note)
@@ -173,7 +177,7 @@ def test_free_context_refuses_another_bots_assistant_note_by_room_or_message(pos
     room = ASSISTANT_ROOM_PREFIX + "note"
     note = message("note", room=room)
     ports.assistant_notes[BOT.workspace_id, room] = (BOT.agent_name, "mia@example.test")
-    ports.known_messages[BOT.workspace_id, note.id] = note
+    ports.note_messages[BOT.workspace_id, note.id] = note
     other = replace(BOT, id="other", agent_name="other")
 
     assert posts.free_context(other, room, "", needs_room=True) == BotPostReceipt("Room no longer exists.", True)

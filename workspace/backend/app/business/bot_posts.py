@@ -72,6 +72,10 @@ class BotPostingFacts(Protocol):
 
     def message(self, bot: BotToolActor, message_id: str) -> Message | None: ...
 
+    def assistant_note_message(self, bot: BotToolActor, message_id: str) -> Message | None:
+        """Find the matching note message in a live assistant room in this workspace."""
+        ...
+
     def used_key(self, bot: BotToolActor, target: str, key: str, since: int, limit: int) -> bool: ...
 
     def assistant_note(self, bot: BotToolActor, room: str) -> tuple[str, str] | None: ...
@@ -146,6 +150,8 @@ class BotPosts:
         asker = f"openagents:{bot.agent_name}"
         if message:
             found = self.facts.message(bot, message)
+            if found is None:
+                found = self.facts.assistant_note_message(bot, message)
             missing = BotPostReceipt("No message with that id in a room you are in.", True)
             if found is None or found.type != "workspace.message.posted" or not found.target.startswith("channel/"):
                 return missing
