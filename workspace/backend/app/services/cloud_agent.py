@@ -152,9 +152,8 @@ def speaker_label(source: str, payload: Optional[dict] = None) -> str:
 
 def _coordinated_handoff(metadata):
     # The posting entry strips any client-supplied copy of this metadata.
-    from app.boundary.hosted_runs import limits
     from app.business.hosted_runs import coordinated_handoff
-    return coordinated_handoff(metadata.get('orchestration'), limits())
+    return coordinated_handoff(metadata.get('orchestration'), _hosted_limits())
 
 
 async def invoke_cloud_agents(workspace_id: str, event_data: dict) -> None:
@@ -178,20 +177,55 @@ def _run_cloud_invocation(workspace_id: str, event_data: dict) -> None:
         _in_cloud_worker.reset(token)
 
 
-async def _invoke_cloud_agents(workspace_id: str, event_data: dict) -> None:
-    from app.boundary import hosted_runs
+def bind_hosted_runs(operations, open_scope):
+    """The hosted-run operations (business/hosted_runs.py) and the unit of work each target runs in."""
+    global _hosted_runs, _open_hosted_scope
+    _hosted_runs = operations
+    _open_hosted_scope = open_scope
 
-    agents, depth = hosted_runs.targets_of(event_data)
+
+def _hosted_limits():
+    from app.business.hosted_runs import HostedLimits
+    return HostedLimits(config.CLOUD_AGENT_MAX_DEPTH, config.COMPLETION_ROUTING_ENABLED,
+                        config.COMPLETION_ROUTING_MAX_HANDOFFS)
+
+
+async def _invoke_cloud_agents(workspace_id: str, event_data: dict) -> None:
+    from app.business.hosted_runs import hosted_targets
+
+    metadata = event_data.get("metadata") or {}
+    depth = metadata.get("cloud_agent_depth", 0)
+    agents = hosted_targets(metadata.get("target_agents") or [], depth, metadata.get("orchestration"),
+                            _hosted_limits())
     await asyncio.gather(*(_invoke_target(workspace_id, event_data, name, depth) for name in agents))
 
 
 async def _invoke_target(workspace_id: str, event_data: dict, agent_name: str, depth: int) -> None:
-    # Each target owns its transaction while other targets may be running.
-    from app.boundary import hosted_runs
+    # Each target owns its transaction while other targets may be running,
+    # in a unit of work bound to the item's Workspace.
+    from app.business.hosted_runs import HostedItem
 
     db = SessionLocal()
     try:
-        await hosted_runs.run_target(db, workspace_id, event_data, agent_name, depth)
+        with _open_hosted_scope(db, workspace_id):
+            await _hosted_runs.run_hosted(HostedItem(workspace_id, event_data, depth), agent_name)
+    finally:
+        db.close()
+
+
+def _submit_resume(record) -> None:
+    """Hand a claimed run record to a hosted worker."""
+    _cloud_executor.submit(_resume_in_worker, record)
+
+
+def _resume_in_worker(record) -> None:
+    """Worker entry: follow one claimed run to its end, in its Workspace."""
+    db = SessionLocal()
+    try:
+        with _open_hosted_scope(db, record.workspace):
+            asyncio.run(_hosted_runs.resume_run(record))
+    except Exception:
+        logger.exception("run_ledger: resuming %s failed", record.trigger_id)
     finally:
         db.close()
 

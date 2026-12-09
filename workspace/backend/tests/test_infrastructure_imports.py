@@ -83,6 +83,34 @@ BOT_TOOL_ADAPTER_EDGE_EXCEPTIONS = {
         "Workflow, or Agent runtimes (P23–P25) when bot_post_runtime stops importing cloud_agent, whichever comes first",
 }
 ADAPTER_EDGE_EXCEPTIONS.update(BOT_TOOL_ADAPTER_EDGE_EXCEPTIONS)
+# The hosted runner adapter is today's runner code (business/hosted_runs.py); it reaches the same terminal edges.
+HOSTED_RUNNER_ADAPTER_EDGE_EXCEPTIONS = {
+    ("app.infrastructure.hosted_runners", "app.services.cloud_agent",
+     ("app.services.grokbot_agent", "app.boundary.conversations")): "Agent runtimes (P23–P25).",
+    ("app.infrastructure.hosted_runners", "app.services.cloud_agent",
+     ("app.services.hermes_agent", "app.boundary.conversations")): "Agent runtimes (P23–P25).",
+    ("app.infrastructure.hosted_runners", "app.services.cloud_agent",
+     ("app.services.hermes_agent", "app.routers.bot_mcp")): "Agent runtimes (P23–P25).",
+    ("app.infrastructure.hosted_runners", "app.services.cloud_agent",
+     ("app.services.message_attachments", "app.boundary.files")): "Agent runtimes (P23–P25).",
+    ("app.infrastructure.hosted_runners", "app.services.cloud_agent",
+     ("app.services.yumi", "app.main")): "Agent runtimes (P23–P25).",
+    ("app.infrastructure.hosted_runners", "app.services.cloud_agent",
+     ("app.services.workflow", "app.boundary.knowledge")): "Agent runtimes (P23–P25).",
+    ("app.infrastructure.hosted_runners", "app.services.hermes_agent",
+     ("app.services.grokbot_agent", "app.boundary.conversations")): "Agent runtimes (P23–P25).",
+    ("app.infrastructure.hosted_runners", "app.services.hermes_agent",
+     ("app.services.hermes_agent", "app.boundary.conversations")): "Agent runtimes (P23–P25).",
+    ("app.infrastructure.hosted_runners", "app.services.hermes_agent",
+     ("app.services.hermes_agent", "app.routers.bot_mcp")): "Agent runtimes (P23–P25).",
+    ("app.infrastructure.hosted_runners", "app.services.hermes_agent",
+     ("app.services.message_attachments", "app.boundary.files")): "Agent runtimes (P23–P25).",
+    ("app.infrastructure.hosted_runners", "app.services.hermes_agent",
+     ("app.services.yumi", "app.main")): "Agent runtimes (P23–P25).",
+    ("app.infrastructure.hosted_runners", "app.services.hermes_agent",
+     ("app.services.workflow", "app.boundary.knowledge")): "Agent runtimes (P23–P25).",
+}
+ADAPTER_EDGE_EXCEPTIONS.update(HOSTED_RUNNER_ADAPTER_EDGE_EXCEPTIONS)
 LEGACY_ADAPTER_IMPORTS = {
     ("app.routers.workspaces", "app.infrastructure.postgres.network_events"): "W4/W5 model and skill commands.",
     ("app.services.guest_links", "app.infrastructure.postgres.network_events"): "Sharing relocation commands.",

@@ -368,12 +368,13 @@ def bind_read_ports():
     from app.infrastructure.hosted_runners import CloudErrors, CloudRunners
     from app.infrastructure.postgres.hosted_runs import PostgresHostedConfigs, PostgresHostedPresence, PostgresRunRecords
 
+    from app.services import cloud_agent as hosted_runtime
+
     hosted_configs = PostgresHostedConfigs()
-    hosted_run_entries.bind_hosted_runs(
-        HostedRuns(work, hosted_configs, CloudRunners(), PostgresHostedPresence(), PostgresRunRecords(),
-                   CloudErrors(), lifecycle, hosted_run_entries.submit_resume),
-        open_read_scope,
-    )
+    hosted_runs = HostedRuns(work, hosted_configs, CloudRunners(), PostgresHostedPresence(), PostgresRunRecords(),
+                             CloudErrors(), lifecycle, hosted_runtime._submit_resume)
+    hosted_run_entries.bind_hosted_runs(hosted_runs)
+    hosted_runtime.bind_hosted_runs(hosted_runs, open_read_scope)
     bind_agent_stream(AgentStreamGate(lifecycle))
     room_lifecycle = RoomLifecycle(work, rooms, room_access, room_access, room_access, agents, access)
     bind_room_lifecycle(room_lifecycle, open_read_scope)
