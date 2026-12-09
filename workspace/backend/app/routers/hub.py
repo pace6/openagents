@@ -26,7 +26,7 @@ from sqlalchemy.orm import Session
 from app.config import config
 from app.database import get_db
 from app.response import success_response
-from app.services import agent_hub
+from app.boundary import agent_hub
 from app.services.hub_auth import resolve_hub_credential
 
 router = APIRouter(prefix="/v1/hub", tags=["Agent hub"])

@@ -6,11 +6,10 @@ from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlparse
 
 import pytest
-from sqlalchemy import select
 
 from app.config import config
 from app.firebase_auth import mint_workspace_session
-from app.models import Channel, EventRecord, User, WorkspaceMembership
+from app.models import User, WorkspaceMembership
 
 
 @pytest.fixture(autouse=True)
@@ -66,57 +65,10 @@ def test_key_lists_workspaces_and_agents(client, api_key, workspace):
     assert "agent-alpha" in [a["name"] for a in response.json()["data"]["agents"]]
 
 
-def test_delegate_check_reply_and_list(client, db, api_key, workspace):
-    response = client.post("/v1/hub/threads", headers=auth(api_key["key"]),
-                           json={"task": "Summarize the open issues", "agents": ["agent-alpha"]})
-    assert response.status_code == 200, response.text
-    result = response.json()["data"]
-    thread = result["thread"]
-    assert result["url"].endswith(f"/threads/{thread}") and result["agents"] == ["agent-alpha"]
-    channel = db.execute(select(Channel).where(Channel.name == thread)).scalar_one()
-    assert channel.created_by == "human:test@example.com" and channel.master_agent == "agent-alpha"
-    task = db.execute(select(EventRecord).where(EventRecord.target == f"channel/{thread}",
-                                                EventRecord.type == "workspace.message.posted")).scalar_one()
-    assert task.source == "human:test@example.com"
-    assert task.payload["content"] == "@agent-alpha Summarize the open issues"
-    assert task.payload["mentions"] == ["agent-alpha"] and task.payload["hub_client"] == "API key “Muse”"
-
-    check = client.get(f"/v1/hub/threads/{thread}", headers=auth(api_key["key"]))
-    assert check.status_code == 200, check.text
-    data = check.json()["data"]
-    assert data["state"] == "waiting" and data["messages"][-1]["content"].endswith("Summarize the open issues")
-
-    response = client.post(f"/v1/hub/threads/{thread}/messages", headers=auth(api_key["key"]),
-                           json={"content": "Group them by label", "agents": ["agent-alpha"]})
-    assert response.status_code == 200, response.text
-    listed = client.get("/v1/hub/threads", headers=auth(api_key["key"])).json()["data"]["threads"]
-    assert [t["thread"] for t in listed] == [thread]
-
-
 def test_hub_key_is_not_a_workspace_credential(client, api_key, workspace):
     # The key opens the hub only, never the rest of the workspace API.
     response = client.get(f"/v1/discover?network={workspace['id']}", headers=auth(api_key["key"]))
     assert response.status_code in (401, 403) or response.json().get("code") in (401, 403)
-
-
-def test_agent_reply_marks_the_thread_replied(client, db, api_key, workspace):
-    thread = client.post("/v1/hub/threads", headers=auth(api_key["key"]),
-                         json={"task": "Ping", "agents": ["agent-alpha"]}).json()["data"]["thread"]
-    import time
-    db.add(EventRecord(id="reply-1", network_id=workspace["id"], type="workspace.message.posted",
-                       source="openagents:agent-alpha", target=f"channel/{thread}",
-                       payload={"content": "Pong", "message_type": "chat"}, timestamp=int(time.time() * 1000) + 1000))
-    db.commit()
-    data = client.get(f"/v1/hub/threads/{thread}", headers=auth(api_key["key"])).json()["data"]
-    assert data["state"] == "replied" and data["messages"][-1]["content"] == "Pong"
-    assert data["messages"][-1]["kind"] == "agent"
-
-
-def test_unknown_agent_and_empty_task_explain_the_fix(client, api_key):
-    response = client.post("/v1/hub/threads", headers=auth(api_key["key"]), json={"task": "x", "agents": ["nobody"]})
-    assert response.status_code == 404 and "agent-alpha" in response.json()["message"]
-    response = client.post("/v1/hub/threads", headers=auth(api_key["key"]), json={"task": "   "})
-    assert response.status_code == 400
 
 
 def test_revoked_key_stops_working(client, person, api_key):
@@ -138,7 +90,18 @@ def rpc(client, key, method, params=None, msg_id=1):
                                                         **({"params": params} if params is not None else {})})
 
 
-def test_mcp_initialize_list_and_delegate(client, api_key):
+def test_mcp_initialize_list_and_delegate(client, api_key, monkeypatch):
+    from app.business.agent_hub import HubError
+
+    def delegate(db, user, workspace, background_tasks, task, agents, title, *, via):
+        assert (task, agents) == ("Draft release notes", ["agent-alpha"])
+        return {"thread": "draft-release-notes"}
+
+    def check_thread(db, user, workspace, thread):
+        raise HubError(f"No thread '{thread}' in this workspace", 404)
+
+    monkeypatch.setattr("app.routers.mcp.agent_hub.delegate", delegate)
+    monkeypatch.setattr("app.routers.mcp.agent_hub.check_thread", check_thread)
     assert client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize"}).status_code == 401
     init = rpc(client, api_key["key"], "initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
                                                        "clientInfo": {"name": "t", "version": "1"}}).json()

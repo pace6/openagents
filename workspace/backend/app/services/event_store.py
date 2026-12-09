@@ -9,6 +9,7 @@ from typing import Optional
 from sqlalchemy import Text, and_, case, cast, func, literal_column, or_, select, text, true
 from sqlalchemy.orm import Session
 
+from app.business.conversations import dm_privacy_addresses as _dm_addresses
 from app.models import MESSAGE_CHAT_SQL, MESSAGE_TEXT_SQL, EventRecord
 from app.services.access_model import Principal
 from app.services import virtual_rooms
@@ -529,25 +530,6 @@ ConversationRequest = AllConversationPairs | PairsThrough | PairsAfter | Convers
 def _is_person_address(col):
     """SQL: the address is a person identified by email (`human:<email>`)."""
     return and_(col.startswith("human:"), col.like("%@%"))
-
-
-def _dm_addresses(viewer) -> Optional[list]:
-    """Addresses that count as "me" for DM privacy, or None for no filter.
-
-    A person: their `human:<email>` (an anonymous visitor: none, so they see
-    only unattributed DMs). An identified agent: its own `openagents:<name>`
-    plus its human owner's address — agents inherit what their owner can see.
-    Machine callers without an identity keep full read (legacy).
-    """
-    kind = getattr(viewer, "kind", None)
-    if kind == "human":
-        return [f"human:{viewer.email}"] if viewer.email else []
-    if kind == "agent" and getattr(viewer, "agent_name", None):
-        out = [f"openagents:{viewer.agent_name}"]
-        if getattr(viewer, "owner_email", None):
-            out.append(f"human:{viewer.owner_email}")
-        return out
-    return None
 
 
 def _dm_privacy_clause(viewer_email):

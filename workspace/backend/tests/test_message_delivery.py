@@ -344,7 +344,7 @@ def test_gated_dm_and_its_card_share_the_operation_commit(
     def unexpected_opaque_event(*args):
         pytest.fail("gated DM or its card reached the opaque-event operation")
 
-    monkeypatch.setattr("app.routers.events.record_network_event", unexpected_opaque_event)
+    monkeypatch.setattr("app.boundary.event_posting.record_network_event", unexpected_opaque_event)
     if not commit:
         def fail(_work):
             raise RuntimeError("cannot commit the DM")

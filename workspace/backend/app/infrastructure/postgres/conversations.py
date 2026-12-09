@@ -23,9 +23,9 @@ from app.infrastructure.direct_message_effects import DirectPostEffects
 from app.models import ApprovalRequest, Channel as ChannelRecord, EventRecord, PublicShare, TimerRecord, Workspace
 from app.services import read_state
 from app.services.event_store import (
-    After, Agent, Before, BeforeTime, Channel, ChatKind, Cursor, DirectPair, EventMatch,
+    After, Agent, Before, BeforeTime, Channel, ChatKind, Cites, Cursor, DirectPair, EventMatch,
     EventStore, GuestAnchor, Latest, Like, MessageIds, PollMatch, PollResult, PollScope,
-    PollWindow, RawEventIds, ReceiptId, RowConsistency, Service, Viewer, VirtualRoom, Visibility,
+    PollWindow, RawEventIds, ReceiptId, RowConsistency, Service, Viewer, VirtualRoom, Visibility, Whole, WorkspaceEvents,
 )
 from app.services.poll_queries import stream_head
 
@@ -56,6 +56,7 @@ class ReadScope:
     scheduled_workspace: Workspace | None = None
     public_link_rows: dict[str, PublicShare] = field(default_factory=dict)
     public_approval_rows: dict[str, ApprovalRequest] = field(default_factory=dict)
+    message_rows: dict[str, EventRecord] = field(default_factory=dict)
 
 
 _scope_state: ContextVar[ReadScope] = ContextVar("conversation_read_scope")
@@ -244,11 +245,35 @@ class PostgresMessages:
         self.work = work
 
     def get(self, message_id: str, *, lock: bool = False) -> Message | None:
-        scope = _scope_state.get().store
-        store = EventStore(scope.db, scope.workspace_id, Service())
+        scope = _scope_state.get()
+        store = EventStore(scope.store.db, scope.store.workspace_id, Service())
         consistency = RowConsistency.FOR_UPDATE if lock else RowConsistency.SNAPSHOT
         row = store.get_events(RawEventIds((message_id,)), consistency).get(message_id)
-        return _message(row) if row is not None else None
+        if row is None:
+            return None
+        if lock:
+            scope.message_rows[message_id] = row
+        return _message(row)
+
+    def citing(self, message_id: str) -> tuple[Message, ...]:
+        scope = _scope_state.get()
+        store = EventStore(scope.store.db, scope.store.workspace_id, Service())
+        rows = store.read_events(WorkspaceEvents(), Whole(), EventMatch(relation=Cites(message_id)))
+        scope.message_rows.update((row.id, row) for row in rows)
+        return tuple(_message(row) for row in rows)
+
+    def rewrite(self, messages: tuple[Message, ...]) -> None:
+        scope = _scope_state.get()
+        missing = tuple(message.id for message in messages if message.id not in scope.message_rows)
+        if missing:
+            store = EventStore(scope.store.db, scope.store.workspace_id, Service())
+            scope.message_rows.update(store.get_events(RawEventIds(missing)))
+        # Use the rows already read so unchanged citing-reply payloads are not updated.
+        for message in messages:
+            row = scope.message_rows[message.id]
+            row.payload = message.payload
+            row.metadata_ = message.metadata
+        self.work.write()
 
     def receipt(self, message, key, *, claim):
         from app.services.message_delivery import describe_delivery, find_delivery

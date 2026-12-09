@@ -8,6 +8,8 @@ from app.business.shared_facts import Messages as MessageReads
 
 
 Result = TypeVar("Result")
+LINK_PREVIEW_PENDING = "link_preview_pending"
+LINK_PREVIEW = "link_preview"
 
 
 @dataclass(frozen=True)
@@ -49,6 +51,25 @@ class Poll:
     exclude_message_types: str | None
     hidden_targets: set[str]
     dm_addresses: list[str] | None
+
+
+def dm_privacy_addresses(viewer) -> list[str] | None:
+    """Addresses that count as "me" for DM privacy, or None for no filter.
+
+    A person: their `human:<email>` (an anonymous visitor: none, so they see
+    only unattributed DMs). An identified agent: its own `openagents:<name>`
+    plus its human owner's address — agents inherit what their owner can see.
+    Machine callers without an identity keep full read (legacy).
+    """
+    kind = getattr(viewer, "kind", None)
+    if kind == "human":
+        return [f"human:{viewer.email}"] if viewer.email else []
+    if kind == "agent" and getattr(viewer, "agent_name", None):
+        out = [f"openagents:{viewer.agent_name}"]
+        if getattr(viewer, "owner_email", None):
+            out.append(f"human:{viewer.owner_email}")
+        return out
+    return None
 
 
 @dataclass(frozen=True)
@@ -215,6 +236,10 @@ class Delivery(Protocol):
 
 
 class Messages(MessageReads, Protocol):
+    def citing(self, message_id: str) -> tuple[Message, ...]: ...
+
+    def rewrite(self, messages: tuple[Message, ...]) -> None: ...
+
     def append(self, message: Message) -> AppendedMessage: ...
 
     def append_history(self, message: Message) -> None: ...

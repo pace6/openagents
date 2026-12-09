@@ -20,7 +20,6 @@ IN_PROCESS_CLIENT = "Calls the HTTP Boundary in-process as a client, like a conn
 STANDING_EDGES = {
     ("app.main", COMPOSITION): "Binds ports at application startup.",
     ("app.services.yumi", "app.main"): IN_PROCESS_CLIENT,
-    ("app.services.agent_hub", "app.routers.events"): IN_PROCESS_CLIENT,
     ("app.services.agent_hub", "app.routers.network"): IN_PROCESS_CLIENT,
 }
 LEGACY_EDGES = {

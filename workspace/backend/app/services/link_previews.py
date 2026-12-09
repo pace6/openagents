@@ -17,12 +17,11 @@ from PIL import Image, ImageOps
 from starlette.concurrency import run_in_threadpool
 
 from app import cache
+from app.business.conversations import LINK_PREVIEW as PREVIEW, LINK_PREVIEW_PENDING as PENDING
 from app.database import SessionLocal
 from app.net_security import UnsafeURLError, safe_fetch
 from app.services.event_store import EventStore, MessageIds, RowConsistency, Service
 
-PENDING = "link_preview_pending"
-PREVIEW = "link_preview"
 _URL = re.compile(r"""https?://[^\s<>"']+""", re.I)
 _MAX_URL = 2048
 _FETCH_ERRORS = (UnsafeURLError, httpx.HTTPError, httpx.InvalidURL, TimeoutError, ValueError)

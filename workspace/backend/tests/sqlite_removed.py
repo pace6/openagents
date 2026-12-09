@@ -6,8 +6,6 @@ moves to three tiers; then its entry is deleted here.
 """
 
 SQLITE_REMOVED = {
-    "tests/test_agent_hub.py::test_agent_reply_marks_the_thread_replied": "app/services/event_store.py:616",
-    "tests/test_agent_hub.py::test_delegate_check_reply_and_list": "app/services/event_store.py:616",
     "tests/test_agent_lifecycle_identity.py::test_raw_noop_ping_preserves_the_v68_identity_transaction[direct-first-login]": "app/db_timeouts.py:35",
     "tests/test_agent_lifecycle_identity.py::test_raw_noop_ping_preserves_the_v68_identity_transaction[direct-rejected-returning]": "app/db_timeouts.py:35",
     "tests/test_agent_lifecycle_identity.py::test_raw_noop_ping_preserves_the_v68_identity_transaction[direct-returning]": "app/db_timeouts.py:35",
@@ -126,7 +124,6 @@ SQLITE_REMOVED = {
     "tests/test_message_delivery.py::test_post_receipt_has_the_existing_shape_and_delivery_gets_visibility[True]": "app/services/message_delivery.py:34",
     "tests/test_message_delivery.py::test_retry_requires_authentication": "app/services/message_delivery.py:34",
     "tests/test_message_delivery.py::test_retry_returns_original_receipt_without_side_effects": "app/services/message_delivery.py:34",
-    "tests/test_message_replies_recall.py::test_recall_notice_reaches_incremental_pollers": "app/services/event_store.py:616",
     "tests/test_network_events.py::test_direct_command_snapshot_follows_the_parent_transaction[model.set-payload0-True]": "app/db_timeouts.py:35",
     "tests/test_network_events.py::test_direct_command_snapshot_follows_the_parent_transaction[relocate-payload3-True]": "app/db_timeouts.py:35",
     "tests/test_network_events.py::test_direct_command_snapshot_follows_the_parent_transaction[skill.install-payload1-True]": "app/db_timeouts.py:35",

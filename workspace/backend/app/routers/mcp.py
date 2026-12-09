@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.routers.hub import hub_unauthorized
-from app.services import agent_hub
+from app.boundary import agent_hub
 from app.services.hub_auth import resolve_hub_credential
 
 logger = logging.getLogger(__name__)

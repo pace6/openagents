@@ -301,7 +301,7 @@ def test_signed_dot_reply_in_a_dm_saves_a_correlated_answer(client, workspace, c
         pytest.fail("signed DM reply reached the opaque-event operation")
 
     monkeypatch.setattr(grok, "_wait_for_wake", acknowledged)
-    monkeypatch.setattr("app.routers.events.record_network_event", unexpected_opaque_event)
+    monkeypatch.setattr("app.boundary.event_posting.record_network_event", unexpected_opaque_event)
     asyncio.run(dots.invoke_dots_agent(db, workspace["id"], event, _cfg(db), 0))
     reference = chatgpt.events[-1]["data"]["reference"]
 

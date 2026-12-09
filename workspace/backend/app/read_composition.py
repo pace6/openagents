@@ -21,6 +21,8 @@ from app.boundary.bot_post_tools import bind_bot_posts
 from app.boundary.bot_rooms import bind_bot_room_reads
 from app.boundary.bot_tool_dispatch import bind_bot_tool_access
 from app.boundary.notifications import bind_notifications
+from app.boundary.agent_hub import bind_agent_hub
+from app.boundary.message_recall import bind_message_recall
 from app.boundary.reactions import bind_reactions
 from app.boundary.jobs import bind_due_jobs
 from app.boundary.agent_lifecycle import bind_agent_lifecycle
@@ -48,7 +50,9 @@ from app.business.approvals import (
 from app.business.bot_posts import BotPosts
 from app.business.bot_room_reads import BotRoomReads
 from app.business.bot_tools import BotToolAccess
+from app.business.agent_hub import AgentHub
 from app.business.conversations import ConversationReads, Message
+from app.business.message_recall import MessageRecall
 from app.business.sharing import HeldWork, StarterAccess
 from app.business.services import ServiceAgreements
 from app.business.reactions import Reactions
@@ -131,7 +135,10 @@ from app.business.room_recipient_selection import RoomRecipientSelection
 from app.infrastructure.room_recipient_model import RoomRecipientProvider
 from app.infrastructure.postgres.room_recipient_facts import PostgresRoomRecipientFacts, StoredRoutingRoom
 from app.infrastructure.postgres.room_messages import PostgresRoomPosting, open_room_post_scope
+from app.infrastructure.postgres.agent_hub import PostgresHubFacts
+from app.infrastructure.postgres.message_recall import PostgresRecallFacts, publish_recall
 from app.infrastructure.postgres.rooms import PostgresRoomAccess, PostgresRooms
+from app.infrastructure.postgres.shared_facts import PostgresAccess
 from app.infrastructure.postgres.routines import PostgresRoutineAccess, PostgresRoutines, open_routine_scope
 from app.infrastructure.postgres.due_jobs import PostgresDuePassWork
 from app.infrastructure.postgres.scheduled_messages import PostgresScheduledMessages
@@ -355,11 +362,15 @@ def bind_read_ports():
         open_read_scope,
     )
     messages = PostgresMessages(work)
+    bind_message_recall(MessageRecall(work, messages, rooms, PostgresAccess(), PostgresRecallFacts(),
+                                     publish_recall, lambda: int(time.time() * 1000)), open_read_scope)
     assistant_notes = PostgresAssistantNotes(work)
     conversation_reads = ConversationReads(work, messages, PostgresInbox(work), assistant_notes)
     bind_conversation_reads(conversation_reads, open_read_scope)
     bind_direct_chats(DirectChats(work, PostgresConversationTotals(), messages, PostgresDirectPreferences(work)),
                       open_read_scope)
+    bind_agent_hub(AgentHub(rooms, PostgresHubFacts(), PostgresAccess(), conversation_reads,
+                           lambda: int(time.time() * 1000)), open_read_scope)
     bind_bot_room_reads(BotRoomReads(work, PostgresBotRoomReads(), conversation_reads), open_read_scope)
     approvals, notifications = PostgresApprovals(), PostgresNotifications()
     notification_staging = NotificationStager(notifications, PostgresNotificationDelivery())
