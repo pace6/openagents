@@ -47,6 +47,7 @@ WORKFLOW_ROOM_ROUTING_EDGES = tuple(
 ) + (("app.services.workflow", "app.boundary.knowledge"),)
 ADAPTER_ENTRY_OWNERS = {
     ("room_messages", "app.services.workflow"): "Workflow slice.",
+    ("task_assignment", "app.services.workflow"): "Workflow slice: a task run starts or resumes its workflow.",
 }
 ADAPTER_EDGE_EXCEPTIONS = {
     (f"app.infrastructure.postgres.{root}", first_import, edge): owner

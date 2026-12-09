@@ -1,8 +1,6 @@
-"""Bind Room lifecycle operations to their raw and trusted request entries."""
+"""Bind Room lifecycle operations to their request entries."""
 
-from openagents.core.onm_events import Event
 from openagents.core.onm_mods import EventRejected
-from app.event_context import EventContext
 from app.boundary.event_access import authorize_event
 
 from app.business.access import Principal
@@ -34,12 +32,6 @@ def _change(event):
     )
 
 
-def _context(event, workspace, db, token):
-    return EventContext(
-        network_id=str(workspace.id), agent_address=event.source, db=db, workspace=workspace, token=token,
-    )
-
-
 async def post_room_lifecycle(event, context):
     if authorize_event(event, context) is None:
         raise EventRejected("auth", "rejected by guard")
@@ -59,18 +51,6 @@ async def post_room_lifecycle(event, context):
             if str(exc) == "session_revoked":
                 raise
             raise EventRejected("workspace_mod", str(exc)) from exc
-
-
-def stage_trusted_room(db, workspace, *, token, source: str, creation: RoomCreation, metadata: dict | None = None):
-    """Stage the room and its event in the trusted parent's current transaction."""
-    event = Event(type=RoomLifecycleKind.CREATE, source=source, target="core", payload=creation, metadata=metadata or {})
-    if authorize_event(event, _context(event, workspace, db, token)) is None:
-        return None
-    with _open_scope(db, event.network):
-        try:
-            return _rooms.stage_create_room(_change(event))
-        except RoomLifecycleRejected:
-            return None
 
 
 def update_room_settings(db, workspace, room: str, caller: RoomSettingsCaller, changes: RoomSettingsChanges) -> dict:

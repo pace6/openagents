@@ -208,6 +208,77 @@ def test_starter_authorization_reads_rules_in_the_order_of_each_entry():
     assert (service.value.status, service.value.detail) == (403, True)
 
 
+class MemoryRequestRooms:
+    """Stages the request room, its service link and first post; refuses the stage named in `refuse`."""
+
+    def __init__(self, work, refuse):
+        self.work = work
+        self.refuse = refuse
+
+    def event_write_allowed(self):
+        return True
+
+    def stage_room(self, source, creation, metadata):
+        if self.refuse == "room":
+            return False
+        self.work.stage(("room", creation["name"]))
+        return True
+
+    def link_service(self, room, service):
+        self.work.stage(("link", room, service))
+
+    def stage_post(self, post):
+        if self.refuse == "post":
+            return None
+        self.work.stage(("post", post.room))
+        return SimpleNamespace(message=None, notices=())
+
+    def keep_director(self, room, email):
+        self.work.stage(("director", room))
+
+
+def starter_with_request_rooms(refuse):
+    class Facts:
+        def service(self, workspace, key):
+            return SimpleNamespace(id=key, name="Probe", agent_name="reviewer")
+
+        def service_act(self, workspace, service):
+            return True
+
+    work = MemoryWork()
+    caller = Principal("human", email="caller@example.test")
+    access = MemoryAccess()
+    access.usable_agents.add((caller, "reviewer"))
+    starter = StarterAccess(Facts(), MemoryAgents([Agent()]), access, work=work,
+                            request_rooms=MemoryRequestRooms(work, refuse), rooms=MemoryRooms())
+    return starter, work, caller
+
+
+@pytest.mark.parametrize("refuse,status,message,kept", [
+    ("room", 502, "Could not create the request", []),
+    ("post", 502, "Request created but could not be delivered", ["room", "link"]),
+], ids=["room-refused", "post-refused-keeps-room-and-link"])
+def test_service_request_commits_the_room_and_its_link_before_the_first_post(refuse, status, message, kept):
+    starter, work, caller = starter_with_request_rooms(refuse)
+    with pytest.raises(StartRefused, match=message) as refused:
+        starter.start_service_request("workspace", caller, "service-probe", "Please check")
+    assert (refused.value.status, refused.value.detail) == (status, True)
+    assert [change[0] for commit in work.commits for change in commit] == kept
+
+
+@pytest.mark.parametrize("refuse,status,message,kept", [
+    ("room", 500, "Could not create the thread", []),
+    ("post", 500, "Thread created but the first message was rejected", ["room"]),
+], ids=["room-refused", "post-refused-keeps-room"])
+def test_agent_request_commits_the_room_before_the_first_post(refuse, status, message, kept):
+    starter, work, caller = starter_with_request_rooms(refuse)
+    with pytest.raises(StartRefused, match=message) as refused:
+        starter.start_agent_request("workspace", caller, "reviewer", "Please check", "Sharing kickoff failure probe",
+                                    "Caller")
+    assert (refused.value.status, refused.value.detail) == (status, False)
+    assert [change[0] for commit in work.commits for change in commit] == kept
+
+
 @pytest.mark.asyncio
 async def test_held_work_stages_the_card_task_and_notice_and_removes_only_held_recipients():
     calls = []

@@ -34,7 +34,6 @@ Registered in app/main.py up front so milestone branches never touch main.py.
 
 import logging
 import re
-import uuid
 from dataclasses import asdict
 from datetime import datetime, timezone
 from typing import Dict, Iterable, List, Optional
@@ -46,14 +45,12 @@ from sqlalchemy.orm import Session
 
 from app.access import resolve_user_role, role_at_least, verify_workspace_access
 from app.config import config
-from app.boundary.room_lifecycle import stage_trusted_room
 from app.boundary.sharing import agent_sharing_operations
 from app.business.agent_sharing import AgentInvitation, SharingRefused, valid_email as _valid_email
 from app.database import get_db
 from app.models import AgentPin, Channel, ChannelHumanMember, ChannelMember, FileRecord, User, Workspace, WorkspaceMember
 from app.response import ResponseCode, json_response, success_response
 from app.boundary.access import is_workspace_member as _is_workspace_member
-from app.services.message_staging import try_stage_message_blocking
 from app.routers.network import (
     _resolve_workspace,
     agent_runtime_fields,
@@ -749,16 +746,6 @@ def unpin_agent(
 # "Start another request with this specialist"
 # ---------------------------------------------------------------------------
 
-def _request_title(title: Optional[str], content: str) -> str:
-    t = (title or "").strip()
-    if t:
-        return t[:120]
-    first_line = content.strip().split("\n")[0].strip()
-    t = first_line[:60].rstrip()
-    if len(first_line) > 60:
-        t += "..."
-    return t or "New request"
-
 
 def _after_message_hooks(background_tasks: BackgroundTasks, workspace_id: str, result: Event, notices=()) -> None:
     """The post-commit fan-out POST /v1/events performs for a posted message:
@@ -810,61 +797,18 @@ def start_request(
 
     with starter_access(db, ctx.wid, ctx.viewer) as access:
         try:
-            member, content = access.authorize_agent_start(ctx.wid, ctx.viewer, agent, body.content)
+            started = access.start_agent_request(ctx.wid, ctx.viewer, agent, body.content, body.title,
+                                                 _actor_name(db, ctx))
         except StartRefused as exc:
             if exc.detail:
                 raise HTTPException(exc.status, str(exc)) from exc
             return json_response(exc.status, str(exc))
 
-    email = ctx.viewer.email
-    source = f"human:{_actor_name(db, ctx)}"
-    channel_name = f"session-{uuid.uuid4().hex[:8]}"
-    title = _request_title(body.title, content)
-    machine_token = ctx.workspace.password_hash
-
-    created = stage_trusted_room(
-        db, ctx.workspace, token=machine_token, source=source,
-        creation={
-            "name": channel_name,
-            "title": title,
-            "visibility": "private",
-            "owner_email": email,
-            "participants": [member.agent_name],
-            "human_participants": [email],
-            "sender_email": email,
-            "director_email": email,
-        },
-        metadata={"sender_email": email},
-    )
-    if created is None:
-        return json_response(ResponseCode.INTERNAL_ERROR, "Could not create the thread")
-    db.commit()
-
-    mention = f"@{member.agent_name}"
-    if not content.lower().startswith(mention.lower()):
-        content = f"{mention} {content}"
-    post_evt = Event(
-        type="workspace.message.posted",
-        source=source,
-        target=f"channel/{channel_name}",
-        payload={"content": content, "sender_email": email, "message_type": "chat"},
-        metadata={"sender_email": email},
-    )
-    notices = []
-    posted = try_stage_message_blocking(post_evt, ctx.workspace, db, token=machine_token, notices=notices)
-    if posted is None:
-        return json_response(ResponseCode.INTERNAL_ERROR, "Thread created but the first message was rejected")
-    db.commit()
-
-    ch = _get_channel(db, ctx, channel_name)
-    if ch is not None and _norm(ch.director_email) != email:
-        ch.director_email = email
-        db.commit()
-
-    _after_message_hooks(background_tasks, ctx.wid, posted, notices)
+    posted = started.posted.message
+    _after_message_hooks(background_tasks, ctx.wid, posted, list(started.posted.notices))
     return success_response({
-        "channel": channel_name,
-        "title": (ch.title if ch is not None and ch.title else title),
-        "agent_name": member.agent_name,
+        "channel": started.room,
+        "title": started.title,
+        "agent_name": started.agent,
         "message_id": posted.id,
     })

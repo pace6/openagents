@@ -14,7 +14,6 @@ between columns as the agent reports progress.
 """
 
 import logging
-from dataclasses import asdict
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, Header, Path, Query
@@ -22,21 +21,17 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.boundary.issues import (
-    http_issue_discussions, http_issues, issue_access, require_issue_author, resolve_issue_viewer,
-)
-from app.boundary.room_lifecycle import stage_trusted_room
-from app.business.room_routing import HumanMentionRule
+from app.boundary.issues import http_issues, issue_access
+from app.boundary.tasks import assign_task as assign_task_run
+from app.business.task_assignment import TaskAssignmentRefused, bare_agent as _bare_agent
 from app.database import get_db
-from app.models import Channel, KanbanTask, Workflow, Workspace, WorkspaceMember
+from app.models import Channel, KanbanTask, Workspace
 from app.response import ResponseCode, json_response, success_response
-from app.services.message_staging import try_stage_message_blocking
 from app.routers.network import (
     _resolve_workspace,
     _verify_workspace_access,
 )
 from app.services.event_store import Channels, EventStore, Order, Service, Whole
-from openagents.core.onm_events import Event
 
 logger = logging.getLogger(__name__)
 
@@ -51,21 +46,6 @@ router = APIRouter(prefix="/v1", tags=["Tasks"])
 TASK_STATUSES = ("backlog", "todo", "in_progress", "need_input", "done")
 TASK_PRIORITIES = ("low", "normal", "high")
 
-# Hidden task threads share this channel-name prefix. The thread list and nav
-# count filter these out (mirrors the `routines:` / `dm:` precedents), so a
-# task's working thread never clutters the regular thread list.
-TASK_CHANNEL_PREFIX = "task:"
-
-
-def _link_issue_work(db, workspace, task):
-    if not task.issue_id or not task.channel_name:
-        return
-    with http_issue_discussions(db, workspace.id) as issues:
-        issues.stage_task_work_link(task.issue_id, task.channel_name)
-
-
-def _task_channel_name(task_id: str) -> str:
-    return f"{TASK_CHANNEL_PREFIX}{task_id}"
 
 
 def _derive_title(description: str) -> str:
@@ -83,19 +63,6 @@ def _derive_title(description: str) -> str:
         preview = preview[:60].rstrip()
         truncated = True
     return preview + ("…" if truncated else "")
-
-
-def _bare_agent(name: Optional[str]) -> Optional[str]:
-    """Normalize an agent reference to its bare name (strip `openagents:`).
-
-    An empty/whitespace value returns None so callers can clear the assignee.
-    """
-    if not name:
-        return None
-    name = name.strip()
-    if name.startswith("openagents:"):
-        name = name[len("openagents:"):]
-    return name or None
 
 
 # ---------------------------------------------------------------------------
@@ -171,16 +138,6 @@ def _clean_file_ids(db: Session, workspace_id: str, ids: Optional[List[str]]) ->
     valid = set(rows)
     cleaned = [i for i in wanted if i in valid]  # preserve selection order
     return cleaned or None
-
-
-def _task_attachments(db: Session, workspace_id: str, task: KanbanTask) -> list:
-    with http_issue_discussions(db, workspace_id) as issues:
-        return [asdict(file) for file in issues.task_attachments(task.issue_id, task.file_ids or [])]
-
-
-def _context_block(db: Session, workspace_id: str, task: KanbanTask) -> str:
-    with http_issue_discussions(db, workspace_id) as issues:
-        return issues.task_context(task.issue_id, task.knowledge_ids or [])
 
 
 def _serialize_task(t: KanbanTask, run: Optional[dict] = None, last_message: Optional[str] = None) -> dict:
@@ -271,27 +228,6 @@ def _next_position(db: Session, workspace_id: str, status: str) -> int:
         )
     ).scalars().all()
     return (max(rows) + 1) if rows else 0
-
-
-def _kickoff_message(task: KanbanTask, agent: str, context: str = "") -> str:
-    """The first message posted into the task thread when an agent is assigned.
-
-    Frames the work as a long-running task and tells the agent the board's
-    column semantics so its replies classify cleanly (the fast-model
-    classifier in Room reads these replies to move the card).
-    """
-    desc = task.description.strip()
-    body = f"\n\n{desc}" if desc else ""
-    return (
-        f"@{agent} You've been assigned this Kanban task. Work on it to "
-        f"completion — this is a long-running task.\n\n"
-        f"**{task.title}**{body}{context}\n\n"
-        f"When you need information or a decision from a human to continue, "
-        f"say so clearly and end your message asking for that input — the "
-        f"board will move the card to **Need Input** and notify the team. "
-        f"When the task is fully finished, say so clearly and the card moves "
-        f"to **Done**. Otherwise keep working and posting progress here."
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -458,67 +394,6 @@ def update_task(
 # POST /v1/tasks/{task_id}/assign
 # ---------------------------------------------------------------------------
 
-def _run_workflow_task(db, workspace, task, human_source: str, token: Optional[str]):
-    """Start a WorkflowRun for a task assigned to a workflow (the "Run" action).
-
-    Creates the hidden task thread (with all agent-step agents as participants),
-    then hands off to the engine to deliver step 1. Moving the card through
-    columns is owned by the workflow engine from here on.
-    """
-    from app.services.workflow import resume_or_restart
-
-    workflow = db.execute(
-        select(Workflow).where(
-            Workflow.id == task.workflow_id,
-            Workflow.workspace_id == str(workspace.id),
-        )
-    ).scalar_one_or_none()
-    if not workflow:
-        return json_response(ResponseCode.NOT_FOUND, "Workflow not found")
-    if not (workflow.steps or []):
-        return json_response(ResponseCode.BAD_REQUEST, "workflow has no steps")
-
-    channel_name = task.channel_name or _task_channel_name(task.id)
-
-    # Create the hidden thread if it doesn't exist yet, seeding it with every
-    # agent that appears as a step assignee.
-    existing_channel = db.execute(
-        select(Channel).where(
-            Channel.workspace_id == workspace.id,
-            Channel.name == channel_name,
-        )
-    ).scalar_one_or_none()
-    if existing_channel is None:
-        agents = []
-        for step in workflow.steps:
-            a = (step.get("assignee") or {})
-            if a.get("kind") == "agent" and a.get("agent") and a["agent"] not in agents:
-                agents.append(a["agent"])
-        created = stage_trusted_room(db, workspace, token=token, source=human_source, creation={
-            "name": channel_name, "title": task.title, "participants": agents or ["__no_response__"],
-        })
-        if created is not None:
-            db.commit()
-
-    task.channel_name = channel_name
-    _link_issue_work(db, workspace, task)
-    task.status = "in_progress"
-    task.position = _next_position(db, str(workspace.id), "in_progress")
-    db.flush()
-
-    # Run semantics: no-op if already running, resume a paused run (re-deliver
-    # the current step), or start fresh when the last run finished/was stopped.
-    prev = task.title + (f"\n\n{task.description}" if task.description else "") \
-        + _context_block(db, str(workspace.id), task)
-    resume_or_restart(
-        db, workspace, channel_name, workflow, prev,
-        attachments=_task_attachments(db, str(workspace.id), task),
-    )
-
-    db.commit()
-    return success_response(_serialize_task(task))
-
-
 @router.post("/tasks/{task_id}/assign")
 def assign_task(
     body: AssignTaskRequest,
@@ -540,108 +415,12 @@ def assign_task(
         return json_response(ResponseCode.NOT_FOUND, "Network not found")
     if not _verify_workspace_access(workspace, x_workspace_token, authorization):
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid credentials")
-
-    task = db.execute(
-        select(KanbanTask).where(
-            KanbanTask.id == task_id,
-            KanbanTask.workspace_id == str(workspace.id),
-        )
-    ).scalar_one_or_none()
-    if not task:
-        return json_response(ResponseCode.NOT_FOUND, "Task not found")
-
-    if task.issue_id:
-        from app.boundary.issues import issue_request_access
-        issue_access(body.network, db, x_workspace_token, authorization, write=True)
-        with http_issues(db, workspace.id) as issues:
-            issue = issues.read_issue_record(task.issue_id)
-        if issue.status == "closed":
-            return json_response(ResponseCode.BAD_REQUEST, "Reopen the issue before starting work")
-        actor, _ = require_issue_author(db, authorization, body.source or "human:user")
-        body.source = actor
-        viewer = resolve_issue_viewer(db, workspace, x_workspace_token, authorization)
-        names = [_bare_agent(body.agent) or _bare_agent(task.assignee)]
-        if task.workflow_id:
-            workflow = db.execute(select(Workflow).where(Workflow.id == task.workflow_id, Workflow.workspace_id == workspace.id)).scalar_one_or_none()
-            names = [(step.get("assignee") or {}).get("agent") for step in (workflow.steps or []) if (step.get("assignee") or {}).get("kind") == "agent"] if workflow else []
-        if not viewer.machine:
-            for name in filter(None, names):
-                member = db.get(WorkspaceMember, (str(workspace.id), name))
-                if issue_request_access(db, workspace.id, issue, member, actor.removeprefix("human:")) == "no":
-                    return json_response(ResponseCode.FORBIDDEN, f"{name} is not shared with you. Ask its owner to enable sharing in this issue.")
-
-    # ── Workflow task: start a WorkflowRun instead of a single-agent kickoff ──
-    if task.workflow_id:
-        return _run_workflow_task(db, workspace, task, body.source or "human:user", x_workspace_token)
-
-    # Agent to run: explicit in the request, else the task's pre-set assignee.
-    agent = _bare_agent(body.agent) or _bare_agent(task.assignee)
-    if not agent:
-        return json_response(ResponseCode.BAD_REQUEST, "no agent to run: assign one first")
-
-    # The agent must actually be a member of this workspace.
-    is_member = db.execute(
-        select(WorkspaceMember).where(
-            WorkspaceMember.workspace_id == workspace.id,
-            WorkspaceMember.agent_name == agent,
-        )
-    ).scalar_one_or_none()
-    if not is_member:
-        return json_response(
-            ResponseCode.FORBIDDEN,
-            f"agent '{agent}' is not a member of this workspace",
-        )
-
-    human_source = body.source or "human:user"
-    channel_name = task.channel_name or _task_channel_name(task.id)
-
-    # 1. Create the hidden task channel (idempotent — reuse if it exists).
-    existing_channel = db.execute(
-        select(Channel).where(
-            Channel.workspace_id == workspace.id,
-            Channel.name == channel_name,
-        )
-    ).scalar_one_or_none()
-    if existing_channel is None:
-        created = stage_trusted_room(db, workspace, token=x_workspace_token, source=human_source, creation={
-            "name": channel_name, "title": task.title, "master": agent, "participants": [agent],
-        })
-        if created is not None:
-            db.commit()
-    else:
-        # Reassignment — point the existing channel at the new agent.
-        existing_channel.master_agent = agent
-
-    # Establish the issue context before dispatch so its sharing/approval rules
-    # apply to the kickoff, not only subsequent messages.
-    task.channel_name = channel_name
-    _link_issue_work(db, workspace, task)
-    db.flush()
-
-    # 2. Post the kickoff message (routes to the agent, starts the work).
-    kickoff = Event(
-        type="workspace.message.posted",
-        source=human_source,
-        target=f"channel/{channel_name}",
-        payload={
-            "content": _kickoff_message(task, agent, _context_block(db, str(workspace.id), task)),
-            "message_type": "chat",
-            **({"attachments": atts} if (atts := _task_attachments(db, str(workspace.id), task)) else {}),
-        },
-        metadata={"target_agents": [agent]},
-    )
-    if try_stage_message_blocking(kickoff, workspace, db, token=x_workspace_token,
-                                  mention_rule=HumanMentionRule.LEADING_FIRST) is not None:
-        db.commit()
-
-    # 3. Move the card to In Progress.
-    task.assignee = agent
-    task.channel_name = channel_name
-    task.status = "in_progress"
-    task.position = _next_position(db, str(workspace.id), "in_progress")
-
-    db.commit()
-    return success_response(_serialize_task(task))
+    try:
+        card = assign_task_run(db, workspace, body.network, task_id, body.agent, body.source,
+                               x_workspace_token, authorization)
+    except TaskAssignmentRefused as refusal:
+        return json_response(refusal.status, refusal.message)
+    return success_response(_serialize_task(card))
 
 
 # ---------------------------------------------------------------------------

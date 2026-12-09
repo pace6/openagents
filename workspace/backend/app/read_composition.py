@@ -454,7 +454,6 @@ def bind_read_ports():
     delivery = RoomDelivery(invoke_hosted, hosted_configs)
     run_routing = partial(run_with_async_effects, _background_scope)
     bind_sharing_reads(open_room_request_scope, open_sharing_projections)
-    bind_starter_access(StarterAccess(PostgresStarterFacts(), agents, access), open_read_scope)
     bind_service_agreements(ServiceAgreements(work, PostgresServiceAgreements()), open_read_scope)
 
     def completion_access(room, agent, requester):
@@ -548,10 +547,26 @@ def bind_read_ports():
                                   issue_attachments, issue_signals, issue_approvals,
                                   PostgresIssueWorkRooms(room_lifecycle, posts, open_room_post_scope, schedule_parent_post),
                                   rooms, agents, messages, access)
-    bind_issues(IssueOperations(work, issues, PostgresIssueBoards(), issue_signals,
-                                issue_attachments, rooms, issue_bridges, access, issue_approvals, notification_staging,
-                                agents),
-                discussion, open_read_scope)
+    issue_operations = IssueOperations(work, issues, PostgresIssueBoards(), issue_signals,
+                                       issue_attachments, rooms, issue_bridges, access, issue_approvals,
+                                       notification_staging, agents)
+    bind_issues(issue_operations, discussion, open_read_scope)
+    from app.boundary.tasks import bind_task_assignment
+    from app.business.task_assignment import TaskAssignment
+    from app.infrastructure.postgres.room_kickoffs import PostgresRequestRooms, PostgresTaskRooms
+    from app.infrastructure.postgres.task_assignment import (
+        PostgresTaskCards, PostgresTaskIssueWork, PostgresWorkflows,
+    )
+
+    bind_starter_access(StarterAccess(
+        PostgresStarterFacts(), agents, access, work=work, rooms=rooms,
+        request_rooms=PostgresRequestRooms(room_lifecycle, posts, open_room_post_scope, schedule_parent_post),
+    ), open_read_scope)
+    bind_task_assignment(TaskAssignment(
+        work, PostgresTaskCards(), agents, rooms,
+        PostgresTaskRooms(room_lifecycle, posts, open_room_post_scope, schedule_parent_post),
+        PostgresTaskIssueWork(issue_operations, discussion), PostgresWorkflows(),
+    ), open_read_scope)
 
     def append_history(db, message):
         with open_read_scope(db, message.network_id):

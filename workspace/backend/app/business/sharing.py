@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from collections.abc import Awaitable, Callable, Collection, Sequence
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, Protocol
 
-from app.business.access import Principal, SharedEventAccess, authorized_message
+from app.business.access import Principal, SharedEventAccess, authorized_message, normalized_email
 from app.business.access import agent_service_right as agent_service_right
 from app.business.approval_cards import STATUS_APPROVED, request_text, serialize
 from app.business.approvals import ApprovalRecord, ApprovalWorkspace, HeldApprovalStaging, TaskSubject, held_approval_draft
-from app.business.conversations import Message
+from app.business.conversations import Message, UnitOfWork
 from app.business.direct_messages import NO_RESPONSE, dm_session_id
 from app.business.notifications import NotificationDraft, NotificationStaging
 from app.business.room_approval import ISSUE_KIND, THREAD_KIND, RequestReviewer
@@ -73,6 +75,63 @@ class StartRefused(SharingDecisionRefused):
         self.detail = detail
 
 
+@dataclass(frozen=True)
+class RequestPost:
+    """The first message of a request room. `leading_mention` asks for the leading-mention routing rule."""
+    room: str
+    source: str
+    content: str
+    sender_email: str
+    leading_mention: bool
+
+
+@dataclass(frozen=True)
+class PostedRequest:
+    """The staged first message and the notices its after-post hooks need."""
+    message: Message
+    notices: tuple
+
+
+@dataclass(frozen=True)
+class StartedRequest:
+    room: str
+    title: str
+    agent: str
+    posted: PostedRequest
+
+
+class RequestRooms(Protocol):
+    """The room a request starts in, staged in the starter's unit of work."""
+
+    def event_write_allowed(self) -> bool:
+        """Whether the Workspace's own credential may write events (SharedEventAccess.event_write_allowed)."""
+        ...
+
+    def stage_room(self, source: str, creation: dict, metadata: dict) -> bool:
+        """Stage the room and its create event; False when the room rules refuse it, with nothing staged."""
+        ...
+
+    def link_service(self, room: str, service: str) -> None: ...
+
+    def stage_post(self, post: RequestPost) -> PostedRequest | None:
+        """Stage the first message; None when the room refuses it, with nothing staged."""
+        ...
+
+    def keep_director(self, room: str, email: str) -> None: ...
+
+
+def request_title(title: str | None, content: str) -> str:
+    """A request room's title: the one asked for, else the start of the first line."""
+    asked = (title or "").strip()
+    if asked:
+        return asked[:120]
+    first_line = content.strip().split("\n")[0].strip()
+    derived = first_line[:60].rstrip()
+    if len(first_line) > 60:
+        derived += "..."
+    return derived or "New request"
+
+
 class StarterAccessPort(Protocol):
     def authorize_agent_start(self, workspace: str, viewer: Principal, agent: str,
                               content: str) -> tuple[Agent, str]: ...
@@ -80,12 +139,105 @@ class StarterAccessPort(Protocol):
     def authorize_service_start(self, workspace: str, person: str | None, service_id: str,
                                 content: str) -> tuple[StartService, str]: ...
 
+    def start_service_request(self, workspace: str, viewer: Principal, service_id: str,
+                              content: str) -> StartedRequest: ...
+
+    def start_agent_request(self, workspace: str, viewer: Principal, agent: str, content: str,
+                            title: str | None, actor_name: str) -> StartedRequest: ...
+
 
 class StarterAccess:
-    def __init__(self, facts: StarterFacts, agents: Agents, access: Access):
+    def __init__(self, facts: StarterFacts, agents: Agents, access: Access, *, work: UnitOfWork | None = None,
+                 request_rooms: RequestRooms | None = None, rooms: Rooms | None = None):
         self.facts = facts
         self.agents = agents
         self.access = access
+        self.work = work
+        self.request_rooms = request_rooms
+        self.rooms = rooms
+
+    def start_service_request(self, workspace, viewer, service_id, content):
+        """Open a private room on a service and post the request in it.
+
+        The room, the service link and the first message each commit on their own, so a refused first
+        message leaves the room and its link.
+        """
+        service, content = self.authorize_service_start(workspace, viewer.email, service_id, content)
+        email = viewer.email
+        source = f"human:{email}"
+        name = f"service-{uuid.uuid4().hex[:12]}"
+        with self._transaction():
+            if not (self.request_rooms.event_write_allowed() and self.request_rooms.stage_room(source, {
+                "name": name, "title": service.name, "visibility": "private", "owner_email": email,
+                "creator_email": email, "human_participants": [email], "participants": [service.agent_name],
+                "director_email": email,
+            }, {"sender_email": email})):
+                raise StartRefused(502, "Could not create the request", detail=True)
+            self.work.write()
+            self.work.commit()
+        with self._transaction():
+            self.request_rooms.link_service(name, service.id)
+            self.work.write()
+            self.work.commit()
+        with self._transaction():
+            posted = self.request_rooms.event_write_allowed() and self.request_rooms.stage_post(RequestPost(
+                name, source, f"@{service.agent_name} {content}", email, leading_mention=True))
+            if not posted:
+                raise StartRefused(502, "Request created but could not be delivered", detail=True)
+            self.work.write()
+            self.work.commit()
+        return StartedRequest(name, service.name, service.agent_name, posted)
+
+    def start_agent_request(self, workspace, viewer, agent, content, title, actor_name):
+        """Open a private room with one agent and post the request in it.
+
+        The room and the first message commit on their own; the director is set again afterwards when the
+        room does not name the requester.
+        """
+        member, content = self.authorize_agent_start(workspace, viewer, agent, content)
+        email = viewer.email
+        # Today's source names the requester by display name, not by email.
+        source = f"human:{actor_name}"
+        name = f"session-{uuid.uuid4().hex[:8]}"
+        title = request_title(title, content)
+        with self._transaction():
+            if not (self.request_rooms.event_write_allowed() and self.request_rooms.stage_room(source, {
+                "name": name, "title": title, "visibility": "private", "owner_email": email,
+                "participants": [member.agent_name], "human_participants": [email], "sender_email": email,
+                "director_email": email,
+            }, {"sender_email": email})):
+                raise StartRefused(500, "Could not create the thread")
+            self.work.write()
+            self.work.commit()
+        mention = f"@{member.agent_name}"
+        if not content.lower().startswith(mention.lower()):
+            content = f"{mention} {content}"
+        with self._transaction():
+            posted = self.request_rooms.event_write_allowed() and self.request_rooms.stage_post(RequestPost(
+                name, source, content, email, leading_mention=False))
+            if not posted:
+                raise StartRefused(500, "Thread created but the first message was rejected")
+            self.work.write()
+            self.work.commit()
+        with self._transaction():
+            room = self.rooms.room(name)
+            if room is not None and room.status == "deleted":
+                room = None
+            if room is not None and normalized_email(room.director_email) != email:
+                self.request_rooms.keep_director(name, email)
+                self.work.write()
+                self.work.commit()
+        return StartedRequest(name, room.title if room is not None and room.title else title,
+                              member.agent_name, posted)
+
+    @contextmanager
+    def _transaction(self):
+        self.work.open()
+        try:
+            yield
+        except Exception:
+            self.work.rollback()
+            raise
 
     def authorize_agent_start(self, workspace, viewer, agent, content):
         if not viewer.email:
