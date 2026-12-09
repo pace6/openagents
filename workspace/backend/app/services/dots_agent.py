@@ -17,7 +17,7 @@ So the room speaks to it in two directions, as with Grok Bot
                         challenge ChatGPT echoes back)
   wake       room -> POST {callback}   Standard Webhooks signature
                      {"eventId", "name": "message.created", "timestamp",
-                      "data": {"kind": "message", "bot", "reference", "from",
+                      "data": {"kind": "message", "bot", "reference", "message_id", "from",
                                "from_kind": "person"|"bot", "text", "text_truncated": boolean}}
                      For kind "verify", data has bot and challenge instead of message fields.
   answer     dot -> POST {room}/v1/mcp/dots/<connection key>
@@ -287,6 +287,7 @@ async def invoke_dots_agent(db, workspace_id: str, event_data: dict, cloud_confi
         "kind": "message",
         "bot": agent_name,
         "reference": reference,
+        "message_id": fields["e"],
         "from": speaker_label(source, payload),
         "from_kind": "person" if source.startswith("human:") else "bot",
         "text": content[:_EVENT_TEXT_CHARS],
@@ -364,6 +365,10 @@ _EVENTS = [{
                 "type": "string",
                 "description": "Use it to read the thread if text_truncated is true or you need more context, "
                                "and to reply only when called for.",
+            },
+            "message_id": {
+                "type": "string",
+                "description": "For kind \"message\": use this with bot when the wake reference is unavailable.",
             },
             "from": {"type": "string", "description": "Who wrote the message."},
             "from_kind": {"type": "string", "enum": ["person", "bot"],

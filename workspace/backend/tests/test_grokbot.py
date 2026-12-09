@@ -309,6 +309,7 @@ def test_a_mention_wakes_grok_which_reads_the_thread_and_answers_in_it(client, w
 
     (wake,) = sent
     assert wake["kind"] == "message" and wake["agent"] == "grok"
+    assert wake["message_id"] == event["id"]
     # References only: what was said goes over MCP.
     assert "what changed" not in str(wake)
 

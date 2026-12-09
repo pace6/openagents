@@ -146,21 +146,43 @@ class BotPosts:
         asker = f"openagents:{bot.agent_name}"
         if message:
             found = self.facts.message(bot, message)
-            if (found is None or found.type != "workspace.message.posted" or not found.target.startswith("channel/")
-                    or self.facts.joined_room(bot, found.target.removeprefix("channel/")) is None):
-                return BotPostReceipt("No message with that id in a room you are in.", True)
-            context = BotFreeContext(found.target, found.source or asker, found)
+            missing = BotPostReceipt("No message with that id in a room you are in.", True)
+            if found is None or found.type != "workspace.message.posted" or not found.target.startswith("channel/"):
+                return missing
+            name = found.target.removeprefix("channel/")
+            if is_assistant_room(name):
+                owner = self._assistant_note_owner(bot, name)
+                if owner is None:
+                    return missing
+                asker = f"human:{owner}"
+            elif self.facts.joined_room(bot, name) is None:
+                return missing
+            else:
+                asker = found.source or asker
+            context = BotFreeContext(found.target, asker, found)
         elif room:
-            selected = _select(self.facts.joined_rooms(bot), room)
-            if isinstance(selected, BotPostReceipt):
-                return selected
-            context = BotFreeContext(f"channel/{selected.name}", asker)
+            name = room.strip().removeprefix("channel/").lstrip("#").strip()
+            if is_assistant_room(name):
+                owner = self._assistant_note_owner(bot, name)
+                if owner is None:
+                    return BotPostReceipt("Room no longer exists.", True)
+                context = BotFreeContext(f"channel/{name}", f"human:{owner}")
+            else:
+                selected = _select(self.facts.joined_rooms(bot), room)
+                if isinstance(selected, BotPostReceipt):
+                    return selected
+                context = BotFreeContext(f"channel/{selected.name}", asker)
         elif needs_room:
             return BotPostReceipt("Name the room, or the message you answer, or pass the wake's reference.", True)
         else:
             context = BotFreeContext("", asker)
         self.contact.touch(bot)
         return context
+
+    def _assistant_note_owner(self, bot: BotToolActor, name: str) -> str | None:
+        """Return the owner of a live assistant note addressed to this bot."""
+        note = self.facts.assistant_note(bot, name)
+        return note[1] if note is not None and note[0] == bot.agent_name else None
 
     async def post(self, bot, room, text, files, key, message_id):
         self.work.open()

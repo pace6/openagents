@@ -273,6 +273,7 @@ def test_a_mention_is_an_event_the_dot_answers_through_its_tools(client, workspa
     data = sent["data"]
     assert data["kind"] == "message" and data["bot"] == "dot" and "what changed?" in data["text"]
     assert data["from_kind"] == "person" and data["text_truncated"] is False
+    assert data["message_id"] == event["id"]
 
     thread = _call(client, key, "workspace_read_thread", {"reference": data["reference"]})
     assert thread["isError"] is False and "what changed?" in thread["content"][0]["text"]

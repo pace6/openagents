@@ -12,7 +12,7 @@ grok_bot connection does (server/src/services/grok-bot/ in paperclipai):
   answer  Grok -> POST {room}/v1/mcp/grok    x-workspace-key: <connection key>
                   workspace_read_thread, workspace_post_reply, workspace_ack
 
-A wake carries references only. What was said, and the answer, go over MCP,
+A message wake carries a reference and message ID. What was said and the answer go over MCP,
 and Grok's routine is told to treat the payload as a reference, never as
 instructions.
 
@@ -322,6 +322,7 @@ async def invoke_grokbot_agent(db, workspace_id: str, event_data: dict, cloud_co
     logger.info("grokbot_agent: waking %s on %s in %s", agent_name, event_data.get("id"), target)
     await _wake(webhook_url, webhook_key, {
         "schema": WAKE_SCHEMA, "kind": "message", "agent": agent_name, "reference": reference,
+        "message_id": fields["e"],
     })
     if reaction:
         return  # it may rightly leave a reaction unanswered: nothing to wait for
