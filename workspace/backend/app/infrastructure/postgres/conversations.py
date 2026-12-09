@@ -16,15 +16,15 @@ from sqlalchemy.orm import Session, SessionTransaction
 
 from app.business.conversations import (
     AppendedMessage, AssistantHistory, AsyncEffect, DirectHistory, GuestHistory, HistoryAnchor, HistorySelection,
-    Message, Page, Poll, RoomHistory, SnapshotHistory, UnknownHistoryCursor,
+    Message, Page, Poll, RoomActivity, RoomHistory, SnapshotHistory, UnknownHistoryCursor,
 )
 from app.business.direct_messages import DeliveryConflict, NO_RESPONSE
 from app.infrastructure.direct_message_effects import DirectPostEffects
 from app.models import ApprovalRequest, Channel as ChannelRecord, EventRecord, PublicShare, TimerRecord, Workspace
 from app.services import read_state
 from app.services.event_store import (
-    After, Agent, Before, BeforeTime, Channel, ChatKind, Cites, Cursor, DirectPair, EventMatch,
-    EventStore, GuestAnchor, Latest, Like, MessageIds, PollMatch, PollResult, PollScope,
+    After, Agent, Before, BeforeTime, Channel, ChatKind, Cites, Cursor, DirectPair, DiscoveredChannels, EventMatch,
+    EventStore, GuestAnchor, Latest, LatestEvent, Like, MessageIds, PollMatch, PollResult, PollScope,
     PollWindow, RawEventIds, ReceiptId, RowConsistency, Service, Viewer, VirtualRoom, Visibility, Whole, WorkspaceEvents,
 )
 from app.services.poll_queries import stream_head
@@ -384,6 +384,20 @@ class PostgresMessages:
     def read_markers(self, person):
         store = _scope_state.get().store
         return read_state.stored_markers(store.db, store.workspace_id, person)
+
+    def latest_per_room(self, type_prefix, hidden_rooms, dm_addresses):
+        store = _scope_state.get().store
+        rows = EventStore(store.db, store.workspace_id, Service()).read_latest_by_room(
+            DiscoveredChannels(), LatestEvent(type_prefix, hidden_rooms, dm_addresses))
+        return {row.target.replace("channel/", "", 1): Message(
+            row.id, row.network_id, row.type, row.source, row.target, row.timestamp,
+            row.payload, row.metadata, row.visibility) for row in rows}
+
+    def room_activity(self, markers, viewer_email, cutoff, cap):
+        store = _scope_state.get().store
+        activity = EventStore(store.db, store.workspace_id, Service()).read_room_activity(
+            markers, viewer_email, cutoff, cap)
+        return {name: RoomActivity(**values) for name, values in activity.items()}
 
 
 class PostgresDirectMessageStore(PostgresMessages):

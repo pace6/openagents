@@ -465,7 +465,7 @@ def discover(
     if not _verify_workspace_access(workspace, x_workspace_token, authorization):
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
 
-    from app.services.thread_activity import read_markers, thread_activity
+    from app.services.thread_activity import read_markers
     try:
         markers = read_markers(read_at)
     except (ValueError, TypeError):
@@ -560,11 +560,12 @@ def discover(
     ).scalars().all()
 
     visible_channels = [c for c in channels_rows if c.name not in hidden_channels]
-    # The person's stored markers (shared by their devices) win over an older
-    # local marker the client sent; without a sent marker the stored one applies.
-    from app.services.read_state import merged_for_viewer
-    markers = merged_for_viewer(db, workspace.id, viewer, markers, keep=lambda key: not key.startswith('dm:'))
-    activity = thread_activity(db, str(workspace.id), visible_channels, markers, viewer.email)
+    from app.boundary.conversations import room_list
+    with room_list(db, workspace.id) as rooms:
+        activity = {name: {"read_at": room.read_at, "unread_count": room.unread_count,
+                           "completion_at": room.completion_at}
+                    for name, room in rooms.read_room_activity(
+                        viewer, markers, [c.name for c in channels_rows]).items()}
     from app.models import ThreadPin, ChannelHumanMember
     human_counts = dict(db.execute(select(ChannelHumanMember.channel_id, func.count()).where(
         ChannelHumanMember.channel_id.in_([c.id for c in visible_channels])

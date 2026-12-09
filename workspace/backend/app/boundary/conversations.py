@@ -14,6 +14,7 @@ from app.business.direct_messages import DirectMessagePort, DirectMessageStaging
 from app.business.room_messages import (
     RecordedNotice, RoomAddress, RoomFollowUps, RoomMessagePort, RoomMessageStaging, RoomPostMessage, WorkspaceAddress,
 )
+from app.business.room_list import RoomListPort
 from app.business.room_post_rules import require_message_target
 from app.business.room_routing import HumanMentionRule
 
@@ -212,6 +213,21 @@ def bind_direct_chats(operations: DirectChatPort, open_scope: Callable[..., Abst
 @contextmanager
 def direct_chats(session, workspace_id) -> Iterator[DirectChatPort]:
     operations, open_scope = _direct_chats
+    with open_scope(session, workspace_id):
+        yield operations
+
+
+_room_list: tuple[RoomListPort, Callable[..., AbstractContextManager]]
+
+
+def bind_room_list(operations: RoomListPort, open_scope: Callable[..., AbstractContextManager]):
+    global _room_list
+    _room_list = (operations, open_scope)
+
+
+@contextmanager
+def room_list(session, workspace_id) -> Iterator[RoomListPort]:
+    operations, open_scope = _room_list
     with open_scope(session, workspace_id):
         yield operations
 

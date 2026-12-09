@@ -260,6 +260,26 @@ class Messages(MessageReads, Protocol):
         """The person's stored read markers, by conversation."""
         ...
 
+    def latest_per_room(self, type_prefix: str | None, hidden_rooms: frozenset[str] | None,
+                        dm_addresses: tuple[str, ...] | None) -> Mapping[str, Message]:
+        """By room name: each room's newest message whose type starts with the prefix
+        (any type when empty), after leaving out the hidden rooms and the direct rows
+        the addresses may not see. None filters mean none applied."""
+        ...
+
+    def room_activity(self, markers: Mapping[str, int], viewer_email: str, cutoff: int,
+                      cap: int) -> Mapping[str, "RoomActivity"]:
+        """By marked room: the incoming chat after its marker and inside the window,
+        up to the cap, and the newest agent reply among them requested by the viewer."""
+        ...
+
+
+@dataclass(frozen=True)
+class RoomActivity:
+    read_at: int
+    unread_count: int
+    completion_at: int | None
+
 
 def merge_read_markers(sent: Mapping[str, int], stored: Mapping[str, int]) -> dict[str, int]:
     """A read marker is the newer of the stored one and the one the client sent."""

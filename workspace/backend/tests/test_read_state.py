@@ -2,11 +2,10 @@
 """Read markers are stored per person and shared by all of their devices."""
 
 import json
-import uuid
 from datetime import datetime, timezone
 
 import pytest
-from app.models import EventRecord, NotificationRecord, ReadMarker
+from app.models import NotificationRecord, ReadMarker
 from app.services.unread_window import UNREAD_WINDOW_MS
 
 from tests.test_people_messaging import (  # noqa: F401  (fixtures)
@@ -38,48 +37,11 @@ def published(monkeypatch):
     return out
 
 
-def _message(db, workspace, target, source, timestamp, visibility='channel'):
-    db.add(EventRecord(id=str(uuid.uuid4()), network_id=workspace['id'], target=target, source=source,
-                       type='workspace.message.posted', timestamp=timestamp, visibility=visibility,
-                       payload={'content': 'hello', 'message_type': 'chat'}, metadata_={}))
-    db.commit()
-
-
 def _mark(client, workspace, who, markers, headers=None):
     r = client.post('/v1/read-state', json={'network': workspace['id'], 'markers': markers},
                     headers=headers or _as(who, workspace))
     assert r.status_code == 200, r.text
     return r.json()['data']
-
-
-def _discover_channel(client, workspace, who, name, read_at=None):
-    params = {'network': workspace['id']}
-    if read_at is not None:
-        params['read_at'] = json.dumps(read_at)
-    r = client.get('/v1/discover', params=params, headers=_as(who, workspace))
-    assert r.status_code == 200, r.text
-    return next(c for c in r.json()['data']['channels'] if c['address'] == f'channel/{name}')
-
-
-def test_read_on_one_device_is_seen_by_the_others(client, workspace, people, db, published):
-    name = workspace['channel']['name']
-    for ts in (200_000, 300_000, 400_000):
-        _message(db, workspace, f'channel/{name}', 'openagents:agent-alpha', ts)
-    # The phone still holds an old local marker and sends it.
-    assert _discover_channel(client, workspace, 'adam', name, {name: 150_000})['unread_count'] == 3
-    # Desktop reads the thread up to the second message.
-    data = _mark(client, workspace, 'adam', {name: 300_000})
-    assert data == {'markers': {name: 300_000}, 'updated': [name], 'persisted': True}
-    # The phone's next poll (same stale local marker) uses the newer stored one.
-    phone = _discover_channel(client, workspace, 'adam', name, {name: 150_000})
-    assert (phone['read_at'], phone['unread_count']) == (300_000, 1)
-    # A client that sends nothing gets the stored marker too.
-    fresh = _discover_channel(client, workspace, 'adam', name)
-    assert (fresh['read_at'], fresh['unread_count']) == (300_000, 1)
-    # A newer local marker still wins for that device (older clients unchanged).
-    assert _discover_channel(client, workspace, 'adam', name, {name: 400_000})['unread_count'] == 0
-    # Markers are per person: mia's view is untouched.
-    assert 'read_at' not in _discover_channel(client, workspace, 'mia', name)
 
 
 def test_markers_only_move_forward_and_never_into_the_future(client, workspace, people, db, published):

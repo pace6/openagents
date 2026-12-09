@@ -1,8 +1,7 @@
-"""Viewer-specific thread unread counts and agent-reply attribution."""
+"""Read-marker parsing and agent-reply attribution."""
 import json
 from app.services.event_store import EventStore, ExactTarget, Latest, MessageIds, Order, Service
 from app.services.message_identity import human_sender_email
-from app.services.unread_window import unread_cutoff_ms
 
 
 def read_markers(raw):
@@ -56,19 +55,3 @@ def reply_requester(db, workspace_id, source, target, metadata):
             return None
         requesters.add(requester)
     return next(iter(requesters)) if len(requesters) == 1 else None
-
-
-# Clients display "99+" above 99, so a thread's unread count (and the
-# "your request was answered" completion time) only looks at its newest
-# UNREAD_CAP unread messages instead of up to 30 days of history.
-UNREAD_CAP = 100
-
-
-def thread_activity(db, workspace_id, channels, markers, viewer_email):
-    markers = {c.name: markers[c.name] for c in channels if c.name in markers}
-    from app.services.event_store import EventStore, Viewer
-    from app.services.visibility import Viewer as PrincipalViewer
-
-    return EventStore(db, workspace_id, Viewer(PrincipalViewer(False, viewer_email))).read_room_activity(
-        markers, unread_cutoff_ms(), UNREAD_CAP,
-    )

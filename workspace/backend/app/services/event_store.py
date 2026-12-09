@@ -493,7 +493,10 @@ class DiscoveredChannels:
 
 @dataclass(frozen=True)
 class LatestEvent:
+    """The newest event of a type prefix; None filters mean none applied."""
     type_prefix: str | None
+    hidden_rooms: frozenset[str] | None = None
+    dm_addresses: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -957,7 +960,11 @@ class EventStore:
 
         e = EventRecord
         if isinstance(rooms, DiscoveredChannels) and isinstance(pick, LatestEvent):
-            filters = self._visibility_conditions()
+            filters = (~e.target.startswith(virtual_rooms.TARGET_PREFIX),)
+            if pick.hidden_rooms:
+                filters += (e.target.notin_([f"channel/{name}" for name in pick.hidden_rooms]),)
+            if pick.dm_addresses is not None:
+                filters += (_dm_privacy_clause(list(pick.dm_addresses)),)
             query = _latest_channel_query(self.workspace_id, pick.type_prefix, filters)
             return self.db.execute(query).all()
         if isinstance(rooms, Channels) and isinstance(pick, LatestMessage):
@@ -971,11 +978,10 @@ class EventStore:
             return self.db.scalars(select(e).join(ranked, ranked.c.id == e.id).where(ranked.c.rank == 1)).all()
         raise TypeError("Channel discovery requires a raw event type prefix")
 
-    def read_room_activity(self, markers: dict[str, int], cutoff: int, cap: int):
+    def read_room_activity(self, markers: dict[str, int], viewer_email: str, cutoff: int, cap: int):
         result = {name: {"read_at": at, "unread_count": 0, "completion_at": None} for name, at in markers.items()}
         if not markers:
             return result
-        viewer_email = (self.authority.principal.email or "").lower() if isinstance(self.authority, Viewer) else ""
         query, params = _unread_summary_query(self.workspace_id, markers, viewer_email, cutoff, cap)
         for target, count, completion in self.db.execute(text(query), params):
             result[target.removeprefix("channel/")].update(unread_count=count, completion_at=completion)

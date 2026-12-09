@@ -32,7 +32,7 @@ from app.boundary.routines import bind_routines, bind_timers
 from app.boundary.watches import bind_watches
 from app.boundary.conversations import (
     bind_conversation_reads, bind_deferred_routing, bind_direct_chats, bind_direct_messages,
-    bind_message_staging, bind_room_follow_ups, bind_room_messages, classify_task_post,
+    bind_message_staging, bind_room_follow_ups, bind_room_list, bind_room_messages, classify_task_post,
     post_hosted_direct_reply, post_hosted_room_reply, route_room_completion, stage_produced_message,
 )
 from app.boundary import network_events
@@ -59,6 +59,7 @@ from app.business.reactions import Reactions
 from app.business.deferred_routing import RouteDeferred
 from app.business.direct_chats import DirectChats
 from app.business.direct_messages import DirectMessages
+from app.business.room_list import RoomList
 from app.business.file_publications import FilePublications
 from app.business.file_writes import FileWrites
 from app.business.files import FileReads
@@ -100,6 +101,7 @@ from app.infrastructure.postgres.conversations import (
 )
 from app.infrastructure.postgres.direct_chats import PostgresConversationTotals, PostgresDirectPreferences
 from app.infrastructure.postgres.direct_messages import PostgresDirectMessageContext
+from app.services.unread_window import unread_cutoff_ms
 from app.infrastructure.postgres.knowledge import PostgresKnowledgeAccess, PostgresKnowledgeEntries
 from app.infrastructure.postgres.knowledge_writes import (
     PostgresKnowledgeChangeRecorder, PostgresKnowledgeEntryWrites, PostgresKnowledgeFolders,
@@ -371,6 +373,7 @@ def bind_read_ports():
                       open_read_scope)
     bind_agent_hub(AgentHub(rooms, PostgresHubFacts(), PostgresAccess(), conversation_reads,
                            lambda: int(time.time() * 1000)), open_read_scope)
+    bind_room_list(RoomList(PostgresAccess(), messages, unread_cutoff_ms), open_read_scope)
     bind_bot_room_reads(BotRoomReads(work, PostgresBotRoomReads(), conversation_reads), open_read_scope)
     approvals, notifications = PostgresApprovals(), PostgresNotifications()
     notification_staging = NotificationStager(notifications, PostgresNotificationDelivery())

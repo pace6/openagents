@@ -6,11 +6,13 @@ The usual SQLite suite skips these PostgreSQL-specific cases.
 """
 import json
 import os
-from types import SimpleNamespace
+from dataclasses import astuple
 
 import pytest
 from sqlalchemy import create_engine, text
-from app.services.thread_activity import thread_activity
+from app.business.room_list import UNREAD_CAP
+from app.infrastructure.postgres.conversations import PostgresMessages, open_read_scope
+from app.services.unread_window import unread_cutoff_ms
 
 pytestmark = pytest.mark.skipif(
     os.getenv('OPENAGENTS_TEST_POSTGRES_READONLY') != '1',
@@ -19,6 +21,7 @@ pytestmark = pytest.mark.skipif(
 WID = '11111111-1111-4111-8111-111111111111'
 OTHER_WID = '22222222-2222-4222-8222-222222222222'
 ME = 'adam@acme.test'
+OTHER = 'mia@acme.test'
 
 
 @pytest.fixture(autouse=True)
@@ -39,13 +42,18 @@ def pg():
     engine.dispose()
 
 
-def message():
-    return dict(network_id=WID, target='channel/a', type='workspace.message.posted',
-                timestamp=101, visibility='channel', source='openagents:bot',
-                payload={'content': 'hello', 'message_type': 'chat'}, metadata={})
+def message(**changes):
+    row = dict(network_id=WID, target='channel/a', type='workspace.message.posted',
+               timestamp=101, visibility='channel', source='openagents:bot',
+               payload={'content': 'hello', 'message_type': 'chat'}, metadata={})
+    kind = changes.pop('kind', None)
+    row.update(changes)
+    if kind:
+        row['payload'] = {**row['payload'], 'message_type': kind}
+    return row
 
 
-def summarize(pg, rows, markers=None, viewer=ME, visible=('a',)):
+def summarize(pg, rows, markers=None, viewer=ME):
     columns = ('network_id', 'target', 'type', 'timestamp', 'visibility', 'source', 'payload', 'metadata')
     casts = ('uuid', 'text', 'text', 'bigint', 'text', 'text', 'jsonb', 'jsonb')
     values, params = [], {}
@@ -62,36 +70,60 @@ def summarize(pg, rows, markers=None, viewer=ME, visible=('a',)):
         def execute(self, query, bindings):
             return pg.execute(text(prefix + str(query)), {**params, **bindings})
 
-    return thread_activity(SyntheticSession(), WID,
-                           [SimpleNamespace(name=n) for n in visible],
-                           markers if markers is not None else {'a': 100}, viewer)
+    with open_read_scope(SyntheticSession(), WID):
+        return PostgresMessages(None).room_activity(markers if markers is not None else {'a': 100},
+                                                    viewer, unread_cutoff_ms(), UNREAD_CAP)
 
 
-def test_marker_boundaries_visibility_workspace_type_and_completion(pg):
-    base = message()
-    rows = [dict(base, timestamp=100),
-            dict(base, timestamp=103),
-            dict(base, timestamp=105, visibility='direct'),
-            dict(base, timestamp=106, visibility=None),
-            dict(base, timestamp=107, network_id=OTHER_WID),
-            dict(base, timestamp=108, type='workspace.message.posted.extra'),
-            dict(base, timestamp=109, target='channel/hidden'),
-            dict(base, timestamp=200, target='channel/b'),
-            dict(base, timestamp=201, target='channel/b')]
-    got = summarize(pg, rows, {'a': 100, 'b': 200, 'empty': 0, 'hidden': 0}, visible=('a', 'b', 'empty'))
-    assert {room: (row['read_at'], row['unread_count']) for room, row in got.items()} == {
-        'a': (100, 1), 'b': (200, 1), 'empty': (0, 0),
-    }
+def boundaries():
+    return [message(timestamp=100),
+            message(timestamp=103),
+            message(timestamp=105, visibility='direct'),
+            message(timestamp=106, visibility=None),
+            message(timestamp=107, network_id=OTHER_WID),
+            message(timestamp=108, type='workspace.message.posted.extra'),
+            message(timestamp=109, target='channel/hidden'),
+            message(timestamp=200, target='channel/b'),
+            message(timestamp=201, target='channel/b')]
+
+
+def incoming():
+    return [message(timestamp=101, source='human:user', payload={'content': 'hello', 'message_type': 'chat',
+                                                                    'sender_id': ME}),
+            message(timestamp=102, source=f'human:{OTHER}'),
+            message(timestamp=103, kind='thinking'),
+            message(timestamp=104, kind='status'),
+            message(timestamp=105, metadata={'requester_email': ME}),
+            message(timestamp=106, metadata={'requester_email': OTHER}),
+            message(timestamp=107, source=f'human:{OTHER}', visibility='direct')]
+
+
+def capped():
+    return [message(timestamp=101, metadata={'requester_email': ME}),
+            *(message(timestamp=ts, source=f'human:{OTHER}') for ts in range(102, 102 + UNREAD_CAP + 50))]
+
+
+@pytest.mark.parametrize('rows,markers,expected', [
+    (boundaries(), {'a': 100, 'b': 200, 'empty': 0}, {'a': (100, 1), 'b': (200, 1), 'empty': (0, 0)}),
+    (incoming(), {'a': 100}, {'a': (100, 3, 105)}),
+    (incoming(), {'a': 105}, {'a': (105, 1, None)}),
+    (capped(), {'a': 100}, {'a': (100, UNREAD_CAP, None)}),
+    ([*capped(), message(timestamp=1000, metadata={'requester_email': ME})], {'a': 100},
+     {'a': (100, UNREAD_CAP, 1000)}),
+], ids=['boundaries', 'own-sender-kinds-and-completion', 'after-the-completion',
+        'stops-at-the-cap', 'completion-among-the-capped'])
+def test_marker_boundaries_visibility_workspace_type_and_completion(pg, rows, markers, expected):
+    got = summarize(pg, rows, markers)
+    assert {room: astuple(row)[:len(expected[room])] for room, row in got.items()} == expected
 
 
 def test_thirty_day_window_and_read_marker_boundaries(pg, monkeypatch):
     from app.services.unread_window import UNREAD_WINDOW_MS
     cutoff = 1_800_000_000_000
     monkeypatch.setattr('app.services.unread_window.time', lambda: (cutoff + UNREAD_WINDOW_MS) / 1000)
-    rows = [dict(message(), timestamp=at, metadata={'requester_email': ME})
-            for at in (cutoff - 1, cutoff, cutoff + 1)]
-    assert summarize(pg, rows)['a'] == {'read_at': 100, 'unread_count': 2, 'completion_at': cutoff + 1}
-    assert summarize(pg, rows, {'a': cutoff})['a']['unread_count'] == 1
-    assert summarize(pg, rows, {'a': cutoff + 1})['a']['unread_count'] == 0
+    rows = [message(timestamp=at, metadata={'requester_email': ME}) for at in (cutoff - 1, cutoff, cutoff + 1)]
+    assert astuple(summarize(pg, rows)['a']) == (100, 2, cutoff + 1)
+    assert summarize(pg, rows, {'a': cutoff})['a'].unread_count == 1
+    assert summarize(pg, rows, {'a': cutoff + 1})['a'].unread_count == 0
     monkeypatch.setattr('app.services.unread_window.time', lambda: (cutoff + UNREAD_WINDOW_MS + 2) / 1000)
-    assert summarize(pg, rows)['a'] == {'read_at': 100, 'unread_count': 0, 'completion_at': None}
+    assert astuple(summarize(pg, rows)['a']) == (100, 0, None)

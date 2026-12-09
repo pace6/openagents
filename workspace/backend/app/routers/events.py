@@ -47,14 +47,7 @@ from app.routers.network import _verify_workspace_access, _workspace_filter
 from app.services.event_delivery import (
     event_payload, publish_event_snapshot,
 )
-from app.services.event_store import (
-    _dm_addresses,
-    DiscoveredChannels,
-    EventStore,
-    LatestEvent,
-    Service,
-    Viewer,
-)
+from app.services.event_store import _dm_addresses
 from app.services.read_state import stream_allows as read_state_stream_allows
 from openagents.core.onm_mods import EventRejected
 
@@ -602,18 +595,16 @@ def latest_per_channel(
     if not _verify_workspace_access(workspace, x_workspace_token, authorization):
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid workspace credentials")
 
-    # Visibility: a person gets no preview of a private thread they cannot
-    # see, nor of a DM they are not a side of (same rules as GET /v1/events).
-    # Machines / identified agents keep every channel. No response cache here.
+    # No response cache here.
     from app.boundary.access import resolve_viewer
+    from app.boundary.conversations import dm_viewer, room_list
 
     viewer = resolve_viewer(db, workspace, x_workspace_token, authorization)
-    authority = Viewer(viewer) if viewer.kind == "human" else Service()
-    rows = EventStore(db, workspace.id, authority).read_latest_by_room(DiscoveredChannels(), LatestEvent(type))
+    with room_list(db, workspace.id) as rooms:
+        previews = rooms.read_room_previews(viewer, type, dm_viewer(viewer).addresses)
 
     channels = {}
-    for row in rows:
-        channel_name = row.target.replace("channel/", "", 1)
+    for channel_name, row in previews.items():
         channels[channel_name] = {
             "id": row.id,
             "type": row.type,

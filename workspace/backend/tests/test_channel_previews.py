@@ -1,4 +1,8 @@
-"""Identical preview semantics on SQLite and read-only PostgreSQL VALUES data."""
+"""Preview semantics on read-only PostgreSQL VALUES data.
+
+The preview query is PostgreSQL SQL (a recursive CTE, LATERAL, and the literal
+predicate of the partial preview index), so every case runs on PostgreSQL.
+"""
 import os
 
 import pytest
@@ -14,15 +18,8 @@ OTHER = '22222222-2222-4222-8222-222222222222'
 ME = 'me@example.test'
 
 
-BOTH = ['sqlite', 'postgresql']
-
-
-# PostgreSQL runs only where the named cases check the query's own work there.
-@pytest.fixture(params=['sqlite'])
-def query_db(request, db):
-    if request.param == 'sqlite':
-        yield db, False
-        return
+@pytest.fixture
+def query_db():
     if os.getenv('OPENAGENTS_TEST_POSTGRES_READONLY') != '1':
         pytest.skip('requires opt-in read-only PostgreSQL connection')
     from app.config import config
@@ -30,19 +27,18 @@ def query_db(request, db):
     with engine.connect() as conn:
         conn.execute(text('SET TRANSACTION READ ONLY'))
         conn.execute(text("SET LOCAL statement_timeout='5s'"))
-        yield conn, True
+        yield conn
         conn.rollback()
     engine.dispose()
 
 
-def previews(query_db, rows, prefix='workspace.message', human=False):
-    conn, postgres = query_db
+def previews(conn, rows, prefix='workspace.message', human=False):
     table = EventRecord.__table__
-    # Synthetic rows never touch production tables, including in the PG path.
+    # Synthetic rows never touch production tables.
     columns = [c for c in table.c if c.name != 'created_at']
     def value(i, c, row):
         param = bindparam(f'r{i}_{c.name}', row[c.name], type_=c.type)
-        return (cast(param, c.type) if postgres else param).label(c.name)
+        return cast(param, c.type).label(c.name)
     selects = [select(*(value(i, c, row) for c in columns)) for i, row in enumerate(rows)]
     events = (union_all(*selects) if len(selects) > 1 else selects[0]).cte('fixture_events')
     filters = []
@@ -61,11 +57,10 @@ def message(id, target='channel/legacy', timestamp=1, **kw):
                 payload={'content': id, 'large': 'x' * 1000}, metadata={'id': id}, **kw)
 
 
-@pytest.mark.parametrize('query_db,prefix,human', [
-    *(('sqlite', prefix, human) for human in (False, True)
-      for prefix in ('workspace.message', 'workspace.message.posted', '')),
-    ('postgresql', 'workspace.message', True),
-], indirect=['query_db'])
+@pytest.mark.parametrize('prefix,human', [
+    *((prefix, False) for prefix in ('workspace.message', 'workspace.message.posted', '')),
+    ('workspace.message', True),
+])
 def test_latest_visible_event_old_legacy_channels_type_and_workspace(query_db, prefix, human):
     rows = [message('old'), message('new', timestamp=2),
             message('private', 'channel/private'),
@@ -92,16 +87,12 @@ def test_latest_visible_event_old_legacy_channels_type_and_workspace(query_db, p
         assert row['metadata'] == {'id': row['id']}
 
 
-@pytest.mark.parametrize('query_db', BOTH, indirect=True)
 def test_equal_timestamps_use_stable_id_tiebreak(query_db):
     got = previews(query_db, [message('a'), message('z'), message('b')])
     assert got['channel/legacy']['id'] == 'z'
 
 
-@pytest.mark.parametrize('query_db,kind', [
-    *(('sqlite', kind) for kind in ('other-workspace', 'no-channels', 'no-matching-type', 'hidden-only')),
-    ('postgresql', 'hidden-only'),
-], indirect=['query_db'])
+@pytest.mark.parametrize('kind', ['other-workspace', 'no-channels', 'no-matching-type', 'hidden-only'])
 def test_empty_result(query_db, kind):
     row = message('one')
     if kind == 'other-workspace':

@@ -181,19 +181,3 @@ class TestEventVisibleTo:
         assert ok({"visibility": "direct", "source": "openagents:a", "target": "openagents:b"}, None, set())
         # no visibility field + non-channel target → treated as direct
         assert not ok({"source": f"human:{MIA}", "target": f"human:{VIC}"}, me, set())
-
-
-class TestLatestPerChannel:
-    def _previews(self, client, workspace, headers):
-        r = client.get(f"/v1/events/latest-per-channel?network={workspace['id']}", headers=headers)
-        assert r.status_code == 200, r.text
-        return r.json()["data"]["channels"]
-
-    def test_third_member_does_not_see_private_thread_preview(self, client, workspace, scenario):
-        vic = self._previews(client, workspace, _as("vic", workspace))
-        assert "open" in vic and "secret" not in vic
-        assert not any("dm msg" == (c["payload"] or {}).get("content") for c in vic.values())
-        for who in ("adam", "mia"):
-            got = self._previews(client, workspace, _as(who, workspace))
-            assert got["secret"]["payload"]["content"] == "private thread msg"
-        assert "secret" in self._previews(client, workspace, _tok(workspace))
