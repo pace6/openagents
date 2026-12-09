@@ -7,6 +7,9 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Literal, Protocol
 
+from app.business.access import Principal
+from app.business.shared_facts import Access, Agents, Rooms
+
 
 logger = logging.getLogger(__name__)
 WATCH_SOURCE = "system:watch"
@@ -41,6 +44,7 @@ class WatchCaller:
     workspace: str | None
     credential_allowed: bool = False
     machine: bool = False
+    viewer: Principal | None = None
 
 
 @dataclass(frozen=True)
@@ -87,18 +91,6 @@ class WatchRecord:
     status: str
     last_fired_at: datetime | None = None
     created_at: datetime | None = None
-
-
-@dataclass(frozen=True)
-class RoomRead:
-    exists: bool
-    readable: bool = False
-
-
-@dataclass(frozen=True)
-class AgentUse:
-    exists: bool
-    usable: bool = False
 
 
 @dataclass(frozen=True)
@@ -171,6 +163,9 @@ class SavedWake:
 class WatchWork(Protocol):
     def begin(self) -> AbstractContextManager[None]: ...
     def expiry(self) -> AbstractContextManager[None]: ...
+    def reading(self, workspace: str) -> AbstractContextManager[None]:
+        """Make `workspace` the Workspace that Rooms, Agents and Access read, for one watch step."""
+        ...
     def commit(self) -> None: ...
     def rollback(self) -> None: ...
 
@@ -187,14 +182,7 @@ class Watches(Protocol):
     def set_status(self, watch_id: str, status: str) -> None: ...
 
 
-class RelaySource(Protocol):
-    def readable_by(self, email: str | None) -> bool: ...
-
-
 class WatchAccess(Protocol):
-    def room(self, workspace: str, name: str, *, anonymous: bool = False) -> RoomRead: ...
-    def relay_source(self, workspace: str, name: str) -> RelaySource | None: ...
-    def agent(self, workspace: str, name: str) -> AgentUse: ...
     def readers(self, workspace: str, name: str) -> OriginReaders: ...
     def acting_person(self, workspace: str, name: str) -> str | None: ...
     def event_write_allowed(self, workspace: str) -> bool: ...
@@ -239,13 +227,22 @@ async def expire_watch_batch(watches: WatchPort, now: datetime, limit: int) -> i
 
 class WatchOperations:
     def __init__(self, work: WatchWork, watches: Watches, access: WatchAccess, subjects: WatchSubjects,
-                 messages: WatchMessages, delivery: WatchDelivery):
+                 messages: WatchMessages, delivery: WatchDelivery, rooms: Rooms, agents: Agents,
+                 room_access: Access):
         self.work = work
         self.watches = watches
         self.access = access
         self.subjects = subjects
         self.messages = messages
         self.delivery = delivery
+        self.rooms = rooms
+        self.agents = agents
+        self.room_access = room_access
+
+    def _readable(self, viewer: Principal | None, name: str) -> bool:
+        """An existing room the viewer may read; call it inside `work.reading`."""
+        room = self.rooms.room(name)
+        return room is not None and self.room_access.can_view_room(viewer, room)
 
     def monitor(self, caller: WatchCaller, request: MonitorRequest) -> tuple[WatchRecord, bool]:
         workspace = self._authorized(caller, "Network not found")
@@ -275,9 +272,10 @@ class WatchOperations:
         workspace = self._authorized(caller, "Network not found")
         rows = self.watches.list_active(workspace, bare_agent(source) if source else None,
                                        channel.removeprefix("channel/") if channel else None)
-        return rows if caller.machine else [
-            watch for watch in rows if self.access.room(workspace, watch.enrollment.origin).readable
-        ]
+        if caller.machine:
+            return rows
+        with self.work.reading(workspace):
+            return [watch for watch in rows if self._readable(caller.viewer, watch.enrollment.origin)]
 
     def workspace_for_watch(self, watch_id: str) -> str:
         workspace = self._require_watch(watch_id).enrollment.workspace
@@ -294,8 +292,11 @@ class WatchOperations:
     def stop_watch(self, caller: WatchCaller, watch_id: str) -> None:
         watch = self._require_watch(watch_id)
         workspace = self._authorized(caller, "Workspace not found")
-        if not caller.machine and not self.access.room(workspace, watch.enrollment.origin).readable:
-            raise WatchRejected(403, "No access to this watch")
+        if not caller.machine:
+            with self.work.reading(workspace):
+                readable = self._readable(caller.viewer, watch.enrollment.origin)
+            if not readable:
+                raise WatchRejected(403, "No access to this watch")
         if watch.status != "active":
             raise WatchRejected(400, f"Watch is already {watch.status}")
         with self.work.begin():
@@ -313,16 +314,8 @@ class WatchOperations:
     def _check_subject(self, caller: WatchCaller, workspace: str, watcher: str, origin: str,
                        subject: WatchSubject) -> None:
         if not caller.machine:
-            if not self.access.room(workspace, origin).readable:
-                raise WatchRejected(403, "No access to the thread the watch reports to")
-            if subject.kind == "thread":
-                room = self.access.room(workspace, subject.name)
-                if room.exists and not room.readable:
-                    raise WatchRejected(403, "No access to the thread to watch")
-            else:
-                agent = self.access.agent(workspace, subject.name)
-                if agent.exists and not agent.usable:
-                    raise WatchRejected(403, "No access to the agent to watch")
+            with self.work.reading(workspace):
+                self._check_access(caller.viewer, origin, subject)
         if subject.kind == "thread" and subject.name == origin:
             raise WatchRejected(400, "You already see your own thread — watch a different one")
         if subject.kind == "agent" and subject.name == watcher:
@@ -331,6 +324,19 @@ class WatchOperations:
             if subject.kind == "thread":
                 raise WatchRejected(404, f"Thread not found: {subject.name}")
             raise WatchRejected(404, f"Agent not found in this workspace: {subject.name}")
+
+    def _check_access(self, viewer: Principal | None, origin: str, subject: WatchSubject) -> None:
+        if not self._readable(viewer, origin):
+            raise WatchRejected(403, "No access to the thread the watch reports to")
+        if subject.kind == "thread":
+            # A subject that does not exist is refused later as not found.
+            room = self.rooms.room(subject.name)
+            if room is not None and not self.room_access.can_view_room(viewer, room):
+                raise WatchRejected(403, "No access to the thread to watch")
+        else:
+            agent = self.agents.agent(subject.name)
+            if agent is not None and not self.room_access.can_use_agent(viewer, agent):
+                raise WatchRejected(403, "No access to the agent to watch")
 
     def wake_watchers(self, workspace: str, item: WatchItem) -> None:
         if not item.candidate:
@@ -350,7 +356,9 @@ class WatchOperations:
         for watch in watches:
             groups.setdefault((watch.enrollment.watcher, watch.enrollment.origin), []).append(watch.id)
         for (watcher, origin), ids in groups.items():
-            if not may_relay(self.access, workspace, source, origin):
+            with self.work.reading(workspace):
+                relay = may_relay(self.rooms, self.room_access, self.access, workspace, source, origin)
+            if not relay:
                 logger.info("watches: not relaying %s into %s (its readers may not see it)", source, origin)
                 continue
             with self.work.begin():
@@ -434,20 +442,29 @@ class WatchOperations:
             logger.exception("watches: cloud agent invoke failed for %s", watcher)
 
 
-def may_relay(access: WatchAccess, workspace: str, source: str, origin: str) -> bool:
-    subject = access.relay_source(workspace, source)
+def may_relay(rooms: Rooms, room_access: Access, access: WatchAccess, workspace: str, source: str,
+              origin: str) -> bool:
+    """Relay the source room's post into origin only if everyone who reads origin may read the source.
+
+    Call it with `workspace` open for reading.
+    """
+    def person(email: str | None) -> Principal:
+        # No email is the anonymous person.
+        return Principal("human", email=email, workspace_id=workspace)
+
+    subject = rooms.room(source)
     if subject is None:
         return False
-    if subject.readable_by(None):
+    if room_access.can_view_room(person(None), subject):
         return True
-    destination = access.room(workspace, origin, anonymous=True)
-    if not destination.exists or destination.readable:
+    destination = rooms.room(origin)
+    if destination is None or room_access.can_view_room(person(None), destination):
         return False
     readers = access.readers(workspace, origin)
     people = readers.people | {readers.owner} if readers.owner is not None else readers.people
     if not people and not readers.personal:
         return False
-    return all(subject.readable_by(reader) for reader in people)
+    return all(room_access.can_view_room(person(reader), subject) for reader in people)
 
 
 def wake_text(sender: str, source: str, title: str, kind: str, content: str, notes: list[str]) -> str:

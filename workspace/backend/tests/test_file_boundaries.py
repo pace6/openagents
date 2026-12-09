@@ -15,7 +15,7 @@ import pytest
 
 from app.boundary import conversations, files as boundary, owned_change_recording
 from app.business.conversations import ThreadHistory
-from app.business.file_publications import LIVE_PREVIEW_TYPE, FilePublications, PublicationRoom
+from app.business.file_publications import LIVE_PREVIEW_TYPE, FilePublications
 from app.business.file_writes import FileWrites
 from app.business.files import FileReads, FileRejected, PersonReader, RightFact, RoomAudience
 from app.business.room_messages import RoomMessageReceipt
@@ -25,10 +25,13 @@ from app.models import Channel, ChannelMember, CloudAgentConfig, EventRecord, No
 from app.storage import StoredSizeMismatch
 from tests.characterization_helpers import sign_in  # noqa: F401
 from tests.fakes.files import (
-    File, MemoryAccess, MemoryContent, MemoryDownloads, MemoryEvents, MemoryLinks, MemoryNotes,
+    File, Held, MemoryAccess, MemoryContent, MemoryDownloads, MemoryEvents, MemoryLinks, MemoryNotes,
     MemoryPlacement, MemoryRecords, MemoryRooms, MemoryTickets, MemoryWork, split,
 )
 from tests.files_helpers import FILE_LAYOUT
+from tests.unit.shared_facts import MemoryAccess as SharedMemoryAccess, room_value
+
+MIA = Held(PersonReader("mia@issue.test", "member"))
 
 
 @pytest.fixture
@@ -54,7 +57,8 @@ def file_http(client, db, sign_in, monkeypatch):
     rooms = MemoryRooms(log)
     tickets = MemoryTickets(log, open_workspaces=[workspace_id], roles={"mia@issue.test": "member", "vic@issue.test": "viewer"},
                             access=access)
-    publications = FilePublications(work, records, content, access, rooms, tickets, split)
+    room_access = SharedMemoryAccess()
+    publications = FilePublications(work, records, content, access, rooms, tickets, split, rooms, room_access)
 
     @contextmanager
     def scope(_db, opened_workspace):
@@ -70,7 +74,7 @@ def file_http(client, db, sign_in, monkeypatch):
     try:
         yield SimpleNamespace(client=client, workspace=workspace_id, machine=machine, signed=signed, viewer=viewer,
                               records=records.records, access=access, content=content.stored, events=events,
-                              placement=placement, rooms=rooms, tickets=tickets, opened_content=content, calls=log,
+                              placement=placement, rooms=rooms, room_access=room_access, tickets=tickets, opened_content=content, calls=log,
                               work=work, record_port=records, downloads=downloads, stage_events=stage_events)
     finally:
         boundary.bind_files(*original)
@@ -1712,7 +1716,8 @@ def project_body(workspace, **fields):
 
 def test_project_wire_publishes_reads_and_updates_the_same_id(file_http):
     world = file_http
-    world.rooms.rooms["settings-test"] = PublicationRoom(False, True)
+    world.rooms.rooms["settings-test"] = room_value("settings-test")
+    world.room_access.viewable_rooms.add((MIA, "settings-test"))
     created = world.client.post("/v1/web-projects", headers=world.signed,
                                 json=project_body(world.workspace, channel_name="settings-test", visibility="inherit"))
     assert created.status_code == 200, created.text
@@ -2009,7 +2014,8 @@ def test_private_live_preview_read_and_update_hide_the_record_from_other_members
 
 def test_project_create_maps_the_first_refusal_and_keeps_ghost_and_empty_rooms(file_http):
     world = file_http
-    world.rooms.rooms.update(secret=PublicationRoom(False, False), gone=PublicationRoom(True, True))
+    world.rooms.rooms.update(secret=room_value("secret"), gone=room_value("gone", status="deleted"))
+    world.room_access.viewable_rooms.add((MIA, "gone"))
     route = "/v1/web-projects"
     blank = {"title": "  ", "entrypoint": "missing.html"}
     for request, status, reason in (
@@ -2080,7 +2086,8 @@ def test_project_update_maps_revision_and_permissions_before_parsing_the_bundle(
 
 def test_live_preview_commit_keeps_the_room_and_stored_title_on_an_inherited_update(file_http):
     world = file_http
-    world.rooms.rooms["r1"] = PublicationRoom(False, True)
+    world.rooms.rooms["r1"] = room_value("r1")
+    world.room_access.viewable_rooms.add((MIA, "r1"))
     home = "/v1/live-previews"
     original = "https://ray-retired-actual-advocate.trycloudflare.com/signup-preview/index.html"
     request = {"network": world.workspace}
@@ -2123,7 +2130,7 @@ def test_live_preview_commit_keeps_the_room_and_stored_title_on_an_inherited_upd
 
 def test_live_preview_checks_the_url_before_the_room_or_update_permissions(file_http, sign_in):
     world = file_http
-    world.rooms.rooms["secret"] = PublicationRoom(False, False)
+    world.rooms.rooms["secret"] = room_value("secret")
     other = sign_in({"id": world.workspace}, "ben")
     route = "/v1/live-previews"
     bad = {"network": world.workspace, "url": "http://example.com/"}

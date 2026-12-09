@@ -3,13 +3,14 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
-from app.business.access import WorkspaceCredentials
+from app.business.access import Principal, WorkspaceCredentials
 from app.business.notifications import NotificationViewer, SIGNAL_KINDS
 
 
 CUTOFF = datetime(2026, 12, 1, tzinfo=timezone.utc)
 PERSON = "reviewer@test"
 VIEWER = NotificationViewer(True, PERSON)
+READER = Principal("human", email=PERSON, workspace_id="workspace")
 CREDENTIALS = WorkspaceCredentials("workspace-token", None)
 
 
@@ -18,7 +19,6 @@ class MemoryInbox:
         self.rows = {}
         self.workspaces = {"workspace": SimpleNamespace(id="workspace")}
         self.calls = []
-        self.hidden = {("workspace", PERSON): {"private"}}
         self.approval_statuses = {}
         self.before_write = None
         self.wrote = False
@@ -62,9 +62,6 @@ class MemoryInbox:
         self.wrote = False
         self.pending_effects.clear()
         self.calls.append("rollback")
-
-    def hidden_rooms(self, workspace, viewer):
-        return frozenset(self.hidden.get((workspace, viewer.email), ()))
 
     def _visible(self, workspace, audience):
         for row in self.rows.values():

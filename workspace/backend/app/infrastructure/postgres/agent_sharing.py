@@ -11,10 +11,9 @@ from app.business.agent_sharing import DirectGrantView, TargetedInvite
 from app.config import config
 from app.infrastructure.postgres.agent_consent import PostgresConsentAccess
 from app.infrastructure.postgres.conversations import _scope_state
-from app.models import ChannelAgentSharing, SecurityGroup, User, WorkspaceInvite, WorkspaceMember, WorkspaceMembership
+from app.models import ChannelAgentSharing, SecurityGroup, User, WorkspaceInvite, WorkspaceMembership
 from app.infrastructure.postgres.access_resources import Resource, active_grants, can_manage, grantee_label
 from app.services.access_model import create_grant, revoke_grant, revoke_grants
-from app.services.personal_assistant import is_yumi
 
 
 logger = logging.getLogger("app.routers.sharing")
@@ -29,17 +28,6 @@ class PostgresSharingMemberships(PostgresConsentAccess):
         store = _scope_state.get().store
         loaded = Resource(resource.kind, resource.id, resource.owner, None)
         return can_manage(store.db, store.authority.principal, loaded, workspace)
-
-    def agent(self, workspace, name, *, active=True):
-        query = select(WorkspaceMember).where(
-            WorkspaceMember.workspace_id == workspace, WorkspaceMember.agent_name == name,
-        )
-        if active:
-            query = query.where(WorkspaceMember.status != "removed")
-        return _db().execute(query).scalar_one_or_none()
-
-    def personal(self, workspace, agent):
-        return is_yumi(_db(), workspace, agent)
 
     def labels(self, emails):
         return _labels(_db(), emails)

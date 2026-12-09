@@ -810,7 +810,7 @@ def start_request(
 
     with starter_access(db, ctx.wid, ctx.viewer) as access:
         try:
-            member, content = access.authorize_agent_start(ctx.wid, ctx.viewer.email, agent, body.content)
+            member, content = access.authorize_agent_start(ctx.wid, ctx.viewer, agent, body.content)
         except StartRefused as exc:
             if exc.detail:
                 raise HTTPException(exc.status, str(exc)) from exc

@@ -10,14 +10,15 @@ import pytest
 
 from app.business.file_publications import (
     LIVE_PREVIEW_TYPE, MAX_BUNDLE_BYTES, PROJECT_TYPE, BundleFile, FilePublications, LivePreview, LivePreviewView, PreviewRequest,
-    ProjectInfo, ProjectRequest, PublicationRoom, TicketGrant, build_bundle, live_preview_of,
+    ProjectInfo, ProjectRequest, TicketGrant, build_bundle, live_preview_of,
     live_preview_url, open_bundle, project_revision,
 )
 from app.business.file_writes import FileWriter
 from app.business.files import AgentReader, FileRejected, MachineReader, PersonReader, RequestCredential
 from tests.fakes.files import (
-    File, MemoryAccess, MemoryContent, MemoryRecords, MemoryRooms, MemoryTickets, MemoryWork, split,
+    File, Held, MemoryAccess, MemoryContent, MemoryRecords, MemoryRooms, MemoryTickets, MemoryWork, split,
 )
+from tests.unit.shared_facts import MemoryAccess as SharedMemoryAccess, room_value
 
 ALICE = PersonReader("alice@test", "member")
 URL = "https://site.example.test/page"
@@ -40,12 +41,16 @@ def log():
     return []
 
 
-def publications(log, *files, stored=None, rooms=None, chats=(), tickets=None, work=None, **access):
+def publications(log, *files, stored=None, rooms=(), visible=(), chats=(), tickets=None, work=None, **access):
+    """`rooms` are the room records; `visible` names the rooms ALICE may see."""
     access = MemoryAccess(log, **access)
     records = MemoryRecords(log, *files, access=access)
     content = MemoryContent(log, stored)
+    room_records = MemoryRooms(log, rooms, chats)
+    room_access = SharedMemoryAccess()
+    room_access.viewable_rooms = {(Held(ALICE), name) for name in visible}
     ops = FilePublications(work or Work(log), records, content, access,
-                           MemoryRooms(log, rooms, chats), tickets or MemoryTickets(log), split)
+                           room_records, tickets or MemoryTickets(log), split, room_records, room_access)
     return ops, records, content
 
 
@@ -337,7 +342,7 @@ def test_a_project_update_refuses_unseen_then_unactable_then_a_stale_revision(lo
 
 
 def test_a_new_project_refuses_its_room_then_inherit_without_a_room_then_a_blank_title_then_its_bundle(log):
-    ops, _, content = publications(log, rooms={"secret": PublicationRoom(False, False)})
+    ops, _, content = publications(log, rooms=[room_value("secret")])
     refused = rejected(lambda: ops.publish_web_project(writer(), None, project(
         room="secret", visibility="inherit", title=" ", bad_bundle=True)))
     assert (refused.reason, refused.message) == ("missing", "Thread not available.")
@@ -352,9 +357,10 @@ def test_a_new_project_refuses_its_room_then_inherit_without_a_room_then_a_blank
     assert not content.stored and commits(log) == 0
 
 
-@pytest.mark.parametrize("room", [PublicationRoom(True, None), PublicationRoom(False, False)])
-def test_a_deleted_or_unseen_room_is_refused_and_a_name_with_no_room_record_is_kept(log, room):
-    ops, _, _ = publications(log, rooms={"r1": room})
+@pytest.mark.parametrize("room, visible", [(room_value("r1", status="deleted"), ("r1",)), (room_value("r1"), ())],
+                         ids=["deleted", "unseen"])
+def test_a_deleted_or_unseen_room_is_refused_and_a_name_with_no_room_record_is_kept(log, room, visible):
+    ops, _, _ = publications(log, rooms=[room], visible=visible)
     assert rejected(lambda: ops.publish_web_project(writer(), None, project(room="r1"))).message == \
         "Thread not available."
     assert ops.publish_web_project(writer(), None, project(room="ghost")).record.channel_name == "ghost"
@@ -547,8 +553,8 @@ def test_a_live_preview_update_refuses_unseen_then_unactable(log):
         "You cannot update this live preview."
 
 
-def test_a_new_live_preview_refuses_its_room_then_inherit_without_a_room(log):
-    ops, _, _ = publications(log, rooms={"secret": PublicationRoom(False, False)})
+def test_a_new_live_preview_refuses_its_room_then_inherit_without_room_value(log):
+    ops, _, _ = publications(log, rooms=[room_value("secret")])
     assert rejected(lambda: ops.publish_live_preview(writer(), None, preview(
         room="secret", visibility="inherit"))).message == "Thread not available."
     assert rejected(lambda: ops.publish_live_preview(writer(), None, preview(
@@ -580,7 +586,7 @@ def test_a_live_preview_update_with_no_title_whose_stored_content_is_gone_is_mis
 
 
 def test_a_new_live_preview_is_named_for_its_host(log):
-    ops, _, content = publications(log, rooms={"r1": PublicationRoom(False, True)})
+    ops, _, content = publications(log, rooms=[room_value("r1")], visible=("r1",))
     published = ops.publish_live_preview(writer(), None, preview(room="r1", visibility="inherit"))
     assert (published.title, published.record.filename, published.record.channel_name) == (
         "site.example.test", "site.example.test.livepreview.json", "r1")

@@ -9,15 +9,17 @@ from sqlalchemy.orm import Session
 
 from app.boundary import conversations
 from app.business.routine_schedule import IntervalSchedule
-from app.business.routines import Routine, RoutineReply, SourceRoom, TimedReply
+from app.business.routines import Routine, RoutineReply, TimedReply
 from app.business.scheduling import Timer, TimerCancellation
-from app.business.watches import AgentUse, RoomRead, SubjectTask, Wake, WatchEnrollment, WatchSubject
+from app.business.watches import SubjectTask, Wake, WatchEnrollment, WatchSubject
 from app.infrastructure.postgres.conversations import open_read_scope
-from app.infrastructure.postgres.routines import PostgresRoutineAccess, PostgresRoutines, open_routine_scope
+from app.infrastructure.postgres.rooms import PostgresRooms
+from app.infrastructure.postgres.routines import PostgresRoutines, open_routine_scope
+from app.infrastructure.postgres.shared_facts import PostgresAccess, PostgresAgents
 from app.infrastructure.postgres.room_messages import open_room_post_scope
 from app.infrastructure.postgres.timers import PostgresTimers
 from app.infrastructure.postgres.watches import (
-    PostgresRelaySource, PostgresWatchAccess, PostgresWatchMessages, PostgresWatchSubjects, PostgresWatches,
+    PostgresWatchMessages, PostgresWatchSubjects, PostgresWatches,
     open_watch_scope,
 )
 from app.infrastructure.routine_context import RoutineContextPreparation
@@ -115,7 +117,7 @@ def test_routine_guest_source_read_filters_by_workspace_room_and_status(db, netw
 
 
 def test_routine_source_room_does_not_use_foreign_room_with_same_name(db, networks):
-    """RoutineAccess.source_room checks the Workspace before reading status."""
+    """Rooms.room, read for a routine's source room, checks the Workspace before reading status."""
     here, other = networks
     db.add_all([
         Channel(workspace_id=here, name="origin", title="Local", status="deleted"),
@@ -126,24 +128,24 @@ def test_routine_source_room_does_not_use_foreign_room_with_same_name(db, networ
     ])
     db.commit()
     with open_routine_scope(db, here):
-        access = PostgresRoutineAccess()
-        assert access.source_room("private-source") == SourceRoom("private-source", "active")
-        assert access.source_room("origin") == SourceRoom("origin", "deleted")
-        assert access.source_room("foreign-only") is None
+        rooms = PostgresRooms()
+        assert (rooms.room("private-source").name, rooms.room("private-source").status) == ("private-source", "active")
+        assert (rooms.room("origin").name, rooms.room("origin").status) == ("origin", "deleted")
+        assert rooms.room("foreign-only") is None
 
 
 def test_routine_personal_agent_distinguishes_the_installed_assistant(db, networks):
-    """RoutineAccess.personal_agent scopes the built-in assistant lookup to the caller's Workspace."""
+    """Agents.agent, read for a routine's agent, scopes the built-in assistant to the caller's Workspace."""
     primary, other = networks
     for workspace in networks:
         db.add(WorkspaceMember(workspace_id=workspace, agent_name="yumi", agent_type="cloud:openagents"))
     db.add(CloudAgentConfig(workspace_id=primary, agent_name="yumi", provider="openagents", model="test", api_key=""))
     db.commit()
     with open_routine_scope(db, primary):
-        assert PostgresRoutineAccess().personal_agent("yumi")
-        assert not PostgresRoutineAccess().personal_agent("another")
+        assert PostgresAgents().agent("yumi").builtin_assistant
+        assert PostgresAgents().agent("another") is None
     with open_routine_scope(db, other):
-        assert not PostgresRoutineAccess().personal_agent("yumi")
+        assert not PostgresAgents().agent("yumi").builtin_assistant
 
 
 @pytest.mark.asyncio
@@ -290,7 +292,7 @@ def test_watch_matching_distinguishes_agent_and_thread_subjects(db, networks):
 
 
 def test_relay_source_readable_by_uses_owner_and_room_membership(db, networks):
-    """RelaySource.readable_by checks the private subject's readers, including exact room membership."""
+    """Access.can_view_room, read for a relay source, checks the private subject's readers, including exact room membership."""
     primary, other = networks
     source = Channel(workspace_id=primary, name="secret", status="active", visibility="private",
                      owner_email="adam@example.test")
@@ -303,15 +305,20 @@ def test_relay_source_readable_by_uses_owner_and_room_membership(db, networks):
         ChannelHumanMember(channel_id=foreign.id, user_email="mia@example.test"),
     ])
     db.commit()
-    relay = PostgresRelaySource(db, primary, source)
-    assert relay.readable_by("adam@example.test")
-    assert relay.readable_by("joined@example.test")
-    assert not relay.readable_by("mia@example.test")
-    assert not relay.readable_by("unrelated@example.test")
+    with open_watch_scope(db), PostgresWatches().reading(primary):
+        room, access = PostgresRooms().room("secret"), PostgresAccess()
+
+        def readable_by(email):
+            return access.can_view_room(Principal("human", email=email, workspace_id=primary), room)
+
+        assert readable_by("adam@example.test")
+        assert readable_by("joined@example.test")
+        assert not readable_by("mia@example.test")
+        assert not readable_by("unrelated@example.test")
 
 
 def test_watch_agent_use_reads_the_sharing_grant_in_its_workspace(db, networks):
-    """WatchAccess.agent scopes the member lookup and honors the person's existing act grant."""
+    """Agents.agent and Access.can_use_agent, read for a watch, scope the member and honor the person's act grant."""
     here, other = networks
     db.add_all([
         WorkspaceMember(workspace_id=here, agent_name="private-agent", agent_type="claude",
@@ -320,15 +327,17 @@ def test_watch_agent_use_reads_the_sharing_grant_in_its_workspace(db, networks):
                         owner_email="reader@example.test", visibility="private"),
     ])
     db.commit()
-    with open_watch_scope(db) as scope:
-        scope.viewer = Principal("human", email="reader@example.test", workspace_id=here)
-        access = PostgresWatchAccess()
-        assert access.agent(here, "private-agent") == AgentUse(True, False)
+    viewer = Principal("human", email="reader@example.test", workspace_id=here)
+    with open_watch_scope(db) as scope, PostgresWatches().reading(here):
+        scope.viewer = viewer
+        agents, access = PostgresAgents(), PostgresAccess()
+        agent = agents.agent("private-agent")
+        assert agent is not None and not access.can_use_agent(viewer, agent)
         create_grant(db, here, resource_kind="agent", resource_id="private-agent", grantee_kind="human",
                      grantee_id="reader@example.test", rights=["act"], granted_by="owner@example.test")
         db.commit()
-        assert access.agent(here, "private-agent") == AgentUse(True, True)
-        assert access.agent(here, "missing") == AgentUse(False)
+        assert access.can_use_agent(viewer, agents.agent("private-agent"))
+        assert agents.agent("missing") is None
 
 
 def test_watch_task_reads_only_the_subject_card_in_its_workspace(db, networks):
@@ -375,7 +384,7 @@ def test_timer_locates_cancellation_by_id_without_request_workspace(db, networks
 
 
 def test_routine_owner_membership_is_scoped_to_the_current_workspace(db, networks):
-    """RoutineAccess.agent accepts only an agent registered in the current Workspace."""
+    """Agents.agent, read for a routine's owner, finds only an agent registered in the current Workspace."""
     primary, other = networks
     db.add_all([
         WorkspaceMember(workspace_id=primary, agent_name="here", agent_type="claude"),
@@ -383,14 +392,14 @@ def test_routine_owner_membership_is_scoped_to_the_current_workspace(db, network
     ])
     db.commit()
     with open_routine_scope(db, primary):
-        access = PostgresRoutineAccess()
-        assert access.agent("here")
-        assert not access.agent("foreign")
-        assert not access.agent("unknown")
+        agents = PostgresAgents()
+        assert agents.agent("here") is not None
+        assert agents.agent("foreign") is None
+        assert agents.agent("unknown") is None
 
 
 def test_watch_room_access_distinguishes_public_private_and_missing_origins(db, networks):
-    """WatchAccess.room resolves the current Workspace and the signed reader's room access."""
+    """Rooms.room and Access.can_view_room, read for a watch, resolve the current Workspace and the reader's access."""
     here, other = networks
     db.add_all([
         Channel(workspace_id=here, name="open", title="Readable", visibility="public"),
@@ -399,12 +408,13 @@ def test_watch_room_access_distinguishes_public_private_and_missing_origins(db, 
         Channel(workspace_id=other, name="missing", title="Other Workspace", visibility="public"),
     ])
     db.commit()
-    with open_watch_scope(db) as scope:
-        scope.viewer = Principal("human", email="viewer@example.test", workspace_id=here, role="viewer")
-        access = PostgresWatchAccess()
-        assert access.room(here, "open") == RoomRead(True, True)
-        assert access.room(here, "private") == RoomRead(True, False)
-        assert access.room(here, "missing") == RoomRead(False)
+    viewer = Principal("human", email="viewer@example.test", workspace_id=here, role="viewer")
+    with open_watch_scope(db) as scope, PostgresWatches().reading(here):
+        scope.viewer = viewer
+        rooms, access = PostgresRooms(), PostgresAccess()
+        assert access.can_view_room(viewer, rooms.room("open"))
+        assert not access.can_view_room(viewer, rooms.room("private"))
+        assert rooms.room("missing") is None
 
 
 @pytest.mark.asyncio

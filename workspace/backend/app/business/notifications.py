@@ -5,8 +5,9 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Protocol
 
-from app.business.access import WorkspaceAccess, WorkspaceCredentials, WorkspaceRef
+from app.business.access import Principal, WorkspaceAccess, WorkspaceCredentials, WorkspaceRef
 from app.business.conversations import UnitOfWork
+from app.business.shared_facts import Access
 
 SIGNAL_KINDS = ("dm", "mention", "issue")
 VALID_PRIORITIES = ("high", "low", "normal")
@@ -157,10 +158,6 @@ class Notifications(Protocol):
     def dismiss(self, row: NotificationRow) -> None: ...
 
 
-class NotificationAccess(Protocol):
-    def hidden_rooms(self, workspace: str, viewer: NotificationViewer) -> frozenset[str]: ...
-
-
 class NotificationApprovalStatuses(Protocol):
     def statuses(self, workspace: str, ids: Sequence[str]) -> dict[str, str]: ...
 
@@ -208,7 +205,7 @@ class NotificationPort(Protocol):
 
     def read_notification(self, notification_id: str, caller: WorkspaceCredentials) -> NotificationRow: ...
 
-    def list_notifications(self, workspace: str, viewer: NotificationViewer, query: NotificationQuery) -> InboxPage: ...
+    def list_notifications(self, workspace: str, viewer: Principal, query: NotificationQuery) -> InboxPage: ...
 
     def badge(self, email: str) -> int: ...
 
@@ -222,7 +219,7 @@ class NotificationPort(Protocol):
 
 
 class NotificationOperations:
-    def __init__(self, work: UnitOfWork, notifications: Notifications, access: NotificationAccess,
+    def __init__(self, work: UnitOfWork, notifications: Notifications, access: Access,
                  approvals: NotificationApprovalStatuses, unread_cutoff: Callable[[], datetime], *,
                  workspace_access: WorkspaceAccess, staging: NotificationStaging):
         self.notifications = notifications
@@ -258,8 +255,8 @@ class NotificationOperations:
     def read_notification(self, notification_id: str, caller: WorkspaceCredentials) -> NotificationRow:
         return self._authorized_notification(notification_id, caller)
 
-    def list_notifications(self, workspace: str, viewer: NotificationViewer, query: NotificationQuery) -> InboxPage:
-        hidden = self.access.hidden_rooms(workspace, viewer) if viewer.is_human else frozenset()
+    def list_notifications(self, workspace: str, viewer: Principal, query: NotificationQuery) -> InboxPage:
+        hidden = self.access.hidden_rooms(viewer) if viewer.is_human else frozenset()
         signals = any(kind in SIGNAL_KINDS for kind in query.kinds)
         if signals and not (viewer.is_human and viewer.email):
             return InboxPage((), 0, {})

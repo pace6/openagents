@@ -5,16 +5,22 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.business.access import Principal
 from app.business.issues import (
-    CARD_GAP, TEAM_BOARD, BotIssueChange, BotIssueDraft, CardMove, IssueAttachmentReader, IssueAuthor, IssueChange,
+    CARD_GAP, TEAM_BOARD, BotIssueChange, BotIssueDraft, CardMove, IssueAuthor, IssueChange,
     IssueDraft, IssueFileFact, IssueKnowledgeFact, IssueOperations, IssueRejected, IssueViewer,
 )
 
 
 from tests.fakes.issues import (
     Board, Card, File, MemoryAttachments, MemoryBoards, MemoryBridges, MemoryIssues, MemoryRooms, MemorySignals,
-    MemoryWork, Room,
+    MemoryWork, Room, issue_agents,
 )
+from tests.unit.shared_facts import MemoryAccess as SharedMemoryAccess
+
+
+def issue_reader(kind, email=None, role=None):
+    return Principal(kind, email=email, role=role)
 
 
 @pytest.fixture
@@ -22,20 +28,22 @@ def ports():
     calls = []
     rooms = MemoryRooms(calls)
     effects = MemoryBridges(calls)
-    return (MemoryWork(), MemoryIssues(calls), MemoryBoards(calls), MemorySignals(), MemoryAttachments(),
-            rooms, effects, rooms, effects, effects)
+    issues = MemoryIssues(calls)
+    return (MemoryWork(), issues, MemoryBoards(calls), MemorySignals(), MemoryAttachments(),
+            rooms, effects, SharedMemoryAccess(), effects, effects, issue_agents(issues))
 
 
 @pytest.mark.parametrize("scenario", ["missing", "deleted", "unreadable"])
 def test_open_issue_checks_its_room_before_assignee_and_attachments(ports, scenario):
     work, _, _, _, _, rooms, *_ = ports
     if scenario != "missing":
-        rooms.by_name["origin"] = SimpleNamespace(id="origin-id", name="origin", readable=False,
+        rooms.by_name["origin"] = SimpleNamespace(id="origin-id", name="origin",
                                                   status="deleted" if scenario == "deleted" else "active")
     operations = IssueOperations(*ports)
     draft = IssueDraft("Issue", assignee="invalid", knowledge_ids=("missing",), room_name="origin")
+    # The reader is given no view of "origin", so an existing active room is unreadable to them.
     with pytest.raises(IssueRejected, match="Thread not found") as error:
-        operations.open_issue(IssueAuthor("human:author@test", "Author"), draft, IssueAttachmentReader("machine"))
+        operations.open_issue(IssueAuthor("human:author@test", "Author"), draft, Principal("human", email="author@test"))
     assert error.value.reason == "missing"
     assert (work.opened, work.committed, work.rolled_back) == (1, 0, 1)
 
@@ -44,7 +52,7 @@ def test_numbering_uses_the_highest_issue_across_boards(ports):
     work, issues, _, signals, *_ = ports
     operations = IssueOperations(*ports)
     author = IssueAuthor("human:author@test", "Author")
-    reader = IssueAttachmentReader("human", "author@test")
+    reader = issue_reader("human", "author@test")
     first = operations.open_issue(author, IssueDraft("First"), reader)
     assert first.number == 1
     issues.issues["latest"] = Card("latest", 7, "another-board")
@@ -68,7 +76,7 @@ def test_number_allocation_keeps_the_unit_of_work_open_through_insert(ports, mon
 
     monkeypatch.setattr(issues, "create", insert_before_commit)
     author = IssueAuthor("human:creator@issue.test", "Creator")
-    reader = IssueAttachmentReader("human", "creator@issue.test")
+    reader = issue_reader("human", "creator@issue.test")
 
     created = IssueOperations(*ports).open_issue(author, IssueDraft("First new"), reader)
 
@@ -143,7 +151,7 @@ def test_move_changes_lane_and_creates_a_gap_when_neighbors_are_adjacent(ports):
 @pytest.mark.parametrize("fact", ["missing", "inactive", "unreadable"])
 def test_issue_open_refuses_missing_inactive_or_unreadable_attachments(ports, kind, fact):
     work, issues, _, signals, attachments, *_ = ports
-    reader = IssueAttachmentReader("human", "author@test")
+    reader = issue_reader("human", "author@test")
     author = IssueAuthor("human:author@test", "Author")
     if fact != "missing":
         attachments.entries["selected"] = IssueKnowledgeFact("selected", fact != "inactive", False)
@@ -159,7 +167,7 @@ def test_issue_open_refuses_missing_inactive_or_unreadable_attachments(ports, ki
 
 def test_issue_attachment_refusals_check_knowledge_then_file_readability_then_sharing(ports):
     work, issues, _, _, attachments, *_ = ports
-    reader = IssueAttachmentReader("human", "author@test")
+    reader = issue_reader("human", "author@test")
     author = IssueAuthor("human:author@test", "Author")
     attachments.records["private"] = IssueFileFact(File("private", "private"), True, True)
     operations = IssueOperations(*ports)
@@ -186,7 +194,7 @@ def test_issue_insert_failure_rolls_back_the_staged_attachment_publication(ports
         raise RuntimeError("refused issue insert")
 
     monkeypatch.setattr(issues, "create", refuse_insert)
-    reader = IssueAttachmentReader("human", "mia@issue.test", "member")
+    reader = issue_reader("human", "mia@issue.test", "member")
     author = IssueAuthor("human:mia@issue.test", "Mia")
 
     with pytest.raises(RuntimeError, match="refused issue insert"):
@@ -198,7 +206,7 @@ def test_issue_insert_failure_rolls_back_the_staged_attachment_publication(ports
 @pytest.mark.parametrize("visible", ["public", "workspace", "team"])
 def test_issue_update_stages_private_file_sharing_and_leaves_visible_file_alone(ports, visible):
     work, issues, _, _, attachments, *_ = ports
-    reader = IssueAttachmentReader("human", "author@test")
+    reader = issue_reader("human", "author@test")
     author = IssueAuthor("human:author@test", "Author")
     issue = issues.issues["issue"] = Card("issue", 1, None)
     attachments.records = {
@@ -488,7 +496,7 @@ def test_issue_create_assigns_a_person_and_deduplicates_attachments_without_star
     attachments.entries["guide"] = IssueKnowledgeFact("guide", True, True)
     attachments.records["file"] = IssueFileFact(File("file", "private"), True, True)
     attachments.shareable.add("file")
-    reader = IssueAttachmentReader("human", "author@test")
+    reader = issue_reader("human", "author@test")
     issue = operations.open_issue(author, IssueDraft("Evidence", "Ask @ben@test first", assignee="human:ben@test",
                                                      knowledge_ids=("guide", "guide"), file_ids=("file",)), reader)
     assert (issue.assignee, issue.assignee_name, issue.participants) == (
@@ -513,7 +521,7 @@ def test_editing_files_does_not_recheck_unchanged_knowledge(ports):
     author = IssueAuthor("human:other@test", "Other")
     IssueOperations(*ports).update_issue(row.id, author, IssueViewer("other@test"),
                                         IssueChange(frozenset({"file_ids"}), file_ids=[]),
-                                        IssueAttachmentReader("human", "other@test"))
+                                        issue_reader("human", "other@test"))
     assert (row.knowledge_ids, row.file_ids, attachments.checked) == (["private"], [], [])
 
 

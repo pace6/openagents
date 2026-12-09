@@ -10,7 +10,7 @@ from app.business.access import WorkspaceCredentials
 from app.business.approval_policy import ApprovalRefused, PolicyRule
 from app.business.approvals import ApprovalPort, ApprovalQuery
 from app.business.notifications import (
-    InboxPage, NotificationDraft, NotificationPort, NotificationQuery, NotificationRefused, NotificationViewer,
+    InboxPage, NotificationDraft, NotificationPort, NotificationQuery, NotificationRefused,
 )
 from app.models import Workspace
 from tests.characterization_helpers import machine, sign_in  # noqa: F401
@@ -109,10 +109,11 @@ def test_notification_list_normalizes_query_and_serializes_approval_status(
     assert response.json() == {"code": 0, "message": "ok", "data": {
         "notifications": [_wire_notice("rejected")], "unread_count": 6,
     }}
-    port.list_notifications.assert_called_once_with(
-        inbox_workspace["id"], NotificationViewer(True, "reader@issue.test"),
-        NotificationQuery("active", False, 2, 4, ("mention", "approval")),
+    workspace_id, viewer, query = port.list_notifications.call_args.args
+    assert (workspace_id, viewer.is_human, viewer.email, query) == (
+        inbox_workspace["id"], True, "reader@issue.test", NotificationQuery("active", False, 2, 4, ("mention", "approval")),
     )
+    port.list_notifications.assert_called_once()
 
 
 def test_policy_route_passes_custom_rule_and_maps_validation_error(client, inbox_workspace, monkeypatch, sign_in):

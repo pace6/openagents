@@ -9,13 +9,15 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, NotRequired, Protocol, Sequence, TypedDict
 
+from app.business.access import Principal
 from app.business.approvals import IssueApprovalEntry, IssueApprovalStaging
 from app.business.conversations import Message, UnitOfWork
 from app.business.issues import (
-    IssueAttachmentReader, IssueAttachments, IssueAuthor, IssueRecord, IssueRejected,
-    IssueRoomAccess, IssueSignals, Issues, parse_bot_issue_number, select_issue_attachments, set_issue_status,
+    IssueAttachments, IssueAuthor, IssueRecord, IssueRejected,
+    IssueSignals, Issues, parse_bot_issue_number, select_issue_attachments, set_issue_status,
 )
-from app.business.room_names import PERSONAL_ONLY
+from app.business.room_names import PERSONAL_ONLY, normalize_visibility
+from app.business.shared_facts import Access, Agents, Messages, Rooms
 
 logger = logging.getLogger("app.routers.issues")
 WORK_FAILED = "Your comment was saved, but the agent request could not be delivered. Check the linked work before trying again."
@@ -42,19 +44,11 @@ class LinkedIssueRoom(Protocol):
     name: str
     status: str
     title: str | None
+    visibility: str | None
     service_id: str | None
     last_event_at: int | None
     created_at: datetime
     participants: Sequence[IssueRoomMember]
-
-
-class IssueSourceEvent(Protocol):
-    id: str
-    network_id: str
-    target: str
-    source: str
-    type: str
-    payload: dict
 
 
 @dataclass(frozen=True)
@@ -148,8 +142,6 @@ class IssueSharingStore(Protocol):
 
 
 class IssueDiscussionStore(IssueSharingStore, Protocol):
-    def room(self, name: str) -> LinkedIssueRoom | None: ...
-    def event(self, event_id: str) -> IssueSourceEvent | None: ...
     def copied(self, issue_key: str, event_id: str) -> dict | None: ...
     def append(self, issue: IssueRecord, author: IssueAuthor, text: str, file_ids: list[str],
                source_event_id: str | None) -> object: ...
@@ -168,12 +160,11 @@ class IssueRequestRight(Protocol):
     def can_request(self, agent: RequestAgent, email: str | None) -> RequestRight: ...
 
 
-class IssueDiscussionAccess(IssueRoomAccess, IssueRequestRight, Protocol):
+class IssueDiscussionAccess(IssueRequestRight, Protocol):
     def participant(self, kind: str, key: str) -> ParticipantFact | None: ...
-    def public_room(self, room: LinkedIssueRoom) -> bool: ...
     def owner_name(self, email: str | None) -> str | None: ...
-    def file_facts(self, ids: Sequence[str], reader: IssueAttachmentReader) -> list[tuple[FileView, bool]]: ...
-    def knowledge_facts(self, ids: Sequence[str], reader: IssueAttachmentReader) -> list[tuple[KnowledgeView, bool]]: ...
+    def file_facts(self, ids: Sequence[str], reader: Principal) -> list[tuple[FileView, bool]]: ...
+    def knowledge_facts(self, ids: Sequence[str], reader: Principal) -> list[tuple[KnowledgeView, bool]]: ...
 
 
 class IssueWorkRooms(Protocol):
@@ -189,15 +180,15 @@ class IssueDiscussionSignals(IssueSignals, Protocol):
 
 
 class IssueDiscussionPort(Protocol):
-    def comment(self, key: str, author: IssueAuthor | None, reader: IssueAttachmentReader, draft: CommentDraft) -> CommentReceipt: ...
-    def copy_linked_result(self, key: str, author: IssueAuthor | None, reader: IssueAttachmentReader,
+    def comment(self, key: str, author: IssueAuthor | None, reader: Principal, draft: CommentDraft) -> CommentReceipt: ...
+    def copy_linked_result(self, key: str, author: IssueAuthor | None, reader: Principal,
                            event_id: str, draft: CommentDraft) -> CommentReceipt: ...
     def bot_comment(self, number: int | str | None, agent: str, text: str) -> IssueRecord: ...
-    def link_room(self, key: str, reader: IssueAttachmentReader, room: str) -> None: ...
+    def link_room(self, key: str, reader: Principal, room: str) -> None: ...
     def add_participants(self, key: str, author: IssueAuthor, entries: list[ParticipantEntry]) -> list[RosterEntry]: ...
     def remove_agent(self, key: str, entry: ParticipantEntry) -> None: ...
     def set_agent_sharing(self, key: str, person: IssueAuthor | None, mode: SharingMode) -> None: ...
-    def read_discussion(self, key: str, reader: IssueAttachmentReader) -> IssueReadback: ...
+    def read_discussion(self, key: str, reader: Principal) -> IssueReadback: ...
     def stage_task_work_link(self, issue_id: str, room_name: str) -> None: ...
     def task_context(self, issue_id: str | None, knowledge_ids: Sequence[str]) -> str: ...
     def task_attachments(self, issue_id: str | None, file_ids: Sequence[str]) -> list[FileView]: ...
@@ -223,6 +214,11 @@ def effective_roster(creator: IssueAuthor, authors: Sequence[IssueAuthor], rooms
         else:
             people[entry["source"]] = entry
     return list(people.values())
+
+
+def public_room(room: LinkedIssueRoom) -> bool:
+    """A room with no visibility, or one not recognised, counts as public."""
+    return (normalize_visibility(room.visibility, "public") or "public") == "public"
 
 
 def mentioned_issue_agents(text: str, candidates: Sequence[str]) -> list[str]:
@@ -297,13 +293,18 @@ class IssueSharingReads:
 class IssueDiscussions(IssueSharingReads):
     def __init__(self, work: IssueDiscussionWork, issues: Issues, discussion: IssueDiscussionStore,
                  access: IssueDiscussionAccess, attachments: IssueAttachments, signals: IssueDiscussionSignals,
-                 approvals: IssueApprovalStaging, rooms: IssueWorkRooms):
+                 approvals: IssueApprovalStaging, rooms: IssueWorkRooms, shared_rooms: Rooms, agents: Agents,
+                 messages: Messages, room_access: Access):
         super().__init__(issues, discussion, access)
         self.work = work
         self.attachments = attachments
         self.signals = signals
         self.approvals = approvals
         self.rooms = rooms
+        self.shared_rooms = shared_rooms
+        self.agents = agents
+        self.messages = messages
+        self.room_access = room_access
 
     @contextmanager
     def _transaction(self):
@@ -324,12 +325,23 @@ class IssueDiscussions(IssueSharingReads):
             raise IssueRejected("missing", "Issue not found")
         return issue
 
+    def _can_view_room(self, reader, name):
+        # A room name that names no room counts as readable: there is nothing to protect.
+        if not name:
+            return True
+        room = self.shared_rooms.room(name)
+        return room is None or self.room_access.can_view_room(reader, room)
+
+    def _room(self, name):
+        room = self.shared_rooms.room(name)
+        return None if room is None or room.status == "deleted" else room
+
     def _visible_rooms(self, issue, reader):
-        return [room for room in self.issues.linked_rooms(issue) if self.access.can_view_room(reader, room.name)]
+        return [room for room in self.issues.linked_rooms(issue) if self._can_view_room(reader, room.name)]
 
     def _require_visible_room(self, reader, name):
-        room = self.discussion.room(name)
-        if room is None or not self.access.can_view_room(reader, name):
+        room = self._room(name)
+        if room is None or not self.room_access.can_view_room(reader, room):
             raise IssueRejected("missing", "Thread not found")
         return room
 
@@ -399,7 +411,7 @@ class IssueDiscussions(IssueSharingReads):
         for person in people:
             source = person["source"]
             if source.startswith("openagents:"):
-                member = self.issues.agent(source.removeprefix("openagents:"))
+                member = self.agents.agent(source.removeprefix("openagents:"))
                 owner = member.owner_email if member else None
                 person.update(owner_email=owner, owner_name=self.access.owner_name(owner),
                               request_access=self.request_access(issue, member, email))
@@ -442,7 +454,8 @@ class IssueDiscussions(IssueSharingReads):
                 raise IssueRejected("conflict", "Reopen the issue before asking an agent to work")
 
         if draft.reply_to_event_id:
-            event = self.discussion.event(draft.reply_to_event_id)
+            # A result in a room the reader cannot see is not in `visible`, so it is not found.
+            event = self.messages.get(draft.reply_to_event_id)
             if not human:
                 raise IssueRejected("invalid", "Only human comments can reply to agent work")
             if not self._is_agent_result(event, visible):
@@ -498,8 +511,8 @@ class IssueDiscussions(IssueSharingReads):
             issue = self._issue(key, lock=True)
             if author is None:
                 raise IssueRejected("invalid", "Source must identify a human or agent")
-            event = self.discussion.event(event_id)
-            if event and (event.target or "").startswith("channel/") and not self.access.can_view_room(reader, event.target[8:]):
+            event = self.messages.get(event_id)
+            if event and (event.target or "").startswith("channel/") and not self._can_view_room(reader, event.target[8:]):
                 event = None
             if not self._is_agent_result(event, self.issues.linked_rooms(issue)):
                 raise IssueRejected("missing", RESULT_NOT_FOUND)
@@ -547,7 +560,7 @@ class IssueDiscussions(IssueSharingReads):
     def _dispatch_after_comment(self, issue, author, reader, content, files, targets, reply_room, receipt):
         permitted, warning = [], None
         for name in targets:
-            member = self.issues.agent(name)
+            member = self.agents.agent(name)
             if reader.kind != "machine" and self.request_access(issue, member, author.source.removeprefix("human:")) == "no":
                 owner = member.owner_email if member else None
                 label = self.access.owner_name(owner) or owner or "the owner"
@@ -585,7 +598,7 @@ class IssueDiscussions(IssueSharingReads):
 
     def _link_work_room(self, issue, room):
         with self._transaction():
-            channel = self.discussion.room(room)
+            channel = self._room(room)
             if channel is None:
                 raise IssueRejected("missing", "Thread not found")
             self.issues.link_room(issue, str(channel.id))
@@ -610,7 +623,7 @@ class IssueDiscussions(IssueSharingReads):
 
     def _public_kickoff_discussion(self, issue):
         public = [room for room in self.issues.linked_rooms(issue)
-                  if not room.service_id and self.access.public_room(room)]
+                  if not room.service_id and public_room(room)]
         comments = self.discussion.discussion(issue, public, limit=20)
         return "\n\n".join(f"{comment['author_name'] or comment['author']} ({comment['author']}): "
                            f"{comment['content'][:4000]}{' [truncated]' if len(comment['content']) > 4000 else ''}"

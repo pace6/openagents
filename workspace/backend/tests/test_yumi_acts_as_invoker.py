@@ -259,13 +259,15 @@ class TestWatchesRespectAccess:
 
     def test_excerpts_reach_only_readers_who_may_see_them(self, client, db, workspace, team):
         from app.business.watches import may_relay
-        from app.infrastructure.postgres.watches import PostgresWatchAccess, open_watch_scope
+        from app.infrastructure.postgres.rooms import PostgresRooms
+        from app.infrastructure.postgres.shared_facts import PostgresAccess
+        from app.infrastructure.postgres.watches import PostgresWatchAccess, PostgresWatches, open_watch_scope
         secret = _private_thread(client, workspace, team["adam"], "adam-secret-2")
         adams_other = _private_thread(client, workspace, team["adam"], "adam-other")
         mias = _private_thread(client, workspace, team["mia"], "mia-other")
-        with open_watch_scope(db):
-            access = PostgresWatchAccess()
-            assert may_relay(access, workspace["id"], secret, adams_other)
-            assert not may_relay(access, workspace["id"], secret, mias)
-            assert not may_relay(access, workspace["id"], secret, workspace["channel"]["name"]
+        with open_watch_scope(db), PostgresWatches().reading(workspace["id"]):
+            facts = PostgresRooms(), PostgresAccess(), PostgresWatchAccess()
+            assert may_relay(*facts, workspace["id"], secret, adams_other)
+            assert not may_relay(*facts, workspace["id"], secret, mias)
+            assert not may_relay(*facts, workspace["id"], secret, workspace["channel"]["name"]
                                  if isinstance(workspace["channel"], dict) else workspace["channel"])

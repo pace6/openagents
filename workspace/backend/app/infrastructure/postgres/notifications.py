@@ -16,7 +16,7 @@ from app.infrastructure.postgres.conversations import PostgresUnitOfWork, _scope
 from app.models import NotificationRecord, Workspace
 from app.services.notify import schedule_push
 from app.services.unread_window import unread_cutoff_ms
-from app.infrastructure.postgres.access_resources import hidden_channel_names
+from app.infrastructure.postgres.shared_facts import PostgresAccess
 
 
 def notification_cutoff() -> datetime:
@@ -111,19 +111,13 @@ class PostgresNotifications:
             self.dismiss(notification)
 
 
-class PostgresNotificationAccess:
-    def hidden_rooms(self, workspace, viewer):
-        store = _scope_state.get().store
-        return frozenset(hidden_channel_names(store.db, workspace, store.authority.principal))
-
-
 class PostgresNotificationDelivery:
     def schedule(self, push, after_commit):
         schedule_push(_scope_state.get().store.db, push, after_commit)
 
 
 def notification_operations(work, notifications, approvals, workspace_access, staging) -> NotificationPort:
-    return NotificationOperations(work, notifications, PostgresNotificationAccess(), approvals, notification_cutoff,
+    return NotificationOperations(work, notifications, PostgresAccess(), approvals, notification_cutoff,
                                   workspace_access=workspace_access, staging=staging)
 
 

@@ -3,7 +3,7 @@
 from sqlalchemy.orm import Session
 
 from app.business.file_writes import NewFile
-from app.business.issues import IssueAttachmentReader
+from app.business.access import Principal
 from app.business.rooms import RoomDraft
 from app.infrastructure.postgres.conversations import open_read_scope
 from app.infrastructure.postgres.files import PostgresFileAccess, PostgresFileRecords
@@ -50,8 +50,8 @@ def test_issue_file_share_facts_distinguish_owner_and_another_reader(db, network
                       storage_key="private", visibility="private", uploaded_by=f"human:{OWNER}")
     db.add(file)
     db.commit()
-    owner = IssueAttachmentReader("human", OWNER, "member")
-    other = IssueAttachmentReader("human", "reader@example.test", "member")
+    owner = Principal("human", email=OWNER, role="member")
+    other = Principal("human", email="reader@example.test", role="member")
 
     with open_read_scope(db, workspace):
         adapter = PostgresIssueAttachments(PostgresFileRecords(), PostgresFileAccess())

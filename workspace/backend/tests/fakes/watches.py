@@ -5,16 +5,30 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from app.business.watches import AgentUse, OriginReaders, RoomRead, SavedWake, WatchRecord, WatchSubject
+from app.business.access import Principal
+from app.business.watches import OriginReaders, SavedWake, WatchRecord, WatchSubject
+from tests.unit.shared_facts import MemoryAccess, MemoryAgents, MemoryRooms, room_value, agent_value
 
 
-class MemoryRelaySource:
-    def __init__(self, ports, name):
-        self.ports = ports
-        self.name = name
+PERSON = Principal("human", email="person@example.test")
+ANYONE = Principal("human")
 
-    def readable_by(self, email):
-        return self.ports.room_read(self.name, reader=email, anonymous=email is None).readable
+
+def reader(email):
+    """The person a relay check reads a room as."""
+    return Principal("human", email=email)
+
+
+class LoggedRooms(MemoryRooms):
+    """The shared Rooms that records each room name read."""
+
+    def __init__(self, reads):
+        super().__init__()
+        self.reads = reads
+
+    def room(self, name, *, lock=False):
+        self.reads.append(name)
+        return super().room(name, lock=lock)
 
 
 class MemoryWatchPorts:
@@ -23,15 +37,14 @@ class MemoryWatchPorts:
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.rows = {}
         self.persisted = {}
-        self.rooms = {
-            "origin": RoomRead(True, True),
-            "work": RoomRead(True, True),
-            "other": RoomRead(True, True),
-        }
-        self.views = {}
         self.source_reads = []
+        self.room_facts = LoggedRooms(self.source_reads)
+        self.agent_facts = MemoryAgents([agent_value("agent-alpha")])
+        self.room_access = MemoryAccess()
+        self.room_access.usable_agents.add((PERSON, "agent-alpha"))
+        for name in ("origin", "work", "other"):
+            self.readable_room(name, PERSON, ANYONE)
         self.audience = {}
-        self.agents = {"agent-alpha": AgentUse(True, True)}
         self.guest = False
         self.workspace_status = "available"
         self.guard = True
@@ -113,18 +126,25 @@ class MemoryWatchPorts:
         self.pending.clear()
         self.steps.append("rollback")
 
-    def room_read(self, name, *, reader=None, anonymous=False):
-        return self.views.get((name, reader, anonymous), self.rooms.get(name, RoomRead(False)))
+    def readable_room(self, name, *viewers):
+        """A room that exists and that each of `viewers` may read."""
+        self.room_facts.rooms.setdefault(name, room_value(name))
+        self.room_access.viewable_rooms.update((viewer, name) for viewer in viewers)
 
-    def room(self, workspace, name, *, anonymous=False):
-        return self.room_read(name, anonymous=anonymous) if workspace == self.workspace else RoomRead(False)
+    def unreadable_room(self, name):
+        """A room that exists and that nobody may read."""
+        self.room_facts.rooms.setdefault(name, room_value(name))
+        self.room_access.viewable_rooms = {entry for entry in self.room_access.viewable_rooms if entry[1] != name}
 
-    def relay_source(self, workspace, name):
-        self.source_reads.append(name)
-        return MemoryRelaySource(self, name) if self.room(workspace, name).exists else None
+    @property
+    def shared(self):
+        """The shared Rooms, Agents and Access, in WatchOperations' order."""
+        return self.room_facts, self.agent_facts, self.room_access
 
-    def agent(self, workspace, name):
-        return self.agents.get(name, AgentUse(False)) if workspace == self.workspace else AgentUse(False)
+    @contextmanager
+    def reading(self, workspace):
+        assert workspace == self.workspace
+        yield
 
     def readers(self, workspace, name):
         if workspace == self.workspace and name in self.audience:
@@ -139,8 +159,11 @@ class MemoryWatchPorts:
         return self.guard
 
     def exists(self, workspace, subject):
-        return (self.room(workspace, subject.name).exists if subject.kind == "thread"
-                else self.agent(workspace, subject.name).exists)
+        if workspace != self.workspace:
+            return False
+        if subject.kind == "thread":
+            return subject.name in self.room_facts.rooms
+        return self.agent_facts.agent(subject.name) is not None
 
     def workspace_state(self, workspace):
         return self.workspace_status if workspace == self.workspace else "missing"

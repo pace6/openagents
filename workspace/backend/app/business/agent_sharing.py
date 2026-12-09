@@ -7,23 +7,18 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import ClassVar, Literal, Protocol
 
+from app.business.access import Principal
 from app.business.approvals import ApprovalWorkspace
 from app.business.conversations import UnitOfWork
 from app.business.notifications import NotificationDraft, NotificationStaging
 from app.business.room_names import PERSONAL_ONLY
+from app.business.shared_facts import Access, Agents, Room, Rooms
 from app.business.sharing import (
-    RequestAgent, RequestRoom, SharingDecisionRefused, SharingMode, SharingSetting, agent_owned_by,
+    RequestAgent, SharingDecisionRefused, SharingMode, SharingSetting, agent_owned_by,
 )
 
 
 logger = logging.getLogger("app.routers.sharing")
-
-
-@dataclass(frozen=True)
-class SharingActor:
-    kind: str
-    email: str | None
-    owner_email: str | None
 
 
 def normal_email(email: str | None) -> str | None:
@@ -181,21 +176,13 @@ class ManagedAgent(RequestAgent, Protocol):
 class SharingMemberships(Protocol):
     def can_manage_grant(self, workspace: str, resource: GrantResource) -> bool: ...
 
-    def agent(self, workspace: str, name: str, *, active: bool = True) -> ManagedAgent | None: ...
-
-    def personal(self, workspace: str, agent: str) -> bool: ...
-
     def member(self, workspace: ApprovalWorkspace, email: str) -> bool: ...
 
     def labels(self, emails: Sequence[str]) -> dict[str, str | None]: ...
 
-    def room(self, workspace: str, name: str) -> RequestRoom | None: ...
+    def people(self, room: Room) -> Collection[str]: ...
 
-    def visible(self, workspace: str, room: RequestRoom) -> bool: ...
-
-    def people(self, room: RequestRoom) -> Collection[str]: ...
-
-    def set_room_sharing(self, room: RequestRoom, owner: str, mode: SharingMode) -> SharingSetting: ...
+    def set_room_sharing(self, room: Room, owner: str, mode: SharingMode) -> SharingSetting: ...
 
     def request_reviewer(self, workspace: str, email: str) -> bool: ...
 
@@ -217,7 +204,7 @@ class SharingGrants(Protocol):
 
     def revoke_agent(self, workspace: str, agent: str, email: str | None, by: str | None) -> None: ...
 
-    def revoke_room_agent(self, workspace: str, room: RequestRoom, agent: str, email: str | None,
+    def revoke_room_agent(self, workspace: str, room: Room, agent: str, email: str | None,
                           by: str | None) -> None: ...
 
     def create_resource_grant(self, workspace: str, draft: ResourceGrantDraft) -> tuple[GrantRecord, bool]: ...
@@ -235,19 +222,19 @@ class SharingInvites(Protocol):
 
 
 class AgentSharingPort(Protocol):
-    def list_agent_grants(self, workspace: str, actor: SharingActor, agent: str) -> list[DirectGrantView]: ...
+    def list_agent_grants(self, workspace: str, actor: Principal, agent: str) -> list[DirectGrantView]: ...
 
-    def grant_agent(self, workspace: ApprovalWorkspace, actor: SharingActor, agent: str, email: str,
+    def grant_agent(self, workspace: ApprovalWorkspace, actor: Principal, agent: str, email: str,
                     note: str | None) -> GrantedAgent | AgentInvitation: ...
 
-    def revoke_agent(self, workspace: str, actor: SharingActor, agent: str, email: str) -> str | None: ...
+    def revoke_agent(self, workspace: str, actor: Principal, agent: str, email: str) -> str | None: ...
 
-    def set_room_sharing(self, workspace: str, actor: SharingActor, room: str, mode: SharingMode | None,
+    def set_room_sharing(self, workspace: str, actor: Principal, room: str, mode: SharingMode | None,
                          enabled: bool | None) -> RoomSharingView: ...
 
-    def revoke_room_agent(self, workspace: str, actor: SharingActor, room: str, agent: str, email: str) -> None: ...
+    def revoke_room_agent(self, workspace: str, actor: Principal, room: str, agent: str, email: str) -> None: ...
 
-    def invite_room_participant(self, workspace: ApprovalWorkspace, actor: SharingActor, room: str,
+    def invite_room_participant(self, workspace: ApprovalWorkspace, actor: Principal, room: str,
                                 email: str, note: str | None) -> AgentInvitation: ...
 
     def resource_grants(self, workspace: str, resource: GrantResource) -> list[GrantRecord]: ...
@@ -255,7 +242,7 @@ class AgentSharingPort(Protocol):
     def preview_grant(self, workspace: ApprovalWorkspace, resource: GrantResource,
                       grantee_kind: str | None, grantee_id: str | None) -> dict: ...
 
-    def grant_resource(self, workspace: ApprovalWorkspace, actor: SharingActor, resource: GrantResource,
+    def grant_resource(self, workspace: ApprovalWorkspace, actor: Principal, resource: GrantResource,
                        query: ResourceGrantInput, by: str) -> tuple[GrantRecord, bool]: ...
 
     def revoke_resource_grant(self, workspace: str, resource: GrantResource | None, grant: GrantRecord,
@@ -267,18 +254,26 @@ class AgentSharingPort(Protocol):
 
 class AgentSharing:
     def __init__(self, work: UnitOfWork, access: SharingMemberships, grants: SharingGrants,
-                 invites: SharingInvites, notifications: NotificationStaging):
+                 invites: SharingInvites, notifications: NotificationStaging, rooms: Rooms, agents: Agents,
+                 room_access: Access):
         self.work = work
         self.access = access
         self.grants = grants
         self.invites = invites
         self.notifications = notifications
+        self.rooms = rooms
+        self.agents = agents
+        self.room_access = room_access
 
     def _agent(self, workspace, agent):
-        member = self.access.agent(workspace, agent)
-        if member is None:
+        member = self.agents.agent(agent)
+        if member is None or member.status == "removed":
             raise SharingRefused(404, "Agent not found")
         return member
+
+    def _room(self, name):
+        room = self.rooms.room(name)
+        return None if room is None or room.status == "deleted" else room
 
     def _owns(self, actor, member):
         return agent_owned_by(actor.kind, actor.email, actor.owner_email, member.owner_email)
@@ -309,7 +304,7 @@ class AgentSharing:
     def _grant(self, workspace, actor, agent, email, note):
         wid = str(workspace.id)
         member = self._agent(wid, agent)
-        if self.access.personal(wid, agent):
+        if member.builtin_assistant:
             raise SharingRefused(403, PERSONAL_ONLY, detail=True)
         if not self._owns(actor, member):
             raise SharingRefused(403, "Only the agent's owner or an admin can share it")
@@ -349,7 +344,7 @@ class AgentSharing:
     def set_room_sharing(self, workspace, actor, room, mode, enabled):
         self.work.open()
         try:
-            row = self.access.room(workspace, room)
+            row = self._room(room)
             if row is None:
                 raise SharingRefused(404, "Thread not found")
             email = actor.email
@@ -370,9 +365,10 @@ class AgentSharing:
     def revoke_room_agent(self, workspace, actor, room, agent, email):
         self.work.open()
         try:
-            row = self.access.room(workspace, room)
-            member = self.access.agent(workspace, agent, active=False)
-            if not row or not member or not self.access.visible(workspace, row):
+            row = self._room(room)
+            # A removed agent's room access can still be revoked.
+            member = self.agents.agent(agent)
+            if not row or not member or not self.room_access.can_view_room(actor, row):
                 raise SharingRefused(404, "Thread or agent not found")
             if actor.kind == "machine" or normal_email(member.owner_email) != actor.email:
                 raise SharingRefused(403, "Only the agent owner can revoke this access")

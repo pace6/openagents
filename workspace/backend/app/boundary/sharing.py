@@ -3,9 +3,10 @@
 from contextlib import contextmanager
 
 from app.business.agent_consent import ConsentPort
-from app.business.agent_sharing import AgentSharingPort, SharingActor
+from app.business.agent_sharing import AgentSharingPort
 from app.business.services import ServiceAgreementsPort
-from app.business.sharing import RequestAgent, RequestRoom, RoomRequests, SharingMode, SharingProjections, StarterAccessPort
+from app.business.shared_facts import Agent, Room
+from app.business.sharing import RoomRequests, SharingMode, SharingProjections, StarterAccessPort
 
 
 def bind_sharing_reads(open_scope, open_projections):
@@ -13,7 +14,7 @@ def bind_sharing_reads(open_scope, open_projections):
     _open_scope, _open_projections = open_scope, open_projections
 
 
-def room_request_access(db, workspace, room: RequestRoom | None, agent: RequestAgent | None,
+def room_request_access(db, workspace, room: Room | None, agent: Agent | None,
                         email: str | None) -> SharingMode:
     with _open_scope(db, workspace) as reads:
         reads: RoomRequests
@@ -61,7 +62,7 @@ def bind_agent_sharing(operations: AgentSharingPort, open_scope):
 @contextmanager
 def agent_sharing_operations(db, workspace, viewer):
     with _agent_sharing_scope(db, workspace, viewer=viewer):
-        yield _agent_sharing, SharingActor(viewer.kind, viewer.email, viewer.owner_email)
+        yield _agent_sharing, viewer
 
 
 def bind_service_agreements(operations: ServiceAgreementsPort, open_scope):

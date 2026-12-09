@@ -32,6 +32,7 @@ from app.business.files import (
     FileAccess, FileContent, FileReader, FileRejected, HeldReader, StoredFile, reader_of,
 )
 from app.business.owned_changes import FileChange, FileChangeKind
+from app.business.shared_facts import Access, Rooms
 
 PROJECT_TYPE = "application/vnd.openagents.web-project+zip"
 PROJECT_SUFFIX = ".webproject.zip"
@@ -270,21 +271,7 @@ class LivePreviewView:
 # Driven ports
 # ---------------------------------------------------------------------------
 
-@dataclass(frozen=True)
-class PublicationRoom:
-    """The facts of the room record a name names: whether it is deleted, and, for a room that is
-    not deleted only, whether the legacy Access rule lets the reader see it (None for a deleted
-    room: Access is not asked)."""
-
-    deleted: bool
-    visible: bool | None
-
-
 class PublicationRooms(Protocol):
-    def room(self, reader: HeldReader, name: str) -> PublicationRoom | None:
-        """The facts of the room record named `name` in the scope's Workspace; None when no room
-        record has that name. A deleted room has no visibility fact."""
-
     def chat_has_message(self, first: str, second: str) -> bool:
         """Whether the one-to-one chat between the addresses `first` and `second` holds a posted
         message."""
@@ -363,14 +350,17 @@ class FilePublicationsPort(Protocol):
 
 class FilePublications:
     def __init__(self, work: UnitOfWork, files: PublicationRecords, content: PublicationContent,
-                 access: FileAccess, rooms: PublicationRooms, tickets: PreviewTickets, split: UrlSplitter):
+                 access: FileAccess, chats: PublicationRooms, tickets: PreviewTickets, split: UrlSplitter,
+                 rooms: Rooms, room_access: Access):
         self.work = work
         self.files = files
         self.content = content
         self.access = access
-        self.rooms = rooms
+        self.chats = chats
         self.tickets = tickets
         self.split = split
+        self.rooms = rooms
+        self.room_access = room_access
 
     # -- reads --------------------------------------------------------------------
 
@@ -500,11 +490,12 @@ class FilePublications:
             counterpart = next(address for address in addresses if address != actor)
             if not counterpart.startswith(("human:", "openagents:")) or not counterpart.split(":", 1)[1]:
                 raise refused
-            if not self.rooms.chat_has_message(actor, counterpart):
+            if not self.chats.chat_has_message(actor, counterpart):
                 raise refused
             return "dm:" + ",".join(sorted(addresses))
-        room = self.rooms.room(held, name)
-        if room is not None and (room.deleted or not room.visible):
+        room = self.rooms.room(name)
+        # A deleted room is refused before Access is asked, as before.
+        if room is not None and (room.status == "deleted" or not self.room_access.can_view_room(held, room)):
             raise refused
         return name
 

@@ -11,6 +11,20 @@ from app.services.guest_identity import is_guest_agent
 from app.services.personal_assistant import is_yumi
 
 
+def agent_value(db, workspace, row) -> Agent:
+    return Agent(
+        agent_name=row.agent_name,
+        display_name=row.display_name,
+        agent_type=row.agent_type,
+        status=row.status,
+        owner_email=row.owner_email,
+        purpose=row.purpose,
+        guest=is_guest_agent(row),
+        builtin_assistant=is_yumi(db, workspace, row.agent_name),
+        capabilities=tuple(row.capabilities or ()),
+    )
+
+
 class PostgresAgents:
     def agent(self, name: str, *, lock: bool = False) -> Agent | None:
         store = _scope_state.get().store
@@ -20,18 +34,7 @@ class PostgresAgents:
         if lock:
             query = query.with_for_update()
         row = store.db.execute(query).scalar_one_or_none()
-        if row is None:
-            return None
-        return Agent(
-            agent_name=row.agent_name,
-            display_name=row.display_name,
-            agent_type=row.agent_type,
-            status=row.status,
-            owner_email=row.owner_email,
-            purpose=row.purpose,
-            guest=is_guest_agent(row),
-            builtin_assistant=is_yumi(store.db, store.workspace_id, name),
-        )
+        return agent_value(store.db, store.workspace_id, row) if row is not None else None
 
     def builtin_assistant(self) -> bool:
         store = _scope_state.get().store

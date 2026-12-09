@@ -29,22 +29,15 @@ from app.infrastructure.postgres.access_resources import (
     Principal,
     explain,
     resource_for_agent,
-    resource_for_channel,
 )
 from app.services.event_store import (
-    Channels, ChatKind, EventMatch, LatestMessage, ReceiptId, StartsWith,
+    Channels, ChatKind, EventMatch, LatestMessage, StartsWith,
 )
 from app.services.personal_assistant import is_yumi
-from app.infrastructure.postgres.access_resources import can_view_channel_name
 
 
 def _store():
     return _scope_state.get().store
-
-
-def _principal(reader, workspace):
-    return Principal(reader.kind, email=reader.email, role=reader.role, agent_name=reader.agent_name,
-                     owner_email=reader.owner_email, workspace_id=workspace)
 
 
 def _file(row):
@@ -72,19 +65,10 @@ class PostgresIssueDiscussionWork(PostgresUnitOfWork):
 
 
 class PostgresIssueDiscussionStore:
-    def room(self, name):
-        store = _store()
-        return store.db.scalar(select(Channel).where(
-            Channel.workspace_id == store.workspace_id, Channel.name == name, Channel.status != "deleted",
-        ))
-
     def authors(self, issue):
         return [IssueAuthor(row.author, row.author_name or "") for row in _store().db.scalars(
             select(IssueComment).where(IssueComment.issue_id == issue.id)
         )]
-
-    def event(self, event_id):
-        return _store().get_events(ReceiptId(event_id)).get(event_id)
 
     def copied(self, issue_key, event_id):
         row = _store().db.execute(select(IssueComment).where(
@@ -214,13 +198,6 @@ class PostgresIssueDiscussionAccess(PostgresIssueRequestAccess):
             return ParticipantFact(None, personal_assistant=True)
         member = store.db.get(WorkspaceMember, (store.workspace_id, key))
         return ParticipantFact(member.display_name, agent_status=member.status) if member else None
-
-    def can_view_room(self, reader, name):
-        store = _store()
-        return can_view_channel_name(store.db, store.workspace_id, _principal(reader, store.workspace_id), name)
-
-    def public_room(self, room):
-        return resource_for_channel(room).visibility == "public"
 
     def owner_name(self, email):
         if email:

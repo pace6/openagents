@@ -20,7 +20,7 @@ def room_value(name: str, **fields) -> Room:
 
 def agent_value(name: str, **fields) -> Agent:
     values = dict(agent_name=name, display_name=None, agent_type=None, status="online",
-                  owner_email=None, purpose=None, guest=False, builtin_assistant=False)
+                  owner_email=None, purpose=None, guest=False, builtin_assistant=False, capabilities=())
     return Agent(**(values | fields))
 
 
@@ -55,6 +55,17 @@ class MemoryMessages:
         return message
 
 
+_PRINCIPAL_FIELDS = ("kind", "email", "role", "agent_name", "owner_email")
+
+
+def same_viewer(left, right) -> bool:
+    """Viewers match by the fields the access rule reads, as the PostgreSQL adapter decides, not by identity."""
+    if left == right:
+        return True
+    return (isinstance(left, Principal) and isinstance(right, Principal)
+            and all(getattr(left, name) == getattr(right, name) for name in _PRINCIPAL_FIELDS))
+
+
 class MemoryAccess:
     def __init__(self):
         self.viewable_rooms: set[tuple[Principal, str]] = set()
@@ -62,13 +73,19 @@ class MemoryAccess:
         self.usable_agents: set[tuple[Principal, str]] = set()
         self.room_shared_agents: set[tuple[Principal, str]] = set()
 
+    @staticmethod
+    def _holds(entries, viewer, name) -> bool:
+        return any(same_viewer(held, viewer) and held_name == name for held, held_name in entries)
+
     def can_view_room(self, viewer: Principal, room: Room) -> bool:
-        return viewer.machine or (viewer, room.name) in self.viewable_rooms
+        return viewer.machine or self._holds(self.viewable_rooms, viewer, room.name)
 
     def hidden_rooms(self, viewer: Principal) -> frozenset[str]:
-        return frozenset() if viewer.machine else self.hidden.get(viewer, frozenset())
+        if viewer.machine:
+            return frozenset()
+        return next((names for held, names in self.hidden.items() if same_viewer(held, viewer)), frozenset())
 
     def can_use_agent(self, viewer: Principal, agent: Agent, *, room_sharing: bool = True) -> bool:
-        key = (viewer, agent.agent_name)
-        return (acts_as_agent(viewer.kind, viewer.agent_name, agent.agent_name) or key in self.usable_agents
-                or (room_sharing and key in self.room_shared_agents))
+        name = agent.agent_name
+        return (acts_as_agent(viewer.kind, viewer.agent_name, name) or self._holds(self.usable_agents, viewer, name)
+                or (room_sharing and self._holds(self.room_shared_agents, viewer, name)))

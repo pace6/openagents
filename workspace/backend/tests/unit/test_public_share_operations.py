@@ -10,6 +10,7 @@ from app.business.public_shares import (
     LIVE_PREVIEW_TYPE, FileArtifact, PublicLink, PublicLinkIdentity, PublicShareOperations, PublicShareRefused, ReadPublicAsset,
     ReadPublicContent, ReadPublicMetadata, SnapshotKeys,
 )
+from tests.unit.shared_facts import MemoryRooms
 
 
 class MemoryShares:
@@ -158,7 +159,7 @@ class MemoryShares:
         self.approval = replace(request, **change)
 
     def operations(self):
-        return PublicShareOperations(self, self, self, self, self, self, self, self, self, self)
+        return PublicShareOperations(self, self, self, self, self, self, self, self, self, self, MemoryRooms())
 
 
 @pytest.mark.parametrize("approved", [False, True], ids=["direct", "approval"])

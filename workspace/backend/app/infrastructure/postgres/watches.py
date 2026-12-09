@@ -13,16 +13,15 @@ from sqlalchemy.orm import Session, SessionTransaction
 from app.infrastructure.postgres.access import PostgresSharedEventAccess
 from app.business.room_messages import RoomAddress, RoomMessageStaging, RoomPostMessage
 from app.business.watches import (
-    AgentUse, OriginReaders, RoomRead, SavedWake, SubjectTask, Wake, WakeRefused,
+    OriginReaders, SavedWake, SubjectTask, Wake, WakeRefused,
     WatchEnrollment, WatchRecord, WatchSubject, WATCH_SOURCE,
 )
 from app.models import AgentWatch, Channel, KanbanTask, Workspace, WorkspaceMember
 from app.infrastructure.postgres.access_resources import (
     Principal,
-    can_use_agent,
-    can_view_channel,
     channel_participant_emails,
 )
+from app.infrastructure.postgres.conversations import open_read_scope
 from app.services.guest_identity import is_guest_agent
 from app.services.personal_assistant import ACTING_FOR, is_personal_channel
 from openagents.core.onm_events import Event
@@ -183,6 +182,13 @@ class PostgresWatches:
             raise
 
     @contextmanager
+    def reading(self, workspace):
+        # The shared Rooms, Agents and Access read the watch's Workspace on the watch's session.
+        scope = _scope.get()
+        with open_read_scope(scope.db, workspace, viewer=scope.viewer):
+            yield
+
+    @contextmanager
     def expiry(self):
         scope = _scope.get()
         if not scope.protect_timer_writes:
@@ -235,36 +241,7 @@ def _room(db, workspace, name):
     )).scalar_one_or_none()
 
 
-@dataclass(frozen=True)
-class PostgresRelaySource:
-    db: Session
-    workspace: str
-    room: Channel
-
-    def readable_by(self, email):
-        viewer = Principal("human", email=email, workspace_id=self.workspace)
-        return can_view_channel(self.db, self.workspace, viewer, self.room)
-
-
 class PostgresWatchAccess:
-    def room(self, workspace, name, *, anonymous=False):
-        scope = _scope.get()
-        room = _room(scope.db, workspace, name)
-        if room is None:
-            return RoomRead(False)
-        viewer = Principal("human", workspace_id=workspace) if anonymous else scope.viewer
-        return RoomRead(True, can_view_channel(scope.db, workspace, viewer, room))
-
-    def relay_source(self, workspace, name):
-        db = _scope.get().db
-        room = _room(db, workspace, name)
-        return PostgresRelaySource(db, workspace, room) if room is not None else None
-
-    def agent(self, workspace, name):
-        scope = _scope.get()
-        member = scope.db.get(WorkspaceMember, (workspace, name))
-        return AgentUse(member is not None, member is not None and can_use_agent(scope.db, workspace, scope.viewer, member))
-
     def readers(self, workspace, name):
         db = _scope.get().db
         room = _room(db, workspace, name)

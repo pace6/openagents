@@ -11,8 +11,9 @@ from sqlalchemy import delete, select
 
 from app.boundary import issues as boundary
 from app.business.issue_discussion import RESULT_NOT_FOUND, CommentReceipt, FileView, ParticipantFact
+from app.business.access import Principal
 from app.business.issues import (
-    IssueAttachmentReader, IssueAuthor, IssueFileFact, IssueKnowledgeFact, IssueLaneQuery, IssueListQuery,
+    IssueAuthor, IssueFileFact, IssueKnowledgeFact, IssueLaneQuery, IssueListQuery,
     IssueOperations, IssueRejected, TEAM_BOARD,
 )
 from app.models import CloudAgentConfig, Node, User, Workspace, WorkspaceMember, WorkspaceMembership
@@ -20,7 +21,7 @@ from app.services import bot_issues
 from tests.characterization_helpers import join_share_guest, machine, published_share, saved, share_token, sign_in  # noqa: F401
 from tests.fakes.issues import (
     Board, Card, File, MemoryAttachments, MemoryBoards, MemoryBridges, MemoryIssues, MemoryRooms, MemorySignals,
-    MemoryWork, issue_service, room,
+    MemoryWork, issue_agents, issue_service, room,
 )
 
 
@@ -45,9 +46,15 @@ def issue_http(client, db, sign_in):
     issues.room_catalog.update({name: room(name) for name in ("general", "shipping-room", "owner-only")})
     issues.room_catalog["shipping-room"].id = "shipping-room-id"
     attachments = MemoryAttachments()
-    operations = IssueOperations(work, issues, boards, MemorySignals(work), attachments,
-                                 rooms, bridges, rooms, bridges, bridges)
     discussion, _, _ = issue_service(issues=issues)
+    # The signed member and viewer can read every seeded room.
+    discussion.room_access.viewable_rooms.update(
+        (Principal("human", email=f"{name}@issue.test", role=role), room_name)
+        for name, role in (("author", "member"), ("reader", "viewer"))
+        for room_name in ("general", "shipping-room", "owner-only")
+    )
+    operations = IssueOperations(work, issues, boards, MemorySignals(work), attachments,
+                                 rooms, bridges, discussion.room_access, bridges, bridges, issue_agents(issues))
     discussion.attachments = MemoryAttachments()
     discussion.access.participants[("human", "new@example.net")] = ParticipantFact("New")
     discussion.access.participants[("agent", "agent-alpha")] = ParticipantFact("Alpha")
@@ -273,7 +280,7 @@ def test_issue_creation_validation_and_unknown_board_wire(issue_http):
 
 def test_signed_issue_attachments_use_the_callers_reader_and_empty_patch_removes_files(issue_http, sign_in):
     ann = sign_in({"id": issue_http.network}, "ann")
-    reader = IssueAttachmentReader("human", "ann@issue.test", "member")
+    reader = ("human", "ann@issue.test", "member")
     private = IssueFileFact(File("private", "private"), True, False)
     knowledge = IssueKnowledgeFact("restricted", True, False)
     for attachments in (issue_http.attachments, issue_http.discussion.attachments):
@@ -289,7 +296,7 @@ def test_signed_issue_attachments_use_the_callers_reader_and_empty_patch_removes
         denied = issue_http.request("POST", path, headers=ann | issue_http.machine, body=fields)
         assert (denied.status_code, denied.json()) == (404, {"detail": detail})
     for attachments in (issue_http.attachments, issue_http.discussion.attachments):
-        assert attachments.checked and {fact for _, fact in attachments.checked} == {reader}
+        assert attachments.checked and {(fact.kind, fact.email, fact.role) for _, fact in attachments.checked} == {reader}
         assert attachments.promoted == []
     assert issue_http.work.committed == 0
     assert list(issue_http.issues.issues) == ["card"] and issue_http.issues.comments["card"] == []
@@ -533,6 +540,8 @@ def test_issue_discussion_comment_link_and_roster_wire(issue_http, sign_in):
     assert request("POST", "/card/links", body={"channel_name": foreign.name}).status_code == 404
     assert saved(request("POST", "/card/links", body={"channel_name": "shipping-room"})) == {"linked": True}
     ben = sign_in({"id": issue_http.network}, "ben")
+    issue_http.discussion.room_access.viewable_rooms.add(
+        (Principal("human", email="ben@issue.test", role="member"), "shipping-room"))
     participants = [{"kind": "human", "id": "new@example.net"}, {"kind": "agent", "id": "agent-alpha"}]
     for _ in range(2):
         assert request("POST", "/card/participants", headers=ben, body={"participants": participants}).status_code == 200

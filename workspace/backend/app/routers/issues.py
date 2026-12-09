@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from app.access import resolve_current_user, verify_workspace_access
 from app.database import get_db
 from app.boundary.issues import (
-    http_issue_discussions, http_issues, issue_access as _access, issue_attachment_reader,
+    http_issue_discussions, http_issues, issue_access as _access,
     issue_author as _issue_author, issue_viewer, require_issue_author as _actor, resolve_issue_viewer as _viewer,
 )
 from app.business.issue_discussion import CommentDraft, ParticipantEntry
@@ -232,8 +232,7 @@ def create_issue(
 ):
     workspace = _access(network, db, x_workspace_token, authorization, write=True)
     actor, actor_name = _actor(db, authorization, body.source, body.source_name)
-    viewer = _viewer(db, workspace, x_workspace_token, authorization)
-    reader = issue_attachment_reader(viewer)
+    reader = _viewer(db, workspace, x_workspace_token, authorization)
     draft = IssueDraft(body.title, body.description, body.board_id, body.assignee,
                        tuple(body.knowledge_ids), tuple(body.file_ids), body.channel_name)
     with http_issues(db, workspace.id) as operations:
@@ -334,7 +333,7 @@ def get_issue(
     workspace = _access(network, db, x_workspace_token, authorization)
     viewer = _viewer(db, workspace, x_workspace_token, authorization)
     with http_issue_discussions(db, workspace.id) as operations:
-        result = operations.read_discussion(issue_id, issue_attachment_reader(viewer))
+        result = operations.read_discussion(issue_id, viewer)
     for item in result.comments:
         if "attachments" in item:
             item["attachments"] = [asdict(file) for file in item["attachments"]]
@@ -377,7 +376,7 @@ def update_issue(
         user = resolve_current_user(db, authorization) if "due_date" in fields else None
         actor = IssueViewer(user.email if user else None, admin)
         if body.knowledge_ids is not None or body.file_ids is not None:
-            reader = issue_attachment_reader(_viewer(db, workspace, x_workspace_token, authorization))
+            reader = _viewer(db, workspace, x_workspace_token, authorization)
     with http_issues(db, workspace.id) as operations:
         result = operations.update_issue(issue_id, author, actor, change, reader)
     return success_response(_serialize(result))
@@ -426,7 +425,7 @@ def add_comment(
 ):
     workspace = _access(network, db, x_workspace_token, authorization, write=True)
     author = _issue_author(db, authorization, body.source, body.source_name)
-    reader = issue_attachment_reader(_viewer(db, workspace, x_workspace_token, authorization))
+    reader = _viewer(db, workspace, x_workspace_token, authorization)
     draft = CommentDraft(body.content, tuple(body.file_ids), tuple(body.knowledge_ids),
                          body.reply_to_event_id, "" if body.source_event_id == "" else None)
     with http_issue_discussions(db, workspace.id) as operations:
@@ -457,7 +456,7 @@ def link_thread(
     authorization: Optional[str] = Header(None),
 ):
     workspace = _access(network, db, x_workspace_token, authorization, write=True)
-    reader = issue_attachment_reader(_viewer(db, workspace, x_workspace_token, authorization))
+    reader = _viewer(db, workspace, x_workspace_token, authorization)
     with http_issue_discussions(db, workspace.id) as operations:
         operations.link_room(issue_id, reader, body.channel_name)
     return success_response({"linked": True})

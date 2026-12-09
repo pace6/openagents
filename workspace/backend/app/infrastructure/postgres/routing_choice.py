@@ -11,8 +11,7 @@ from sqlalchemy import select
 from app.access import verify_workspace_access
 from app.business.room_messages import RoomAddress, RoomPostMessage
 from app.infrastructure.postgres.conversations import _message, _scope_state
-from app.infrastructure.postgres.request_rights import room_request_access
-from app.models import Channel, ChannelMember, Workspace, WorkspaceMember
+from app.models import ChannelMember, Workspace
 from app.services.event_store import (
     POSTED, ChatKind, EventMatch, ExactTarget, Latest, Like, RowConsistency,
 )
@@ -54,15 +53,6 @@ class PostgresRoutingChoiceFacts:
     def in_room(self, room, agent):
         db, _ = self._db()
         return db.get(ChannelMember, (room.id, agent)) is not None
-
-    def room_request_access(self, workspace, room, agent, email):
-        db, _ = self._db()
-        # Temporary until 2b moves the guest rights that need the ORM roster and capabilities.
-        channel = db.get(Channel, room.id)
-        member = db.get(WorkspaceMember, (str(workspace), agent.agent_name))
-        if channel is None or member is None:
-            return "no"
-        return room_request_access(db, workspace, channel, member, email)
 
     def latest_human_message(self, target):
         store = _scope_state.get().store

@@ -7,10 +7,12 @@ from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from typing import Literal, Protocol
 
+from app.business.access import Principal
 from app.business.approvals import IssueApprovalStaging
 from app.business.conversations import UnitOfWork
 from app.business.notifications import NotificationStaging
 from app.business.rooms import RoomRecord, Rooms
+from app.business.shared_facts import Access, Agents
 
 TEAM_BOARD = "team"
 TEAM_NAME = "Team issues"
@@ -37,15 +39,6 @@ class IssueViewer:
 class IssueAuthor:
     source: str
     name: str
-
-
-@dataclass(frozen=True)
-class IssueAttachmentReader:
-    kind: Literal["human", "agent", "machine"]
-    email: str | None = None
-    role: str | None = None
-    agent_name: str | None = None
-    owner_email: str | None = None
 
 
 @dataclass(frozen=True)
@@ -202,7 +195,6 @@ class Issues(Protocol):
     def lane_ranks(self, issue, status: str): ...
     def spread_lane(self, issue, status: str, positions: list[tuple[str, int]]) -> None: ...
     def participant(self, email: str) -> PersonRecord | None: ...
-    def agent(self, name: str) -> AgentRecord | None: ...
     def agent_author(self, agent: str) -> IssueAuthor: ...
     def link_room(self, issue, room: str, *, bot: bool = False) -> None: ...
     def append_comment(self, issue, author: IssueAuthor, text: str, kind: str) -> None: ...
@@ -212,18 +204,14 @@ class Issues(Protocol):
     def delete(self, issue: IssueRecord, retired_rooms: list[RoomRecord], email: str | None) -> None: ...
 
 
-class IssueRoomAccess(Protocol):
-    def can_view_room(self, reader: IssueAttachmentReader, name: str) -> bool: ...
-
-
 class IssueAttachments(Protocol):
-    def knowledge(self, ids: list[str], reader: IssueAttachmentReader) -> list[IssueKnowledgeFact]: ...
-    def files(self, ids: list[str], reader: IssueAttachmentReader) -> list[IssueFileFact]: ...
-    def may_share_file(self, file: IssueFile, reader: IssueAttachmentReader) -> bool: ...
+    def knowledge(self, ids: list[str], reader: Principal) -> list[IssueKnowledgeFact]: ...
+    def files(self, ids: list[str], reader: Principal) -> list[IssueFileFact]: ...
+    def may_share_file(self, file: IssueFile, reader: Principal) -> bool: ...
     def make_public(self, file: IssueFile) -> None: ...
 
 
-def select_issue_attachments(attachments: IssueAttachments, knowledge_ids, file_ids, reader: IssueAttachmentReader):
+def select_issue_attachments(attachments: IssueAttachments, knowledge_ids, file_ids, reader: Principal):
     knowledge_ids, file_ids = list(dict.fromkeys(knowledge_ids)), list(dict.fromkeys(file_ids))
     if knowledge_ids:
         knowledge = attachments.knowledge(knowledge_ids, reader)
@@ -265,9 +253,9 @@ class IssuesPort(Protocol):
     def create_board(self, viewer: IssueViewer, name: str): ...
     def rename_board(self, viewer: IssueViewer, board_id: str, name: str): ...
     def delete_board(self, viewer: IssueViewer, board_id: str) -> int: ...
-    def open_issue(self, author: IssueAuthor, draft: IssueDraft, reader: IssueAttachmentReader): ...
+    def open_issue(self, author: IssueAuthor, draft: IssueDraft, reader: Principal): ...
     def update_issue(self, key: str, author: IssueAuthor | None, actor: IssueViewer, change: IssueChange,
-                     reader: IssueAttachmentReader | None): ...
+                     reader: Principal | None): ...
     def move_card(self, key: str, author: IssueAuthor | None, move: CardMove): ...
     def delete_issue(self, key: str, viewer: IssueViewer) -> None: ...
     def bot_open_issue(self, agent: str, asker: str, draft: BotIssueDraft) -> BotIssueOpened: ...
@@ -327,11 +315,6 @@ class PersonRecord(Protocol):
     display_name: str | None
 
 
-class AgentRecord(Protocol):
-    owner_email: str | None
-    display_name: str | None
-
-
 def set_issue_status(issue: RankedIssue, status: str) -> None:
     if issue.status != status:
         issue.status = status
@@ -352,8 +335,8 @@ def issue_rank(left: int | None, right: int | None) -> int:
 
 class IssueOperations:
     def __init__(self, work: UnitOfWork, issues: Issues, boards: Boards, signals: IssueSignals,
-                 attachments: IssueAttachments, rooms: Rooms, bridges: IssueBridges, room_access: IssueRoomAccess,
-                 approvals: IssueApprovalStaging, notifications: NotificationStaging):
+                 attachments: IssueAttachments, rooms: Rooms, bridges: IssueBridges, room_access: Access,
+                 approvals: IssueApprovalStaging, notifications: NotificationStaging, agents: Agents):
         self.work = work
         self.issues = issues
         self.boards = boards
@@ -364,6 +347,7 @@ class IssueOperations:
         self.room_access = room_access
         self.approvals = approvals
         self.notifications = notifications
+        self.agents = agents
 
     @contextmanager
     def _transaction(self):
@@ -487,7 +471,7 @@ class IssueOperations:
             room = None
             if draft.room_name:
                 room = self.rooms.room(draft.room_name)
-                if room is None or room.status in (None, "deleted") or not self.room_access.can_view_room(reader, room.name):
+                if room is None or room.status in (None, "deleted") or not self.room_access.can_view_room(reader, room):
                     raise IssueRejected("missing", "Thread not found")
             assignee, name = self._assignee(draft.assignee)
             knowledge, files = select_issue_attachments(self.attachments, draft.knowledge_ids, draft.file_ids, reader)
@@ -556,7 +540,7 @@ class IssueOperations:
         if "assignee" in change.fields and change.assignee != issue.assignee:
             owner = None
             if (issue.assignee or "").startswith("openagents:"):
-                member = self.issues.agent(issue.assignee.split(":", 1)[1])
+                member = self.agents.agent(issue.assignee.split(":", 1)[1])
                 if member is not None:
                     owner = f"human:{member.owner_email}"
             if not (actor.admin or author.source in (issue.created_by, issue.assignee) or
@@ -646,7 +630,7 @@ class IssueOperations:
         return next((board for board in self.boards.list() if board.name.casefold() == name.casefold()), None)
 
     def _bot_board_creator(self, agent, author):
-        member = self.issues.agent(agent)
+        member = self.agents.agent(agent)
         owner = (member.owner_email or "").strip().lower() if member else ""
         return f"human:{owner}" if owner else author.source
 

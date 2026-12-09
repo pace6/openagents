@@ -23,7 +23,8 @@ from app.business.room_post_rules import (
 from app.config import config
 from app.infrastructure.postgres.conversations import _scope_state, open_read_scope
 from app.infrastructure.postgres.task_progress import read_task_progress
-from app.infrastructure.postgres.request_rights import room_request_access
+from app.infrastructure.postgres.request_rights import room_request_access, room_requests
+from app.infrastructure.postgres.shared_facts import agent_value
 from app.infrastructure.postgres.access import PostgresSharedEventAccess
 from app.infrastructure.postgres.held_work import PostgresHeldTasks, post_denial_notices, prepare_sharing_message, room_approval_facts
 from app.business.sharing import stage_held_work
@@ -151,9 +152,8 @@ class PostgresRoomPosting:
 
     def request_modes(self, room, email):
         db, workspace = _database()
-        members = _members()
-        channel = _room_row(room.name)
-        return {member.agent_name: room_request_access(db, workspace.id, channel, member, email) for member in members}
+        return {member.agent_name: room_requests.room_request_access(
+            str(workspace.id), room, agent_value(db, str(workspace.id), member), email) for member in _members()}
 
     def blocked_notice(self, room, agent):
         db, workspace = _database()

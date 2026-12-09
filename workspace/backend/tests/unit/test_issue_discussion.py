@@ -7,7 +7,8 @@ from app.business.issue_discussion import (
     ParticipantEntry, ParticipantFact, RequestRight,
     effective_roster, issue_followers, mentioned_issue_agents, request_access_from_facts,
 )
-from app.business.issues import IssueAttachmentReader, IssueAuthor, IssueFileFact, IssueKnowledgeFact, IssueRejected
+from app.business.access import Principal
+from app.business.issues import IssueAuthor, IssueFileFact, IssueKnowledgeFact, IssueRejected
 
 
 from tests.fakes.issues import ALICE, BETA, BOT, READER, ROTATION, File, MemoryAttachments, issue_service, room
@@ -98,6 +99,7 @@ def test_link_existing_issue_room_does_not_start_agent_work():
     operation, work, issues = issue_service()
     channel = room("existing-work")
     issues.room_catalog[channel.name] = channel
+    operation.room_access.viewable_rooms.add((READER, channel.name))
 
     operation.link_room("issue", READER, channel.name)
     operation.link_room("issue", READER, channel.name)
@@ -123,7 +125,8 @@ def test_issue_request_permission(status, personal, grant, has_roster, setting, 
 
 def test_hidden_work_and_unreadable_attachments_do_not_enter_readback():
     operation, _, issues = issue_service()
-    issues.room_links["issue"] = [room("public"), room("private")]
+    private = issues.room_catalog["private"] = room("private", visibility="private")
+    issues.room_links["issue"] = [room("public"), private]
     operation.approvals.approval_rows.update(public=["public"], private=["private"])
     issues.issue.file_ids = ["visible", "hidden"]
     issues.issue.knowledge_ids = ["allowed", "other"]
@@ -193,7 +196,8 @@ def test_failed_continuation_keeps_only_the_new_comment():
 
 def test_continuation_omits_room_and_link_commits():
     operation, work, issues = issue_service()
-    issues.room_links["issue"] = [room("existing-work"), room("private")]
+    private = issues.room_catalog["private"] = room("private", visibility="private")
+    issues.room_links["issue"] = [room("existing-work"), private]
     result = operation.comment("issue", ALICE, READER, CommentDraft("@agent-alpha check this"))
     assert result.channel == "existing-work"
     assert result.wake.payload["content"] == "@agent-alpha check this"
@@ -211,7 +215,7 @@ def test_continuation_selects_the_requested_or_latest_room(reply, destination):
     old.last_event_at, recent.last_event_at = 100, 10**13
     issues.room_links["issue"] = [old, recent]
     issues.issue.participants.append({"source": "openagents:agent-beta", "name": "Beta"})
-    operation.discussion.events["older-answer"] = SimpleNamespace(
+    operation.messages.messages["older-answer"] = SimpleNamespace(
         id="older-answer", network_id="workspace", target="channel/issue-work-old", source="openagents:agent-alpha",
         type="workspace.message.posted", payload={"content": "Earlier work", "message_type": "chat"},
     )
@@ -286,9 +290,9 @@ def test_copy_refuses_unlinked_or_nonchat_results(case):
     if case != "unlinked":
         issues.room_links["issue"] = [room("existing-work")]
     if case == "human":
-        operation.discussion.events["event"].source = ALICE.source
+        operation.messages.messages["event"].source = ALICE.source
     elif case == "status":
-        operation.discussion.events["event"].payload["message_type"] = "status"
+        operation.messages.messages["event"].payload["message_type"] = "status"
     with pytest.raises(IssueRejected) as refusal:
         operation.copy_linked_result("issue", ALICE, READER, "missing" if case == "missing" else "event", CommentDraft(""))
     assert (refusal.value.reason, str(refusal.value)) == ("missing", RESULT_NOT_FOUND)
@@ -309,7 +313,7 @@ def test_invalid_issue_reply_has_no_comment_or_dispatch(reason, error, message):
     if reason != "unlinked":
         issues.room_links["issue"] = [linked]
     if reason == "thinking":
-        operation.discussion.events["event"].payload["message_type"] = "thinking"
+        operation.messages.messages["event"].payload["message_type"] = "thinking"
     if reason == "archived":
         linked.status = "archived"
     if reason == "other-agent":
@@ -342,12 +346,13 @@ def test_kickoff_keeps_issue_and_comment_context_and_excludes_private_room_posts
     issues.issue.file_ids = ["existing-file"]
     issues.issue.knowledge_ids = ["issue-guide"]
     issues.issue.description = "Earlier context mentions @agent-beta"
-    public, private = room("public"), room("private")
+    public, private = room("public"), room("private", visibility="private")
     public.participants = private.participants = [BETA]
     ordinary_chat = room("shipping-chat", is_channel=True)
     ordinary_chat.participants = [BETA]
     issues.room_links["issue"] = [public, private, ordinary_chat]
-    operation.access.private_room_readers.add(READER.email)
+    issues.room_catalog[private.name] = private
+    operation.room_access.viewable_rooms.add((READER, private.name))
     detail = operation.read_discussion("issue", READER)
     assert any(comment["source_event_id"] == f"reply-{private.id}" and comment["content"] == "private"
                for comment in detail.comments)
@@ -462,7 +467,7 @@ def test_last_denied_agent_supplies_the_warning():
 
 def test_machine_skips_the_outer_request_check():
     operation, work, _ = issue_service(allowed=False)
-    receipt = operation.comment("issue", ALICE, IssueAttachmentReader("machine"),
+    receipt = operation.comment("issue", ALICE, Principal("machine"),
                                 CommentDraft("@agent-alpha check this"))
     assert receipt.dispatch_error is None and receipt.wake is not None
     assert operation.access.commits_before_request_check == []

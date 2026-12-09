@@ -221,7 +221,7 @@ async def test_due_tick_logs_watch_failure_and_finishes_the_carried_work(caplog,
         return load(watch_id)
 
     monkeypatch.setattr(ports, "get", read_watch)
-    watches = WatchOperations(ports, ports, ports, ports, ports, ports)
+    watches = WatchOperations(ports, ports, ports, ports, ports, ports, *ports.shared)
 
     @contextmanager
     def watch_expiry(*, protect_timer_writes):

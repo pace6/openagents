@@ -43,6 +43,7 @@ class Agent:
     purpose: str | None
     guest: bool
     builtin_assistant: bool
+    capabilities: tuple[str, ...]
 
 
 class Rooms(Protocol):

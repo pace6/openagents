@@ -382,7 +382,7 @@ def _request_agent_sharing(channel, agent, body, db, x_workspace_token, authoriz
     requester = ctx.viewer.email if ctx.viewer.kind == "human" else None
     with consent_operations(db, ctx.wid, ctx.viewer) as sharing:
         try:
-            receipt = sharing.request_agent_access(ctx.workspace, ConsentRequest(channel, agent, requester, scope))
+            receipt = sharing.request_agent_access(ctx.workspace, ConsentRequest(channel, agent, requester, scope, ctx.viewer))
         except ConsentRefused as exc:
             return json_response(exc.status, str(exc))
     return success_response(receipt)

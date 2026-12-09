@@ -12,6 +12,8 @@ from app.business.sharing import DiscoverySharingFact, GuestLinkFacts, RoomReque
 from app.infrastructure.postgres.conversations import _scope_state, open_read_scope
 from app.infrastructure.postgres.issue_discussion import PostgresIssueDiscussionStore, PostgresIssueRequestAccess
 from app.infrastructure.postgres.issues import PostgresIssues
+from app.infrastructure.postgres.rooms import room_value
+from app.infrastructure.postgres.shared_facts import agent_value
 from app.models import (
     AgentService, Channel, ChannelAgentSharing, ChannelHumanMember, ChannelMember, ThreadGuest, ThreadGuestLink, User,
     WorkspaceMember, WorkspaceMembership,
@@ -19,7 +21,6 @@ from app.models import (
 from app.infrastructure.postgres.access_resources import (
     Principal,
     active_grants,
-    can_start_agent_thread,
     can_use_service,
     channel_participant_emails,
     explicit_agent_access,
@@ -27,8 +28,7 @@ from app.infrastructure.postgres.access_resources import (
     grants_for_pairs,
     resource_for_agent,
 )
-from app.services.guest_identity import GUEST_CAPABILITY, is_guest_agent, is_guest_email
-from app.services.personal_assistant import is_personal_channel, is_yumi
+from app.services.guest_identity import GUEST_CAPABILITY, is_guest_email
 from app.infrastructure.postgres.access_resources import guest_agent_live
 
 
@@ -41,17 +41,21 @@ class RoomBatch:
     sharing_by_owner: dict[str, ChannelAgentSharing]
 
 
+def _store():
+    return _scope_state.get().store
+
+
 class PostgresRoomRequestFacts:
-    def __init__(self, db, workspace, batch: RoomBatch | None = None):
-        self.db = db
-        self.workspace = str(workspace)
+    def __init__(self, batch: RoomBatch | None = None):
         self.batch = batch
 
-    def personal_agent(self, agent):
-        return is_yumi(self.db, self.workspace, agent.agent_name)
+    @property
+    def db(self):
+        return _store().db
 
-    def personal_room(self, room):
-        return is_personal_channel(self.db, room)
+    @property
+    def workspace(self):
+        return str(_store().workspace_id)
 
     def explicit_act(self, email, agent):
         if self.batch and agent.agent_name in self.batch.agents:
@@ -83,24 +87,22 @@ class PostgresRoomRequestFacts:
 
 
 class PostgresGuestAgentRights:
-    def __init__(self, db, workspace):
-        self.db = db
-        self.workspace = workspace
-
     def is_guest(self, email):
         return is_guest_email(email)
 
     def guest_owner_can_connect(self, room, agent):
-        return guest_agent_live(self.db, self.workspace, room.name, agent)
+        store = _store()
+        return guest_agent_live(store.db, store.workspace_id, room.name, agent)
 
     def session_link(self, email):
         local = email.strip().lower().split("@", 1)[0]
         if not local.startswith("guest-"):
             return None
-        guest = self.db.get(ThreadGuest, local[len("guest-"):])
+        db = _store().db
+        guest = db.get(ThreadGuest, local[len("guest-"):])
         if guest is None or guest.revoked_at is not None:
             return None
-        link = self.db.get(ThreadGuestLink, guest.link_id)
+        link = db.get(ThreadGuestLink, guest.link_id)
         if link is None:
             return None
         expires_at = link.expires_at
@@ -115,18 +117,25 @@ class PostgresGuestAgentRights:
     def supports_scoped_turns(self, agent):
         return "scoped_turns" in (agent.capabilities or [])
 
-    def lists_agent(self, room, agent):
-        return any(participant.agent_name == agent.agent_name for participant in (room.participants or []))
-
     def now(self):
         return datetime.now(timezone.utc)
 
 
 class PostgresIssueRequestFacts:
-    def __init__(self, db, workspace):
-        self.db = db
-        self.workspace = str(workspace)
+    """Issue facts on the given session, or on the current scope's when none is given."""
+
+    def __init__(self, db=None, workspace=None):
+        self._db = db
+        self._workspace = workspace
         self.issues = IssueSharingReads(PostgresIssues(), PostgresIssueDiscussionStore(), PostgresIssueRequestAccess())
+
+    @property
+    def db(self):
+        return self._db if self._db is not None else _store().db
+
+    @property
+    def workspace(self):
+        return str(self._workspace if self._db is not None else _store().workspace_id)
 
     def request_access_in_room(self, room, agent, email):
         with open_read_scope(self.db, self.workspace):
@@ -148,28 +157,36 @@ class PostgresIssueRequestFacts:
             return self.issues.shared_agents()
 
 
+room_requests = RoomRequestAccess(PostgresRoomRequestFacts(), PostgresGuestAgentRights(), PostgresIssueRequestFacts())
+
+
 @contextmanager
 def open_room_request_scope(db, workspace):
-    yield RoomRequestAccess(PostgresRoomRequestFacts(db, workspace), PostgresGuestAgentRights(db, workspace),
-                            PostgresIssueRequestFacts(db, workspace))
+    with open_read_scope(db, workspace):
+        yield room_requests
+
+
+def _room(db, row):
+    return room_value(db, row) if row is not None else None
+
+
+def _agent(db, workspace, row):
+    return agent_value(db, str(workspace), row) if row is not None else None
 
 
 def room_request_access(db, workspace, room, agent, email):
+    """The request right for a room and agent row an older service still holds."""
     with open_room_request_scope(db, workspace) as operations:
-        return operations.room_request_access(str(workspace), room, agent, email)
+        return operations.room_request_access(str(workspace), _room(db, room), _agent(db, workspace, agent), email)
 
 
 class PostgresSharingProjectionFacts:
-    def __init__(self, db, workspace, issues):
-        self.db = db
-        self.workspace = workspace
+    def __init__(self, issues):
         self.issues = issues
 
-    def is_guest_agent(self, agent):
-        return is_guest_agent(agent)
-
     def room_batch(self, channel, members, email, people, read_room_sharing):
-        db, workspace = self.db, self.workspace
+        store = _store()
+        db, workspace = store.db, store.workspace_id
         principal = Principal("human", email=email, workspace_id=str(workspace))
         agents = {member.agent_name for member in members}
         explicit = explicit_agent_access(db, workspace, principal, members)
@@ -182,11 +199,12 @@ class PostgresSharingProjectionFacts:
             sharing_by_owner = {setting.owner_email: setting for setting in db.scalars(
                 select(ChannelAgentSharing).where(ChannelAgentSharing.channel_id == channel.id)
             )}
-        return PostgresRoomRequestFacts(db, workspace, RoomBatch(people, agents, explicit, thread_grants, sharing_by_owner))
+        return PostgresRoomRequestFacts(RoomBatch(people, agents, explicit, thread_grants, sharing_by_owner))
 
     def discovery_sharing(self):
-        wid = str(self.workspace)
-        rows = self.db.execute(select(
+        store = _store()
+        wid = str(store.workspace_id)
+        rows = store.db.execute(select(
             WorkspaceMember.agent_name, WorkspaceMember.status, Channel.service_id,
             ChannelAgentSharing.enabled, ChannelAgentSharing.mode,
         ).join(ChannelMember, ChannelMember.agent_name == WorkspaceMember.agent_name)
@@ -202,28 +220,33 @@ class PostgresSharingProjectionFacts:
         return self.issues.issue_shared_agents()
 
 
+class PostgresSharingProjections:
+    """The sharing projections, for the room and agent rows a router still holds."""
+
+    def __init__(self, operations, db, workspace):
+        self.operations = operations
+        self.db = db
+        self.workspace = workspace
+
+    def for_room(self, room, agents, requester, people):
+        return self.operations.for_room(_room(self.db, room), [_agent(self.db, self.workspace, row) for row in agents],
+                                        requester, people)
+
+    def shared_agents(self):
+        return self.operations.shared_agents()
+
+
 @contextmanager
 def open_sharing_projections(db, workspace):
-    issues = PostgresIssueRequestFacts(db, workspace)
-    yield SharingProjectionOperations(str(workspace), PostgresSharingProjectionFacts(db, workspace, issues),
-                                      PostgresRoomRequestFacts(db, workspace), PostgresGuestAgentRights(db, workspace), issues)
+    issues = PostgresIssueRequestFacts()
+    with open_read_scope(db, workspace):
+        yield PostgresSharingProjections(SharingProjectionOperations(
+            str(workspace), PostgresSharingProjectionFacts(issues), PostgresRoomRequestFacts(),
+            PostgresGuestAgentRights(), issues,
+        ), db, workspace)
 
 
 class PostgresStarterFacts:
-    def agent(self, workspace, name):
-        store = _scope_state.get().store
-        return store.db.execute(select(WorkspaceMember).where(
-            WorkspaceMember.workspace_id == workspace, WorkspaceMember.agent_name == name,
-            WorkspaceMember.status != "removed",
-        )).scalar_one_or_none()
-
-    def agent_direct_start(self, workspace, agent):
-        store = _scope_state.get().store
-        return can_start_agent_thread(store.db, workspace, store.authority.principal, agent)
-
-    def personal_agent(self, workspace, name):
-        return is_yumi(_scope_state.get().store.db, workspace, name)
-
     def service(self, workspace, service_id):
         store = _scope_state.get().store
         return store.db.execute(select(AgentService).where(

@@ -13,6 +13,7 @@ from app.business.approval_policy import normalize_email
 from app.business.approvals import PublicArtifactApproval, PublicArtifactApprovalDraft, PublicArtifactApprovalStaging
 from app.business.conversations import UnitOfWork
 from app.business.notifications import NotificationDraft, NotificationStaging
+from app.business.shared_facts import Rooms
 from app.business.sharing import ApprovalPostDraft, SharingDecisionRefused, SharingMessages, stage_sharing_message
 
 
@@ -166,7 +167,6 @@ class PublicArtifacts(Protocol):
     def workspace(self, key: str) -> WorkspaceAccessSnapshot | None: ...
     def file(self, key: str) -> FileArtifact | None: ...
     def knowledge(self, key: str) -> KnowledgeArtifact | None: ...
-    def room_exists(self, workspace: str, room: str) -> bool: ...
     def caller(self) -> ArtifactActor: ...
     def member(self, workspace: WorkspaceAccessSnapshot, email: str) -> ArtifactActor | None: ...
     def agent(self, workspace: str, agent: str) -> ArtifactActor: ...
@@ -340,9 +340,11 @@ def display_kind(link: PublicLink) -> str:
 class PublicShareOperations:
     def __init__(self, work: UnitOfWork, artifacts: PublicArtifacts, links: PublicLinks, copies: PublicCopies,
                  approvals: PublicArtifactApprovalStaging, archive: PublicShareArchive, address: PublicShareAddress,
-                 messages: SharingMessages, credentials: SharedEventAccess, notifications: NotificationStaging):
+                 messages: SharingMessages, credentials: SharedEventAccess, notifications: NotificationStaging,
+                 rooms: Rooms):
         self.work = work
         self.artifacts = artifacts
+        self.rooms = rooms
         self.links = links
         self.copies = copies
         self.approvals = approvals
@@ -560,7 +562,8 @@ class PublicShareOperations:
             actor = self.artifacts.caller()
             self._require_read(located, actor)
             room = query.room.strip()
-            if not self.artifacts.room_exists(located.workspace_id, room):
+            found = self.rooms.room(room)
+            if found is None or found.status == "deleted":
                 raise PublicShareRefused(404, "Thread not found")
             agent = actor.agent_name or query.source_agent
             if not agent:

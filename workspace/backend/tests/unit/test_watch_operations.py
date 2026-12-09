@@ -6,16 +6,17 @@ import pytest
 from app.business import watches as rules
 
 from app.business.watches import (
-    AgentUse, MonitorRequest, OriginReaders, RoomRead, SubjectTask, WakeRefused,
+    MonitorRequest, OriginReaders, SubjectTask, WakeRefused,
     WatchCaller, WatchEnrollment, WatchItem, WatchOperations, WatchRecord, expire_watch_batch, WatchRejected, WatchSubject,
 )
-from tests.fakes.watches import MemoryWatchPorts
+from tests.fakes.watches import ANYONE, PERSON, MemoryWatchPorts, reader
+from tests.unit.shared_facts import agent_value
 
 
 @pytest.fixture
 def watch():
     ports = MemoryWatchPorts()
-    return WatchOperations(ports, ports, ports, ports, ports, ports), ports
+    return WatchOperations(ports, ports, ports, ports, ports, ports, *ports.shared), ports
 
 
 def monitor_request(**changes):
@@ -41,14 +42,14 @@ def add(ports, identifier, *, watcher="watcher", origin="origin", kind="thread",
 @pytest.mark.parametrize(("caller", "fields", "status", "message"), [
     (WatchCaller(None), {"source": "bad"}, 404, "Network not found"),
     (WatchCaller("ws"), {"source": "bad"}, 401, "Invalid credentials"),
-    (WatchCaller("ws", True), {"source": "bad", "channel": ""}, 400, "source must be an agent address (openagents:<name>)"),
-    (WatchCaller("ws", True), {"source": "bad", "channel": "missing"}, 400, "source must be an agent address (openagents:<name>)"),
-    (WatchCaller("ws", True), {"channel": ""}, 400, "channel (origin thread) is required"),
-    (WatchCaller("ws", True), {"channel": "missing", "subject": "missing"}, 403, "No access to the thread the watch reports to"),
-    (WatchCaller("ws", True), {"subject": "origin"}, 400, "You already see your own thread — watch a different one"),
-    (WatchCaller("ws", True), {"subject": "missing"}, 404, "Thread not found: missing"),
-    (WatchCaller("ws", True), {"subject_kind": "agent", "subject": "watcher"}, 400, "An agent cannot watch itself"),
-    (WatchCaller("ws", True), {"subject_kind": "agent", "subject": "missing"}, 404, "Agent not found in this workspace: missing"),
+    (WatchCaller("ws", True, viewer=PERSON), {"source": "bad", "channel": ""}, 400, "source must be an agent address (openagents:<name>)"),
+    (WatchCaller("ws", True, viewer=PERSON), {"source": "bad", "channel": "missing"}, 400, "source must be an agent address (openagents:<name>)"),
+    (WatchCaller("ws", True, viewer=PERSON), {"channel": ""}, 400, "channel (origin thread) is required"),
+    (WatchCaller("ws", True, viewer=PERSON), {"channel": "missing", "subject": "missing"}, 403, "No access to the thread the watch reports to"),
+    (WatchCaller("ws", True, viewer=PERSON), {"subject": "origin"}, 400, "You already see your own thread — watch a different one"),
+    (WatchCaller("ws", True, viewer=PERSON), {"subject": "missing"}, 404, "Thread not found: missing"),
+    (WatchCaller("ws", True, viewer=PERSON), {"subject_kind": "agent", "subject": "watcher"}, 400, "An agent cannot watch itself"),
+    (WatchCaller("ws", True, viewer=PERSON), {"subject_kind": "agent", "subject": "missing"}, 404, "Agent not found in this workspace: missing"),
 ])
 def test_monitor_refuses_in_order_without_writing(watch, caller, fields, status, message):
     operations, ports = watch
@@ -125,9 +126,9 @@ def test_monitor_normalizes_new_watch_and_clamps_both_ends(watch):
 
 def test_monitor_respects_private_subjects_for_people_and_skips_origin_checks_for_machines(watch):
     operations, ports = watch
-    ports.rooms["private"] = RoomRead(True, False)
-    ports.agents["private-agent"] = AgentUse(True, False)
-    signed_person = WatchCaller("ws", True)
+    ports.unreadable_room("private")
+    ports.agent_facts.agents["private-agent"] = agent_value("private-agent")
+    signed_person = WatchCaller("ws", True, viewer=PERSON)
     for fields, error in (
         ({"channel": "private", "subject": "missing"}, "No access to the thread the watch reports to"),
         ({"subject": "private"}, "No access to the thread to watch"),
@@ -140,7 +141,7 @@ def test_monitor_respects_private_subjects_for_people_and_skips_origin_checks_fo
     row, _ = operations.monitor(WatchCaller("ws", True, True), monitor_request(channel="private"))
     unknown, _ = operations.monitor(WatchCaller("ws", True, True), monitor_request(channel="missing"))
     assert (row.enrollment.origin, unknown.enrollment.origin) == ("private", "missing")
-    ports.agents["private-agent"] = AgentUse(True, True)
+    ports.room_access.usable_agents.add((PERSON, "private-agent"))
     permitted, _ = operations.monitor(signed_person, monitor_request(subject_kind="agent", subject="private-agent"))
     assert operations.list_watches(signed_person, None, None) == [permitted]
 
@@ -149,7 +150,7 @@ def test_list_and_stop_follow_origin_access_and_ignore_the_watcher_identity(watc
     operations, ports = watch
     overdue = add(ports, "due", watcher="someone-else", overdue=True)
     hidden = add(ports, "hidden", watcher="someone-else", origin="private")
-    caller = WatchCaller("ws", True)
+    caller = WatchCaller("ws", True, viewer=PERSON)
     assert operations.list_watches(caller, "openagents:someone-else", None) == [overdue]
     with pytest.raises(WatchRejected, match="No access"):
         operations.stop_watch(caller, hidden.id)
@@ -178,7 +179,7 @@ def test_wake_groups_matches_and_records_each_fire_before_delivery(watch):
     add(ports, "thread", subject="task:abc", note="first", fires=1)
     add(ports, "agent", kind="agent", subject="agent-alpha", note="second")
     add(ports, "other", kind="agent", subject="agent-alpha", origin="other", watcher="another")
-    ports.rooms["task:abc"] = RoomRead(True, True)
+    ports.readable_room("task:abc", PERSON, ANYONE)
     ports.tasks["task:abc"] = SubjectTask("Inspect", "in_review")
     ports.audience["origin"] = OriginReaders(frozenset(), "owner@example.test", True)
     operations.wake_watchers("ws", reply(target="channel/task:abc", content="x" * 701, status_kind="completed", depth=2))
@@ -250,7 +251,7 @@ def test_matching_watch_in_another_thread_and_thread_watch_at_fire_cap(watch, ki
 def test_watch_describes_a_task_waiting_for_input(watch):
     operations, ports = watch
     row = add(ports, "watch", subject="task:abc")
-    ports.rooms["task:abc"] = RoomRead(True, True)
+    ports.readable_room("task:abc", PERSON, ANYONE)
     ports.tasks["task:abc"] = SubjectTask("Ship it", "need_input")
     operations.wake_watchers("ws", reply(target="channel/task:abc", content="Which region?"))
     wake, = ports.messages
@@ -263,10 +264,11 @@ def test_only_readable_private_audiences_get_the_excerpt(watch):
     operations, ports = watch
     add(ports, "allowed")
     add(ports, "empty", origin="empty")
-    ports.rooms.update({name: RoomRead(True, False) for name in ("work", "origin", "empty")})
+    for name in ("work", "origin", "empty"):
+        ports.unreadable_room(name)
     owner = "owner@example.test"
     ports.audience["origin"] = OriginReaders(frozenset(), owner, False)
-    ports.views["work", owner, False] = RoomRead(True, True)
+    ports.readable_room("work", reader(owner))
 
     operations.wake_watchers("ws", reply(content="Initial answer"))
     ports.audience["origin"] = OriginReaders(frozenset({"new@example.test"}), owner, False)
@@ -276,7 +278,7 @@ def test_only_readable_private_audiences_get_the_excerpt(watch):
     assert wake.origin == "origin" and "Initial answer" in wake.content
     assert {name: row.fires for name, row in ports.persisted.items()} == {"allowed": 1, "empty": 0}
 
-    ports.views["work", "new@example.test", False] = RoomRead(True, True)
+    ports.readable_room("work", reader("new@example.test"))
     operations.wake_watchers("ws", reply(content="Answer after reader gained access"))
 
     first, second = ports.messages
@@ -289,7 +291,8 @@ def test_personal_origin_can_relay_to_an_empty_audience(watch):
     """The real personal-room predicate requires an owner. This case pins Watch's rule with in-memory facts."""
     operations, ports = watch
     add(ports, "watch")
-    ports.rooms["work"] = ports.rooms["origin"] = RoomRead(True, False)
+    ports.unreadable_room("work")
+    ports.unreadable_room("origin")
     ports.audience["origin"] = OriginReaders(frozenset(), None, True)
     operations.wake_watchers("ws", reply())
     assert [item.origin for item in ports.messages] == ["origin"]

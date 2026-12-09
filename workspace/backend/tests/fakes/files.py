@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 from app.business.file_publications import TicketGrant, UrlParts
 from app.business.file_writes import NewFile
 from app.business.files import AgentReader, FileRejected, MachineReader, PersonReader, RightFact, RoomAudience, StorageUsage
+from tests.unit.shared_facts import MemoryRooms as SharedMemoryRooms
 
 
 @dataclass
@@ -33,13 +34,19 @@ class File:
         self.storage_key = self.storage_key or f"key-{self.id}"
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(frozen=True)
 class Held:
+    """A held reader; two holds of the same reader are equal, so a test can name who may see a room."""
+
     reader: object
 
     @property
     def agent_name(self):
         return getattr(self.reader, "agent_name", None)
+
+    @property
+    def machine(self):
+        return isinstance(self.reader, MachineReader)
 
 
 def name_of(reader) -> str:
@@ -431,17 +438,17 @@ class MemoryEvents:
         return self.allowed
 
 
-class MemoryRooms:
-    """Room records by name (PublicationRoom facts) and the one-to-one chats that hold a message."""
+class MemoryRooms(SharedMemoryRooms):
+    """The shared room fake, recording each lookup, and the one-to-one chats that hold a message."""
 
-    def __init__(self, log, rooms=None, chats=()):
+    def __init__(self, log, rooms=(), chats=()):
+        super().__init__(rooms)
         self.log = log
-        self.rooms = rooms if rooms is not None else {}
         self.chats = set(chats)
 
-    def room(self, reader, name):
+    def room(self, name, *, lock=False):
         self.log.append(("room", name))
-        return self.rooms.get(name)
+        return super().room(name, lock=lock)
 
     def chat_has_message(self, first, second):
         self.log.append(("chat", first, second))

@@ -4,7 +4,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
-from app.business.routines import SourceRoom
+from tests.unit.shared_facts import room_value, agent_value
 
 
 class MemoryRoutinePorts:
@@ -19,7 +19,7 @@ class MemoryRoutinePorts:
         self.supplied_fields = []
         self.reject_save = False
         self.agents = {"one", "two", "yumi"}
-        self.source_rooms = {"origin": SourceRoom("origin", "active"), "gone": SourceRoom("gone", "deleted")}
+        self.source_rooms = {"origin": room_value("origin"), "gone": room_value("gone", status="deleted")}
 
     def open(self):
         self.staged = {}
@@ -82,17 +82,13 @@ class MemoryRoutinePorts:
         fires = self.fires.get((routine.workspace, routine.id), ())
         return sorted(fires, key=lambda fire: (fire.timestamp, fire.id), reverse=True)[:limit]
 
-    def agent(self, name):
-        return name in self.agents
+    def agent(self, name, *, lock=False):
+        """The shared Agents answer: any member by name; "yumi" is the built-in assistant."""
+        return agent_value(name, builtin_assistant=name == "yumi") if name in self.agents else None
 
-    def personal_agent(self, name):
-        return name == "yumi"
-
-    def source_room(self, name):
-        return self.source_rooms.get(name)
-
-    def room(self, name):
-        return self.queues.get(name)
+    def room(self, name, *, lock=False):
+        """The shared Rooms answer, any status: a routine queue or another room."""
+        return self.source_rooms.get(name) or self.queues.get(name)
 
     def create(self, draft):
         assert self.writing

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, Protocol
 
-from app.business.access import SharedEventAccess, authorized_message
+from app.business.access import Principal, SharedEventAccess, authorized_message
 from app.business.access import agent_service_right as agent_service_right
 from app.business.approval_cards import STATUS_APPROVED, request_text, serialize
 from app.business.approvals import ApprovalRecord, ApprovalWorkspace, HeldApprovalStaging, TaskSubject, held_approval_draft
@@ -18,6 +18,7 @@ from app.business.direct_messages import NO_RESPONSE, dm_session_id
 from app.business.notifications import NotificationDraft, NotificationStaging
 from app.business.room_approval import ISSUE_KIND, THREAD_KIND, RequestReviewer
 from app.business.room_names import PERSONAL_ONLY
+from app.business.shared_facts import Access, Agent, Agents, Room, Rooms
 
 SharingMode = Literal["no", "yes", "approval"]
 
@@ -54,14 +55,6 @@ class RequestAgent(Protocol):
     owner_email: str | None
 
 
-class RequestRoom(Protocol):
-    id: str
-    name: str
-    status: str
-    owner_email: str | None
-    service_id: str | None
-
-
 class StartService(Protocol):
     id: str
     name: str
@@ -69,12 +62,6 @@ class StartService(Protocol):
 
 
 class StarterFacts(Protocol):
-    def agent(self, workspace: str, name: str) -> RequestAgent | None: ...
-
-    def agent_direct_start(self, workspace: str, agent: RequestAgent) -> bool: ...
-
-    def personal_agent(self, workspace: str, name: str) -> bool: ...
-
     def service(self, workspace: str, service_id: str) -> StartService | None: ...
 
     def service_act(self, workspace: str, service: StartService) -> bool: ...
@@ -87,29 +74,32 @@ class StartRefused(SharingDecisionRefused):
 
 
 class StarterAccessPort(Protocol):
-    def authorize_agent_start(self, workspace: str, person: str | None, agent: str,
-                              content: str) -> tuple[RequestAgent, str]: ...
+    def authorize_agent_start(self, workspace: str, viewer: Principal, agent: str,
+                              content: str) -> tuple[Agent, str]: ...
 
     def authorize_service_start(self, workspace: str, person: str | None, service_id: str,
                                 content: str) -> tuple[StartService, str]: ...
 
 
 class StarterAccess:
-    def __init__(self, facts: StarterFacts):
+    def __init__(self, facts: StarterFacts, agents: Agents, access: Access):
         self.facts = facts
+        self.agents = agents
+        self.access = access
 
-    def authorize_agent_start(self, workspace, person, agent, content):
-        if not person:
+    def authorize_agent_start(self, workspace, viewer, agent, content):
+        if not viewer.email:
             raise StartRefused(400, "This action needs a signed-in person")
         content = (content or "").strip()
         if not content:
             raise StartRefused(400, "content is required")
-        member = self.facts.agent(workspace, agent)
-        if member is None:
+        member = self.agents.agent(agent)
+        if member is None or member.status == "removed":
             raise StartRefused(404, "Agent not found")
-        if not self.facts.agent_direct_start(workspace, member):
+        # A direct start leaves out room sharing.
+        if not self.access.can_use_agent(viewer, member, room_sharing=False):
             raise StartRefused(403, "You do not have access to this agent")
-        if self.facts.personal_agent(workspace, member.agent_name):
+        if member.builtin_assistant:
             raise StartRefused(403, PERSONAL_ONLY, detail=True)
         return member, content
 
@@ -150,46 +140,40 @@ class GuestLinkFacts:
 class GuestAgentRights(Protocol):
     def is_guest(self, email: str | None) -> bool: ...
 
-    def guest_owner_can_connect(self, room: RequestRoom, agent: RequestAgent) -> bool: ...
+    def guest_owner_can_connect(self, room: Room, agent: Agent) -> bool: ...
 
     def session_link(self, email: str) -> GuestLinkFacts | None: ...
 
-    def supports_guest_turns(self, agent: RequestAgent) -> bool: ...
+    def supports_guest_turns(self, agent: Agent) -> bool: ...
 
-    def supports_scoped_turns(self, agent: RequestAgent) -> bool: ...
-
-    def lists_agent(self, room: RequestRoom, agent: RequestAgent) -> bool: ...
+    def supports_scoped_turns(self, agent: Agent) -> bool: ...
 
     def now(self) -> datetime: ...
 
 
 class RoomRequestFacts(Protocol):
-    def personal_agent(self, agent: RequestAgent) -> bool: ...
+    def explicit_act(self, email: str, agent: Agent) -> bool: ...
 
-    def personal_room(self, room: RequestRoom) -> bool: ...
+    def people(self, room: Room) -> Collection[str]: ...
 
-    def explicit_act(self, email: str, agent: RequestAgent) -> bool: ...
+    def has_agent(self, room: Room, agent: Agent) -> bool: ...
 
-    def people(self, room: RequestRoom) -> Collection[str]: ...
+    def room_grants(self, room: Room, agent: Agent, email: str) -> Collection[AgentGrant]: ...
 
-    def has_agent(self, room: RequestRoom, agent: RequestAgent) -> bool: ...
-
-    def room_grants(self, room: RequestRoom, agent: RequestAgent, email: str) -> Collection[AgentGrant]: ...
-
-    def room_setting(self, room: RequestRoom, owner: str) -> SharingSetting | None: ...
+    def room_setting(self, room: Room, owner: str) -> SharingSetting | None: ...
 
 
 class IssueRequestFacts(Protocol):
-    def request_access_in_room(self, room: RequestRoom, agent: RequestAgent, email: str) -> SharingMode | None: ...
+    def request_access_in_room(self, room: Room, agent: Agent, email: str) -> SharingMode | None: ...
 
 
 class RoomRequests(Protocol):
-    def room_request_access(self, workspace: str, room: RequestRoom | None, agent: RequestAgent | None,
+    def room_request_access(self, workspace: str, room: Room | None, agent: Agent | None,
                             email: str | None) -> SharingMode: ...
 
 
 class SharingProjections(Protocol):
-    def for_room(self, room: RequestRoom, agents: Collection[RequestAgent], requester: str | None,
+    def for_room(self, room: Room, agents: Collection[Agent], requester: str | None,
                  people: set[str]) -> dict[str, SharingMode]: ...
 
     def shared_agents(self) -> set[str]: ...
@@ -205,9 +189,7 @@ class DiscoverySharingFact:
 
 
 class SharingProjectionFacts(Protocol):
-    def is_guest_agent(self, agent: RequestAgent) -> bool: ...
-
-    def room_batch(self, room: RequestRoom, agents: Collection[RequestAgent], requester: str,
+    def room_batch(self, room: Room, agents: Collection[Agent], requester: str,
                    people: set[str], read_room_sharing: bool) -> RoomRequestFacts: ...
 
     def discovery_sharing(self) -> Sequence[DiscoverySharingFact]: ...
@@ -228,7 +210,7 @@ class SharingProjectionOperations:
         if not agents or not requester:
             return {}
         ordinary = [agent for agent in agents if agent.status != "removed"
-                    and not self.facts.is_guest_agent(agent) and agent.agent_name != "yumi"]
+                    and not agent.guest and agent.agent_name != "yumi"]
         batch = None
         if ordinary and not self.guests.is_guest(requester):
             batch = self.facts.room_batch(room, ordinary, requester, people,
@@ -260,7 +242,7 @@ class RoomRequestAccess:
         self.guests = guests
         self.issues = issues
 
-    def room_request_access(self, workspace: str, room: RequestRoom | None, agent: RequestAgent | None,
+    def room_request_access(self, workspace: str, room: Room | None, agent: Agent | None,
                             email: str | None) -> SharingMode:
         if not agent or agent.status == "removed" or not email:
             return "no"
@@ -268,8 +250,8 @@ class RoomRequestAccess:
             return "yes" if self._guest_agent(room, agent, email) else "no"
         if self.guests.is_guest(email):
             return "yes" if self._guest_request(workspace, room, agent, email) else "no"
-        if self.rooms.personal_agent(agent):
-            return "yes" if room and self.rooms.personal_room(room) and email.lower() == (room.owner_email or "").lower() else "no"
+        if agent.builtin_assistant:
+            return "yes" if room and room.personal and email.lower() == (room.owner_email or "").lower() else "no"
         if self.rooms.explicit_act(email, agent):
             return "yes"
         if not room or room.service_id:
@@ -303,7 +285,7 @@ class RoomRequestAccess:
                 or (link.expires_at is not None and link.expires_at <= self.guests.now())):
             return False
         return ((link.approval_mode or "none") != "off" and self.guests.supports_guest_turns(agent)
-                and self.guests.lists_agent(room, agent))
+                and agent.agent_name in room.agents)
 
 
 @dataclass(frozen=True)
@@ -337,16 +319,9 @@ def stage_sharing_message(access: SharedEventAccess, messages: SharingMessages, 
 
 
 class HeldReleaseFacts(Protocol):
-    def room(self, workspace: str, name: str) -> RequestRoom | None: ...
+    def release_people(self, room: Room | None, issue_request: bool) -> Collection[str]: ...
 
-    def agent(self, workspace: str, name: str) -> RequestAgent | None: ...
-
-    def release_people(self, room: RequestRoom | None, issue_request: bool) -> Collection[str]: ...
-
-    def attached(self, room: RequestRoom, agent: RequestAgent) -> bool: ...
-
-    def room_request_access(self, workspace: str, room: RequestRoom, agent: RequestAgent,
-                            person: str | None) -> SharingMode: ...
+    def attached(self, room: Room, agent: Agent) -> bool: ...
 
     def service_act(self, workspace: str, service: str, person: str | None) -> bool: ...
 
@@ -420,27 +395,31 @@ async def stage_held_work(message: HoldableMessage, workspace: ApprovalWorkspace
 
 class HeldWork:
     def __init__(self, access: HeldReleaseFacts, messages: SharingMessages, tasks: HeldTasks, writes: HeldDecisionWrites,
-                 credentials: SharedEventAccess):
+                 credentials: SharedEventAccess, rooms: Rooms, agents: Agents, room_requests: RoomRequests):
         self.access = access
         self.messages = messages
         self.tasks = tasks
         self.writes = writes
         self.credentials = credentials
+        self.rooms = rooms
+        self.agents = agents
+        self.room_requests = room_requests
 
     def stage_held_decision(self, workspace: ApprovalWorkspace, request: ApprovalRecord, actor_label: str) -> None:
         requirements = request.policy_requirements
         original = requirements["service_trigger"]
         approved = request.status == STATUS_APPROVED
         wid = str(workspace.id)
-        room = self.access.room(wid, request.channel_name)
+        # Any status: a deleted room still releases or refuses its held request.
+        room = self.rooms.room(request.channel_name)
         person = (original.get("payload") or {}).get("sender_email")
         if approved and request.kind in (THREAD_KIND, ISSUE_KIND):
-            agent = self.access.agent(wid, request.requested_by)
+            agent = self.agents.agent(request.requested_by)
             owner = requirements.get("agent_owner")
             people = self.access.release_people(room, request.kind == ISSUE_KIND)
             if (not room or not agent or agent.owner_email != owner or person not in people or owner not in people
                     or not self.access.attached(room, agent)
-                    or self.access.room_request_access(wid, room, agent, person) == "no"):
+                    or self.room_requests.room_request_access(wid, room, agent, person) == "no"):
                 raise SharingDecisionRefused(403, "Agent sharing changed; this request can no longer start.")
         if approved and room and room.service_id and not self.access.service_act(wid, room.service_id, person):
             raise SharingDecisionRefused(403, "Service access was revoked; request cannot start")

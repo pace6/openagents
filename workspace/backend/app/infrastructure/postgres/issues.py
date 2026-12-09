@@ -221,12 +221,9 @@ class PostgresIssues:
             WorkspaceMembership.workspace_id == workspace, func.lower(User.email) == email.lower(),
         )).scalar_one_or_none()
 
-    def agent(self, name):
-        db, workspace = _db()
-        return db.get(WorkspaceMember, (workspace, name))
-
     def agent_author(self, agent):
-        member = self.agent(agent)
+        db, workspace = _db()
+        member = db.get(WorkspaceMember, (workspace, agent))
         return IssueAuthor(f"openagents:{agent}", member.display_name if member and member.display_name else agent)
 
     def link_room(self, issue, room, *, bot=False):

@@ -5,13 +5,8 @@ from sqlalchemy import select
 from app.business.agent_consent import ConsentScope
 from app.infrastructure.postgres.approvals import agent_owner_email
 from app.infrastructure.postgres.conversations import _scope_state
-from app.infrastructure.postgres.request_rights import room_request_access
-from app.models import ApprovalRequest, Channel, ChannelMember, User, WorkspaceMember
-from app.infrastructure.postgres.access_resources import (
-    can_view_channel,
-    channel_participant_emails,
-    is_workspace_member,
-)
+from app.models import ApprovalRequest, ChannelMember, User
+from app.infrastructure.postgres.access_resources import channel_participant_emails, is_workspace_member
 from app.services.access_model import create_grant
 
 
@@ -20,20 +15,6 @@ def _store():
 
 
 class PostgresConsentAccess:
-    def room(self, workspace, name):
-        return _store().db.execute(select(Channel).where(
-            Channel.workspace_id == workspace, Channel.name == name, Channel.status != "deleted",
-        )).scalar_one_or_none()
-
-    def visible(self, workspace, room):
-        store = _store()
-        return can_view_channel(store.db, workspace, store.authority.principal, room)
-
-    def lock_agent(self, workspace, name):
-        return _store().db.execute(select(WorkspaceMember).where(
-            WorkspaceMember.workspace_id == workspace, WorkspaceMember.agent_name == name,
-        ).with_for_update()).scalar_one_or_none()
-
     def people(self, room):
         return channel_participant_emails(_store().db, room)
 
@@ -49,9 +30,6 @@ class PostgresConsentAccess:
 
     def owner(self, workspace, agent):
         return agent_owner_email(_store().db, workspace, agent)
-
-    def request_access(self, workspace, room, agent, email):
-        return room_request_access(_store().db, workspace, room, agent, email)
 
 
 class PostgresConsentRequests:

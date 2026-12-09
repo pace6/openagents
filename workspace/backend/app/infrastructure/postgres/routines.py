@@ -6,14 +6,13 @@ from sqlalchemy import or_, select, update
 from sqlalchemy.orm.attributes import flag_dirty, flag_modified
 
 from app.business.routine_schedule import StoredSchedule
-from app.business.routines import QueueHistory, Routine, RoutineFire, RoutineReply, SourceRoom, TimedReply
+from app.business.routines import QueueHistory, Routine, RoutineFire, RoutineReply, TimedReply
 from app.infrastructure.postgres.conversations import _scope_state, open_read_scope
-from app.models import Channel, RoutineRecord, Workspace, WorkspaceMember
+from app.models import RoutineRecord, Workspace
 from app.services.event_store import (
     BetweenTimes, Channel as EventChannel, ChatKind, EventMatch, EventStore, ExactTarget, Latest, Order, POSTED,
     Projection, RoutineFire as FireRelation, Service, Since, WorkspaceEvents,
 )
-from app.services.personal_assistant import is_yumi
 
 
 def _store():
@@ -169,19 +168,3 @@ class PostgresRoutines:
     def stamp_fire(self, routine_id, when):
         _store().db.execute(update(RoutineRecord).where(RoutineRecord.id == routine_id).values(last_fired_at=when))
 
-
-class PostgresRoutineAccess:
-    def agent(self, name):
-        store = _store()
-        return store.db.get(WorkspaceMember, (store.workspace_id, name)) is not None
-
-    def personal_agent(self, name):
-        store = _store()
-        return is_yumi(store.db, store.workspace_id, name)
-
-    def source_room(self, name):
-        store = _store()
-        row = store.db.execute(select(Channel.name, Channel.status).where(
-            Channel.workspace_id == store.workspace_id, Channel.name == name,
-        )).one_or_none()
-        return SourceRoom(row.name, row.status) if row is not None else None

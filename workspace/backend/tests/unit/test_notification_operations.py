@@ -2,19 +2,22 @@ from datetime import timedelta
 
 import pytest
 
-from app.business.access import WorkspaceCredentials
+from app.business.access import Principal, WorkspaceCredentials
 from app.business.notifications import (
     InboxPage, NotificationDraft, NotificationOperations, NotificationQuery, NotificationRefused, NotificationStager,
     NotificationViewer,
 )
-from tests.fakes.notifications import CREDENTIALS, CUTOFF, PERSON, VIEWER, MemoryInbox
+from tests.fakes.notifications import CREDENTIALS, CUTOFF, PERSON, READER, VIEWER, MemoryInbox
+from tests.unit.shared_facts import MemoryAccess
 
 
 @pytest.fixture
 def inbox():
     memory = MemoryInbox()
     staging = NotificationStager(memory, memory)
-    return memory, NotificationOperations(memory, memory, memory, memory, lambda: CUTOFF,
+    access = MemoryAccess()
+    access.hidden[READER] = frozenset({"private"})
+    return memory, NotificationOperations(memory, memory, access, memory, lambda: CUTOFF,
                                           workspace_access=memory, staging=staging)
 
 
@@ -33,7 +36,7 @@ def test_personal_signals_and_approvals_share_audience_but_only_signals_have_the
     memory.add("other workspace approval", workspace_id="other", kind="approval")
     memory.approval_statuses[("workspace", "pending")] = "pending"
 
-    page = operations.list_notifications("workspace", VIEWER, NotificationQuery("active", False, 1, 1, ("mention", "approval")))
+    page = operations.list_notifications("workspace", READER, NotificationQuery("active", False, 1, 1, ("mention", "approval")))
 
     assert [row.id for row in page.rows] == ["approval"]
     assert page.unread_count == 2
@@ -48,7 +51,7 @@ def test_inbox_without_signal_kinds_shows_public_and_addressee_rows(inbox):
     memory.add("someone else's", recipient_email="other@test")
     memory.add("my signal", kind="mention")
 
-    page = operations.list_notifications("workspace", VIEWER, NotificationQuery(None, None, 50, 0, ()))
+    page = operations.list_notifications("workspace", READER, NotificationQuery(None, None, 50, 0, ()))
 
     assert {row.id for row in page.rows} == {"mine", "unaddressed"}
     assert page.unread_count == 2
@@ -56,10 +59,10 @@ def test_inbox_without_signal_kinds_shows_public_and_addressee_rows(inbox):
 
 def test_machine_cannot_list_personal_signals_or_mark_a_channel(inbox):
     memory, operations = inbox
-    viewer = NotificationViewer(False, None)
+    machine = Principal("machine", workspace_id="workspace")
     note = memory.add("signal", kind="dm", channel_name="private")
-    assert operations.list_notifications("workspace", viewer, NotificationQuery(None, None, 50, 0, ("dm",))) == InboxPage((), 0, {})
-    assert operations.mark_channel_read("workspace", viewer, "private") == 0
+    assert operations.list_notifications("workspace", machine, NotificationQuery(None, None, 50, 0, ("dm",))) == InboxPage((), 0, {})
+    assert operations.mark_channel_read("workspace", NotificationViewer(False, None), "private") == 0
     assert not note.is_read
     assert not memory.calls
 

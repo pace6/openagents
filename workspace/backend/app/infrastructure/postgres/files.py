@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import case, delete, func, or_, select, update
 
 from app.infrastructure.postgres.access_identity import verify_workspace_access
-from app.business.file_publications import PublicationRoom, TicketGrant
+from app.business.file_publications import TicketGrant
 from app.business.files import (
     AgentReader, FileReader, FileRejected, MachineReader, PersonReader, RightFact, RoomAudience, StorageUsage,
     reader_of,
@@ -22,7 +22,6 @@ from app.infrastructure.postgres.access_resources import (
     agent_usable_by,
     can_manage,
     can_read_file,
-    can_view_channel,
     channel_participant_emails,
     explain,
     file_metadata_many,
@@ -372,18 +371,7 @@ class PostgresFileAccess:
 
 
 class PostgresPublicationRooms:
-    """The facts of the room a new web project or live preview names."""
-
-    def room(self, reader, name):
-        db, workspace = _db()
-        room = db.execute(select(Channel).where(Channel.workspace_id == workspace, Channel.name == name)
-                          ).scalar_one_or_none()
-        if room is None:
-            return None
-        if room.status == "deleted":
-            # A deleted room has no visibility fact: Access is not asked, as before.
-            return PublicationRoom(True, None)
-        return PublicationRoom(False, can_view_channel(db, workspace, _principal(reader, workspace), room))
+    """Whether a one-to-one chat a new web project or live preview names holds a message."""
 
     def chat_has_message(self, first, second):
         db, workspace = _db()

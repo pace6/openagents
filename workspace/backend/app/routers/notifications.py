@@ -98,7 +98,7 @@ def list_notifications(
     query = NotificationQuery(status, is_read, limit, offset,
                               tuple(k.strip().lower() for k in (kinds or "").split(",") if k.strip()))
     with notification_operations(db, workspace.id, viewer=viewer) as operations:
-        page = operations.list_notifications(str(workspace.id), NotificationViewer(viewer.is_human, viewer.email), query)
+        page = operations.list_notifications(str(workspace.id), viewer, query)
     return success_response({
         "notifications": [_serialize_notification(row, page.approval_statuses.get(row.action_ref)) for row in page.rows],
         "unread_count": page.unread_count,

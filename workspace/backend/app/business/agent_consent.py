@@ -5,13 +5,14 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol
 
-from app.business.access import DecisionActor, SharedEventAccess
+from app.business.access import DecisionActor, Principal, SharedEventAccess
 from app.business.approval_cards import STATUS_APPROVED, request_text, resolution_text, serialize
 from app.business.approvals import ApprovalRecord, ApprovalWorkspace
 from app.business.conversations import UnitOfWork
 from app.business.notifications import NotificationDraft, NotificationStaging
+from app.business.shared_facts import Access, Agents, Room, Rooms
 from app.business.sharing import (
-    ApprovalPostDraft, RequestAgent, RequestRoom, SharingDecisionRefused, SharingMessages, SharingMode, stage_sharing_message,
+    ApprovalPostDraft, RoomRequests, SharingDecisionRefused, SharingMessages, stage_sharing_message,
 )
 
 
@@ -20,16 +21,13 @@ class ConsentScope(StrEnum):
     ROOM = "thread_agent_access_request"
 
 
-class ConsentAgent(RequestAgent, Protocol):
-    display_name: str | None
-
-
 @dataclass(frozen=True)
 class ConsentRequest:
     room: str
     agent: str
     requester: str | None
     scope: ConsentScope
+    viewer: Principal
 
 
 @dataclass(frozen=True)
@@ -57,15 +55,9 @@ class ConsentRequests(Protocol):
 
 
 class ConsentAccess(Protocol):
-    def room(self, workspace: str, name: str) -> RequestRoom | None: ...
+    def people(self, room: Room) -> Collection[str]: ...
 
-    def visible(self, workspace: str, room: RequestRoom) -> bool: ...
-
-    def lock_agent(self, workspace: str, name: str) -> ConsentAgent | None: ...
-
-    def people(self, room: RequestRoom) -> Collection[str]: ...
-
-    def attached(self, room: RequestRoom, agent: str) -> bool: ...
+    def attached(self, room: Room, agent: str) -> bool: ...
 
     def member(self, workspace: ApprovalWorkspace, email: str) -> bool: ...
 
@@ -73,11 +65,9 @@ class ConsentAccess(Protocol):
 
     def owner(self, workspace: str, agent: str) -> str | None: ...
 
-    def request_access(self, workspace: str, room: RequestRoom, agent: RequestAgent, email: str) -> SharingMode: ...
-
 
 class ConsentGrants(Protocol):
-    def grant(self, workspace: str, scope: ConsentScope, room: RequestRoom, agent: str,
+    def grant(self, workspace: str, scope: ConsentScope, room: Room, agent: str,
               requester: str, owner: str, note: str) -> None: ...
 
 
@@ -97,7 +87,8 @@ class ConsentPort(Protocol):
 class AgentConsent:
     def __init__(self, work: UnitOfWork, access: ConsentAccess, requests: ConsentRequests,
                  grants: ConsentGrants, messages: SharingMessages, notifications: NotificationStaging,
-                 credentials: SharedEventAccess):
+                 credentials: SharedEventAccess, rooms: Rooms, agents: Agents, room_access: Access,
+                 room_requests: RoomRequests):
         self.work = work
         self.access = access
         self.requests = requests
@@ -105,6 +96,15 @@ class AgentConsent:
         self.messages = messages
         self.notifications = notifications
         self.credentials = credentials
+        self.rooms = rooms
+        self.agents = agents
+        self.room_access = room_access
+        self.room_requests = room_requests
+
+    def _room(self, name):
+        """The room, unless it is missing or deleted."""
+        room = self.rooms.room(name)
+        return room if room is not None and room.status != "deleted" else None
 
     def pending_agent_access(self, workspace, room, agents, person):
         if not agents or not person:
@@ -127,17 +127,17 @@ class AgentConsent:
         if not person:
             raise ConsentRefused(403, "Sign in to request agent sharing")
         wid = str(workspace.id)
-        room = self.access.room(wid, query.room)
-        if room is None or not self.access.visible(wid, room):
+        room = self._room(query.room)
+        if room is None or not self.room_access.can_view_room(query.viewer, room):
             raise ConsentRefused(404, "Thread not found")
-        member = self.access.lock_agent(wid, query.agent)
+        member = self.agents.agent(query.agent, lock=True)
         people = self.access.people(room)
         owner = (member.owner_email or "").strip().lower() if member else None
         if (not member or member.status == "removed" or not owner or room.service_id
                 or person not in people or owner not in people or not self.access.member(workspace, person)
                 or not self.access.attached(room, query.agent)):
             raise ConsentRefused(403, "Join a thread with this agent and its owner to request sharing")
-        if self.access.request_access(wid, room, member, person) != "no":
+        if self.room_requests.room_request_access(wid, room, member, person) != "no":
             raise ConsentRefused(400, "You already have access to this agent in this thread")
         label = self.access.label(person)
         existing = self.requests.pending(wid, room.name, member.agent_name, person, query.scope)
@@ -174,8 +174,8 @@ class AgentConsent:
             raise SharingDecisionRefused(403, "Only the agent owner may decide this sharing request")
         if request.status == STATUS_APPROVED:
             wid = str(workspace.id)
-            member = self.access.lock_agent(wid, request.requested_by)
-            room = self.access.room(wid, request.channel_name)
+            member = self.agents.agent(request.requested_by, lock=True)
+            room = self._room(request.channel_name)
             people = self.access.people(room) if room else set()
             if (not member or member.status == "removed" or (member.owner_email or "").lower() != owner
                     or not room or person not in people or owner not in people

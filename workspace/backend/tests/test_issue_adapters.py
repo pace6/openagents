@@ -6,8 +6,9 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.business.access import Principal
 from app.business.issue_discussion import IssueCopyCollision, ParticipantFact
-from app.business.issues import IssueAttachmentReader, IssueAuthor, IssueDraft, IssueFilter, IssueLaneQuery, IssueListQuery
+from app.business.issues import IssueAuthor, IssueDraft, IssueFilter, IssueLaneQuery, IssueListQuery
 from app.business.knowledge import KnowledgeReads
 from app.infrastructure.postgres.conversations import open_read_scope
 from app.infrastructure.postgres.files import PostgresFileAccess, PostgresFileRecords
@@ -455,18 +456,6 @@ def test_latest_work_reply_ignores_agent_thinking(records):
         }
 
 
-def test_discussion_room_lookup_excludes_deleted_and_foreign_rooms(records):
-    """IssueDiscussionStore.room resolves only a live room in the current Workspace."""
-    local = records.channel("local", status="active")
-    records.channel("deleted", status="deleted")
-    records.channel("foreign", workspace=records.other, status="active")
-    with open_read_scope(records.db, records.workspace.id):
-        store = PostgresIssueDiscussionStore()
-        assert store.room("local") is local
-        assert store.room("deleted") is None
-        assert store.room("foreign") is None
-
-
 def test_discussion_copied_selects_the_receipt_by_issue_and_event(records):
     """IssueDiscussionStore.copied keys a receipt by both issue and event ID."""
     one = records.card("one", 1, title="One")
@@ -669,7 +658,7 @@ def test_discussion_file_facts_check_scope_active_state_and_readability(records)
     records.file("private", visibility="private")
     records.file("deleted", visibility="public", status="deleted")
     records.file("foreign", workspace=records.other, visibility="public")
-    reader = IssueAttachmentReader("human", "reader@example.test", "member")
+    reader = Principal("human", email="reader@example.test", role="member")
     with open_read_scope(records.db, records.workspace.id):
         facts = PostgresIssueDiscussionAccess(PostgresFileAccess()).file_facts(["public", "private", "deleted", "foreign"], reader)
     assert {file.file_id: readable for file, readable in facts} == {"public": True, "private": False}
@@ -682,7 +671,7 @@ def test_discussion_knowledge_facts_check_scope_active_state_and_readability(rec
     records.knowledge("private", visibility="private")
     records.knowledge("deleted", visibility="public", status="deleted")
     records.knowledge("foreign", workspace=records.other, visibility="public")
-    reader = IssueAttachmentReader("human", "reader@example.test", "member")
+    reader = Principal("human", email="reader@example.test", role="member")
     with open_read_scope(records.db, records.workspace.id):
         facts = PostgresIssueDiscussionFacts(PostgresFileAccess(), knowledge_reads).knowledge_facts(
             ["public", "private", "deleted", "foreign"], reader,
@@ -725,7 +714,7 @@ def test_knowledge_facts_only_include_the_workspaces_records_and_report_private_
                                       created_by="human:owner@example.test", owner="human:owner@example.test",
                                       visibility=visibility))
     records.db.flush()
-    reader = IssueAttachmentReader("human", "reader@example.test", "member")
+    reader = Principal("human", email="reader@example.test", role="member")
     adapter = PostgresIssueAttachmentsWithKnowledge(PostgresFileRecords(), PostgresFileAccess(), knowledge_reads)
     with open_read_scope(records.db, records.workspace.id):
         assert adapter.knowledge(["elsewhere"], reader) == adapter.knowledge(["missing"], reader) == []
@@ -741,7 +730,7 @@ def test_file_facts_only_include_local_files_and_do_not_publish_them(records):
                                   content_type="text/plain", storage_key=key, visibility=visibility,
                                   uploaded_by="human:owner@example.test", owner="human:owner@example.test"))
     records.db.flush()
-    reader = IssueAttachmentReader("human", "reader@example.test", "member")
+    reader = Principal("human", email="reader@example.test", role="member")
     adapter = PostgresIssueAttachments(PostgresFileRecords(), PostgresFileAccess())
     with open_read_scope(records.db, records.workspace.id):
         assert adapter.files(["elsewhere"], reader) == adapter.files(["missing"], reader) == []

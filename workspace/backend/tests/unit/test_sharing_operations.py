@@ -1,12 +1,13 @@
-from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
 
-from app.business.access import DecisionActor, ScopedMessageCredential, SharedMessageCredential, authorized_message
+from app.business.access import (
+    DecisionActor, Principal, ScopedMessageCredential, SharedMessageCredential, authorized_message,
+)
 from app.business.agent_consent import AgentConsent, ConsentRequest, ConsentScope
-from app.business.agent_sharing import AgentSharing, SharingActor, SharingRefused, grant_budget, grant_expiry
+from app.business.agent_sharing import AgentSharing, SharingRefused, grant_budget, grant_expiry
 from app.business.approval_cards import STATUS_APPROVED, STATUS_PENDING, STATUS_REJECTED
 from app.business.conversations import Message
 from app.business.room_approval import THREAD_KIND, RequestReviewer
@@ -15,24 +16,18 @@ from app.business.sharing import (
     agent_service_right, directory_hidden_agents, stage_held_work,
 )
 from tests.fakes.issues import MemoryWork
+from tests.unit.shared_facts import MemoryAccess, MemoryAgents, MemoryRooms, agent_value, room_value
 
 
-@dataclass
-class Agent:
-    agent_name: str = "reviewer"
-    status: str = "online"
-    owner_email: str = "owner@example.test"
-    display_name: str | None = None
-    purpose: str | None = None
+def Agent(agent_name="reviewer", owner_email="owner@example.test"):
+    """A request agent; the one named yumi is the built-in assistant."""
+    return agent_value(agent_name, owner_email=owner_email, builtin_assistant=agent_name == "yumi")
 
 
-@dataclass
-class Room:
-    id: str = "room-id"
-    name: str = "general"
-    status: str = "active"
-    owner_email: str = "owner@example.test"
-    service_id: str | None = None
+def Room(name="general", service_id=None, agents=("reviewer",)):
+    """A request room the reviewer is in; the one named personal is a personal room."""
+    return room_value(name, id="room-id", owner_email="owner@example.test", service_id=service_id,
+                      personal=name == "personal", agents=agents)
 
 
 class RoomFacts:
@@ -47,17 +42,10 @@ class RoomFacts:
         self.guest_live = False
         self.guest_turns = False
         self.scoped_turns = False
-        self.listed = False
         self.link = None
 
     def is_guest(self, email):
         return email.endswith("@guest.invalid")
-
-    def personal_agent(self, agent):
-        return agent.agent_name == "yumi"
-
-    def personal_room(self, room):
-        return room.name == "personal"
 
     def explicit_act(self, email, agent):
         self.calls.append("explicit")
@@ -81,9 +69,6 @@ class RoomFacts:
 
     def session_link(self, email):
         return self.link
-
-    def lists_agent(self, room, agent):
-        return self.listed
 
     def room_grants(self, room, agent, email):
         self.calls.append("room_grants")
@@ -149,12 +134,12 @@ def test_guest_requester_needs_live_link_with_turns_and_a_listed_agent():
     facts = RoomFacts()
     reads = RoomRequestAccess(facts, facts, facts)
     requester = "guest-caller@guest.invalid"
-    room, agent = Room(), Agent()
+    room, agent = Room(agents=()), Agent()
     assert reads.room_request_access("workspace", room, agent, requester) == "no"
     facts.link = GuestLinkFacts("workspace", room.name, False, True, None, "require")
     facts.guest_turns = True
     assert reads.room_request_access("workspace", room, agent, requester) == "no"
-    facts.listed = True
+    room = Room()
     assert reads.room_request_access("workspace", room, agent, requester) == "yes"
     facts.guest_turns = False
     assert reads.room_request_access("workspace", room, agent, requester) == "no"
@@ -205,18 +190,17 @@ def test_enabled_room_right_is_distinct_from_direct_start_and_service_act():
 
 def test_starter_authorization_reads_rules_in_the_order_of_each_entry():
     class Facts:
-        def agent(self, workspace, name):
-            raise AssertionError("blank agent request is refused before agent lookup")
-
         def service(self, workspace, key):
             return SimpleNamespace(id=key)
 
         def service_act(self, workspace, service):
             return False
 
-    operations = StarterAccess(Facts())
+    # No agent is known, so an agent lookup before the content check would answer 404.
+    operations = StarterAccess(Facts(), MemoryAgents(), MemoryAccess())
+    caller = Principal("human", email="caller@example.test")
     with pytest.raises(StartRefused, match="content is required") as agent:
-        operations.authorize_agent_start("workspace", "caller@example.test", "reviewer", " ")
+        operations.authorize_agent_start("workspace", caller, "reviewer", " ")
     with pytest.raises(StartRefused, match="You do not have access to this service") as service:
         operations.authorize_service_start("workspace", "caller@example.test", "service", " ")
     assert (agent.value.status, agent.value.detail) == (400, False)
@@ -287,14 +271,10 @@ class DecisionMemory(RoomFacts):
         self.commits = 0
         self.flushed = False
 
-    def room(self, workspace, name):
-        return self.room_row if name == self.room_row.name else None
-
-    def agent(self, workspace, name):
-        return self.agent_row if name == self.agent_row.agent_name else None
-
-    def lock_agent(self, workspace, name):
-        return self.agent(workspace, name)
+    @property
+    def shared(self):
+        """The shared Rooms and Agents holding this decision's room and agent."""
+        return MemoryRooms([self.room_row]), MemoryAgents([self.agent_row])
 
     def release_people(self, room, issue_request):
         return self.persons
@@ -344,6 +324,9 @@ class DecisionMemory(RoomFacts):
         self.commits += 1
 
 
+CALLER = Principal("human", email="caller@example.test")
+
+
 def decision_record(kind, status):
     return SimpleNamespace(
         id="request", channel_name="general", requested_by="reviewer", kind=kind, action="Review the report",
@@ -361,12 +344,8 @@ class ConsentRequestMemory(DecisionMemory):
         super().__init__()
         self.setting.mode = "no"
         self.requests = {}
-
-    def request_access(self, workspace, room, agent, email):
-        return self.room_request_access(workspace, room, agent, email)
-
-    def visible(self, workspace, room):
-        return room is self.room_row
+        self.room_access = MemoryAccess()
+        self.room_access.viewable_rooms.add((CALLER, self.room_row.name))
 
     def people(self, room):
         return self.persons
@@ -402,9 +381,10 @@ class ConsentRequestMemory(DecisionMemory):
 
 def test_direct_consent_reuses_the_pending_owner_request_without_a_deadline():
     memory = ConsentRequestMemory()
-    operations = AgentConsent(MemoryWork(), memory, memory, memory, memory, memory, memory)
+    operations = AgentConsent(MemoryWork(), memory, memory, memory, memory, memory, memory, *memory.shared,
+                              memory.room_access, memory)
     workspace = SimpleNamespace(id="workspace")
-    query = ConsentRequest("general", "reviewer", "caller@example.test", ConsentScope.DIRECT)
+    query = ConsentRequest("general", "reviewer", "caller@example.test", ConsentScope.DIRECT, CALLER)
 
     first = operations.request_agent_access(workspace, query)
     repeated = operations.request_agent_access(workspace, query)
@@ -418,20 +398,14 @@ def test_direct_consent_reuses_the_pending_owner_request_without_a_deadline():
 
 class DirectGrantsMemory:
     def __init__(self, grantee):
-        self.member_agent = Agent()
+        self.member_agent = agent_value("reviewer", owner_email="owner@example.test")
         self.grantee = grantee
         self.grants = set()
-
-    def agent(self, workspace, agent):
-        return self.member_agent if agent == self.member_agent.agent_name else None
+        # A direct grant is what makes the agent usable by the grantee.
+        self.access = MemoryAccess()
 
     def member(self, workspace, email):
-        return email == self.grantee
-
-    def personal(self, workspace, agent):
-        return False
-
-    personal_agent = personal
+        return email == self.grantee.email
 
     def labels(self, people):
         return {person: person for person in people}
@@ -441,39 +415,39 @@ class DirectGrantsMemory:
 
     def grant_agent(self, workspace, agent, email, actor, note):
         self.grants.add((workspace, agent, email))
+        self.access.usable_agents.add((self.grantee, agent))
 
     def revoke_agent(self, workspace, agent, email, actor):
         self.grants.remove((workspace, agent, email))
-
-    def agent_direct_start(self, workspace, agent):
-        return self.has_direct_grant(workspace, agent.agent_name, self.grantee)
+        self.access.usable_agents.discard((self.grantee, agent))
 
     def notify(self, workspace, draft):
         return None
 
 
 def test_only_the_agent_owner_can_grant_and_revoke_and_revoke_stops_new_starts():
-    grantee = "caller@example.test"
+    grantee = Principal("human", email="caller@example.test", workspace_id="workspace")
     memory = DirectGrantsMemory(grantee)
-    sharing = AgentSharing(MemoryWork(), memory, memory, memory, memory)
-    starter = StarterAccess(memory)
+    agents = MemoryAgents([memory.member_agent])
+    sharing = AgentSharing(MemoryWork(), memory, memory, memory, memory, MemoryRooms(), agents, memory.access)
+    starter = StarterAccess(memory, agents, memory.access)
     workspace = SimpleNamespace(id="workspace")
-    owner = SharingActor("human", "owner@example.test", None)
-    other = SharingActor("human", "other-admin@example.test", None)
+    owner = Principal("human", email="owner@example.test")
+    other = Principal("human", email="other-admin@example.test")
     agent = memory.member_agent.agent_name
     body = "Review the report"
 
     with pytest.raises(SharingRefused) as denied_grant:
-        sharing.grant_agent(workspace, other, agent, grantee, None)
+        sharing.grant_agent(workspace, other, agent, grantee.email, None)
     assert denied_grant.value.status == 403 and memory.grants == set()
 
-    sharing.grant_agent(workspace, owner, agent, grantee, None)
+    sharing.grant_agent(workspace, owner, agent, grantee.email, None)
     with pytest.raises(SharingRefused) as denied_revoke:
-        sharing.revoke_agent(workspace.id, other, agent, grantee)
+        sharing.revoke_agent(workspace.id, other, agent, grantee.email)
     assert denied_revoke.value.status == 403
     assert starter.authorize_agent_start(workspace.id, grantee, agent, body) == (memory.member_agent, body)
 
-    sharing.revoke_agent(workspace.id, owner, agent, grantee)
+    sharing.revoke_agent(workspace.id, owner, agent, grantee.email)
     with pytest.raises(StartRefused, match="You do not have access to this agent") as start:
         starter.authorize_agent_start(workspace.id, grantee, agent, body)
     assert start.value.status == 403 and memory.grants == set()
@@ -483,7 +457,8 @@ def test_only_the_agent_owner_can_grant_and_revoke_and_revoke_stops_new_starts()
 def test_consent_decision_stages_the_result_and_only_approval_stages_a_grant(status):
     memory = DecisionMemory()
     memory.agent_attached = True
-    operations = AgentConsent(memory, memory, memory, memory, memory, memory, memory)
+    operations = AgentConsent(memory, memory, memory, memory, memory, memory, memory, *memory.shared,
+                              MemoryAccess(), memory)
     record = decision_record(ConsentScope.ROOM, status)
     operations.stage_consent_decision(SimpleNamespace(id="workspace"), record,
                                       DecisionActor("owner@example.test", "Owner", "member"))
@@ -506,7 +481,7 @@ def test_held_decision_rechecks_current_attachment_and_right_before_releasing(st
     memory = DecisionMemory()
     memory.agent_attached = attached
     memory.setting.mode = mode
-    operations = HeldWork(memory, memory, memory, memory, memory)
+    operations = HeldWork(memory, memory, memory, memory, memory, *memory.shared, memory)
     record = decision_record(THREAD_KIND, status)
     workspace = SimpleNamespace(id="workspace")
 

@@ -11,6 +11,7 @@ from app.business.access import WorkspaceCredentials, WorkspaceRef, WorkspaceReq
 from app.business.conversations import UnitOfWork
 from app.business.room_names import PERSONAL_ONLY
 from app.business.rooms import RoomDraft, Rooms
+from app.business.shared_facts import Agents
 from app.business.routine_schedule import (
     IntervalSchedule, RoutineSchedule, RoutineScheduleInput, ScheduleRejected, StoredSchedule, compute_next_fires_at, describe_schedule,
     revise_schedule, validate_schedule, validate_timezone,
@@ -127,12 +128,6 @@ class QueueRoutine:
 
 
 @dataclass(frozen=True)
-class SourceRoom:
-    name: str
-    status: str | None
-
-
-@dataclass(frozen=True)
 class RoutineReply:
     message_type: str | None
     status: str
@@ -210,12 +205,6 @@ class Routines(Protocol):
     def stamp_fire(self, routine_id: str, when: datetime) -> None: ...
 
 
-class RoutineAccess(Protocol):
-    def agent(self, name: str) -> bool: ...
-    def personal_agent(self, name: str) -> bool: ...
-    def source_room(self, name: str) -> SourceRoom | None: ...
-
-
 class RoutineContext(Protocol):
     async def prepare(self, name: str, message: str, schedule: str, history: str | None) -> str: ...
 
@@ -245,11 +234,11 @@ def _next_fire(schedule: RoutineSchedule, tz: str | None) -> datetime:
 
 
 class RoutineOperations:
-    def __init__(self, work: UnitOfWork, routines: Routines, access: RoutineAccess,
+    def __init__(self, work: UnitOfWork, routines: Routines, agents: Agents,
                  rooms: Rooms, context: RoutineContext):
         self.work = work
         self.routines = routines
-        self.access = access
+        self.agents = agents
         self.rooms = rooms
         self.context = context
 
@@ -271,19 +260,20 @@ class RoutineOperations:
         agent = source.removeprefix("openagents:")
         if not agent:
             raise RoutineRejected(400, "source is required")
-        if not self.access.agent(agent):
+        if self.agents.agent(agent) is None:
             raise RoutineRejected(403, f"source '{source}' is not a member of this workspace")
         return agent
 
     def _source_room(self, name: str | None, *, required: bool) -> str | None:
-        room = self.access.source_room(name) if name or required else None
+        room = self.rooms.room(name) if name or required else None
         valid = room is not None and room.status not in (None, "deleted") and not room.name.startswith(("routine:", "routines:"))
         if required and not valid:
             raise RoutineRejected(400, "Source conversation not found")
         return room.name if valid else None
 
     def _find_queue(self, agent: str) -> tuple[str, RoomDraft | None]:
-        if self.access.personal_agent(agent):
+        found = self.agents.agent(agent)
+        if found is not None and found.builtin_assistant:
             raise PersonalRoutineAgent()
         name = f"routines:{agent}"
         if self.rooms.room(name) is not None:

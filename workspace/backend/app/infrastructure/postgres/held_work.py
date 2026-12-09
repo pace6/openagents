@@ -36,12 +36,6 @@ def _room(db, workspace, name):
 
 
 class PostgresHeldReleaseFacts:
-    def room(self, workspace, name):
-        return _room(_db(), workspace, name)
-
-    def agent(self, workspace, name):
-        return _db().get(WorkspaceMember, (workspace, name))
-
     def release_people(self, room, issue_request):
         db = _db()
         people = channel_participant_emails(db, room) if room else set()
@@ -51,9 +45,6 @@ class PostgresHeldReleaseFacts:
 
     def attached(self, room, agent):
         return _db().get(ChannelMember, (room.id, agent.agent_name)) is not None
-
-    def room_request_access(self, workspace, room, agent, person):
-        return room_request_access(_db(), workspace, room, agent, person)
 
     def service_act(self, workspace, service, person):
         db = _db()

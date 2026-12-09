@@ -13,7 +13,9 @@ from sqlalchemy.exc import IntegrityError
 
 from app.boundary import routines as routine_boundary, watches as watch_boundary
 from app.business import routine_schedule, routines, scheduling, watches
-from app.business.routines import EditRoutine, RoutineFire, RoutineReply, SourceRoom
+from app.business.access import Principal
+from app.business.routines import EditRoutine, RoutineFire, RoutineReply
+from tests.unit.shared_facts import room_value
 from app.models import Node, ThreadGuest, ThreadGuestLink, Workspace, WorkspaceMember
 from tests.characterization_helpers import machine, sign_in  # noqa: F401
 from tests.fakes.routines import MemoryRoutinePorts
@@ -50,7 +52,7 @@ def scheduler_boundary(db, monkeypatch):
     routine_store.agents.add("agent-alpha")
     timer_store = MemoryTimers(workspace=workspace["id"], clock=lambda: NOW)
     watch_ops = watches.WatchOperations(
-        watch_store, watch_store, watch_store, watch_store, watch_store, watch_store,
+        watch_store, watch_store, watch_store, watch_store, watch_store, watch_store, *watch_store.shared,
     )
     routine_ops = routines.RoutineOperations(
         routine_store, routine_store, routine_store, routine_store, routine_store,
@@ -178,7 +180,11 @@ def test_signed_viewer_can_stop_the_readable_watch_and_cannot_see_hidden_origins
     workspace = binding.workspace
     viewer = sign_in(workspace, "observer", "viewer")
     member = sign_in(workspace, "mia", "member")
-    binding.watches.rooms["private"] = watches.RoomRead(True, False)
+    binding.watches.unreadable_room("private")
+    # The signed viewer and member read the default origin; the viewer may use agent-alpha.
+    observer = Principal("human", email="observer@issue.test", role="viewer")
+    binding.watches.readable_room("origin", observer, Principal("human", email="mia@issue.test", role="member"))
+    binding.watches.room_access.usable_agents.add((observer, "agent-alpha"))
     assert_refusal(new_watch(client, workspace, headers=member, source="openagents:yumi", subject="private"),
                    403, "No access to the thread to watch")
     assert_refusal(new_watch(client, workspace, headers=member, source="openagents:yumi", subject="nope"),
@@ -422,9 +428,9 @@ def test_routine_patch_decodes_changed_values_without_resending_the_task(client,
     binding = scheduler_boundary
     workspace = binding.workspace
     binding.routines.source_rooms.update({
-        "new-source": SourceRoom("new-source", "active"),
-        "deleted": SourceRoom("deleted", "deleted"),
-        "routines:agent-alpha": SourceRoom("routines:agent-alpha", "active"),
+        "new-source": room_value("new-source"),
+        "deleted": room_value("deleted", status="deleted"),
+        "routines:agent-alpha": room_value("routines:agent-alpha"),
     })
     headers = machine(workspace)
     created = new_routine(client, workspace, hour=8, minute=30, days=[0], interval_minutes=None,
@@ -581,6 +587,11 @@ def test_workspace_gate_preserves_read_and_write_roles(client, scheduler_boundar
         "routines": (new_routine, lambda: scheduler_boundary.routines.rows),
         "timers": (new_timer, lambda: scheduler_boundary.timers.rows),
     }[kind]
+    # The signed member and viewer read the default origin and subject rooms.
+    people = (Principal("human", email="member@issue.test", role="member"),
+              Principal("human", email="viewer@issue.test", role="viewer"))
+    for room_name in ("origin", "work"):
+        scheduler_boundary.watches.readable_room(room_name, *people)
     previous_ids = set()
     for name, (headers, accepted) in credential_matrix.items():
         read = client.get(route(workspace, kind), headers=headers)

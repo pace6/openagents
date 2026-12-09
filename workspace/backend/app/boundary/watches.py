@@ -35,7 +35,7 @@ def watch_request(db, ref, token, authorization, *, stop=False, agent=None, iden
         allowed = verify_workspace_access(workspace, token, authorization)
         if allowed and identify:
             scope.viewer = resolve_viewer(db, workspace, token, authorization, agent_name=agent)
-        caller = WatchCaller(str(workspace.id), allowed, scope.viewer.machine if scope.viewer else False)
+        caller = WatchCaller(str(workspace.id), allowed, scope.viewer.machine if scope.viewer else False, scope.viewer)
         yield _operations, caller
 
 

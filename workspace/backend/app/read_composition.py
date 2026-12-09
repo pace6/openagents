@@ -141,7 +141,7 @@ from app.infrastructure.postgres.agent_hub import PostgresHubFacts
 from app.infrastructure.postgres.message_recall import PostgresRecallFacts, publish_recall
 from app.infrastructure.postgres.rooms import PostgresRoomAccess, PostgresRooms
 from app.infrastructure.postgres.shared_facts import PostgresAccess, PostgresAgents
-from app.infrastructure.postgres.routines import PostgresRoutineAccess, PostgresRoutines, open_routine_scope
+from app.infrastructure.postgres.routines import PostgresRoutines, open_routine_scope
 from app.infrastructure.postgres.due_jobs import PostgresDuePassWork
 from app.infrastructure.postgres.scheduled_messages import PostgresScheduledMessages
 from app.infrastructure.postgres.stop_history import PostgresStopHistory
@@ -160,6 +160,7 @@ from app.infrastructure.postgres.agent_consent import PostgresConsentAccess, Pos
 from app.infrastructure.postgres.agent_sharing import PostgresSharingGrants, PostgresSharingInvites, PostgresSharingMemberships
 from app.infrastructure.postgres.request_rights import (
     PostgresServiceAgreements, PostgresStarterFacts, open_room_request_scope, open_sharing_projections, room_request_access,
+    room_requests,
 )
 from app.infrastructure.postgres.held_work import PostgresHeldReleaseFacts, PostgresHeldTasks, PostgresSharingMessages
 from app.services import room_completion
@@ -342,7 +343,7 @@ def bind_read_ports():
                              PostgresFileEvents(file_changes), max_file_size, file_reads.bot_reader)
     bind_files(file_reads, file_writes, open_read_scope, follow_room_folder)
     bind_file_publications(FilePublications(work, file_records, file_content, file_access, PostgresPublicationRooms(),
-                                            PostgresPreviewTickets(), split_url))
+                                            PostgresPreviewTickets(), split_url, rooms, PostgresAccess()))
     issues, issue_signals = PostgresIssues(), PostgresIssueSignals()
     issue_attachments = PostgresIssueAttachmentsWithKnowledge(file_records, file_access, knowledge)
     issue_bridges = PostgresIssueBridges()
@@ -357,7 +358,7 @@ def bind_read_ports():
     room_lifecycle = RoomLifecycle(work, rooms, room_access, room_access, room_access, agents, access)
     bind_room_lifecycle(room_lifecycle, open_read_scope)
     routines = PostgresRoutines()
-    bind_routines(RoutineOperations(work, routines, PostgresRoutineAccess(), rooms,
+    bind_routines(RoutineOperations(work, routines, PostgresAgents(), rooms,
                                     RoutineContextPreparation()), open_routine_scope,
                   RoutineRequestOperations(PostgresWorkspaceRequestAccess()))
     commands = PostgresAgentCommands(work)
@@ -398,7 +399,7 @@ def bind_read_ports():
     delivery = RoomDelivery(invoke_hosted)
     run_routing = partial(run_with_async_effects, _background_scope)
     bind_sharing_reads(open_room_request_scope, open_sharing_projections)
-    bind_starter_access(StarterAccess(PostgresStarterFacts()), open_read_scope)
+    bind_starter_access(StarterAccess(PostgresStarterFacts(), agents, access), open_read_scope)
     bind_service_agreements(ServiceAgreements(work, PostgresServiceAgreements()), open_read_scope)
 
     def completion_access(room, agent, requester):
@@ -434,15 +435,17 @@ def bind_read_ports():
         PostgresPublicShareWork(schedule_effects), PostgresPublicArtifacts(knowledge), public_links,
         StoredPublicCopies(knowledge),
         public_approvals, StoredPublicShareArchive(), WorkspacePublicShareAddress(),
-        sharing_messages, sharing_credentials, notification_staging,
+        sharing_messages, sharing_credentials, notification_staging, rooms,
     )
     bind_public_shares(public_shares, open_read_scope)
-    held_work = HeldWork(PostgresHeldReleaseFacts(), sharing_messages, PostgresHeldTasks(), approvals, sharing_credentials)
+    held_work = HeldWork(PostgresHeldReleaseFacts(), sharing_messages, PostgresHeldTasks(), approvals, sharing_credentials,
+                         rooms, agents, room_requests)
     consent = AgentConsent(work, PostgresConsentAccess(), PostgresConsentRequests(), PostgresConsentGrants(),
-                           sharing_messages, notification_staging, sharing_credentials)
+                           sharing_messages, notification_staging, sharing_credentials, rooms, agents, access,
+                           room_requests)
     bind_agent_consent(consent, open_read_scope)
     bind_agent_sharing(AgentSharing(work, PostgresSharingMemberships(), PostgresSharingGrants(), PostgresSharingInvites(),
-                                   notification_staging), open_read_scope)
+                                   notification_staging, rooms, agents, access), open_read_scope)
     approval_operations = ApprovalOperations(
         work, approvals, PostgresApprovalPolicies(), approval_access, ModelApprovalApplicability(),
         PostgresApprovalSubjects(), approvals, PostgresApprovalMessages(posts, open_room_post_scope, schedule_parent_post),
@@ -460,14 +463,14 @@ def bind_read_ports():
     watch_store = PostgresWatches()
     watches = WatchOperations(watch_store, watch_store, PostgresWatchAccess(), PostgresWatchSubjects(),
                               PostgresWatchMessages(posts, open_room_post_scope, schedule_parent_post),
-                              WatchWakeDelivery(invoke_hosted))
+                              WatchWakeDelivery(invoke_hosted), rooms, agents, access)
     bind_watches(watches, WatchFollowUpRunner(watches), open_watch_scope)
     bind_due_jobs(DueJobs(PostgresDuePassWork(), timers, RoutineScheduling(work, routines, scheduled_messages),
                           watches, ApprovalExpiryRunner(approval_operations)))
     bind_room_messages(posts, open_room_post_scope)
     choice_facts = PostgresRoutingChoiceFacts()
     bind_routing_choice(
-        RoutingChoice(work, choice_facts, choice_facts, room, posts, RoutingChoiceDelivery(cloud_agent, audience),
+        RoutingChoice(work, choice_facts, room_requests, room, posts, RoutingChoiceDelivery(cloud_agent, audience),
                       rooms, agents, messages, access),
         partial(open_routing_choice_scope, open_room_post_scope), schedule_parent_post,
     )
@@ -476,9 +479,11 @@ def bind_read_ports():
     discussion = IssueDiscussions(PostgresIssueDiscussionWork(schedule_effects), issues,
                                   PostgresIssueDiscussion(knowledge), issue_access,
                                   issue_attachments, issue_signals, issue_approvals,
-                                  PostgresIssueWorkRooms(room_lifecycle, posts, open_room_post_scope, schedule_parent_post))
+                                  PostgresIssueWorkRooms(room_lifecycle, posts, open_room_post_scope, schedule_parent_post),
+                                  rooms, agents, messages, access)
     bind_issues(IssueOperations(work, issues, PostgresIssueBoards(), issue_signals,
-                                issue_attachments, rooms, issue_bridges, issue_access, issue_approvals, notification_staging),
+                                issue_attachments, rooms, issue_bridges, access, issue_approvals, notification_staging,
+                                agents),
                 discussion, open_read_scope)
 
     def append_history(db, message):

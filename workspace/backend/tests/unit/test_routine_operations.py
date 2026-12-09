@@ -8,9 +8,10 @@ from app.business.routine_schedule import (
 )
 from app.business.routines import (
     CancelRoutine, CreateRoutine, EditRoutine, PersonalRoutineAgent, QueueRoutine, Routine, RoutineCaller,
-    RoutineFire, RoutineOperations, RoutinePort, RoutineRejected, RoutineReply, SourceRoom, fallback_context,
+    RoutineFire, RoutineOperations, RoutinePort, RoutineRejected, RoutineReply, fallback_context,
 )
 from tests.fakes.routines import MemoryRoutinePorts
+from tests.unit.shared_facts import room_value
 
 
 @pytest.mark.parametrize("schedule, stored", [
@@ -92,8 +93,8 @@ async def test_a_personal_agent_cannot_have_a_queue(routines):
 @pytest.mark.parametrize("source", ["missing-thread", "other-private-thread", "routines:one", "routine:legacy", "gone"])
 async def test_legacy_hint_is_ignored_but_an_explicit_bad_source_is_rejected(routines, source):
     operations, ports = routines
-    ports.source_rooms["routines:one"] = SourceRoom("routines:one", "active")
-    ports.source_rooms["routine:legacy"] = SourceRoom("routine:legacy", "active")
+    ports.source_rooms["routines:one"] = room_value("routines:one")
+    ports.source_rooms["routine:legacy"] = room_value("routine:legacy")
     request = CreateRoutine("Name", "Task", "one", RoutineScheduleInput(interval_minutes=60))
     unlinked = await operations.agree_routine(CALLER, replace(request, channel=source))
     assert unlinked.source_channel_name is None

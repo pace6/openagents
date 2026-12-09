@@ -19,7 +19,7 @@ from app.business.public_shares import (
 from app.config import config
 from app.infrastructure.postgres.access import workspace_access_snapshot
 from app.infrastructure.postgres.conversations import PostgresUnitOfWork, _scope_state
-from app.models import Channel, FileRecord, PublicShare, Workspace, WorkspaceMember
+from app.models import FileRecord, PublicShare, Workspace, WorkspaceMember
 from app.infrastructure.postgres.access_resources import (
     Principal,
     can_manage,
@@ -90,11 +90,6 @@ class PostgresPublicArtifacts:
         if row is not None:
             return KnowledgeArtifact(row.id, str(row.workspace_id), row.status, row.title, row.slug, row.visibility,
                                      row.owner, row.created_by)
-
-    def room_exists(self, workspace, room):
-        return _db().execute(select(Channel).where(
-            Channel.workspace_id == workspace, Channel.name == room, Channel.status != "deleted",
-        )).scalar_one_or_none() is not None
 
     def caller(self):
         return PostgresArtifactActor(_scope_state.get().store.authority.principal, self.knowledge_reads)

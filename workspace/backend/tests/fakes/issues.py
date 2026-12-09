@@ -6,25 +6,52 @@ from datetime import date, datetime, timezone
 from types import SimpleNamespace
 from uuid import uuid4
 
+from app.business.access import Principal
 from app.business.conversations import Message
 from app.business.issue_discussion import (
     FileView, IssueCopyCollision, IssueDiscussions, KnowledgeView, ParticipantFact, RequestRight,
 )
-from app.business.issues import ACTIVE_STATUSES, CARD_GAP, IssueAttachmentReader, IssueAuthor, IssueLaneQuery, IssuePage, IssueRejected
+from app.business.issues import ACTIVE_STATUSES, CARD_GAP, IssueAuthor, IssueLaneQuery, IssuePage, IssueRejected
 from app.business.room_lifecycle import RoomLifecycleRejected
+from tests.unit.shared_facts import MemoryAccess as SharedMemoryAccess
+from tests.unit.shared_facts import MemoryAgents, MemoryMessages, room_value
+from tests.unit.shared_facts import MemoryRooms as SharedMemoryRooms
 
 
 ALICE = IssueAuthor("human:alice@example.net", "Alice")
 BOT = IssueAuthor("openagents:agent-alpha", "Alpha")
-READER = IssueAttachmentReader("human", "alice@example.net")
+READER = Principal("human", email="alice@example.net", workspace_id="workspace")
 ROTATION = SimpleNamespace(agent_name="agent-alpha", status="active", owner_email="owner@example.net")
 BETA = SimpleNamespace(agent_name="agent-beta", status="active", owner_email="beta-owner@example.net")
 
 
-def room(name, *, service=None, status="active", is_channel=False, workspace_id="workspace"):
-    return SimpleNamespace(id=name, name=name, title=name, status=status, service_id=service,
+def room(name, *, service=None, status="active", is_channel=False, workspace_id="workspace", visibility="public"):
+    return SimpleNamespace(id=name, name=name, title=name, status=status, service_id=service, visibility=visibility,
                            last_event_at=1, created_at=datetime.now(timezone.utc),
                            participants=[ROTATION], is_channel=is_channel, workspace_id=workspace_id)
+
+
+class CatalogRooms(SharedMemoryRooms):
+    """The shared Rooms over the issues' room catalog, as the issues' Workspace sees it."""
+
+    def __init__(self, issues):
+        super().__init__()
+        self.issues = issues
+
+    def room(self, name, *, lock=False):
+        found = next((candidate for candidate in self.issues.room_catalog.values()
+                      if candidate.name == name and candidate.workspace_id == self.issues.workspace_id), None)
+        if found is None:
+            return None
+        return room_value(found.name, id=found.id, status=found.status,
+                      visibility=getattr(found, "visibility", "public"))
+
+
+def issue_agents(issues):
+    """The shared Agents over the issues' agent records, so tests that add an agent there see it."""
+    agents = MemoryAgents()
+    agents.agents = issues.agents
+    return agents
 
 
 @dataclass
@@ -246,9 +273,6 @@ class MemoryIssues:
     def participant(self, email):
         return self.members.get(email.lower())
 
-    def agent(self, name):
-        return self.agents.get(name)
-
     def agent_author(self, agent):
         if agent == ROTATION.agent_name:
             return BOT
@@ -347,9 +371,6 @@ class MemoryRooms:
     def room(self, name):
         return self.by_name.get(name)
 
-    def can_view_room(self, reader, name):
-        return self.by_name[name].readable
-
     def retire(self, room):
         self.calls.append(("retire", room.name))
         room.status = "deleted"
@@ -430,27 +451,15 @@ class MemoryDiscussion:
         self.sharing_modes = {ROTATION.owner_email: "approval"}
         self.copies = {}
         self.copy_lookups = []
-        self.events = {"event": SimpleNamespace(
-            id="event", network_id="workspace", target="channel/existing-work",
-            type="workspace.message.posted", source=BOT.source, payload={"content": "Found it"},
-        )}
         self.appended = []
         self.files = {}
         self.knowledge = {}
-
-    def room(self, name):
-        return next((room for room in self.issues.room_catalog.values()
-                     if room.name == name and room.workspace_id == self.issues.workspace_id
-                     and room.status != "deleted"), None)
 
     def authors(self, issue):
         return []
 
     def active_agents(self):
         return list(self.issues.agents.values())
-
-    def event(self, event_id):
-        return self.events.get(event_id)
 
     def copied(self, issue_id, event_id):
         self.copy_lookups.append((issue_id, event_id))
@@ -499,7 +508,6 @@ class MemoryAccess:
         self.work = work
         self.allowed = allowed
         self.commits_before_request_check = []
-        self.private_room_readers = set()
         self.readable_files = {"visible": FileView("visible", "visible.txt", "text/plain", 5)}
         self.participants = {
             ("human", ALICE.source.removeprefix("human:")): ParticipantFact(ALICE.name),
@@ -509,15 +517,9 @@ class MemoryAccess:
     def participant(self, kind, key):
         return self.participants.get((kind, key))
 
-    def can_view_room(self, reader, name):
-        return name != "private" or reader.email in self.private_room_readers
-
     def can_request(self, agent, email):
         self.commits_before_request_check.append(len(self.work.commits))
         return RequestRight(False, self.allowed)
-
-    def public_room(self, room):
-        return room.name != "private"
 
     def owner_name(self, email):
         return "Beta owner" if email == BETA.owner_email else "The agent owner"
@@ -570,7 +572,13 @@ def issue_service(*, allowed=True, failure=False, event_writes=(True, True), iss
                                      title="Review", description="Check the evidence",
                                      participants=[{"source": BOT.source, "name": BOT.name}])
     work = issues.work
+    messages = MemoryMessages()
+    messages.messages["event"] = SimpleNamespace(
+        id="event", network_id="workspace", target="channel/existing-work",
+        type="workspace.message.posted", source=BOT.source, payload={"content": "Found it"},
+    )
     operation = IssueDiscussions(work, issues, MemoryDiscussion(work, issues), MemoryAccess(work, allowed),
                                  None, MemorySignals(work), MemoryBridges(issues.calls),
-                                 MemoryWorkRooms(work, issues, failure, event_writes))
+                                 MemoryWorkRooms(work, issues, failure, event_writes),
+                                 CatalogRooms(issues), issue_agents(issues), messages, SharedMemoryAccess())
     return operation, work, issues
