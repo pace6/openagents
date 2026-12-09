@@ -1,11 +1,14 @@
 """Regression coverage for cloud-agent replies in direct messages."""
 
 import asyncio
+from threading import Event
 import types
 import uuid
 
+import anyio
+import httpx
 import pytest
-from app.models import EventRecord, FileRecord
+from app.models import CloudAgentConfig, EventRecord, FileRecord
 from app.services import cloud_agent
 from app.services.cloud_agent import _build_conversation_context
 from sqlalchemy import select
@@ -63,6 +66,55 @@ def _quiet_cloud_side_effects(monkeypatch):
     monkeypatch.setattr(workflow, "advance_workflow", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(integrations, "relay_for_event", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(WatchFollowUpRunner, "wake_watchers", lambda *_args, **_kwargs: None)
+
+
+@pytest.mark.liveness
+def test_persons_dm_does_not_hold_a_request_worker_during_hosted_bot_run(
+    integration_app, workspace, db, monkeypatch,
+):
+    _quiet_cloud_side_effects(monkeypatch)
+    db.add(CloudAgentConfig(workspace_id=workspace["id"], agent_name="agent-alpha",
+                            provider="openai", model="test-model", api_key="test-key"))
+    db.commit()
+
+    async def check():
+        limiter = anyio.to_thread.current_default_thread_limiter()
+        original_tokens = limiter.total_tokens
+        limiter.total_tokens = 1
+        entered = asyncio.Event()
+        release = Event()
+        loop = asyncio.get_running_loop()
+        routed = []
+
+        def run_bot(workspace_id, snapshot):
+            targets = snapshot["metadata"]["target_agents"]
+            if "agent-alpha" in targets:
+                routed.append((workspace_id, targets))
+                loop.call_soon_threadsafe(entered.set)
+                assert release.wait(10)
+
+        monkeypatch.setattr(cloud_agent, "_run_cloud_invocation", run_bot)
+        transport = httpx.ASGITransport(app=integration_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            post = asyncio.create_task(client.post("/v1/events", json={
+                "type": "workspace.message.posted", "source": "human:test@example.com",
+                "target": "openagents:agent-alpha", "payload": {"content": "Hello"},
+                "visibility": "direct", "network": workspace["id"],
+            }, headers={"X-Workspace-Token": workspace["token"]}))
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=5)
+                assert routed == [(workspace["id"], ["agent-alpha"])]
+                assert not post.done()
+                assert limiter.borrowed_tokens == 0
+                probe = await asyncio.wait_for(client.get("/v1/events/delivery-capabilities"), timeout=5)
+                assert probe.status_code == 200
+            finally:
+                release.set()
+                limiter.total_tokens = original_tokens
+                response = await asyncio.wait_for(post, timeout=5)
+            assert response.status_code == 200, response.text
+
+    asyncio.run(check())
 
 
 def test_rejected_hosted_dm_keeps_the_callers_staged_attachment(workspace, db, monkeypatch):

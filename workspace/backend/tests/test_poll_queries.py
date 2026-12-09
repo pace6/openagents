@@ -48,6 +48,18 @@ def add(db, id='a', timestamp=10, **kw):
     return row
 
 
+def test_successive_poll_queries_reuse_a_fill_until_its_expiry(redis_memory):
+    key = "poll-page"
+    first = {"events": ["one"]}
+    newer = {"events": ["two"]}
+    assert cache.json_singleflight(key, 60, lambda: first) == first
+    assert cache.json_singleflight(key, 60, lambda: newer) == first
+
+    body, _ = redis_memory[key]
+    redis_memory[key] = body, time.monotonic() - 1
+    assert cache.json_singleflight(key, 60, lambda: newer) == newer
+
+
 def test_errors_not_cached_and_lock_released(redis_memory):
     def fail():
         raise ValueError('failed query')

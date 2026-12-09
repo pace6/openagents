@@ -1,5 +1,7 @@
 """Exercise the actual decoder arguments on both common MP4 index layouts."""
 import base64
+import hashlib
+import json
 import subprocess
 from unittest.mock import Mock
 
@@ -63,6 +65,25 @@ def test_poster_fault_returns_null_and_temporarily_blocks_retries(fault, tmp_pat
         assert vp.poster(store, str(tmp_path), key, 6, "mia") is None
     assert work.call_count == 1
     assert write.call_args.args[1:] == (b"", 60)
+
+
+def test_held_poster_slot_refuses_the_same_file_or_requester(tmp_path, monkeypatch):
+    store = LocalFileStore(tmp_path)
+    file_id = str(tmp_path / "clip")
+    other = str(tmp_path / "other")
+    key = store.save("team", "clip", "clip.mp4", b"sample")
+    cache_key = "file-poster:v5:" + hashlib.sha256(json.dumps([file_id, key, 6]).encode()).hexdigest()
+    monkeypatch.setattr(vp, "_active", {cache_key: "mia"})
+    monkeypatch.setattr(vp.cache, "get_bytes", lambda _key: None)
+    monkeypatch.setattr(vp.cache, "set_bytes", lambda *_: None)
+    monkeypatch.setattr(vp, "_sample", lambda *_: True)
+    monkeypatch.setattr(vp, "_decode", lambda *_: b"\xff\xd8poster")
+
+    with pytest.raises(vp.PosterBusy):
+        vp.poster(store, file_id, key, 6, "bob")
+    with pytest.raises(vp.PosterBusy):
+        vp.poster(store, other, key, 6, "mia")
+    assert vp.poster(store, other, key, 6, "bob")
 
 
 def test_real_av1(tmp_path):

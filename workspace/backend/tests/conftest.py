@@ -21,6 +21,19 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import sessionmaker
 
 
+def pytest_addoption(parser):
+    parser.addoption("--run-liveness", action="store_true", help="include opt-in liveness tests")
+
+
+def pytest_collection_modifyitems(config, items):
+    if config.getoption("--run-liveness"):
+        return
+    liveness = [item for item in items if item.get_closest_marker("liveness")]
+    if liveness:
+        items[:] = [item for item in items if not item.get_closest_marker("liveness")]
+        config.hook.pytest_deselected(items=liveness)
+
+
 def _refuse_database_connection():
     raise RuntimeError("No test database is bound to SessionLocal")
 

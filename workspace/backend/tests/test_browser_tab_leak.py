@@ -564,7 +564,7 @@ class TestBrowserSweep:
         assert stats["reaped"] == 0
         manager.close_tab.assert_not_awaited()
 
-    def test_retries_orphaned_session_release(self, client, db, monkeypatch):
+    def test_a_released_orphaned_session_is_not_claimed_again(self, client, db, monkeypatch):
         ws = _create_workspace(client)
         tab_id = self._add_tab(db, ws["id"], status="closed",
                                close_status="close_failed", idle_minutes=30)
@@ -577,6 +577,9 @@ class TestBrowserSweep:
         row = db.query(BrowserTab).filter_by(id=tab_id).one()
         assert row.session_closed is True
         assert row.close_status == "closed"
+
+        assert self._run_sweep(manager, monkeypatch)["released"] == 0
+        assert manager.close_tab.await_count == 1
 
     def test_failed_retry_stays_pending_with_bookkeeping(self, client, db, monkeypatch):
         ws = _create_workspace(client)

@@ -123,19 +123,25 @@ def test_policy_replacement_refuses_missing_workspace_then_admin_before_validati
     saved = operation.replace_policy(memory.workspace_row, "*", [PolicyRule("deploy", "allow")], caller)
     assert saved["saved"] == [{"kind": "deploy", "policy": "allow"}]
 
-def test_terminal_decision_uses_current_actor_and_checks_row_before_access(approvals):
+@pytest.mark.parametrize(("first", "second", "status"), [
+    (DecisionKind.REJECT, DecisionKind.APPROVE, "rejected"),
+    (DecisionKind.APPROVE, DecisionKind.REJECT, "approved"),
+])
+def test_terminal_decision_uses_current_actor_and_checks_row_before_access(approvals, first, second, status):
     memory, operation = approvals
     initial = operation.request_approval(memory.workspace_row, ActionApproval("task:review", "agent", "deploy", "Deploy"))
     caller = ApprovalCaller("reviewer@test", None, None)
     memory.calls.clear()
-    result = operation.decide_approval(memory.workspace_row, initial["id"], caller,
-                                       ApprovalDecision(DecisionKind.REJECT, None))
-    assert result.approval["status"] == "rejected"
-    assert memory.calls == ["open", "lock", "actor", "flush", "event credential",
-                            ("stage", "agent", "Current Name"), "resume", "flush", ("commit", ("rejected",))]
+    result = operation.decide_approval(memory.workspace_row, initial["id"], caller, ApprovalDecision(first, None))
+    assert result.approval["status"] == status
+    effects = ["open", "lock", "actor", "flush", "event credential",
+               ("stage", "agent", "Current Name"), "resume", "flush", ("commit", (status,))]
+    if first is DecisionKind.APPROVE:
+        effects.append(("delivery", True))
+    assert memory.calls == effects
     memory.calls.clear()
-    with pytest.raises(ApprovalRefused, match="Approval is already rejected") as error:
-        operation.decide_approval(memory.workspace_row, initial["id"], caller, ApprovalDecision(DecisionKind.APPROVE, None))
+    with pytest.raises(ApprovalRefused, match=f"Approval is already {status}") as error:
+        operation.decide_approval(memory.workspace_row, initial["id"], caller, ApprovalDecision(second, None))
     assert error.value.status == 400
     assert memory.calls == ["open", "lock", "rollback"]
 

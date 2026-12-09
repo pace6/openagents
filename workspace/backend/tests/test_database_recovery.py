@@ -3,12 +3,13 @@ import asyncio
 import sqlite3
 import threading
 
+import httpx
 import pytest
-from sqlalchemy import event
+from sqlalchemy import create_engine, event
 from sqlalchemy.exc import OperationalError, TimeoutError as PoolTimeoutError
 from sqlalchemy.pool import QueuePool
 
-from app import main
+from app import database, main
 from app.boundary.jobs import run_due_pass
 from app.database import get_db
 from app.infrastructure.postgres import due_jobs
@@ -69,6 +70,40 @@ def test_database_errors_are_retryable_and_readable_by_browser(client, monkeypat
     assert response.headers['access-control-allow-origin'] in ('*', origin)
     assert response.json()['code'] == 503
     assert 'private detail' not in response.text and 'SELECT secret' not in response.text
+
+
+@pytest.mark.liveness
+def test_readiness_fails_for_exhausted_pool_while_liveness_remains_responsive(monkeypatch):
+    engine = create_engine('sqlite://', poolclass=QueuePool, pool_size=1, max_overflow=0,
+                           pool_timeout=0.2, connect_args={'check_same_thread': False})
+    held = engine.connect()
+    waiting = threading.Event()
+    connect = engine.connect
+    def checked_connect():
+        waiting.set()
+        return connect()
+    monkeypatch.setattr(engine, 'connect', checked_connect)
+    monkeypatch.setattr(database, 'engine', engine)
+
+    async def exercise():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url='http://test') as client:
+            pending = asyncio.create_task(client.get('/ready'))
+            while not waiting.is_set():
+                await asyncio.sleep(0.001)
+            assert (await client.get('/health')).status_code == 200
+            assert not pending.done()
+            unavailable = await pending
+            assert unavailable.status_code == 503
+            assert unavailable.json()['database'] == 'unavailable'
+            held.close()
+            recovered = await client.get('/ready')
+            assert recovered.status_code == 200
+            assert recovered.json()['database'] == 'ok'
+    try:
+        asyncio.run(exercise())
+    finally:
+        held.close()
+        engine.dispose()
 
 
 def test_timer_pool_wait_does_not_block_event_loop(monkeypatch):

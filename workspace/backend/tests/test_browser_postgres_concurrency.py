@@ -1,18 +1,5 @@
 # -*- coding: utf-8 -*-
-"""
-Real-PostgreSQL concurrency tests for the browser maintenance CAS claims.
-
-These verify that the conditional-UPDATE claim used by the sweeper is a
-genuine cross-connection arbiter, which SQLite cannot demonstrate (its
-writer lock serialises everything). They need a real PostgreSQL server:
-
-    export TEST_DATABASE_URL=postgresql://user:pass@localhost:5432/openagents_test
-    pytest -m postgres tests/test_browser_postgres_concurrency.py
-
-Without TEST_DATABASE_URL the whole module is skipped. SQLite-based tests
-in test_browser_tab_leak.py cover the same logic as controlled-interleaving
-simulations; only this module exercises true concurrent transactions.
-"""
+"""PostgreSQL checks of browser writes using an earlier session snapshot."""
 
 import os
 import uuid
