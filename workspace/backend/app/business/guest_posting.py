@@ -15,7 +15,8 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Literal, Protocol
+from enum import Enum
+from typing import Protocol
 
 from app.business.conversations import AppendedMessage, Message, UnitOfWork
 from app.business.message_delivery import check_delivery_fingerprint, delivery_fingerprint, delivery_id
@@ -27,8 +28,19 @@ MAX_MESSAGE_CHARS = 8000
 MAX_KEY_CHARS = 128
 MAX_TOKEN_CHARS = 128
 
-FullBudget = Literal["guest", "link"]
+
+class FullBudget(Enum):
+    """The posting budget that is spent; the guest's is checked first."""
+    GUEST = "guest"
+    LINK = "link"
+
+
 Person = Callable[[], str | None]
+"""Resolves the signed-in person's email (lowercased, or None when no one is signed in) once, when needed.
+
+A guest-link rule calls it only where today's code reads the signed-in person: the invite check and an
+invite-only guest. It is never called for an open link, so no person is resolved where none is today.
+"""
 
 _MENTION = re.compile(r"(?<![\w@.])@([\w-]+)")
 

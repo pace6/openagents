@@ -55,7 +55,7 @@ from app.database import get_db
 from app.response import ResponseCode, json_response, success_response
 from app.boundary import guest_posting
 from app.business.guest_posting import (
-    MAX_MESSAGE_CHARS, BudgetFull, EmptyMessage, GuestPostRefused, GuestRemoved, GuestSessionEnded,
+    MAX_MESSAGE_CHARS, BudgetFull, EmptyMessage, FullBudget, GuestPostRefused, GuestRemoved, GuestSessionEnded,
     InviteSignInRequired, KeyConflict, KeyTooLong, LinkExpired, LinkReadOnly, LinkUnavailable, MessageTooLong,
     NotDelivered, NotInvited, OtherAgentNamed, SavedReceipt,
 )
@@ -354,8 +354,8 @@ _GUEST_REFUSALS = {
     NotDelivered: (502, "Your message couldn't be delivered. Try again."),
 }
 _FULL_BUDGETS = {
-    "guest": "You're posting too fast. Try again in a while.",
-    "link": "This thread is busy. Try again in a while.",
+    FullBudget.GUEST: "You're posting too fast. Try again in a while.",
+    FullBudget.LINK: "This thread is busy. Try again in a while.",
 }
 
 

@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy import or_, select, update
 
-from app.business.guest_posting import BudgetCheck, Guest, GuestLink
+from app.business.guest_posting import BudgetCheck, FullBudget, Guest, GuestLink
 from app.infrastructure.postgres.conversations import _scope_state
 from app.models import Channel, ThreadGuest, ThreadGuestLink, ThreadGuestRequest, Workspace
 from app.services.guest_identity import GUEST_DOMAIN
@@ -121,10 +121,10 @@ class PostgresGuestBudgets:
         guest_at = _now()
         if guest.saved and not _budget_available(db, ThreadGuest, guest.id, limits.guest_per_hour, limits.window,
                                                  guest_at):
-            return BudgetCheck("guest", guest_at, guest_at)
+            return BudgetCheck(FullBudget.GUEST, guest_at, guest_at)
         link_at = _now()
         if not _budget_available(db, ThreadGuestLink, link.id, limits.link_per_hour, limits.window, link_at):
-            return BudgetCheck("link", guest_at, link_at)
+            return BudgetCheck(FullBudget.LINK, guest_at, link_at)
         return BudgetCheck(None, guest_at, link_at)
 
     def charge(self, guest, link, limits, check):
@@ -134,9 +134,9 @@ class PostgresGuestBudgets:
                                session_hash=_sha(secrets.token_urlsafe(32)), last_seen_at=_now()))
             db.flush()
         if not _take_budget(db, ThreadGuest, guest.id, limits.guest_per_hour, limits.window, check.guest_at):
-            return "guest"
+            return FullBudget.GUEST
         if not _take_budget(db, ThreadGuestLink, link.id, limits.link_per_hour, limits.window, check.link_at):
-            return "link"
+            return FullBudget.LINK
         db.get(ThreadGuest, guest.id).last_seen_at = check.link_at
         return None
 

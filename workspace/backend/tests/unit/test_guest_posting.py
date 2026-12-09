@@ -6,7 +6,8 @@ from datetime import datetime, timezone
 import pytest
 
 from app.business.guest_posting import (
-    BudgetCheck, BudgetFull, Guest, GuestLink, GuestPosting, LinkOwnerRoom, LinkReadOnly, SavedReceipt,
+    BudgetCheck, BudgetFull, FullBudget, Guest, GuestLink, GuestPosting, LinkOwnerRoom, LinkReadOnly, NotDelivered,
+    SavedReceipt,
 )
 from tests.unit.shared_facts import MemoryAgents, MemoryRooms, agent_value, room_value
 from tests.unit.test_direct_messages import MemoryDirectMessages, MemoryWork
@@ -65,13 +66,13 @@ class Posting:
         self.operations = GuestPosting(self.work, MemoryGuestLinks(), self.budgets, None, self.messages,
                                        self.staging, rooms, agents)
 
-    def guest_post(self, content, key=None, *, can_post=True):
+    def guest_post(self, content, key=None, *, can_post=True, workspace_token=True):
         link = GuestLink("link", "workspace", "jam", False, True, True, False, "link", (), can_post, "none",
-                         True, True)
+                         workspace_token, True)
         return asyncio.run(self.operations.post_as_guest(link, "session", lambda: None, content, key))
 
-    def owner_post(self, content, key=None):
-        room = LinkOwnerRoom("workspace", "jam", True, True)
+    def owner_post(self, content, key=None, *, workspace_token=True):
+        room = LinkOwnerRoom("workspace", "jam", workspace_token, True)
         return asyncio.run(self.operations.post_as_link_owner(room, "Alex", content, key))
 
 
@@ -97,7 +98,7 @@ def test_guest_post_addresses_the_agent_by_the_name_people_see(posting, content,
     assert posting.work.saved[result.posted.message.id].payload["content"] == posted
 
 
-@pytest.mark.parametrize("full", ["guest", "link"])
+@pytest.mark.parametrize("full", [FullBudget.GUEST, FullBudget.LINK])
 def test_guest_budget_is_charged_after_routing_and_a_full_budget_never_routes(posting, full):
     first = posting.guest_post("Please review", key="first")
     retry = posting.guest_post("Please review", key="first")
@@ -112,9 +113,17 @@ def test_guest_budget_is_charged_after_routing_and_a_full_budget_never_routes(po
     assert list(posting.work.saved) == [first.posted.message.id]
 
 
+@pytest.mark.parametrize("workspace_token", [True, False], ids=["token", "no-token-login-required"])
 @pytest.mark.parametrize("poster", ["guest", "owner"])
-def test_a_keyed_post_echoes_its_key(posting, poster):
-    result = (posting.guest_post if poster == "guest" else posting.owner_post)("hello", key="client-key-123")
+def test_a_keyed_post_echoes_its_key(posting, poster, workspace_token):
+    post = posting.guest_post if poster == "guest" else posting.owner_post
+    if not workspace_token:
+        # Today's event guard: a Workspace with no token that requires login refuses the post (502).
+        with pytest.raises(NotDelivered):
+            post("hello", key="client-key-123", workspace_token=False)
+        assert posting.staging.routed == [] and posting.work.saved == {}
+        return
+    result = post("hello", key="client-key-123")
 
     saved = posting.work.saved[result.posted.message.id]
     assert result.current == saved

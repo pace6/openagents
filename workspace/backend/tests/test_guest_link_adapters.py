@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import event
 
-from app.business.guest_posting import Guest, GuestBudgetLimits, GuestLink
+from app.business.guest_posting import FullBudget, Guest, GuestBudgetLimits, GuestLink
 from app.infrastructure.postgres.conversations import open_read_scope
 from app.infrastructure.postgres.guest_links import PostgresGuestBudgets
 from app.models import ThreadGuest, ThreadGuestLink
@@ -16,7 +16,7 @@ from tests.test_scheduler_adapters import networks  # noqa: F401
 @pytest.mark.parametrize(("started", "count", "full", "charged"), [
     pytest.param(None, 0, None, 1, id="first-post"),
     pytest.param(timedelta(minutes=30), 1, None, 2, id="in-the-window"),
-    pytest.param(timedelta(minutes=30), 2, "guest", None, id="spent"),
+    pytest.param(timedelta(minutes=30), 2, FullBudget.GUEST, None, id="spent"),
     pytest.param(timedelta(minutes=61), 2, None, 1, id="window-restarts"),
 ])
 def test_budgets_are_checked_under_a_row_lock_and_charged_in_the_hour(db, networks, started, count, full, charged):
