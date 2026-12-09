@@ -126,7 +126,9 @@ def test_exception_also_discards_request_identity(sdk):
     assert sdk.call_count == 2
 
 
-def test_roles_reused_but_writes_and_transaction_boundaries_invalidate(db, sdk):
+def test_roles_reused_but_writes_and_transaction_boundaries_invalidate(db, sdk, monkeypatch):
+    # The separate presence write is covered by its own PostgreSQL test.
+    monkeypatch.setattr("app.services.presence.note_seen", lambda *_: None)
     ws = Workspace(name="A", slug="auth-a", password_hash="secret")
     user = User(email="a@example.com")
     db.add_all([ws, user]); db.flush()

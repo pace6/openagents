@@ -2354,7 +2354,7 @@ class TeamMemberUpdateRequest(BaseModel):
 
 
 def _team_rows(db: Session, workspace_id: str) -> List[dict]:
-    from app.services.presence import online
+    from app.business.presence import online
     rows = db.execute(
         select(User.email, User.display_name, User.avatar_url, WorkspaceMembership.role, WorkspaceMembership.created_at,
                WorkspaceMembership.last_seen_at)
@@ -2376,7 +2376,7 @@ def _team_rows(db: Session, workspace_id: str) -> List[dict]:
             "joinedAt": created_at.isoformat() if created_at else None,
             # Who is online, and when the others last used it (Pixel Team).
             "lastSeenAt": last_seen.isoformat() if last_seen else None,
-            "online": online(last_seen),
+            "online": online(last_seen, datetime.now(timezone.utc)),
         }
         for email, display_name, avatar_url, role, created_at, last_seen in rows
     ]

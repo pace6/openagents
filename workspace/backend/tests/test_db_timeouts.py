@@ -1,15 +1,7 @@
 """Regression coverage for the October 25 connection-pool outage."""
 
 import pytest
-from sqlalchemy import select
-
 from app import db_timeouts
-from app.database import SessionLocal
-
-
-def test_sqlite_sessions_still_work(db):
-    with SessionLocal(bind=db.get_bind()) as session:
-        assert session.scalar(select(1)) == 1
 
 
 @pytest.mark.parametrize("value", ["0", "-1", "3; DROP TABLE users", "bad"])

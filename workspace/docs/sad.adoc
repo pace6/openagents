@@ -555,6 +555,8 @@ Just before staging each wake, Watch asks `WatchAccess.event++_++write++_++allow
 
 `connect++_++agent` refuses a removed member. If the credential is the shared Workspace credential and authenticated no connection, `connect++_++agent` claims the member's established connection id when present. It otherwise uses the connection id supplied by the caller. For that claim, it refuses a malformed id and uses a matching connection only when it was migrated to use the shared Workspace credential.
 
+A ping does not store a lifecycle event. The operation commits when it saves presence. For a successful raw no-op ping, Boundary commits any identity refresh staged by that entry's sign-in check. A dedicated no-op heartbeat has no commit.
+
 `may++_++stream` allows the agent wake stream when the Workspace is on the agent-stream allowlist or its stored `realtime++_++stream` setting is exactly true. Otherwise the agent keeps polling.
 
 *W2. Admin: build the team.* Why: the team works together, each with the access the role allows.

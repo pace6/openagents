@@ -3,26 +3,20 @@
 A signed-in person's request to a workspace (access.resolve_user_role) notes
 the time on their membership row, at most once a minute per person and
 workspace in each worker, in a session of its own so a request's own
-transaction is never touched. Online = seen within ONLINE_SECONDS; the phone
-asks the server at least once a minute while it is open (Pixel Team), the web
-more often, so a person whose app is closed drops off within two minutes.
-Bots have their own presence (WorkspaceMember.status / heartbeats).
+transaction is never touched. Business Logic decides who is online from the
+stored time. Bots have their own presence (WorkspaceMember.status / heartbeats).
 """
 import logging
 import threading
 import time
-from datetime import datetime, timedelta, timezone
-from typing import Dict, Optional, Tuple
+from datetime import datetime, timezone
+from typing import Dict, Tuple
 
 from sqlalchemy import select, text, update
 
 logger = logging.getLogger(__name__)
 
 NOTE_EVERY_SECONDS = 60
-ONLINE_SECONDS = 120
-# The unit tests' SQLite shares one connection between sessions, so a commit
-# here would commit the request's own transaction too: off there unless a
-# test turns it on (tests/test_presence.py).
 
 _noted: Dict[Tuple[str, str], float] = {}
 _lock = threading.Lock()
@@ -57,14 +51,6 @@ def note_seen(workspace_id, email: str) -> None:
             db.commit()
     except Exception as e:  # presence must never fail a request
         logger.warning("presence: could not note %s in %s: %s", email, workspace_id, e)
-
-
-def online(last_seen: Optional[datetime], now: Optional[datetime] = None) -> bool:
-    if last_seen is None:
-        return False
-    if last_seen.tzinfo is None:
-        last_seen = last_seen.replace(tzinfo=timezone.utc)
-    return (now or datetime.now(timezone.utc)) - last_seen <= timedelta(seconds=ONLINE_SECONDS)
 
 
 def forget() -> None:

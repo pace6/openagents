@@ -18,11 +18,16 @@ def test_anonymous_access_depends_on_the_workspace_open_fact(open_without_token,
     assert allows_workspace(MemoryWorkspaceCredentials(open_without_token), minimum_role=None) is allowed
 
 
-@pytest.mark.parametrize(("role", "allowed"), [("viewer", True), (None, False)], ids=["viewer", "invalid-bearer"])
-def test_authoritative_bearer_decides_access_with_a_matched_machine_token(role, allowed):
-    """The signed role determines access whenever the bearer is authoritative."""
-    facts = MemoryWorkspaceCredentials(authoritative_bearer=True, token_matches=True, role=role)
-    assert allows_workspace(facts, minimum_role=None) is allowed
+@pytest.mark.parametrize(("authoritative_bearer", "token_matches", "role", "minimum_role", "allowed"), [
+    pytest.param(True, True, "viewer", None, True, id="viewer"),
+    pytest.param(True, True, None, None, False, id="invalid-bearer"),
+    pytest.param(False, True, None, "member", True, id="current-workspace-token"),
+    pytest.param(True, False, "owner", "member", True, id="signed-creator"),
+    pytest.param(False, False, None, "member", False, id="rotated-workspace-token"),
+])
+def test_workspace_credential_gate_decides_access(authoritative_bearer, token_matches, role, minimum_role, allowed):
+    facts = MemoryWorkspaceCredentials(authoritative_bearer=authoritative_bearer, token_matches=token_matches, role=role)
+    assert allows_workspace(facts, minimum_role=minimum_role) is allowed
 
 
 ADAM = Principal("human", email="adam@acme.test", role="admin")

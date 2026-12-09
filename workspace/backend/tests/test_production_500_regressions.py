@@ -31,8 +31,10 @@ def _miss_first_lookup(db, monkeypatch):
     monkeypatch.setattr(db, "execute", execute_after_race)
 
 
+@pytest.mark.postgres
 @pytest.mark.parametrize("invite", [False, True])
 def test_user_creation_race_preserves_outer_transaction(db, monkeypatch, invite):
+    """Checks PostgreSQL's named email constraint and savepoint recovery."""
     winner = User(email="race@example.com", display_name="Existing name")
     db.add(winner)
     db.commit()
@@ -68,8 +70,10 @@ def test_user_creation_does_not_swallow_other_constraints(db):
     assert db.execute(select(User)).scalar_one().email == "existing@example.com"
 
 
+@pytest.mark.postgres
 @pytest.mark.parametrize("invite", [False, True])
 def test_new_user_remains_owned_by_caller_transaction(db, invite):
+    """Checks PostgreSQL savepoint rollback with the caller's transaction."""
     if invite:
         access.get_or_create_user_by_email(db, "rollback@example.com")
     else:

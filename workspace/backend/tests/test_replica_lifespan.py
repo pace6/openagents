@@ -4,7 +4,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import app.main as main
-import app.database as database
 import app.browser as browser
 import app.boundary.browser_maintenance as maintenance
 
@@ -16,7 +15,6 @@ def test_replica_lifespan(monkeypatch, enabled):
     else:
         monkeypatch.setenv('BACKGROUND_JOBS_ENABLED', enabled)
     monkeypatch.setenv('THREADPOOL_TOKENS', '6')
-    monkeypatch.setattr(database, '_is_sqlite', False)
     started, cancelled = [], []
 
     async def job(name):
