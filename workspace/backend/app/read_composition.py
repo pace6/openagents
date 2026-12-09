@@ -599,7 +599,7 @@ def bind_read_ports():
 
     bind_message_writes(stage_produced_message, append_history)
 
-    from app.boundary.bridges import bind_bridges, receive_bridge_message, relay_bridge_event
+    from app.boundary.bridges import bind_bridges
     from app.business.bridges import Bridges
     from app.infrastructure.postgres.bridges import (
         BridgePlatformClients, IngestBridgeEffects, PostgresBindings, PostgresBridgePosts, PostgresBridgeRooms,
@@ -607,13 +607,14 @@ def bind_read_ports():
     )
     from app.services import integrations as legacy_integrations, workflow
 
-    bind_bridges(Bridges(
-        PostgresBindings(), PostgresBridgeRooms(), PostgresBridgePosts(stage_produced_message),
+    bridges = Bridges(
+        PostgresBindings(), PostgresBridgeRooms(), PostgresBridgePosts(),
         IngestBridgeEffects(lambda wid, event: cloud_agent.invoke_cloud_agents(wid, event),
                             lambda wid, event: workflow.advance_workflow(wid, event)),
         BridgePlatformClients(), PostgresBridgeWork(), work, agents,
-    ))
-    legacy_integrations.bind_bridge_entries(receive_bridge_message, relay_bridge_event)
+    )
+    bind_bridges(bridges)
+    legacy_integrations.bind_bridge_entries(bridges.receive, bridges.relay)
     deferred = PostgresDeferredRouting(work, messages, approvals, notification_staging)
     bind_deferred_routing(RouteDeferred(work, deferred, deferred, delivery), run_routing)
     cloud_agent.bind_room_reply(post_hosted_room_reply, route_room_completion, classify_task_post)

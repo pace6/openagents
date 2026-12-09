@@ -154,9 +154,9 @@ TEMPORARY_IMPORTS = {
 }
 BRIDGE_RECEIVERS = ("app.services", "app.infrastructure", "app.business", "app.mods")
 MESSAGE_STAGING_OWNERS = {
+    "app.infrastructure.postgres.bridges": "Service integrations",
     "app.services.guest_links": "Sharing/Access",
     "app.services.workflow": "Workflow",
-    "app.services.integrations": "Service integrations",
 }
 LEGACY_STARTUP_BRIDGES = {
     ("app.services.message_staging", "stage_message",
@@ -948,7 +948,9 @@ def test_startup_audit_detects_a_boundary_callback_stored_on_an_object():
 
 def test_message_staging_bridge_owners_match_its_legacy_callers(audit_source):
     callers = set()
-    for module, path in (*sources_in("services"), ("app.main", BACKEND / "app" / "main.py")):
+    staging_callers = (*sources_in("services"), *sources_in("infrastructure"),
+                       ("app.main", BACKEND / "app" / "main.py"))
+    for module, path in staging_callers:
         if module == "app.services.message_staging":
             continue
         for node in audit_source.nodes(path):

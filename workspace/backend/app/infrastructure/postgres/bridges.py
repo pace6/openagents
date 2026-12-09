@@ -98,10 +98,9 @@ class PostgresBridgeRooms:
 
 
 class PostgresBridgePosts:
-    def __init__(self, stage_message):
-        self.stage_message = stage_message
-
     def stage(self, post):
+        from app.services.message_staging import stage_message
+
         ingest = _ingest.get()
         workspace = ingest.workspace
         event = Event(
@@ -111,8 +110,7 @@ class PostgresBridgePosts:
         )
         notices = []
         try:
-            asyncio.run(self.stage_message(event, workspace, ingest.db, token=workspace.password_hash,
-                                           notices=notices))
+            asyncio.run(stage_message(event, workspace, ingest.db, token=workspace.password_hash, notices=notices))
         except EventRejected as exc:
             raise BridgePostRejected(exc.reason) from exc
         return AppendedMessage(Message(

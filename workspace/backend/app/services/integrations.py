@@ -11,7 +11,7 @@ from sqlalchemy import select
 
 from app import cache
 from app.business.bridges import (
-    BridgedMessage, NamedSender, _display_name as _display_name, channel_name_for as channel_name_for,
+    BridgedMessage, NamedSender, RelayMessage, _display_name as _display_name, channel_name_for as channel_name_for,
     conversation_key as conversation_key, parse_channel_name as parse_channel_name,
     split_conversation_key as split_conversation_key,
 )
@@ -105,7 +105,10 @@ def resolve_binding_for_channel(
 
 
 def relay_for_event(workspace_id: str, event: dict) -> None:
-    _relay_bridge(workspace_id, event)
+    _relay_bridge(RelayMessage(
+        workspace_id, event.get("type"), event.get("source"), event.get("target"),
+        event.get("payload"), event.get("metadata"),
+    ))
 
 
 def _send_telegram(bot_token: str, chat_id: str, sender: str, content: str) -> None:
