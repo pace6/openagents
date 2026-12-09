@@ -557,17 +557,30 @@ def bind_read_ports():
         partial(open_routing_choice_scope, open_room_post_scope), schedule_parent_post,
     )
     bind_message_staging(posts, direct, open_read_scope, schedule_parent_post)
+    from app.boundary.guest_links import bind_guest_link_operations
     from app.boundary.guest_posting import bind_guest_posting
+    from app.business.guest_links import GuestLinkSettings
     from app.business.guest_posting import GuestPosting
     from app.infrastructure.postgres.guest_links import (
-        PostgresGuestBudgets, PostgresGuestLinks, PostgresGuestRequests,
+        GuestInvitationEmail, PostgresGuestBudgets, PostgresGuestLinkDetails, PostgresGuestLinks,
+        PostgresGuestLinkSettingsStore, PostgresGuestRequests,
     )
 
+    guest_links = PostgresGuestLinks()
+    guest_posting = GuestPosting(work, guest_links, PostgresGuestBudgets(), PostgresGuestRequests(), messages,
+                                 posts, rooms, agents)
     bind_guest_posting(
-        GuestPosting(work, PostgresGuestLinks(), PostgresGuestBudgets(), PostgresGuestRequests(), messages, posts,
-                     rooms, agents),
+        guest_posting,
         open_read_scope,
         partial(open_room_post_scope, parent_owns_commit=True, schedule=schedule_parent_post),
+    )
+    from app.services.guest_links import _now as guest_link_now
+    from app.services.guest_links import channel_agents, pinned_for_share, send_invites
+
+    bind_guest_link_operations(
+        guest_posting, guest_links, PostgresGuestLinkDetails(channel_agents, pinned_for_share),
+        GuestLinkSettings(PostgresGuestLinkSettingsStore(), GuestInvitationEmail(send_invites), work, guest_link_now),
+        open_read_scope,
     )
     issue_access =PostgresIssueDiscussionFacts(file_access, knowledge)
     discussion = IssueDiscussions(PostgresIssueDiscussionWork(schedule_effects), issues,

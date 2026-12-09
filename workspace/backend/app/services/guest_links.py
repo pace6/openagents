@@ -38,7 +38,11 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.business.conversations import GuestHistory, Message, RoomHistory, UnknownHistoryCursor
+from app.business.conversations import Message
+from app.business.guest_links import (
+    ACCESS_MODES, MAX_INVITES, GuestMessagePage, LinkError, SavedGuestLink, normalize_emails, parse_expiry, public_message,
+    room_message_page,
+)
 from app.models import (
     Channel,
     ChannelMember,
@@ -52,7 +56,7 @@ from app.models import (
 )
 from app.naming import has_unsafe_chars, sanitize_inline
 from app.boundary.conversations import conversation_reads
-from app.services.guest_identity import GUEST_CAPABILITY, GUEST_DOMAIN, is_guest_email, is_guest_source
+from app.services.guest_identity import GUEST_CAPABILITY, GUEST_DOMAIN, is_guest_email
 from app.services.event_store import (
     Channel as EventChannel,
     EventMatch,
@@ -72,16 +76,6 @@ MAX_EXCERPTS = 40
 MAX_EXCERPT_CHARS = 8000
 MAX_TOTAL_EXCERPT_CHARS = 60000
 MAX_GUESTS_PER_LINK = 200
-
-
-class LinkError(Exception):
-    """A refusal to show the caller, with its HTTP status."""
-
-    def __init__(self, status: int, message: str, data=None):
-        super().__init__(message)
-        self.status = status
-        self.message = message
-        self.data = data
 
 
 def _now() -> datetime:
@@ -147,16 +141,7 @@ def clean_name(raw: Optional[str], limit: int) -> str:
 # ---------------------------------------------------------------------------
 
 def _parse_expiry(raw: Optional[str]) -> Optional[datetime]:
-    if raw in (None, "", "never"):
-        return None
-    try:
-        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
-    except ValueError:
-        raise LinkError(400, "link_expires_at must be an ISO-8601 timestamp, or null for never")
-    dt = _aware(dt)
-    if dt <= _now():
-        raise LinkError(400, "link_expires_at must be in the future")
-    return dt
+    return parse_expiry(raw, _now)
 
 
 def _validate_publish(body) -> Tuple[str, str, str, str]:
@@ -346,7 +331,7 @@ def publish(db: Session, body, owner, *, setup_draft=None) -> dict:
         return _publish_result(db, winner, created=False)
     db.refresh(link)
     if invited:
-        send_invites(link, title, owner_name, invited)
+        send_invites(link.token, title, owner_name, invited)
     logger.info("share: published workspace=%s channel=%s signed_in=%s expires=%s",
                 wid, channel_name, owner is not None, expires_at.isoformat() if expires_at else "never")
     return _publish_result(db, link, created=True)
@@ -356,7 +341,7 @@ def publish(db: Session, body, owner, *, setup_draft=None) -> dict:
 # Link state
 # ---------------------------------------------------------------------------
 
-def serialize_link(link: ThreadGuestLink) -> dict:
+def serialize_link(link: ThreadGuestLink | SavedGuestLink) -> dict:
     return {
         "id": link.id,
         "channel": link.channel_name,
@@ -476,34 +461,6 @@ def _new_invited_guest(link: ThreadGuestLink, email: str, name: Optional[str] = 
                        session_hash=_sha(secrets.token_urlsafe(32)), last_seen_at=_now())
 
 
-def describe(db: Session, token: str, session: Optional[str], authorization: Optional[str] = None) -> dict:
-    link, workspace, channel = live_link(db, token, authorization)
-    guest = guest_for_session(db, link, session)
-    if guest is None and (link.access or "link") == "invited":
-        email = viewer_email(db, authorization)
-        g = guest_for_user(db, link, email) if email else None
-        guest = g if g is not None and g.revoked_at is None else None
-    # A conversation moved into someone's team workspace shouldn't tell guests
-    # that workspace's name; the small Share workspace's own name is fine.
-    is_share_ws = bool((workspace.settings or {}).get("openagents_share"))
-    mine = set(db.execute(select(WorkspaceMember.agent_name).where(
-        WorkspaceMember.workspace_id == str(workspace.id), WorkspaceMember.status != "removed",
-        WorkspaceMember.owner_email == guest_address(guest.id))).scalars()) if guest else set()
-    return {
-        "thread": {"name": channel.name, "title": channel.title},
-        "workspace": {"name": workspace.name if is_share_ws else f"Shared by {link.owner_name or 'the owner'}"},
-        "owner": {"name": link.owner_name or "Owner"},
-        "agents": [{**a, "mine": a["name"] in mine} for a in channel_agents(db, workspace, channel)],
-        "expiresAt": _aware(link.expires_at).isoformat() if link.expires_at else None,
-        "canPost": bool(link.can_post),
-        "approvalMode": link.approval_mode or "none",
-        "access": link.access or "link",
-        "allowGuestAgents": bool(link.allow_guest_agents and link.can_post),
-        "pinnedArtifact": pinned_for_share(db, workspace, channel),
-        "guest": {"id": guest.id, "name": guest.display_name} if guest else None,
-    }
-
-
 def create_guest(db: Session, token: str, name: Optional[str], authorization: Optional[str] = None) -> dict:
     link, _workspace, _channel = live_link(db, token, authorization)
     if not link.can_post:
@@ -534,73 +491,28 @@ def create_guest(db: Session, token: str, name: Optional[str], authorization: Op
     return {"guest": {"id": guest.id, "name": guest.display_name}, "session": session}
 
 
-def list_messages(db: Session, token: str, after: Optional[str], limit: int, before: Optional[str] = None,
-                  authorization: Optional[str] = None) -> dict:
-    link, workspace, channel = live_link(db, token, authorization)
-    return channel_messages(db, workspace, channel, after, limit, before)
-
-
 def channel_messages(db: Session, workspace: Workspace, channel: Channel, after: Optional[str], limit: int,
                      before: Optional[str] = None) -> dict:
     """One page of a thread's messages, in the shape guests (and the owner jam) read."""
-    limit = max(1, min(int(limit or 100), 200))
-    if after and before:
-        raise LinkError(400, "Use either 'after' or 'before', not both")
-    try:
-        with conversation_reads(db, workspace.id) as reads:
-            rows = reads.read_room(RoomHistory(channel.name, GuestHistory(limit + 1, after, before))).rows
-    except UnknownHistoryCursor as exc:
-        raise LinkError(400, str(exc)) from exc
-    page = rows[:limit]
-    if not after:
-        page.reverse()
-    return {"messages": [serialize_event(r) for r in page], "hasMore": len(rows) > limit}
+    with conversation_reads(db, workspace.id) as reads:
+        page = room_message_page(reads.read_room, channel.name, before, after, limit)
+    return serialize_page(page)
 
 
-# Metadata a guest may see. Everything else (routing traces, delivery
-# fingerprints, who an agent acted for) stays inside the workspace.
-_PUBLIC_METADATA = ("share_seed", "share_seed_kind", "share_owner", "share_request", "share_request_update",
-                    "share_released_from", "guest", "client_key", "reply_to", "in_reply_to",
-                    "message_kind", "attachments", "task_id", "run_id")
-_PUBLIC_PAYLOAD = ("content", "message_type", "sender_name", "sender_display_name", "sender_type", "attachments",
-                   "reply_to", "quote", "status", "progress", "title")
+def serialize_page(page: GuestMessagePage) -> dict:
+    return {"messages": [serialize_event(item) for item in page.messages], "hasMore": page.has_more}
 
 
-# Home folders in agent output ("Read › /home/alex/…") name the person's
-# account on their computer. Guests see "~/…" instead.
-_HOME_PATH = re.compile(r"(?:/home/|/Users/|[A-Za-z]:\\Users\\)[^/\\\s`'\")]+")
-
-
-_CLI_ERROR = re.compile(r"(?m)^\s*(?:API Error:|Claude error:|Error processing message:)")
-
-
-def _redact_home(text):
-    return _HOME_PATH.sub("~", text) if isinstance(text, str) else text
-
-
-def serialize_event(r: EventRecord | Message) -> dict:
-    payload = r.payload or {}
-    metadata = (r.metadata if isinstance(r, Message) else r.metadata_) or {}
-    source = r.source or ""
-    if source.startswith("human:") and not is_guest_source(source):
-        # A member's email never reaches a guest; their display name does.
-        source = "human:member"
-    public_payload = {k: payload[k] for k in _PUBLIC_PAYLOAD if k in payload}
-    if source.startswith("openagents:") and "content" in public_payload:
-        content = _redact_home(public_payload["content"])
-        if isinstance(content, str) and _CLI_ERROR.search(content):
-            # An agent CLI's own error (account, model, request ids) is for the
-            # owner's eyes; the guest learns only that the run failed.
-            content = _CLI_ERROR.split(content)[0].rstrip() or "The agent couldn't finish this request."
-        public_payload["content"] = content
+def serialize_event(r: Message) -> dict:
+    message = public_message(r)
     return {
-        "id": r.id,
-        "type": r.type,
-        "source": source,
-        "target": r.target,
-        "payload": public_payload,
-        "metadata": {k: metadata[k] for k in _PUBLIC_METADATA if k in metadata},
-        "timestamp": r.timestamp,
+        "id": message.id,
+        "type": message.type,
+        "source": message.source,
+        "target": message.target,
+        "payload": message.payload,
+        "metadata": message.metadata,
+        "timestamp": message.timestamp,
     }
 
 
@@ -712,29 +624,8 @@ def revoke(db: Session, workspace_id: str, link_id: str) -> ThreadGuestLink:
 
 # "none": guests' requests run at once; "owner": each waits for the owner's
 # approval; "off": guests can't ask the agent at all (their messages are comments).
-APPROVAL_MODES = ("none", "owner", "off")
 # What people say at setup → what's stored.
 AGENT_ACCESS = {"open": "none", "approval": "owner", "off": "off"}
-
-
-def set_approval_mode(db: Session, workspace_id: str, link_id: str, mode: str) -> ThreadGuestLink:
-    if mode not in APPROVAL_MODES:
-        raise LinkError(400, "approval_mode must be 'none' or 'owner'")
-    link = db.get(ThreadGuestLink, link_id)
-    if link is None or str(link.workspace_id) != str(workspace_id) or link.revoked_at is not None:
-        raise LinkError(404, "Link not found")
-    link.approval_mode = mode
-    db.commit()
-    return link
-
-
-def set_expiry(db: Session, workspace_id: str, link_id: str, raw: Optional[str]) -> ThreadGuestLink:
-    link = db.get(ThreadGuestLink, link_id)
-    if link is None or str(link.workspace_id) != str(workspace_id) or link.revoked_at is not None:
-        raise LinkError(404, "Link not found")
-    link.expires_at = _parse_expiry(raw)
-    db.commit()
-    return link
 
 
 # ---------------------------------------------------------------------------
@@ -1203,15 +1094,6 @@ def thread_browser(db: Session, workspace: Workspace, channel: Channel, tab_id: 
 # The owner's controls over guests
 # ---------------------------------------------------------------------------
 
-def set_can_post(db: Session, workspace_id: str, link_id: str, can_post: bool) -> ThreadGuestLink:
-    link = db.get(ThreadGuestLink, link_id)
-    if link is None or str(link.workspace_id) != str(workspace_id) or link.revoked_at is not None:
-        raise LinkError(404, "Link not found")
-    link.can_post = bool(can_post)
-    db.commit()
-    return link
-
-
 def list_guests(db: Session, workspace: Workspace, channel: Channel) -> List[dict]:
     link_ids = [l.id for l in links_for(db, str(workspace.id), channel.name)]
     if not link_ids:
@@ -1358,56 +1240,7 @@ def set_pinned(db: Session, workspace: Workspace, channel: Channel, kind: Option
 # Who can open the jam: anyone with the link, or invited emails only
 # ---------------------------------------------------------------------------
 
-ACCESS_MODES = ("link", "invited")
-_EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-MAX_INVITES = 200
-
-
-def _owned_link(db: Session, workspace_id: str, link_id: str) -> ThreadGuestLink:
-    link = db.get(ThreadGuestLink, link_id)
-    if link is None or str(link.workspace_id) != str(workspace_id) or link.revoked_at is not None:
-        raise LinkError(404, "Link not found")
-    return link
-
-
-def set_access(db: Session, workspace_id: str, link_id: str, access: str) -> ThreadGuestLink:
-    if access not in ACCESS_MODES:
-        raise LinkError(400, "access must be 'link' or 'invited'")
-    link = _owned_link(db, workspace_id, link_id)
-    link.access = access
-    db.commit()
-    return link
-
-
-def normalize_emails(raw) -> List[str]:
-    out = []
-    for e in raw or []:
-        e = str(e or "").strip().lower()
-        if not e:
-            continue
-        if not _EMAIL.match(e) or e.endswith("@" + GUEST_DOMAIN):
-            raise LinkError(400, f"Not an email address: {e}")
-        if e not in out:
-            out.append(e)
-    return out
-
-
-def add_invites(db: Session, workspace: Workspace, link_id: str, emails: List[str], inviter: str) -> tuple:
-    """Invite people by email; returns (link, newly added). Each new invitee gets an email with the link."""
-    link = _owned_link(db, str(workspace.id), link_id)
-    current = [e.lower() for e in (link.invited_emails or [])]
-    new = [e for e in normalize_emails(emails) if e not in current]
-    if len(current) + len(new) > MAX_INVITES:
-        raise LinkError(400, f"At most {MAX_INVITES} people per jam")
-    link.invited_emails = current + new
-    db.commit()
-    channel = db.execute(select(Channel).where(Channel.workspace_id == str(workspace.id),
-                                               Channel.name == link.channel_name)).scalar_one_or_none()
-    send_invites(link, channel.title if channel else "a jam", inviter, new)
-    return link, new
-
-
-def send_invites(link: ThreadGuestLink, title: str, inviter: str, emails: List[str]) -> None:
+def send_invites(token: str, title: str, inviter: str, emails: List[str]) -> None:
     for email in emails:
         try:
             from app.services.email import send_email
@@ -1415,19 +1248,7 @@ def send_invites(link: ThreadGuestLink, title: str, inviter: str, emails: List[s
             send_email(email, f"{inviter} invited you to “{title}” on OpenAgents",
                        f"<p>{escape(inviter)} invited you to the jam <b>{escape(title)}</b>, "
                        f"where you can talk with their agent.</p>"
-                       f"<p><a href=\"{guest_url(link.token)}\">Open the jam</a></p>"
+                       f"<p><a href=\"{guest_url(token)}\">Open the jam</a></p>"
                        f"<p>Sign in with {escape(email)} to open it.</p>")
         except Exception:
             logger.warning("share: invite email failed", exc_info=True)
-
-
-def remove_invite(db: Session, workspace: Workspace, link_id: str, email: str) -> ThreadGuestLink:
-    """Uninvite: they lose access to an invite-only jam at once (and can't post if it opens to the link later)."""
-    link = _owned_link(db, str(workspace.id), link_id)
-    email = (email or "").strip().lower()
-    link.invited_emails = [e for e in (link.invited_emails or []) if e.lower() != email]
-    for g in db.execute(select(ThreadGuest).where(ThreadGuest.link_id == link.id, ThreadGuest.email == email)).scalars():
-        if g.revoked_at is None:
-            g.revoked_at = _now()
-    db.commit()
-    return link

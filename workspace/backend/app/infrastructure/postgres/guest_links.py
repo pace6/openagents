@@ -1,4 +1,4 @@
-"""PostgreSQL adapters for guest posting (business/guest_posting.py)."""
+"""PostgreSQL adapters for guest links, settings and posts."""
 
 import hashlib
 import logging
@@ -8,9 +8,10 @@ from datetime import datetime, timezone
 
 from sqlalchemy import or_, select, update
 
+from app.business.guest_links import GuestLinkDescriptionFacts, LinkError, LinkInvitationFacts, SavedGuestLink
 from app.business.guest_posting import BudgetCheck, FullBudget, Guest, GuestLink
 from app.infrastructure.postgres.conversations import _scope_state
-from app.models import Channel, ThreadGuest, ThreadGuestLink, ThreadGuestRequest, Workspace
+from app.models import Channel, ThreadGuest, ThreadGuestLink, ThreadGuestRequest, Workspace, WorkspaceMember
 from app.services.guest_identity import GUEST_DOMAIN
 
 MAX_SESSION_CHARS = 128
@@ -113,6 +114,74 @@ def _budget_available(db, model, row_id, per_hour, window, now) -> bool:
     available = or_(model.post_window_started_at.is_(None), model.post_window_started_at < now - window,
                     model.post_window_count < per_hour)
     return bool(db.scalar(select(available).where(model.id == row_id).with_for_update(key_share=True)))
+
+
+class PostgresGuestLinkDetails:
+    def __init__(self, channel_agents, pinned_for_share):
+        self.channel_agents = channel_agents
+        self.pinned_for_share = pinned_for_share
+
+    def describe_facts(self, link, guest):
+        db = _db()
+        row = db.get(ThreadGuestLink, link.id)
+        workspace = db.get(Workspace, link.workspace)
+        room = db.execute(select(Channel).where(
+            Channel.workspace_id == link.workspace, Channel.name == link.room,
+        )).scalar_one()
+        guest_agents = frozenset(db.execute(select(WorkspaceMember.agent_name).where(
+            WorkspaceMember.workspace_id == link.workspace, WorkspaceMember.status != "removed",
+            WorkspaceMember.owner_email == guest.address,
+        )).scalars()) if guest else frozenset()
+        return GuestLinkDescriptionFacts(
+            room.title, workspace.name, bool((workspace.settings or {}).get("openagents_share")),
+            row.owner_name, _aware(row.expires_at), bool(row.allow_guest_agents),
+            tuple(self.channel_agents(db, workspace, room)), guest_agents, self.pinned_for_share(db, workspace, room),
+        )
+
+
+class PostgresGuestLinkSettingsStore:
+    def owned(self, workspace, link):
+        row = _db().get(ThreadGuestLink, link)
+        if row is None or str(row.workspace_id) != workspace or row.revoked_at is not None:
+            raise LinkError(404, "Link not found")
+        return LinkInvitationFacts(row.token, row.owner_name, row.access or "link", tuple(row.invited_emails or ()))
+
+    def save(self, link, field, value):
+        row = _db().get(ThreadGuestLink, link)
+        setattr(row, field, value)
+
+        def saved():
+            return SavedGuestLink(
+                row.id, row.channel_name, row.token, bool(row.can_post), row.approval_mode or "none",
+                row.access or "link", bool(row.allow_guest_agents), tuple(row.invited_emails or ()),
+                _aware(row.expires_at), _aware(row.revoked_at), _aware(row.created_at),
+            )
+
+        return saved
+
+    def invite_title(self, workspace, link):
+        db = _db()
+        row = db.get(ThreadGuestLink, link)
+        room = db.execute(select(Channel).where(
+            Channel.workspace_id == workspace, Channel.name == row.channel_name,
+        )).scalar_one_or_none()
+        return room.title if room else "a jam"
+
+    def revoke_invited_guest(self, link, email):
+        rows = _db().execute(select(ThreadGuest).where(
+            ThreadGuest.link_id == link, ThreadGuest.email == email,
+        )).scalars()
+        for guest in rows:
+            if guest.revoked_at is None:
+                guest.revoked_at = _now()
+
+
+class GuestInvitationEmail:
+    def __init__(self, send_invites):
+        self.send_invites = send_invites
+
+    def send(self, token, title, inviter, emails):
+        self.send_invites(token, title, inviter, emails)
 
 
 class PostgresGuestBudgets:

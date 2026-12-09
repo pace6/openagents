@@ -2,13 +2,9 @@
 
 from typing import Optional
 
+from app.business.guest_links import GUEST_DOMAIN, is_guest_source as is_guest_source
 
-GUEST_DOMAIN = "guest.invalid"
 GUEST_CAPABILITY = "guest_turns"
-
-
-def is_guest_source(source: Optional[str]) -> bool:
-    return bool(source) and source.startswith("human:") and source.lower().endswith("@" + GUEST_DOMAIN)
 
 
 def is_guest_email(email: Optional[str]) -> bool:

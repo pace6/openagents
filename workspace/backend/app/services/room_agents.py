@@ -281,11 +281,3 @@ def brought_by(db: Session, members) -> dict:
         guest = db.get(ThreadGuest, gid) if gid else None
         names[agent] = guest.display_name if guest else "a guest"
     return names
-
-
-def set_allow_guest_agents(db: Session, workspace_id: str, link_id: str, allow: bool) -> ThreadGuestLink:
-    from app.services.guest_links import _owned_link
-    link = _owned_link(db, workspace_id, link_id)
-    link.allow_guest_agents = bool(allow)
-    db.commit()
-    return link

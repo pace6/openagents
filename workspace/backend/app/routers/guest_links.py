@@ -50,6 +50,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.access import resolve_current_user, verify_workspace_access
+from app.boundary.guest_links import guest_link_reads, guest_link_settings, serialize_description
+from app.boundary.guest_posting import signed_in_person
 from app.boundary.routines import shared_routine_summaries
 from app.database import get_db
 from app.response import ResponseCode, json_response, success_response
@@ -266,21 +268,8 @@ def patch_link(link_id: str, body: LinkPatch, network: str, db: Session = Depend
     if err:
         return err
     try:
-        link = None
-        # Only the fields sent change: {"approval_mode": "owner"} keeps the expiry.
-        if "expires_at" in body.model_fields_set:
-            link = svc.set_expiry(db, str(workspace.id), link_id, body.expires_at)
-        if "approval_mode" in body.model_fields_set:
-            link = svc.set_approval_mode(db, str(workspace.id), link_id, body.approval_mode or "")
-        if "can_post" in body.model_fields_set:
-            link = svc.set_can_post(db, str(workspace.id), link_id, bool(body.can_post))
-        if "access" in body.model_fields_set:
-            link = svc.set_access(db, str(workspace.id), link_id, body.access or "")
-        if "allow_guest_agents" in body.model_fields_set:
-            from app.services.room_agents import set_allow_guest_agents
-            link = set_allow_guest_agents(db, str(workspace.id), link_id, bool(body.allow_guest_agents))
-        if link is None:
-            return _fail(svc.LinkError(400, "Nothing to change"))
+        with guest_link_settings(db, str(workspace.id)) as settings:
+            link = settings.update(str(workspace.id), link_id, body.model_dump(exclude_unset=True))
         return _ok({"link": svc.serialize_link(link)})
     except svc.LinkError as e:
         return _fail(e)
@@ -315,7 +304,11 @@ class GuestMessage(BaseModel):
 def describe_link(token: str, db: Session = Depends(get_db), x_guest_session: Optional[str] = Header(None),
                   authorization: Optional[str] = Header(None)):
     try:
-        return _ok(svc.describe(db, token, x_guest_session, authorization))
+        with guest_link_reads(db) as reads:
+            description = reads.describe(token, signed_in_person(db, authorization), x_guest_session)
+        return _ok(serialize_description(description))
+    except GuestPostRefused as exc:
+        return _refused(exc)
     except svc.LinkError as e:
         return _fail(e)
 
@@ -334,7 +327,11 @@ def guest_messages(token: str, after: Optional[str] = Query(None), before: Optio
                    limit: int = Query(100), db: Session = Depends(get_db),
                    authorization: Optional[str] = Header(None)):
     try:
-        return _ok(svc.list_messages(db, token, after, limit, before=before, authorization=authorization))
+        with guest_link_reads(db) as reads:
+            page = reads.messages(token, signed_in_person(db, authorization), before, after, limit)
+        return _ok(svc.serialize_page(page))
+    except GuestPostRefused as exc:
+        return _refused(exc)
     except svc.LinkError as e:
         return _fail(e)
 
@@ -802,8 +799,9 @@ def list_invites(link_id: str, network: str, db: Session = Depends(get_db),
     if err:
         return err
     try:
-        link = svc._owned_link(db, str(workspace.id), link_id)
-        return _ok({"access": link.access or "link", "emails": list(link.invited_emails or [])})
+        with guest_link_settings(db, str(workspace.id)) as settings:
+            link = settings.invites(str(workspace.id), link_id)
+        return _ok({"access": link.access, "emails": list(link.emails)})
     except svc.LinkError as e:
         return _fail(e)
 
@@ -817,10 +815,9 @@ def add_invites(link_id: str, network: str, body: InviteBody, db: Session = Depe
         return err
     user = resolve_current_user(db, authorization) if authorization else None
     try:
-        link0 = svc._owned_link(db, str(workspace.id), link_id)
-        inviter = (getattr(user, "display_name", None) or (user.email.split("@")[0] if user else None)
-                   or link0.owner_name or "Someone")
-        link, new = svc.add_invites(db, workspace, link_id, body.emails, inviter)
+        inviter = getattr(user, "display_name", None) or (user.email.split("@")[0] if user else None)
+        with guest_link_settings(db, str(workspace.id)) as settings:
+            link, new = settings.invite(inviter, str(workspace.id), link_id, body.emails)
         return _ok({"link": svc.serialize_link(link), "added": new})
     except svc.LinkError as e:
         return _fail(e)
@@ -833,7 +830,9 @@ def remove_invite(link_id: str, network: str, email: str, db: Session = Depends(
     if err:
         return err
     try:
-        return _ok({"link": svc.serialize_link(svc.remove_invite(db, workspace, link_id, email))})
+        with guest_link_settings(db, str(workspace.id)) as settings:
+            link = settings.uninvite(str(workspace.id), link_id, email)
+        return _ok({"link": svc.serialize_link(link)})
     except svc.LinkError as e:
         return _fail(e)
 

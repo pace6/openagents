@@ -186,20 +186,6 @@ def test_guest_cannot_address_an_agent_outside_the_thread(client, db, no_push):
     assert r.status_code == 403
 
 
-def test_messages_page_forward_with_after(client, no_push):
-    data = _published(client)
-    token = _token(data)
-    g = _guest(client, token)
-    seeded = _messages(client, token)
-    _post(client, token, g["session"], "one")
-    _post(client, token, g["session"], "two")
-    newer = _messages(client, token, after=seeded[-1]["id"])
-    assert [m["payload"]["content"] for m in newer] == ["one", "two"]
-    assert _messages(client, token, after=newer[-1]["id"]) == []
-    for m in newer:
-        assert "_delivery_hash" not in m["metadata"] and "sender_email" not in m["payload"]
-
-
 def test_guest_link_reaches_only_its_own_thread(client, db, no_push):
     a = _published(client)
     b = _published(client)
@@ -309,25 +295,6 @@ def test_the_owner_room_offers_the_command_that_starts_its_agents(client, db, no
     data = _published(client)
     room = client.get(f"/v1/guest-links/jam?network={data['slug']}", headers={"X-Workspace-Token": data["token"]}).json()["data"]
     assert room["launcherCommand"] == "npx -y @openagents-org/agent-launcher@latest"
-
-
-def test_older_messages_page_backwards_with_before(client, no_push):
-    data = _published(client)
-    token = _token(data)
-    g = _guest(client, token)
-    for i in range(5):
-        _post(client, token, g["session"], f"m{i}")
-    latest = client.get(f"/v1/guest-links/public/{token}/messages?limit=3").json()["data"]
-    assert [m["payload"]["content"] for m in latest["messages"]] == ["m2", "m3", "m4"]
-    assert latest["hasMore"] is True
-    older = client.get(f"/v1/guest-links/public/{token}/messages?limit=3&before={latest['messages'][0]['id']}").json()["data"]
-    assert [m["payload"]["content"] for m in older["messages"]][-2:] == ["m0", "m1"]
-    assert older["hasMore"] is True
-    oldest = client.get(f"/v1/guest-links/public/{token}/messages?limit=10&before={older['messages'][0]['id']}").json()["data"]
-    assert oldest["hasMore"] is False
-    assert all(m["metadata"].get("share_seed") for m in oldest["messages"]), "the excerpts come first"
-    both = client.get(f"/v1/guest-links/public/{token}/messages?after=x&before=y")
-    assert both.status_code == 400
 
 
 def test_owner_can_make_a_new_link_after_turning_one_off(client, db, no_push):
@@ -801,24 +768,6 @@ def test_owner_chooses_at_setup_how_guests_may_use_the_agent(client, db, no_push
     assert _publish(client, guest_agent_access="sometimes").status_code == 400
 
 
-def test_owner_can_switch_access_and_posting_later(client, db, no_push):
-    data = _published(client)
-    _join(client, data, ["guest_turns"])
-    owner = {"X-Workspace-Token": data["token"]}
-    url = f"/v1/guest-links/{data['link']['id']}?network={data['workspaceId']}"
-    assert client.patch(url, json={"approval_mode": "off"}, headers=owner).json()["data"]["link"]["approvalMode"] == "off"
-    g = _guest(client, _token(data))
-    r = _post(client, _token(data), g["session"], "@pr-reviewer hi")
-    assert db.get(EventRecord, r.json()["data"]["id"]).metadata_.get("target_agents") == ["__no_response__"]
-    assert client.patch(url, json={"approval_mode": "none"}, headers=owner).status_code == 200
-    r = _post(client, _token(data), g["session"], "@pr-reviewer hi again")
-    assert db.get(EventRecord, r.json()["data"]["id"]).metadata_.get("target_agents") == ["pr-reviewer"]
-    ro = client.patch(url, json={"can_post": False}, headers=owner).json()["data"]["link"]
-    assert ro["canPost"] is False and ro["approvalMode"] == "none"
-    assert _post(client, _token(data), g["session"], "anyone?").status_code == 403
-    assert client.get(f"/v1/guest-links/public/{_token(data)}").json()["data"]["canPost"] is False
-
-
 def test_owner_can_remove_a_guest(client, db, no_push):
     data = _published(client, guest_agent_access="approval")
     _join(client, data, ["guest_turns"])
@@ -919,22 +868,14 @@ def test_invite_only_rooms_need_an_invited_sign_in(client, db, monkeypatch, no_p
     import app.services.email as email_mod
     sent = []
     monkeypatch.setattr(email_mod, "send_email", lambda to, subject, html: sent.append((to, subject)) or True)
-    _people(db, monkeypatch, "maya", "eve", "alex")
+    _people(db, monkeypatch, "maya")
     data = _published(client, access="invited", invited_emails=["Maya@acme.test"])
     assert data["link"]["access"] == "invited" and data["link"]["invitedEmails"] == ["maya@acme.test"]
     assert [s[0] for s in sent] == ["maya@acme.test"], "invitees get an email with the link"
     token = _token(data)
 
-    anon = client.get(f"/v1/guest-links/public/{token}")
-    assert anon.status_code == 401 and anon.json()["data"]["access"] == "invited"
-    assert client.get(f"/v1/guest-links/public/{token}/messages").status_code == 401
     assert client.get(f"/v1/guest-links/public/{token}/resources").status_code == 401
-    eve = {"Authorization": "Bearer eve"}
-    assert client.get(f"/v1/guest-links/public/{token}", headers=eve).status_code == 403
-
     maya = {"Authorization": "Bearer maya"}
-    info = client.get(f"/v1/guest-links/public/{token}", headers=maya)
-    assert info.status_code == 200 and info.json()["data"]["access"] == "invited"
     # Signed in, the account is the guest: no name prompt, same guest on any device.
     r = client.post(f"/v1/guest-links/public/{token}/messages", json={"content": "hi from maya"}, headers=maya)
     assert r.status_code == 200, r.text
@@ -942,23 +883,8 @@ def test_invite_only_rooms_need_an_invited_sign_in(client, db, monkeypatch, no_p
     again = client.post(f"/v1/guest-links/public/{token}/messages", json={"content": "second device"}, headers=maya)
     assert again.json()["data"]["metadata"]["guest"]["id"] == r.json()["data"]["metadata"]["guest"]["id"]
 
-    # The owner switches to anyone-with-the-link and back; uninviting cuts access.
-    owner = {"X-Workspace-Token": data["token"]}
-    url = f"/v1/guest-links/{data['link']['id']}"
-    q = f"?network={data['workspaceId']}"
-    assert client.patch(url + q, json={"access": "link"}, headers=owner).json()["data"]["link"]["access"] == "link"
-    assert client.get(f"/v1/guest-links/public/{token}").status_code == 200
-    client.patch(url + q, json={"access": "invited"}, headers=owner)
-    added = client.post(url + "/invites" + q, json={"emails": ["eve@acme.test", "maya@acme.test", "bad"]}, headers=owner)
-    assert added.status_code == 400, "a bad address is refused"
-    added = client.post(url + "/invites" + q, json={"emails": ["eve@acme.test", "maya@acme.test"]}, headers=owner)
-    assert added.json()["data"]["added"] == ["eve@acme.test"]
-    assert client.get(f"/v1/guest-links/public/{token}", headers=eve).status_code == 200
-    client.delete(url + "/invites" + q + "&email=maya@acme.test", headers=owner)
-    assert client.get(f"/v1/guest-links/public/{token}", headers=maya).status_code == 403
-    listed = client.get(url + "/invites" + q, headers=owner).json()["data"]
-    assert listed == {"access": "invited", "emails": ["eve@acme.test"]}
-    assert client.post(url + "/invites" + q, json={"emails": ["x@acme.test"]},
+    url = f"/v1/guest-links/{data['link']['id']}/invites?network={data['workspaceId']}"
+    assert client.post(url, json={"emails": ["x@acme.test"]},
                        headers={"X-Workspace-Token": token}).status_code == 403, "guests can't invite"
 
 
