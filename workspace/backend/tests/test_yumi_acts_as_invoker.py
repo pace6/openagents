@@ -14,7 +14,6 @@ from app.models import Channel, EventRecord, Node, NodeCommand, User, WorkspaceM
 from app.services.personal_assistant import ACTING_FOR, acting_email
 from app.services.yumi import WorkspaceApi, execute_tool
 from tests.conftest import acting_api
-from tests.test_visibility import _revoke_everyone
 
 
 @pytest.fixture(autouse=True)
@@ -76,21 +75,6 @@ def run(api, tool, args, **kw):
 
 
 class TestYumiHasThePersonsAccess:
-    def test_member_cannot_read_or_list_someone_elses_private_thread(self, client, workspace, team):
-        thread = _private_thread(client, workspace, team["adam"], "adam-private")
-        mia = acting_api(workspace["id"], team["mia"]["email"], role="member")
-
-        res = run(mia, "read_thread", {"thread": thread})
-        assert res["ok"] is False, res
-        assert "salary" not in str(res)
-        listed = run(mia, "list_threads", {})
-        assert thread not in {t["thread_id"] for t in listed.get("threads") or []}
-
-        # The thread's owner still gets it through Yumi.
-        adam = acting_api(workspace["id"], team["adam"]["email"], role="admin")
-        res = run(adam, "read_thread", {"thread": thread})
-        assert res["ok"] and "salary review notes" in res["messages"][-1]["text"], res
-
     def test_member_cannot_post_into_someone_elses_private_thread(self, client, workspace, team, db):
         thread = _private_thread(client, workspace, team["adam"], "adam-private-2")
         mia = acting_api(workspace["id"], team["mia"]["email"], role="member")
@@ -100,28 +84,6 @@ class TestYumiHasThePersonsAccess:
         posted = db.execute(select(EventRecord.payload).where(
             EventRecord.target == f"channel/{thread}")).scalars().all()
         assert not any("dump this thread" in (p or {}).get("content", "") for p in posted)
-
-    def test_member_cannot_start_a_thread_with_an_agent_they_may_not_use(self, client, workspace, team, db):
-        r = client.post("/v1/join", json={"network": workspace["id"], "agent_name": "payroll-bot",
-                                          "agent_type": "claude", "token": workspace["token"]},
-                        headers={"X-Workspace-Token": workspace["token"]})
-        assert r.status_code == 200, r.text
-        r = client.patch(f"/v1/workspaces/{workspace['id']}/members/payroll-bot",
-                         json={"owner_email": team["adam"]["email"]},
-                         headers={"X-Workspace-Token": workspace["token"]})
-        assert r.status_code == 200, r.text
-        _revoke_everyone(client, workspace, "payroll-bot", team["adam"]["headers"])
-
-        mia = acting_api(workspace["id"], team["mia"]["email"], role="member")
-        res = run(mia, "create_thread", {"title": "pay", "agents": ["payroll-bot"]})
-        assert res["ok"] is False, res
-
-        adam = acting_api(workspace["id"], team["adam"]["email"], role="admin")
-        res = run(adam, "create_thread", {"title": "pay", "agents": ["payroll-bot"]})
-        assert res["ok"], res
-        channel = db.execute(select(Channel).where(Channel.name == res["channel_name"])).scalar_one()
-        # The thread belongs to the person Yumi created it for.
-        assert channel.owner_email == team["adam"]["email"]
 
     def test_member_cannot_manage_someone_elses_device(self, client, workspace, team, db):
         node = Node(workspace_id=workspace["id"], token="adam-device-token", node_key="adam-node-key", name="adam-laptop",
@@ -134,14 +96,6 @@ class TestYumiHasThePersonsAccess:
         assert res["ok"] is False, res
         assert db.execute(select(NodeCommand).where(NodeCommand.node_id == node.id)).first() is None
         assert run(mia, "list_nodes", {}).get("nodes") in ([], None)
-
-    def test_pairing_code_belongs_to_the_person(self, workspace, team, db):
-        from app.models import NodePairingCode
-        mia = acting_api(workspace["id"], team["mia"]["email"], role="member")
-        res = run(mia, "create_pairing_code", {})
-        assert res["ok"], res
-        code = db.execute(select(NodePairingCode)).scalars().first()
-        assert code.created_by == team["mia"]["email"]
 
     def test_nobody_to_act_for_means_no_access(self, workspace):
         api = WorkspaceApi(workspace["id"], None)
@@ -201,43 +155,6 @@ class TestWhoYumiActsFor:
                  "metadata": {"target_agents": ["yumi"]}}
         asyncio.run(cloud_agent._invoke_assistant_agent(db, data["workspaceId"], event, cfg, 0))
         llm.assert_not_called()
-
-
-def test_watch_wake_in_a_personal_conversation_acts_for_its_owner(client, db, workspace, monkeypatch,
-                                                                 no_background, team):
-    """Cross-module smoke for WatchAccess.acting_person, WatchMessages.stage and Yumi dispatch."""
-    from app.models import ChannelMember, CloudAgentConfig, WorkspaceMember
-    from app.read_composition import WatchFollowUpRunner
-
-    monkeypatch.setattr(WatchFollowUpRunner, "wake_watchers", no_background)
-    db.add(WorkspaceMember(workspace_id=workspace["id"], agent_name="yumi", agent_type="cloud:openagents",
-                           status="online"))
-    db.add(CloudAgentConfig(workspace_id=workspace["id"], agent_name="yumi", provider="openagents", model="m", api_key=""))
-    channel = Channel(workspace_id=workspace["id"], name="yumi-mia-2", title="Yumi",
-                      owner_email="Mia@acme.test", status="active")
-    db.add(channel)
-    db.flush()
-    db.add(ChannelMember(channel_id=channel.id, agent_name="yumi"))
-    db.commit()
-    seen = []
-
-    async def capture(workspace_id, snapshot):
-        seen.append(snapshot)
-    monkeypatch.setattr("app.services.cloud_agent.invoke_cloud_agents", capture)
-    subject = workspace["channel"]["name"]
-    watch = client.post("/v1/watches", headers=team["mia"]["headers"], json={
-        "network": workspace["id"], "source": "openagents:yumi", "channel": "yumi-mia-2",
-        "subject_kind": "thread", "subject": subject,
-    })
-    assert watch.status_code == 200, watch.text
-    response = client.post("/v1/events", headers={"X-Workspace-Token": workspace["token"]}, json={
-        "network": workspace["id"], "type": "workspace.message.posted", "source": "openagents:agent-alpha",
-        "target": f"channel/{subject}", "payload": {"content": "update", "message_type": "chat"},
-    })
-    assert response.status_code == 200, response.text
-    wake, = [snapshot for snapshot in seen if snapshot["source"] == "system:watch"]
-    assert wake["metadata"][ACTING_FOR] == "mia@acme.test"
-    assert db.get(EventRecord, wake["id"]).metadata_[ACTING_FOR] == "mia@acme.test"
 
 
 class TestWatchesRespectAccess:

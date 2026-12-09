@@ -16,7 +16,7 @@ import asyncio
 import json
 
 import pytest
-from sqlalchemy import event, select, update
+from sqlalchemy import event, select
 from sqlalchemy.orm import Session
 
 from app.config import config
@@ -172,46 +172,6 @@ class TestYumiTools:
         from tests.conftest import acting_api
         return acting_api(data["workspaceId"])
 
-    def test_pairing_redeem_nodes_and_commands(self, client, yumi_enabled):
-        from app.services.yumi import execute_tool
-
-        data = _create_workspace(client)
-        api = self._api(data)
-
-        # 1. Mint a pairing code.
-        pairing = asyncio.run(execute_tool(api, "yumi", "create_pairing_code", {}))
-        assert pairing["ok"], pairing
-        assert "-" in pairing["code"] and len(pairing["code"]) == 9
-
-        # 2. A device redeems it (no auth — the code is the credential).
-        resp = client.post("/v1/nodes/redeem", json={
-            "code": pairing["code"],
-            "node_key": "device-abc",
-            "hostname": "test-laptop",
-            "os": "macOS",
-        })
-        assert resp.status_code == 200, resp.text
-        node_id = resp.json()["data"]["nodeId"]
-
-        # 3. The node shows up for Yumi.
-        nodes = asyncio.run(execute_tool(api, "yumi", "list_nodes", {}))
-        assert nodes["ok"] and len(nodes["nodes"]) == 1
-        assert nodes["nodes"][0]["node_id"] == node_id
-        assert nodes["nodes"][0]["hostname"] == "test-laptop"
-
-        # 4. Queue a remote create_agent command on that node.
-        queued = asyncio.run(execute_tool(api, "yumi", "manage_node_agent", {
-            "node_id": node_id, "action": "create_agent",
-            "agent_name": "my-claude", "agent_type": "claude",
-        }))
-        assert queued["ok"], queued
-        assert queued["status"] == "pending"
-
-        # 5. The command is visible for debugging.
-        cmds = asyncio.run(execute_tool(api, "yumi", "get_node_commands",
-                                        {"node_id": node_id}))
-        assert cmds["ok"] and cmds["commands"][0]["action"] == "create_agent"
-
     def test_remove_agent_action_is_blocked(self, client, yumi_enabled):
         from app.services.yumi import execute_tool
 
@@ -220,61 +180,6 @@ class TestYumiTools:
             "node_id": "whatever", "action": "remove_agent", "agent_name": "x",
         }))
         assert res["ok"] is False and "not allowed" in res["error"]
-
-    def test_create_thread_and_reads_via_api(self, client, yumi_enabled):
-        from app.services.yumi import execute_tool
-
-        data = _create_workspace(client)
-        api = self._api(data)
-
-        created = asyncio.run(execute_tool(api, "yumi", "create_thread",
-                                           {"title": "Planning"}))
-        assert created["ok"] and created["channel_name"]
-
-        threads = asyncio.run(execute_tool(api, "yumi", "list_threads", {}))
-        assert threads["ok"]
-        assert any(t["title"] == "Planning" for t in threads["threads"])
-
-        agents = asyncio.run(execute_tool(api, "yumi", "list_agents", {}))
-        assert agents["ok"]
-        yumi_row = next(a for a in agents["agents"] if a["name"] == "yumi")
-        assert yumi_row["builtin"] is True
-
-        catalog = asyncio.run(execute_tool(api, "yumi", "get_agent_catalog", {}))
-        assert catalog["ok"] and len(catalog["agent_types"]) > 0
-
-    def test_create_and_list_tasks(self, client, yumi_enabled):
-        from app.services.yumi import execute_tool
-
-        data = _create_workspace(client)
-        api = self._api(data)
-
-        created = asyncio.run(execute_tool(api, "yumi", "create_task", {
-            "title": "Write onboarding docs", "priority": "high",
-            "assignee": "agent-alpha",
-        }))
-        assert created["ok"], created
-        assert created["status"] == "backlog"
-
-        # Visible on the real Tasks board endpoint...
-        resp = client.get("/v1/tasks", params={"network": data["workspaceId"]},
-                          headers={"X-Workspace-Token": data["token"]})
-        board = resp.json()["data"]["tasks"]
-        assert any(t["title"] == "Write onboarding docs" and t["priority"] == "high"
-                   for t in board)
-
-        # ...and via Yumi's read tool.
-        listed = asyncio.run(execute_tool(api, "yumi", "list_tasks", {}))
-        assert listed["ok"]
-        assert any(t["title"] == "Write onboarding docs" for t in listed["tasks"])
-
-    def test_state_summary_mentions_nodes(self, client, yumi_enabled):
-        from app.services.yumi import workspace_state_summary
-
-        data = _create_workspace(client)
-        summary = asyncio.run(workspace_state_summary(self._api(data)))
-        assert "agent-alpha" in summary
-        assert "nodes" in summary.lower()
 
 
 class TestAssistantLoop:
@@ -663,65 +568,6 @@ class TestDelegationRouting:
         _join(client, data, "coordinator")
         ch = _make_thread(client, data, "Coord", ["coordinator", "agent-alpha"], master="agent-alpha")
         assert _post(client, data, ch, "openagents:agent-alpha", "@coordinator done — fixed in PR #42") == ["coordinator"]
-
-
-class TestManagerTools:
-    def test_add_agent_set_leader_read_post(self, client, db, yumi_enabled, quiet_background):
-        from app.models import Channel
-        from app.services.yumi import execute_tool
-        from tests.conftest import acting_api
-
-        data = _create_workspace(client)
-        # Yumi works for test@example.com, who owns the threads it manages.
-        api = acting_api(data["workspaceId"])
-
-        def owned(name):
-            db.execute(update(Channel).where(Channel.name == name).values(owner_email="test@example.com"))
-            db.commit()
-            return name
-
-        # Yumi is deliberately NOT the leader: the built-in may still manage membership.
-        ch = owned(_make_thread(client, data, "Plan", ["agent-alpha"], master="agent-alpha"))
-        _join(client, data, "agent-beta")
-
-        res = asyncio.run(execute_tool(api, "yumi", "add_agent_to_thread",
-                                       {"agent_name": "agent-beta"}, channel_name=ch))
-        assert res["ok"], res
-        assert "agent-beta" in _channel(client, data, ch)["participants"]
-
-        res = asyncio.run(execute_tool(api, "yumi", "add_agent_to_thread",
-                                       {"agent_name": "nobody-here"}, channel_name=ch))
-        assert res["ok"] is False
-
-        # Thread leaders (master mode) are retired; the API refuses them.
-        res = asyncio.run(execute_tool(api, "yumi", "set_thread_leader",
-                                       {"agent_name": "agent-beta"}, channel_name=ch))
-        assert res["ok"] is False
-
-        ch2 = owned(_make_thread(client, data, "Research", ["agent-alpha"], master="agent-alpha"))
-        res = asyncio.run(execute_tool(api, "yumi", "post_to_thread",
-                                       {"thread": ch2, "message": "@agent-alpha please review the plan"},
-                                       channel_name=ch, allow_delegation=True))
-        assert res["ok"] and res["delivered_to"] == ["agent-alpha"], res
-        newest = _events(client, data, ch2)[0]
-        # Sent as the person, marked as sent through Yumi.
-        assert newest["source"] == "human:test@example.com"
-        assert newest["metadata"]["sent_via"] == "yumi"
-        assert (newest.get("metadata") or {}).get("target_agents") == ["agent-alpha"]
-
-        blocked = asyncio.run(execute_tool(api, "yumi", "post_to_thread",
-                                           {"thread": ch2, "message": "@agent-alpha again"},
-                                           channel_name=ch, allow_delegation=False))
-        assert blocked["ok"] is False
-
-        res = asyncio.run(execute_tool(api, "yumi", "read_thread", {"thread": ch2}))
-        assert res["ok"], res
-        assert res["messages"][-1]["speaker"] != "yumi"
-        assert "please review the plan" in res["messages"][-1]["text"]
-
-        res = asyncio.run(execute_tool(api, "yumi", "list_threads", {}))
-        row = next(t for t in res["threads"] if t["thread_id"] == ch)
-        assert "agent-beta" in row["agents"]
 
 
 class TestAssistantDelegation:

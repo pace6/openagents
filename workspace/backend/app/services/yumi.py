@@ -280,6 +280,15 @@ def seed_welcome_thread(db, workspace) -> bool:
 # In-process API client
 # ---------------------------------------------------------------------------
 
+_acting_people = None
+
+
+def bind_acting_people(people) -> None:
+    """The ActingPeople port (app/business/workspace_clients.py), bound at startup."""
+    global _acting_people
+    _acting_people = people
+
+
 class WorkspaceApi:
     """Calls the workspace's own HTTP API in-process (ASGI transport).
 
@@ -304,17 +313,7 @@ class WorkspaceApi:
             return None
         from app.services.hub_auth import acting_authorization
         if self._user is None:
-            from app.database import SessionLocal
-            from app.models import User
-            db = SessionLocal()
-            try:
-                self._user = db.execute(select(User).where(
-                    User.email == self.acting_email,
-                )).scalars().first()
-                if self._user is not None:
-                    db.expunge(self._user)
-            finally:
-                db.close()
+            self._user = _acting_people.person(self.acting_email)
         return acting_authorization(self._user) if self._user is not None else None
 
     async def request(

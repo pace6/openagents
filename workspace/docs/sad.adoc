@@ -577,6 +577,16 @@ When the removed agent was the Workspace master, the operation promotes the sole
 |Person: uninstall a skill from an agent |`uninstall++_++skill(person, agent, skill)` |`Workspaces.save++_++agent++_++skill`, `AgentCommands.append`
 |===
 
+*W7. Person: get help setting up and using the Workspace.* Why: a new person is productive without asking the team.
+
+[cols=",,",options="header",]
+|===
+|Sub use case |Driving port |Driven ports
+|Person, through Yumi: have Yumi act in the Workspace for me |None: Yumi's tools are a client of the Workspace's own API, acting as the person |`ActingPeople.person`, read before Yumi's tools mint the person's short Workspace session
+|===
+
+Each tool call goes through the Workspace API route it names, signed in as the person Yumi works for, so that route's checks and follow-ups apply as for any client. With no person to act for, a call has no credential and is refused. A hand-off post is made only when a person's message triggered Yumi, is posted as that person and is marked as sent through Yumi.
+
 *W8. Agent: catch up on Workspace network events.* Why: it can act on commands and recover events it missed while disconnected.
 
 [cols=",,",options="header",]
@@ -969,6 +979,17 @@ A web project and a live preview are each one file record that holds its content
 
 The Hub plans the room and mentions using the person's agent directory. Room creation commits before the task is posted. The shared room entry applies the same credential, room visibility and posting checks as an ordinary room post. Boundary formats the thread URL. A thread is working during the progress window, replied when its last agent reply is at least as recent as the last human message, and otherwise waiting.
 
+*G8. Person, through a Service: get an Erawan website job done and followed.* Why: the job is worked on, and its progress is seen in a room and on the customer's page.
+
+[cols=",,",options="header",]
+|===
+|Sub use case |Driving port |Driven ports
+|Service (Erawan's control plane): open a job's room with its brief, or add a line to it |None: the builder's door is a client of the Workspace's own API, acting as the configured owner |`Rooms.room` (a line's room). The door creates the room through the Workspace API as the owner, so the room-create checks run, and posts through the hosted agent reply path, so its follow-ups run.
+|System: send a coding worker's progress line to the customer's page |`forward++_++builder++_++progress(workspace, message)` (BuilderProgressPort) |`BuilderProgress.send`
+|===
+
+One key opens the door, for one Workspace and one owner: no key configured answers 404, a wrong key 401, and no Workspace or owner configured 503. The job room is the owner's, with the builder agent and the named workers in it. The brief and each line are posted by the builder agent and wake exactly the named workers, nobody when none is named. A line for an unknown room answers 404. Only an agent's status line that starts "ความคืบหน้า:", in a room of the builder's Workspace, is sent on, without that prefix; the builder's Workspace is read only for such a line. A failed send is logged and dropped.
+
 *Routine*
 
 *E1. Person: have my agent do a task on a schedule.* Why: recurring work happens without asking each time.
@@ -1129,6 +1150,8 @@ For a raw event, a presented person’s bearer identity takes precedence over th
 |Access: `can++_++view++_++room(viewer, room)`, `hidden++_++rooms(viewer)`, `can++_++use++_++agent(viewer, agent, *, room++_++sharing)` |Who may read a room and use an agent |`can++_++view++_++room` applies the room-read rule for the viewer the operation passes: owner, public room, member, grant, an agent inheriting its owner, machine. `hidden++_++rooms` returns the rooms the viewer may not read, from a short-lived cache. `can++_++use++_++agent` applies the agent-use rule; without `room++_++sharing` it leaves out sharing enabled in a room. |That `hidden++_++rooms` and `can++_++view++_++room` agree for every room; that a decision stays true after it is read.
 |RecallFacts: `work++_++started` |Whether a message has started agent work |Reports an approval the message triggered or an agent reply to it. |That agent work cannot start after the read.
 |HubFacts: `usable++_++agents`, `started++_++rooms` |The person's agent directory and the rooms they started |`usable++_++agents` returns the agents the person may use with their current status. `started++_++rooms` returns the person's rooms that are not deleted, newest first and up to the limit. |That an agent the person may use is online or available for a new thread.
+|ActingPeople: `person(email)` |The person a Workspace client (Yumi's tools) acts for |Returns the person's user record (email, sign-in id, display name, when the email was verified) read on its own session, or nothing when no user has that email. |That the person is still a member of the Workspace; each API route checks that with the session it is given.
+|BuilderProgress: `send(url, key, progress)` |A coding worker's progress line for the customer's page |Sends the line's room, agent and text to Erawan's control plane at `url` with `key` as the bearer credential, waiting at most 5 seconds. A failure raises. |Delivery, order, or a retry: a failed line is not sent again.
 |RoomAccess: `identify`, `workspace++_++member` |A participant and Workspace membership |`identify` resolves the participant from the event source and credential. A bearer can update the caller's user record in the unit of work. `workspace++_++member` reports whether an email belongs to a Workspace member. |That the participant may change the room's membership. Room applies its own rules.
 |PostAudienceFacts: `member(email)` |The person who may receive a notice |Returns the person's principal with their current Workspace role, or no principal for a person without a Workspace role. |Whether that person can read a particular room.
 |ReactionWakeFacts: `availability(workspace, agent)`, `sender(workspace, source)` |An active hosted configuration and the reactor's identity |`availability` reports whether this server has an active configuration for the agent. `sender` resolves the source as a message sender and keeps a human principal even when it has no Workspace role. |Whether the agent exists or the reactor may use it.

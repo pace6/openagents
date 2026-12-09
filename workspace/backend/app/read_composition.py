@@ -83,9 +83,12 @@ from app.business.routines import RoutineOperations, RoutineRequestOperations
 from app.business.scheduling import DueJobs, RoutineScheduling, TimerOperations
 from app.business.task_progress import TaskProgress, TaskProgressPort
 from app.business.watches import WatchFollowUp, WatchItem, WatchOperations
+from app.business.workspace_clients import BuilderProgressForwarding
 from app.config import config
 from app.database import SessionLocal
 from app.infrastructure.approval_applicability import ModelApprovalApplicability
+from app.infrastructure.builder_progress import HttpBuilderProgress
+from app.infrastructure.postgres.acting_people import PostgresActingPeople
 from app.infrastructure.postgres.access import (
     PostgresSharedEventAccess, PostgresWorkspaceAccess, PostgresWorkspaceRequestAccess, workspace_access_snapshot,
 )
@@ -165,8 +168,10 @@ from app.infrastructure.postgres.request_rights import (
     room_requests,
 )
 from app.infrastructure.postgres.held_work import PostgresHeldReleaseFacts, PostgresHeldTasks, PostgresSharingMessages
+from app.routers.erawan_builder import bind_builder_progress, bind_builder_rooms
 from app.services import room_completion
 from app.services.event_delivery import publish_event_snapshot
+from app.services.yumi import bind_acting_people
 from app.services.push import RoomPushDevices
 from app.services.message_staging import bind_message_writes
 from app.boundary.owned_change_recording import bind_owned_change_recording
@@ -502,3 +507,6 @@ def bind_read_ports():
     deferred = PostgresDeferredRouting(work, messages, approvals, notification_staging)
     bind_deferred_routing(RouteDeferred(work, deferred, deferred, delivery), run_routing)
     cloud_agent.bind_room_reply(post_hosted_room_reply, route_room_completion, classify_task_post)
+    bind_builder_progress(BuilderProgressForwarding(HttpBuilderProgress()))
+    bind_builder_rooms(rooms, open_read_scope)
+    bind_acting_people(PostgresActingPeople())

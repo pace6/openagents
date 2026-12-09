@@ -140,6 +140,7 @@ Group "people" --> "*" Person
 |Routine และ timer |Room, Message, Bot (ยังไม่มีในแผนภาพ)
 |การขออนุมัติ |ยังไม่ตัดสิน (คำถามเปิดข้อ 5)
 |ใช้ agent ของตัวเองจากแอปอื่น (agent hub) |Bot, Room, Message, Person
+|บอทที่ Workspace รันให้ ทำงานตามข้อความ (สถานะ working, ตอบ, แจ้ง error) |Bot, Message, Room
 |===
 
 == คำถามที่ยังเปิด

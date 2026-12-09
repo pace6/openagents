@@ -46,9 +46,11 @@ from pydantic import BaseModel, Field
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
+from app.business.shared_facts import Rooms
+from app.business.workspace_clients import BuilderProgressPort
 from app.config import config
 from app.database import get_db
-from app.models import Channel, Workspace
+from app.models import Workspace
 
 logger = logging.getLogger(__name__)
 
@@ -141,7 +143,8 @@ async def job_line(body: JobLine, db: Session = Depends(get_db)) -> dict:
     if not body.channel.startswith("channel/"):
         raise HTTPException(422, "a thread: channel/<name>")
     name = body.channel[len("channel/"):]
-    found = db.execute(select(Channel).where(Channel.workspace_id == ws.id, Channel.name == name)).scalar_one_or_none()
+    with _open_scope(db, str(ws.id)):
+        found = _rooms.room(name)
     if found is None:
         raise HTTPException(404, "no such thread")
     await _post(db, ws, body.channel, body.text, body.wake)
@@ -170,31 +173,37 @@ def workers(names: str = "", db: Session = Depends(get_db)) -> dict:
     return {"workers": [{"name": n, "online": bool(seen.get(n))} for n in names]}
 
 
-PROGRESS = "ความคืบหน้า:"
+_progress: Optional[BuilderProgressPort] = None
+_rooms: Optional[Rooms] = None
+_open_scope = None
+
+
+def bind_builder_progress(progress: BuilderProgressPort) -> None:
+    global _progress
+    _progress = progress
+
+
+def bind_builder_rooms(rooms: Rooms, open_scope) -> None:
+    """The shared Rooms port and the read scope a job line looks its room up in."""
+    global _rooms, _open_scope
+    _rooms, _open_scope = rooms, open_scope
+
+
+def _builder_workspace_id() -> str:
+    from app.database import SessionLocal
+
+    with SessionLocal() as db:
+        return str(_workspace(db).id)
 
 
 def forward_progress(workspace_id: str, event: dict) -> None:
     """A worker's progress line in this workspace, to Erawan's control plane
-    as {"channel", "agent", "text"}. Runs after the response; never raises."""
-    import httpx
-
-    from app.database import SessionLocal
-
-    payload = event.get("payload") or {}
-    source, target = event.get("source") or "", event.get("target") or ""
-    content = str(payload.get("content") or "").strip()
-    if (not config.ERAWAN_BUILDER_PROGRESS_URL or not config.ERAWAN_BUILDER_KEY
-            or event.get("type") != "workspace.message.posted" or payload.get("message_type") != "status"
-            or not source.startswith("openagents:") or not target.startswith("channel/")
-            or not content.startswith(PROGRESS)):
-        return
+    as {"channel", "agent", "text"} (Business Logic forward_builder_progress).
+    Runs after the response; never raises."""
     try:
-        with SessionLocal() as db:
-            if str(_workspace(db).id) != str(workspace_id):
-                return
-        httpx.post(config.ERAWAN_BUILDER_PROGRESS_URL, timeout=5.0,
-                   headers={"Authorization": f"Bearer {config.ERAWAN_BUILDER_KEY}"},
-                   json={"channel": target, "agent": source[len("openagents:"):],
-                         "text": content[len(PROGRESS):].strip()[:200]})
+        _progress.forward_builder_progress(
+            str(workspace_id), event, url=config.ERAWAN_BUILDER_PROGRESS_URL, key=config.ERAWAN_BUILDER_KEY,
+            builder_workspace=_builder_workspace_id,
+        )
     except Exception as exc:  # noqa: BLE001 — the page just ticks later
-        logger.warning("erawan_builder: progress for %s not sent (%s)", target, exc)
+        logger.warning("erawan_builder: progress for %s not sent (%s)", event.get("target") or "", exc)
