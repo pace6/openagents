@@ -101,40 +101,15 @@ def configure_live_stream(enabled: Optional[bool]) -> None:
     _live_override = enabled
 
 
-def stream_enabled(workspace_id, settings: Optional[dict] = None) -> bool:
-    """Agent wake-up stream: allowlisted (AGENT_STREAM_WORKSPACES, rolled out
-    gradually), or the workspace's legacy ``realtime_stream`` setting."""
-    if _ALLOW_ALL or str(workspace_id) in _ALLOWED:
-        return True
-    return bool((settings or {}).get("realtime_stream") is True)
+def allowlisted(workspace_id) -> bool:
+    """On the rollout allowlist (AGENT_STREAM_WORKSPACES, or ``*`` for all)."""
+    return _ALLOW_ALL or str(workspace_id) in _ALLOWED
 
 
+# Workspace settings read by the agent-stream gate's adapter
+# (app/infrastructure/postgres/agent_stream.py), cached briefly per worker.
 _SETTINGS_TTL_SECONDS = 30.0
 _settings_cache: dict[str, tuple[float, dict]] = {}
-
-
-def workspace_stream_enabled(workspace_id) -> bool:
-    """``stream_enabled`` with the workspace settings loaded (sync; run in a
-    thread). Cached briefly per worker: a toggle reaches new connections
-    within 30 s, open streams re-check when they reconnect (every 5-6 min)."""
-    if _ALLOW_ALL or str(workspace_id) in _ALLOWED:
-        return True
-    import time as _time
-    key = str(workspace_id)
-    now = _time.monotonic()
-    hit = _settings_cache.get(key)
-    if hit and hit[0] > now:
-        return stream_enabled(key, hit[1])
-    from sqlalchemy import select
-    from app.database import SessionLocal
-    from app.models import Workspace
-    db = SessionLocal()
-    try:
-        settings = db.execute(select(Workspace.settings).where(Workspace.id == key)).scalar_one_or_none() or {}
-    finally:
-        db.close()
-    _settings_cache[key] = (now + _SETTINGS_TTL_SECONDS, dict(settings))
-    return stream_enabled(key, settings)
 
 
 def forget_workspace_settings(workspace_id) -> None:

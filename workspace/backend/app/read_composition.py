@@ -34,9 +34,11 @@ from app.boundary.conversations import (
     post_hosted_direct_reply, post_hosted_room_reply, route_room_completion, stage_produced_message,
 )
 from app.boundary import network_events
+from app.boundary.agent_stream import bind_agent_stream
 from app.boundary.post_audience import bind_post_audience, tell_about_posted
 from app.boundary.routing_choice import bind_routing_choice
 from app.business.agent_lifecycle import AgentLifecycle
+from app.business.agent_stream import AgentStreamGate
 from app.business.agent_consent import AgentConsent
 from app.business.agent_sharing import AgentSharing
 from app.business.access import DecisionActor
@@ -337,6 +339,7 @@ def bind_read_ports():
     )
     lifecycle = PostgresAgentLifecycle()
     bind_agent_lifecycle(AgentLifecycle(work, lifecycle, rooms), open_read_scope)
+    bind_agent_stream(AgentStreamGate(lifecycle))
     room_lifecycle = RoomLifecycle(work, rooms, room_access, room_access, room_access)
     bind_room_lifecycle(room_lifecycle, open_read_scope)
     routines = PostgresRoutines()

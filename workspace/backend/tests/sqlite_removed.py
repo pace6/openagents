@@ -15,7 +15,6 @@ SQLITE_REMOVED = {
     "tests/test_agent_lifecycle_identity.py::test_raw_noop_ping_preserves_the_v68_identity_transaction[room-returning]": "app/db_timeouts.py:35",
     "tests/test_agent_lifecycle_wire.py::test_agent_heartbeat_writes_through_the_shared_postgres_unit_of_work": "app/db_timeouts.py:35",
     "tests/test_agent_lifecycle_wire.py::test_raw_join_without_a_name_still_saves_and_publishes_after_commit": "app/db_timeouts.py:35",
-    "tests/test_agent_stream.py::TestEndpoint::test_disabled_workspace_gets_404_and_keeps_polling": "app/db_timeouts.py:35",
     "tests/test_approval_commit_characterization.py::test_guest_share_notification_push_keeps_its_own_link": "app/db_timeouts.py:35",
     "tests/test_assistant_notes.py::test_connector_reads_old_context_and_relays_once": "app/services/message_delivery.py:34",
     "tests/test_assistant_notes.py::test_each_provider_can_read_and_finish_without_duplicate[NO_REPLY-connector]": "app/services/message_delivery.py:34",

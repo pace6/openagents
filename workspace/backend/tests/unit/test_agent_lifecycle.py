@@ -6,8 +6,9 @@ import pytest
 
 from app.business.agent_lifecycle import (
     AgentConnection, AgentJoinFacts, AgentLifecycle, AgentLifecycleEvent, AgentLifecycleKind, AgentLifecycleRejected,
-    AmbiguousMasterSuccessor, ClaimedConnection, ConnectionClaimState, PresenceRefusal,
+    AmbiguousMasterSuccessor, ClaimedConnection, ConnectionClaimState, PresenceRefusal, StreamSetting,
 )
+from app.business.agent_stream import AgentStreamGate
 
 
 class MemoryWork:
@@ -45,6 +46,7 @@ class MemoryWorkspaces:
         self.rooms = {}
         self.events = []
         self.activity = None
+        self.stream_settings = {}
 
     def agent_join_facts(self, name, token):
         self.trace.append("lock")
@@ -106,6 +108,10 @@ class MemoryWorkspaces:
         saved = replace(event, timestamp=45)
         self.events.append(saved)
         return saved
+
+    def stream_setting(self, workspace_id):
+        self.trace.append(("stream setting", workspace_id))
+        return self.stream_settings.get(workspace_id, StreamSetting(False))
 
 
 @pytest.fixture
@@ -360,3 +366,16 @@ def test_multiple_master_candidates_refuse_to_select_or_publish_a_successor(port
     assert trace[-1] == "rollback"
     assert store.rooms == {"owned": "helper"} and store.events == []
     assert [store.members[name].role for name in ("next-a", "next-b")] == ["member", "member"]
+
+
+@pytest.mark.parametrize(("setting", "allowed"), [
+    pytest.param(StreamSetting(True), True, id="allowlisted"),
+    pytest.param(StreamSetting(False, True), True, id="setting-on"),
+    pytest.param(StreamSetting(False), False, id="neither"),
+])
+def test_a_workspace_streams_when_allowlisted_or_its_realtime_setting_is_on(ports, setting, allowed):
+    _, store, trace = ports
+    store.stream_settings["workspace"] = setting
+
+    assert AgentStreamGate(store).may_stream("workspace") is allowed
+    assert trace == [("stream setting", "workspace")]

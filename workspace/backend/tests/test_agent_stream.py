@@ -127,11 +127,6 @@ def _get_stream(client, workspace, monkeypatch, headers=None, params=""):
 
 
 class TestEndpoint:
-    def test_disabled_workspace_gets_404_and_keeps_polling(self, client, workspace, monkeypatch):
-        r = _get_stream(client, workspace, monkeypatch, {"X-Workspace-Token": workspace["token"], "X-Agent-Name": "agent-alpha"})
-        assert r.status_code == 404
-        assert r.json()["data"]["reason"] == "agent_stream_disabled"
-
     def test_rejects_bad_credentials(self, client, workspace, allow, monkeypatch):
         r = _get_stream(client, workspace, monkeypatch, {"X-Workspace-Token": "wrong", "X-Agent-Name": "agent-alpha"})
         assert r.status_code == 401

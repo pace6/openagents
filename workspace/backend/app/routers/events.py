@@ -1276,6 +1276,7 @@ async def agent_event_stream(
     """
     import random
 
+    from app.boundary.agent_stream import may_stream
     from app.services import agent_stream
     from app.services.access_model import get_request_agent_name
 
@@ -1287,7 +1288,7 @@ async def agent_event_stream(
     )
     if error is not None:
         return error
-    if not await run_in_threadpool(agent_stream.workspace_stream_enabled, workspace_id):
+    if not await run_in_threadpool(may_stream, workspace_id):
         return json_response(
             ResponseCode.NOT_FOUND, "Agent stream is not enabled for this workspace",
             data={"reason": "agent_stream_disabled"},

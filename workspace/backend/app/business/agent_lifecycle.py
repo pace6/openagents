@@ -117,6 +117,14 @@ class AmbiguousMasterSuccessor(Exception):
     """More than one remaining member could become the Workspace master."""
 
 
+@dataclass(frozen=True)
+class StreamSetting:
+    """allowlisted: the Workspace is on AGENT_STREAM_WORKSPACES (or the list is "*").
+    realtime_stream: the Workspace's stored `realtime_stream` setting, as saved."""
+    allowlisted: bool
+    realtime_stream: object = None
+
+
 class Workspaces(Protocol):
     def agent_join_facts(self, name: str, token: str | None) -> AgentJoinFacts: ...
 
@@ -141,6 +149,8 @@ class Workspaces(Protocol):
     def master_candidates(self) -> list[AgentMembership]: ...
 
     def append_lifecycle_event(self, event: AgentLifecycleEvent) -> AgentLifecycleEvent: ...
+
+    def stream_setting(self, workspace_id: str) -> StreamSetting: ...
 
 
 class AgentLifecyclePort(Protocol):

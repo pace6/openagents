@@ -1,5 +1,6 @@
 """Persist Workspace membership and the corresponding lifecycle events."""
 
+import time
 from datetime import datetime, timezone
 from uuid import UUID
 
@@ -9,6 +10,7 @@ from app import naming
 from app.access import resolve_machine_token
 from app.business.agent_lifecycle import (
     AgentConnection, AgentJoinFacts, ClaimedConnection, ConnectedAgent, ConnectionClaimState, PresenceRefusal,
+    StreamSetting,
 )
 from app.infrastructure.postgres.conversations import _scope_state
 from app.infrastructure.postgres.network_events import _append_event
@@ -59,6 +61,28 @@ class PostgresAgentLifecycle:
     def legacy_owner(self):
         store = _scope_state.get().store
         return workspace_owner_email(store.db, store.db.get(Workspace, store.workspace_id))
+
+    def stream_setting(self, workspace_id):
+        # Read outside the unit of work, with its own session, and cached 30 s per
+        # worker: a toggle reaches new connections within 30 s; open streams
+        # re-check when they reconnect (every 5-6 min).
+        from app import database
+        from app.services import agent_stream
+
+        key = str(workspace_id)
+        if agent_stream.allowlisted(key):
+            return StreamSetting(True)
+        now = time.monotonic()
+        hit = agent_stream._settings_cache.get(key)
+        if hit and hit[0] > now:
+            return StreamSetting(False, hit[1].get("realtime_stream"))
+        db = database.SessionLocal()
+        try:
+            settings = db.execute(select(Workspace.settings).where(Workspace.id == key)).scalar_one_or_none() or {}
+        finally:
+            db.close()
+        agent_stream._settings_cache[key] = (now + agent_stream._SETTINGS_TTL_SECONDS, dict(settings))
+        return StreamSetting(False, settings.get("realtime_stream"))
 
     def save_agent(self, agent, *, activity_at=None):
         store = _scope_state.get().store
