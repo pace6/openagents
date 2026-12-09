@@ -7,7 +7,7 @@ share committed state without sharing a connection or transaction.
 """
 
 from concurrent.futures import Future, wait
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import os
 from shutil import copyfile
 from threading import Lock, Thread
@@ -183,28 +183,40 @@ def _background_errors(jobs):
 
 
 @pytest.fixture(autouse=True)
-def setup_database(tmp_path, integration_app, sqlite_schema_template):
-    from app.database import SessionLocal, get_db
+def setup_database(request, tmp_path, integration_app, sqlite_schema_template):
+    """Bind the app to a private SQLite copy, or to a fresh PostgreSQL schema for a
+    case marked `postgres` (its scenario's code exists only as PostgreSQL SQL)."""
+    from app.database import Base, SessionLocal, get_db
 
-    path = tmp_path / "workspace.sqlite"
-    copyfile(sqlite_schema_template, path)
-    engine = sqlite_test_engine(path)
-    with engine.connect() as connection:
-        assert connection.exec_driver_sql("PRAGMA journal_mode=WAL").scalar_one() == "wal"
+    postgres = request.node.get_closest_marker("postgres") is not None
+    with ExitStack() as stack:
+        if postgres:
+            uri = os.getenv("OPENAGENTS_TEST_POSTGRES_SCRATCH_URL")
+            if not uri:
+                pytest.skip("set OPENAGENTS_TEST_POSTGRES_SCRATCH_URL to run this case on PostgreSQL")
+            engine, _ = stack.enter_context(postgres_test_schema(uri, statement_timeout_ms=_POSTGRES_TIMEOUT_MS))
+            Base.metadata.create_all(engine, checkfirst=False)
+        else:
+            path = tmp_path / "workspace.sqlite"
+            copyfile(sqlite_schema_template, path)
+            engine = sqlite_test_engine(path)
+            with engine.connect() as connection:
+                assert connection.exec_driver_sql("PRAGMA journal_mode=WAL").scalar_one() == "wal"
 
-    request_binding = pytest.MonkeyPatch()
-    request_binding.setitem(integration_app.dependency_overrides, get_db, override_get_db)
-    TestingSessionLocal.configure(bind=engine)
-    SessionLocal.configure(bind=engine)
-    try:
-        yield
-    finally:
-        if not background_stopping:
-            TestingSessionLocal.configure(bind=None)
-            SessionLocal.configure(bind=_inactive_database)
-            request_binding.undo()
-            engine.dispose()
-            path.unlink(missing_ok=True)
+        request_binding = pytest.MonkeyPatch()
+        request_binding.setitem(integration_app.dependency_overrides, get_db, override_get_db)
+        TestingSessionLocal.configure(bind=engine)
+        SessionLocal.configure(bind=engine)
+        try:
+            yield
+        finally:
+            if not background_stopping:
+                TestingSessionLocal.configure(bind=None)
+                SessionLocal.configure(bind=_inactive_database)
+                request_binding.undo()
+                if not postgres:
+                    engine.dispose()
+                    path.unlink(missing_ok=True)
 
 
 @pytest.fixture(autouse=True)

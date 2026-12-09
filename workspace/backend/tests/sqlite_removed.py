@@ -295,8 +295,6 @@ SQLITE_REMOVED = {
     "tests/test_run_ledger.py::test_a_run_is_written_down_while_it_runs_and_gone_after": "app/db_timeouts.py:35",
     "tests/test_run_ledger.py::test_a_run_the_bot_no_longer_knows_says_so_instead_of_silence": "app/db_timeouts.py:35",
     "tests/test_run_ledger.py::test_only_a_run_whose_follower_is_gone_is_claimed": "app/db_timeouts.py:35",
-    "tests/test_sanity.py::test_a_bot_in_a_room_answers_a_persons_message": "app/services/event_store.py:1257",
-    "tests/test_sanity.py::test_a_persons_routine_fires_when_due_and_posts_its_message": "app/db_timeouts.py:35",
     "tests/test_scheduler_adapters.py::test_routine_due_includes_exact_aware_cutoff_across_workspaces": "app/database.py:58",
     "tests/test_scheduler_adapters.py::test_routine_get_resolves_only_id_and_workspace": "app/database.py:58",
     "tests/test_scheduler_adapters.py::test_timer_list_reads_active_due_and_future_rows_in_order": "app/database.py:58",

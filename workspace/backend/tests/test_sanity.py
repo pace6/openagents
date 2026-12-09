@@ -4,6 +4,8 @@ Each request goes through a production entry with the real Business Logic and th
 database. Every other rule is tested at its tier (unit, adapter or Boundary tests).
 """
 
+import pytest
+
 from app.firebase_auth import mint_workspace_session
 from app.models import RoutineRecord
 from tests.characterization_helpers import machine, saved, sign_in  # noqa: F401  (fixture)
@@ -25,6 +27,7 @@ def test_an_invited_person_signs_in_and_sees_the_workspace_room(client, workspac
     assert f"channel/{workspace['channel']['name']}" in {room["address"] for room in rooms}
 
 
+@pytest.mark.postgres  # the bot's inbox filter exists only as PostgreSQL SQL
 def test_a_bot_in_a_room_answers_a_persons_message(client, workspace, sign_in, delivery):
     mia = sign_in(workspace, "mia")
     bot = {"X-Workspace-Token": workspace["token"], "X-Agent-Name": "helper"}
@@ -69,6 +72,7 @@ def test_a_person_creates_an_issue_comments_on_it_and_closes_it(client, workspac
         "The button does nothing on Safari.", "open → closed"]
 
 
+@pytest.mark.postgres  # the scheduler's sessions set PostgreSQL transaction timeouts
 def test_a_persons_routine_fires_when_due_and_posts_its_message(client, db, workspace, sign_in, delivery):
     mia = sign_in(workspace, "mia")
     routine = saved(client.post("/v1/routines", headers=mia, json={
