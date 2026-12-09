@@ -33,7 +33,7 @@ from app.boundary.conversations import (
     post_hosted_direct_reply, post_hosted_room_reply, route_room_completion, stage_produced_message,
 )
 from app.boundary import network_events
-from app.boundary.post_audience import bind_post_audience
+from app.boundary.post_audience import bind_post_audience, tell_about_posted
 from app.business.agent_lifecycle import AgentLifecycle
 from app.business.agent_consent import AgentConsent
 from app.business.agent_sharing import AgentSharing
@@ -362,6 +362,7 @@ def bind_read_ports():
         partial(open_read_scope, direct_effects=hosted),
     )
     cloud_agent.bind_direct_reply(post_hosted_direct_reply)
+    cloud_agent.bind_post_audience(tell_about_posted)
     delivery = RoomDelivery(invoke_hosted)
     run_routing = partial(run_with_async_effects, _background_scope)
     bind_sharing_reads(open_room_request_scope, open_sharing_projections)

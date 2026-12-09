@@ -56,6 +56,7 @@ def scene(monkeypatch, db, workspace):
     monkeypatch.setattr(cloud_agent, "invoke_cloud_agents", wake)
     push = Mock()
     monkeypatch.setattr("app.boundary.post_audience.tell_about_posted", push)
+    monkeypatch.setattr("app.services.cloud_agent._tell_about_posted", push)
     emitted = []
     monkeypatch.setattr("app.cache.publish_event", lambda topic, data: emitted.append((topic, json.loads(data))))
     owner = User(email="owner@demo.test")

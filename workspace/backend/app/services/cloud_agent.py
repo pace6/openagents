@@ -64,6 +64,11 @@ def bind_room_reply(post, route_completion, classify_task):
     _route_room_completion = route_completion
     _classify_task_post = classify_task
 
+
+def bind_post_audience(tell):
+    global _tell_about_posted
+    _tell_about_posted = tell
+
 # The image prompt composer only needs enough history to resolve references
 # like "the brief above" and runs on a small router model, so it gets a much
 # tighter context budget than the chat path.
@@ -1059,7 +1064,6 @@ async def _post_response(
         return
 
     if virtual:
-        from app.boundary.post_audience import tell_about_posted
         from app.services.virtual_replies import deliver
 
         payload = {"content": content, "message_type": "chat"}
@@ -1069,7 +1073,7 @@ async def _post_response(
                       payload=payload, metadata={"status_kind": status_kind}, visibility="channel", network=workspace_id)
         _, dm = await deliver(db, workspace, event, only_if_unanswered=only_if_unanswered)
         if dm is not None:
-            await asyncio.to_thread(tell_about_posted, workspace_id, dm)
+            await asyncio.to_thread(_tell_about_posted, workspace_id, dm)
         return
 
     route = _reply_route(channel_target, trigger_source)

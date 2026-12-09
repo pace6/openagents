@@ -256,6 +256,6 @@ def test_room_routing_reads_stop_history_from_its_current_store(
 
         monkeypatch.setattr(type(store), "latest_timestamp", latest_timestamp)
         monkeypatch.setattr(type(store), "read_events", read_events)
-        posting = PostgresRoomPosting(Mock(spec=RoomFollowUps), object(), object(), Mock())
+        posting = PostgresRoomPosting(Mock(spec=RoomFollowUps), object(), object(), Mock(), object())
         assert posting.stopped(SimpleNamespace(name="room")) is True
         assert reads == [("human", True), ("commands", True)]

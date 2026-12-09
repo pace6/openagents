@@ -284,7 +284,7 @@ def test_stage_does_not_join_an_unselected_agent_to_issue_rooms(db, engine,membe
                    {"target_agents": ["agent-alpha"]}, "network")
 
     with open_room_post_scope(db, workspace_id):
-        PostgresRoomPosting(Mock(), Mock(), Mock(), Mock()).stage(post, RoomChanges(agents_to_join=("agent-alpha",)))
+        PostgresRoomPosting(Mock(), Mock(), Mock(), Mock(), Mock()).stage(post, RoomChanges(agents_to_join=("agent-alpha",)))
         db.commit()
 
     with Session(engine) as reader:
@@ -329,7 +329,7 @@ def test_room_reads_the_active_workflow_steps_assignee(db, member_issue):
     db.commit()
     post = Message("reply", workspace_id, "workspace.message.posted", "human:reviewer@issue.test",
                    RoomAddress(f"channel/{room.name}"), 100, {"content": "@agent-alpha please review"}, {}, "network")
-    posting = PostgresRoomPosting(Mock(), Mock(), Mock(), Mock())
+    posting = PostgresRoomPosting(Mock(), Mock(), Mock(), Mock(), Mock())
 
     with open_room_post_scope(db, workspace_id):
         workflow = posting.workflow(posting.room(post))

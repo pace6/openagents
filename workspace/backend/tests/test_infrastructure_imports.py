@@ -150,6 +150,8 @@ LEGACY_STARTUP_BRIDGES = {
      "app.boundary.conversations.route_room_completion"): ("bind_room_reply", "route_completion", "Agent runtimes"),
     ("app.services.cloud_agent", "_classify_task_post",
      "app.boundary.conversations.classify_task_post"): ("bind_room_reply", "classify_task", "Agent runtimes"),
+    ("app.services.cloud_agent", "_tell_about_posted",
+     "app.boundary.post_audience.tell_about_posted"): ("bind_post_audience", "tell", "Agent runtimes"),
 }
 # The hosted post callbacks also hand a composed dependency back at request time.
 LEGACY_HOSTED_POST_BRIDGES = {
@@ -439,7 +441,7 @@ def test_direct_scan_checks_a_service_callback_with_a_local_boundary_import(tmp_
     file.write_text(source, encoding="utf-8")
     probe = ModuleType("app.services.probe")
     exec(compile(source, str(file), "exec"), vars(probe))
-    adapter = PostgresRoomPosting(probe.injected_callback, object(), object(), object())
+    adapter = PostgresRoomPosting(probe.injected_callback, object(), object(), object(), object())
     assert adapter.follow_ups is probe.injected_callback
     # This service module is a composition callback, so no adapter imports it.
     with pytest.raises(AssertionError, match=r"Unlisted edges:.*app.services.probe.*app.boundary"):
@@ -839,8 +841,8 @@ def test_startup_audits_detect_a_boundary_callback_given_to_the_composed_adapter
 
     construct = read_composition.PostgresRoomPosting
 
-    def construct_with_boundary_callback(_follow_ups, approvals, notifications, notices):
-        return construct(partial(route_room_completion), approvals, notifications, notices)
+    def construct_with_boundary_callback(_follow_ups, approvals, notifications, notices, audience):
+        return construct(partial(route_room_completion), approvals, notifications, notices, audience)
 
     try:
         with monkeypatch.context() as patch:
