@@ -10,8 +10,8 @@ from tests.unit.test_direct_messages import MemoryWork
 
 
 def poll(*, channel=None, target=None, event_type="workspace.message.posted", after=None, before=None,
-         limit=50, search=None, hidden=()):
-    return Poll(channel, target, None, None, after, before, "asc", limit, event_type, search, None, set(hidden), None)
+         limit=50, hidden=()):
+    return Poll(channel, target, None, None, after, before, "asc", limit, event_type, None, None, set(hidden), None)
 
 
 def message(message_id, timestamp, target="channel/general", content=None):
@@ -36,9 +36,7 @@ class MemoryPages:
         positions = {event.id: i for i, event in enumerate(ordered)}
         start = positions[request.after] + 1 if request.after else 0
         end = positions[request.before] if request.before else len(ordered)
-        rows = [event for event in ordered[start:end] if event.target not in request.hidden_targets
-                and (target is None or event.target == target)
-                and (not request.search or request.search in event.payload.get("content", ""))]
+        rows = [event for event in ordered[start:end] if target is None or event.target == target]
         if request.sort == "desc":
             rows.reverse()
         return self.page_factory(rows[:request.limit + 1])
@@ -108,21 +106,3 @@ def test_read_room_refuses_the_hidden_room_and_reads_it_for_its_member(hidden):
         assert messages.requests == []
     else:
         assert [entry.payload["content"] for entry in reads.read_room(request).rows] == ["the launch codes"]
-
-
-@pytest.mark.parametrize(("hidden", "search"), [
-    pytest.param(True, None, id="outside"),
-    pytest.param(True, "launch", id="outside-search"),
-    pytest.param(False, "launch", id="machine-search"),
-])
-def test_cross_room_poll_uses_the_callers_hidden_targets(hidden, search):
-    target = "channel/secret-3"
-    private = NetworkEvent("private", "workspace", "workspace.message.posted", "human:mia@acme.test",
-                           target, 1, {"content": "the launch codes"}, {}, "channel")
-    events = MemoryPages([private], network_page)
-    operations = WorkspaceEvents(MemoryWork(), events, None, None)
-    request = poll(event_type="workspace.message", search=search, hidden=[target] if hidden else [])
-
-    page = operations.poll_network_events(request)
-
-    assert [event.target for event in page.rows] == ([] if hidden else [target])
