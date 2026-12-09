@@ -8,6 +8,7 @@ from sqlalchemy import text
 
 from app.models import Workspace
 from app.services import notify, push
+from tests.postgres_helpers import _clear_postgres_tables
 from tests.postgres_helpers import worker_pg as pg  # noqa: F401
 
 
@@ -49,6 +50,37 @@ def test_postgres_teardown_delivers_a_queued_push_before_clearing_its_row(db, mo
     pending_push.id = record.id
     db.commit()
     assert pending_push.sent == []
+
+
+def test_cleanup_clears_rows_a_delete_trigger_would_keep(db, pg, postgres_scratch):
+    """PostgreSQL fixture cleanup preserves the TRUNCATE behavior for guarded tables."""
+    _, schema = postgres_scratch
+    workspace = Workspace(name="Keep on delete")
+    db.add(workspace)
+    db.commit()
+    quote = pg.dialect.identifier_preparer.quote_identifier
+    workspaces = f"{quote(schema)}.workspaces"
+    function = f"{quote(schema)}.skip_fixture_delete"
+    with pg.begin() as conn:
+        conn.exec_driver_sql(f"""
+            CREATE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                RETURN NULL;
+            END;
+            $$;
+            CREATE TRIGGER skip_fixture_delete BEFORE DELETE ON {workspaces}
+            FOR EACH ROW EXECUTE FUNCTION {function}()
+        """)
+
+    try:
+        with pg.begin() as conn:
+            _clear_postgres_tables(conn, schema)
+        with pg.connect() as observer:
+            assert observer.exec_driver_sql(f"SELECT COUNT(*) FROM {workspaces}").scalar_one() == 0
+    finally:
+        with pg.begin() as conn:
+            conn.exec_driver_sql(f"DROP TRIGGER skip_fixture_delete ON {workspaces}")
+            conn.exec_driver_sql(f"DROP FUNCTION {function}()")
 
 
 @pytest.fixture
@@ -127,7 +159,7 @@ def test_live_worker(postgres_scratch, integration_app, monkeypatch):
     Path("child-schema").write_text(schema, encoding="ascii")
 
     def observe_sql(conn, cursor, statement, parameters, context, executemany):
-        if statement.startswith(("TRUNCATE", "DROP SCHEMA")):
+        if statement.startswith(("TRUNCATE", "DELETE FROM", "DROP SCHEMA")):
             print("DATABASE CLEANUP:", statement.split()[0])
 
     event.listen(Engine, "before_cursor_execute", observe_sql)
