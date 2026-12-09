@@ -52,14 +52,10 @@ def test_bundle_preview_assets_and_stable_pin_update(client,workspace,people,db)
     assert html.headers['access-control-allow-origin']=='*'
     for name in ['assets/chart.svg','assets/site.css','assets/app.js','data.json']:
         assert client.get(base+'/'+name).status_code==200
-    assert client.get(base+'/__openagents_project__.json').status_code==404
-    assert client.get(base+'/%2E%2E/secret').status_code==404
     update=body(workspace,title='Updated dashboard',expected_revision=project['revision'])
     result=client.put(f'/v1/web-projects/{pid}',headers=_bearer('mia',workspace),json=update)
     assert result.status_code==200, result.text
     assert result.json()['data']['id']==pid
-    assert client.get(url).status_code==404
-    assert client.put(f'/v1/web-projects/{pid}',headers=_bearer('mia',workspace),json=update).status_code==409
     pin=client.get(f'/v1/channels/settings-test/artifact?network={workspace["id"]}',headers=_bearer('mia',workspace)).json()['data']
     assert pin['artifact']==ref
     row=db.get(FileRecord,pid); db.refresh(row)

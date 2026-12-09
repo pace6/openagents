@@ -12,9 +12,10 @@ from app.business.files import AgentReader, FileQuery, PersonReader
 from app.business.issues import IssueAttachmentReader
 from app.infrastructure.postgres.conversations import open_read_scope
 from app.infrastructure.postgres.files import PostgresFileAccess, PostgresFileRecords
+from app.infrastructure.postgres.issue_discussion import PostgresIssueDiscussionAccess
 from app.infrastructure.postgres.issues import PostgresIssueAttachments
 from app.models import FileRecord, SecurityGroup, SecurityGroupMember, User, Workspace, WorkspaceMember, WorkspaceMembership
-from app.services.access_model import create_grant
+from app.services.access_model import create_grant, revoke_grant
 from tests.postgres_helpers import pg  # noqa: F401
 from tests.test_bot_files import SOMEONE
 from tests.test_grokbot import OWNER
@@ -112,6 +113,27 @@ def test_file_access_right_keeps_the_groups_held_for_the_bot_listing_query(db, p
         assert not access.right(access.hold(bot), reader.get(FileRecord, "board"), "read").allowed
 
 
+def test_bot_shared_observes_grant_and_withdrawal(db, pg, record_workspace):
+    """FileAccess.bot_shared follows the current act grant for a private agent."""
+    ws = record_workspace
+    db.add(WorkspaceMember(workspace_id=ws, agent_name="grok", owner_email=OWNER, visibility="personal"))
+    db.commit()
+    access = PostgresFileAccess()
+
+    def shared():
+        with Session(pg) as reader, open_read_scope(reader, ws):
+            return access.bot_shared("grok")
+
+    assert shared() is False
+    grant, _ = create_grant(db, ws, resource_kind="agent", resource_id="grok", grantee_kind="human",
+                            grantee_id="ben@issue.test", rights=["read", "act"], granted_by=OWNER)
+    db.commit()
+    assert shared() is True
+    revoke_grant(db, grant, OWNER)
+    db.commit()
+    assert shared() is False
+
+
 def test_issue_attachment_files_uses_one_held_reader_across_grant_queries(db, pg, record_workspace):
     """IssueAttachments.files keeps both readable facts for the reader's held groups."""
     ws = record_workspace
@@ -150,6 +172,27 @@ def test_issue_attachment_share_rechecks_groups_after_an_earlier_read(db, pg, re
                            "VALUES (:group, 'human', 'ben@issue.test')"), {"group": group})
     with Session(pg) as session, open_read_scope(session, ws):
         assert attachments.may_share_file(session.get(FileRecord, "plan"), reader)
+
+
+def test_issue_discussion_file_facts_keeps_the_held_reader_after_group_withdrawal(db, pg, record_workspace):
+    """IssueDiscussionAccess.file_facts uses one held reader for both files in the discussion."""
+    ws = record_workspace
+    ids = ["a", "b"]
+    for file_id in ids:
+        insert_file(db, ws, file_id, f"{file_id}.md", "human:mia@issue.test")
+    add_group(db, ws, "human", "ben@issue.test", ids, ["read"])
+    removal = text("DELETE FROM security_group_members WHERE principal_id = 'ben@issue.test'")
+    reader = IssueAttachmentReader("human", "ben@issue.test", "member")
+    access = PostgresIssueDiscussionAccess(PostgresFileAccess())
+
+    def first_file_grant(statement, parameters):
+        return "FROM resource_grants" in statement and any(f"'{file_id}'" in str(parameters) for file_id in ids)
+
+    with Session(pg) as session, open_read_scope(session, ws):
+        with after_first(pg, first_file_grant, removal) as fired:
+            facts = access.file_facts(ids, reader)
+        assert fired
+        assert {file.file_id: readable for file, readable in facts} == {"a": True, "b": True}
 
 
 def test_file_by_id_keeps_visibility_and_status_from_the_first_statement(db, pg, record_workspace):

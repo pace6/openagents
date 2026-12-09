@@ -296,9 +296,10 @@ def test_stored_live_preview_content_is_read_without_the_store(log):
     assert log == []
 
 
-def test_a_live_preview_whose_content_cannot_be_read_is_missing(log):
+@pytest.mark.parametrize("read", ["open_live_preview", "live_preview"])
+def test_a_live_preview_whose_content_cannot_be_read_is_missing(log, read):
     ops, _, _ = publications(log, a_preview(), reads={"alice@test": {"v"}})
-    assert rejected(lambda: ops.open_live_preview(ALICE, "v")).message == "Live preview not available."
+    assert rejected(lambda: getattr(ops, read)(ALICE, "v")).message == "Live preview not available."
 
 
 def test_stored_live_preview_json_nested_past_the_decoders_limit_is_missing():

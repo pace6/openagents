@@ -146,6 +146,34 @@ def test_read_file_with_details_gives_the_metadata_for_the_reader_that_decided(c
 
 # -- bot rights ----------------------------------------------------------------
 
+def test_bot_listing_uses_the_reader_held_before_its_group_was_withdrawn(calls, monkeypatch):
+    board = File("board", filename="Reports/board.md")
+    files, access = reads(calls, board, reads={"grok": {board.id}})
+    held_reads = {}
+    original_hold = access.hold
+    original_reach = files.files.bot_reach
+
+    def hold(reader):
+        held = original_hold(reader)
+        held_reads[held] = set(access.reads.get(reader.agent_name, ()))
+        return held
+
+    def reach(reader, status, folder, by_name):
+        found = original_reach(reader, status, folder, by_name)
+        access.reads["grok"].clear()
+        return found
+
+    def right(reader, file, _right):
+        return RightFact(file.id in held_reads[reader], False)
+
+    monkeypatch.setattr(access, "hold", hold)
+    monkeypatch.setattr(access, "right", right)
+    monkeypatch.setattr(files.files, "bot_reach", reach)
+
+    assert files.bot_files(files.bot_reader("grok", "owner@test"), None) == [board]
+    assert files.bot_files(files.bot_reader("grok", "owner@test"), None) == []
+
+
 def test_a_shared_bot_cannot_use_what_it_inherits_from_its_owner(calls):
     inherited = {("bot", "a", "read"): RightFact(True, True), ("bot", "b", "read"): RightFact(True, False)}
     files, _ = reads(calls, File("a"), File("b"), rights=inherited, shared={"bot"})

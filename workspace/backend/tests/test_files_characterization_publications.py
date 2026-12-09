@@ -1,5 +1,6 @@
 """Public archive validation and Files publication paths that reach Browser directly."""
 
+import asyncio
 import io
 import json
 import zipfile
@@ -7,16 +8,14 @@ from datetime import timedelta
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select
+from sqlalchemy import select
 
 from app.infrastructure.postgres.public_shares import StoredPublicShareArchive
-from app.models import BrowserTab, FileRecord
+from app.models import FileRecord, Workspace, WorkspaceMember
+from app.routers import live_previews
 from tests.characterization_helpers import machine, saved
 from tests.files_helpers import committed_file_events, observed, store  # noqa: F401
 from tests.test_live_previews import URL, _fake_browser
-
-NOT_A_PREVIEW = "Live preview not available."
-
 
 @pytest.fixture
 def http(integration_app):
@@ -25,10 +24,6 @@ def http(integration_app):
         yield with_errors
     finally:
         with_errors.close()
-
-
-def _refused(response):
-    return response.status_code, response.json().get("detail")
 
 
 def _zip(*files, entrypoint="index.html", compression=zipfile.ZIP_STORED):
@@ -57,7 +52,7 @@ def test_public_archive_entrypoint_reads_only_a_valid_project_bundle(case, entry
 
 
 @pytest.mark.smoke
-def test_a_live_preview_whose_stored_json_nests_too_deep_is_missing_and_skipped_by_the_tab_check(
+def test_the_browser_tab_check_skips_a_newer_live_preview_with_deeply_nested_json(
         http, db, workspace, store, monkeypatch):
     _fake_browser(monkeypatch)
     agent = machine(workspace)
@@ -75,12 +70,6 @@ def test_a_live_preview_whose_stored_json_nests_too_deep_is_missing_and_skipped_
     nested = b'{"a":' * 100000 + b"1" + b"}" * 100000
     path = store.base_dir / record.storage_key
     path.write_bytes(nested)
-    base = f"/v1/live-previews/{deep['id']}"
-    query = f"?network={workspace['id']}"
-    assert _refused(http.get(base + query, headers=agent)) == (404, NOT_A_PREVIEW)
-    assert _refused(http.get(base + "/status" + query, headers=agent)) == (404, NOT_A_PREVIEW)
-    assert _refused(http.put(base, headers=agent, json={
-        "network": workspace["id"], "url": URL, "source": "openagents:agent-alpha"})) == (404, NOT_A_PREVIEW)
     opened = http.post("/v1/browser/tabs", headers=agent, json={
         "network": workspace["id"], "url": URL, "source": "openagents:agent-alpha"})
     assert opened.status_code == 409, opened.text
@@ -88,29 +77,29 @@ def test_a_live_preview_whose_stored_json_nests_too_deep_is_missing_and_skipped_
 
 
 @pytest.mark.smoke
-def test_a_live_previews_agent_tabs_are_closed_after_its_record_and_event_commit(
-        client, db, workspace, store, monkeypatch):
+def test_publication_commits_its_record_and_event_before_browser_close(db, store, monkeypatch):
+    """The preview publication handoff waits for the file and event commits before Browser."""
     from app.database import SessionLocal
 
-    manager = _fake_browser(monkeypatch)
-    tab = BrowserTab(workspace_id=workspace["id"], url="https://ray-retired-actual-advocate.trycloudflare.com/blog",
-                     created_by="openagents:agent-alpha")
-    db.add(tab)
+    workspace = Workspace(name="Preview handoff", password_hash="preview-test-token")
+    db.add(workspace)
+    db.flush()
+    wid, token = str(workspace.id), workspace.password_hash
+    agent = "openagents:agent-alpha"
+    db.add(WorkspaceMember(workspace_id=wid, agent_name="agent-alpha", status="online"))
     db.commit()
     seen = []
 
-    async def close_tab(*args, **kwargs):
-        # At the browser transport: what another connection sees when the tab is closed.
+    async def close_tabs(_db, closed_workspace, url, credential):
+        assert (str(closed_workspace.id), url, credential) == (wid, URL, token)
         with SessionLocal() as other:
-            seen.append((other.scalar(select(func.count()).select_from(FileRecord)),
-                         [kind for kind, _ in committed_file_events(workspace)]))
-        return True, None
+            rows = other.scalars(select(FileRecord).where(FileRecord.workspace_id == wid)).all()
+            seen.append([(row.id, row.owner, row.uploaded_by) for row in rows])
+        assert [kind for kind, _ in committed_file_events({"id": wid})] == ["workspace.file.uploaded"]
+        return ["closed-tab"]
 
-    manager.close_tab.side_effect = close_tab
-    data = saved(client.post("/v1/live-previews", headers=machine(workspace), json={
-        "network": workspace["id"], "url": URL, "source": "openagents:agent-alpha", "visibility": "private"}))
-    assert data["closed_browser_tabs"] == [tab.id]
-    assert seen == [(1, ["workspace.file.uploaded"])]
-    assert observed(BrowserTab, tab.id).status == "closed"
-    record = observed(FileRecord, data["id"])
-    assert (record.owner, record.uploaded_by) == ("openagents:agent-alpha", "openagents:agent-alpha")
+    monkeypatch.setattr(live_previews, "close_duplicate_tabs", close_tabs)
+    body = live_previews.PublishLivePreview(network=wid, url=URL, source=agent, visibility="private")
+    data = asyncio.run(live_previews.publish_and_tidy(body, None, db, token, None))["data"]
+    assert data["closed_browser_tabs"] == ["closed-tab"]
+    assert seen == [[(data["id"], agent, agent)]]

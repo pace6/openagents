@@ -15,7 +15,7 @@ import pytest
 
 from app.boundary import conversations, files as boundary, owned_change_recording
 from app.business.conversations import ThreadHistory
-from app.business.file_publications import FilePublications, PublicationRoom
+from app.business.file_publications import LIVE_PREVIEW_TYPE, FilePublications, PublicationRoom
 from app.business.file_writes import FileWrites
 from app.business.files import FileReads, FileRejected, PersonReader, RightFact, RoomAudience
 from app.business.room_messages import RoomMessageReceipt
@@ -163,6 +163,36 @@ def test_url_upload_maps_the_download_and_the_web_page_refusal(file_http, monkey
                              json={"network": world.workspace, "url": "https://example.com/"})
     assert (page.status_code, page.json()["message"]) == (400, "URL returned a web page, not a downloadable file")
     assert list(world.records.values()) == [pdf]
+
+
+@pytest.mark.parametrize("transport", ["base64", "from_url"])
+def test_upload_receipt_keeps_its_own_filename_and_size_during_post(file_http, monkeypatch, transport):
+    from app.routers import files
+
+    world = file_http
+    original = b"Private file"
+    fields = {"network": world.workspace, "source": "openagents:connector", "channel_name": "note",
+              "post_to_channel": True}
+
+    async def post(_db, _workspace, record, _caption, _token, *, virtual):
+        record.filename, record.size = "moved.md", len(b"Private file, edited by another request")
+        return True
+
+    monkeypatch.setattr(files, "_post_attachment_message", post)
+    if transport == "from_url":
+        world.downloads.answer = original, "text/markdown", "note.md"
+        fields["url"] = "https://example.test/file"
+    else:
+        fields.update(filename="note.md", content_type="text/markdown",
+                      content_base64=base64.b64encode(original).decode())
+    response = world.client.post(f"/v1/files/{transport}", json=fields, headers=world.machine)
+
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["posted_to_channel"] and data["filename"].endswith("/note.md")
+    assert (data["size"], data["content_type"]) == (len(original), "text/markdown")
+    stored = world.records[data["id"]]
+    assert (stored.filename, stored.size) == ("moved.md", len(b"Private file, edited by another request"))
 
 
 def test_stale_event_credential_still_returns_one_file_deleted_receipt(file_http):
@@ -704,6 +734,47 @@ def test_browse_credential_and_query_refusals(file_http):
     for invalid in ({"path": "../etc"}, {"include": "everything"}, {"type": "spreadsheets"}, {"sort": "colour"}):
         response = world.client.get(url, headers=world.machine, params={**params, **invalid})
         assert response.status_code == 400 and response.json()["code"] == 400
+
+
+@pytest.fixture
+def signed_file_layout(file_http):
+    world = file_http
+    for name, owner, visibility in FILE_LAYOUT:
+        file = add_file(world, name, name, "text/markdown", b"text")
+        file.owner, file.visibility = owner, visibility
+    world.access.reads["mia@issue.test"] = {"Reports/deep/q4.md"}
+    return world
+
+
+def test_browse_counts_only_the_signed_readers_files(signed_file_layout):
+    world = signed_file_layout
+
+    def browse(**params):
+        response = world.client.get("/v1/files/browse", headers=world.signed,
+                                    params={"network": world.workspace, **params})
+        assert response.status_code == 200, response.text
+        return response.json()["data"]
+
+    top = browse()
+    assert [(f["path"], f["file_count"], f["folder_count"], f["total_count"]) for f in top["folders"]] == [
+        ("Reports", 2, 1, 3),
+    ]
+    assert ([f["id"] for f in top["files"]], top["total"]) == (["notes.md"], 1)
+    reports = browse(path="Reports", limit=1)
+    assert [(f["path"], f["file_count"]) for f in reports["folders"]] == [("Reports/deep", 1)]
+    assert ([f["id"] for f in reports["files"]], reports["total"]) == (["Reports/q1.md"], 2)
+
+
+def test_trash_lists_only_the_signed_readers_files(signed_file_layout):
+    world = signed_file_layout
+    for name in ("Reports/q3.md", "ben.md"):
+        world.records[name].status = "deleted"
+    response = world.client.get("/v1/files/trash", headers=world.signed, params={"network": world.workspace})
+
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert [entry["trash_id"] for entry in data["entries"]] == ["Reports/q3.md"]
+    assert (data["total"], data["file_total"]) == (1, 1)
 
 
 def test_trash_routes_serialize_entries_totals_and_id_or_all_actions(file_http):
@@ -1335,6 +1406,9 @@ def test_grok_file_management_records_each_change_as_the_bot_after_commit(grok_f
 def test_grok_file_listing_settles_sharing_before_looking_up_the_folder(grok_files_http, monkeypatch):
     world, call = grok_files_http
     _q3, salary, board = grok_reports(world)
+    own = add_file(world, "grok-own", "Reports/grok.md", "text/markdown", b"Bot notes")
+    own.owner, own.visibility = "openagents:grok", "private"
+    world.access.rights[("grok", own.id, "read")] = RightFact(True, False)
     world.access.shared.add("grok")
     original = world.record_port.folder_named
 
@@ -1345,7 +1419,8 @@ def test_grok_file_listing_settles_sharing_before_looking_up_the_folder(grok_fil
 
     monkeypatch.setattr(world.record_port, "folder_named", lookup)
     first = call("workspace_list_files", folder="reports")["content"][0]["text"]
-    assert "- Reports/q3.md ·" in first and salary.filename not in first and board.filename not in first
+    assert "- Reports/q3.md ·" in first and own.filename in first
+    assert salary.filename not in first and board.filename not in first
     second = call("workspace_list_files", folder="reports")["content"][0]["text"]
     assert "- Reports/salary.md ·" in second
 
@@ -1419,11 +1494,13 @@ def test_grok_file_only_reply_passes_one_attachment_and_uses_its_name_as_text(gr
     assert messages == [message]
 
 
+@pytest.mark.smoke
 @pytest.mark.parametrize("tool, destination, reason", [
     ("workspace_post_reply", "general", "not in this room"),
     ("workspace_post_message", "secret", "not in a room"),
 ])
 def test_grok_file_post_refuses_the_room_without_the_bot(grok_file_post, tool, destination, reason):
+    """The legacy Room membership read refuses both posting entries before Files."""
     world, call, room, messages = grok_file_post
     room(destination, member=False)
     file = add_file(world, "q3", "Reports/q3.md", "text/markdown", b"Revenue up 12%.")
@@ -1856,6 +1933,21 @@ def test_project_asset_wire_preserves_bundle_paths_headers_and_html_shim(file_ht
     assert html.startswith("<!doctype html><html><head><script>(function(){function M()")
     assert html.index("<script>(function") < html.index('localStorage.getItem("best")')
     assert world.client.get(game_path.rsplit("/", 1)[0] + "/app.js").text == "localStorage.x"
+
+
+@pytest.mark.parametrize("method,suffix", [("GET", ""), ("GET", "/status"), ("PUT", "")],
+                         ids=["detail", "status", "titleless-update"])
+def test_live_preview_with_missing_stored_body_returns_not_found(file_http, method, suffix):
+    world = file_http
+    preview = add_file(world, "preview", "Preview.live-preview", LIVE_PREVIEW_TYPE, b"")
+    del world.content[preview.storage_key]
+    network = {"network": world.workspace}
+    data = {"params": network} if method == "GET" else {
+        "json": {**network, "url": "https://example.test", "source": "openagents:agent-alpha"},
+    }
+    response = world.client.request(method, f"/v1/live-previews/{preview.id}{suffix}", headers=world.machine, **data)
+
+    assert (response.status_code, response.json()) == (404, {"detail": "Live preview not available."})
 
 
 def test_live_preview_create_maps_a_valid_url_and_an_invalid_scheme(file_http):
