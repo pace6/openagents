@@ -15,6 +15,7 @@ from fastapi import HTTPException
 from sqlalchemy import event, select, update
 from sqlalchemy.orm import Session, SessionTransaction
 
+from app.business.assistant_answers import SilentAnswerReceipt
 from app.business.assistant_notes import ASSISTANTS, AssistantNote, AssistantNoteRefused
 from app.business.conversations import (
     AppendedMessage, AssistantHistory, AsyncEffect, DirectHistory, GuestHistory, HistoryAnchor, HistorySelection,
@@ -29,7 +30,8 @@ from app.services import read_state, virtual_rooms
 from app.services.event_store import (
     After, Agent, Before, BeforeTime, Channel, ChatKind, Cites, Cursor, DirectPair, DiscoveredChannels, EventMatch,
     EventStore, GuestAnchor, Latest, LatestEvent, Like, MessageIds, PollMatch, PollResult, PollScope,
-    PollWindow, RawEventIds, ReceiptId, RowConsistency, Service, Viewer, VirtualRoom, Visibility, Whole, WorkspaceEvents,
+    PollWindow, Projection, RawEventIds, ReceiptId, ReplyTo, RowConsistency, Service, Viewer, VirtualRoom, Visibility,
+    Whole, WorkspaceEvents,
 )
 from app.services.poll_queries import stream_head
 
@@ -62,6 +64,7 @@ class ReadScope:
     public_approval_rows: dict[str, ApprovalRequest] = field(default_factory=dict)
     message_rows: dict[str, EventRecord] = field(default_factory=dict)
     assistant_completion_agents: set[str] = field(default_factory=set)
+    assistant_answer_room: virtual_rooms.VirtualRoom | None = None
 
 
 _scope_state: ContextVar[ReadScope] = ContextVar("conversation_read_scope")
@@ -473,7 +476,53 @@ class PostgresAssistantNotes:
     @staticmethod
     def _note(room):
         return AssistantNote(room.note, room.name, room.source, room.anchor, room.owner, room.bot,
-                             room.created, room.expires)
+                             room.created, room.expires, room.confirm_on_completion)
+
+    def note(self, room, agent, *, lock=False):
+        scope = _scope_state.get()
+        try:
+            current, _ = scope.store.virtual_source(room, agent, lock=lock)
+        except HTTPException as exc:
+            raise AssistantNoteRefused(exc.status_code, exc.detail) from exc
+        scope.assistant_answer_room = current
+        return self._note(current) if current is not None else None
+
+    def answered(self, note):
+        scope = _scope_state.get()
+        if scope.assistant_answer_room.answered:
+            return True
+        source = f"openagents:{note.agent}"
+        return scope.store.read_events(
+            DirectPair(source, f"human:{note.owner}"), Whole(),
+            EventMatch(type="workspace.message.posted", source=source, relation=ReplyTo(note.id)),
+            Projection.EXISTS,
+        )
+
+    def receipt(self, room, agent, receipt_id):
+        store = _scope_state.get().store
+        fingerprint = store.virtual_receipt(f"channel/{room}", agent, receipt_id)
+        return SilentAnswerReceipt(receipt_id, fingerprint) if fingerprint is not None else None
+
+    def touch(self, note, *, receipt=None):
+        scope = _scope_state.get()
+        room = scope.assistant_answer_room
+        if receipt is not None and receipt.fingerprint is not None:
+            scope.store.save_virtual_receipt(room, receipt.id, receipt.fingerprint)
+        try:
+            touched = virtual_rooms.touch(scope.store.workspace_id, room, answered=receipt is not None)
+        except HTTPException as exc:
+            raise AssistantNoteRefused(exc.status_code, exc.detail) from exc
+        if touched is not None:
+            self.work.write()
+        return touched is not None
+
+    def finish(self, note, outcome):
+        scope = _scope_state.get()
+        reply = outcome.message
+        stored = {"id": reply.id, "type": reply.type, "source": reply.source, "payload": reply.payload,
+                  "metadata_": reply.metadata, "timestamp": reply.timestamp, "visibility": "channel"}
+        virtual_rooms.finish_activity(scope.store.db, scope.store.workspace_id, scope.assistant_answer_room,
+                                      {"event": stored}, answered=True, close=outcome.failed)
 
     def read(self, request: AssistantHistory):
         store = _scope_state.get().store

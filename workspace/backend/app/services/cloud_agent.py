@@ -58,6 +58,11 @@ def bind_direct_reply(post):
     _post_direct_reply = post
 
 
+def bind_assistant_reply(post):
+    global _post_assistant_reply
+    _post_assistant_reply = post
+
+
 def bind_room_reply(post, route_completion, classify_task):
     global _post_room_reply, _route_room_completion, _classify_task_post
     _post_room_reply = post
@@ -1064,14 +1069,12 @@ async def _post_response(
         return
 
     if virtual:
-        from app.services.virtual_replies import deliver
-
         payload = {"content": content, "message_type": "chat"}
         if attachments:
             payload["attachments"] = attachments
         event = Event(type="workspace.message.posted", source=f"openagents:{agent_name}", target=channel_target,
                       payload=payload, metadata={"status_kind": status_kind}, visibility="channel", network=workspace_id)
-        _, dm = await deliver(db, workspace, event, only_if_unanswered=only_if_unanswered)
+        dm = await _post_assistant_reply(db, workspace, event, only_if_unanswered=only_if_unanswered)
         if dm is not None:
             await asyncio.to_thread(_tell_about_posted, workspace_id, dm)
         return

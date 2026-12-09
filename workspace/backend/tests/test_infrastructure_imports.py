@@ -28,7 +28,6 @@ LEGACY_EDGES = {
     ("app.services.hermes_agent", "app.boundary.conversations"): "Hermes context reads and read receipts; removed with the hosted-agent runtime slice.",
     ("app.services.hermes_agent", "app.routers.bot_mcp"): "Hermes MCP endpoint lookup, removed by the agent runtimes slice.",
     ("app.services.message_attachments", "app.boundary.files"): "Attached-file reads for hosted runs, removed by the hosted-agent runtime slice.",
-    ("app.services.virtual_replies", "app.boundary.files"): "The assistant-note reply's recipient file check, removed by the DM assistant notes work.",
     ("app.services.workflow", "app.boundary.knowledge"):
         "The current active step reference, on the Workflow session. Removal owner: Workflow.",
 }
@@ -40,7 +39,6 @@ ROOM_ROUTING_EDGES = (
     ("app.services.hermes_agent", "app.boundary.conversations"),
     ("app.services.hermes_agent", "app.routers.bot_mcp"),
     ("app.services.message_attachments", "app.boundary.files"),
-    ("app.services.virtual_replies", "app.boundary.files"),
     ("app.services.yumi", "app.main"),
 )
 WORKFLOW_ROOM_ROUTING_EDGES = tuple(
@@ -66,8 +64,6 @@ BOT_TOOL_ADAPTER_EDGE_EXCEPTIONS = {
     ("app.infrastructure.bot_post_runtime", "app.services.grokbot_agent",
      ("app.services.message_attachments", "app.boundary.files")): "Agent runtimes (P23–P25).",
     ("app.infrastructure.bot_post_runtime", "app.services.grokbot_agent",
-     ("app.services.virtual_replies", "app.boundary.files")): "Agent runtimes (P23–P25).",
-    ("app.infrastructure.bot_post_runtime", "app.services.grokbot_agent",
      ("app.services.yumi", "app.main")): "Agent runtimes (P23–P25).",
     ("app.infrastructure.bot_post_runtime", "app.services.cloud_agent",
      ("app.services.grokbot_agent", "app.boundary.conversations")): "Agent runtimes (P23–P25).",
@@ -77,8 +73,6 @@ BOT_TOOL_ADAPTER_EDGE_EXCEPTIONS = {
      ("app.services.hermes_agent", "app.routers.bot_mcp")): "Agent runtimes (P23–P25).",
     ("app.infrastructure.bot_post_runtime", "app.services.cloud_agent",
      ("app.services.message_attachments", "app.boundary.files")): "Agent runtimes (P23–P25).",
-    ("app.infrastructure.bot_post_runtime", "app.services.cloud_agent",
-     ("app.services.virtual_replies", "app.boundary.files")): "Agent runtimes (P23–P25).",
     ("app.infrastructure.bot_post_runtime", "app.services.cloud_agent",
      ("app.services.yumi", "app.main")): "Agent runtimes (P23–P25).",
     ("app.infrastructure.bot_post_runtime", "app.services.grokbot_agent",
@@ -134,13 +128,14 @@ MESSAGE_STAGING_OWNERS = {
     "app.services.guest_links": "Sharing/Access",
     "app.services.workflow": "Workflow",
     "app.services.integrations": "Service integrations",
-    "app.services.virtual_replies": "DM assistant notes",
 }
 LEGACY_STARTUP_BRIDGES = {
     ("app.services.message_staging", "stage_message",
      "app.boundary.conversations.stage_produced_message"): ("bind_message_writes", "entry", MESSAGE_STAGING_OWNERS),
     ("app.services.cloud_agent", "_post_direct_reply",
      "app.boundary.conversations.post_hosted_direct_reply"): ("bind_direct_reply", "post", "Agent runtimes"),
+    ("app.services.cloud_agent", "_post_assistant_reply",
+     "app.boundary.virtual_replies.post_from_runtime"): ("bind_assistant_reply", "post", "Agent runtimes group 7a (hosted runs)"),
     ("app.services.cloud_agent", "_post_room_reply",
      "app.boundary.conversations.post_hosted_room_reply"): ("bind_room_reply", "post", "Agent runtimes"),
     ("app.services.cloud_agent", "_route_room_completion",

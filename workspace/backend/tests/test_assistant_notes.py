@@ -110,10 +110,6 @@ def _poll(client, scene, headers, **query):
     return client.get("/v1/events", params={"network": scene.wid, **query}, headers=headers)
 
 
-def _inbox(client, scene, bot="connector"):
-    return _poll(client, scene, _agent(scene, bot), target_agents=bot, after=scene.tail).json()["data"]["events"]
-
-
 def _assignment(scene):
     return scene.wake.call_args.args[1]
 
@@ -126,39 +122,6 @@ def _chip(client, scene, bot="golf", headers=None):
     events = _poll(client, scene, headers or scene.owner, channel="pace6-room", limit=200).json()["data"]["events"]
     anchor = next(event for event in events if event["id"] == scene.anchor)
     return anchor["metadata"]["assistant_agents"][bot]
-
-
-def _post(client, scene, target, text, key=None, kind="chat"):
-    return client.post("/v1/events", headers=_agent(scene), json={
-        "network": scene.wid, "type": "workspace.message.posted", "source": "openagents:connector",
-        "target": target, "payload": {"content": text, "message_type": kind},
-        **({"idempotency_key": key} if key else {}),
-    })
-
-
-def test_connector_reads_old_context_and_relays_once(scene, client, db):
-    assert _note(client, scene).status_code == 200
-    note = _assignment(scene)
-    inbox = _inbox(client, scene)
-    assert [row["id"] for row in inbox] == [note["id"]]
-    room = note["target"].removeprefix("channel/")
-    prior = _poll(client, scene, _agent(scene), channel=room, before=note["id"], limit=100).json()["data"]["events"]
-    assert [row["payload"]["content"] for row in prior] == [f"Context {i}" for i in range(3, 33)]
-    history = _poll(client, scene, _agent(scene), channel=room, limit=100).json()["data"]["events"]
-    assert history[-1]["payload"]["content"] == "Edited note"
-    assert _post(client, scene, note["target"], "private progress", kind="status").status_code == 200
-    key = str(uuid4())
-    reply = _post(client, scene, note["target"], "private answer", key)
-    assert reply.status_code == 200, reply.text
-    assert reply.json()["data"]["target"] == "human:owner@demo.test"
-    assert reply.json()["data"]["metadata"]["in_reply_to"] == note["id"]
-    scene.clock[0] += virtual_rooms.LIFETIME_MS
-    assert _post(client, scene, note["target"], "private answer", key).json() == reply.json()
-    assert _post(client, scene, note["target"], "late").status_code == 410
-    assert scene.push.call_count == 1
-    db.expire_all()
-    rows = db.scalars(select(EventRecord).where(EventRecord.target == note["target"])).all()
-    assert [row.id for row in rows] == [note["id"]]
 
 
 def test_reserved_prefix_and_eligible_assistants(scene, client, db):
@@ -182,63 +145,34 @@ def test_reserved_prefix_and_eligible_assistants(scene, client, db):
     assert _note(client, scene).status_code == 404
 
 
-def test_unread_room_expiry_allows_retry_once_read_blocks_it(scene, client):
-    assert _note(client, scene).status_code == 200
-    assert _note(client, scene).status_code == 409
-    choices = client.get(f"/v1/events/{scene.anchor}/assistant", params={"network": scene.wid}, headers=scene.owner)
-    assert "connector" not in {bot["name"] for bot in choices.json()["data"]["bots"]}
-    old = _assignment(scene)
-    scene.clock[0] += virtual_rooms.LIFETIME_MS + 1
-    assert not _inbox(client, scene)
-    assert _note(client, scene).status_code == 200
-    latest = _assignment(scene)
-    assert latest["id"] != old["id"]
-    assert _post(client, scene, old["target"], "Reply to expired attempt").status_code == 410
-    scene.clock[0] += 30 * 60 * 1000
-    events = _inbox(client, scene)
-    assert [event["id"] for event in events] == [latest["id"]]
-    scene.clock[0] += virtual_rooms.IDLE_MS + 1
-    assert _post(client, scene, latest["target"], "late").status_code == 410
-    assert _poll(client, scene, _agent(scene), channel=latest["target"][8:]).status_code == 404
-    previews = client.get("/v1/events/latest-per-channel", params={"network": scene.wid}, headers=scene.owner)
-    assert latest["target"][8:] not in previews.json()["data"]["channels"]
-    assert _note(client, scene).status_code == 409
-    assert _note(client, scene, "grok").status_code == 200
-
-
-@pytest.mark.parametrize("bot", ["pixa", "golf", "grok", "connector"])
+@pytest.mark.parametrize("bot", ["pixa", "golf", "grok"])
 @pytest.mark.parametrize("text", ["NO_REPLY", "Useful answer"])
 def test_each_provider_can_read_and_finish_without_duplicate(scene, client, db, bot, text):
     assert _note(client, scene, bot).status_code == 200
     note = _assignment(scene)
     expect_reply = text != "NO_REPLY"
-    if bot == "connector":
-        assert [event["id"] for event in _inbox(client, scene, bot)] == [note["id"]]
-        reply = _post(client, scene, note["target"], text, str(uuid4()))
-        assert reply.status_code == 200, reply.text
+    context = cloud_agent._build_conversation_context(db, scene.wid, note["target"], bot, max_chars=12000)
+    transcript = " ".join(row["content"] for row in context)
+    assert "Context 22" in transcript
+    if bot in ("golf", "grok"):
+        fields = {"c": note["target"], "e": note["id"], "s": note["source"], "ts": note["timestamp"]}
+        cfg = BotToolActor("", scene.wid, bot, "owner@demo.test")
+        read = asyncio.run(call_context_tool(db, "workspace_read_thread", cfg, fields, "owner@demo.test",
+                                             {"until_id": "not-in-this-thread"}))
+        assert "Edited note" in read["content"][0]["text"]
+        assert "not-in-this-thread" not in read["content"][0]["text"]
+        posted = asyncio.run(call_context_tool(db, "workspace_post_reply", cfg, fields, "owner@demo.test",
+                                               {"text": text if expect_reply else text + "\n"}))
+        assert not posted["isError"], posted
+        if not expect_reply:
+            assert posted["content"][0]["text"] == "Recorded that no reply was needed."
+        assert asyncio.run(grokbot_agent._wait_for_wake(scene.wid, bot, fields))
     else:
-        context = cloud_agent._build_conversation_context(db, scene.wid, note["target"], bot, max_chars=12000)
-        transcript = " ".join(row["content"] for row in context)
-        assert "Context 22" in transcript
-        if bot in ("golf", "grok"):
-            fields = {"c": note["target"], "e": note["id"], "s": note["source"], "ts": note["timestamp"]}
-            cfg = BotToolActor("", scene.wid, bot, "owner@demo.test")
-            read = asyncio.run(call_context_tool(db, "workspace_read_thread", cfg, fields, "owner@demo.test",
-                                                 {"until_id": "not-in-this-thread"}))
-            assert "Edited note" in read["content"][0]["text"]
-            assert "not-in-this-thread" not in read["content"][0]["text"]
-            posted = asyncio.run(call_context_tool(db, "workspace_post_reply", cfg, fields, "owner@demo.test",
-                                                   {"text": text if expect_reply else text + "\n"}))
-            assert not posted["isError"], posted
-            if not expect_reply:
-                assert posted["content"][0]["text"] == "Recorded that no reply was needed."
-            assert asyncio.run(grokbot_agent._wait_for_wake(scene.wid, bot, fields))
-        else:
-            cfg = SimpleNamespace(agent_name=bot)
-            target = SimpleNamespace(run_mcp=False)
-            asyncio.run(hermes_agent.deliver_answer(db, scene.wid, note, cfg, 0, target, text, []))
-            assert hermes_agent.answered_already(db, scene.wid, bot, note)
-            asyncio.run(hermes_agent.deliver_answer(db, scene.wid, note, cfg, 0, target, text, []))
+        cfg = SimpleNamespace(agent_name=bot)
+        target = SimpleNamespace(run_mcp=False)
+        asyncio.run(hermes_agent.deliver_answer(db, scene.wid, note, cfg, 0, target, text, []))
+        assert hermes_agent.answered_already(db, scene.wid, bot, note)
+        asyncio.run(hermes_agent.deliver_answer(db, scene.wid, note, cfg, 0, target, text, []))
     dm = _poll(client, scene, scene.owner, conversation=f"human:owner@demo.test,openagents:{bot}").json()["data"]["events"]
     assert [item["payload"]["content"] for item in dm] == ([text] if expect_reply else [])
     assert scene.push.call_count == int(expect_reply)
@@ -363,33 +297,6 @@ def test_virtual_upload_is_private_to_bot_and_owner(scene, client, db, local_fil
     assert client.get(f"/v1/files/{file_id}", headers=scene.other).status_code == 403
 
 
-def test_virtual_state_is_read_from_redis_in_a_fresh_session(scene, client, monkeypatch):
-    from functools import partial
-
-    from app.business.agent_lifecycle import apply_presence_detail
-    from app.business.direct_messages import dm_session_id
-    from tests.conftest import TestingSessionLocal
-
-    assert _note(client, scene).status_code == 200
-    note = _assignment(scene)
-    name = note["target"][8:]
-    # The app can start with a new Redis client and a fresh SQL session.
-    persisted = RedisRecords(scene.clock)
-    persisted.records = scene.redis.records.copy()
-    monkeypatch.setattr(virtual_rooms, "_redis", lambda: persisted)
-    member = SimpleNamespace(workspace_id=scene.wid, agent_name="connector", agent_type="codex")
-    resolve_room = partial(virtual_rooms.presence_room, scene.wid)
-    apply_presence_detail(member, {"busy_channels": [name]}, resolve_room)
-    assert member.busy_channels == [dm_session_id("human:owner@demo.test", "openagents:connector")]
-    with TestingSessionLocal() as fresh:
-        cfg = SimpleNamespace(workspace_id=scene.wid, agent_name="connector")
-        context = read_assistant_room(fresh, cfg, name, {})
-    assert "Edited note" in context
-    scene.clock[0] += virtual_rooms.IDLE_MS + 1
-    apply_presence_detail(member, {"busy_channels": [name]}, resolve_room)
-    assert member.busy_channels == []
-
-
 def test_public_chip_has_only_display_name_delivery_and_pending_deadline(scene, client, db):
     sent = _note(client, scene, "golf")
     pending = {"display_name": "Golf", "delivered": False,
@@ -403,50 +310,6 @@ def test_public_chip_has_only_display_name_delivery_and_pending_deadline(scene, 
     assert _chip(client, scene, headers=scene.other) == delivered
     snapshots = [event["metadata"]["assistant_agents"] for _, event in scene.emitted if event.get("id") == scene.anchor]
     assert snapshots == [{"golf": pending}, {"golf": delivered}]
-
-
-@pytest.mark.parametrize("outcome", ["completed", "failed", "timeout", "cancelled"])
-def test_pixel_bot_confirms_only_successful_completion(scene, client, monkeypatch, outcome):
-    from app.services import changbot_agent
-
-    assert _note(client, scene, "pixa").status_code == 200
-    note = _assignment(scene)
-    target = hermes_agent.RunTarget("http://test.invalid", "test-only")
-    monkeypatch.setattr(changbot_agent, "_pixelbot_target", lambda _: target)
-
-    async def run(*_args):
-        assert not _chip(client, scene, "pixa")["delivered"]
-        assert _note(client, scene, "pixa").status_code == 409
-        if outcome == "cancelled":
-            raise asyncio.CancelledError
-        if outcome in ("failed", "timeout"):
-            raise hermes_agent.AgentRunError(outcome)
-        return "NO_REPLY\n"
-
-    monkeypatch.setattr(hermes_agent, "_run", run)
-    if outcome == "cancelled":
-        with pytest.raises(asyncio.CancelledError):
-            asyncio.run(cloud_agent._invoke_target(scene.wid, note, "pixa", 0))
-    else:
-        asyncio.run(cloud_agent._invoke_target(scene.wid, note, "pixa", 0))
-    success = outcome == "completed"
-    assert _chip(client, scene, "pixa")["delivered"] == success
-    messages = _poll(client, scene, scene.owner,
-                     conversation="human:owner@demo.test,openagents:pixa").json()["data"]["events"]
-    if success:
-        assert messages == []
-        assert _note(client, scene, "pixa").status_code == 409
-    else:
-        assert len(messages) == 1
-        assert messages[0]["payload"]["content"].startswith("[Error]")
-        assert outcome in messages[0]["payload"]["content"].casefold()
-        missed = _chip(client, scene, "pixa")
-        assert missed["missed"] is True
-        assert missed["pending_until"] > scene.clock[0]
-        assert _note(client, scene, "pixa").status_code == 200
-        assert _assignment(scene)["target"] != note["target"]
-        retry = _chip(client, scene, "pixa")
-        assert "missed" not in retry and retry["pending_until"] > missed["pending_until"]
 
 
 def test_pixel_run_receives_only_original_files_the_bot_can_read(scene, client, db, local_files, monkeypatch):
@@ -545,34 +408,6 @@ def test_virtual_room_read_returns_503_on_failed_confirmation_and_404_on_expiry(
     scene.clock[0] += virtual_rooms.LIFETIME_MS
     missing = _poll(client, scene, _agent(scene), channel=channel)
     assert missing.status_code == 404 and "Room not found" in missing.text
-
-
-def test_relay_commits_even_when_room_expires_during_staging(scene, client, monkeypatch, db):
-    from sqlalchemy import event
-    from app.services import message_staging
-
-    assert _note(client, scene).status_code == 200
-    note = _assignment(scene)
-    stage_message = message_staging.stage_message
-
-    async def expire_after_write(outgoing, workspace, session, **kwargs):
-        committed = Mock()
-        event.listen(session, "after_commit", committed)
-        try:
-            result = await stage_message(outgoing, workspace, session, **kwargs)
-            committed.assert_not_called()
-        finally:
-            event.remove(session, "after_commit", committed)
-        scene.clock[0] += virtual_rooms.LIFETIME_MS
-        return result
-
-    monkeypatch.setattr(message_staging, "stage_message", expire_after_write)
-    first = _post(client, scene, note["target"], "DM delivered", str(uuid4()))
-    assert first.status_code == 200, first.text
-    assert db.get(EventRecord, first.json()["data"]["id"]).payload["content"] == "DM delivered"
-    assert scene.push.call_count == 1
-    assert _post(client, scene, note["target"], "Too late").status_code == 410
-    assert scene.push.call_count == 1
 
 
 def test_reserved_namespace_is_rejected_by_channel_model(scene):

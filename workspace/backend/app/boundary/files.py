@@ -179,8 +179,3 @@ def attached_files(db, workspace_id, sender: str, reader, items: list) -> list:
     """Each attached file that goes with the message, opened: `.file`, `.name` (as it was sent) and `.load()`."""
     with file_reads(db, workspace_id) as files:
         return files.attached_files(sender, reader, items)
-
-
-def recipient_reads(db, workspace_id, email: str, items) -> bool:
-    with file_reads(db, workspace_id) as files:
-        return files.recipient_reads(email, items)

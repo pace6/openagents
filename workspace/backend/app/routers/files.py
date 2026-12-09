@@ -381,9 +381,9 @@ async def _post_attachment_message(
     )
     if virtual:
         from app.boundary.post_audience import tell_about_posted
-        from app.services.virtual_replies import deliver
+        from app.boundary.virtual_replies import post_from_runtime
 
-        _, dm = await deliver(db, workspace, event)
+        dm = await post_from_runtime(db, workspace, event, only_if_unanswered=False)
         if dm:
             await asyncio.to_thread(tell_about_posted, str(workspace.id), dm)
     elif await try_stage_message(event, workspace, db, token=token or workspace.password_hash,

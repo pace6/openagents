@@ -29,6 +29,7 @@ class AssistantNote:
     agent: str
     created: int
     expires: int
+    confirm_on_completion: bool = False
 
 
 @dataclass(frozen=True)

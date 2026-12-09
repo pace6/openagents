@@ -23,6 +23,7 @@ from app.boundary.bot_tool_dispatch import bind_bot_tool_access
 from app.boundary.notifications import bind_notifications
 from app.boundary.agent_hub import bind_agent_hub
 from app.boundary.assistant_notes import bind_assistant_notes
+from app.boundary.virtual_replies import bind_assistant_answers, post_from_runtime as post_assistant_reply
 from app.boundary.message_recall import bind_message_recall
 from app.boundary.reactions import bind_reactions
 from app.boundary.jobs import bind_due_jobs
@@ -52,8 +53,9 @@ from app.business.bot_posts import BotPosts
 from app.business.bot_room_reads import BotRoomReads
 from app.business.bot_tools import BotToolAccess
 from app.business.agent_hub import AgentHub
+from app.business.assistant_answers import AssistantAnswers
 from app.business.assistant_notes import AssistantNoteOperations
-from app.business.conversations import ConversationReads, Message
+from app.business.conversations import AppendedMessage, ConversationReads, Message
 from app.business.message_recall import MessageRecall
 from app.business.sharing import HeldWork, StarterAccess
 from app.business.services import ServiceAgreements
@@ -293,7 +295,7 @@ class WatchFollowUpRunner:
 def bind_read_ports():
     from app.infrastructure.postgres import access_identity, access_resources
     from app.infrastructure.postgres.reactions import BackgroundReactionWorker, PostgresReactions, PostgresReactionWakeFacts
-    from app.services import access_model, bot_reactions, cloud_agent
+    from app.services import access_model, bot_reactions, cloud_agent, virtual_rooms
 
     bind_access_reads(access_resources)
     access_model.bind_access_resource_reads(access_resources)
@@ -407,6 +409,28 @@ def bind_read_ports():
         partial(open_read_scope, direct_effects=http),
         partial(open_read_scope, direct_effects=hosted),
     )
+    async def stage_assistant_dm(message, item):
+        from openagents.core.onm_events import Event
+
+        from app.models import Workspace
+        from app.services import message_staging
+
+        store = _scope_state.get().store
+        workspace = store.db.get(Workspace, store.workspace_id)
+        event = Event(id=message.id, network=message.network_id, type=message.type, source=message.source,
+                      target=message.target, timestamp=message.timestamp, payload=message.payload,
+                      metadata=message.metadata, visibility=message.visibility)
+        result = await message_staging.stage_message(event, workspace, store.db, token=workspace.password_hash, item=item)
+        saved = Message(result.id, result.network, result.type, result.source, result.target, result.timestamp,
+                        result.payload, result.metadata, result.visibility)
+        return AppendedMessage(saved, ())
+
+    bind_assistant_answers(
+        AssistantAnswers(work, assistant_notes, messages, context, file_reads, stage_assistant_dm,
+                         lambda: virtual_rooms.now_ms()),
+        open_read_scope,
+    )
+    cloud_agent.bind_assistant_reply(post_assistant_reply)
     cloud_agent.bind_direct_reply(post_hosted_direct_reply)
     cloud_agent.bind_post_audience(tell_about_posted)
     delivery = RoomDelivery(invoke_hosted)
