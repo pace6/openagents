@@ -108,8 +108,6 @@ TEMPORARY_IMPORTS = {
         "Room recipient selection (P21): ask the legacy recipient model before applying a deferred choice.",
     ("app.infrastructure.postgres.room_completion", "app.services", "room_completion"):
         "Room recipient selection (P21): prepare and apply the continuation of a saved answer.",
-    ("app.routers.events", "app.services.room_completion", "latest_human"):
-        "Room recipient selection (P21): check the current root before manual continuation.",
     ("app.infrastructure.postgres.room_messages", "app.services.review_handoff", "reviewer_targets"):
         "Workflow slice: review handoff reads the owned request right.",
     ("app.infrastructure.postgres.approvals", "app.services.approval_cards", "linked_task"):

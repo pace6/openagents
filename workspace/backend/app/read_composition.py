@@ -34,6 +34,7 @@ from app.boundary.conversations import (
 )
 from app.boundary import network_events
 from app.boundary.post_audience import bind_post_audience, tell_about_posted
+from app.boundary.routing_choice import bind_routing_choice
 from app.business.agent_lifecycle import AgentLifecycle
 from app.business.agent_consent import AgentConsent
 from app.business.agent_sharing import AgentSharing
@@ -59,6 +60,7 @@ from app.business.issue_discussion import IssueDiscussions
 from app.business.network_events import RoomAgentWork, WorkspaceEvents
 from app.business.notifications import NotificationStager
 from app.business.post_audience import PostAudience, PostAudiencePort
+from app.business.routing_choice import RoutingChoice
 from app.business.public_shares import PublicShareDecisionStaging, PublicShareOperations, StagePublicLinks
 from app.business.owned_changes import BrowserChanges, EntryChanges, FileChanges
 from app.business.room_completion import RoomCompletion, RoomCompletionPort
@@ -117,6 +119,7 @@ from app.infrastructure.postgres.notifications import (
 )
 from app.infrastructure.postgres.owned_changes import PostgresBrowserTabs, PostgresEntries, PostgresFiles
 from app.infrastructure.postgres.post_audience import PostgresDmNotices, PostgresPostAudienceFacts
+from app.infrastructure.postgres.routing_choice import PostgresRoutingChoiceFacts, open_routing_choice_scope
 from app.infrastructure.postgres.room_completion import PostgresRoomCompletion
 from app.business.room_recipient_selection import RoomRecipientSelection
 from app.infrastructure.room_recipient_model import RoomRecipientProvider
@@ -134,6 +137,7 @@ from app.infrastructure.postgres.watches import (
     open_watch_scope,
 )
 from app.infrastructure.room_delivery import RoomDelivery
+from app.infrastructure.routing_choice_delivery import RoutingChoiceDelivery
 from app.infrastructure.routine_context import RoutineContextPreparation
 from app.infrastructure.watch_delivery import WatchWakeDelivery
 from app.boundary.sharing import bind_agent_consent, bind_agent_sharing, bind_service_agreements, bind_sharing_reads, bind_starter_access
@@ -433,6 +437,11 @@ def bind_read_ports():
     bind_due_jobs(DueJobs(PostgresDuePassWork(), timers, RoutineScheduling(work, routines, scheduled_messages),
                           watches, ApprovalExpiryRunner(approval_operations)))
     bind_room_messages(posts, open_room_post_scope)
+    choice_facts = PostgresRoutingChoiceFacts()
+    bind_routing_choice(
+        RoutingChoice(work, choice_facts, choice_facts, room, posts, RoutingChoiceDelivery(cloud_agent, audience)),
+        partial(open_routing_choice_scope, open_room_post_scope), schedule_parent_post,
+    )
     bind_message_staging(posts, direct, open_read_scope, schedule_parent_post)
     issue_access = PostgresIssueDiscussionFacts(file_access, knowledge)
     discussion = IssueDiscussions(PostgresIssueDiscussionWork(schedule_effects), issues,

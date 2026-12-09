@@ -19,9 +19,8 @@ def bind_post_audience(audience: PostAudiencePort):
 def tell_about_posted(workspace_id, snapshot: dict) -> None:
     """A snapshot's message tells the room and, from an agent, the people it names.
 
-    A person's message that reaches this entry (a routing-choice copy, an
-    agent-start request) does not tell the people it names: only a person's
-    own post effects do.
+    A person's message that reaches this entry (an agent-start request) does
+    not tell the people it names: only a person's own post effects do.
     """
     message = Message(str(snapshot["id"]), str(workspace_id), snapshot["type"], snapshot["source"],
                       snapshot["target"], snapshot.get("timestamp"), snapshot.get("payload"),

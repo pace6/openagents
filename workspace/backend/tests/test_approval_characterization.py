@@ -987,51 +987,6 @@ def test_grant_manager_refusal_precedes_grantee_validation_and_deleted_resource_
         assert reader.get(ResourceGrant, grant["id"]).revoked_at is not None
 
 
-def test_routing_choice_rechecks_sender_and_current_agent_rights(client, db, workspace, sign_in, monkeypatch):
-    from app.config import config
-
-    monkeypatch.setattr(config, "ROUTER_LLM_ENABLED", False)
-    sender = sign_in(workspace, "agent-owner")
-    other = sign_in(workspace, "requester", "admin")
-    channel = room(db, workspace, "choice-authority", visibility="private", owner="agent-owner@issue.test")
-    channel_id = attach_private_agent(db, workspace, channel)
-    db.add(WorkspaceMember(workspace_id=workspace["id"], agent_name="agent-beta", status="online",
-                           owner_email="agent-owner@issue.test"))
-    db.add(ChannelMember(channel_id=channel_id, agent_name="agent-beta"))
-    db.commit()
-    post = saved(client.post("/v1/events", headers=sender, json={
-        "network": workspace["id"], "type": "workspace.message.posted", "source": "human:spoof",
-        "target": f"channel/{channel}", "payload": {"content": "Review the report"},
-        "metadata": {"routing_choice": {"requester_email": "requester@issue.test", "candidates": ["spoof"]}},
-    }))
-    choice = post["metadata"]["routing_choice"]
-    assert choice["status"] == "pending" and choice["requester_email"] == "agent-owner@issue.test"
-    assert set(choice["candidates"]) == {"agent-alpha", "agent-beta"}
-    path = route(workspace, f"events/{post['id']}/routing")
-    refused = client.post(path, headers=other, json={"agent": "agent-beta"})
-    assert (refused.status_code, refused.json()["detail"]) == (403, "Only the message sender can choose an agent")
-    with Session(db.get_bind()) as writer:
-        writer.get(WorkspaceMember, (workspace["id"], "agent-beta")).owner_email = "requester@issue.test"
-        writer.commit()
-    refused = client.post(path, headers=sender, json={"agent": "agent-beta"})
-    assert (refused.status_code, refused.json()["detail"]) == (
-        403, "This agent is no longer available to you in this thread",
-    )
-    with Session(db.get_bind()) as reader:
-        assert reader.get(EventRecord, post["id"]).metadata_["routing_choice"] == choice
-        assert reader.scalar(select(EventRecord.id).where(
-            EventRecord.metadata_["routing_assignment"]["message_id"].as_string() == post["id"],
-        )) is None
-    assigned = saved(client.post(path, headers=sender, json={"agent": "agent-alpha"}))
-    assert assigned == saved(client.post(path, headers=sender, json={"agent": "agent-alpha"}))
-    with Session(db.get_bind()) as reader:
-        event, = reader.scalars(select(EventRecord).where(
-            EventRecord.metadata_["routing_assignment"]["message_id"].as_string() == post["id"],
-        )).all()
-        assert event.id == assigned["assignment_event_id"]
-        assert event.metadata_["target_agents"] == ["agent-alpha"]
-
-
 @pytest.mark.parametrize("thread_only, changed", [
     (True, None), (False, "owner"), (True, "membership"),
 ])

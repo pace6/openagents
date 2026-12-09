@@ -29,7 +29,6 @@ from app.boundary.agent_lifecycle import post_agent_lifecycle
 from app.boundary.room_lifecycle import post_room_lifecycle
 from app.boundary.conversations import (
     classify_task_post, conversation_reads, post_direct_event, post_room_event, route_room_completion,
-    stage_produced_message,
 )
 from app.boundary.event_tasks import schedule_deferred_routing, schedule_message_followups
 from app.business.agent_lifecycle import AGENT_LIFECYCLE_EVENTS, AgentLifecycleKind, AgentLifecycleRejected
@@ -39,19 +38,19 @@ from app.business.direct_messages import (
     COMPLETED_STATUS_KINDS, FAILED_STATUS_KINDS, SESSION_REVOKED,
     DeliveryConflict, DirectMessageRejected, structured_status_kind,
 )
-from app.boundary.network_events import is_room_stopped, poll_network_events, post_control_event, record_network_event
+from app.boundary.network_events import poll_network_events, post_control_event, record_network_event
 from app.business.conversations import AppendedMessage, AssistantHistory, AssistantTimeline, Poll
 from app.business.network_events import CONTROL_EVENT, CommandSessionRevoked
-from app.business.room_messages import AppendedRoomMessage, RoomMessageRejected, RoutingAssignment
+from app.business.room_messages import AppendedRoomMessage, RoomMessageRejected
 from app.business.room_post_rules import InvalidMessageTarget
 from app.database import SessionLocal, get_db
-from app.models import Channel, ChannelMember, EventRecord, Node, Workspace
+from app.models import Channel, EventRecord, Node, Workspace
 from app.response import ResponseCode, json_response, success_response
 from app.routers.network import _verify_workspace_access, _workspace_filter
 from app.services import link_previews
 from app.services.event_delivery import (
     event_payload, invalidate_poll_cache, poll_filter_hash,
-    publish_event_snapshot, publish_message_feed,
+    publish_event_snapshot,
 )
 from app.services.event_store import (
     _dm_addresses,
@@ -655,112 +654,28 @@ def resolve_routing_choice(
     x_workspace_token: Optional[str] = Header(None),
     authorization: Optional[str] = Header(None),
 ):
-    """Only the original sender can assign/dismiss their pending message.
-
-    Lock the original event so double-clicks and retries cannot start two runs.
-    The follow-up uses the normal posting, sharing, and approval rules.
-    """
-    from copy import deepcopy
+    """Only the original sender can assign/dismiss their pending message (business/routing_choice.py)."""
     from fastapi import HTTPException
-    from app.models import WorkspaceMember
-    from app.boundary.access import resolve_viewer, can_view_channel
-    from app.boundary.sharing import room_request_access
-    from app.services.workflow import get_active_run
+    from app.boundary.access import resolve_viewer
+    from app.boundary.routing_choice import resolve_routing_choice as resolve
+    from app.business.routing_choice import RefusalKind, RoutingChoiceRefused
+
     workspace = db.execute(select(Workspace).where(_workspace_filter(network))).scalar_one_or_none()
     if not workspace or not _verify_workspace_access(workspace, x_workspace_token, authorization):
         raise HTTPException(403, "No access to this workspace")
     viewer = resolve_viewer(db, workspace, x_workspace_token, authorization)
     if viewer.kind != "human" or not viewer.email:
         raise HTTPException(403, "Sign in as the message sender")
-    store = EventStore(db, workspace.id, Service())
-    original = store.get_events(MessageIds((event_id,)), RowConsistency.FOR_UPDATE).get(event_id)
-    metadata = (original.metadata_ or {}) if original else {}
-    choice = metadata.get("routing_choice")
-    if body.reclassify:
-        if not original or original.source.lower() != f"human:{viewer.email.lower()}":
-            raise HTTPException(403, "Only the message sender can choose an agent")
-        if (not original.target.startswith("channel/") or metadata.get("recalled")
-                or metadata.get("routing_assignment") or metadata.get("approval_id") or metadata.get("approval")
-                or (original.payload or {}).get("message_type", "chat") != "chat"):
-            raise HTTPException(409, "This message cannot be reassigned")
-        # Preserve idempotency when the sender retries the same assignment.
-        already_assigned = isinstance(choice, dict) and choice.get("status") == "assigned"
-        if not already_assigned and (metadata.get("target_agents") != ["__no_response__"] or not body.agent):
-            raise HTTPException(409, "Only human-directed messages can be reassigned")
-        if not already_assigned:
-            choice = {"status": "pending", "requester_email": viewer.email.lower(), "candidates": [body.agent]}
-    if not isinstance(choice, dict) or not original.target.startswith("channel/"):
-        raise HTTPException(404, "Assignment request not found")
-    if viewer.email.lower() != str(choice.get("requester_email", "")).lower():
-        raise HTTPException(403, "Only the message sender can choose an agent")
-    channel = db.execute(select(Channel).where(Channel.workspace_id == workspace.id,
-        Channel.name == original.target[8:], Channel.status == "active")).scalar_one_or_none()
-    if not channel or not can_view_channel(db, str(workspace.id), viewer, channel):
-        raise HTTPException(403, "No access to this thread")
-    if choice.get("status") != "pending":
-        return success_response(choice)
-    updated = dict(choice)
-    if body.agent is None:
-        updated["status"] = "dismissed"
-        original.metadata_ = {**(original.metadata_ or {}), "routing_choice": updated}
-        db.commit()
-        invalidate_poll_cache(str(workspace.id), original.type)
-        return success_response(updated)
-    member = db.get(WorkspaceMember, (str(workspace.id), body.agent))
-    if (body.agent not in choice.get("candidates", []) or not member or member.status == "removed"
-            or (body.reclassify and member.status != "online")
-            or not db.get(ChannelMember, (channel.id, body.agent))
-            or room_request_access(db, str(workspace.id), channel, member, viewer.email.lower()) == "no"):
-        raise HTTPException(403, "This agent is no longer available to you in this thread")
-    if get_active_run(db, str(workspace.id), channel.name):
-        raise HTTPException(409, "A workflow is now running in this thread")
-    payload = deepcopy(original.payload or {})
-    if choice.get("continuation"):
-        from app.business.room_completion import bounded
-        from app.services.room_completion import latest_human
-        root = latest_human(db, workspace.id, original.target)
-        if not root or root.id != choice.get('root_id') or is_room_stopped(db, workspace.id, channel.name):
-            raise HTTPException(409, "This request was stopped or superseded by a newer message")
-        payload = {"content": "Continue this request: " + bounded((root.payload or {}).get('content'))
-                   + "\nNext task: " + str(choice.get('task') or 'Determine and complete the remaining work.')
-                   + "\nLatest agent result (context):\n" + bounded((original.payload or {}).get('content'))}
-    payload.update({"sender_email": viewer.email.lower(), "sender_id": viewer.email.lower(),
-                    "message_type": "chat"})
-    event = Event(type="workspace.message.posted", source=f"human:{viewer.email.lower()}",
-        target=original.target, visibility=original.visibility or "channel", payload=payload,
-        metadata={"routing_assignment": {"message_id": original.id, "agent": body.agent, "thread_id": channel.id},
-                  "acting_for": viewer.email.lower()})
-    updated.update(status="assigned", agent=body.agent, assignment_event_id=event.id)
-    original.metadata_ = {**(original.metadata_ or {}), "routing_choice": updated}
-    notices = []
     try:
-        result = asyncio.run(stage_produced_message(
-            event, workspace, db, token=x_workspace_token, bearer=_extract_bearer(authorization),
-            pinned=RoutingAssignment((body.agent,)), notices=notices,
-        ))
-        db.commit()
+        choice = resolve(db, workspace.id, viewer, event_id, body.agent, reclassify=body.reclassify,
+                         token=x_workspace_token, bearer=_extract_bearer(authorization),
+                         defer=background_tasks.add_task)
+    except RoutingChoiceRefused as exc:
+        status = {RefusalKind.NOT_FOUND: 404, RefusalKind.CONFLICT: 409}.get(exc.kind, 403)
+        raise HTTPException(status, exc.reason) from exc
     except EventRejected as exc:
-        db.rollback()
         raise HTTPException(403, exc.reason or "Could not assign this request") from exc
-    except Exception:
-        db.rollback()
-        raise
-    invalidate_poll_cache(str(workspace.id), result.type)
-    snapshot = {"id": result.id, "type": result.type, "source": result.source,
-                "target": result.target, "payload": result.payload, "metadata": result.metadata,
-                "timestamp": result.timestamp}
-    try:
-        if notices:
-            background_tasks.add_task(publish_message_feed, str(workspace.id), snapshot, notices)
-        else:
-            publish_message_feed(str(workspace.id), snapshot)
-    except Exception:
-        pass
-    from app.boundary.post_audience import tell_about_posted
-    from app.services.cloud_agent import invoke_cloud_agents
-    background_tasks.add_task(invoke_cloud_agents, str(workspace.id), snapshot)
-    background_tasks.add_task(tell_about_posted, str(workspace.id), snapshot)
-    return success_response(updated)
+    return success_response(choice)
 
 
 # ---------------------------------------------------------------------------

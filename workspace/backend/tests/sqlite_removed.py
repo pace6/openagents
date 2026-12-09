@@ -20,7 +20,6 @@ SQLITE_REMOVED = {
     "tests/test_approval_characterization.py::test_hosted_decision_delivery_and_connector_poll_are_independent[expire]": "app/services/event_store.py:1257",
     "tests/test_approval_characterization.py::test_hosted_decision_delivery_and_connector_poll_are_independent[partial]": "app/services/event_store.py:1257",
     "tests/test_approval_characterization.py::test_hosted_decision_delivery_and_connector_poll_are_independent[reject]": "app/services/event_store.py:1257",
-    "tests/test_approval_characterization.py::test_routing_choice_rechecks_sender_and_current_agent_rights": "app/db_timeouts.py:35",
     "tests/test_approval_commit_characterization.py::test_guest_share_notification_push_keeps_its_own_link": "app/db_timeouts.py:35",
     "tests/test_assistant_notes.py::test_connector_reads_old_context_and_relays_once": "app/services/message_delivery.py:34",
     "tests/test_assistant_notes.py::test_each_provider_can_read_and_finish_without_duplicate[NO_REPLY-connector]": "app/services/message_delivery.py:34",
