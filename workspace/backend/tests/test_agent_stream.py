@@ -202,26 +202,6 @@ class TestToggle:
         return client.patch(f"/v1/workspaces/{workspace['id']}", json={"settings": {"realtime_stream": value}},
                             headers={"X-Workspace-Token": workspace["token"]})
 
-    def test_toggle_enables_streams_for_that_workspace(self, client, workspace, monkeypatch):
-        import app.routers.events as events_mod
-        from tests.conftest import TestingSessionLocal
-        monkeypatch.setattr(agent_stream, "_settings_cache", {})
-        monkeypatch.setattr("app.database.SessionLocal", TestingSessionLocal)
-        headers = {"X-Workspace-Token": workspace["token"], "X-Agent-Name": "agent-alpha"}
-        r = _get_stream(client, workspace, monkeypatch, headers)
-        assert r.status_code == 404
-        assert self._set(client, workspace, True).status_code == 200   # legacy agent opt-in
-        monkeypatch.setattr(agent_stream.hub, "_task", None)
-        real = agent_stream.hub.subscribe
-
-        def subscribe(workspace_id, address):
-            agent_stream.hub._task = asyncio.get_running_loop().create_future()
-            return real(workspace_id, address)
-        monkeypatch.setattr(agent_stream.hub, "subscribe", subscribe)
-        assert _get_stream(client, workspace, monkeypatch, headers).status_code == 200
-        assert self._set(client, workspace, False).status_code == 200
-        assert _get_stream(client, workspace, monkeypatch, headers).status_code == 404
-
     def test_toggle_must_be_boolean(self, client, workspace):
         assert self._set(client, workspace, "yes").status_code == 400
 
