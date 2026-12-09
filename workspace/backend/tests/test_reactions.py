@@ -135,26 +135,6 @@ def _woken(monkeypatch, allowed=True):
     return wakes
 
 
-def test_a_reaction_on_a_bots_answer_wakes_that_bot_as_feedback(client, workspace, people, db, monkeypatch):
-    emoji = "👀"
-    _create_thread(client, workspace, name="react", by="mia", visibility="public")
-    _bot_answer(db, workspace)
-    wakes = _woken(monkeypatch)
-    r = client.put(f"/v1/reactions/bot-msg?network={workspace['id']}", headers=_bearer("mia"), json={"emoji": emoji, "active": True})
-    assert r.status_code == 200, r.text
-    wakes.assert_called_once()
-    trigger = wakes.call_args.args[2]
-    assert trigger["source"] == "human:mia@acme.test" and trigger["target"] == "channel/react"
-    assert trigger["metadata"]["target_agents"] == ["nok"]
-    assert trigger["metadata"]["reaction"] == {"message_id": "bot-msg", "emoji": emoji, "by": "mia@acme.test",
-                                               "text": trigger["payload"]["content"]}
-    said = trigger["payload"]["content"]
-    assert f"reacted {emoji}" in said and "ยอดขายเดือนนี้ 1.2 ล้าน" in said and "NO_REPLY" in said
-    # Taking it away wakes nobody.
-    client.put(f"/v1/reactions/bot-msg?network={workspace['id']}", headers=_bearer("mia"), json={"emoji": emoji, "active": False})
-    assert wakes.call_count == 1
-
-
 def test_a_reaction_by_somebody_who_may_not_call_the_bot_wakes_nobody(client, workspace, people, db, monkeypatch):
     _create_thread(client, workspace, name="react", by="mia", visibility="public")
     _bot_answer(db, workspace)

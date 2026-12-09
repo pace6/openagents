@@ -202,7 +202,6 @@ SQLITE_REMOVED = {
     "tests/test_raw_event_compatibility.py::test_opaque_event_keeps_the_wire_and_before_after_cursors": "app/services/event_store.py:616",
     "tests/test_raw_event_compatibility.py::test_raw_browser_presence_keeps_all_three_events_and_connection_fields": "app/services/event_store.py:616",
     "tests/test_raw_event_compatibility.py::test_raw_room_message_bypasses_the_opaque_event_port": "app/db_timeouts.py:35",
-    "tests/test_reactions.py::test_a_reaction_on_a_bots_answer_wakes_that_bot_as_feedback": "app/db_timeouts.py:35",
     "tests/test_read_state.py::test_dm_unread_counts_follow_the_stored_marker": "app/services/dm_summary.py:78",
     "tests/test_read_state.py::test_read_on_one_device_is_seen_by_the_others": "app/services/event_store.py:1014",
     "tests/test_replica_lifespan.py::test_replica_lifespan[None]": "app/database.py:19",

@@ -21,6 +21,7 @@ from app.boundary.bot_post_tools import bind_bot_posts
 from app.boundary.bot_rooms import bind_bot_room_reads
 from app.boundary.bot_tool_dispatch import bind_bot_tool_access
 from app.boundary.notifications import bind_notifications
+from app.boundary.reactions import bind_reactions
 from app.boundary.jobs import bind_due_jobs
 from app.boundary.agent_lifecycle import bind_agent_lifecycle
 from app.boundary.room_lifecycle import bind_room_lifecycle
@@ -48,6 +49,7 @@ from app.business.bot_tools import BotToolAccess
 from app.business.conversations import ConversationReads, Message
 from app.business.sharing import HeldWork, StarterAccess
 from app.business.services import ServiceAgreements
+from app.business.reactions import Reactions
 from app.business.deferred_routing import RouteDeferred
 from app.business.direct_messages import DirectMessages
 from app.business.file_publications import FilePublications
@@ -269,10 +271,11 @@ class WatchFollowUpRunner:
 
 def bind_read_ports():
     from app.infrastructure.postgres import access_identity, access_resources
+    from app.infrastructure.postgres.reactions import BackgroundReactionWorker, PostgresReactions, PostgresReactionWakeFacts
     from app.services import access_model, bot_reactions, cloud_agent
 
     bind_access_reads(access_resources)
-    bot_reactions.bind_reaction_access(access_resources.can_use_agent)
+    bot_reactions.bind_reaction_access(access_resources.can_use_agent, PostgresReactionWakeFacts)
     access_model.bind_access_resource_reads(access_resources)
     bind_workspace_access_reads(
         signed_role=access_identity.resolve_user_role,
@@ -299,6 +302,8 @@ def bind_read_ports():
     from app.infrastructure.postgres.bot_tools import PostgresBotPostingFacts, PostgresBotRoomReads, PostgresBotToolIdentityFacts
 
     work = PostgresUnitOfWork(schedule_effects)
+    reactions = PostgresReactions()
+    bind_reactions(Reactions(work, reactions, reactions, BackgroundReactionWorker(bot_reactions.wake)), open_read_scope)
     bind_bot_tool_access(BotToolAccess(work, PostgresBotToolIdentityFacts()), open_read_scope)
     rooms, room_access = PostgresRooms(), PostgresRoomAccess()
     file_records, file_content, file_access = PostgresFileRecords(), StoredFileContent(), PostgresFileAccess()

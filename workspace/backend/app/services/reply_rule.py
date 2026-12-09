@@ -22,6 +22,7 @@ drift apart:
 """
 
 from app.business.bot_posts import NO_REPLY as NO_REPLY, is_no_reply as is_no_reply
+from app.business.reactions import REACTION_REPLY as REACTION, REPLY_IF_HELPFUL as _HELPS
 
 
 _PEOPLE = (
@@ -30,7 +31,6 @@ _PEOPLE = (
 )
 _REASONS = "answering a question, reporting a result or that you are stuck, or correcting something wrong"
 _BOTS = f"When a bot addresses you, reply only when there is a reason to: {_REASONS}. Never acknowledge or thank a bot."
-_HELPS = "If a reply helps (a correction, the missing piece, a question back)"
 _OTHER_ROOM = "To answer in another Workspace room, use workspace_post_message with the same wake reference."
 
 # The MCP server's instructions to the bot (grokbot_agent, dots_agent).
@@ -56,10 +56,6 @@ STANDING = (f"Reply with workspace_post_reply (same reference, at most once). {_
 
 # For a bot whose final answer the server posts.
 ANSWER = f"{_PEOPLE} {_BOTS} Otherwise answer with exactly {NO_REPLY} and nothing else."
-
-# A reaction on such a bot's message (bot_reactions.py): feedback, not a request.
-REACTION = f"{_HELPS}, reply briefly in the thread. Otherwise answer with exactly {NO_REPLY} and nothing else."
-
 
 def thread_end(same: str, reaction: bool) -> str:
     """What workspace_read_thread's result ends with. ``same`` is what the bot
