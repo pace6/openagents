@@ -149,19 +149,78 @@ class DecisionReceipt:
 
 
 class Approvals(Protocol):
-    def get(self, workspace: str, approval_id: str, requesting_agent: str | None = None) -> ApprovalRecord | None: ...
-    def lock(self, workspace: str, approval_id: str) -> ApprovalRecord | None: ...
-    def page(self, workspace: str, query: ApprovalQuery) -> Sequence[ApprovalRecord]: ...
-    def pending_by_agent(self, workspace: str) -> dict[str, int]: ...
-    def due(self, cutoff: datetime) -> Sequence[ApprovalRecord]: ...
-    def discussion(self, workspace: str, rooms: Sequence[str]) -> Sequence[ApprovalRecord]: ...
-    def in_rooms(self, workspace: str, rooms: Sequence[str]) -> Sequence[ApprovalRecord]: ...
-    def statuses(self, workspace: str, ids: Sequence[str]) -> dict[str, str]: ...
+    # [DRIVEN-PORT]: Approvals.get(workspace, approval_id, requesting_agent)
+    def get(self, workspace: str, approval_id: str, requesting_agent: str | None = None) -> ApprovalRecord | None:
+        """Concept: approval requests and their projections.
+        Contract: returns the Workspace's request with that id, or None. With `requesting_agent` it reads by
+        id alone, in any Workspace; the operation checks the Workspace and the agent. No lock.
+        Not guaranteed: that the read excludes a simultaneous change, or that an event exists for the request.
+        """
+
+    # [DRIVEN-PORT]: Approvals.lock(workspace, approval_id)
+    def lock(self, workspace: str, approval_id: str) -> ApprovalRecord | None:
+        """Concept: approval requests and their projections.
+        Contract: returns the Workspace's request under its row lock, held through the decision until the
+        unit of work ends, or None.
+        """
+
+    # [DRIVEN-PORT]: Approvals.page(workspace, query)
+    def page(self, workspace: str, query: ApprovalQuery) -> Sequence[ApprovalRecord]:
+        """Concept: approval requests and their projections.
+        Contract: returns the Workspace's requests that match the query's status, room, kind and assignee,
+        newest first, up to its limit. No lock.
+        Not guaranteed: that the read excludes a simultaneous change.
+        """
+
+    # [DRIVEN-PORT]: Approvals.pending_by_agent(workspace)
+    def pending_by_agent(self, workspace: str) -> dict[str, int]:
+        """Concept: approval requests and their projections.
+        Contract: returns the count of the Workspace's pending requests by requesting agent.
+        """
+
+    # [DRIVEN-PORT]: Approvals.due(cutoff)
+    def due(self, cutoff: datetime) -> Sequence[ApprovalRecord]:
+        """Concept: approval requests and their projections.
+        Contract: returns the pending requests, of every Workspace, whose deadline is at or before the
+        cutoff, without the decision lock.
+        Not guaranteed: that the read excludes a simultaneous decision.
+        """
+
+    # [DRIVEN-PORT]: Approvals.discussion(workspace, rooms)
+    def discussion(self, workspace: str, rooms: Sequence[str]) -> Sequence[ApprovalRecord]:
+        """Concept: approval requests and their projections.
+        Contract: returns the issue-request approvals of the Workspace in the given rooms, whatever their
+        status. The caller passes the linked rooms the reader may see.
+        """
+
+    # [DRIVEN-PORT]: Approvals.in_rooms(workspace, rooms)
+    def in_rooms(self, workspace: str, rooms: Sequence[str]) -> Sequence[ApprovalRecord]:
+        """Concept: approval requests and their projections.
+        Contract: returns the pending approvals of the Workspace in the given rooms, for rooms being retired.
+        """
+
+    # [DRIVEN-PORT]: Approvals.statuses(workspace, ids)
+    def statuses(self, workspace: str, ids: Sequence[str]) -> dict[str, str]:
+        """Concept: approval requests and their projections.
+        Contract: returns the current status of each of the Workspace's requests among the given ids.
+        """
 
 
 class ApprovalPolicies(Protocol):
-    def read(self, workspace: str, scope: str) -> "SavedPolicy | None": ...
-    def replace(self, workspace: str, scope: str, rules: list, editor: str) -> "SavedPolicy": ...
+    # [DRIVEN-PORT]: ApprovalPolicies.read(workspace, scope)
+    def read(self, workspace: str, scope: str) -> "SavedPolicy | None":
+        """Concept: saved rules at a Workspace or room scope.
+        Contract: returns the raw saved policy of the scope, or None.
+        Not guaranteed: that every action has a saved rule or that a condition applies.
+        """
+
+    # [DRIVEN-PORT]: ApprovalPolicies.replace(workspace, scope, rules, editor)
+    def replace(self, workspace: str, scope: str, rules: list, editor: str) -> "SavedPolicy":
+        """Concept: saved rules at a Workspace or room scope.
+        Contract: stages the validated replacement of the scope's rules in the caller's unit of work, with
+        the updater and the updated time, creating the policy when the scope has none, flushes it and
+        returns it.
+        """
 
 
 class SavedPolicy(Protocol):
@@ -169,35 +228,126 @@ class SavedPolicy(Protocol):
 
 
 class ApprovalAccess(SharedEventAccess, Protocol):
-    def agent_owner(self, workspace: str, agent: str) -> str | None: ...
-    def owners(self, workspace: str) -> dict[str, str | None]: ...
-    def reviewers(self, workspace: str) -> Sequence[tuple[str, str]]: ...
-    def reviewer_role(self, workspace: str, email: str | None) -> str | None: ...
-    def policy_editor(self, caller: WorkspaceCredentials) -> str: ...
+    # [DRIVEN-PORT]: ApprovalAccess.agent_owner(workspace, agent)
+    def agent_owner(self, workspace: str, agent: str) -> str | None:
+        """Concept: approval authority facts.
+        Contract: returns the email of the agent's owner in the Workspace, or None. Approval, consent and
+        artifact publication share this owner lookup.
+        """
+
+    # [DRIVEN-PORT]: ApprovalAccess.owners(workspace)
+    def owners(self, workspace: str) -> dict[str, str | None]:
+        """Concept: approval authority facts.
+        Contract: returns the owner email of every agent of the Workspace, by agent name.
+        """
+
+    # [DRIVEN-PORT]: ApprovalAccess.reviewers(workspace)
+    def reviewers(self, workspace: str) -> Sequence[tuple[str, str]]:
+        """Concept: approval authority facts.
+        Contract: returns the email and role of every person with a membership record in the Workspace.
+        Not guaranteed: that a role authorizes a particular decision.
+        """
+
+    # [DRIVEN-PORT]: ApprovalAccess.reviewer_role(workspace, email)
+    def reviewer_role(self, workspace: str, email: str | None) -> str | None:
+        """Concept: approval authority facts.
+        Contract: returns the person's role from their membership record in the Workspace, or None.
+        Not guaranteed: that the role authorizes a particular decision.
+        """
+
+    # [DRIVEN-PORT]: ApprovalAccess.policy_editor(caller)
+    def policy_editor(self, caller: WorkspaceCredentials) -> str:
+        """Concept: approval authority facts.
+        Contract: returns the email of the signed-in person, refreshing their profile on the same
+        transaction after rule validation, or "token" when no person is signed in. Sharing/Workspace moves
+        this identity rule.
+        """
 
 
 class ApprovalApplicability(Protocol):
-    def match(self, conditions: list, action: str, details: str | None) -> dict: ...
+    # [DRIVEN-PORT]: ApprovalApplicability.match(conditions, action, details)
+    def match(self, conditions: list, action: str, details: str | None) -> dict:
+        """Concept: whether a saved condition applies to the proposed action.
+        Contract: asks the model to classify each condition as match, no_match or uncertain for the action
+        and returns the classification by condition id. The model classifies only applicability; the
+        operation combines the results with the policy. It returns an empty result when no model is
+        configured, the call fails or the answer cannot be read.
+        Not guaranteed: an answer from an unavailable model, or a permission decision.
+        """
 
 
 class ApprovalSubjects(Protocol):
-    def workspace(self, workspace: str) -> ApprovalWorkspace | None: ...
-    def task(self, workspace: str, room: str) -> TaskSubject | None: ...
-    def park(self, task: TaskSubject) -> None: ...
-    def unpark(self, task: TaskSubject) -> None: ...
-    def decision_delivery(self, approval: ApprovalRecord, hosted_only: bool) -> Message | None: ...
+    # [DRIVEN-PORT]: ApprovalSubjects.workspace(workspace)
+    def workspace(self, workspace: str) -> ApprovalWorkspace | None:
+        """Concept: approval subjects and committed delivery input.
+        Contract: returns the Workspace with that id, or None.
+        """
+
+    # [DRIVEN-PORT]: ApprovalSubjects.task(workspace, room)
+    def task(self, workspace: str, room: str) -> TaskSubject | None:
+        """Concept: approval subjects and committed delivery input.
+        Contract: returns the board task linked to the room, or None.
+        Not guaranteed: a linked task.
+        """
+
+    # [DRIVEN-PORT]: ApprovalSubjects.park(task)
+    def park(self, task: TaskSubject) -> None:
+        """Concept: approval subjects and committed delivery input.
+        Contract: stages the task as waiting for input, in the unit of work. This task staging bridge is
+        replaced by the Tasks port.
+        """
+
+    # [DRIVEN-PORT]: ApprovalSubjects.unpark(task)
+    def unpark(self, task: TaskSubject) -> None:
+        """Concept: approval subjects and committed delivery input.
+        Contract: stages the task as in progress, in the unit of work. This task staging bridge is replaced
+        by the Tasks port.
+        """
+
+    # [DRIVEN-PORT]: ApprovalSubjects.decision_delivery(approval, hosted_only)
+    def decision_delivery(self, approval: ApprovalRecord, hosted_only: bool) -> Message | None:
+        """Concept: approval subjects and committed delivery input.
+        Contract: reads the saved resolution message after the decision commits and returns it, or None when
+        it is not found. With `hosted_only` it returns None unless the requesting agent has an active hosted
+        configuration and the approval names a resolution message.
+        Not guaranteed: a resolution event, or a running hosted agent.
+        """
 
 
 class HeldApprovalStaging(Protocol):
-    def create_held(self, workspace: str, draft: HeldApprovalDraft) -> ApprovalRecord: ...
+    # [DRIVEN-PORT]: HeldApprovalStaging.create_held(workspace, draft)
+    def create_held(self, workspace: str, draft: HeldApprovalDraft) -> ApprovalRecord:
+        """Concept: a held-work approval request, and changes to a loaded approval.
+        Contract: stages and flushes a pending request with no deadline for held work, with its room, agent,
+        kind, action, details, reviewer and requirements, and returns it. Room, DM and deferred routing call
+        it to stage the request on their own session and then stage its card and notification in that same
+        transaction. The caller owns commit and rollback.
+        Not guaranteed: a commit or automatic retries.
+        """
 
-    def update(self, approval: ApprovalRecord, change: ApprovalWrite) -> None: ...
+    # [DRIVEN-PORT]: HeldApprovalStaging.update(approval, change)
+    def update(self, approval: ApprovalRecord, change: ApprovalWrite) -> None:
+        """Concept: a held-work approval request, and changes to a loaded approval.
+        Contract: sets the named fields on a loaded approval in the unit of work, without flushing. The
+        caller owns commit and rollback.
+        Not guaranteed: a commit.
+        """
 
 
 class ApprovalStaging(HeldApprovalStaging, Protocol):
-    def create(self, workspace: str, request: ActionApproval, values: dict) -> ApprovalRecord: ...
+    # [DRIVEN-PORT]: ApprovalStaging.create(workspace, request, values)
+    def create(self, workspace: str, request: ActionApproval, values: dict) -> ApprovalRecord:
+        """Concept: approval writes.
+        Contract: stages and flushes the request for an agent's action with the values the operation chose,
+        and returns it. The caller owns commit and rollback.
+        Not guaranteed: a commit or automatic retries.
+        """
 
-    def flush(self) -> None: ...
+    # [DRIVEN-PORT]: ApprovalStaging.flush()
+    def flush(self) -> None:
+        """Concept: approval writes.
+        Contract: flushes the staged writes without committing.
+        """
 
 
 @dataclass(frozen=True)
@@ -234,12 +384,47 @@ class PublicArtifactApproval:
 
 
 class PublicArtifactApprovalStaging(Protocol):
-    def pending(self, workspace: str, room: str, artifact_id: str) -> PublicArtifactApproval | None: ...
-    def stage_request(self, workspace: str, draft: PublicArtifactApprovalDraft) -> PublicArtifactApproval: ...
-    def agent_owner(self, workspace: str, agent: str) -> str | None: ...
-    def receipt(self, approval: PublicArtifactApproval) -> dict: ...
-    def stage_change(self, approval: PublicArtifactApproval, change: ApprovalWrite) -> None: ...
-    def flush(self) -> None: ...
+    # [DRIVEN-PORT]: PublicArtifactApprovalStaging.pending(workspace, room, artifact_id)
+    def pending(self, workspace: str, room: str, artifact_id: str) -> PublicArtifactApproval | None:
+        """Concept: public-artifact approval requests.
+        Contract: returns the pending public-share request of the Workspace for that room and artifact id, as
+        a typed approval value, or None.
+        """
+
+    # [DRIVEN-PORT]: PublicArtifactApprovalStaging.stage_request(workspace, draft)
+    def stage_request(self, workspace: str, draft: PublicArtifactApprovalDraft) -> PublicArtifactApproval:
+        """Concept: public-artifact approval requests.
+        Contract: stages and flushes a pending public-share request with the draft's requirements, and
+        returns it as a typed approval value.
+        Not guaranteed: policy applicability, a request deadline or a separate commit.
+        """
+
+    # [DRIVEN-PORT]: PublicArtifactApprovalStaging.agent_owner(workspace, agent)
+    def agent_owner(self, workspace: str, agent: str) -> str | None:
+        """Concept: public-artifact approval requests.
+        Contract: returns the email of the agent's owner in the Workspace, by Approval's owner lookup, or None.
+        """
+
+    # [DRIVEN-PORT]: PublicArtifactApprovalStaging.receipt(approval)
+    def receipt(self, approval: PublicArtifactApproval) -> dict:
+        """Concept: public-artifact approval requests.
+        Contract: returns the receipt of the approval loaded in this unit of work, with its agent owner.
+        """
+
+    # [DRIVEN-PORT]: PublicArtifactApprovalStaging.stage_change(approval, change)
+    def stage_change(self, approval: PublicArtifactApproval, change: ApprovalWrite) -> None:
+        """Concept: public-artifact approval requests.
+        Contract: updates the approval loaded in this unit of work with the request or decision message id
+        or the decision note.
+        Not guaranteed: a separate commit for a decision.
+        """
+
+    # [DRIVEN-PORT]: PublicArtifactApprovalStaging.flush()
+    def flush(self) -> None:
+        """Concept: public-artifact approval requests.
+        Contract: flushes the staged writes; notices and other pending writes stay in the caller's
+        transaction.
+        """
 
 
 def held_approval_draft(room, reviewer, details, trigger_id, snapshot) -> HeldApprovalDraft:
@@ -263,37 +448,151 @@ class IssueApprovalEntry:
 
 
 class IssueApprovalStaging(Protocol):
-    def discussion_approvals(self, workspace: str, rooms: Sequence[str]) -> Sequence[ApprovalRecord]: ...
+    # [DRIVEN-PORT]: IssueApprovalStaging.discussion_approvals(workspace, rooms)
+    def discussion_approvals(self, workspace: str, rooms: Sequence[str]) -> Sequence[ApprovalRecord]:
+        """Concept: approval records for Issues.
+        Contract: returns the issue-request approvals of the Workspace in the given rooms, whatever their
+        status, read in the caller's unit of work. The Approval module implements it for Issues. No lock.
+        """
 
-    def discussion_receipt(self, approval: ApprovalRecord) -> IssueApprovalEntry: ...
-    def expire_room_approvals(self, workspace: str, rooms: Sequence[str], when: datetime) -> None: ...
+    # [DRIVEN-PORT]: IssueApprovalStaging.discussion_receipt(approval)
+    def discussion_receipt(self, approval: ApprovalRecord) -> IssueApprovalEntry:
+        """Concept: approval records for Issues.
+        Contract: reads the approval's agent owner and returns its receipt with its id, action and creation
+        time. Issues calls it after its other discussion reads, so the owner is read at that later point and
+        separately from the roster Issues holds.
+        """
+
+    # [DRIVEN-PORT]: IssueApprovalStaging.expire_room_approvals(workspace, rooms, when)
+    def expire_room_approvals(self, workspace: str, rooms: Sequence[str], when: datetime) -> None:
+        """Concept: approval records for Issues.
+        Contract: silently marks the pending approvals in the given rooms expired at `when`, by the system.
+        The writes join the caller's unit of work; the caller owns commit and rollback.
+        Not guaranteed: a commit, a card or a notification from the silent expiry.
+        """
 
 
 class ApprovalMessages(Protocol):
-    def prepare(self, workspace: ApprovalWorkspace, draft: ApprovalMessage) -> Message: ...
-    async def stage(self, workspace: ApprovalWorkspace, message: Message, *, pinned: str | None) -> bool: ...
-    def refused(self, workspace: ApprovalWorkspace) -> None: ...
+    # [DRIVEN-PORT]: ApprovalMessages.prepare(workspace, draft)
+    def prepare(self, workspace: ApprovalWorkspace, draft: ApprovalMessage) -> Message:
+        """Concept: approval card, decision and expiry messages.
+        Contract: prepares a room message with its id, source, destination and targets; a draft with no
+        target addresses no agent.
+        """
+
+    # [DRIVEN-PORT]: ApprovalMessages.stage(workspace, message, pinned)
+    async def stage(self, workspace: ApprovalWorkspace, message: Message, *, pinned: str | None) -> bool:
+        """Concept: approval card, decision and expiry messages.
+        Contract: stages the message through Room in the caller's transaction, preserving an ordinary
+        decision's pinned target, and returns True. When Room rejects it, it returns False for an unpinned
+        message and raises the rejection for a pinned one.
+        Not guaranteed: that Room accepts a stage or that a recipient acts.
+        """
+
+    # [DRIVEN-PORT]: ApprovalMessages.refused(workspace)
+    def refused(self, workspace: ApprovalWorkspace) -> None:
+        """Concept: approval card, decision and expiry messages.
+        Contract: logs an event credential refusal. The caller decides whether an unpinned refusal continues
+        or a pinned refusal aborts.
+        """
 
 
 class ApprovalDecisionBridges(Protocol):
-    def artifact(self, workspace: ApprovalWorkspace, approval: ApprovalRecord, actor: DecisionActor) -> None: ...
-    def consent(self, workspace: ApprovalWorkspace, approval: ApprovalRecord, actor: DecisionActor) -> None: ...
-    def held_work(self, workspace: ApprovalWorkspace, approval: ApprovalRecord, actor: DecisionActor) -> None: ...
+    # [DRIVEN-PORT]: ApprovalDecisionBridges.artifact(workspace, approval, actor)
+    def artifact(self, workspace: ApprovalWorkspace, approval: ApprovalRecord, actor: DecisionActor) -> None:
+        """Concept: decisions that belong to another feature.
+        Contract: calls Sharing's `PublicShareDecisionStaging.stage_public_share_decision` for a public
+        artifact decision, under the existing approval lock and in the same session, with autoflush
+        disabled. Approved publication writes objects before it flushes the old link's revocation.
+        Not guaranteed: an outside storage rollback or successful delivery of the resulting message.
+        """
+
+    # [DRIVEN-PORT]: ApprovalDecisionBridges.consent(workspace, approval, actor)
+    def consent(self, workspace: ApprovalWorkspace, approval: ApprovalRecord, actor: DecisionActor) -> None:
+        """Concept: decisions that belong to another feature.
+        Contract: calls Sharing for a consent decision, under the existing approval lock and in the same
+        session.
+        Not guaranteed: successful delivery of the resulting message.
+        """
+
+    # [DRIVEN-PORT]: ApprovalDecisionBridges.held_work(workspace, approval, actor)
+    def held_work(self, workspace: ApprovalWorkspace, approval: ApprovalRecord, actor: DecisionActor) -> None:
+        """Concept: decisions that belong to another feature.
+        Contract: calls Sharing for a held-work decision, under the existing approval lock and in the same
+        session.
+        Not guaranteed: successful delivery of the resulting message.
+        """
 
 
 class ApprovalExpiryPort(Protocol):
-    def expire_approvals(self, cutoff: datetime | None = None, *, tell_agents: bool = True) -> list[str]: ...
+    # [DRIVING-PORT]: ApprovalExpiryPort.expire_approvals(cutoff, tell_agents)
+    def expire_approvals(self, cutoff: datetime | None = None, *, tell_agents: bool = True) -> list[str]:
+        """Use case: E2.
+        Concept: an approval request that nobody decided in time.
+        Contract: in one unit of work, marks the pending requests due at the cutoff (now when not given) as
+        expired and, with `tell_agents`, stages a notice to each requesting agent in its room. It returns the
+        expired ids. Each notice commits early when the event credential accepts it.
+        """
 
 
 class ApprovalPort(ApprovalExpiryPort, Protocol):
-    def request_approval(self, workspace: ApprovalWorkspace | str, request: ActionApproval) -> dict: ...
-    def read_approval(self, workspace: str, approval_id: str, requesting_agent: str | None = None) -> dict: ...
-    def list_approvals(self, workspace: str, query: ApprovalQuery) -> dict: ...
-    def read_policy(self, workspace: str, scope: str) -> dict: ...
+    # [DRIVING-PORT]: ApprovalPort.request_approval(workspace, request)
+    def request_approval(self, workspace: ApprovalWorkspace | str, request: ActionApproval) -> dict:
+        """Use case: E2.
+        Concept: an agent's request for approval of an action.
+        Contract: in one unit of work, evaluates the effective policy, stages the request with its card in
+        the room and returns its receipt. A request the policy allows or blocks is resolved at once; a
+        pending one gets a deadline, parks the room's task and notifies its reviewers. It refuses an
+        unsupported kind (400).
+        """
+
+    # [DRIVING-PORT]: ApprovalPort.read_approval(workspace, approval_id, requesting_agent)
+    def read_approval(self, workspace: str, approval_id: str, requesting_agent: str | None = None) -> dict:
+        """Use case: E2.
+        Concept: an approval request.
+        Contract: returns the request's receipt. It refuses with 404 a request that is missing, belongs to
+        another Workspace or, with `requesting_agent`, was requested by another agent. It opens no unit of
+        work.
+        """
+
+    # [DRIVING-PORT]: ApprovalPort.list_approvals(workspace, query)
+    def list_approvals(self, workspace: str, query: ApprovalQuery) -> dict:
+        """Use case: E2.
+        Concept: the approval requests of a Workspace.
+        Contract: returns the page of requests matching the query, each with its agent's owner, and the
+        pending count by agent. It opens no unit of work.
+        """
+
+    # [DRIVING-PORT]: ApprovalPort.read_policy(workspace, scope)
+    def read_policy(self, workspace: str, scope: str) -> dict:
+        """Use case: E2.
+        Concept: the approval policy of a Workspace or a room.
+        Contract: returns the effective rules of the scope with the saved Workspace rules and room rules. It
+        opens no unit of work.
+        """
+
+    # [DRIVING-PORT]: ApprovalPort.replace_policy(workspace, scope, rules, caller)
     def replace_policy(self, workspace: ApprovalWorkspace | None, scope: str, rules: list[PolicyRule],
-                       caller: WorkspaceCredentials) -> dict: ...
+                       caller: WorkspaceCredentials) -> dict:
+        """Use case: E2.
+        Concept: the approval policy of a Workspace or a room.
+        Contract: in one unit of work, validates the rules and their reviewers, replaces the scope's policy
+        and returns the saved and effective rules. It refuses a missing Workspace (404) and a caller without
+        the admin role (403).
+        """
+
+    # [DRIVING-PORT]: ApprovalPort.decide_approval(workspace, approval_id, caller, decision)
     def decide_approval(self, workspace: ApprovalWorkspace, approval_id: str, caller: ApprovalCaller,
-                        decision: ApprovalDecision) -> DecisionReceipt: ...
+                        decision: ApprovalDecision) -> DecisionReceipt:
+        """Use case: E2.
+        Concept: an approver's decision on a pending request.
+        Contract: in one unit of work, locks the request, checks it is pending and that the caller may
+        decide it, and applies the decision: a partial vote when more reviewers are required, otherwise the
+        resolution with its message in the room, or the decision of the feature the request belongs to
+        (public share, consent, held work). It returns the saved request and, when the decision calls for
+        one, the message that wakes the agent. It refuses a missing request (404), one already resolved
+        (400) and a caller who may not decide it (403).
+        """
 
 
 def _now() -> datetime:

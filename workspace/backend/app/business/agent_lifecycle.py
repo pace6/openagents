@@ -126,44 +126,148 @@ class StreamSetting:
 
 
 class Workspaces(Protocol):
-    def agent_join_facts(self, name: str, token: str | None) -> AgentJoinFacts: ...
+    # [DRIVEN-PORT]: Workspaces.agent_join_facts(name, token)
+    def agent_join_facts(self, name: str, token: str | None) -> AgentJoinFacts:
+        """Concept: an agent in the Workspace.
+        Contract: serializes claims on the Workspace's agent names until the unit of work ends, and returns
+        the agent's membership and status, the connection the supplied credential authenticates if any,
+        whether that credential is the shared Workspace credential, whether legacy machine access is enabled,
+        and the time of the read.
+        """
 
-    def lookup_connection_claim(self, claimed_id: object) -> ClaimedConnection | ConnectionClaimState | None: ...
+    # [DRIVEN-PORT]: Workspaces.lookup_connection_claim(claimed_id)
+    def lookup_connection_claim(self, claimed_id: object) -> ClaimedConnection | ConnectionClaimState | None:
+        """Concept: an agent in the Workspace.
+        Contract: returns INVALID_ID when the supplied value is not a connection id, None when the Workspace
+        has no such connection, and otherwise the connection with whether it was migrated to use the shared
+        Workspace credential.
+        """
 
-    def find_agent(self, name: str) -> AgentMembership | None: ...
+    # [DRIVEN-PORT]: Workspaces.find_agent(name)
+    def find_agent(self, name: str) -> AgentMembership | None:
+        """Concept: an agent in the Workspace.
+        Contract: returns the membership by name, including a removed membership, or None. No lock.
+        """
 
-    def name_claimed_by(self, name: str) -> str | None: ...
+    # [DRIVEN-PORT]: Workspaces.name_claimed_by(name)
+    def name_claimed_by(self, name: str) -> str | None:
+        """Concept: an agent in the Workspace.
+        Contract: returns the other agent that claims the name as its name or alias, or None.
+        """
 
-    def agent_for_presence(self, name: str, session: str | None) -> AgentMembership | PresenceRefusal | None: ...
+    # [DRIVEN-PORT]: Workspaces.agent_for_presence(name, session)
+    def agent_for_presence(self, name: str, session: str | None) -> AgentMembership | PresenceRefusal | None:
+        """Concept: an agent in the Workspace.
+        Contract: returns REVOKED_SESSION when the session has been revoked, otherwise the membership by
+        name, or None for an absent member.
+        """
 
-    def legacy_owner(self) -> str | None: ...
+    # [DRIVEN-PORT]: Workspaces.legacy_owner()
+    def legacy_owner(self) -> str | None:
+        """Concept: an agent in the Workspace.
+        Contract: returns the owner to use for a legacy agent that has no owner.
+        """
 
-    def save_agent(self, agent: AgentMembership | ConnectedAgent, *, activity_at: datetime | None = None) -> None: ...
+    # [DRIVEN-PORT]: Workspaces.save_agent(agent, activity_at)
+    def save_agent(self, agent: AgentMembership | ConnectedAgent, *, activity_at: datetime | None = None) -> None:
+        """Concept: an agent in the Workspace.
+        Contract: saves the member, adding a new one for a first connection, and flushes in the unit of work.
+        With `activity_at` it also sets the Workspace's activity time in the same unit of work.
+        """
 
-    def save_agent_presence(self, agent: AgentMembership) -> None: ...
+    # [DRIVEN-PORT]: Workspaces.save_agent_presence(agent)
+    def save_agent_presence(self, agent: AgentMembership) -> None:
+        """Concept: an agent in the Workspace.
+        Contract: saves the member's presence in the unit of work, without a lifecycle record.
+        """
 
-    def resolve_busy_room(self, name: str, agent: str) -> str | None: ...
+    # [DRIVEN-PORT]: Workspaces.resolve_busy_room(name, agent)
+    def resolve_busy_room(self, name: str, agent: str) -> str | None:
+        """Concept: an agent in the Workspace.
+        Contract: returns the room to report as busy for the name the agent gave, or None when it cannot be
+        reported.
+        """
 
-    def release_hosted_agent(self, agent: str) -> str | None: ...
+    # [DRIVEN-PORT]: Workspaces.release_hosted_agent(agent)
+    def release_hosted_agent(self, agent: str) -> str | None:
+        """Concept: an agent in the Workspace.
+        Contract: releases the hosted agent and revokes its connection in the same unit of work, and returns
+        the hosted agent's id, or None when there is none.
+        """
 
-    def master_candidates(self) -> list[AgentMembership]: ...
+    # [DRIVEN-PORT]: Workspaces.master_candidates()
+    def master_candidates(self) -> list[AgentMembership]:
+        """Concept: an agent in the Workspace.
+        Contract: returns the memberships that are not removed, in join order.
+        Not guaranteed: an order among candidates with the same join time.
+        """
 
-    def append_lifecycle_event(self, event: AgentLifecycleEvent) -> AgentLifecycleEvent: ...
+    # [DRIVEN-PORT]: Workspaces.append_lifecycle_event(event)
+    def append_lifecycle_event(self, event: AgentLifecycleEvent) -> AgentLifecycleEvent:
+        """Concept: an agent in the Workspace.
+        Contract: records the event in the same unit of work as the member change and returns it as saved.
+        """
 
-    def stream_setting(self, workspace_id: str) -> StreamSetting: ...
+    # [DRIVEN-PORT]: Workspaces.stream_setting(workspace_id)
+    def stream_setting(self, workspace_id: str) -> StreamSetting:
+        """Concept: the Workspace's agent-stream setting.
+        Contract: returns whether the Workspace is on the agent-stream allowlist (AGENT_STREAM_WORKSPACES, or
+        every Workspace when that list is "*") and, for a Workspace not on it, its stored `realtime_stream`
+        setting as saved. It reads that setting outside the unit of work, on its own session.
+        Not guaranteed: a fresh answer; it may come from a copy up to 30 seconds old in the same worker, which
+        saving the Workspace settings drops.
+        """
 
 
 class AgentLifecyclePort(Protocol):
+    # [DRIVING-PORT]: AgentLifecyclePort.connect_agent(event, token, rollback_revoked)
     def connect_agent(self, event: AgentLifecycleEvent, token: str | None, *, rollback_revoked: bool
-                      ) -> AgentLifecycleEvent: ...
+                      ) -> AgentLifecycleEvent:
+        """Use case: W1.
+        Concept: an agent's connection to the Workspace.
+        Contract: in one unit of work, saves the member online with a new session, which revokes the prior
+        one, and appends the join event carrying the role and session id. A first connection creates the
+        member. A join with no agent name only records the event. It refuses an invalid agent name, a removed
+        agent, an invalid connection id, a connection without an owner when legacy machine access is off, a
+        member bound to another connection, an owner that differs from the connection's, and a name that
+        clashes with another member's display name.
+        """
 
-    def disconnect_agent(self, event: AgentLifecycleEvent, *, rollback_revoked: bool) -> AgentLifecycleEvent: ...
+    # [DRIVING-PORT]: AgentLifecyclePort.disconnect_agent(event, rollback_revoked)
+    def disconnect_agent(self, event: AgentLifecycleEvent, *, rollback_revoked: bool) -> AgentLifecycleEvent:
+        """Use case: W1.
+        Concept: an agent's connection to the Workspace.
+        Contract: in one unit of work, marks a known agent offline and appends the event. With
+        `rollback_revoked`, an event marked with a revoked session is refused and rolled back.
+        """
 
-    def record_agent_presence(self, event: AgentLifecycleEvent, *, rollback_revoked: bool) -> AgentLifecycleEvent: ...
+    # [DRIVING-PORT]: AgentLifecyclePort.record_agent_presence(event, rollback_revoked)
+    def record_agent_presence(self, event: AgentLifecycleEvent, *, rollback_revoked: bool) -> AgentLifecycleEvent:
+        """Use case: W1.
+        Concept: an agent's presence in the Workspace.
+        Contract: in one unit of work, marks a live member online with the current time and its presence
+        detail. A removed member or a revoked session marks the event as session revoked and saves no
+        presence; with `rollback_revoked` that event is refused. A ping saves presence without an event.
+        """
 
-    def remove_agent(self, event: AgentLifecycleEvent, *, rollback_revoked: bool = False) -> AgentLifecycleEvent: ...
+    # [DRIVING-PORT]: AgentLifecyclePort.remove_agent(event, rollback_revoked)
+    def remove_agent(self, event: AgentLifecycleEvent, *, rollback_revoked: bool = False) -> AgentLifecycleEvent:
+        """Use case: W4.
+        Concept: an agent's membership of the Workspace.
+        Contract: in one unit of work, marks the named member removed, releases its hosted agent, reassigns
+        the master of the rooms it led and appends the event. It refuses the built-in agent. When the removed
+        agent was the Workspace master it promotes the sole remaining candidate, leaves no master when there
+        is none, and raises AmbiguousMasterSuccessor when more than one member could succeed; the failure
+        rolls everything back.
+        """
 
-    def release_hosted_agent(self, agent: str) -> None: ...
+    # [DRIVING-PORT]: AgentLifecyclePort.release_hosted_agent(agent)
+    def release_hosted_agent(self, agent: str) -> None:
+        """Use case: W4.
+        Concept: a hosted agent that has no Workspace member.
+        Contract: in one unit of work, releases the hosted agent and commits when there was one to release.
+        It changes no membership and appends no lifecycle event.
+        """
 
 
 def apply_presence_detail(member: AgentMembership, payload: dict, resolve_room: Callable[[str, str], str | None]) -> None:

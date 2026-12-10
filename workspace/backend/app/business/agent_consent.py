@@ -42,33 +42,92 @@ class ConsentDraft:
 
 
 class ConsentRequests(Protocol):
-    def pending(self, workspace: str, room: str, agent: str, person: str, scope: ConsentScope) -> ApprovalRecord | None: ...
+    # [DRIVEN-PORT]: ConsentRequests.pending(workspace, room, agent, person, scope)
+    def pending(self, workspace: str, room: str, agent: str, person: str, scope: ConsentScope) -> ApprovalRecord | None:
+        """Concept: the agent consent request held for the recorded owner's decision.
+        Contract: returns the person's first pending request for the agent in the room with the given scope,
+        or None. It reads in the caller's unit of work. No lock.
+        """
 
+    # [DRIVEN-PORT]: ConsentRequests.pending_for_agents(workspace, room, agents, person)
     def pending_for_agents(self, workspace: str, room: str, agents: Collection[str],
-                           person: str) -> tuple[set[str], set[str]]: ...
+                           person: str) -> tuple[set[str], set[str]]:
+        """Concept: the agent consent request held for the recorded owner's decision.
+        Contract: returns two sets from the named agents: those the person has a pending direct request for
+        in the room, and those the person has a pending room-scoped request for. No lock.
+        """
 
-    def create(self, workspace: str, draft: ConsentDraft) -> ApprovalRecord: ...
+    # [DRIVEN-PORT]: ConsentRequests.create(workspace, draft)
+    def create(self, workspace: str, draft: ConsentDraft) -> ApprovalRecord:
+        """Concept: the agent consent request held for the recorded owner's decision.
+        Contract: stages a pending request with no deadline, addressed to the agent's owner as its only
+        required reviewer, flushes it and returns it in the caller's unit of work.
+        Not guaranteed: a commit.
+        """
 
-    def request_card(self, request: ApprovalRecord, card_id: str) -> None: ...
+    # [DRIVEN-PORT]: ConsentRequests.request_card(request, card_id)
+    def request_card(self, request: ApprovalRecord, card_id: str) -> None:
+        """Concept: the agent consent request held for the recorded owner's decision.
+        Contract: stores the request card's id on the loaded request, in the caller's unit of work.
+        Not guaranteed: a commit.
+        """
 
-    def decision_card(self, request: ApprovalRecord, card_id: str) -> None: ...
+    # [DRIVEN-PORT]: ConsentRequests.decision_card(request, card_id)
+    def decision_card(self, request: ApprovalRecord, card_id: str) -> None:
+        """Concept: the agent consent request held for the recorded owner's decision.
+        Contract: stores the decision card's id on the loaded request, in the caller's unit of work.
+        Not guaranteed: a commit.
+        """
 
 
 class ConsentAccess(Protocol):
-    def people(self, room: Room) -> Collection[str]: ...
+    # [DRIVEN-PORT]: ConsentAccess.people(room)
+    def people(self, room: Room) -> Collection[str]:
+        """Concept: the people and agent facts an agent consent request is checked against.
+        Contract: returns the email addresses of the room's person members. It reads in the caller's unit of
+        work. No lock.
+        Not guaranteed: that the room's people stay as read.
+        """
 
-    def attached(self, room: Room, agent: str) -> bool: ...
+    # [DRIVEN-PORT]: ConsentAccess.attached(room, agent)
+    def attached(self, room: Room, agent: str) -> bool:
+        """Concept: the people and agent facts an agent consent request is checked against.
+        Contract: reports whether the agent is a member of the room. No lock.
+        Not guaranteed: that the agent's attachment stays as read.
+        """
 
-    def member(self, workspace: ApprovalWorkspace, email: str) -> bool: ...
+    # [DRIVEN-PORT]: ConsentAccess.member(workspace, email)
+    def member(self, workspace: ApprovalWorkspace, email: str) -> bool:
+        """Concept: the people and agent facts an agent consent request is checked against.
+        Contract: reports whether the email belongs to a Workspace member, by a membership record or by the
+        legacy creator or collaborator match. No lock.
+        Not guaranteed: that the membership stays as read.
+        """
 
-    def label(self, email: str) -> str: ...
+    # [DRIVEN-PORT]: ConsentAccess.label(email)
+    def label(self, email: str) -> str:
+        """Concept: the people and agent facts an agent consent request is checked against.
+        Contract: returns the person's display name, or the email when no name is stored.
+        """
 
-    def owner(self, workspace: str, agent: str) -> str | None: ...
+    # [DRIVEN-PORT]: ConsentAccess.owner(workspace, agent)
+    def owner(self, workspace: str, agent: str) -> str | None:
+        """Concept: the people and agent facts an agent consent request is checked against.
+        Contract: returns the email of the agent's owner in the Workspace, or None.
+        """
 
 
 class ConsentGrants(Protocol):
+    # [DRIVEN-PORT]: ConsentGrants.grant(workspace, scope, room, agent, requester, owner, note)
     def grant(self, workspace: str, scope: ConsentScope, room: Room, agent: str,
-              requester: str, owner: str, note: str) -> None: ...
+              requester: str, owner: str, note: str) -> None:
+        """Concept: the recorded owner's grant of an agent to the requesting person.
+        Contract: stages read and act for the requesting person, on the agent for a direct request or on the
+        room-agent pair for a room-scoped one, and records the recorded owner as grantor with the given note,
+        in the caller's unit of work. It leaves an identical active grant in place, flushes a new one, and
+        refuses a direct grant of the built-in assistant.
+        Not guaranteed: a commit, a grant on denial or a released work request.
+        """
 
 
 class ConsentRefused(SharingDecisionRefused):
@@ -76,12 +135,41 @@ class ConsentRefused(SharingDecisionRefused):
 
 
 class ConsentPort(Protocol):
-    def request_agent_access(self, workspace: ApprovalWorkspace, query: ConsentRequest) -> dict: ...
+    # [DRIVING-PORT]: ConsentPort.request_agent_access(workspace, query)
+    def request_agent_access(self, workspace: ApprovalWorkspace, query: ConsentRequest) -> dict:
+        """Use case: S1.
+        Concept: a person's request to use another person's agent.
+        Contract: in one unit of work, stages a pending consent request with its card in the room and a
+        notification to the agent's owner, and returns the request's receipt; a person who already has a
+        pending request for the agent, room and scope gets that request back. The card commits early when
+        the event credential accepts it. It refuses a caller who is not signed in (403), a room that is
+        missing, deleted or hidden from the caller (404), a request where the agent is missing, removed or
+        has no owner, the room serves a service, the person or the owner is not in the room, the person is
+        not a Workspace member or the agent is not in the room (403), and a person who already has access to
+        the agent in the room (400). It locks the agent.
+        """
 
+    # [DRIVING-PORT]: ConsentPort.pending_agent_access(workspace, room, agents, person)
     def pending_agent_access(self, workspace: str, room: str, agents: Collection[str],
-                             person: str | None) -> tuple[set[str], set[str]]: ...
+                             person: str | None) -> tuple[set[str], set[str]]:
+        """Use case: S1.
+        Concept: a person's request to use another person's agent.
+        Contract: returns the named agents the person has a pending direct request for in the room, and those
+        the person has a pending room-scoped request for. Both sets are empty when no agent or no person is
+        given. It opens no unit of work.
+        """
 
-    def stage_consent_decision(self, workspace: ApprovalWorkspace, request: ApprovalRecord, actor: DecisionActor) -> None: ...
+    # [DRIVING-PORT]: ConsentPort.stage_consent_decision(workspace, request, actor)
+    def stage_consent_decision(self, workspace: ApprovalWorkspace, request: ApprovalRecord, actor: DecisionActor) -> None:
+        """Use case: S1.
+        Concept: the recorded owner's decision on a consent request.
+        Contract: in the caller's unit of work, under Approval's lock, stages the grant for an approved
+        request and the decision card in the room. The card commits early when the event credential accepts
+        it. It refuses an actor who is not the recorded owner (403), an approval whose ownership or room
+        membership has changed since the request (403), and a room-scoped share approved through a request of
+        another scope (409). It locks the agent for an approved request.
+        Not guaranteed: a commit when the card is refused; the enclosing operation commits.
+        """
 
 
 class AgentConsent:

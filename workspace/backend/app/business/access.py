@@ -52,12 +52,50 @@ class ConnectionTrust(Enum):
 
 
 class WorkspaceCredentialFacts(Protocol):
-    def deleted(self) -> bool: ...
-    def uses_authoritative_bearer(self) -> bool: ...
-    def shared_token_matches(self) -> bool: ...
-    def signed_role(self) -> str | None: ...
-    def connection_trust(self) -> ConnectionTrust: ...
-    def open_without_token(self) -> bool: ...
+    # [DRIVEN-PORT]: WorkspaceCredentialFacts.deleted()
+    def deleted(self) -> bool:
+        """Concept: the credentials a caller presents at the Workspace gate.
+        Contract: reports whether the Workspace is deleted.
+        """
+
+    # [DRIVEN-PORT]: WorkspaceCredentialFacts.uses_authoritative_bearer()
+    def uses_authoritative_bearer(self) -> bool:
+        """Concept: the credentials a caller presents at the Workspace gate.
+        Contract: reports whether the caller presented a bearer identity that does not repeat the machine token.
+        """
+
+    # [DRIVEN-PORT]: WorkspaceCredentialFacts.shared_token_matches()
+    def shared_token_matches(self) -> bool:
+        """Concept: the credentials a caller presents at the Workspace gate.
+        Contract: reports whether the caller's token equals the Workspace's shared credential; a Workspace
+        without a shared credential never matches.
+        """
+
+    # [DRIVEN-PORT]: WorkspaceCredentialFacts.signed_role()
+    def signed_role(self) -> str | None:
+        """Concept: the credentials a caller presents at the Workspace gate.
+        Contract: returns the role in the Workspace of the person the bearer identity verifies, from a
+        membership record or the legacy creator or collaborator match, or None. The answer can come from the
+        permission cache, and a person with a role is noted as seen. It reads on the session the gate was
+        given, or on the session the Workspace was loaded on; without a session it returns None. No lock.
+        Not guaranteed: that the role is still valid after the read.
+        """
+
+    # [DRIVEN-PORT]: WorkspaceCredentialFacts.connection_trust()
+    def connection_trust(self) -> ConnectionTrust:
+        """Concept: the credentials a caller presents at the Workspace gate.
+        Contract: looks the token up as a connection of this Workspace. It returns MISSING when there is no
+        token, no session or no such connection, ROOM for a connection scoped to a room, and WORKSPACE
+        otherwise. It reads on the session the gate was given, or on the session the Workspace was loaded
+        on. No lock.
+        Not guaranteed: that the connection is still valid after the read.
+        """
+
+    # [DRIVEN-PORT]: WorkspaceCredentialFacts.open_without_token()
+    def open_without_token(self) -> bool:
+        """Concept: the credentials a caller presents at the Workspace gate.
+        Contract: reports whether the Workspace has no shared credential and does not require sign-in.
+        """
 
 
 def allows_workspace(facts: WorkspaceCredentialFacts, minimum_role: str | None) -> bool:
@@ -93,12 +131,24 @@ class DecisionActor:
 
 
 class WorkspaceAccess(Protocol):
+    # [DRIVEN-PORT]: WorkspaceAccess.allowed(workspace, caller, minimum_role)
     def allowed(self, workspace: WorkspaceRef, caller: WorkspaceCredentials, *,
-                minimum_role: str | None = None) -> bool: ...
+                minimum_role: str | None = None) -> bool:
+        """Concept: access-owned Workspace facts.
+        Contract: applies the Workspace credential and role rules (the Workspace gate) to the caller's
+        credentials at the given minimum role, on the operation's session. No lock.
+        Not guaranteed: permission for a specific approval.
+        """
 
 
 class WorkspaceRequestAccess(Protocol):
-    def request_allowed(self, workspace: WorkspaceRef, caller: WorkspaceCredentials) -> bool: ...
+    # [DRIVEN-PORT]: WorkspaceRequestAccess.request_allowed(workspace, caller)
+    def request_allowed(self, workspace: WorkspaceRef, caller: WorkspaceCredentials) -> bool:
+        """Concept: request credentials.
+        Contract: applies the Workspace gate to the caller's credentials with no minimum role, on the
+        session the Workspace was loaded on. No lock.
+        Not guaranteed: that the same credential is still valid at another stage.
+        """
 
 
 @dataclass(frozen=True)
@@ -116,9 +166,25 @@ MessageCredential = SharedMessageCredential | ScopedMessageCredential
 
 
 class SharedEventAccess(Protocol):
-    def event_write_allowed(self, workspace: WorkspaceRef) -> bool: ...
+    # [DRIVEN-PORT]: SharedEventAccess.event_write_allowed(workspace)
+    def event_write_allowed(self, workspace: WorkspaceRef) -> bool:
+        """Concept: shared event credentials.
+        Contract: applies the Workspace gate to the Workspace's own shared credential, with no bearer and the
+        member minimum, on the Workspace the caller already loaded. The credential is read before each
+        stage. No lock.
+        Not guaranteed: that the same credential is still valid at another stage, or that Room accepts the
+        event.
+        """
 
-    def message_credential(self, workspace: WorkspaceRef) -> MessageCredential | None: ...
+    # [DRIVEN-PORT]: SharedEventAccess.message_credential(workspace)
+    def message_credential(self, workspace: WorkspaceRef) -> MessageCredential | None:
+        """Concept: shared event credentials.
+        Contract: returns the shared credential when `event_write_allowed` accepts it; otherwise the agent
+        and room of a live connection scoped to a room that holds that credential; otherwise None. Business
+        Logic accepts a scoped message only from that agent in that room and removes the disallowed fields.
+        Not guaranteed: that the same credential is still valid at another stage, or that Room accepts the
+        event.
+        """
 
 
 def authorized_message(message: Message, credential: MessageCredential | None) -> Message | None:
@@ -142,7 +208,16 @@ def scoped_post_fields(payload: dict | None, metadata: dict | None) -> tuple[dic
 
 
 class LockedDecisionAccess(WorkspaceAccess, Protocol):
-    def decision_actor(self, workspace: WorkspaceRef, caller: ApprovalCaller) -> DecisionActor | None: ...
+    # [DRIVEN-PORT]: LockedDecisionAccess.decision_actor(workspace, caller)
+    def decision_actor(self, workspace: WorkspaceRef, caller: ApprovalCaller) -> DecisionActor | None:
+        """Concept: access-owned reviewer facts.
+        Contract: reads the reviewer after the approval lock and pending check. For a signed-in person with a
+        role in the Workspace it returns their email, label and role; it refreshes the profile on the same
+        transaction and keeps the role cached at entry when the request session stays clean. For the shared
+        Workspace credential on a Workspace that does not require sign-in it returns the actor "token" with
+        the owner role. Otherwise None.
+        Not guaranteed: a role refresh during a lock wait.
+        """
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,21 +238,61 @@ class ResourceGrantFact(Protocol):
 
 
 class GrantReads(Protocol):
-    def grants(self) -> Collection[ResourceGrantFact]: ...
+    # [DRIVEN-PORT]: GrantReads.grants()
+    def grants(self) -> Collection[ResourceGrantFact]:
+        """Concept: the grants on one resource that reach one caller.
+        Contract: returns the active grants on the resource in the Workspace (each a ResourceGrantFact) that
+        name the caller, a group the caller is in or, for an agent, its owner or a group its owner is in. It
+        reads on the session the access check runs on. No lock.
+        Not guaranteed: that a grant is still in force after the read.
+        """
 
-    def group_label(self, group: str) -> str: ...
+    # [DRIVEN-PORT]: GrantReads.group_label(group)
+    def group_label(self, group: str) -> str:
+        """Concept: the grants on one resource that reach one caller.
+        Contract: returns the group's name, or "a group" when the group is not found. It reads on the session
+        the access check runs on. No lock.
+        """
 
 
 class OwnedResourceReads(GrantReads, Protocol):
-    def owns_resource(self) -> bool: ...
+    # [DRIVEN-PORT]: OwnedResourceReads.owns_resource()
+    def owns_resource(self) -> bool:
+        """Concept: ownership of one resource, for one caller.
+        Contract: reports whether the caller owns the resource: a person owns what is recorded under their
+        email, an agent what is recorded under its name, and a person also what is recorded under an agent
+        whose owner they are. It reads on the session the access check runs on. No lock.
+        Not guaranteed: that the ownership is the same after the read.
+        """
 
-    def owner_access(self) -> tuple[str, Explanation] | None: ...
+    # [DRIVEN-PORT]: OwnedResourceReads.owner_access()
+    def owner_access(self) -> tuple[str, Explanation] | None:
+        """Concept: ownership of one resource, for one caller.
+        Contract: for a caller that is an agent with a recorded owner, returns the owner's email and the
+        explanation of the same right for the owner as a person with their current Workspace role. For any
+        other caller it returns None. It reads on the session the access check runs on. No lock.
+        Not guaranteed: that the owner's right is the same after the read.
+        """
 
 
 class AgentRights(OwnedResourceReads, Protocol):
-    def assistant(self) -> bool | None: ...
+    # [DRIVEN-PORT]: AgentRights.assistant()
+    def assistant(self) -> bool | None:
+        """Concept: agent and service access.
+        Contract: returns None for an agent that is not the Workspace's built-in assistant. For the built-in
+        assistant it reports whether the caller is a person who has that assistant as their own. It is read
+        when the decision reaches it. No lock.
+        Not guaranteed: that the permission stays current after the read.
+        """
 
-    def shared_in_room(self) -> bool: ...
+    # [DRIVEN-PORT]: AgentRights.shared_in_room()
+    def shared_in_room(self) -> bool:
+        """Concept: agent and service access.
+        Contract: reports whether the agent is among those its owner shared with the people of a room the
+        caller is in. It is read when the decision reaches it. No lock.
+        Not guaranteed: that the agent can accept a new request, or that the permission stays current after
+        the read.
+        """
 
 
 def grants_right(rights, right: str) -> bool:
@@ -341,13 +456,56 @@ class NamedAgent:
 
 
 class ResourcePrincipalFacts(Protocol):
-    def verified_email(self) -> str | None: ...
-    def verified_role(self) -> str | None: ...
-    def uses_authoritative_bearer(self) -> bool: ...
-    def has_machine_credential(self) -> bool: ...
-    def legacy_machine(self) -> bool: ...
-    def open_without_token(self) -> bool: ...
-    def named_agent(self) -> NamedAgent | None: ...
+    # [DRIVEN-PORT]: ResourcePrincipalFacts.verified_email()
+    def verified_email(self) -> str | None:
+        """Concept: who a caller is, for a resource check.
+        Contract: returns the email of the person the bearer identity verifies, or None. Resolving it can
+        create or refresh that person's user record on the session.
+        """
+
+    # [DRIVEN-PORT]: ResourcePrincipalFacts.verified_role()
+    def verified_role(self) -> str | None:
+        """Concept: who a caller is, for a resource check.
+        Contract: returns that person's role in the Workspace, or None when they have none or no Workspace
+        was supplied.
+        Not guaranteed: that the role is the same after the read.
+        """
+
+    # [DRIVEN-PORT]: ResourcePrincipalFacts.uses_authoritative_bearer()
+    def uses_authoritative_bearer(self) -> bool:
+        """Concept: who a caller is, for a resource check.
+        Contract: reports whether the caller presented a bearer identity that does not repeat the machine token.
+        """
+
+    # [DRIVEN-PORT]: ResourcePrincipalFacts.has_machine_credential()
+    def has_machine_credential(self) -> bool:
+        """Concept: who a caller is, for a resource check.
+        Contract: reports whether the caller's token is the Workspace's shared credential or the token of a
+        connection of this Workspace that is not scoped to a room. When no Workspace was supplied, any token
+        counts.
+        """
+
+    # [DRIVEN-PORT]: ResourcePrincipalFacts.legacy_machine()
+    def legacy_machine(self) -> bool:
+        """Concept: who a caller is, for a resource check.
+        Contract: reports the Workspace's legacy machine access setting; False when no Workspace was supplied.
+        """
+
+    # [DRIVEN-PORT]: ResourcePrincipalFacts.open_without_token()
+    def open_without_token(self) -> bool:
+        """Concept: who a caller is, for a resource check.
+        Contract: reports whether the Workspace has no shared credential and does not require sign-in; False
+        when no Workspace was supplied.
+        """
+
+    # [DRIVEN-PORT]: ResourcePrincipalFacts.named_agent()
+    def named_agent(self) -> NamedAgent | None:
+        """Concept: who a caller is, for a resource check.
+        Contract: returns the stored name and owner email (a NamedAgent) of the Workspace's agent that the
+        call or the request names, whatever its status, or None when no agent is named or the Workspace has
+        no such agent.
+        Not guaranteed: that the agent's owner is the same after the read.
+        """
 
 
 def resource_principal(facts: ResourcePrincipalFacts, workspace_id: str | None) -> Principal:
@@ -381,10 +539,38 @@ class PersonalRoom:
 
 
 class ResourceRights(AgentRights, Protocol):
-    def personal_room(self) -> PersonalRoom | None: ...
-    def room_participant(self) -> bool: ...
-    def attached_room_access(self) -> Explanation | None: ...
-    def builtin_assistant(self) -> bool: ...
+    # [DRIVEN-PORT]: ResourceRights.personal_room()
+    def personal_room(self) -> PersonalRoom | None:
+        """Concept: access to one resource, for one caller.
+        Contract: returns the room's owner (a PersonalRoom) when the resource is a personal Yumi room, a room
+        with an owner whose only agent is the built-in assistant, and None otherwise. It reads on the session
+        the access check runs on. No lock.
+        Not guaranteed: that the room or its members are the same after the read.
+        """
+
+    # [DRIVEN-PORT]: ResourceRights.room_participant()
+    def room_participant(self) -> bool:
+        """Concept: access to one resource, for one caller.
+        Contract: reports whether the caller is a member of the room: a person by email, an agent by name.
+        It reads on the session the access check runs on. No lock.
+        Not guaranteed: that the room's members are the same after the read.
+        """
+
+    # [DRIVEN-PORT]: ResourceRights.attached_room_access()
+    def attached_room_access(self) -> Explanation | None:
+        """Concept: access to one resource, for one caller.
+        Contract: finds, by name in the Workspace, the room the resource is attached to and returns the
+        explanation of the same right on that room for the caller, one level deeper. It returns None when
+        that room no longer exists. No lock.
+        Not guaranteed: that the right is the same after the read.
+        """
+
+    # [DRIVEN-PORT]: ResourceRights.builtin_assistant()
+    def builtin_assistant(self) -> bool:
+        """Concept: access to one resource, for one caller.
+        Contract: reports whether the resource is the Workspace's built-in assistant. It reads on the session
+        the access check runs on. No lock.
+        """
 
 
 def explain_resource(

@@ -174,82 +174,267 @@ class ManagedAgent(RequestAgent, Protocol):
 
 
 class SharingMemberships(Protocol):
-    def can_manage_grant(self, workspace: str, resource: GrantResource) -> bool: ...
+    # [DRIVEN-PORT]: SharingMemberships.can_manage_grant(workspace, resource)
+    def can_manage_grant(self, workspace: str, resource: GrantResource) -> bool:
+        """Concept: Workspace membership, room people and reviewer membership.
+        Contract: takes the loaded agent or service kind, id and owner and reports whether the caller of the
+        operation's scope may manage grants on it, through the existing Access evaluator until
+        Sharing/Workspace push 2. No lock.
+        """
 
-    def member(self, workspace: ApprovalWorkspace, email: str) -> bool: ...
+    # [DRIVEN-PORT]: SharingMemberships.member(workspace, email)
+    def member(self, workspace: ApprovalWorkspace, email: str) -> bool:
+        """Concept: Workspace membership, room people and reviewer membership.
+        Contract: reports whether the email belongs to a Workspace member, by a membership record or by the
+        legacy creator or collaborator match, in the caller's transaction. No lock.
+        """
 
-    def labels(self, emails: Sequence[str]) -> dict[str, str | None]: ...
+    # [DRIVEN-PORT]: SharingMemberships.labels(emails)
+    def labels(self, emails: Sequence[str]) -> dict[str, str | None]:
+        """Concept: Workspace membership, room people and reviewer membership.
+        Contract: returns the stored display name of each given email that has a user record; an email with
+        no record is left out.
+        """
 
-    def people(self, room: Room) -> Collection[str]: ...
+    # [DRIVEN-PORT]: SharingMemberships.people(room)
+    def people(self, room: Room) -> Collection[str]:
+        """Concept: Workspace membership, room people and reviewer membership.
+        Contract: returns the email addresses of the room's person members, in the caller's transaction.
+        No lock.
+        Not guaranteed: an owner setting granting a person access to rooms they cannot read.
+        """
 
-    def set_room_sharing(self, room: Room, owner: str, mode: SharingMode) -> SharingSetting: ...
+    # [DRIVEN-PORT]: SharingMemberships.set_room_sharing(room, owner, mode)
+    def set_room_sharing(self, room: Room, owner: str, mode: SharingMode) -> SharingSetting:
+        """Concept: Workspace membership, room people and reviewer membership.
+        Contract: saves the owner's sharing mode for the room and its yes flag in the unit of work, creating
+        the setting when the owner has none, and returns the saved row for the operation's read after the
+        commit.
+        """
 
-    def request_reviewer(self, workspace: str, email: str) -> bool: ...
+    # [DRIVEN-PORT]: SharingMemberships.request_reviewer(workspace, email)
+    def request_reviewer(self, workspace: str, email: str) -> bool:
+        """Concept: Workspace membership, room people and reviewer membership.
+        Contract: reports whether the email belongs to a current Workspace member, admin or owner by a
+        membership record.
+        """
 
-    def set_request_reviewer(self, agent: ManagedAgent, reviewer: str | None) -> None: ...
+    # [DRIVEN-PORT]: SharingMemberships.set_request_reviewer(agent, reviewer)
+    def set_request_reviewer(self, agent: ManagedAgent, reviewer: str | None) -> None:
+        """Concept: Workspace membership, room people and reviewer membership.
+        Contract: stages the selected reviewer, or none, on the loaded agent in the Workspace edit. Its
+        caller commits.
+        """
 
 
 class SharingGrants(Protocol):
-    def group_exists(self, workspace: str, group: str) -> bool: ...
+    # [DRIVEN-PORT]: SharingGrants.group_exists(workspace, group)
+    def group_exists(self, workspace: str, group: str) -> bool:
+        """Concept: agent and service grants.
+        Contract: reports whether the Workspace has a group with that id.
+        """
 
-    def grantee_label(self, workspace: str, kind: str, key: str) -> str: ...
+    # [DRIVEN-PORT]: SharingGrants.grantee_label(workspace, kind, key)
+    def grantee_label(self, workspace: str, kind: str, key: str) -> str:
+        """Concept: agent and service grants.
+        Contract: returns a person's display name or email, an agent's display name or its name prefixed with
+        `@`, or a group's name or id. It uses `access_model.grantee_label` until Sharing/Workspace push 2.
+        """
 
-    def resource_grants(self, workspace: str, resource: GrantResource) -> list[GrantRecord]: ...
+    # [DRIVEN-PORT]: SharingGrants.resource_grants(workspace, resource)
+    def resource_grants(self, workspace: str, resource: GrantResource) -> list[GrantRecord]:
+        """Concept: agent and service grants.
+        Contract: returns the active grants on the agent or service.
+        """
 
-    def direct_grants(self, workspace: str, agent: str) -> list[DirectGrantView]: ...
+    # [DRIVEN-PORT]: SharingGrants.direct_grants(workspace, agent)
+    def direct_grants(self, workspace: str, agent: str) -> list[DirectGrantView]:
+        """Concept: agent and service grants.
+        Contract: returns the active grants on the agent whose grantee is a person, each with the person's
+        display name, who granted it, its note, rights, expiry and creation time.
+        """
 
-    def has_direct_grant(self, workspace: str, agent: str, email: str) -> bool: ...
+    # [DRIVEN-PORT]: SharingGrants.has_direct_grant(workspace, agent, email)
+    def has_direct_grant(self, workspace: str, agent: str, email: str) -> bool:
+        """Concept: agent and service grants.
+        Contract: reports whether the person has an active grant on the agent.
+        """
 
-    def grant_agent(self, workspace: str, agent: str, email: str, by: str | None, note: str | None) -> None: ...
+    # [DRIVEN-PORT]: SharingGrants.grant_agent(workspace, agent, email, by, note)
+    def grant_agent(self, workspace: str, agent: str, email: str, by: str | None, note: str | None) -> None:
+        """Concept: agent and service grants.
+        Contract: stages read and act on the agent for the person in the unit of work, leaving an identical
+        active grant in place and flushing a new one. It refuses the built-in assistant. The permission cache
+        is told of the change on commit.
+        Not guaranteed: an agent wake, or an invalidation of a read already in progress.
+        """
 
-    def revoke_agent(self, workspace: str, agent: str, email: str | None, by: str | None) -> None: ...
+    # [DRIVEN-PORT]: SharingGrants.revoke_agent(workspace, agent, email, by)
+    def revoke_agent(self, workspace: str, agent: str, email: str | None, by: str | None) -> None:
+        """Concept: agent and service grants.
+        Contract: stages the revocation of the person's grants on the agent in the unit of work. The
+        permission cache is told of the change on commit.
+        Not guaranteed: an invalidation of a read already in progress.
+        """
 
+    # [DRIVEN-PORT]: SharingGrants.revoke_room_agent(workspace, room, agent, email, by)
     def revoke_room_agent(self, workspace: str, room: Room, agent: str, email: str | None,
-                          by: str | None) -> None: ...
+                          by: str | None) -> None:
+        """Concept: agent and service grants.
+        Contract: stages the revocation of the person's grants on the room-agent pair in the unit of work.
+        The permission cache is told of the change on commit.
+        Not guaranteed: an invalidation of a read already in progress.
+        """
 
-    def create_resource_grant(self, workspace: str, draft: ResourceGrantDraft) -> tuple[GrantRecord, bool]: ...
+    # [DRIVEN-PORT]: SharingGrants.create_resource_grant(workspace, draft)
+    def create_resource_grant(self, workspace: str, draft: ResourceGrantDraft) -> tuple[GrantRecord, bool]:
+        """Concept: agent and service grants.
+        Contract: stages the drafted grant in the unit of work and returns it with True, or returns an
+        identical active grant with False. It refuses a grant on the built-in assistant.
+        Not guaranteed: an invalidation of a read already in progress.
+        """
 
-    def revoke_resource_grant(self, grant: GrantRecord, by: str) -> None: ...
+    # [DRIVEN-PORT]: SharingGrants.revoke_resource_grant(grant, by)
+    def revoke_resource_grant(self, grant: GrantRecord, by: str) -> None:
+        """Concept: agent and service grants.
+        Contract: stages the revocation of the loaded grant in the unit of work; a grant already revoked is
+        left as it is.
+        Not guaranteed: an invalidation of a read already in progress.
+        """
 
 
 class SharingInvites(Protocol):
+    # [DRIVEN-PORT]: SharingInvites.stage(workspace, actor, email, target_kind, target_id, note)
     def stage(self, workspace: ApprovalWorkspace, actor: str | None, email: str, target_kind: str,
-              target_id: str, note: str | None) -> TargetedInvite: ...
+              target_id: str, note: str | None) -> TargetedInvite:
+        """Concept: targeted Workspace invitations.
+        Contract: stages and flushes a member invitation that names its room or agent, with a new token and
+        the configured expiry, in the unit of work, and returns it.
+        Not guaranteed: a successful acceptance. Invite acceptance and general invite management stay in
+        Sharing/Workspace.
+        """
 
-    def link(self, token: str) -> str: ...
+    # [DRIVEN-PORT]: SharingInvites.link(token)
+    def link(self, token: str) -> str:
+        """Concept: targeted Workspace invitations.
+        Contract: returns the invitation's address for its token.
+        """
 
-    def email(self, workspace: ApprovalWorkspace, invite: TargetedInvite, actor: str | None, url: str) -> bool: ...
+    # [DRIVEN-PORT]: SharingInvites.email(workspace, invite, actor, url)
+    def email(self, workspace: ApprovalWorkspace, invite: TargetedInvite, actor: str | None, url: str) -> bool:
+        """Concept: targeted Workspace invitations.
+        Contract: sends the invitation email after the invite's commit and returns whether it was sent; a
+        failure is logged and returns False.
+        Not guaranteed: an email delivery.
+        """
 
 
 class AgentSharingPort(Protocol):
-    def list_agent_grants(self, workspace: str, actor: Principal, agent: str) -> list[DirectGrantView]: ...
+    # [DRIVING-PORT]: AgentSharingPort.list_agent_grants(workspace, actor, agent)
+    def list_agent_grants(self, workspace: str, actor: Principal, agent: str) -> list[DirectGrantView]:
+        """Use case: S1.
+        Concept: who an agent is shared with.
+        Contract: returns the people the agent is shared with directly. It refuses a missing or removed agent
+        (404) and a caller who does not own the agent (403). It opens no unit of work.
+        """
 
+    # [DRIVING-PORT]: AgentSharingPort.grant_agent(workspace, actor, agent, email, note)
     def grant_agent(self, workspace: ApprovalWorkspace, actor: Principal, agent: str, email: str,
-                    note: str | None) -> GrantedAgent | AgentInvitation: ...
+                    note: str | None) -> GrantedAgent | AgentInvitation:
+        """Use case: S1.
+        Concept: who an agent is shared with.
+        Contract: in one unit of work, grants the agent to a Workspace member and stages a notification to
+        them, or reports that the member already has it. For an email that is not a member it stages a
+        targeted invitation, commits, and sends the invitation email. It refuses a missing or removed agent
+        (404), the built-in assistant (403), a caller who does not own the agent (403) and an invalid email
+        (400).
+        """
 
-    def revoke_agent(self, workspace: str, actor: Principal, agent: str, email: str) -> str | None: ...
+    # [DRIVING-PORT]: AgentSharingPort.revoke_agent(workspace, actor, agent, email)
+    def revoke_agent(self, workspace: str, actor: Principal, agent: str, email: str) -> str | None:
+        """Use case: S1.
+        Concept: who an agent is shared with.
+        Contract: in one unit of work, revokes the person's direct grants on the agent and returns the
+        normalized email. It refuses a missing or removed agent (404) and a caller who does not own it (403).
+        """
 
+    # [DRIVING-PORT]: AgentSharingPort.set_room_sharing(workspace, actor, room, mode, enabled)
     def set_room_sharing(self, workspace: str, actor: Principal, room: str, mode: SharingMode | None,
-                         enabled: bool | None) -> RoomSharingView: ...
+                         enabled: bool | None) -> RoomSharingView:
+        """Use case: S1.
+        Concept: how other participants of a room may ask for a person's agents.
+        Contract: in one unit of work, saves the signed-in person's sharing mode for the room and returns it.
+        It refuses a missing or deleted room (404), a caller who is not a signed-in person (403), a person
+        who is not in the room (403), and a request that names neither a mode nor a switch (400).
+        """
 
-    def revoke_room_agent(self, workspace: str, actor: Principal, room: str, agent: str, email: str) -> None: ...
+    # [DRIVING-PORT]: AgentSharingPort.revoke_room_agent(workspace, actor, room, agent, email)
+    def revoke_room_agent(self, workspace: str, actor: Principal, room: str, agent: str, email: str) -> None:
+        """Use case: S1.
+        Concept: a person's access to an agent in one room.
+        Contract: in one unit of work, revokes the person's grants on the agent in that room; a removed
+        agent's room access can still be revoked. It refuses a missing or deleted room, a missing agent or a
+        room the caller cannot see (404), and a caller who is not the agent's owner (403).
+        """
 
+    # [DRIVING-PORT]: AgentSharingPort.invite_room_participant(workspace, actor, room, email, note)
     def invite_room_participant(self, workspace: ApprovalWorkspace, actor: Principal, room: str,
-                                email: str, note: str | None) -> AgentInvitation: ...
+                                email: str, note: str | None) -> AgentInvitation:
+        """Use case: R2.
+        Concept: an invitation of a person who is not a Workspace member to a room.
+        Contract: stages the invitation naming the room, commits, then links it and sends the email, and
+        returns the invitation with whether the email was sent. It checks neither the caller, the email nor
+        the person's membership; Boundary checks those today.
+        """
 
-    def resource_grants(self, workspace: str, resource: GrantResource) -> list[GrantRecord]: ...
+    # [DRIVING-PORT]: AgentSharingPort.resource_grants(workspace, resource)
+    def resource_grants(self, workspace: str, resource: GrantResource) -> list[GrantRecord]:
+        """Use case: S1.
+        Concept: the grants on an agent or a service.
+        Contract: returns the active grants on the resource. It refuses a caller who may not manage its
+        grants (403). It opens no unit of work.
+        """
 
+    # [DRIVING-PORT]: AgentSharingPort.preview_grant(workspace, resource, grantee_kind, grantee_id)
     def preview_grant(self, workspace: ApprovalWorkspace, resource: GrantResource,
-                      grantee_kind: str | None, grantee_id: str | None) -> dict: ...
+                      grantee_kind: str | None, grantee_id: str | None) -> dict:
+        """Use case: S1.
+        Concept: the grants on an agent or a service.
+        Contract: returns what a grant on the resource would share, with an agent's example requests, and the
+        grantee's label when a grantee is named. It refuses a caller who may not manage the grants (403), an
+        unknown grantee kind, a grantee id that is not an email, or a person who is not a Workspace member
+        (400), and a missing agent or group (404). It opens no unit of work.
+        """
 
+    # [DRIVING-PORT]: AgentSharingPort.grant_resource(workspace, actor, resource, query, by)
     def grant_resource(self, workspace: ApprovalWorkspace, actor: Principal, resource: GrantResource,
-                       query: ResourceGrantInput, by: str) -> tuple[GrantRecord, bool]: ...
+                       query: ResourceGrantInput, by: str) -> tuple[GrantRecord, bool]:
+        """Use case: S1.
+        Concept: the grants on an agent or a service.
+        Contract: in one unit of work, stages the grant, with read and act when no rights are given, and
+        returns it with whether it was created. A new grant to another person stages a notification to them.
+        It refuses as `preview_grant` does, and rights outside the allowed set (400).
+        """
 
+    # [DRIVING-PORT]: AgentSharingPort.revoke_resource_grant(workspace, resource, grant, administrator, by)
     def revoke_resource_grant(self, workspace: str, resource: GrantResource | None, grant: GrantRecord,
-                              administrator: bool, by: str) -> bool: ...
+                              administrator: bool, by: str) -> bool:
+        """Use case: S1.
+        Concept: the grants on an agent or a service.
+        Contract: in one unit of work, revokes the grant and returns whether it was already revoked. It
+        refuses a caller who may not manage the resource's grants and, for a deleted resource, a caller who
+        is not an admin (403).
+        """
 
+    # [DRIVING-PORT]: AgentSharingPort.stage_request_reviewer(workspace, email, human, admin, agent, reviewer)
     def stage_request_reviewer(self, workspace: str, email: str | None, human: bool, admin: bool,
-                               agent: ManagedAgent, reviewer: str) -> None: ...
+                               agent: ManagedAgent, reviewer: str) -> None:
+        """Use case: S1.
+        Concept: the reviewer of an agent's future requests.
+        Contract: stages the reviewer, or none for a blank value, on the loaded agent; the Workspace edit
+        commits it. It refuses a caller who is not the agent's owner or an admin (403) and a reviewer who is
+        not a current Workspace member, admin or owner (400).
+        """
 
 
 class AgentSharing:
