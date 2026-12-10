@@ -155,7 +155,7 @@ A main use case is an actor's goal and why it matters. Its sub use cases are the
 [cols="1",options="header",]
 |===
 |Sub use case
-|*R1.1* Participant, Service or System: create a room with its members. If visibility is unspecified, use this default. When the event's source is a person (`human:`) and it names a creator email, the room is private; otherwise it is public.
+|*R1.1* Participant, Service or System: create a room with its members
 |*R1.2* Person: ask a specialist agent for help in a private room
 |===
 
@@ -241,8 +241,7 @@ An operation that appears in several tables (`post++_++message`, `send++_++messa
 |===
 |Sub use case
 |*D2.1* Person: send a message to a person
-|*D2.2* Participant: read a DM; Person: mark it read
-|*D2.3* Person: see my direct chats
+|*D2.2* Person: see my direct chats
 |===
 *D3. Person: hand a room message to my assistant, with a note.* Why: my assistant helps with something I saw, and the room does not see what I asked.
 
@@ -266,7 +265,7 @@ Boundary publishes a new DM and tells its audience through PostAudience `tell`. 
 |*D4.3* Participant: watch the subject's progress for an agent
 |*D4.4* Participant: see active watches
 |*D4.5* Participant: stop an active watch
-|*D4.6* System: wake the watcher when the subject answers, completes or fails
+|*D4.6* Person: have my assistant hear the outcome when the subject answers, completes or fails
 |*D4.7* Scheduler: close a watch that expired before it fired, and tell its watcher
 |*D4.8* Agent: report the outcome to its owner
 |===
@@ -284,9 +283,8 @@ Boundary publishes a new DM and tells its audience through PostAudience `tell`. 
 |*W1.2* Agent: connect its runtime to the Workspace
 |*W1.3* Agent: disconnect its runtime
 |*W1.4* Agent: report its presence
-|*W1.5* Agent: read the commands addressed to it and the other Workspace events it may see
-|*W1.6* Agent: open the wake stream
-|*W1.7* Person: put it in a room
+|*W1.5* Agent: open the wake stream
+|*W1.6* Person: put it in a room
 |===
 *W2. Admin: build the team.* Why: the team works together, each with the access the role allows.
 
@@ -340,14 +338,14 @@ Each tool call goes through the Workspace API route it names, signed in as the p
 [cols="1",options="header",]
 |===
 |Sub use case
-|*W9.1* Person: report that a browser connection joined, is still present or left
+|*W9.1* Person: let others see that I am online
 |===
 *W10. Service: record an event in the Workspace.* Why: Workspace participants can read what happened in the connected service.
 
 [cols="1",options="header",]
 |===
 |Sub use case
-|*W10.1* Service: record an open-ended event
+|*W10.1* Service: record what happened in the connected service, for the Workspace's participants to read
 |===
 *W11. Participant: send a command to an agent.* Why: the agent can act on the command when its runtime reads it.
 
@@ -517,12 +515,11 @@ A held-work card, task parking and notification share the parent message's trans
 |===
 |Sub use case
 |*S3.1* Sharer: move a guest conversation into the Workspace
-|*S3.2* Launcher: collect the moved agent's connection
-|*S3.3* Guest: open a guest link and post in its room
-|*S3.4* Link owner: post in the shared room
-|*S3.5* Guest: see the shared room and its past messages
-|*S3.6* Link owner: change link settings and manage invitations
-|*S3.7* Link owner or Workspace admin: read and decide a held request
+|*S3.2* Guest: open a guest link and post in its room
+|*S3.3* Link owner: post in the shared room
+|*S3.4* Guest: see the shared room and its past messages
+|*S3.5* Link owner: change link settings and manage invitations
+|*S3.6* Link owner or Workspace admin: read and decide a held request
 |===
 
 *S4. Sharer: show work to anyone with a link.* Why: results reach people with no account.
@@ -590,7 +587,7 @@ A web project and a live preview are each one file record that holds its content
 |===
 |Sub use case
 |*G8.1* Service (Erawan's control plane): open a job's room with its brief, or add a line to it
-|*G8.2* System: send a coding worker's progress line to the customer's page
+|*G8.2* Person, through a Service: see the job's progress on the customer's page
 |===
 *G7. Person: offer my agent as a service to others.* Why: others in the team get work from my agent under my rules.
 
@@ -690,7 +687,7 @@ A push follows a notification's commit and is checked against the committed row 
 |===
 |Sub use case
 |*G6.1* Person: send a chat message through Slack, Telegram or Lark
-|*G6.2* System: relay a saved room reply to the platform
+|*G6.2* Person, through a Service: see the room's replies on the chat platform
 |===
 
 The ordinary event follow-up and the hosted reply follow-up each submit relay after their post commits.

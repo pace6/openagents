@@ -286,7 +286,8 @@ class RoomLifecyclePort(Protocol):
         """Use case: R1.1.
         Concept: a room opened for a topic, with its members.
         Contract: in one unit of work, stages the room as stage_create_room does and commits; returns the
-        saved creation event. It refuses a revoked bot session. Any error rolls back. Boundary
+        saved creation event. When the event names no visibility, the room is private if the event's
+        source is a person (`human:`) and it names a creator email, and public otherwise. It refuses a revoked bot session. Any error rolls back. Boundary
         (app/boundary/room_lifecycle.py) calls it.
         """
 
