@@ -159,16 +159,13 @@ class ConsentPort(Protocol):
         given. It opens no unit of work.
         """
 
-    # [DRIVING-PORT]: ConsentPort.stage_consent_decision(workspace, request, actor)
     def stage_consent_decision(self, workspace: ApprovalWorkspace, request: ApprovalRecord, actor: DecisionActor) -> None:
-        """Use case: S1.
-        Concept: the recorded owner's decision on a consent request.
-        Contract: in the caller's unit of work, under Approval's lock, stages the grant for an approved
-        request and the decision card in the room. The card commits early when the event credential accepts
-        it. It refuses an actor who is not the recorded owner (403), an approval whose ownership or room
-        membership has changed since the request (403), and a room-scoped share approved through a request of
-        another scope (409). It locks the agent for an approved request.
-        Not guaranteed: a commit when the card is refused; the enclosing operation commits.
+        """In the caller's unit of work, under Approval's lock, stages the grant for an approved request and
+        the decision card in the room. The card commits early when the event credential accepts it. It
+        refuses an actor who is not the recorded owner (403), an approval whose ownership or room membership
+        has changed since the request (403), and a room-scoped share approved through a request of another
+        scope (409). It locks the agent for an approved request. When the card is refused it does not
+        commit; the enclosing operation commits.
         """
 
 

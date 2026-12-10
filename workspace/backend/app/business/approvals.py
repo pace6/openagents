@@ -449,23 +449,20 @@ class IssueApprovalEntry:
 
 class IssueApprovalStaging(Protocol):
     def discussion_approvals(self, workspace: str, rooms: Sequence[str]) -> Sequence[ApprovalRecord]:
-        """Concept: approval records for Issues.
-        Contract: returns the issue-request approvals of the Workspace in the given rooms, whatever their
-        status, read in the caller's unit of work. The Approval module implements it for Issues. No lock.
+        """Returns the issue-request approvals of the Workspace in the given rooms, whatever their status,
+        read in the caller's unit of work. No lock.
         """
 
     def discussion_receipt(self, approval: ApprovalRecord) -> IssueApprovalEntry:
-        """Concept: approval records for Issues.
-        Contract: reads the approval's agent owner and returns its receipt with its id, action and creation
-        time. Issues calls it after its other discussion reads, so the owner is read at that later point and
+        """Reads the approval's agent owner and returns its receipt with its id, action and creation time.
+        Issues calls it after its other discussion reads, so the owner is read at that later point and
         separately from the roster Issues holds.
         """
 
     def expire_room_approvals(self, workspace: str, rooms: Sequence[str], when: datetime) -> None:
-        """Concept: approval records for Issues.
-        Contract: silently marks the pending approvals in the given rooms expired at `when`, by the system.
-        The writes join the caller's unit of work; the caller owns commit and rollback.
-        Not guaranteed: a commit, a card or a notification from the silent expiry.
+        """Silently marks the pending approvals in the given rooms expired at `when`, by the system. The
+        writes join the caller's unit of work; the caller owns commit and rollback. It gives no commit, card
+        or notification.
         """
 
 
@@ -495,40 +492,29 @@ class ApprovalMessages(Protocol):
 
 
 class ApprovalDecisionBridges(Protocol):
-    # [DRIVEN-PORT]: ApprovalDecisionBridges.artifact(workspace, approval, actor)
     def artifact(self, workspace: ApprovalWorkspace, approval: ApprovalRecord, actor: DecisionActor) -> None:
-        """Concept: decisions that belong to another feature.
-        Contract: calls Sharing's `PublicShareDecisionStaging.stage_public_share_decision` for a public
-        artifact decision, under the existing approval lock and in the same session, with autoflush
-        disabled. Approved publication writes objects before it flushes the old link's revocation.
-        Not guaranteed: an outside storage rollback or successful delivery of the resulting message.
+        """Calls Sharing's `PublicShareDecisionStaging.stage_public_share_decision` for a public artifact
+        decision, under the existing approval lock and in the same session, with autoflush disabled.
+        Approved publication writes objects before it flushes the old link's revocation. It does not ensure
+        an outside storage rollback or the delivery of the resulting message.
         """
 
-    # [DRIVEN-PORT]: ApprovalDecisionBridges.consent(workspace, approval, actor)
     def consent(self, workspace: ApprovalWorkspace, approval: ApprovalRecord, actor: DecisionActor) -> None:
-        """Concept: decisions that belong to another feature.
-        Contract: calls Sharing for a consent decision, under the existing approval lock and in the same
-        session.
-        Not guaranteed: successful delivery of the resulting message.
+        """Calls Sharing for a consent decision, under the existing approval lock and in the same session.
+        It does not ensure the delivery of the resulting message.
         """
 
-    # [DRIVEN-PORT]: ApprovalDecisionBridges.held_work(workspace, approval, actor)
     def held_work(self, workspace: ApprovalWorkspace, approval: ApprovalRecord, actor: DecisionActor) -> None:
-        """Concept: decisions that belong to another feature.
-        Contract: calls Sharing for a held-work decision, under the existing approval lock and in the same
-        session.
-        Not guaranteed: successful delivery of the resulting message.
+        """Calls Sharing for a held-work decision, under the existing approval lock and in the same session.
+        It does not ensure the delivery of the resulting message.
         """
 
 
 class ApprovalExpiryPort(Protocol):
-    # [DRIVING-PORT]: ApprovalExpiryPort.expire_approvals(cutoff, tell_agents)
     def expire_approvals(self, cutoff: datetime | None = None, *, tell_agents: bool = True) -> list[str]:
-        """Use case: E2.
-        Concept: an approval request that nobody decided in time.
-        Contract: in one unit of work, marks the pending requests due at the cutoff (now when not given) as
-        expired and, with `tell_agents`, stages a notice to each requesting agent in its room. It returns the
-        expired ids. Each notice commits early when the event credential accepts it.
+        """In one unit of work, marks the pending requests due at the cutoff (now when not given) as expired
+        and, with `tell_agents`, stages a notice to each requesting agent in its room. It returns the expired
+        ids. Each notice commits early when the event credential accepts it.
         """
 
 
