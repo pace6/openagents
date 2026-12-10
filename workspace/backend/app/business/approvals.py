@@ -448,14 +448,12 @@ class IssueApprovalEntry:
 
 
 class IssueApprovalStaging(Protocol):
-    # [DRIVEN-PORT]: IssueApprovalStaging.discussion_approvals(workspace, rooms)
     def discussion_approvals(self, workspace: str, rooms: Sequence[str]) -> Sequence[ApprovalRecord]:
         """Concept: approval records for Issues.
         Contract: returns the issue-request approvals of the Workspace in the given rooms, whatever their
         status, read in the caller's unit of work. The Approval module implements it for Issues. No lock.
         """
 
-    # [DRIVEN-PORT]: IssueApprovalStaging.discussion_receipt(approval)
     def discussion_receipt(self, approval: ApprovalRecord) -> IssueApprovalEntry:
         """Concept: approval records for Issues.
         Contract: reads the approval's agent owner and returns its receipt with its id, action and creation
@@ -463,7 +461,6 @@ class IssueApprovalStaging(Protocol):
         separately from the roster Issues holds.
         """
 
-    # [DRIVEN-PORT]: IssueApprovalStaging.expire_room_approvals(workspace, rooms, when)
     def expire_room_approvals(self, workspace: str, rooms: Sequence[str], when: datetime) -> None:
         """Concept: approval records for Issues.
         Contract: silently marks the pending approvals in the given rooms expired at `when`, by the system.
