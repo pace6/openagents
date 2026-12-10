@@ -56,19 +56,49 @@ def choose_owned_bot(names: Sequence[str], wanted: str) -> str | BotChoiceRefuse
 
 
 class BotToolIdentityFacts(Protocol):
+    # [DRIVEN-PORT]: BotToolIdentityFacts.run_membership(configuration_id)
     def run_membership(self, configuration_id: str | None) -> RunBotMembership | None:
-        """Find the bot configuration and its current member in that Workspace."""
-        ...
+        """Concept: a bot's membership and the Node it runs on, for a bot tool call.
+        Contract: finds the bot configuration and its current member in that Workspace: it returns the bot
+        (its configuration, Workspace, name and owner) with its member's status, or None when the
+        configuration or its Workspace member is not found. A removed member is returned with its status;
+        the operation refuses it. It reads in the operation's unit of work and takes no lock.
+        Not guaranteed: that the membership stays as read.
+        """
 
-    def connector_membership(self, workspace_id: str, agent_name: str) -> ConnectorBotMembership | None: ...
+    # [DRIVEN-PORT]: BotToolIdentityFacts.connector_membership(workspace_id, agent_name)
+    def connector_membership(self, workspace_id: str, agent_name: str) -> ConnectorBotMembership | None:
+        """Concept: a bot's membership and the Node it runs on, for a bot tool call.
+        Contract: returns the named member's status and the id of the Node it is bound to, or None when the
+        Workspace has no such member. A removed member is returned with its status. No lock.
+        Not guaranteed: that the membership or the Node binding stays as read.
+        """
 
-    def node_for_token(self, workspace_id: str, token: str) -> str | None: ...
+    # [DRIVEN-PORT]: BotToolIdentityFacts.node_for_token(workspace_id, token)
+    def node_for_token(self, workspace_id: str, token: str) -> str | None:
+        """Concept: a bot's membership and the Node it runs on, for a bot tool call.
+        Contract: returns the id of the Workspace's Node that holds the token, or None. No lock.
+        """
 
 
 class BotToolAccessPort(Protocol):
-    def resolve_run_bot(self, configuration_id: str | None) -> BotToolActor | None: ...
+    # [DRIVING-PORT]: BotToolAccessPort.resolve_run_bot(configuration_id)
+    def resolve_run_bot(self, configuration_id: str | None) -> BotToolActor | None:
+        """Use case: R5.
+        Concept: the bot a hosted run's tool call acts as.
+        Contract: in one unit of work, returns the bot of the hosted configuration, or None when the
+        configuration or its Workspace member is not found or the member is removed.
+        """
 
-    def connector_access(self, workspace_id: str, agent_name: str, token: str) -> ConnectorAccess: ...
+    # [DRIVING-PORT]: BotToolAccessPort.connector_access(workspace_id, agent_name, token)
+    def connector_access(self, workspace_id: str, agent_name: str, token: str) -> ConnectorAccess:
+        """Use case: R5.
+        Concept: whether a connector's tool call may act as a bot.
+        Contract: in one unit of work, answers that the bot is missing when the Workspace has no such member
+        or it is removed, that the token belongs to a different Node when the token names a Node of the
+        Workspace other than the one the bot is bound to, and otherwise that the call is allowed. A token
+        that names no Node of the Workspace is allowed.
+        """
 
 
 class BotToolAccess:

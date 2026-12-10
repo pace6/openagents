@@ -115,29 +115,61 @@ def session_key(a: str, b: str) -> str:
 
 
 class ConversationTotals(Protocol):
+    # [DRIVEN-PORT]: ConversationTotals.pairs()
     def pairs(self) -> tuple[PairTotal, ...]:
-        """Every direct pair of the Workspace with its message count and last
-        time, without control messages or system sides. May raise ConversationsWarming."""
-        ...
+        """Concept: the direct pairs of the Workspace.
+        Contract: returns every direct pair of the Workspace with its message count and last time, without
+        control messages or system sides, from a cache that never misses a committed change. It may raise
+        ConversationsWarming while the totals are still being built.
+        Not guaranteed: that two lists a moment apart come from the same rebuild.
+        """
 
+    # [DRIVEN-PORT]: ConversationTotals.details(pairs, addresses, markers)
     def details(self, pairs: tuple[PairTotal, ...], addresses: list[str],
                 markers: Mapping[str, int]) -> Mapping[str, PairDetail]:
-        """By session key: each pair's newest message and the incoming chat after its marker."""
-        ...
+        """Concept: the direct pairs of the Workspace.
+        Contract: returns, by session key, each given pair's newest message and the count of incoming chat
+        after the pair's marker, inside the unread window. A pair with no message to show is left out.
+        """
 
 
 class DirectPreferences(Protocol):
-    def for_person(self, person: str) -> Mapping[str, DmPreference]: ...
+    # [DRIVEN-PORT]: DirectPreferences.for_person(person)
+    def for_person(self, person: str) -> Mapping[str, DmPreference]:
+        """Concept: a person's pin and star for each direct pair.
+        Contract: returns the person's pin and star for each direct pair of the Workspace, by session key.
+        """
 
-    def save(self, person: str, pair: str, change: DmPreferenceChange) -> DmPreference: ...
+    # [DRIVEN-PORT]: DirectPreferences.save(person, pair, change)
+    def save(self, person: str, pair: str, change: DmPreferenceChange) -> DmPreference:
+        """Concept: a person's pin and star for each direct pair.
+        Contract: changes only the values it is given, flushes them in the unit of work and returns the
+        stored pin and star. Two first saves of one preference at once keep one record. It raises when the
+        Workspace has no thread for the pair.
+        """
 
 
 class DirectChatPort(Protocol):
+    # [DRIVING-PORT]: DirectChatPort.list_conversations(viewer, sent_markers, agent, limit)
     def list_conversations(self, viewer: DmViewer, sent_markers: Mapping[str, int], *,
-                           agent: str | None = None, limit: int = 20) -> ConversationList: ...
+                           agent: str | None = None, limit: int = 20) -> ConversationList:
+        """Use case: D2.
+        Concept: a person's direct chats.
+        Contract: in one unit of work, returns the direct pairs the viewer may see, newest first and up to
+        the limit, with only the pairs of `agent` when given. Each carries its newest message, its message
+        count, the viewer's pin and star, and its unread count after the newer of the sent marker and the
+        stored one (no count when there is no marker). It may raise ConversationsWarming.
+        """
 
+    # [DRIVING-PORT]: DirectChatPort.set_dm_preference(viewer, pair, pinned, starred)
     def set_dm_preference(self, viewer: DmViewer, pair: str | None, pinned: bool | None,
-                          starred: bool | None) -> DmPreference: ...
+                          starred: bool | None) -> DmPreference:
+        """Use case: D2.
+        Concept: a person's pin and star on a direct chat.
+        Contract: in one unit of work, changes the values it is given and returns the stored pin and star.
+        It refuses a viewer who is not signed in (SignInRequired) and a pair the viewer is not a party to
+        or that is not a direct pair (NotAParty).
+        """
 
 
 class DirectChats:

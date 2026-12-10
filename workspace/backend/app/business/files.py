@@ -323,59 +323,133 @@ def too_large_message(limit: int) -> str:
 class Files(Protocol):
     """The Workspace's file records, in the scope's Workspace, except `by_id`."""
 
-    def workspace_id(self) -> str: ...
+    # [DRIVEN-PORT]: Files.workspace_id()
+    def workspace_id(self) -> str:
+        """Concept: a file's place, name and state.
+        Contract: names the Workspace of the operation's scope.
+        """
 
+    # [DRIVEN-PORT]: Files.by_id(file_id)
     def by_id(self, file_id: str) -> StoredFile | None:
-        """The record with this id in any Workspace, in any state: the caller is not known yet."""
+        """Concept: a file's place, name and state.
+        Contract: returns the record with this id in any Workspace, in any state: the caller is not known
+        yet. None when there is none. No lock.
+        """
 
-    def get(self, file_id: str) -> StoredFile | None: ...
+    # [DRIVEN-PORT]: Files.get(file_id)
+    def get(self, file_id: str) -> StoredFile | None:
+        """Concept: a file's place, name and state.
+        Contract: returns the record with this id in the Workspace, in any state, or None.
+        """
 
-    def active(self, file_id: str) -> StoredFile | None: ...
+    # [DRIVEN-PORT]: Files.active(file_id)
+    def active(self, file_id: str) -> StoredFile | None:
+        """Concept: a file's place, name and state.
+        Contract: returns the active record with this id in the Workspace, or None.
+        """
 
+    # [DRIVEN-PORT]: Files.at_path(path)
     def at_path(self, path: str) -> StoredFile | None:
-        """The first active record at exactly `path`, in no set order."""
+        """Concept: a file's place, name and state.
+        Contract: returns the first active record at exactly `path`, in no set order, or None.
+        """
 
+    # [DRIVEN-PORT]: Files.page(reader, query)
     def page(self, reader: Reader, query: FileQuery) -> tuple[list[StoredFile], int]:
-        """One page of the records `reader` may read, newest first, and their total."""
+        """Concept: a file's place, name and state.
+        Contract: returns one page of the records `reader` may read, in the query's state and with its room
+        and uploader filters, newest first, and their total. The reader's read rule runs in the query, so
+        the total and the page are exact.
+        """
 
+    # [DRIVEN-PORT]: Files.under(reader, folder)
     def under(self, reader: Reader, folder: str | None) -> list[StoredFile]:
-        """Every active record `reader` may read, inside `folder` at any depth or in the whole Workspace."""
+        """Concept: a file's place, name and state.
+        Contract: returns every active record `reader` may read, inside `folder` at any depth or in the
+        whole Workspace. The reader's read rule runs in the query.
+        """
 
+    # [DRIVEN-PORT]: Files.trashed()
     def trashed(self) -> list[StoredFile]:
-        """Every deleted record of the Workspace, with no read rule applied."""
+        """Concept: a file's place, name and state.
+        Contract: returns every deleted record of the Workspace, with no read rule applied. Files keeps the
+        records the reader may read through `FileAccess.visible`, in memory.
+        """
 
+    # [DRIVEN-PORT]: Files.bot_reach(bot, status, folder, by_name)
     def bot_reach(self, bot: HeldReader, status: str, folder: str | None, by_name: bool) -> list[StoredFile]:
-        """Records the bot or its owner may read: a superset the exact check narrows."""
+        """Concept: a file's place, name and state.
+        Contract: returns the records in the given state, in `folder` when given, that the bot or its owner
+        may read, ordered by name when `by_name`: a superset the exact check narrows with the bot's right
+        on each record.
+        """
 
-    def usage(self) -> StorageUsage: ...
+    # [DRIVEN-PORT]: Files.usage()
+    def usage(self) -> StorageUsage:
+        """Concept: a file's place, name and state.
+        Contract: returns the bytes of the Workspace's active records and of its deleted records.
+        """
 
+    # [DRIVEN-PORT]: Files.folder_named(path)
     def folder_named(self, path: str) -> str | None:
-        """The folder at `path` that holds an active record, found whatever its letter case:
-        that folder's own path, or None."""
+        """Concept: a file's place, name and state.
+        Contract: returns the folder at `path` that holds an active record, found whatever its letter case:
+        that folder's own path, or None.
+        """
 
 
 class FileContent(Protocol):
-    def load(self, file: StoredFile) -> bytes: ...
+    # [DRIVEN-PORT]: FileContent.load(file)
+    def load(self, file: StoredFile) -> bytes:
+        """Concept: a file's content.
+        Contract: returns the stored bytes of the file. Content that is missing answers "not found".
+        """
 
+    # [DRIVEN-PORT]: FileContent.open(file, span)
     def open(self, file: StoredFile, span: tuple[int, int] | None):
-        """A readable handle on the stored bytes, `span` inclusive, or all of them."""
+        """Concept: a file's content.
+        Contract: returns a readable handle on the stored bytes, `span` inclusive, or all of them. Content
+        that is missing answers "not found"; stored content whose size differs from the record's answers a
+        size mismatch.
+        """
 
+    # [DRIVEN-PORT]: FileContent.store(workspace_id, file_id, name, data)
     async def store(self, workspace_id: str, file_id: str, name: str, data: bytes) -> str:
-        """Save new content before a record refers to it: its storage key. ValueError when the
-        store refuses the name. The operation waits for the store without holding the event loop."""
+        """Concept: a file's content.
+        Contract: saves new content before a record refers to it: its storage key. ValueError when the
+        store refuses the name. The operation waits for the store without holding the event loop, so
+        another request may run meanwhile.
+        Not guaranteed: one change across both stores: an operation that fails after `store` leaves stored
+        content with no file record unless it drops it.
+        """
 
+    # [DRIVEN-PORT]: FileContent.store_now(workspace_id, file_id, name, data)
     def store_now(self, workspace_id: str, file_id: str, name: str, data: bytes) -> str:
-        """`store`, holding the event loop until the content is saved, so no other request runs
-        between the operation's name check and its record write. ValueError as `store`."""
+        """Concept: a file's content.
+        Contract: `store`, on the calling thread. Called on the event loop it holds the loop until the
+        content is saved, so no other request runs between the operation's name check and its record write.
+        ValueError as `store`.
+        Not guaranteed: as `store`.
+        """
 
+    # [DRIVEN-PORT]: FileContent.read_key(storage_key)
     async def read_key(self, storage_key: str) -> bytes:
-        """The content under a storage key. FileNotFoundError when there is none."""
+        """Concept: a file's content.
+        Contract: returns the content under a storage key. FileNotFoundError when there is none.
+        """
 
+    # [DRIVEN-PORT]: FileContent.drop(storage_key)
     async def drop(self, storage_key: str) -> None:
-        """Delete the content under a storage key. Raises when the store cannot."""
+        """Concept: a file's content.
+        Contract: deletes the content under a storage key. It raises when the store cannot.
+        """
 
+    # [DRIVEN-PORT]: FileContent.poster(file_id, storage_key, size, requester)
     def poster(self, file_id: str, storage_key: str, size: int | None, requester: tuple[str, str]):
-        """A video file's poster image, made in the slot of `requester`."""
+        """Concept: a file's content.
+        Contract: makes a video file's poster image in the slot of `requester`, or answers that the poster
+        worker is busy.
+        """
 
 
 @dataclass(frozen=True)
@@ -388,42 +462,102 @@ class RequestCredential:
 
 
 class FileAccess(Protocol):
+    # [DRIVEN-PORT]: FileAccess.hold(reader)
     def hold(self, reader: Reader) -> HeldReader:
-        """`reader` kept for one operation: the facts asked with the result share its group memberships."""
+        """Concept: who may read or change a file.
+        Contract: returns `reader` kept for one operation: the facts asked with the result share its group
+        memberships, first read for it. A fact asked with a reader that is not held reads the group
+        memberships again.
+        """
 
-    def readable(self, reader: Reader, file: StoredFile) -> bool: ...
+    # [DRIVEN-PORT]: FileAccess.readable(reader, file)
+    def readable(self, reader: Reader, file: StoredFile) -> bool:
+        """Concept: who may read or change a file.
+        Contract: answers the access model's read right on the file for a person, an agent or a machine
+        credential.
+        Not guaranteed: that the right stays true after the request's transaction.
+        """
 
-    def visible(self, reader: Reader, files: Sequence[StoredFile]) -> list[StoredFile]: ...
+    # [DRIVEN-PORT]: FileAccess.visible(reader, files)
+    def visible(self, reader: Reader, files: Sequence[StoredFile]) -> list[StoredFile]:
+        """Concept: who may read or change a file.
+        Contract: keeps the files of the list that the reader may read.
+        Not guaranteed: that a right stays true after the request's transaction.
+        """
 
-    def right(self, reader: Reader, file: StoredFile, right: str) -> RightFact: ...
+    # [DRIVEN-PORT]: FileAccess.right(reader, file, right)
+    def right(self, reader: Reader, file: StoredFile, right: str) -> RightFact:
+        """Concept: who may read or change a file.
+        Contract: answers the access model's named right on the file for the reader, and whether the right
+        is inherited from an agent's owner.
+        Not guaranteed: that the right stays true after the request's transaction.
+        """
 
+    # [DRIVEN-PORT]: FileAccess.manageable(reader, file)
     def manageable(self, reader: Reader, file: StoredFile) -> bool:
-        """Whether the reader may change who sees the file: its owner, an admin, a machine
-        credential or a holder of the share right."""
+        """Concept: who may read or change a file.
+        Contract: answers whether the reader may change who sees the file, by the access model's manage
+        right: its owner, an admin, a machine credential or a holder of the share right.
+        """
 
-    def metadata(self, reader: Reader, files: Sequence[StoredFile]) -> dict[str, dict]: ...
+    # [DRIVEN-PORT]: FileAccess.metadata(reader, files)
+    def metadata(self, reader: Reader, files: Sequence[StoredFile]) -> dict[str, dict]:
+        """Concept: who may read or change a file.
+        Contract: returns, by file id, each file's owner and its effective visibility for the reader.
+        """
 
-    def file_metadata(self, reader: Reader, file: StoredFile) -> dict: ...
+    # [DRIVEN-PORT]: FileAccess.file_metadata(reader, file)
+    def file_metadata(self, reader: Reader, file: StoredFile) -> dict:
+        """Concept: who may read or change a file.
+        Contract: returns the file's owner and its effective visibility for the reader.
+        """
 
+    # [DRIVEN-PORT]: FileAccess.bot_shared(agent_name)
     def bot_shared(self, agent_name: str) -> bool:
-        """Whether anyone other than the bot's owner may call it."""
+        """Concept: who may read or change a file.
+        Contract: answers whether anyone other than the bot's owner may call it.
+        """
 
+    # [DRIVEN-PORT]: FileAccess.participant(address)
     def participant(self, address: str) -> FileReader | None:
-        """The person (human:<email>) or member agent (openagents:<name>) an address names."""
+        """Concept: who may read or change a file.
+        Contract: returns the person (human:<email>), with their Workspace role, or the member agent
+        (openagents:<name>), with its owner, that an address names. None for any other address and for an
+        agent that is not a member.
+        """
 
-    def person(self, email: str) -> FileReader: ...
+    # [DRIVEN-PORT]: FileAccess.person(email)
+    def person(self, email: str) -> FileReader:
+        """Concept: who may read or change a file.
+        Contract: returns the person the email names, with their Workspace role, which may be none.
+        """
 
-    def room_audience(self, room) -> RoomAudience: ...
+    # [DRIVEN-PORT]: FileAccess.room_audience(room)
+    def room_audience(self, room) -> RoomAudience:
+        """Concept: who may read or change a file.
+        Contract: says whether everyone in the team reads the room, or else which people do: its
+        participants and its owner, each with their Workspace role.
+        """
 
+    # [DRIVEN-PORT]: FileAccess.user_id(email)
     def user_id(self, email: str) -> str:
-        """The signed-in person's user id."""
+        """Concept: who may read or change a file.
+        Contract: returns the signed-in person's user id. It raises when no user has the email.
+        """
 
+    # [DRIVEN-PORT]: FileAccess.connection(credential)
     def connection(self, credential: str) -> str | None:
-        """The unscoped connection a credential names, never the shared Workspace credential."""
+        """Concept: who may read or change a file.
+        Contract: returns the unscoped connection of the Workspace that a credential names, never the
+        shared Workspace credential; None when there is none.
+        """
 
+    # [DRIVEN-PORT]: FileAccess.credential_holds(credential, role)
     def credential_holds(self, credential: RequestCredential, role: str) -> bool:
-        """Whether the request's credentials hold at least `role` in the Workspace, by the
-        existing Access rule. A request that sent neither holds what that rule gives no credential."""
+        """Concept: who may read or change a file.
+        Contract: answers whether the request's credentials hold at least `role` in the Workspace, by the
+        existing Access rule. A request that sent neither holds what that rule gives no credential.
+        """
 
 
 # ---------------------------------------------------------------------------
@@ -469,44 +603,147 @@ class AttachedFile(OpenedFile):
 # ---------------------------------------------------------------------------
 
 class FilesPort(Protocol):
-    def list_files(self, reader: FileReader, query: FileQuery) -> FilePage: ...
+    # [DRIVING-PORT]: FilesPort.list_files(reader, query)
+    def list_files(self, reader: FileReader, query: FileQuery) -> FilePage:
+        """Use case: F1.
+        Concept: a page of the Workspace's files.
+        Contract: returns one page of the records the reader may read, newest first, with their total,
+        each record's owner and effective visibility for the reader and, on the first page, the storage
+        usage. It opens no unit of work and takes no lock.
+        """
 
-    def browse(self, reader: FileReader, query: BrowseQuery) -> Browse: ...
+    # [DRIVING-PORT]: FilesPort.browse(reader, query)
+    def browse(self, reader: FileReader, query: BrowseQuery) -> Browse:
+        """Use case: F1.
+        Concept: what is inside one folder.
+        Contract: returns the folder's subfolders and its files that the reader may read, with their
+        counts; paging applies to files only. It refuses an include, sort, order or type it does not know
+        and a path that is not valid ("invalid"). It opens no unit of work.
+        """
 
-    def list_trash(self, reader: FileReader) -> list[dict]: ...
+    # [DRIVING-PORT]: FilesPort.list_trash(reader)
+    def list_trash(self, reader: FileReader) -> list[dict]:
+        """Use case: F1.
+        Concept: the Workspace's trash.
+        Contract: returns the trash entries of the deleted records the reader may read; a machine
+        credential sees all of them. It opens no unit of work.
+        """
 
+    # [DRIVING-PORT]: FilesPort.locate(file_id, trashed, movable)
     def locate(self, file_id: str, *, trashed: bool = False, movable: bool = False) -> StoredFile:
-        """The record a file id names in any Workspace, before the caller is known, or FileRejected.
-        With `movable`, a folder's `.keep` record is refused as missing."""
+        """Use case: F1.
+        Concept: the record a file id names.
+        Contract: returns the record a file id names in any Workspace, before the caller is known, or
+        FileRejected "missing" when there is none in a readable state. With `movable`, a folder's `.keep`
+        record is refused as missing. The caller's credentials are then checked against the Workspace of
+        this record.
+        """
 
+    # [DRIVING-PORT]: FilesPort.read_file(reader, file, details)
     def read_file(self, reader: FileReader, file: StoredFile, *, details: bool = False) -> OpenedFile:
-        """The located `file` opened for `reader`, or FileRejected; with its metadata when `details`."""
+        """Use case: F1.
+        Concept: a file opened for a reader.
+        Contract: returns the located `file` opened for `reader`, or FileRejected "forbidden" when the
+        reader may not read it; with its metadata when `details`. The stored bytes are reached only through
+        the result.
+        """
 
-    def details(self, reader: Reader, file: StoredFile) -> dict: ...
+    # [DRIVING-PORT]: FilesPort.details(reader, file)
+    def details(self, reader: Reader, file: StoredFile) -> dict:
+        """Use case: F1.
+        Concept: a reader's access metadata on a file.
+        Contract: returns the reader's access metadata on a file a write returned: its owner, effective
+        visibility and whether the reader may manage it.
+        """
 
-    def poster_owner(self, reader: FileReader, credential: str | None) -> tuple[str, str]: ...
+    # [DRIVING-PORT]: FilesPort.poster_owner(reader, credential)
+    def poster_owner(self, reader: FileReader, credential: str | None) -> tuple[str, str]:
+        """Use case: F1.
+        Concept: whose slot a video poster is made in.
+        Contract: returns a signed-in person's slot, else that of the connection the credential names
+        (never the shared Workspace credential), else the Workspace's. The slot follows the verified
+        credential, not a name a token holder may choose.
+        """
 
-    def bot_reader(self, agent_name: str, owner_email: str | None) -> BotReader: ...
+    # [DRIVING-PORT]: FilesPort.bot_reader(agent_name, owner_email)
+    def bot_reader(self, agent_name: str, owner_email: str | None) -> BotReader:
+        """Use case: F1.
+        Concept: a bot reading Files.
+        Contract: returns the bot as a reader held for its whole tool call, with its owner, and whether
+        anyone other than its owner may call it.
+        """
 
-    def bot_may(self, bot: BotReader, file: StoredFile, right: str) -> bool: ...
+    def bot_may(self, bot: BotReader, file: StoredFile, right: str) -> bool:
+        """Whether the bot holds the right on the file. A shared bot cannot use the access it inherits from
+        its owner.
+        """
 
-    def bot_read(self, bot: BotReader, file_id: str | None, path: str | None) -> OpenedFile | None: ...
+    # [DRIVING-PORT]: FilesPort.bot_read(bot, file_id, path)
+    def bot_read(self, bot: BotReader, file_id: str | None, path: str | None) -> OpenedFile | None:
+        """Use case: F1.
+        Concept: a file a bot opens.
+        Contract: returns the active file a file id or a path names, opened, when the bot may read it; None
+        when there is none, when it is a folder's `.keep` record, or when the bot may not read it.
+        """
 
+    # [DRIVING-PORT]: FilesPort.bot_folder(folder)
     def bot_folder(self, folder: str) -> str:
-        """The folder a bot's listing names, in the letter case Files holds it, or as named."""
+        """Use case: F1.
+        Concept: the folder a bot's listing names.
+        Contract: returns the folder a bot's listing names, in the letter case Files holds it, or as named.
+        """
 
-    def bot_files(self, bot: BotReader, folder: str) -> list[StoredFile]: ...
+    # [DRIVING-PORT]: FilesPort.bot_files(bot, folder)
+    def bot_files(self, bot: BotReader, folder: str) -> list[StoredFile]:
+        """Use case: F1.
+        Concept: the files a bot may list.
+        Contract: returns the active records in the folder, or in the whole Workspace, that the bot may
+        read, by name.
+        """
 
-    def bot_trash(self, bot: BotReader) -> list[dict]: ...
+    # [DRIVING-PORT]: FilesPort.bot_trash(bot)
+    def bot_trash(self, bot: BotReader) -> list[dict]:
+        """Use case: F1.
+        Concept: the trash as a bot sees it.
+        Contract: returns the trash entries of the deleted records the bot may read.
+        """
 
+    # [DRIVING-PORT]: FilesPort.post_attachments(agent_name, owner_email, wanted, room, reader_address)
     def post_attachments(self, agent_name: str, owner_email: str | None, wanted, room,
-                         reader_address: str | None) -> list[StoredFile]: ...
+                         reader_address: str | None) -> list[StoredFile]:
+        """Use case: F1.
+        Concept: the files a bot's post carries.
+        Contract: returns the files a bot's post carries, each once, in the order asked for. Each is found
+        by file id or path with the bot's rights, as the bot reads a file: one it may not read is answered
+        as one that is not there ("missing"). It refuses a list that is not file ids or paths ("invalid"),
+        a file over the size limit ("invalid") and a file that a reader of the post could not open
+        ("forbidden"): `room` is None for a direct message, whose one reader is `reader_address`. The
+        bot's reader is settled only once the post asks for files. BotPosts also calls it.
+        """
 
-    def attached_items(self, items: list[dict], earlier: Callable[[int], Iterable[list[dict]]] | None) -> list[dict]: ...
+    # [DRIVING-PORT]: FilesPort.attached_items(items, earlier)
+    def attached_items(self, items: list[dict], earlier: Callable[[int], Iterable[list[dict]]] | None) -> list[dict]:
+        """Use case: F1.
+        Concept: the files a message carries.
+        Contract: returns the message's attachment entries, or those of the sender's own message with files
+        just before it in the same thread. `earlier(window_ms)` gives the attachment entries of the
+        sender's messages in that window, newest first; None when the message cannot be placed. It reads
+        no store.
+        """
 
-    def attached_files(self, sender: str, reader: str | None, items: list[dict]) -> list[AttachedFile]: ...
+    # [DRIVING-PORT]: FilesPort.attached_files(sender, reader, items)
+    def attached_files(self, sender: str, reader: str | None, items: list[dict]) -> list[AttachedFile]:
+        """Use case: F1.
+        Concept: the files a message carries.
+        Contract: returns each attached file both the sender and the reader may read, at most
+        MAX_ATTACHED_FILES, under the name it was sent as, without folders. `reader` None: the sender reads
+        them itself. It returns none when the sender or the reader names no person or member agent.
+        """
 
-    def recipient_reads(self, email: str, items: Iterable) -> bool: ...
+    def recipient_reads(self, email: str, items: Iterable) -> bool:
+        """Whether the person may open every attachment of a message sent to them: each names an active
+        record of the Workspace that the person may read.
+        """
 
 
 class FileReads:

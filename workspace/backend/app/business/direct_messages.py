@@ -66,41 +66,116 @@ DirectPostResult = AppendedMessage | DirectMessageReceipt
 
 
 class DirectMessageStore(Messages, Protocol):
-    def append(self, message: Message) -> AppendedMessage: ...
+    # [DRIVEN-PORT]: DirectMessageStore.append(message)
+    def append(self, message: Message) -> AppendedMessage:
+        """Concept: a direct message being saved.
+        Contract: stages and flushes the message in the unit of work, stamped with the later of its own
+        time and the current time, and returns it with the notices staged for it.
+        """
 
 
 class DirectMessageContext(Protocol):
-    def hosted_sender(self, message: Message) -> bool: ...
+    # [DRIVEN-PORT]: DirectMessageContext.hosted_sender(message)
+    def hosted_sender(self, message: Message) -> bool:
+        """Concept: the sender facts and the request gate of a direct message.
+        Contract: reports whether the server's hosted runtime entry is posting as the message's source; an
+        HTTP event that claims the same address does not count.
+        """
 
-    def session_revoked(self, message: Message) -> bool: ...
+    # [DRIVEN-PORT]: DirectMessageContext.session_revoked(message)
+    def session_revoked(self, message: Message) -> bool:
+        """Concept: the sender facts and the request gate of a direct message.
+        Contract: reports, for an agent source, whether the session the message names has been revoked. It
+        answers no for any other source. No lock.
+        Not guaranteed: that the session stays as read.
+        """
 
-    def guest_person(self, source: str) -> bool: ...
+    # [DRIVEN-PORT]: DirectMessageContext.guest_person(source)
+    def guest_person(self, source: str) -> bool:
+        """Concept: the sender facts and the request gate of a direct message.
+        Contract: reports whether the source is a guest person.
+        """
 
-    def display_name(self, message: Message) -> str: ...
+    # [DRIVEN-PORT]: DirectMessageContext.display_name(message)
+    def display_name(self, message: Message) -> str:
+        """Concept: the sender facts and the request gate of a direct message.
+        Contract: returns the stored display name of the human sender the message names, or an empty
+        string.
+        """
 
-    def quiet_agent_pair(self, source: str, target: str) -> bool: ...
+    # [DRIVEN-PORT]: DirectMessageContext.quiet_agent_pair(source, target)
+    def quiet_agent_pair(self, source: str, target: str) -> bool:
+        """Concept: the sender facts and the request gate of a direct message.
+        Contract: reports whether delivery between the two agents stays quiet.
+        """
 
+    # [DRIVEN-PORT]: DirectMessageContext.gate(message, stage_card, after_commit)
     async def gate(self, message: Message, stage_card: Callable[[Message], AppendedMessage],
-                   after_commit: Callable[[Callable[[], None]], None]) -> Message: ...
+                   after_commit: Callable[[Callable[[], None]], None]) -> Message:
+        """Concept: the sender facts and the request gate of a direct message.
+        Contract: applies the request gate to the message on the operation's session: a held request stages
+        its card through `stage_card`, with its approval and notification, in the same unit of work. It
+        returns the message with the gate's metadata and raises a rejection when the held card's event
+        credential is refused.
+        Not guaranteed: that the sender's right stays as read.
+        """
 
 
 class DirectDelivery(Protocol):
-    def delivery_effect(self, posted: AppendedMessage) -> Callable[[], None]: ...
+    # [DRIVEN-PORT]: DirectDelivery.delivery_effect(posted)
+    def delivery_effect(self, posted: AppendedMessage) -> Callable[[], None]:
+        """Concept: publishing a saved direct message.
+        Contract: returns the effect that publishes the saved message with its notices to live subscribers.
+        The operation registers it to run after the commit.
+        Not guaranteed: that a subscriber receives it.
+        """
 
 
 class DirectNotifications(Protocol):
-    def notification_effect(self, message: Message) -> Callable[[], None]: ...
+    # [DRIVEN-PORT]: DirectNotifications.notification_effect(message)
+    def notification_effect(self, message: Message) -> Callable[[], None]:
+        """Concept: telling a direct message's audience.
+        Contract: returns the effect that tells the message's audience through PostAudience `tell`. The
+        operation registers it to run after the commit.
+        Not guaranteed: that a person is notified; `tell` decides.
+        """
 
 
 class DirectMessagePort(Protocol):
-    async def send_message(self, message: Message, key: str | None = None) -> DirectPostResult: ...
+    # [DRIVING-PORT]: DirectMessagePort.send_message(message, key)
+    async def send_message(self, message: Message, key: str | None = None) -> DirectPostResult:
+        """Use case: D1.
+        Concept: a private message to a person or an agent.
+        Contract: in one unit of work, prepares the message (its recipients, the sender's display name, the
+        reply it cites), applies the request gate, saves it and commits; it notifies the audience and
+        publishes the message after the commit. It returns the saved message with its notices. With `key`
+        it claims the delivery key, and a retry returns the saved message; a retry with a different
+        message is refused as a delivery conflict. It refuses an agent's message on a revoked session and a
+        reply to a message that is not of this conversation (DirectMessageRejected). A hosted sender's post
+        on a revoked session is saved with the session error marked on it.
+        Not guaranteed: notification and publication after the commit.
+        """
 
-    async def answer(self, item: str, reply: Message, key: str | None = None) -> DirectPostResult: ...
+    # [DRIVING-PORT]: DirectMessagePort.answer(item, reply, key)
+    async def answer(self, item: str, reply: Message, key: str | None = None) -> DirectPostResult:
+        """Use case: D1.
+        Concept: an answer to an item in a direct conversation.
+        Contract: as `send_message`, with the reply marked as answering `item`.
+        """
 
 
 class DirectMessageStaging(Protocol):
+    # [DRIVING-PORT]: DirectMessageStaging.stage_message(message, item, approved)
     async def stage_message(self, message: Message, *, item: str | None = None,
-                            approved: ApprovedTarget | None = None) -> AppendedMessage: ...
+                            approved: ApprovedTarget | None = None) -> AppendedMessage:
+        """Use case: D1.
+        Concept: a direct message staged in a caller's transaction.
+        Contract: prepares the message as `send_message` does, applies the request gate and stages it; with
+        `item` it is marked as answering that item. With `approved` it stages the message for the approved
+        agent only, with no preparation and no gate. It opens no unit of work, registers no notification or
+        publication, and leaves commit and rollback to the caller.
+        Not guaranteed: a commit, or any notification or delivery of the staged message.
+        """
 
 
 class DirectMessages:

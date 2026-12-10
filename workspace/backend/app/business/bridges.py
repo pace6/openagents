@@ -86,42 +86,114 @@ class BridgePostRejected(ValueError):
 
 
 class BridgePort(Protocol):
-    def receive(self, message: BridgedMessage) -> None: ...
+    # [DRIVING-PORT]: BridgePort.receive(message)
+    def receive(self, message: BridgedMessage) -> None:
+        """Use case: G6.
+        Concept: a chat message a person sent through Slack, Telegram or Lark.
+        Contract: resolves the sender's name, then, in the ingest session, reads the active binding with
+        its live Workspace, reuses the room mapped to the chat or topic or stages a new one with the
+        binding's default agent as master (never the built-in assistant), stages the message as a room
+        post, commits the room and the post together and runs the effects of the post. It records the
+        binding's result on its own session after the ingest session closes. It does nothing for an empty
+        text, a sender whose name cannot be resolved and a binding that is not active. A Room refusal rolls
+        back and is recorded as the binding's error; any other failure is logged and recorded, not raised.
+        Not guaranteed: that an effect after the commit succeeds.
+        """
 
-    def relay(self, message: RelayMessage) -> None: ...
+    def relay(self, message: RelayMessage) -> None:
+        """Sends a saved room reply to the chat platform its room is bridged to, and records the result on
+        the binding. It takes only a posted chat message with text, from a person or an agent, in a bridged
+        room, that did not come in through an integration; anything else is left out. A failed send is
+        logged and recorded as the binding's error; the committed post stays in the room.
+        """
 
 
 class Bindings(Protocol):
-    def binding(self, binding_id: str) -> BridgeBinding | None: ...
+    # [DRIVEN-PORT]: Bindings.binding(binding_id)
+    def binding(self, binding_id: str) -> BridgeBinding | None:
+        """Concept: chat-platform bindings.
+        Contract: reads an active binding with its live Workspace for receiving, in the ingest session, or
+        None when the binding is not active or its Workspace is missing or deleted.
+        Not guaranteed: a binding remaining active after it is read.
+        """
 
-    def for_room(self, workspace_id: str, room: str) -> tuple[PlatformBinding, str] | None: ...
+    # [DRIVEN-PORT]: Bindings.for_room(workspace_id, room)
+    def for_room(self, workspace_id: str, room: str) -> tuple[PlatformBinding, str] | None:
+        """Concept: chat-platform bindings.
+        Contract: reads the active bridge binding for a mapped room in the Workspace, with the key of its
+        chat or topic, and releases the read session before delivering; None when the room is not mapped.
+        Not guaranteed: a binding remaining active after it is read.
+        """
 
-    def record_result(self, binding_id: str, error: str | None) -> None: ...
+    # [DRIVEN-PORT]: Bindings.record_result(binding_id, error)
+    def record_result(self, binding_id: str, error: str | None) -> None:
+        """Concept: chat-platform bindings.
+        Contract: records the event time and last error on its own session.
+        """
 
 
 class BridgeRooms(Protocol):
-    def room(self, name: str) -> bool: ...
+    # [DRIVEN-PORT]: BridgeRooms.room(name)
+    def room(self, name: str) -> bool:
+        """Concept: rooms mapped to a platform chat or topic.
+        Contract: reports whether the Workspace already has that room name, in any status.
+        """
 
-    def provision(self, name: str, title: str, master: str | None) -> None: ...
+    # [DRIVEN-PORT]: BridgeRooms.provision(name, title, master)
+    def provision(self, name: str, title: str, master: str | None) -> None:
+        """Concept: rooms mapped to a platform chat or topic.
+        Contract: stages and flushes the supplied room name, title and master, and attaches the master as a
+        member, in the receive transaction.
+        Not guaranteed: a room committed before the post.
+        """
 
 
 class BridgePosts(Protocol):
-    def stage(self, post: BridgePost) -> AppendedMessage: ...
+    # [DRIVEN-PORT]: BridgePosts.stage(post)
+    def stage(self, post: BridgePost) -> AppendedMessage:
+        """Concept: a platform message as a Room post.
+        Contract: stages the post with the loaded Workspace's shared credential and the existing Room
+        stage, in the receive transaction. It returns the recorded post and notices, or raises the Room
+        refusal as a rejected post.
+        Not guaranteed: a commit or delivery.
+        """
 
 
 class BridgeEffects(Protocol):
-    def after_post(self, message: AppendedMessage) -> None: ...
+    # [DRIVEN-PORT]: BridgeEffects.after_post(message)
+    def after_post(self, message: AppendedMessage) -> None:
+        """Concept: effects of a committed incoming post.
+        Contract: tries poll cache, feed, hosted run and workflow, separately and in order, while the
+        ingest session is open. A failure of one is not raised and does not stop the next.
+        Not guaranteed: receipt by a feed subscriber or completion by an agent.
+        """
 
 
 class BridgePlatforms(Protocol):
-    def display_name(self, binding_id: str, sender: SlackSender | LarkSender) -> str | None: ...
+    # [DRIVEN-PORT]: BridgePlatforms.display_name(binding_id, sender)
+    def display_name(self, binding_id: str, sender: SlackSender | LarkSender) -> str | None:
+        """Concept: provider name lookup and chat delivery.
+        Contract: reads the sender's name using the platform's cached lookup. Slack uses the receiving
+        credential. Lark reads and releases the binding before the lookup and returns None for a missing
+        binding.
+        """
 
+    # [DRIVEN-PORT]: BridgePlatforms.send(binding, conversation, sender, text, is_agent)
     def send(self, binding: PlatformBinding, conversation: tuple[str, str | None],
-             sender: str, text: str, *, is_agent: bool) -> None: ...
+             sender: str, text: str, *, is_agent: bool) -> None:
+        """Concept: provider name lookup and chat delivery.
+        Contract: uses the resolved binding to deliver the text to the supplied chat or topic.
+        Not guaranteed: a provider receiving a message on timeout.
+        """
 
 
 class BridgeWork(Protocol):
-    def session(self) -> AbstractContextManager[None]: ...
+    # [DRIVEN-PORT]: BridgeWork.session()
+    def session(self) -> AbstractContextManager[None]:
+        """Concept: the receive worker's session.
+        Contract: opens and closes the session used for the binding, room, stage and post-commit effects.
+        Not guaranteed: a commit merely from closing the session.
+        """
 
 
 def conversation_key(chat_id: str, thread_root: Optional[str] = None) -> str:

@@ -148,119 +148,202 @@ class BrowserKeyRefused(Exception):
 
 
 class BrowserTabStore(Protocol):
+    # [DRIVEN-PORT]: BrowserTabStore.tab(tab_id)
     def tab(self, tab_id: str) -> TabView | None:
-        """The tab as held in this unit of work, None when it does not exist."""
-        ...
+        """Concept: a browser tab, its saved contexts and usage records.
+        Contract: returns the tab as held in this unit of work, None when it does not exist. No lock.
+        Not guaranteed: that the tab stays as read.
+        """
 
+    # [DRIVEN-PORT]: BrowserTabStore.lock(tab_id)
     def lock(self, tab_id: str) -> TabView:
-        """Re-read the tab and hold it for this unit of work, without waiting for another holder.
-        Refuses a held tab (409) and a missing one (404)."""
-        ...
+        """Concept: a browser tab, its saved contexts and usage records.
+        Contract: re-reads the tab and holds its row for this unit of work, without waiting for another
+        holder, and raises the database's idle-in-transaction limit to 300 seconds for the provider calls.
+        It refuses a held tab (409, after rolling back) and a missing one (404).
+        """
 
+    # [DRIVEN-PORT]: BrowserTabStore.current(tab_id)
     def current(self, tab_id: str) -> tuple[str | None, str]:
-        """The held tab's session id and status, read again."""
-        ...
+        """Concept: a browser tab, its saved contexts and usage records.
+        Contract: returns the held tab's session id and status, read again.
+        """
 
+    # [DRIVEN-PORT]: BrowserTabStore.context_open_elsewhere(tab_id, context_id)
     def context_open_elsewhere(self, tab_id: str, context_id: str) -> bool:
-        """Whether another active tab of the Workspace uses the saved context."""
-        ...
+        """Concept: a browser tab, its saved contexts and usage records.
+        Contract: answers whether another active tab of the Workspace uses the saved context.
+        Not guaranteed: that the answer holds after the read.
+        """
 
+    # [DRIVEN-PORT]: BrowserTabStore.provider_context(context_id)
     def provider_context(self, context_id: str) -> str | None:
-        """The provider's id of the Workspace's active saved context, None when it is not active or has none."""
-        ...
+        """Concept: a browser tab, its saved contexts and usage records.
+        Contract: returns the provider's id of the Workspace's active saved context, None when it is not
+        active or has none.
+        """
 
+    # [DRIVEN-PORT]: BrowserTabStore.context_named(name)
     def context_named(self, name: str) -> bool:
-        """Whether the Workspace has an active saved context with this name."""
-        ...
+        """Concept: a browser tab, its saved contexts and usage records.
+        Contract: answers whether the Workspace has an active saved context with this name.
+        Not guaranteed: that the name stays free after the read.
+        """
 
+    # [DRIVEN-PORT]: BrowserTabStore.taken_names(base)
     def taken_names(self, base: str) -> set[str]:
-        """The names of the Workspace's active saved contexts that start with `base`."""
-        ...
+        """Concept: a browser tab, its saved contexts and usage records.
+        Contract: returns the names of the Workspace's active saved contexts that start with `base`.
+        Not guaranteed: that a name stays free after the read.
+        """
 
+    # [DRIVEN-PORT]: BrowserTabStore.add_context(tab_id, name, provider_context, domain, attach)
     def add_context(self, tab_id: str, name: str, provider_context: str | None, domain: str | None, *,
                     attach: bool) -> str:
-        """Add a saved context and link the tab to it; return its id. With `attach`, the context is added in a
-        savepoint and shared with no one; otherwise it is flushed in the unit of work, shared as the tab is,
-        and the tab is marked active now."""
-        ...
+        """Concept: a browser tab, its saved contexts and usage records.
+        Contract: adds a saved context and links the tab to it; returns its id. With `attach`, the context
+        is added in a savepoint and shared with no one; otherwise it is flushed in the unit of work, shared
+        as the tab is, and the tab is marked active now.
+        """
 
+    # [DRIVEN-PORT]: BrowserTabStore.swap(tab_id, expected_session_id, expected_status, session_id, live_url)
     def swap(self, tab_id: str, expected_session_id: str | None, expected_status: str, session_id: str | None,
              live_url: str | None) -> None:
-        """Replace the tab's session and live link only while it still has the expected session and status.
-        Refuses otherwise (409)."""
-        ...
+        """Concept: a browser tab, its saved contexts and usage records.
+        Contract: replaces the tab's session and live link with one update, only while it still has the
+        expected session and status, before any other write of the tab can be flushed. It refuses otherwise
+        (409).
+        """
 
+    # [DRIVEN-PORT]: BrowserTabStore.stamp(tab_id, key, source)
     def stamp(self, tab_id: str, key: str | None, source: str | None) -> None:
-        """Record the credential a new session was created with (its source and fingerprint) and mark the
-        session open."""
-        ...
+        """Concept: a browser tab, its saved contexts and usage records.
+        Contract: records the credential a new session was created with (its source and fingerprint, never
+        the key), marks the session open and clears its close attempts and last close error, in the unit of
+        work.
+        """
 
+    # [DRIVEN-PORT]: BrowserTabStore.show(tab_id, url, title)
     def show(self, tab_id: str, url: str | None, title: str | None) -> None:
-        """Set the tab's URL and title; a None leaves that one as it is."""
-        ...
+        """Concept: a browser tab, its saved contexts and usage records.
+        Contract: sets the tab's URL and title in the unit of work; a None leaves that one as it is.
+        """
 
+    # [DRIVEN-PORT]: BrowserTabStore.reopened(tab_id, last_error)
     def reopened(self, tab_id: str, last_error: str | None) -> None:
-        """Mark the tab active and active now, with its last error."""
-        ...
+        """Concept: a browser tab, its saved contexts and usage records.
+        Contract: marks the tab active and active now, with its last error, in the unit of work.
+        """
 
-    def start_usage(self, tab_id: str, session_id: str | None, opened_by: str) -> None: ...
+    # [DRIVEN-PORT]: BrowserTabStore.start_usage(tab_id, session_id, opened_by)
+    def start_usage(self, tab_id: str, session_id: str | None, opened_by: str) -> None:
+        """Concept: a browser tab, its saved contexts and usage records.
+        Contract: stages a new usage record of the tab with its session and who opened it.
+        """
 
+    # [DRIVEN-PORT]: BrowserTabStore.close(tab_id)
     def close(self, tab_id: str) -> None:
-        """Mark the tab closed."""
-        ...
+        """Concept: a browser tab, its saved contexts and usage records.
+        Contract: marks the tab closed, in the unit of work.
+        """
 
+    # [DRIVEN-PORT]: BrowserTabStore.end_usage(tab_id)
     def end_usage(self, tab_id: str) -> None:
-        """End the tab's open usage record, with its duration."""
-        ...
+        """Concept: a browser tab, its saved contexts and usage records.
+        Contract: ends the tab's open usage record, with its duration, when it has one.
+        """
 
+    # [DRIVEN-PORT]: BrowserTabStore.close_outcome(tab_id, outcome)
     def close_outcome(self, tab_id: str, outcome: CloseOutcome) -> None:
-        """Record the close's outcome, and the time of a release attempt."""
-        ...
+        """Concept: a browser tab, its saved contexts and usage records.
+        Contract: records the close's outcome: its status and whether the session counts as closed, which a
+        failed close does not. For a release attempt it also records the attempt count, the attempt's time
+        and the error.
+        """
 
+    # [DRIVEN-PORT]: BrowserTabStore.tombstone(tab_id, tombstone)
     def tombstone(self, tab_id: str, tombstone: Tombstone) -> None:
-        """Add the tombstone of the tab's current session, which was not released, with the session, its key's
-        source and fingerprint, and the tab's Workspace, URL and title."""
-        ...
+        """Concept: a browser tab, its saved contexts and usage records.
+        Contract: adds the tombstone of the tab's current session, which was not released, with the
+        session, its key's source and fingerprint, and the tab's Workspace, URL and title. It adds nothing
+        when the tab has no session.
+        """
 
+    # [DRIVEN-PORT]: BrowserTabStore.agent_tabs_on(url)
     def agent_tabs_on(self, url: str) -> list[str]:
-        """The ids of the Workspace's active agents' tabs on the same origin as `url`."""
-        ...
+        """Concept: a browser tab, its saved contexts and usage records.
+        Contract: returns the ids of the Workspace's active agents' tabs on the same origin as `url`.
+        Not guaranteed: that a tab stays open after the read.
+        """
 
 
 class BrowserProvider(Protocol):
+    # [DRIVEN-PORT]: BrowserProvider.open(tab_id, url, provider_context, key)
     async def open(self, tab_id: str, url: str, provider_context: str | None, key: str | None) -> OpenedSession:
-        """Open a new session for the tab. Raises UnsafeTarget for a URL the provider may not open."""
-        ...
+        """Concept: the browser provider (Browser Fabric, or local Playwright).
+        Contract: opens a new session for the tab on the URL, with a saved context's provider id when
+        given, and answers its URL, title, warnings, session id and live link. It raises UnsafeTarget, with
+        its code, for a URL the provider may not open.
+        Not guaranteed: a session that stays alive after the answer.
+        """
 
+    # [DRIVEN-PORT]: BrowserProvider.close(tab_id, session_id, key)
     async def close(self, tab_id: str, session_id: str | None, key: str | None) -> tuple[bool, str | None]:
-        """Release a session: whether it is released, and the error when it is not."""
-        ...
+        """Concept: the browser provider (Browser Fabric, or local Playwright).
+        Contract: releases a session with the given key: whether it is released, and the error when it is
+        not.
+        Not guaranteed: a release that the provider completes later.
+        """
 
-    async def create_context(self, session_id: str | None, tab_id: str) -> str: ...
+    # [DRIVEN-PORT]: BrowserProvider.create_context(session_id, tab_id)
+    async def create_context(self, session_id: str | None, tab_id: str) -> str:
+        """Concept: the browser provider (Browser Fabric, or local Playwright).
+        Contract: saves a session's login and answers the provider's context id.
+        """
 
+    # [DRIVEN-PORT]: BrowserProvider.reconnect(tab_id, session_id, key)
     async def reconnect(self, tab_id: str, session_id: str, key: str | None) -> None:
-        """Bind the tab to its saved session in this worker."""
-        ...
+        """Concept: the browser provider (Browser Fabric, or local Playwright).
+        Contract: binds the tab to its saved session in this worker.
+        """
 
+    # [DRIVEN-PORT]: BrowserProvider.connect(tab_id, session_id, key)
     async def connect(self, tab_id: str, session_id: str | None, key: str | None) -> BrowserPage | None:
-        """Bind the tab to its session and probe it: its page, or None when it is not alive."""
-        ...
+        """Concept: the browser provider (Browser Fabric, or local Playwright).
+        Contract: binds the tab to its session and probes it without waking it: its page, or None when it
+        is not alive.
+        Not guaranteed: a session that stays alive or asleep after the answer.
+        """
 
-    def is_cloud(self, key: str | None) -> bool: ...
+    # [DRIVEN-PORT]: BrowserProvider.is_cloud(key)
+    def is_cloud(self, key: str | None) -> bool:
+        """Concept: the browser provider (Browser Fabric, or local Playwright).
+        Contract: answers whether the key uses the cloud provider.
+        """
 
+    # [DRIVEN-PORT]: BrowserProvider.forget(tab_id)
     def forget(self, tab_id: str) -> None:
-        """Drop this worker's session, live link and key for the tab."""
-        ...
+        """Concept: the browser provider (Browser Fabric, or local Playwright).
+        Contract: drops this worker's session, live link and key for the tab.
+        """
 
 
 class BrowserKeys(Protocol):
+    # [DRIVEN-PORT]: BrowserKeys.workspace_key()
     async def workspace_key(self) -> tuple[str | None, str | None]:
-        """The key new sessions are created with and its source; provisioning a key commits."""
-        ...
+        """Concept: the provider keys of the Workspace and of a tab's session.
+        Contract: returns the key new sessions are created with and its source: the Workspace's stored key,
+        else the global key, else a key provisioned for the Workspace; provisioning a key commits.
+        Not guaranteed: that the key stays the same after it is read.
+        """
 
+    # [DRIVEN-PORT]: BrowserKeys.tab_key(tab_id)
     def tab_key(self, tab_id: str) -> str | None:
-        """The key the tab's session was created with. Raises BrowserKeyRefused when it is missing or rotated."""
-        ...
+        """Concept: the provider keys of the Workspace and of a tab's session.
+        Contract: returns the key the tab's session was created with, from its source and fingerprint. It
+        raises BrowserKeyRefused, with a reason and no key material, when the key is missing or rotated.
+        Not guaranteed: that the key stays the same after it is read.
+        """
 
 
 def default_context_name(host: str | None, title: str | None) -> str:
@@ -485,7 +568,53 @@ class BrowserLifecycle:
 
 
 class BrowserLifecyclePort(Protocol):
-    async def reconnect_tab(self, caller: BrowserCaller, tab_id: str, request: ReconnectRequest) -> Reconnected: ...
-    async def close_tab(self, caller: BrowserCaller, tab_id: str) -> bool | None: ...
-    async def save_context(self, caller: BrowserCaller, tab_id: str, name: str) -> SavedContext: ...
-    async def close_agent_tabs_on(self, caller: BrowserCaller, publisher: PreviewPublisher, url: str) -> list[str]: ...
+    # [DRIVING-PORT]: BrowserLifecyclePort.reconnect_tab(caller, tab_id, request)
+    async def reconnect_tab(self, caller: BrowserCaller, tab_id: str, request: ReconnectRequest) -> Reconnected:
+        """Use case: G1.
+        Concept: reopening a closed tab, or replacing an open tab's session.
+        Contract: in one unit of work, reads the Workspace's key, locks the tab, saves a legacy tab's login
+        as a context, releases the old session, opens a new session on the tab's URL with its saved
+        context, swaps the tab to it, and commits. It returns the warnings. A session that was not released
+        is kept as a tombstone, which is committed even when the new session cannot be opened. A reopen of
+        a tab another request already reopened returns with nothing done. It refuses a tab that is missing
+        or not reconnectable (404), a replacement that is not confirmed or whose login cannot be saved
+        (400), a session that changed (409), a saved context open in another tab (400) and an unsafe target
+        (400); a provider failure on opening is raised as BrowserOpenFailed.
+        Not guaranteed: that the provider released the old session.
+        """
+
+    # [DRIVING-PORT]: BrowserLifecyclePort.close_tab(caller, tab_id)
+    async def close_tab(self, caller: BrowserCaller, tab_id: str) -> bool | None:
+        """Use case: G1.
+        Concept: closing an open tab.
+        Contract: closes an active tab: None when it is not open, else whether its saved context survives.
+        In one unit of work it locks the tab, marks it closed, ends its usage record, releases its session
+        with the session's own key, records the outcome and commits. After the commit it records the
+        tab-closed event when the caller may record. A missing or rotated key releases nothing and is
+        recorded as the outcome.
+        Not guaranteed: the event, whose failure is logged; a release the provider did not confirm, which
+        the maintenance sweep retries.
+        """
+
+    # [DRIVING-PORT]: BrowserLifecyclePort.save_context(caller, tab_id, name)
+    async def save_context(self, caller: BrowserCaller, tab_id: str, name: str) -> SavedContext:
+        """Use case: G1.
+        Concept: saving an open tab's login as a named context.
+        Contract: in one unit of work, saves the session's login at a cloud provider, adds the named
+        context, links the tab to it, stages the context-created event and commits. It returns the
+        context's id. It commits, and stages the event, only when the caller may record: a refused event
+        credential saves neither the context nor its event. It refuses a tab that is missing or not open
+        (404), a tab that already has a context (400), a name in use (400), a tab no longer open (409), a
+        session that is not alive (503) and a provider that cannot save the context (500).
+        """
+
+    # [DRIVING-PORT]: BrowserLifecyclePort.close_agent_tabs_on(caller, publisher, url)
+    async def close_agent_tabs_on(self, caller: BrowserCaller, publisher: PreviewPublisher, url: str) -> list[str]:
+        """Use case: G1.
+        Concept: an agent's live preview replacing the agents' tabs on its site.
+        Contract: closes the agents' tabs on the site an agent's live preview shows: the preview replaces
+        them. It closes each active agent tab on the URL's origin as `close_tab` does, each in its own unit
+        of work, and returns the ids of the tabs it closed. It does nothing when the publisher is not an
+        agent.
+        Not guaranteed: every tab closed; a tab that fails to close is logged and left for the sweep.
+        """

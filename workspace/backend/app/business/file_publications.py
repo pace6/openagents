@@ -154,9 +154,13 @@ class UrlParts:
 
 
 class UrlSplitter(Protocol):
+    # [DRIVEN-PORT]: UrlSplitter.__call__(url)
     def __call__(self, url: str) -> UrlParts:
-        """The parts of `url`. Raises ValueError when `url` is not a valid URL (a bad port or a bad
-        bracketed host)."""
+        """Concept: a live preview's URL, read into its parts.
+        Contract: returns the parts of `url`: its scheme, its host name as the URL parser gives it (empty
+        when it names none) and whether it carries a user name or a password. It raises ValueError when
+        `url` is not a valid URL (a bad port or a bad bracketed host).
+        """
 
 
 def live_preview_url(url: str, split: UrlSplitter) -> str:
@@ -272,9 +276,14 @@ class LivePreviewView:
 # ---------------------------------------------------------------------------
 
 class PublicationRooms(Protocol):
+    # [DRIVEN-PORT]: PublicationRooms.chat_has_message(first, second)
     def chat_has_message(self, first: str, second: str) -> bool:
-        """Whether the one-to-one chat between the addresses `first` and `second` holds a posted
-        message."""
+        """Concept: the one-to-one chat a new web project or live preview names.
+        Contract: answers whether the one-to-one chat between the addresses `first` and `second` holds a
+        posted message. Files decides from it, and from Rooms and Access for a named room, whether the
+        caller may publish there.
+        Not guaranteed: that the chat keeps the message after the read.
+        """
 
 
 @dataclass(frozen=True)
@@ -291,38 +300,74 @@ class TicketGrant:
 
 
 class PreviewTickets(Protocol):
+    # [DRIVEN-PORT]: PreviewTickets.issue(reader, record, seconds)
     def issue(self, reader: HeldReader, record: StoredFile, seconds: int) -> str:
-        """Stage a ticket for `record`'s current bundle and the reader's identity, valid for
-        `seconds`, after dropping every expired ticket; returns the ticket's token."""
+        """Concept: a web project preview's tickets, and the Workspace facts that rebuild a ticket's reader.
+        Contract: stages a ticket for `record`'s current bundle and the reader's identity, valid for
+        `seconds`, after dropping every expired ticket; returns the ticket's token, which the store keeps
+        only as a hash.
+        """
 
+    # [DRIVEN-PORT]: PreviewTickets.grant(token)
     def grant(self, token: str) -> TicketGrant | None:
-        """The ticket the token names, in any Workspace; None when there is none."""
+        """Concept: a web project preview's tickets, and the Workspace facts that rebuild a ticket's reader.
+        Contract: returns the ticket the token names, in any Workspace, with whether it has expired; None
+        when there is none.
+        """
 
+    # [DRIVEN-PORT]: PreviewTickets.workspace_open(workspace_id)
     def workspace_open(self, workspace_id: str) -> bool:
-        """Whether the Workspace exists and is not deleted."""
+        """Concept: a web project preview's tickets, and the Workspace facts that rebuild a ticket's reader.
+        Contract: answers whether the Workspace exists and is not deleted.
+        """
 
+    # [DRIVEN-PORT]: PreviewTickets.role(workspace_id, email)
     def role(self, workspace_id: str, email: str | None) -> str | None:
-        """The person's role in the Workspace, None when they have none."""
+        """Concept: a web project preview's tickets, and the Workspace facts that rebuild a ticket's reader.
+        Contract: returns the person's role in the Workspace, None when they have none.
+        Not guaranteed: that the role stays as read.
+        """
 
+    # [DRIVEN-PORT]: PreviewTickets.agent_owner(workspace_id, agent_name)
     def agent_owner(self, workspace_id: str, agent_name: str | None) -> tuple[bool, str | None]:
-        """Whether the agent is a member of the Workspace, and its owner's email."""
+        """Concept: a web project preview's tickets, and the Workspace facts that rebuild a ticket's reader.
+        Contract: answers whether the agent is a member of the Workspace, and its owner's email.
+        Not guaranteed: that the membership stays as read.
+        """
 
+    # [DRIVEN-PORT]: PreviewTickets.readable(workspace_id, reader, record)
     def readable(self, workspace_id: str, reader: FileReader, record: StoredFile) -> bool:
-        """The legacy Access read right of the reader on `record`, in the Workspace `workspace_id`."""
+        """Concept: a web project preview's tickets, and the Workspace facts that rebuild a ticket's reader.
+        Contract: answers the legacy Access read right of the reader on `record`, in the Workspace
+        `workspace_id`.
+        Not guaranteed: that the read right stays as read.
+        """
 
 
 class PublicationRecords(FileRecords, Protocol):
+    # [DRIVEN-PORT]: PublicationRecords.lock(file_id)
     def lock(self, file_id: str) -> StoredFile | None:
-        """The record `file_id` names, in any Workspace and any state, locked for the operation's
-        unit of work: another operation that locks it waits until this one commits or rolls back."""
+        """Concept: the file records the publications change.
+        Contract: returns the record `file_id` names, in any Workspace and any state, locked for the
+        operation's unit of work: another operation that locks it waits until this one commits or rolls
+        back. None when there is no such record.
+        """
 
 
 class PublicationContent(FileContent, Protocol):
+    # [DRIVEN-PORT]: PublicationContent.store_now(workspace_id, file_id, name, data)
     def store_now(self, workspace_id: str, file_id: str, name: str, data: bytes) -> str:
-        """Store content under a new name, on the calling thread; returns its storage key."""
+        """Concept: the content of a publication.
+        Contract: stores content under a new name, on the calling thread; returns its storage key. A
+        publication runs on a worker thread and waits there.
+        """
 
+    # [DRIVEN-PORT]: PublicationContent.drop_now(storage_key)
     def drop_now(self, storage_key: str) -> None:
-        """Drop stored content, on the calling thread."""
+        """Concept: the content of a publication.
+        Contract: drops stored content, on the calling thread: a publication runs on a worker thread and
+        waits there for its `store_now` and its drops.
+        """
 
 
 # ---------------------------------------------------------------------------
@@ -330,22 +375,91 @@ class PublicationContent(FileContent, Protocol):
 # ---------------------------------------------------------------------------
 
 class FilePublicationsPort(Protocol):
-    def project_info(self, reader: FileReader, project_id: str) -> ProjectInfo: ...
+    # [DRIVING-PORT]: FilePublicationsPort.project_info(reader, project_id)
+    def project_info(self, reader: FileReader, project_id: str) -> ProjectInfo:
+        """Use case: G2.
+        Concept: a web project's identity and revision.
+        Contract: returns the id and revision of the web project. It refuses as "missing" a record that is
+        not an active web project of the scope's Workspace or that the reader may not read. It opens no
+        unit of work.
+        """
 
-    def open_project_preview(self, reader: FileReader, project_id: str) -> ProjectPreview: ...
+    # [DRIVING-PORT]: FilePublicationsPort.open_project_preview(reader, project_id)
+    def open_project_preview(self, reader: FileReader, project_id: str) -> ProjectPreview:
+        """Use case: G2.
+        Concept: opening a web project's preview.
+        Contract: commits a ticket for the project's current bundle, then answers the project's revision,
+        entrypoint and files, the ticket's token and its lifetime, and whether the reader may update the
+        project. It refuses, in order: a project the reader may not read ("missing"); a bundle that does
+        not read or is not valid ("missing").
+        """
 
-    def project_asset(self, ticket: str, path: str) -> bytes: ...
+    # [DRIVING-PORT]: FilePublicationsPort.project_asset(ticket, path)
+    def project_asset(self, ticket: str, path: str) -> bytes:
+        """Use case: G2.
+        Concept: one file of a web project's bundle, read with a preview ticket.
+        Contract: returns the content of the file `path` in the bundle a preview ticket names, in any
+        Workspace. It refuses as "missing" with the preview's message, in order: no ticket, or an expired
+        one; a record that is not active or no longer holds the ticket's bundle; a deleted Workspace; a
+        person without a role or an agent that is not a member; a reader without the read right; a path a
+        bundle may not hold. Then a bundle that does not read or is not valid is refused as "missing" with
+        the bundle's message, and a path the bundle does not hold with the preview's. It opens no unit of
+        work.
+        """
 
-    def open_live_preview(self, reader: FileReader, preview_id: str) -> LivePreviewView: ...
+    # [DRIVING-PORT]: FilePublicationsPort.open_live_preview(reader, preview_id)
+    def open_live_preview(self, reader: FileReader, preview_id: str) -> LivePreviewView:
+        """Use case: G2.
+        Concept: a live preview's URL and title.
+        Contract: returns the live preview's id, URL and title, and whether the reader may update it. It
+        refuses as "missing" a record that is not an active live preview of the scope's Workspace, that
+        the reader may not read, or whose content is not a live preview's. It opens no unit of work.
+        """
 
-    def live_preview(self, reader: FileReader, preview_id: str) -> LivePreview: ...
+    # [DRIVING-PORT]: FilePublicationsPort.live_preview(reader, preview_id)
+    def live_preview(self, reader: FileReader, preview_id: str) -> LivePreview:
+        """Use case: G2.
+        Concept: a live preview's URL and title.
+        Contract: returns the live preview's URL and title, with the refusals of `open_live_preview`. It
+        opens no unit of work.
+        """
 
-    def stored_live_preview(self, data: bytes) -> LivePreview: ...
+    # [DRIVING-PORT]: FilePublicationsPort.stored_live_preview(data)
+    def stored_live_preview(self, data: bytes) -> LivePreview:
+        """Use case: G2.
+        Concept: a live preview's URL and title.
+        Contract: returns the URL and title in a live preview's stored content; refused as "missing" when
+        the content is not a live preview's. It reads no store.
+        """
 
-    def publish_web_project(self, writer: FileWriter, project_id: str | None, request: ProjectRequest) -> Published: ...
+    # [DRIVING-PORT]: FilePublicationsPort.publish_web_project(writer, project_id, request)
+    def publish_web_project(self, writer: FileWriter, project_id: str | None, request: ProjectRequest) -> Published:
+        """Use case: G2.
+        Concept: publishing or updating a web project.
+        Contract: in one unit of work, locks an updated project's record, stores the bundle, adds or
+        updates the record and commits. A failed commit rolls back and drops the new content. After the
+        commit the old content is dropped; a failed drop is ignored. It returns the record with its upload
+        event, which the caller records. It refuses, in order: an update of a project the caller may not
+        read ("missing"), may not act on ("forbidden"), or whose revision is not `expected_revision`
+        ("conflict"); a new project in a room the caller may not publish into ("missing"); a new project
+        that inherits with no room, a blank title, then a bad bundle ("invalid"). An update keeps its room
+        and visibility.
+        Not guaranteed: one change across the record and the content store.
+        """
 
+    # [DRIVING-PORT]: FilePublicationsPort.publish_live_preview(writer, preview_id, request)
     def publish_live_preview(self, writer: FileWriter, preview_id: str | None,
-                             request: PreviewRequest) -> PublishedPreview: ...
+                             request: PreviewRequest) -> PublishedPreview:
+        """Use case: G2.
+        Concept: publishing or updating a live preview.
+        Contract: in one unit of work, locks an updated preview's record, stores the URL and title, adds or
+        updates the record and commits, as `publish_web_project` does. It returns the record with its
+        upload event, its title and its URL. It refuses, in order: a URL a preview may not show
+        ("invalid"); an update of a preview the caller may not read ("missing") or may not act on
+        ("forbidden"); a new preview in a room the caller may not publish into ("missing"), or that
+        inherits with no room ("invalid"). An update with no title keeps the stored preview's title, read
+        from its content under the lock; an update keeps its room and visibility.
+        """
 
 
 class FilePublications:

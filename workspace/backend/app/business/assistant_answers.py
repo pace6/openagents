@@ -45,8 +45,23 @@ AssistantAnswerResult = AppendedMessage | DirectMessageReceipt | AnswerId
 
 
 class AssistantAnswerPort(Protocol):
+    # [DRIVING-PORT]: AssistantAnswerPort.answer(agent, item, reply, key)
     async def answer(self, agent: str, item: str, reply: ConnectorReply | HostedReply,
-                     key: str | None = None) -> AssistantAnswerResult: ...
+                     key: str | None = None) -> AssistantAnswerResult:
+        """Use case: D3.
+        Concept: an assistant's answer to a note its owner handed it.
+        Contract: in one unit of work, locks the note of the private room `item` addressed to the agent and
+        stages the reply as a direct message to the note's owner that cites the note, commits, and then
+        records the answer on the note. It returns the saved message. A silent reply, or a reply that is
+        not chat (thinking, status, todos, artifact, approval), saves no message: it refreshes the note,
+        records a silent reply's keyed receipt, and returns the reply's id. A hosted reply marked
+        only-if-unanswered returns its id and saves nothing when the note is already answered. With `key`
+        it claims the delivery key, and a retry returns the saved message or the saved receipt's id; a
+        retry with a different message is refused as a delivery conflict. It refuses a reply that is not a
+        posted message from the agent's own address (403), a connector reply on a revoked session (401), a
+        note that is gone or expired (410) and an attachment the owner cannot open (403).
+        Not guaranteed: that the answer is recorded on the note when the process stops after the commit.
+        """
 
 
 class AssistantAnswers:

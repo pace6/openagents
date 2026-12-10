@@ -58,9 +58,27 @@ class AssistantNoteDraft:
 
 
 class AssistantNotePort(Protocol):
-    def assistant_candidates(self, viewer: Principal, message_id: str) -> list[Agent]: ...
+    # [DRIVING-PORT]: AssistantNotePort.assistant_candidates(viewer, message_id)
+    def assistant_candidates(self, viewer: Principal, message_id: str) -> list[Agent]:
+        """Use case: D3.
+        Concept: the person's own bots that can take a note about a room message.
+        Contract: returns the agents of the message's room that the viewer owns, that are not removed and
+        not guests, that can receive notes, and that do not already hold a delivered or live note on this
+        message. It opens no unit of work and takes no lock. It refuses a viewer who is not a signed-in
+        member (403) and a message that is not a chat message of a room the viewer may see (404).
+        """
 
-    def hand_to_assistant(self, viewer: Principal, message_id: str, agent: str, note: str) -> Message: ...
+    # [DRIVING-PORT]: AssistantNotePort.hand_to_assistant(viewer, message_id, agent, note)
+    def hand_to_assistant(self, viewer: Principal, message_id: str, agent: str, note: str) -> Message:
+        """Use case: D3.
+        Concept: a note that hands a room message to the person's own assistant.
+        Contract: in one unit of work, locks the source message, saves the note with its mark on the source
+        message, commits, and delivers the note to the agent after the commit. It returns the source
+        message with the mark. It refuses as `assistant_candidates` does, and also an agent that is not one
+        of the viewer's eligible bots in the room (403), a message already handed to that agent (409), an
+        empty note (422) and a note store that cannot reserve the note (503).
+        Not guaranteed: that the delivery after the commit reaches the agent.
+        """
 
 
 class AssistantNoteOperations:
