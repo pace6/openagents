@@ -1,7 +1,7 @@
 """REST for bots that bring their own routines (business/bot_routines.py).
 
 Team side, a signed-in member of the Workspace:
-  POST   /v1/workspaces/{id}/bot-pairing-codes        {room} or {reconnect: agent_name}
+  POST   /v1/workspaces/{id}/bot-pairing-codes        {} or {reconnect: agent_name}; {room} optional
   GET    /v1/workspaces/{id}/bot-pairing-codes/{code}  has the bot redeemed it?
   GET    /v1/bot-routines?network=                     linked bots, their routines and latest runs
   PATCH  /v1/bot-routines/{agent}/{key}?network=       {taken, room}

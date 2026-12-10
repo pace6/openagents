@@ -105,6 +105,29 @@ def test_taking_a_routine_into_another_room_adds_the_bot_there(client, db, works
     assert {r["name"] for r in me["rooms"]} == {_room(workspace), "ops-room"}
 
 
+def test_a_bot_paired_without_a_room_joins_the_team_and_its_routines_wait(client, db, workspace, sign_in):
+    owner = sign_in(workspace, "mia", role="admin")
+    code = saved(_mint(client, workspace, owner, room=None))["code"]
+    done = saved(client.post("/v1/bots/redeem", json={"code": code, "agent_name": "erawan-ops",
+                                                       "display_name": "Erawan OPS"}))
+    assert done["room"] is None
+    bot = {"Authorization": f"Bearer {done['token']}"}
+    assert db.get(WorkspaceMember, (workspace["id"], "erawan-ops")) is not None
+    assert saved(client.get("/v1/bot/me", headers=bot))["rooms"] == []
+
+    # Nothing is taken for the team: each routine waits until somebody takes it into a room.
+    declared = saved(client.put("/v1/bot/routines", headers=bot, json={"routines": [_routine("daily")]}))
+    assert [(r["key"], r["taken"], r["decided"], r["room"]) for r in declared["routines"]] == [
+        ("daily", False, False, None)]
+    roomless = client.patch("/v1/bot-routines/erawan-ops/daily", headers=owner,
+                            params={"network": workspace["id"]}, json={"taken": True})
+    assert roomless.status_code == 400
+    taken = saved(client.patch("/v1/bot-routines/erawan-ops/daily", headers=owner,
+                               params={"network": workspace["id"]}, json={"taken": True, "room": _room(workspace)}))
+    assert taken["taken"] is True and taken["room"] == _room(workspace)
+    assert [r["name"] for r in saved(client.get("/v1/bot/me", headers=bot))["rooms"]] == [_room(workspace)]
+
+
 def test_a_code_works_once_and_not_after_it_expires(client, db, workspace, sign_in):
     owner = sign_in(workspace, "mia", role="admin")
     code, _, _ = _pair(client, workspace, owner)

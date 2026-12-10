@@ -369,11 +369,14 @@ The code is in `app/business/bot_routines.py`, its store and adapters in
 `app/routers/bot_routines.py`. The tables come from migration `e110`.
 
 **Pairing.** A member makes a one-time code that lasts 30 minutes:
-`POST /v1/workspaces/{id}/bot-pairing-codes {room}`. The room is the one the
-bot joins first. The person pastes the code into the bot's own settings. The
+`POST /v1/workspaces/{id}/bot-pairing-codes {}`. It names no room
+(founder, 2026-12-10): the bot joins the team like any bot, in no room, and
+goes into a room when somebody adds it there or takes one of its routines into
+it. A caller may still name a `room` the bot joins first (the web did until
+then). The person pastes the code into the bot's own settings. The
 bot redeems it with `POST /v1/bots/redeem {code, agent_name, display_name,
 answer_key}`. That adds the bot as an agent, owned by whoever made the code,
-and as a member of the room, and returns its token, `pbt_…`, once. The
+and as a member of the code's room if it named one, and returns its token, `pbt_…`, once. The
 Workspace keeps only the token's sha256 (`bot_links.token_hash`). A name an
 agent had before it was removed is free again.
 
@@ -393,8 +396,7 @@ nothing.
 A code made with `{reconnect: agent_name}` from the bot's page re-pairs a bot
 that is already linked. It also pairs an agent that is already here under that
 name, such as Erawan OPS as a cloud agent with an `eops_` key. Only that
-agent's owner or an admin may make one. Such an agent has no first room yet,
-so the code can also name a `room`. The agent keeps its kind and settings, and its key unless the bot
+agent's owner or an admin may make one. The agent keeps its kind and settings, and its key unless the bot
 sends a new `answer_key`. A reconnect gives
 a new token and the old one stops working. Otherwise a name another agent has
 is refused with `name_taken`. Redeem errors, in `data.error`:
@@ -421,9 +423,10 @@ These routes take `Authorization: Bearer pbt_…`:
 - `DELETE /v1/bot/me` unlinks the bot.
 - `PUT /v1/bot/routines {routines: [{key, name, what, schedule: {cron,
   timezone}, next_at, enabled}]}` sends the bot's full list. A routine left
-  out is retired. One that comes back keeps the team's choice. The first list
-  after pairing is taken into the pairing room. Later routines wait for the
-  team (`taken: false`, `decided: false`).
+  out is retired. One that comes back keeps the team's choice. Every routine waits
+  for the team (`taken: false`, `decided: false`) until somebody takes it into
+  a room. Only a bot paired with a code that named a room has its first list
+  taken into that room.
 - `POST /v1/bot/runs {routine, run_id, due_at, status: ok|failed|missed,
   summary, message}` reports one run. It answers 409 `not_taken` for a routine
   the team left and 404 `unknown_routine` for one never declared. A retry with
@@ -444,11 +447,11 @@ on, with the new key when it sends one.
 **On the web**, the Erawan OPS card in Manage Agents › Cloud Agents follows
 these steps (`frontend/components/connect/bot-link-setup.tsx`):
 
-1. Pick the first room and get a code. An Erawan OPS that was added with a key
+1. Get a code; no room is asked. An Erawan OPS that was added with a key
    gets "Reconnect with a code" instead.
 2. Copy the code. The page waits while the bot redeems it.
-3. The routines the bot brings appear, each with a checkbox and a room. Done
-   saves the choices.
+3. The routines the bot brings appear, each with a checkbox and a room, none
+   ticked. A ticked one needs its room before Done saves the choices.
 
 Later, the same card shows the routines and their last run. New routines carry
 a New badge. Save and Disconnect are on the card. The old key form stays one

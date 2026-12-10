@@ -496,8 +496,8 @@ class WorkspaceApi {
     return this.request(`/v1/workspaces/${this.requireWorkspace()}/pairing-codes/${encodeURIComponent(code)}`);
   }
 
-  /** A one-time code a bot that brings its own routines pairs with: the room it joins first, or the bot to reconnect. */
-  async createBotPairingCode(input: { room?: string; reconnect?: string }): Promise<PairingCode> {
+  /** A one-time code a bot pairs with; {reconnect} re-pairs a bot already here. */
+  async createBotPairingCode(input: { reconnect?: string }): Promise<PairingCode> {
     return this.request<PairingCode>(`/v1/workspaces/${this.requireWorkspace()}/bot-pairing-codes`, {
       method: 'POST',
       body: JSON.stringify(input),

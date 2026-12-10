@@ -344,9 +344,9 @@ class BotRoutinePort(Protocol):
     # [DRIVING-PORT]: BotRoutinePort.mint_code(member, request)
     def mint_code(self, member: Member, request: MintCode) -> MintedCode:
         """Concept: a bot's pairing code.
-        Contract: makes a one-time code for 30 minutes. For a new bot it names the room the bot joins
-        first; for reconnect it names a linked bot, or an agent already in the Workspace, which only its
-        owner or an admin may ask, and may name a first room for an agent that has none.
+        Contract: makes a one-time code for 30 minutes. It may name a room the bot joins first; none is
+        needed. For reconnect it names a linked bot, or an agent already in the Workspace, which only its
+        owner or an admin may ask.
         The caller owns commit.
         """
 
@@ -360,8 +360,8 @@ class BotRoutinePort(Protocol):
     def redeem(self, request: Redeem) -> Redeemed:
         """Concept: a paired bot.
         Contract: the code is the credential. It refuses a code used, expired or unknown, and a name that
-        belongs to another agent unless the code reconnects that bot or the bot was disconnected. It adds the bot to the Workspace and
-        to the code's room, links it with a new token (an earlier token of the bot stops working) and
+        belongs to another agent unless the code reconnects that bot or the bot was disconnected. It adds the bot to the Workspace (and
+        to the code's room when it names one), links it with a new token (an earlier token of the bot stops working) and
         returns the token once. The caller owns commit.
         """
 
@@ -470,10 +470,10 @@ class BotRoutineOperations:
                     raise BotRoutineRejected(404, "no such bot")
                 if not (member.admin or member.email == owner):
                     raise BotRoutineRejected(403, "only whoever added this bot, or an admin, may reconnect it")
-            if request.room and self.workspace.room(member.workspace, request.room) is None:
-                raise BotRoutineRejected(400, "no such room")
-        elif not request.room or self.workspace.room(member.workspace, request.room) is None:
-            raise BotRoutineRejected(400, "pick the room the bot joins first")
+        # A bot joins the team like any bot: no room until somebody adds it to one or takes a routine
+        # into one. A room is still taken from a caller that names one (older clients).
+        if request.room and self.workspace.room(member.workspace, request.room) is None:
+            raise BotRoutineRejected(400, "no such room")
         room = request.room or None
         now = self.clock()
         code = self.make_code()

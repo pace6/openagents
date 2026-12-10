@@ -1,7 +1,7 @@
 'use client';
 /**
- * Connect a bot that brings its own routines (Erawan OPS first) with a one-time pairing code,
- * then choose which of its routines the team takes and the room each reports to.
+ * Connect a bot that brings its own routines (Erawan OPS first) with a one-time pairing code. It joins
+ * the team like any bot, in no room; the team takes the routines it wants, each into a room.
  * The bot runs its routines on its own side; the Workspace only posts what it reports.
  */
 import { useCallback, useEffect, useMemo, useState } from 'react';
@@ -55,14 +55,15 @@ function useRooms(): Room[] {
     .map((s) => ({ name: s.sessionId, title: s.title })), [sessions]);
 }
 
-function RoomSelect({ rooms, value, onChange, disabled, className }: {
+function RoomSelect({ rooms, value, onChange, disabled, className, placeholder }: {
   rooms: Room[]; value: string | null; onChange: (room: string) => void; disabled?: boolean; className?: string;
+  placeholder?: string;
 }) {
   // A room the list does not hold (archived since) still shows by its name.
   const known = value && !rooms.some((r) => r.name === value) ? [{ name: value, title: value }, ...rooms] : rooms;
   return (
     <Select value={value ?? undefined} onValueChange={onChange} disabled={disabled}>
-      <SelectTrigger className={className ?? 'h-9 w-full'}><SelectValue /></SelectTrigger>
+      <SelectTrigger className={className ?? 'h-9 w-full'}><SelectValue placeholder={placeholder} /></SelectTrigger>
       <SelectContent>
         <SelectGroup>
           {known.map((r) => <SelectItem key={r.name} value={r.name}>{r.title}</SelectItem>)}
@@ -88,7 +89,6 @@ export function BotLinkSetup({ label, legacyAgent, canUseKey, onUseKey }: {
   const t = useT();
   const rooms = useRooms();
   const [bots, setBots] = useState<LinkedBot[] | null>(null);
-  const [room, setRoom] = useState<string | null>(null);
   const [code, setCode] = useState<PairingCode | null>(null);
   const [expired, setExpired] = useState(false);
   const [minting, setMinting] = useState(false);
@@ -105,10 +105,6 @@ export function BotLinkSetup({ label, legacyAgent, canUseKey, onUseKey }: {
   }, []);
 
   useEffect(() => { void load(); }, [load]);
-  useEffect(() => {
-    if (!room && rooms[0]) setRoom(rooms[0].name);
-  }, [room, rooms]);
-
   // Wait for the bot to redeem the code.
   useEffect(() => {
     if (!code || expired) return;
@@ -138,9 +134,7 @@ export function BotLinkSetup({ label, legacyAgent, canUseKey, onUseKey }: {
   const mint = async () => {
     setMinting(true);
     try {
-      const minted = await workspaceApi.createBotPairingCode(
-        legacyAgent ? { reconnect: legacyAgent, room: room ?? undefined } : { room: room ?? undefined },
-      );
+      const minted = await workspaceApi.createBotPairingCode(legacyAgent ? { reconnect: legacyAgent } : {});
       setExpired(false);
       setNow(Date.now());
       setCode(minted);
@@ -201,12 +195,7 @@ export function BotLinkSetup({ label, legacyAgent, canUseKey, onUseKey }: {
   return (
     <CardContent className="flex flex-col gap-4">
       {legacyAgent && <p className="text-sm text-muted-foreground">{t('connect.botLinkReconnectHint', { name: label })}</p>}
-      <Field>
-        <FieldLabel>{t('connect.botLinkRoom')}</FieldLabel>
-        <RoomSelect rooms={rooms} value={room} onChange={setRoom} />
-        <FieldDescription>{t('connect.botLinkRoomHint', { name: label })}</FieldDescription>
-      </Field>
-      <Button onClick={mint} disabled={minting || !room} className="w-full" size="sm">
+      <Button onClick={mint} disabled={minting} className="w-full" size="sm">
         {minting && <Spinner data-icon="inline-start" />}
         {legacyAgent ? t('connect.botLinkReconnect') : t('connect.botLinkGetCode')}
       </Button>
@@ -234,7 +223,8 @@ function LinkedBotRoutines({ bot, rooms, fresh, onChanged, onDone }: {
     return c && (c.taken !== r.taken || c.room !== (r.room ?? bot.firstRoom) || (r.pending && c.taken));
   });
   const taken = bot.routines.filter((r) => choiceOf(r).taken).length;
-  const roomTitle = rooms.find((r) => r.name === bot.firstRoom)?.title ?? bot.firstRoom ?? '';
+  // A routine taken without a room has nowhere to report: Save waits for its room.
+  const roomless = bot.routines.some((r) => { const c = choiceOf(r); return c.taken && !c.room; });
 
   const save = async () => {
     setSaving(true);
@@ -273,7 +263,7 @@ function LinkedBotRoutines({ bot, rooms, fresh, onChanged, onDone }: {
     <CardContent className="flex flex-col gap-4">
       <p className="text-sm text-muted-foreground">
         {fresh
-          ? t('connect.botLinkConnected', { name: bot.displayName, room: roomTitle })
+          ? t('connect.botLinkConnected', { name: bot.displayName })
           : t('connect.botLinkConnectedOn', { date: connectedOn, taken, total: bot.routines.length })}
       </p>
 
@@ -308,6 +298,7 @@ function LinkedBotRoutines({ bot, rooms, fresh, onChanged, onDone }: {
                     </div>
                   </label>
                   <RoomSelect rooms={rooms} value={c.room} disabled={!c.taken} className="h-8 w-40 shrink-0 text-xs"
+                    placeholder={t('connect.botLinkPickRoom')}
                     onChange={(room) => setChoices((all) => ({ ...all, [r.key]: { ...c, room } }))} />
                 </div>
               );
@@ -322,7 +313,7 @@ function LinkedBotRoutines({ bot, rooms, fresh, onChanged, onDone }: {
           {t('connect.botLinkDisconnect')}
         </Button>
         <Button size="sm" onClick={save}
-          disabled={saving || (!fresh && changed.length === 0 && !bot.routines.some((r) => r.pending))}>
+          disabled={saving || roomless || (!fresh && changed.length === 0 && !bot.routines.some((r) => r.pending))}>
           {saving && <Spinner data-icon="inline-start" />}
           {fresh ? t('connect.botLinkDone') : t('connect.botLinkSave')}
         </Button>
