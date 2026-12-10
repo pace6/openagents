@@ -32,6 +32,7 @@ from app.boundary.agent_lifecycle import bind_agent_lifecycle
 from app.boundary.room_lifecycle import bind_room_lifecycle
 from app.boundary.public_shares import bind_public_shares
 from app.boundary.routines import bind_routines, bind_timers
+from app.boundary.bot_routines import bind_bot_routines
 from app.boundary.watches import bind_watches
 from app.boundary.conversations import (
     bind_conversation_reads, bind_deferred_routing, bind_direct_chats, bind_direct_messages,
@@ -43,6 +44,7 @@ from app.boundary.agent_stream import bind_agent_stream
 from app.boundary.post_audience import bind_post_audience, tell_about_posted
 from app.boundary.routing_choice import bind_routing_choice
 from app.business.agent_lifecycle import AgentLifecycle
+from app.business.bot_routines import BotRoutineOperations
 from app.business.agent_stream import AgentStreamGate
 from app.business.agent_consent import AgentConsent
 from app.business.agent_sharing import AgentSharing
@@ -155,6 +157,9 @@ from app.infrastructure.postgres.message_recall import PostgresRecallFacts, publ
 from app.infrastructure.postgres.rooms import PostgresRoomAccess, PostgresRooms
 from app.infrastructure.postgres.shared_facts import PostgresAccess, PostgresAgents
 from app.infrastructure.postgres.routines import PostgresRoutines, open_routine_scope
+from app.infrastructure.postgres.bot_routines import (
+    PostgresBotReportPoster, PostgresBotRoutineStore, PostgresBotWorkspace,
+)
 from app.infrastructure.postgres.due_jobs import PostgresDuePassWork
 from app.infrastructure.postgres.scheduled_messages import PostgresScheduledMessages
 from app.infrastructure.postgres.stop_history import PostgresStopHistory
@@ -550,6 +555,11 @@ def bind_read_ports():
     bind_due_jobs(DueJobs(PostgresDuePassWork(), timers, RoutineScheduling(work, routines, scheduled_messages),
                           watches, ApprovalExpiryRunner(approval_operations)))
     bind_room_messages(posts, open_room_post_scope)
+    bind_bot_routines(
+        lambda db: BotRoutineOperations(PostgresBotRoutineStore(db), PostgresBotWorkspace(db),
+                                        PostgresBotReportPoster(db, posts, open_room_post_scope, work)),
+        lambda db, workspace, email: PostgresBotWorkspace(db).role(workspace, email),
+    )
     choice_facts = PostgresRoutingChoiceFacts()
     bind_routing_choice(
         RoutingChoice(work, choice_facts, room_requests, room, posts, RoutingChoiceDelivery(cloud_agent, audience),

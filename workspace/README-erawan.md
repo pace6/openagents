@@ -357,6 +357,81 @@ Monday in Asia/Bangkok is 23:00 Sunday UTC. The phone app sends
 team's; the web and the connector's lists show the routine's timezone
 instead of "UTC".
 
+## Bots that bring their own routines
+
+Pixel Team #182 (founder, 2026-12-10). A bot outside the Workspace (Erawan OPS
+first) runs routines in its own system. The Workspace never fires them. It
+records which ones the team takes, and the room each one reports to, and posts
+each run's message there as the bot. What a routine does and when it runs
+belong to the bot. Whether the team takes it, and the room, belong to the team.
+The code is in `app/business/bot_routines.py`, its store and adapters in
+`app/infrastructure/postgres/bot_routines.py`, and the routes in
+`app/routers/bot_routines.py`. The tables come from migration `e110`.
+
+**Pairing.** A member makes a one-time code that lasts 30 minutes:
+`POST /v1/workspaces/{id}/bot-pairing-codes {room}`. The room is the one the
+bot joins first. The person pastes the code into the bot's own settings. The
+bot redeems it with `POST /v1/bots/redeem {code, agent_name, display_name}`.
+That adds the bot as an agent (`agent_type` `bot:linked`, owned by whoever made
+the code) and as a member of the room, and returns its token, `pbt_…`, once.
+The Workspace keeps only the token's sha256 (`bot_links.token_hash`).
+
+A code made with `{reconnect: agent_name}` from the bot's page re-pairs a bot
+that is already linked. It also pairs an agent that is already here under that
+name, such as Erawan OPS as a cloud agent with an `eops_` key. Only that
+agent's owner or an admin may make one. Such an agent has no first room yet,
+so the code can also name a `room`. The agent keeps its kind and settings. A reconnect gives
+a new token and the old one stops working. Otherwise a name another agent has
+is refused with `name_taken`. Redeem errors, in `data.error`:
+
+| Error | Status |
+|---|---|
+| `invalid_code` | 404 |
+| `used_code` | 409 |
+| `expired_code` | 410 |
+| `owner_gone` | 403 |
+| `invalid_name` | 400 |
+| `wrong_bot` | 409 |
+
+The person who made the code polls
+`GET …/bot-pairing-codes/{code}` to see it redeemed.
+
+**The bot's token** opens only the bot routes below. It is not a Workspace
+credential: `resolve_machine_token` and `connection_trust` do not know it.
+These routes take `Authorization: Bearer pbt_…`:
+
+- `GET /v1/bot/me` returns the bot's rooms and routines as the team chose
+  them.
+- `DELETE /v1/bot/me` unlinks the bot.
+- `PUT /v1/bot/routines {routines: [{key, name, what, schedule: {cron,
+  timezone}, next_at, enabled}]}` sends the bot's full list. A routine left
+  out is retired. One that comes back keeps the team's choice. The first list
+  after pairing is taken into the pairing room. Later routines wait for the
+  team (`taken: false`, `decided: false`).
+- `POST /v1/bot/runs {routine, run_id, due_at, status: ok|failed|missed,
+  summary, message}` reports one run. It answers 409 `not_taken` for a routine
+  the team left and 404 `unknown_routine` for one never declared. A retry with
+  the same `run_id` saves nothing new and posts nothing again. The message is
+  posted in the routine's room from `openagents:<bot>`, with `target_agents
+  ["__no_response__"]`, so it wakes no agent. People get it live and in their
+  notifications, like any bot message. The Workspace keeps the latest 20 runs
+  of each routine.
+
+A token stops working (401 `revoked`) when the link is disconnected, or when
+whoever connected the bot is no longer a member.
+
+**The team** uses these routes, as a signed-in member:
+
+- `GET /v1/bot-routines?network=` lists the linked bots, each with its
+  routines and their last run.
+- `PATCH /v1/bot-routines/{bot}/{key}?network= {taken, room}` takes or leaves
+  a routine, or moves it to another room. The bot joins that room.
+- `GET …/{bot}/{key}/runs` lists a routine's runs.
+- `DELETE /v1/bot-links/{bot}?network=` disconnects the bot.
+
+Only whoever connected the bot, or an admin or owner, may take, leave, move or
+disconnect.
+
 ## Keys in a bot's progress
 
 Pixel Team #174: a connector posts each tool call as a status line

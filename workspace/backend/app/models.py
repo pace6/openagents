@@ -1341,6 +1341,86 @@ class RoutineRecord(Base):
 
 
 # ---------------------------------------------------------------------------
+# Bots that bring their own routines (alembic e110)
+# ---------------------------------------------------------------------------
+
+class BotPairingCodeRecord(Base):
+    """A one-time code a member makes for a bot outside the Workspace to pair with it."""
+    __tablename__ = "bot_pairing_codes"
+
+    code = Column(Text, primary_key=True)                   # normalized: uppercase, no dash
+    workspace_id = Column(UUID(as_uuid=False), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False)
+    created_by = Column(Text, nullable=False)               # the member's email; owns the link
+    room = Column(Text, nullable=True)                      # the room the bot joins first
+    reconnect_agent = Column(Text, nullable=True)           # a code for this linked bot only
+    created_at = Column(DateTime(timezone=True), default=_now, server_default=text("NOW()"), nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    redeemed_at = Column(DateTime(timezone=True), nullable=True)
+    agent_name = Column(Text, nullable=True)                # set on redeem
+
+
+class BotLinkRecord(Base):
+    """A paired bot: its own token (hash only), whose link it is, and whether it was revoked."""
+    __tablename__ = "bot_links"
+
+    workspace_id = Column(UUID(as_uuid=False), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False)
+    agent_name = Column(Text, nullable=False)
+    token_hash = Column(Text, nullable=False, unique=True)
+    owner_email = Column(Text, nullable=False)
+    display_name = Column(Text, nullable=False)
+    first_room = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=_now, server_default=text("NOW()"), nullable=False)
+    revoked_at = Column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (PrimaryKeyConstraint("workspace_id", "agent_name"),)
+
+
+class BotRoutineRecord(Base):
+    """A routine a bot declared: what and when are the bot's; taken and room are the team's."""
+    __tablename__ = "bot_routines"
+
+    workspace_id = Column(UUID(as_uuid=False), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False)
+    agent_name = Column(Text, nullable=False)
+    key = Column(Text, nullable=False)
+    name = Column(Text, nullable=False)
+    what = Column(Text, nullable=False, default="", server_default="")
+    cron = Column(Text, nullable=False)
+    timezone = Column(Text, nullable=False, default="UTC", server_default="UTC")
+    next_at = Column(DateTime(timezone=True), nullable=True)
+    enabled = Column(Boolean, nullable=False, default=True, server_default=text("TRUE"))
+    taken = Column(Boolean, nullable=False, default=False, server_default=text("FALSE"))
+    decided_at = Column(DateTime(timezone=True), nullable=True)   # null: new, nobody chose yet
+    room = Column(Text, nullable=True)
+    declared_at = Column(DateTime(timezone=True), default=_now, server_default=text("NOW()"), nullable=False)
+    retired_at = Column(DateTime(timezone=True), nullable=True)   # left out of the bot's latest list
+
+    __table_args__ = (PrimaryKeyConstraint("workspace_id", "agent_name", "key"),)
+
+
+class BotRoutineRunRecord(Base):
+    """One run of a bot's routine, as the bot reported it."""
+    __tablename__ = "bot_routine_runs"
+
+    id = Column(Text, primary_key=True, default=_uuid)
+    workspace_id = Column(UUID(as_uuid=False), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False)
+    agent_name = Column(Text, nullable=False)
+    routine_key = Column(Text, nullable=False)
+    run_id = Column(Text, nullable=False)                   # the bot's own id: a retry is the same run
+    due_at = Column(DateTime(timezone=True), nullable=False)
+    started_at = Column(DateTime(timezone=True), nullable=True)
+    finished_at = Column(DateTime(timezone=True), nullable=True)
+    status = Column(Text, nullable=False)                   # ok | failed | missed
+    summary = Column(Text, nullable=False, default="", server_default="")
+    message_id = Column(Text, nullable=True)                # the room message it posted, if any
+    created_at = Column(DateTime(timezone=True), default=_now, server_default=text("NOW()"), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "agent_name", "run_id", name="uq_bot_routine_runs_run"),
+        Index("idx_bot_routine_runs_routine", "workspace_id", "agent_name", "routine_key", "due_at"),
+    )
+
+
+# ---------------------------------------------------------------------------
 # Inbox / Notifications
 # ---------------------------------------------------------------------------
 

@@ -1,0 +1,207 @@
+"""REST for bots that bring their own routines (business/bot_routines.py).
+
+Team side, a signed-in member of the Workspace:
+  POST   /v1/workspaces/{id}/bot-pairing-codes        {room} or {reconnect: agent_name}
+  GET    /v1/workspaces/{id}/bot-pairing-codes/{code}  has the bot redeemed it?
+  GET    /v1/bot-routines?network=                     linked bots, their routines and latest runs
+  PATCH  /v1/bot-routines/{agent}/{key}?network=       {taken, room}
+  GET    /v1/bot-routines/{agent}/{key}/runs?network=
+  DELETE /v1/bot-links/{agent}?network=                disconnect
+
+Bot side, the code once and then the bot's own token (Authorization: Bearer pbt_…):
+  POST   /v1/bots/redeem      {code, agent_name, display_name}
+  GET    /v1/bot/me
+  DELETE /v1/bot/me
+  PUT    /v1/bot/routines     {routines: [{key, name, what, schedule: {cron, timezone}, next_at, enabled}]}
+  POST   /v1/bot/runs         {routine, run_id, due_at, started_at, finished_at, status, summary, message}
+"""
+
+from datetime import datetime
+
+from fastapi import APIRouter, Depends, Header, Path, Query
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+from app.boundary.bot_routines import (
+    bot_payload, bot_refusal, bot_request, member_request, redeemed_payload, routine_payload, run_payload,
+    self_payload, team_bot_payload,
+)
+from app.business.bot_routines import BotRoutineRejected, DeclaredRoutine, MintCode, Redeem, ReportedRun, TeamChoice
+from app.database import get_db
+from app.response import success_response
+
+
+router = APIRouter(prefix="/v1", tags=["Bot routines"])
+
+
+class MintCodeRequest(BaseModel):
+    room: str | None = None
+    reconnect: str | None = None
+
+
+class RedeemRequest(BaseModel):
+    code: str
+    agent_name: str
+    display_name: str | None = None
+
+
+class Schedule(BaseModel):
+    cron: str
+    timezone: str | None = None
+
+
+class DeclaredRoutineBody(BaseModel):
+    key: str
+    name: str
+    what: str | None = None
+    schedule: Schedule
+    next_at: datetime | None = None
+    enabled: bool = True
+
+
+class DeclareRequest(BaseModel):
+    routines: list[DeclaredRoutineBody] = Field(default_factory=list)
+
+
+class RunRequest(BaseModel):
+    routine: str
+    run_id: str
+    due_at: datetime
+    status: str
+    summary: str | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    message: str | None = None
+
+
+class ChoiceRequest(BaseModel):
+    taken: bool | None = None
+    room: str | None = None
+
+
+# ── team side ───────────────────────────────────────────────────────────────
+
+@router.post("/workspaces/{workspace_id}/bot-pairing-codes")
+def mint_code(body: MintCodeRequest, workspace_id: str = Path(...), db: Session = Depends(get_db),
+              authorization: str | None = Header(None)):
+    try:
+        with member_request(db, workspace_id, authorization, commit=True) as (ops, member):
+            minted = ops.mint_code(member, MintCode(body.room, body.reconnect))
+    except BotRoutineRejected as exc:
+        return bot_refusal(exc)
+    return success_response({"code": minted.code, "expiresAt": minted.expires_at.isoformat(),
+                             "expiresInSeconds": 30 * 60})
+
+
+@router.get("/workspaces/{workspace_id}/bot-pairing-codes/{code}")
+def code_status(workspace_id: str = Path(...), code: str = Path(...), db: Session = Depends(get_db),
+                authorization: str | None = Header(None)):
+    try:
+        with member_request(db, workspace_id, authorization) as (ops, member):
+            status = ops.code_status(member, code)
+    except BotRoutineRejected as exc:
+        return bot_refusal(exc)
+    return success_response({"redeemed": status.redeemed, "expired": status.expired,
+                             "agentName": status.agent_name, "displayName": status.display_name})
+
+
+@router.get("/bot-routines")
+def team_bots(network: str = Query(...), db: Session = Depends(get_db), authorization: str | None = Header(None)):
+    try:
+        with member_request(db, network, authorization) as (ops, member):
+            bots = ops.team_bots(member)
+    except BotRoutineRejected as exc:
+        return bot_refusal(exc)
+    return success_response({"bots": [team_bot_payload(b) for b in bots]})
+
+
+@router.patch("/bot-routines/{agent_name}/{key}")
+def choose(body: ChoiceRequest, agent_name: str = Path(...), key: str = Path(...), network: str = Query(...),
+           db: Session = Depends(get_db), authorization: str | None = Header(None)):
+    try:
+        with member_request(db, network, authorization, commit=True) as (ops, member):
+            routine = ops.choose(member, agent_name, key, TeamChoice(body.taken, body.room))
+    except BotRoutineRejected as exc:
+        return bot_refusal(exc)
+    return success_response(routine_payload(routine))
+
+
+@router.get("/bot-routines/{agent_name}/{key}/runs")
+def runs(agent_name: str = Path(...), key: str = Path(...), network: str = Query(...),
+         limit: int = Query(20, ge=1, le=20), db: Session = Depends(get_db), authorization: str | None = Header(None)):
+    try:
+        with member_request(db, network, authorization) as (ops, member):
+            found = ops.runs(member, agent_name, key, limit)
+    except BotRoutineRejected as exc:
+        return bot_refusal(exc)
+    return success_response({"runs": [run_payload(r) for r in found]})
+
+
+@router.delete("/bot-links/{agent_name}")
+def disconnect(agent_name: str = Path(...), network: str = Query(...), db: Session = Depends(get_db),
+               authorization: str | None = Header(None)):
+    try:
+        with member_request(db, network, authorization, commit=True) as (ops, member):
+            ops.disconnect(member, agent_name)
+    except BotRoutineRejected as exc:
+        return bot_refusal(exc)
+    return success_response({"agentName": agent_name, "revoked": True})
+
+
+# ── bot side ────────────────────────────────────────────────────────────────
+
+@router.post("/bots/redeem")
+def redeem(body: RedeemRequest, db: Session = Depends(get_db)):
+    try:
+        with bot_request(db, None, redeeming=True) as (ops, _):
+            done = ops.redeem(Redeem(body.code, body.agent_name, body.display_name or body.agent_name))
+    except BotRoutineRejected as exc:
+        return bot_refusal(exc)
+    return success_response(redeemed_payload(db, done))
+
+
+@router.get("/bot/me")
+def me(db: Session = Depends(get_db), authorization: str | None = Header(None)):
+    try:
+        with bot_request(db, authorization) as (ops, link):
+            found = ops.me(link)
+    except BotRoutineRejected as exc:
+        return bot_refusal(exc)
+    return success_response(self_payload(found))
+
+
+@router.delete("/bot/me")
+def unlink(db: Session = Depends(get_db), authorization: str | None = Header(None)):
+    try:
+        with bot_request(db, authorization, commit=True) as (ops, link):
+            ops.unlink(link)
+    except BotRoutineRejected as exc:
+        return bot_refusal(exc)
+    return success_response({"revoked": True})
+
+
+@router.put("/bot/routines")
+def declare(body: DeclareRequest, db: Session = Depends(get_db), authorization: str | None = Header(None)):
+    try:
+        with bot_request(db, authorization, commit=True) as (ops, link):
+            declared = ops.declare(link, [
+                DeclaredRoutine(r.key, r.name, r.what or "", r.schedule.cron, r.schedule.timezone or "UTC",
+                                r.next_at, r.enabled)
+                for r in body.routines
+            ])
+            out = {"routines": [bot_payload(r) for r in declared]}
+    except BotRoutineRejected as exc:
+        return bot_refusal(exc)
+    return success_response(out)
+
+
+@router.post("/bot/runs")
+async def report(body: RunRequest, db: Session = Depends(get_db), authorization: str | None = Header(None)):
+    try:
+        with bot_request(db, authorization, commit=True) as (ops, link):
+            run = await ops.report(link, ReportedRun(body.routine, body.run_id, body.due_at, body.status,
+                                                     body.summary or "", body.started_at, body.finished_at,
+                                                     body.message))
+    except BotRoutineRejected as exc:
+        return bot_refusal(exc)
+    return success_response(run_payload(run))

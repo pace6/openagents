@@ -1,0 +1,129 @@
+"""Resolve the callers of bot routines (a signed-in member, or a paired bot by its own token) and translate
+links, routines and runs for the wire. The bot's token opens these routes only: it is no Workspace credential.
+"""
+
+from contextlib import contextmanager
+from datetime import timezone
+from typing import Callable
+
+from app.access import resolve_current_user
+from app.business.bot_routines import (
+    BotLink, BotRoutine, BotRoutinePort, BotRoutineRejected, BotRun, BotSelf, Member, Redeemed, RoomName, TeamBot,
+)
+from app.response import json_response
+from app.services.workspace_directory import resolve_workspace
+
+
+_make_operations: Callable[[object], BotRoutinePort]
+_role_of: Callable[[object, object, str], str | None]
+
+ADMIN_ROLES = ("admin", "owner")
+MEMBER_ROLES = ("member", "admin", "owner")
+
+
+def bind_bot_routines(make_operations, role_of) -> None:
+    """make_operations(db) gives the operations on the request's session; role_of(db, workspace, email) the
+    person's role in the Workspace."""
+    global _make_operations, _role_of
+    _make_operations, _role_of = make_operations, role_of
+
+
+@contextmanager
+def _session(db, commit: bool):
+    try:
+        yield
+    except BaseException:
+        db.rollback()
+        raise
+    if commit:
+        db.commit()
+
+
+@contextmanager
+def member_request(db, network, authorization, commit: bool = False):
+    workspace = resolve_workspace(db, network) if network else None
+    if workspace is None or getattr(workspace, "deleted_at", None) is not None:
+        raise BotRoutineRejected(404, "no such workspace")
+    user = resolve_current_user(db, authorization)
+    if user is None or not user.email:
+        raise BotRoutineRejected(401, "sign in first")
+    role = _role_of(db, workspace, user.email)
+    if role not in MEMBER_ROLES:
+        raise BotRoutineRejected(403, "only members of this workspace may do this")
+    with _session(db, commit):
+        yield _make_operations(db), Member(str(workspace.id), user.email.strip().lower(), role in ADMIN_ROLES)
+
+
+def _bearer(authorization: str | None) -> str | None:
+    if not authorization:
+        return None
+    scheme, _, value = authorization.partition(" ")
+    return value.strip() if scheme.lower() == "bearer" else None
+
+
+@contextmanager
+def bot_request(db, authorization, commit: bool = False, redeeming: bool = False):
+    operations = _make_operations(db)
+    with _session(db, commit or redeeming):
+        yield operations, (None if redeeming else operations.bot(_bearer(authorization)))
+
+
+def bot_refusal(exc: BotRoutineRejected):
+    return json_response(exc.status, str(exc), {"error": exc.code} if exc.code else None)
+
+
+def _iso(value):
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.isoformat()
+
+
+def _room(room: RoomName | None):
+    return {"name": room.name, "title": room.title} if room else None
+
+
+def _link(link: BotLink):
+    return {"agentName": link.agent_name, "displayName": link.display_name, "ownerEmail": link.owner_email,
+            "firstRoom": link.first_room, "connectedAt": _iso(link.created_at), "revokedAt": _iso(link.revoked_at),
+            "connected": link.revoked_at is None}
+
+
+def routine_payload(routine: BotRoutine):
+    """A routine as the team sees it."""
+    return {"agentName": routine.agent_name, "key": routine.key, "name": routine.name, "what": routine.what,
+            "schedule": {"cron": routine.cron, "timezone": routine.timezone}, "nextAt": _iso(routine.next_at),
+            "enabled": routine.enabled, "taken": routine.taken, "room": routine.room,
+            "decidedAt": _iso(routine.decided_at), "pending": routine.decided_at is None}
+
+
+def bot_payload(routine: BotRoutine):
+    """A routine as the bot that declared it sees it: what the team chose."""
+    return {"key": routine.key, "name": routine.name, "taken": routine.taken,
+            "room": routine.room if routine.taken else None, "decided": routine.decided_at is not None}
+
+
+def run_payload(run: BotRun):
+    return {"id": run.id, "routine": run.routine_key, "runId": run.run_id, "dueAt": _iso(run.due_at),
+            "startedAt": _iso(run.started_at), "finishedAt": _iso(run.finished_at), "status": run.status,
+            "summary": run.summary, "messageId": run.message_id}
+
+
+def team_bot_payload(bot: TeamBot):
+    return {**_link(bot.link), "routines": [
+        {**routine_payload(routine), "lastRun": run_payload(run) if run else None} for routine, run in bot.routines
+    ]}
+
+
+def self_payload(found: BotSelf):
+    return {"agentName": found.link.agent_name, "displayName": found.link.display_name,
+            "workspace": found.link.workspace, "rooms": [_room(r) for r in found.rooms],
+            "routines": [bot_payload(r) for r in found.routines]}
+
+
+def redeemed_payload(db, done: Redeemed):
+    workspace = resolve_workspace(db, done.link.workspace)
+    return {"token": done.token, "agentName": done.link.agent_name, "displayName": done.link.display_name,
+            "workspace": {"id": done.link.workspace, "name": getattr(workspace, "name", None)},
+            "room": _room(done.room)}

@@ -25,7 +25,7 @@ from app.read_composition import bind_read_ports
 from app.routers import jam_setup
 from app.routers import glance
 from app.routers import shared_in_chat
-from app.routers import pictures, bot_tools, bot_mcp, imported_sessions, personal_settings, hub, mcp, oauth, public_shares, web_projects, reactions, agent_services, account, agent_profile, app_version, approvals, auth, door_auth, erawan_builder, briefs, browser, cloud_agents, devices, hosted_agents, events, feedback, fetch, files, grants, grokbot, dots, groups, integrations, invites, issues, knowledge, model_access, network, nodes, notifications, onboarding, read_state, registry, routines, search, shares, sharing, tasks, thread_access, timers, todos, watches, workflows, workspaces, guest_links, live_previews
+from app.routers import bot_routines, pictures, bot_tools, bot_mcp, imported_sessions, personal_settings, hub, mcp, oauth, public_shares, web_projects, reactions, agent_services, account, agent_profile, app_version, approvals, auth, door_auth, erawan_builder, briefs, browser, cloud_agents, devices, hosted_agents, events, feedback, fetch, files, grants, grokbot, dots, groups, integrations, invites, issues, knowledge, model_access, network, nodes, notifications, onboarding, read_state, registry, routines, search, shares, sharing, tasks, thread_access, timers, todos, watches, workflows, workspaces, guest_links, live_previews
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -537,6 +537,7 @@ app.include_router(onboarding.router)
 app.include_router(read_state.router)
 app.include_router(registry.router)
 app.include_router(routines.router)
+app.include_router(bot_routines.router)
 app.include_router(search.router)
 app.include_router(shares.router)
 app.include_router(issues.router)
