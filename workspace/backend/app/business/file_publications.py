@@ -355,11 +355,9 @@ class PublicationRecords(FileRecords, Protocol):
 
 
 class PublicationContent(FileContent, Protocol):
-    # [DRIVEN-PORT]: PublicationContent.store_now(workspace_id, file_id, name, data)
     def store_now(self, workspace_id: str, file_id: str, name: str, data: bytes) -> str:
-        """Concept: the content of a publication.
-        Contract: stores content under a new name, on the calling thread; returns its storage key. A
-        publication runs on a worker thread and waits there.
+        """Store content under a new name, on the calling thread; returns its storage key. A publication
+        runs on a worker thread and waits there. `FileContent.store_now` declares it.
         """
 
     # [DRIVEN-PORT]: PublicationContent.drop_now(storage_key)

@@ -393,11 +393,8 @@ class NoFileWrites(FileRejected):
 class FileRecords(Files, Protocol):
     """The scope's Workspace file records, for a change in the operation's unit of work."""
 
-    # [DRIVEN-PORT]: FileRecords.workspace_id()
     def workspace_id(self) -> str:
-        """Concept: the file records a Files write changes.
-        Contract: names the Workspace of the operation's scope.
-        """
+        """Names the Workspace of the operation's scope, as `Files.workspace_id` does."""
 
     # [DRIVEN-PORT]: FileRecords.in_folder(path)
     def in_folder(self, path: str) -> list[StoredFile]:
