@@ -511,14 +511,11 @@ class ApprovalDecisionBridges(Protocol):
 
 
 class ApprovalExpiryPort(Protocol):
-    # [DRIVING-PORT]: ApprovalExpiryPort.expire_approvals(cutoff, tell_agents)
     def expire_approvals(self, cutoff: datetime | None = None, *, tell_agents: bool = True) -> list[str]:
-        """Use case: E2.
-        Concept: an approval request that nobody decided in time.
-        Contract: in one unit of work, marks the pending requests due at the cutoff (now when not given) as
-        expired and, with `tell_agents`, stages a notice to each requesting agent in its room. It returns the
-        expired ids. Each notice commits early when the event credential accepts it. The due pass's job
-        runner starts it.
+        """In one unit of work, marks the pending requests due at the cutoff (now when not given) as expired
+        and, with `tell_agents`, stages a notice to each requesting agent in its room. It returns the expired
+        ids. Each notice commits early when the event credential accepts it. The due pass's job runner
+        starts it.
         """
 
 
