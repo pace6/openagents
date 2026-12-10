@@ -443,15 +443,6 @@ An ordinary single HTTP upload and a direct file deletion stage their event in t
 * *The Room folder follow* is a named bridge in Room's unit of work. When a room's title changes, the room's folder in Files takes the new title in the transaction of the title change. The Room message adapter and the channel PATCH entry call the bridge. The bridge logs and swallows an exception that the follow raises. A failed write of the follow leaves the transaction unusable, so the title change then fails too: the request answers an error and neither the room's title nor its folder changes.
 * *The public-link revoke and move* are a named Files → Sharing bridge in Files' unit of work (FileLinks). `FileLinks.revoke` stages the revocation of the files' public links. `FileLinks.move` points the newest unrevoked public link of the replaced files at the new file and revokes their other public links: one file has one public link. The bridge calls Sharing's `PublicLinkStaging` in the same transaction.
 
-*Temporaries of the Files slice.* Each stays until its owner's slice moves it.
-
-* The `post++_++to++_++channel` path of the base64 and URL upload entries stages, delivers and commits the attachment message in the router, in a second transaction after the upload commits. Owner: Room messages.
-* The bot write entry reads the `Workspace` record to record a bot change's events with the shared Workspace credential. Owner: Sharing/Workspace.
-* The FileEvents adapter and `FileAccess.credential++_++holds` apply the existing Access rule (`app.access.verify++_++workspace++_++access`) to the request's credentials. Owner: Sharing/Workspace push 2.
-* Files' one-to-one chat rule for a publication's room repeats the one-to-one chat check of a browser tab's room check. Owner: Browser.
-* The PreviewTickets adapter reads a person's Workspace role and an agent's membership itself, to rebuild a ticket's reader. Owner: Access.
-* Public shares open a web project's bundle through `services/web++_++project++_++archive`, which forwards to Files' bundle rules, until public shares read bundles through Files' port. Owner: Sharing/Workspace.
-
 Attaching a file to a message or a comment is part of posting it (`post++_++message`, `send++_++message`, `comment`).
 
 *Knowledge*
@@ -658,7 +649,7 @@ A consent or held-work bridge stages its current decision in the same session, u
 [cols="1",options="header",]
 |===
 |Sub use case
-|*A3.1* Participant: file a notification
+|*A3.1* Agent: tell people something that needs their attention, such as a finished task
 |*A3.2* Participant: list notifications and the unread count
 |*A3.3* Person: see on my phone's badge how much waits for me
 |*A3.4* Participant: read a notification by id or open a push
@@ -747,7 +738,7 @@ Every main use case the backend serves today, read from its API (59 HTTP route m
 |G1 | |(1.3) | |Shared browser: tabs, navigation, input, screenshots, persisted sessions, taking and releasing control
 |G2 | |(1.3) | |Web projects and previews, live previews of an agent's dev server, a room's artifact
 |G3 | |(1.3) | |Agent to-dos, timers
-|G5 |Person, through a Service |Use my agents from another app (1.3) |ChatGPT, Claude or Cursor can delegate work to my agents |Agent hub API and its MCP endpoint, OAuth, personal API keys
+|G5 | |(1.3) | |Agent hub API and its MCP endpoint, OAuth, personal API keys
 |G6 | |(1.3) | |Chat-platform integrations: their webhooks in, and room replies relayed out with a loop guard
 |G7 | |(1.3) | |Agent services: the owner's configuration and conditions (Domain model, open question 4)
 |G8 | |(1.3) | |Erawan builder jobs: intake with the workers Erawan's control plane selected (the control plane checks their availability; Workspace does not), progress forwarded to the customer's page
