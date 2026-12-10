@@ -131,7 +131,7 @@ class DecisionActor:
 
 
 class WorkspaceAccess(Protocol):
-    # [DRIVEN-PORT]: WorkspaceAccess.allowed(workspace, caller, minimum_role)
+    # [DRIVEN-PORT]: WorkspaceAccess.allowed(workspace, caller, *, minimum_role)
     def allowed(self, workspace: WorkspaceRef, caller: WorkspaceCredentials, *,
                 minimum_role: str | None = None) -> bool:
         """Concept: access-owned Workspace facts.

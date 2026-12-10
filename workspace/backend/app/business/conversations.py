@@ -436,7 +436,7 @@ class AssistantNotes(Protocol):
         own.
         """
 
-    # [DRIVEN-PORT]: AssistantNotes.note(room, agent, lock)
+    # [DRIVEN-PORT]: AssistantNotes.note(room, agent, *, lock)
     def note(self, room: str, agent: str, *, lock: bool = False) -> "AssistantNote | None":
         """Concept: a note handing a room message to an assistant.
         Contract: finds the live attempt by private room and addressed bot, or None. With `lock` it locks,
@@ -457,7 +457,7 @@ class AssistantNotes(Protocol):
         Contract: returns the silent answer fingerprint for the receipt id, even after expiry, or None.
         """
 
-    # [DRIVEN-PORT]: AssistantNotes.touch(note, receipt)
+    # [DRIVEN-PORT]: AssistantNotes.touch(note, *, receipt)
     def touch(self, note: "AssistantNote", *, receipt: "SilentAnswerReceipt | None" = None) -> bool:
         """Concept: a note handing a room message to an assistant.
         Contract: refreshes the existing idle deadline of the attempt that `note` last found, and says
@@ -500,7 +500,7 @@ class AssistantNotes(Protocol):
 
 
 class ConversationReadPort(Protocol):
-    # [DRIVING-PORT]: ConversationReadPort.read_room(request, assistant_page, present)
+    # [DRIVING-PORT]: ConversationReadPort.read_room(request, *, assistant_page, present)
     def read_room(self, request: Poll | RoomHistory | AssistantHistory, *,
                   assistant_page: AssistantTimeline | AssistantTextPage = AssistantTextPage(0),
                   present: Callable[[Page], Result] | None = None) -> Page | Result | None:
@@ -544,9 +544,13 @@ class ConversationReadPort(Protocol):
         receipt, or None for it, with the plan, which reports an `until_id` that names no such message.
         """
 
+    # [DRIVING-PORT]: ConversationReadPort.complete_assistant_read(room, agent, note)
     def complete_assistant_read(self, room: str, agent: str, note: str) -> bool:
-        """In one unit of work, marks an assistant note delivered after a successful hosted run, for a note
-        whose ordinary read defers confirmation, and says whether the note could be confirmed.
+        """Use case: D3.
+        Concept: an assistant note that reached its agent.
+        Contract: in one unit of work, marks an assistant note delivered after a successful hosted run, for
+        a note whose ordinary read defers confirmation, and says whether the note could be confirmed. The
+        hosted runtime (app/services/hermes_agent.py) calls it.
         """
 
     # [DRIVING-PORT]: ConversationReadPort.take_inbox(agent, request)

@@ -197,7 +197,7 @@ class BrowserTabStore(Protocol):
         Not guaranteed: that a name stays free after the read.
         """
 
-    # [DRIVEN-PORT]: BrowserTabStore.add_context(tab_id, name, provider_context, domain, attach)
+    # [DRIVEN-PORT]: BrowserTabStore.add_context(tab_id, name, provider_context, domain, *, attach)
     def add_context(self, tab_id: str, name: str, provider_context: str | None, domain: str | None, *,
                     attach: bool) -> str:
         """Concept: a browser tab, its saved contexts and usage records.

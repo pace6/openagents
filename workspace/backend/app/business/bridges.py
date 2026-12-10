@@ -100,11 +100,17 @@ class BridgePort(Protocol):
         Not guaranteed: that an effect after the commit succeeds.
         """
 
+    # [DRIVING-PORT]: BridgePort.relay(message)
     def relay(self, message: RelayMessage) -> None:
-        """Sends a saved room reply to the chat platform its room is bridged to, and records the result on
-        the binding. It takes only a posted chat message with text, from a person or an agent, in a bridged
-        room, that did not come in through an integration; anything else is left out. A failed send is
-        logged and recorded as the binding's error; the committed post stays in the room.
+        """Use case: G6.
+        Concept: a saved room reply relayed to the chat platform.
+        Contract: sends a saved room reply to the chat platform its room is bridged to, and records the
+        result on the binding. It takes only a posted chat message with text, from a person or an agent, in
+        a bridged room, that did not come in through an integration; anything else is left out. A failed
+        send is logged and recorded as the binding's error; the committed post stays in the room. The
+        integrations service (app/services/integrations.py) calls it after a post commits. It opens no unit
+        of work.
+        Not guaranteed: that the platform received the message.
         """
 
 
@@ -178,7 +184,7 @@ class BridgePlatforms(Protocol):
         binding.
         """
 
-    # [DRIVEN-PORT]: BridgePlatforms.send(binding, conversation, sender, text, is_agent)
+    # [DRIVEN-PORT]: BridgePlatforms.send(binding, conversation, sender, text, *, is_agent)
     def send(self, binding: PlatformBinding, conversation: tuple[str, str | None],
              sender: str, text: str, *, is_agent: bool) -> None:
         """Concept: provider name lookup and chat delivery.

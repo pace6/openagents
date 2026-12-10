@@ -168,7 +168,7 @@ class Workspaces(Protocol):
         Contract: returns the owner to use for a legacy agent that has no owner.
         """
 
-    # [DRIVEN-PORT]: Workspaces.save_agent(agent, activity_at)
+    # [DRIVEN-PORT]: Workspaces.save_agent(agent, *, activity_at)
     def save_agent(self, agent: AgentMembership | ConnectedAgent, *, activity_at: datetime | None = None) -> None:
         """Concept: an agent in the Workspace.
         Contract: saves the member, adding a new one for a first connection, and flushes in the unit of work.
@@ -220,7 +220,7 @@ class Workspaces(Protocol):
 
 
 class AgentLifecyclePort(Protocol):
-    # [DRIVING-PORT]: AgentLifecyclePort.connect_agent(event, token, rollback_revoked)
+    # [DRIVING-PORT]: AgentLifecyclePort.connect_agent(event, token, *, rollback_revoked)
     def connect_agent(self, event: AgentLifecycleEvent, token: str | None, *, rollback_revoked: bool
                       ) -> AgentLifecycleEvent:
         """Use case: W1.
@@ -233,7 +233,7 @@ class AgentLifecyclePort(Protocol):
         clashes with another member's display name.
         """
 
-    # [DRIVING-PORT]: AgentLifecyclePort.disconnect_agent(event, rollback_revoked)
+    # [DRIVING-PORT]: AgentLifecyclePort.disconnect_agent(event, *, rollback_revoked)
     def disconnect_agent(self, event: AgentLifecycleEvent, *, rollback_revoked: bool) -> AgentLifecycleEvent:
         """Use case: W1.
         Concept: an agent's connection to the Workspace.
@@ -241,7 +241,7 @@ class AgentLifecyclePort(Protocol):
         `rollback_revoked`, an event marked with a revoked session is refused and rolled back.
         """
 
-    # [DRIVING-PORT]: AgentLifecyclePort.record_agent_presence(event, rollback_revoked)
+    # [DRIVING-PORT]: AgentLifecyclePort.record_agent_presence(event, *, rollback_revoked)
     def record_agent_presence(self, event: AgentLifecycleEvent, *, rollback_revoked: bool) -> AgentLifecycleEvent:
         """Use case: W1.
         Concept: an agent's presence in the Workspace.
@@ -250,7 +250,7 @@ class AgentLifecyclePort(Protocol):
         presence; with `rollback_revoked` that event is refused. A ping saves presence without an event.
         """
 
-    # [DRIVING-PORT]: AgentLifecyclePort.remove_agent(event, rollback_revoked)
+    # [DRIVING-PORT]: AgentLifecyclePort.remove_agent(event, *, rollback_revoked)
     def remove_agent(self, event: AgentLifecycleEvent, *, rollback_revoked: bool = False) -> AgentLifecycleEvent:
         """Use case: W4.
         Concept: an agent's membership of the Workspace.

@@ -474,7 +474,7 @@ class ApprovalMessages(Protocol):
         target addresses no agent.
         """
 
-    # [DRIVEN-PORT]: ApprovalMessages.stage(workspace, message, pinned)
+    # [DRIVEN-PORT]: ApprovalMessages.stage(workspace, message, *, pinned)
     async def stage(self, workspace: ApprovalWorkspace, message: Message, *, pinned: str | None) -> bool:
         """Concept: approval card, decision and expiry messages.
         Contract: stages the message through Room in the caller's transaction, preserving an ordinary

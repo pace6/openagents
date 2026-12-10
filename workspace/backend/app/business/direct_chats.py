@@ -150,7 +150,7 @@ class DirectPreferences(Protocol):
 
 
 class DirectChatPort(Protocol):
-    # [DRIVING-PORT]: DirectChatPort.list_conversations(viewer, sent_markers, agent, limit)
+    # [DRIVING-PORT]: DirectChatPort.list_conversations(viewer, sent_markers, *, agent, limit)
     def list_conversations(self, viewer: DmViewer, sent_markers: Mapping[str, int], *,
                            agent: str | None = None, limit: int = 20) -> ConversationList:
         """Use case: D2.

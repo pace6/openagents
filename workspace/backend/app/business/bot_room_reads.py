@@ -20,7 +20,7 @@ class ActivityItem:
 
 
 class BotRoomReadFacts(Protocol):
-    # [DRIVEN-PORT]: BotRoomReadFacts.rooms(bot, requester, bot_self)
+    # [DRIVEN-PORT]: BotRoomReadFacts.rooms(bot, requester, *, bot_self)
     def rooms(self, bot: BotToolActor, requester: str, *, bot_self: bool) -> tuple[BotRoomName, ...]:
         """Concept: the rooms a bot is in and their chat, as a bot tool reads them.
         Contract: returns the bot's active non-DM memberships. When another person or bot asks, it uses

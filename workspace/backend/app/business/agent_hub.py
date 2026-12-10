@@ -77,20 +77,63 @@ class HubThread:
 
 
 class HubFacts(Protocol):
-    def usable_agents(self, person: str) -> tuple[HubAgent, ...]: ...
+    # [DRIVEN-PORT]: HubFacts.usable_agents(person)
+    def usable_agents(self, person: str) -> tuple[HubAgent, ...]:
+        """Concept: the person's agent directory and the rooms they started.
+        Contract: returns the Workspace's agents that are not removed and not hidden from the person, each
+        with its current status, or "unknown" when it has none. No lock.
+        Not guaranteed: that an agent the person may use is online or available for a new thread.
+        """
 
-    def started_rooms(self, person: str, limit: int) -> tuple[HubThread, ...]: ...
+    # [DRIVEN-PORT]: HubFacts.started_rooms(person, limit)
+    def started_rooms(self, person: str, limit: int) -> tuple[HubThread, ...]:
+        """Concept: the person's agent directory and the rooms they started.
+        Contract: returns the rooms the person created that are not deleted, newest first and up to the
+        limit. No lock.
+        """
 
 
 class AgentHubPort(Protocol):
+    # [DRIVING-PORT]: AgentHubPort.plan_delegation(person, task, agents, title, via)
     def plan_delegation(self, person: str, task: str, agents: tuple[str, ...], title: str | None,
-                        via: str) -> Delegation: ...
+                        via: str) -> Delegation:
+        """Use case: G5.
+        Concept: a task a person delegates to their agents from another app.
+        Contract: plans the room and the message: the room's title, with the named agents as participants
+        and the first as master, and the task with a mention of each agent it does not already mention. It
+        returns the plan with the named agents and those that are not online. It writes nothing and opens
+        no unit of work; Boundary creates the room and posts the task. It refuses an empty or too long task
+        (HubError) and an agent the person may not use (HubError 404).
+        """
 
-    def plan_reply(self, person: str, thread: str, content: str, agents: tuple[str, ...], via: str) -> Reply: ...
+    # [DRIVING-PORT]: AgentHubPort.plan_reply(person, thread, content, agents, via)
+    def plan_reply(self, person: str, thread: str, content: str, agents: tuple[str, ...], via: str) -> Reply:
+        """Use case: G5.
+        Concept: a person's reply in a thread from another app.
+        Contract: plans the message for the thread, with a mention of each named agent the content does not
+        already mention. It writes nothing and opens no unit of work; Boundary posts the reply. It refuses
+        an empty or too long content (HubError), a thread the Workspace does not have (HubError 404) and an
+        agent the person may not use (HubError 404).
+        """
 
-    def check_thread(self, viewer: Principal, thread: str, limit: int) -> ThreadState: ...
+    # [DRIVING-PORT]: AgentHubPort.check_thread(viewer, thread, limit)
+    def check_thread(self, viewer: Principal, thread: str, limit: int) -> ThreadState:
+        """Use case: G5.
+        Concept: the state of a thread a person follows from another app.
+        Contract: reads the room's latest messages through `ConversationReadPort.read_room` and returns
+        the room's title, its last chat and status messages up to the limit, and its state: working while
+        an agent's progress is newer than its last reply and inside the progress window, replied when the
+        last agent reply is at least as recent as the last human message, and otherwise waiting. It refuses
+        a thread the Workspace does not have (HubError 404) and a room hidden from the viewer.
+        """
 
-    def list_threads(self, person: str, limit: int) -> tuple[HubThread, ...]: ...
+    # [DRIVING-PORT]: AgentHubPort.list_threads(person, limit)
+    def list_threads(self, person: str, limit: int) -> tuple[HubThread, ...]:
+        """Use case: G5.
+        Concept: the threads a person started.
+        Contract: returns the rooms the person created that are not deleted, newest first, up to the limit
+        held between 1 and 100. It opens no unit of work.
+        """
 
 
 def _task(text: str) -> str:

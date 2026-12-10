@@ -165,7 +165,7 @@ class DirectMessagePort(Protocol):
 
 
 class DirectMessageStaging(Protocol):
-    # [DRIVING-PORT]: DirectMessageStaging.stage_message(message, item, approved)
+    # [DRIVING-PORT]: DirectMessageStaging.stage_message(message, *, item, approved)
     async def stage_message(self, message: Message, *, item: str | None = None,
                             approved: ApprovedTarget | None = None) -> AppendedMessage:
         """Use case: D1.

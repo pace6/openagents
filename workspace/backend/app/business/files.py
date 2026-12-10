@@ -629,7 +629,7 @@ class FilesPort(Protocol):
         credential sees all of them. It opens no unit of work.
         """
 
-    # [DRIVING-PORT]: FilesPort.locate(file_id, trashed, movable)
+    # [DRIVING-PORT]: FilesPort.locate(file_id, *, trashed, movable)
     def locate(self, file_id: str, *, trashed: bool = False, movable: bool = False) -> StoredFile:
         """Use case: F1.
         Concept: the record a file id names.
@@ -639,7 +639,7 @@ class FilesPort(Protocol):
         this record.
         """
 
-    # [DRIVING-PORT]: FilesPort.read_file(reader, file, details)
+    # [DRIVING-PORT]: FilesPort.read_file(reader, file, *, details)
     def read_file(self, reader: FileReader, file: StoredFile, *, details: bool = False) -> OpenedFile:
         """Use case: F1.
         Concept: a file opened for a reader.

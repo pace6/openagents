@@ -109,7 +109,7 @@ class BotContact(Protocol):
 
 
 class BotPostRuntime(Protocol):
-    # [DRIVEN-PORT]: BotPostRuntime.post(delivery, reply)
+    # [DRIVEN-PORT]: BotPostRuntime.post(delivery, *, reply)
     async def post(self, delivery: BotPostDelivery, *, reply: bool) -> None:
         """Concept: sending a bot's post through the hosted runtime.
         Contract: sends the prepared post (its target, text, files, explicit recipients, whether room
@@ -128,7 +128,7 @@ class BotPostPort(Protocol):
         Contract: returns the active rooms the bot is a member of, oldest first, read in one unit of work.
         """
 
-    # [DRIVING-PORT]: BotPostPort.free_context(bot, room, message, needs_room)
+    # [DRIVING-PORT]: BotPostPort.free_context(bot, room, message, *, needs_room)
     def free_context(self, bot: BotToolActor, room: str, message: str, *, needs_room: bool) -> BotFreeContext | BotPostReceipt:
         """Use case: R5.
         Concept: where a bot's tool call without a wake applies, and who asked.

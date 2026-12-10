@@ -419,7 +419,7 @@ class FileRecords(Files, Protocol):
         Not guaranteed: that a path stays free after the read: two operations can take one path.
         """
 
-    # [DRIVEN-PORT]: FileRecords.add(file, flush)
+    # [DRIVEN-PORT]: FileRecords.add(file, *, flush)
     def add(self, file: NewFile, *, flush: bool) -> StoredFile:
         """Concept: the file records a Files write changes.
         Contract: stages a new record in the operation's unit of work; with `flush`, writes it at once so
