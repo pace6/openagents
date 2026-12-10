@@ -9,7 +9,7 @@ Team side, a signed-in member of the Workspace:
   DELETE /v1/bot-links/{agent}?network=                disconnect
 
 Bot side, the code once and then the bot's own token (Authorization: Bearer pbt_…):
-  POST   /v1/bots/redeem      {code, agent_name, display_name}
+  POST   /v1/bots/redeem      {code, agent_name, display_name, answer_key}
   GET    /v1/bot/me
   DELETE /v1/bot/me
   PUT    /v1/bot/routines     {routines: [{key, name, what, schedule: {cron, timezone}, next_at, enabled}]}
@@ -43,6 +43,7 @@ class RedeemRequest(BaseModel):
     code: str
     agent_name: str
     display_name: str | None = None
+    answer_key: str | None = None
 
 
 class Schedule(BaseModel):
@@ -154,7 +155,8 @@ def disconnect(agent_name: str = Path(...), network: str = Query(...), db: Sessi
 def redeem(body: RedeemRequest, db: Session = Depends(get_db)):
     try:
         with bot_request(db, None, redeeming=True) as (ops, _):
-            done = ops.redeem(Redeem(body.code, body.agent_name, body.display_name or body.agent_name))
+            done = ops.redeem(Redeem(body.code, body.agent_name, body.display_name or body.agent_name,
+                                     body.answer_key))
     except BotRoutineRejected as exc:
         return bot_refusal(exc)
     return success_response(redeemed_payload(db, done))

@@ -555,9 +555,15 @@ def bind_read_ports():
     bind_due_jobs(DueJobs(PostgresDuePassWork(), timers, RoutineScheduling(work, routines, scheduled_messages),
                           watches, ApprovalExpiryRunner(approval_operations)))
     bind_room_messages(posts, open_room_post_scope)
+    def _bot_answer_check(key):
+        # Redeem runs in the request's worker thread, with no event loop of its own.
+        from app.services.changbot_agent import probe_ops
+        return asyncio.run(probe_ops(key))
+
     bind_bot_routines(
         lambda db: BotRoutineOperations(PostgresBotRoutineStore(db), PostgresBotWorkspace(db),
-                                        PostgresBotReportPoster(db, posts, open_room_post_scope, work)),
+                                        PostgresBotReportPoster(db, posts, open_room_post_scope, work),
+                                        answer_check=_bot_answer_check),
         lambda db, workspace, email: PostgresBotWorkspace(db).role(workspace, email),
     )
     choice_facts = PostgresRoutingChoiceFacts()

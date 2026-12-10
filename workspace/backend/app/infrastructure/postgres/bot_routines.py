@@ -9,13 +9,21 @@ from app.business.direct_messages import NO_RESPONSE
 from app.business.room_messages import RoomAddress, RoomPostMessage, RoutingAssignment
 from app.infrastructure.postgres.access_resources import workspace_human_role
 from app.models import (
-    BotLinkRecord, BotPairingCodeRecord, BotRoutineRecord, BotRoutineRunRecord, Channel, ChannelMember, EventRecord,
-    Workspace, WorkspaceMember,
+    BotLinkRecord, BotPairingCodeRecord, BotRoutineRecord, BotRoutineRunRecord, Channel, ChannelMember,
+    CloudAgentConfig, EventRecord, Workspace, WorkspaceMember,
 )
 from openagents.core.onm_events import Event
 
 
 BOT_AGENT_TYPE = "bot:linked"
+# The answer keys a paired bot may bring, by prefix: the hosted provider the Workspace then calls it through
+# (services/changbot_agent.py, ERAWANOPS_PROVIDER), and the member's description, as when the key is pasted
+# into its card (routers/cloud_agents.py).
+ANSWER_PROVIDERS = {"eops_": ("erawanops", "Erawan OPS (answers a room of Erawan operators)")}
+
+
+def answer_provider(key):
+    return next((found for prefix, found in ANSWER_PROVIDERS.items() if key.startswith(prefix)), None)
 MEMBER_ROLES = ("member", "admin", "owner")
 
 
@@ -166,7 +174,8 @@ class PostgresBotWorkspace:
         return RoomName(row.name, row.title or row.name) if row else None
 
     def agent_taken(self, workspace, agent_name):
-        return self.db.get(WorkspaceMember, (workspace, agent_name)) is not None
+        member = self.db.get(WorkspaceMember, (workspace, agent_name))
+        return member is not None and member.status != "removed"
 
     def agent_owner(self, workspace, agent_name):
         member = self.db.get(WorkspaceMember, (workspace, agent_name))
@@ -178,6 +187,10 @@ class PostgresBotWorkspace:
             self.db.add(WorkspaceMember(workspace_id=workspace, agent_name=agent_name, display_name=display_name,
                                         owner_email=owner_email, role="member", agent_type=BOT_AGENT_TYPE,
                                         status="online"))
+        elif member.status == "removed":
+            # An agent somebody removed: the name is free again, and the pairing makes it anew.
+            member.display_name, member.owner_email = display_name, owner_email
+            member.agent_type, member.status, member.last_heartbeat = BOT_AGENT_TYPE, "online", None
         else:
             # A bot reconnecting (Erawan OPS was a cloud agent before) keeps its kind and settings.
             member.display_name = display_name
@@ -185,9 +198,28 @@ class PostgresBotWorkspace:
 
     def set_online(self, workspace, agent_name, online):
         member = self.db.get(WorkspaceMember, (workspace, agent_name))
-        if member is not None and member.agent_type == BOT_AGENT_TYPE:
+        if member is not None and member.status != "removed":
             member.status = "online" if online else "offline"
             self.db.flush()
+
+    def set_answering(self, workspace, agent_name, key, active):
+        config = self.db.execute(select(CloudAgentConfig).where(
+            CloudAgentConfig.workspace_id == workspace, CloudAgentConfig.agent_name == agent_name,
+        )).scalar_one_or_none()
+        if key:
+            provider, description = answer_provider(key)
+            if config is None:
+                config = CloudAgentConfig(workspace_id=workspace, agent_name=agent_name, provider=provider,
+                                          model=provider, category="chat", api_key=key)
+                self.db.add(config)
+            config.provider, config.model, config.category, config.api_key = provider, provider, "chat", key
+            config.base_url = config.system_prompt = config.max_tokens = None
+            member = self.db.get(WorkspaceMember, (workspace, agent_name))
+            member.agent_type, member.description = f"cloud:{provider}", description
+        elif config is None:
+            return
+        config.status = "active" if active else "disabled"
+        self.db.flush()
 
     def join_room(self, workspace, agent_name, room):
         row = self._room_row(workspace, room)

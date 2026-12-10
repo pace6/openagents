@@ -2,7 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 
-from app.models import BotPairingCodeRecord, ChannelMember, Channel, EventRecord, WorkspaceMember
+from app.models import BotPairingCodeRecord, ChannelMember, Channel, CloudAgentConfig, EventRecord, WorkspaceMember
 from tests.characterization_helpers import saved, sign_in  # noqa: F401  (fixture)
 
 
@@ -185,3 +185,92 @@ def test_a_disconnected_bot_pairs_again_with_a_new_code(client, db, workspace, s
     # Its routines come back as the team left them.
     again = saved(client.put("/v1/bot/routines", headers=bot, json={"routines": [_routine("daily")]}))
     assert again["routines"][0]["taken"] is False
+
+
+def _ops_door(monkeypatch, refuse=None):
+    """Erawan's door for Erawan OPS, as the Workspace probes an answer key (services/changbot_agent.py)."""
+    seen = []
+
+    async def probe(key):
+        seen.append(key)
+        return refuse
+    monkeypatch.setattr("app.services.changbot_agent.probe_ops", probe)
+    return seen
+
+
+def _answer_config(db, workspace):
+    db.expire_all()
+    return db.query(CloudAgentConfig).filter_by(workspace_id=workspace["id"], agent_name="erawan-ops").one_or_none()
+
+
+def test_a_bot_that_brings_its_answer_key_answers_in_rooms_like_one_added_with_it(client, db, workspace, sign_in,
+                                                                                  monkeypatch):
+    seen = _ops_door(monkeypatch)
+    owner = sign_in(workspace, "mia", role="admin")
+    code = saved(_mint(client, workspace, owner))["code"]
+    saved(client.post("/v1/bots/redeem", json={"code": code, "agent_name": "erawan-ops",
+                                               "display_name": "Erawan OPS", "answer_key": "eops_one"}))
+    assert seen == ["eops_one"]
+    config = _answer_config(db, workspace)
+    assert (config.provider, config.model, config.api_key, config.status) == (
+        "erawanops", "erawanops", "eops_one", "active")
+    member = db.get(WorkspaceMember, (workspace["id"], "erawan-ops"))
+    assert (member.agent_type, member.status) == ("cloud:erawanops", "online")
+
+    # Disconnected, it neither reports nor answers.
+    saved(client.delete("/v1/bot-links/erawan-ops", headers=owner, params={"network": workspace["id"]}))
+    assert _answer_config(db, workspace).status == "disabled"
+    assert db.get(WorkspaceMember, (workspace["id"], "erawan-ops")).status == "offline"
+
+    # Paired again with a new key, it answers with that one.
+    code = saved(_mint(client, workspace, owner))["code"]
+    saved(client.post("/v1/bots/redeem", json={"code": code, "agent_name": "erawan-ops", "answer_key": "eops_two"}))
+    config = _answer_config(db, workspace)
+    assert (config.api_key, config.status) == ("eops_two", "active")
+    assert db.get(WorkspaceMember, (workspace["id"], "erawan-ops")).status == "online"
+
+
+def test_a_refused_answer_key_pairs_nothing_and_leaves_the_code(client, db, workspace, sign_in, monkeypatch):
+    _ops_door(monkeypatch, refuse="Erawan OPS did not take this key")
+    owner = sign_in(workspace, "mia", role="admin")
+    code = saved(_mint(client, workspace, owner))["code"]
+    refused = client.post("/v1/bots/redeem", json={"code": code, "agent_name": "erawan-ops", "answer_key": "eops_x"})
+    assert refused.status_code == 400 and refused.json()["data"]["error"] == "answer_key_refused"
+    assert db.get(WorkspaceMember, (workspace["id"], "erawan-ops")) is None
+
+    _ops_door(monkeypatch)
+    saved(client.post("/v1/bots/redeem", json={"code": code, "agent_name": "erawan-ops", "answer_key": "eops_x"}))
+    assert _answer_config(db, workspace).status == "active"
+
+
+def test_reconnecting_an_agent_added_with_a_key_disconnects_its_answering_too(client, db, workspace, sign_in,
+                                                                               monkeypatch):
+    _ops_door(monkeypatch)
+    owner = sign_in(workspace, "mia", role="admin")
+    db.add(WorkspaceMember(workspace_id=workspace["id"], agent_name="erawan-ops", display_name="Erawan OPS",
+                           owner_email="mia@issue.test", role="member", agent_type="cloud:erawanops", status="online"))
+    db.add(CloudAgentConfig(workspace_id=workspace["id"], agent_name="erawan-ops", provider="erawanops",
+                            model="erawanops", category="chat", api_key="eops_pasted"))
+    db.commit()
+    code = saved(_mint(client, workspace, owner, reconnect="erawan-ops", room=_room(workspace)))["code"]
+    done = saved(client.post("/v1/bots/redeem", json={"code": code, "agent_name": "erawan-ops"}))
+    assert _answer_config(db, workspace).api_key == "eops_pasted"
+
+    saved(client.delete("/v1/bot/me", headers={"Authorization": f"Bearer {done['token']}"}))
+    assert _answer_config(db, workspace).status == "disabled"
+
+    code = saved(_mint(client, workspace, owner, reconnect="erawan-ops"))["code"]
+    saved(client.post("/v1/bots/redeem", json={"code": code, "agent_name": "erawan-ops"}))
+    config = _answer_config(db, workspace)
+    assert (config.api_key, config.status) == ("eops_pasted", "active")
+
+
+def test_a_removed_agent_frees_its_name_for_pairing(client, db, workspace, sign_in):
+    owner = sign_in(workspace, "mia", role="admin")
+    db.add(WorkspaceMember(workspace_id=workspace["id"], agent_name="erawan-ops", display_name="Erawan OPS",
+                           owner_email="leo@issue.test", role="member", agent_type="cloud:erawanops", status="removed"))
+    db.commit()
+    _pair(client, workspace, owner)
+    db.expire_all()
+    member = db.get(WorkspaceMember, (workspace["id"], "erawan-ops"))
+    assert (member.status, member.agent_type, member.owner_email) == ("online", "bot:linked", "mia@issue.test")

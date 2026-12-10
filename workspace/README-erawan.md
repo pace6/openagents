@@ -371,16 +371,31 @@ The code is in `app/business/bot_routines.py`, its store and adapters in
 **Pairing.** A member makes a one-time code that lasts 30 minutes:
 `POST /v1/workspaces/{id}/bot-pairing-codes {room}`. The room is the one the
 bot joins first. The person pastes the code into the bot's own settings. The
-bot redeems it with `POST /v1/bots/redeem {code, agent_name, display_name}`.
-That adds the bot as an agent (`agent_type` `bot:linked`, owned by whoever made
-the code) and as a member of the room, and returns its token, `pbt_…`, once.
-The Workspace keeps only the token's sha256 (`bot_links.token_hash`).
+bot redeems it with `POST /v1/bots/redeem {code, agent_name, display_name,
+answer_key}`. That adds the bot as an agent, owned by whoever made the code,
+and as a member of the room, and returns its token, `pbt_…`, once. The
+Workspace keeps only the token's sha256 (`bot_links.token_hash`). A name an
+agent had before it was removed is free again.
+
+**A paired bot answers in rooms like any bot** (founder, 2026-12-10: it should
+not be a different kind of bot). `answer_key` is the key the Workspace calls
+the bot with when people @mention it, the same key a person would paste into
+its card. Erawan OPS sends an `eops_` key made for this Workspace. The
+Workspace probes it as the card does (`probe_ops`, wired in
+`read_composition.py`), then makes the agent a hosted one,
+`cloud:erawanops`, with a `CloudAgentConfig` holding the key. From then on it
+is the same Erawan OPS as one added with the key: it answers in a room of
+operators and joins more rooms like any bot. A refused key is
+`400 answer_key_refused` and pairs nothing; the code stays usable. A bot
+that sends no key is `bot:linked`: it reports its routines and answers
+nothing.
 
 A code made with `{reconnect: agent_name}` from the bot's page re-pairs a bot
 that is already linked. It also pairs an agent that is already here under that
 name, such as Erawan OPS as a cloud agent with an `eops_` key. Only that
 agent's owner or an admin may make one. Such an agent has no first room yet,
-so the code can also name a `room`. The agent keeps its kind and settings. A reconnect gives
+so the code can also name a `room`. The agent keeps its kind and settings, and its key unless the bot
+sends a new `answer_key`. A reconnect gives
 a new token and the old one stops working. Otherwise a name another agent has
 is refused with `name_taken`. Redeem errors, in `data.error`:
 
@@ -392,6 +407,7 @@ is refused with `name_taken`. Redeem errors, in `data.error`:
 | `owner_gone` | 403 |
 | `invalid_name` | 400 |
 | `wrong_bot` | 409 |
+| `answer_key_refused` | 400 |
 
 The person who made the code polls
 `GET …/bot-pairing-codes/{code}` to see it redeemed.
@@ -419,8 +435,11 @@ These routes take `Authorization: Bearer pbt_…`:
 
 A token stops working (401 `revoked`) when the link is disconnected, or when
 whoever connected the bot is no longer a member. A disconnected bot shows
-offline; its messages stay. It can pair again with an ordinary code, and its
-routines come back as the team left them.
+offline and stops answering too (its `CloudAgentConfig` is `disabled`), even
+one first added with a pasted key; its messages stay. It can pair again with
+an ordinary code, or a reconnect code for one added with a key, and its
+routines come back as the team left them; pairing turns its answering back
+on, with the new key when it sends one.
 
 **On the web**, the Erawan OPS card in Manage Agents › Cloud Agents follows
 these steps (`frontend/components/connect/bot-link-setup.tsx`):

@@ -141,6 +141,9 @@ class Redeem:
     code: str
     agent_name: str
     display_name: str
+    # The key the Workspace calls the bot with when people @mention it (Erawan OPS: eops_…), so the bot
+    # answers in rooms like one added with that key. None: it only reports its routines.
+    answer_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -306,8 +309,15 @@ class BotWorkspace(Protocol):
 
     # [DRIVEN-PORT]: BotWorkspace.set_online(workspace, agent_name, online)
     def set_online(self, workspace: str, agent_name: str, online: bool) -> None:
-        """Concept: an agent in the Workspace. Contract: stages whether a bot added by pairing shows online; an
-        agent that came another way keeps its own presence. The caller owns commit."""
+        """Concept: an agent in the Workspace. Contract: stages whether the paired bot shows online, and so
+        whether a room's turn may go to it. The caller owns commit."""
+
+    # [DRIVEN-PORT]: BotWorkspace.set_answering(workspace, agent_name, key, active)
+    def set_answering(self, workspace: str, agent_name: str, key: str | None, active: bool) -> None:
+        """Concept: an agent answering in rooms. Contract: with a key, stages the bot as an agent the
+        Workspace calls with that key when people @mention it, the same as one added with the key, and turns
+        that on. Without a key, turns the answering it already has on or off (active), and leaves an agent
+        that never had any as it is. The caller owns commit."""
 
     # [DRIVEN-PORT]: BotWorkspace.join_room(workspace, agent_name, room)
     def join_room(self, workspace: str, agent_name: str, room: str) -> None:
@@ -434,8 +444,11 @@ def _cron(value: str) -> str:
 class BotRoutineOperations:
     def __init__(self, store: BotRoutineStore, workspace: BotWorkspace, poster: BotReportPoster,
                  clock: Callable[[], datetime] = _now, make_code: Callable[[], str] = _code,
-                 make_token: Callable[[], str] = _token, make_id: Callable[[], str] | None = None):
+                 make_token: Callable[[], str] = _token, make_id: Callable[[], str] | None = None,
+                 answer_check: Callable[[str], str | None] | None = None):
         self.store = store
+        # Whether the bot's own door takes its answer key: None when it does, otherwise why not.
+        self.answer_check = answer_check or (lambda key: "this Workspace cannot call a bot back")
         self.workspace = workspace
         self.poster = poster
         self.clock = clock
@@ -522,7 +535,7 @@ class BotRoutineOperations:
         self._may_change(member, link)
         if link.revoked_at is None:
             self.store.revoke_link(member.workspace, agent_name, self.clock())
-            self.workspace.set_online(member.workspace, agent_name, False)
+            self._stop(member.workspace, agent_name)
 
     def _may_change(self, member: Member, link: BotLink) -> None:
         if not (member.admin or member.email == link.owner_email):
@@ -559,7 +572,13 @@ class BotRoutineOperations:
                 raise BotRoutineRejected(409, "another agent has this name; reconnect it with a code made on its page",
                                          "name_taken")
             owner, first_room = code.created_by, code.room
+        answer_key = (request.answer_key or "").strip() or None
+        if answer_key:
+            problem = self.answer_check(answer_key)
+            if problem:
+                raise BotRoutineRejected(400, f"the bot's answer key was refused: {problem}", "answer_key_refused")
         self.workspace.add_bot(code.workspace, name, display, owner)
+        self.workspace.set_answering(code.workspace, name, answer_key, True)
         self.workspace.set_online(code.workspace, name, True)
         if first_room:
             self.workspace.join_room(code.workspace, name, first_room)
@@ -583,7 +602,12 @@ class BotRoutineOperations:
 
     def unlink(self, link: BotLink) -> None:
         self.store.revoke_link(link.workspace, link.agent_name, self.clock())
-        self.workspace.set_online(link.workspace, link.agent_name, False)
+        self._stop(link.workspace, link.agent_name)
+
+    def _stop(self, workspace: str, agent_name: str) -> None:
+        # A disconnected bot neither reports nor answers; its messages stay.
+        self.workspace.set_answering(workspace, agent_name, None, False)
+        self.workspace.set_online(workspace, agent_name, False)
 
     def declare(self, link: BotLink, routines: list[DeclaredRoutine]) -> list[BotRoutine]:
         if len(routines) > MAX_ROUTINES:
