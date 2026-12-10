@@ -11,7 +11,7 @@ from app.business.access import Principal
 from app.business.approvals import IssueApprovalStaging
 from app.business.conversations import UnitOfWork
 from app.business.notifications import NotificationStaging
-from app.business.rooms import RoomRecord, Rooms
+from app.business.rooms import RoomRecord, RoomStore
 from app.business.shared_facts import Access, Agents
 
 TEAM_BOARD = "team"
@@ -346,7 +346,7 @@ def issue_rank(left: int | None, right: int | None) -> int:
 
 class IssueOperations:
     def __init__(self, work: UnitOfWork, issues: Issues, boards: Boards, signals: IssueSignals,
-                 attachments: IssueAttachments, rooms: Rooms, bridges: IssueBridges, room_access: Access,
+                 attachments: IssueAttachments, rooms: RoomStore, bridges: IssueBridges, room_access: Access,
                  approvals: IssueApprovalStaging, notifications: NotificationStaging, agents: Agents):
         self.work = work
         self.issues = issues

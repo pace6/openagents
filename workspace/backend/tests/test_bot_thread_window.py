@@ -13,7 +13,7 @@ from tests.test_dots import (  # noqa: F401
 
 
 def test_direct_history_window_keeps_its_cutoff_and_snapshot_at_a_nonzero_offset(db):
-    """Messages.page returns each eligible direct message once across offsets."""
+    """ConversationMessages.page returns each eligible direct message once across offsets."""
     workspace_id = str(uuid4())
     sender, recipient = "human:reader@example.test", "openagents:dot"
 

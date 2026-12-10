@@ -10,7 +10,7 @@ from uuid import uuid4
 from app.business.access import WorkspaceCredentials, WorkspaceRef, WorkspaceRequestAccess
 from app.business.conversations import UnitOfWork
 from app.business.room_names import PERSONAL_ONLY
-from app.business.rooms import RoomDraft, Rooms
+from app.business.rooms import RoomDraft, RoomStore
 from app.business.shared_facts import Agents
 from app.business.routine_schedule import (
     IntervalSchedule, RoutineSchedule, RoutineScheduleInput, ScheduleRejected, StoredSchedule, compute_next_fires_at, describe_schedule,
@@ -235,7 +235,7 @@ def _next_fire(schedule: RoutineSchedule, tz: str | None) -> datetime:
 
 class RoutineOperations:
     def __init__(self, work: UnitOfWork, routines: Routines, agents: Agents,
-                 rooms: Rooms, context: RoutineContext):
+                 rooms: RoomStore, context: RoutineContext):
         self.work = work
         self.routines = routines
         self.agents = agents

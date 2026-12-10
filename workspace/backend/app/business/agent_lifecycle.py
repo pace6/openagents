@@ -12,7 +12,7 @@ from uuid import uuid4
 from app.business.agent_names import ALLOWED_ROLES, agent_name_problem
 from app.business.conversations import UnitOfWork
 from app.business.direct_messages import SESSION_REVOKED
-from app.business.rooms import Rooms
+from app.business.rooms import RoomStore
 
 
 logger = logging.getLogger(__name__)
@@ -206,7 +206,7 @@ def apply_presence_detail(member: AgentMembership, payload: dict, resolve_room: 
 
 
 class AgentLifecycle:
-    def __init__(self, work: UnitOfWork, workspaces: Workspaces, rooms: Rooms):
+    def __init__(self, work: UnitOfWork, workspaces: Workspaces, rooms: RoomStore):
         self.work = work
         self.workspaces = workspaces
         self.rooms = rooms

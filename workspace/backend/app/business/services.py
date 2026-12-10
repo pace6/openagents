@@ -5,7 +5,8 @@ from dataclasses import dataclass, replace
 from typing import Protocol
 
 from app.business.conversations import UnitOfWork
-from app.business.sharing import RequestAgent, StartRefused, StartService
+from app.business.shared_facts import RequestAgent
+from app.business.sharing import StartRefused, StartService
 
 
 @dataclass(frozen=True)

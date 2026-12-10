@@ -4,7 +4,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Protocol, TypeVar
 
-from app.business.shared_facts import Messages as SharedMessages
+from app.business.shared_facts import Messages
 
 if TYPE_CHECKING:
     from app.business.assistant_answers import FinishedAssistantAnswer, SilentAnswerReceipt
@@ -239,7 +239,7 @@ class Delivery(Protocol):
     async def deliver(self, item: Message) -> None: ...
 
 
-class Messages(SharedMessages, Protocol):
+class ConversationMessages(Messages, Protocol):
     def citing(self, message_id: str) -> tuple[Message, ...]: ...
 
     def rewrite(self, messages: tuple[Message, ...]) -> None: ...
@@ -345,7 +345,7 @@ class ConversationReadPort(Protocol):
 
 
 class ConversationReads:
-    def __init__(self, work: UnitOfWork, messages: Messages, inbox: Inbox, notes: AssistantNotes):
+    def __init__(self, work: UnitOfWork, messages: ConversationMessages, inbox: Inbox, notes: AssistantNotes):
         self.work = work
         self.messages = messages
         self.inbox = inbox

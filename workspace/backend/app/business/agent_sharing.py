@@ -12,9 +12,9 @@ from app.business.approvals import ApprovalWorkspace
 from app.business.conversations import UnitOfWork
 from app.business.notifications import NotificationDraft, NotificationStaging
 from app.business.room_names import PERSONAL_ONLY
-from app.business.shared_facts import Access, Agents, Room, Rooms
+from app.business.shared_facts import Access, Agents, RequestAgent, Room, Rooms
 from app.business.sharing import (
-    RequestAgent, SharingDecisionRefused, SharingMode, SharingSetting, agent_owned_by,
+    SharingDecisionRefused, SharingMode, SharingSetting, agent_owned_by,
 )
 
 

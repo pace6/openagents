@@ -133,7 +133,7 @@ def test_bot_posting_room_list_keeps_creation_order(db, bot):
 
 
 def test_signed_trigger_reads_only_the_receipt_in_the_runs_workspace(db, bot):
-    """Messages.signed_trigger resolves the receipt in the signed Workspace."""
+    """ConversationMessages.signed_trigger resolves the receipt in the signed Workspace."""
     other = Workspace(name="Other Workspace", creator_email=OWNER)
     db.add(other)
     db.flush()

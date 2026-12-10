@@ -6,7 +6,7 @@ from typing import Protocol
 
 from app.business.access import Principal, role_at_least
 from app.business.conversations import AssistantNotes, AsyncEffect, Delivery, Message, UnitOfWork
-from app.business.rooms import Rooms
+from app.business.rooms import RoomStore
 from app.business.shared_facts import Access, Agent, Agents, Messages, Room
 
 
@@ -64,7 +64,7 @@ class AssistantNotePort(Protocol):
 
 
 class AssistantNoteOperations:
-    def __init__(self, work: UnitOfWork, notes: AssistantNotes, messages: Messages, rooms: Rooms,
+    def __init__(self, work: UnitOfWork, notes: AssistantNotes, messages: Messages, rooms: RoomStore,
                  agents: Agents, access: Access, delivery: Delivery):
         self.work = work
         self.notes = notes

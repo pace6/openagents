@@ -17,7 +17,7 @@ from app.business.issues import (
     IssueSignals, Issues, parse_bot_issue_number, select_issue_attachments, set_issue_status,
 )
 from app.business.room_names import PERSONAL_ONLY, normalize_visibility
-from app.business.shared_facts import Access, Agents, Messages, Rooms
+from app.business.shared_facts import Access, Agents, Messages, RequestAgent, Rooms
 
 logger = logging.getLogger("app.routers.issues")
 WORK_FAILED = "Your comment was saved, but the agent request could not be delivered. Check the linked work before trying again."
@@ -71,12 +71,6 @@ class ParticipantFact:
     display_name: str | None
     personal_assistant: bool = False
     agent_status: str | None = None
-
-
-class RequestAgent(Protocol):
-    agent_name: str
-    owner_email: str | None
-    status: str
 
 
 @dataclass(frozen=True)

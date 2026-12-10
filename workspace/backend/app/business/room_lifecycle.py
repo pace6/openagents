@@ -16,8 +16,8 @@ from app.business.pictures import WAVES
 from app.business.room_names import PERSONAL_ONLY, is_assistant_room, normalize_visibility
 from app.business.rooms import (
     Grants, PersonalRoomNotShareable, RoomAccess, RoomCreation, RoomDraft, RoomIcons, RoomLifecycleEvent,
-    RoomLifecycleKind, Rooms, RoomSettingsCaller, RoomSettingsChanges, RoomSettingsRefused, RoomSettingsTarget,
-    RoomTransferStatus, WorkspaceCollaborators,
+    RoomLifecycleKind, RoomSettingsCaller, RoomSettingsChanges, RoomSettingsRefused, RoomSettingsTarget,
+    RoomStore, RoomTransferStatus, WorkspaceCollaborators,
 )
 from app.business.shared_facts import Access, Agents
 
@@ -54,7 +54,7 @@ def _owns(viewer: Principal, owner_email: str | None) -> bool:
 
 
 class RoomLifecycle:
-    def __init__(self, work: UnitOfWork, rooms: Rooms, room_access: RoomAccess, grants: Grants,
+    def __init__(self, work: UnitOfWork, rooms: RoomStore, room_access: RoomAccess, grants: Grants,
                  collaborators: WorkspaceCollaborators, agents: Agents, access: Access,
                  icons: RoomIcons | None = None, notifications: NotificationStaging | None = None):
         self.work = work

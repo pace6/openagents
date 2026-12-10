@@ -20,7 +20,7 @@ from app.business.direct_messages import NO_RESPONSE, dm_session_id
 from app.business.notifications import NotificationDraft, NotificationStaging
 from app.business.room_approval import ISSUE_KIND, THREAD_KIND, RequestReviewer
 from app.business.room_names import PERSONAL_ONLY
-from app.business.shared_facts import Access, Agent, Agents, Room, Rooms
+from app.business.shared_facts import Access, Agent, Agents, RequestAgent, Room, Rooms
 
 SharingMode = Literal["no", "yes", "approval"]
 
@@ -49,12 +49,6 @@ def directory_hidden_agents(members: Collection[RequestAgent], granted: set[str]
 def agent_owned_by(kind: str, email: str | None, owner_email: str | None, agent_owner: str | None) -> bool:
     owner = (agent_owner or "").strip().lower()
     return bool(owner and (owner_email == owner if kind == "agent" else email == owner))
-
-
-class RequestAgent(Protocol):
-    agent_name: str
-    status: str
-    owner_email: str | None
 
 
 class StartService(Protocol):

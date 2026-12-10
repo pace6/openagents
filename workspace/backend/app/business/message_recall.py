@@ -6,7 +6,7 @@ from typing import Protocol
 from uuid import uuid4
 
 from app.business.access import Principal
-from app.business.conversations import LINK_PREVIEW, LINK_PREVIEW_PENDING, Message, Messages, UnitOfWork
+from app.business.conversations import LINK_PREVIEW, LINK_PREVIEW_PENDING, ConversationMessages, Message, UnitOfWork
 from app.business.shared_facts import Access, Rooms
 
 
@@ -30,7 +30,7 @@ class MessageRecallPort(Protocol):
 
 
 class MessageRecall:
-    def __init__(self, work: UnitOfWork, messages: Messages, rooms: Rooms, access: Access, facts: RecallFacts,
+    def __init__(self, work: UnitOfWork, messages: ConversationMessages, rooms: Rooms, access: Access, facts: RecallFacts,
                  publish: Callable[[Message], None], clock: Callable[[], int]):
         self.work = work
         self.messages = messages

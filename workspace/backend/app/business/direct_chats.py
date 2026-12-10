@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Protocol
 
-from app.business.conversations import Messages, UnitOfWork, merge_read_markers
+from app.business.conversations import ConversationMessages, UnitOfWork, merge_read_markers
 
 
 @dataclass(frozen=True)
@@ -141,7 +141,7 @@ class DirectChatPort(Protocol):
 
 
 class DirectChats:
-    def __init__(self, work: UnitOfWork, totals: ConversationTotals, messages: Messages,
+    def __init__(self, work: UnitOfWork, totals: ConversationTotals, messages: ConversationMessages,
                  preferences: DirectPreferences):
         self.work = work
         self.totals = totals

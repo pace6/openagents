@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Protocol
 
 from app.business.access import Principal
-from app.business.conversations import Message, Messages, RoomUnread, merge_read_markers
+from app.business.conversations import ConversationMessages, Message, RoomUnread, merge_read_markers
 from app.business.room_names import normalize_visibility
 from app.business.shared_facts import Access, Agents
 
@@ -71,7 +71,7 @@ class RoomListPort(Protocol):
 
 
 class RoomList:
-    def __init__(self, access: Access, messages: Messages, unread_cutoff: Callable[[], int], *,
+    def __init__(self, access: Access, messages: ConversationMessages, unread_cutoff: Callable[[], int], *,
                  directory: RoomDirectory | None = None, agents: Agents | None = None):
         self.access = access
         self.messages = messages

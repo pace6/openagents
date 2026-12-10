@@ -6,8 +6,9 @@ from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from app.access import resolve_current_user, role_at_least, verify_workspace_access
-from app.business.issue_discussion import IssueDiscussionPort, LinkedIssueRoom, RequestAgent, SharingMode
+from app.business.issue_discussion import IssueDiscussionPort, LinkedIssueRoom, SharingMode
 from app.business.issues import IssueRecord, IssueRejected, IssuesPort, IssueViewer, issue_author as author_of
+from app.business.shared_facts import RequestAgent
 from app.boundary.access import resolve_viewer
 from app.services.workspace_directory import resolve_workspace
 

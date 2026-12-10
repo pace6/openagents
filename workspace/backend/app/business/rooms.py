@@ -6,7 +6,7 @@ from enum import StrEnum
 from typing import Protocol, TypedDict
 
 from app.business.access import Principal
-from app.business.shared_facts import Rooms as RoomReads
+from app.business.shared_facts import Rooms
 
 
 class RoomLifecycleKind(StrEnum):
@@ -137,7 +137,7 @@ class RoomIcons(Protocol):
     def uploaded_here(self, icon: str) -> bool: ...
 
 
-class Rooms(RoomReads, Protocol):
+class RoomStore(Rooms, Protocol):
     def create(self, draft: RoomDraft) -> RoomRecord: ...
     def retire(self, room: RoomRecord) -> None: ...
     def agent_names(self, room: str) -> list[str]: ...

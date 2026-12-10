@@ -64,15 +64,15 @@ class BrowserChange(_Change):
     type: BrowserChangeKind
 
 
-class Files(Protocol):
+class FileChangeEvents(Protocol):
     def record_change(self, change: FileChange) -> None: ...
 
 
-class Entries(Protocol):
+class EntryChangeEvents(Protocol):
     def record_change(self, change: EntryChange) -> None: ...
 
 
-class BrowserTabs(Protocol):
+class BrowserTabChangeEvents(Protocol):
     def record_change(self, change: BrowserChange) -> None: ...
 
 
@@ -102,7 +102,7 @@ def _recording(work: UnitOfWork):
 
 
 class FileChanges:
-    def __init__(self, work: UnitOfWork, files: Files):
+    def __init__(self, work: UnitOfWork, files: FileChangeEvents):
         self.work = work
         self.files = files
 
@@ -116,7 +116,7 @@ class FileChanges:
 
 
 class EntryChanges:
-    def __init__(self, work: UnitOfWork, entries: Entries):
+    def __init__(self, work: UnitOfWork, entries: EntryChangeEvents):
         self.work = work
         self.entries = entries
 
@@ -127,7 +127,7 @@ class EntryChanges:
 
 
 class BrowserChanges:
-    def __init__(self, work: UnitOfWork, browser: BrowserTabs):
+    def __init__(self, work: UnitOfWork, browser: BrowserTabChangeEvents):
         self.work = work
         self.browser = browser
 

@@ -87,7 +87,7 @@ def test_issue_spread_updates_only_cards_still_in_the_scoped_lane(db, networks):
 
 
 def test_room_create_stages_an_active_room_in_the_callers_workspace(db, networks):
-    """Rooms.create flushes the new room; the caller owns the commit."""
+    """RoomStore.create flushes the new room; the caller owns the commit."""
     workspace, _ = networks
     draft = RoomDraft("queue", "Daily queue", True, f"human:{OWNER}", "agent-alpha", None,
                       "public", OWNER, False, None)

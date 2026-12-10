@@ -10,7 +10,7 @@ from app.business.conversations import UnitOfWork
 from app.business.issue_discussion import FileView
 from app.business.room_lifecycle import NO_AGENT
 from app.business.room_routing import TASK_CHANNEL_PREFIX
-from app.business.rooms import Rooms
+from app.business.rooms import RoomStore
 from app.business.shared_facts import Agents
 
 
@@ -163,7 +163,7 @@ def kickoff_message(card: TaskCard, agent: str, context: str = "") -> str:
 
 
 class TaskAssignment:
-    def __init__(self, work: UnitOfWork, cards: TaskCards, agents: Agents, rooms: Rooms, task_rooms: TaskRooms,
+    def __init__(self, work: UnitOfWork, cards: TaskCards, agents: Agents, rooms: RoomStore, task_rooms: TaskRooms,
                  issue_work: TaskIssueWork, workflows: Workflows):
         self.work = work
         self.cards = cards

@@ -47,6 +47,12 @@ class Agent:
     capabilities: tuple[str, ...]
 
 
+class RequestAgent(Protocol):
+    agent_name: str
+    status: str
+    owner_email: str | None
+
+
 class Rooms(Protocol):
     def room(self, name: str, *, lock: bool = False) -> Room | None:
         """Read any status in the Workspace. With lock, refresh and hold the room until the unit of work ends."""
