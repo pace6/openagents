@@ -27,7 +27,7 @@ def test_claim_key_holds_the_existing_postgresql_advisory_lock(db):
 
 
 def test_append_keeps_the_later_timestamp_and_updates_room_activity(db, networks):
-    """Messages.append persists a caller's later time on both the message and the room."""
+    """RoomMessageStore.append persists a caller's later time on both the message and the room."""
     workspace, _ = networks
     room = Channel(workspace_id=workspace, name="delivery-room", last_event_at=1)
     db.add(room)

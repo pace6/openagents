@@ -88,59 +88,157 @@ PreparedDestination = RoutingAssignment | ApprovedTarget | RecordedNotice
 
 
 class RoomNoticeStore(Protocol):
-    def stage_notice(self, room_name: str, notice: RoomNotice, *, trigger_id: str) -> None: ...
+    def stage_notice(self, room_name: str, notice: RoomNotice, *, trigger_id: str) -> None:
+        """Stages a quiet notice in the room for the message that caused it. Infrastructure's room posting
+        calls it; Business Logic does not.
+        """
 
 
 class RoomMessageStore(Messages, Protocol):
-    def append(self, message: Message) -> AppendedMessage: ...
+    # [DRIVEN-PORT]: RoomMessageStore.append(message)
+    def append(self, message: Message) -> AppendedMessage:
+        """Concept: the messages saved in a room.
+        Contract: stages and flushes the message in the unit of work, stamped with the later of its own
+        time and the current time, and updates its room's last activity; returns it with the notices
+        staged for it, ordered after it. The caller owns commit.
+        """
 
-    def append_notice(self, notice: Message) -> AppendedMessage: ...
+    # [DRIVEN-PORT]: RoomMessageStore.append_notice(notice)
+    def append_notice(self, notice: Message) -> AppendedMessage:
+        """Concept: the messages saved in a room.
+        Contract: appends the notice as a message, with its own timestamp rather than one moved to now, and
+        flushes; returns it with the notices staged for it. The caller owns commit.
+        """
 
 
 class RoomPostPreparation(Protocol):
     async def prepare(self, message: RoomPostMessage, *,
-                      mention_rule: HumanMentionRule = HumanMentionRule.ANYWHERE) -> PreparedRoomPost: ...
+                      mention_rule: HumanMentionRule = HumanMentionRule.ANYWHERE) -> PreparedRoomPost:
+        """Decides how a room post is routed and what it changes in its room: its target agents, notices
+        and follow-ups. Business Logic's room post rules implement it.
+        """
 
 
 class RoomPostContext(Protocol):
-    def session_revoked(self, message: Message) -> bool: ...
+    # [DRIVEN-PORT]: RoomPostContext.session_revoked(message)
+    def session_revoked(self, message: Message) -> bool:
+        """Concept: the room, sender and held-work facts a room post is saved with.
+        Contract: answers whether a bot's message comes from a revoked session; no for any other sender.
+        No lock.
+        """
 
-    def allow_stale_session(self, message: Message) -> bool: ...
+    # [DRIVEN-PORT]: RoomPostContext.allow_stale_session(message)
+    def allow_stale_session(self, message: Message) -> bool:
+        """Concept: the room, sender and held-work facts a room post is saved with.
+        Contract: answers whether a message marked with a revoked session may still be saved: yes when a
+        parent operation owns the commit or the hosted runtime sends as the message's source.
+        """
 
-    def stage(self, message: Message, changes: RoomChanges) -> None: ...
+    # [DRIVEN-PORT]: RoomPostContext.stage(message, changes)
+    def stage(self, message: Message, changes: RoomChanges) -> None:
+        """Concept: the room, sender and held-work facts a room post is saved with.
+        Contract: for a message in an existing room, stages the room changes: unarchiving, the quiet
+        notices, the new title (the room's Files folder follows it), the posting person as collaborator and
+        member, dropping the no-response member and adding the agents that join; then flushes. It does
+        nothing for another target. The caller owns commit.
+        """
 
-    def task_state(self, message: Message) -> TaskProgressState | None: ...
+    # [DRIVEN-PORT]: RoomPostContext.task_state(message)
+    def task_state(self, message: Message) -> TaskProgressState | None:
+        """Concept: the room, sender and held-work facts a room post is saved with.
+        Contract: returns the progress of the Kanban task the message's room works on, or None. No lock.
+        """
 
-    def resume_task(self, task: TaskProgressState) -> None: ...
+    # [DRIVEN-PORT]: RoomPostContext.resume_task(task)
+    def resume_task(self, task: TaskProgressState) -> None:
+        """Concept: the room, sender and held-work facts a room post is saved with.
+        Contract: stages the task back in progress, at the end of that column. The caller owns commit.
+        """
 
-    def approval_facts(self, message: Message, targets: list[str]) -> RoomApprovalFacts: ...
+    # [DRIVEN-PORT]: RoomPostContext.approval_facts(message, targets)
+    def approval_facts(self, message: Message, targets: list[str]) -> RoomApprovalFacts:
+        """Concept: the room, sender and held-work facts a room post is saved with.
+        Contract: returns the facts the approval plan needs for the message's target agents, read with the
+        sender's credential. No lock.
+        """
 
+    # [DRIVEN-PORT]: RoomPostContext.stage_approval(message, approval, append, after_commit)
     async def stage_approval(self, message: Message, approval: RoomApproval, append: Callable[[Message], AppendedMessage],
-                             after_commit: Callable[[Callable[[], None]], None]) -> None: ...
+                             after_commit: Callable[[Callable[[], None]], None]) -> None:
+        """Concept: the room, sender and held-work facts a room post is saved with.
+        Contract: posts the denial notices of the denied targets and stages the work held for approval:
+        its requests, cards appended through append, notifications and task holds, with effects registered
+        through after_commit. It refuses a card when the Workspace refuses event writes. The caller owns
+        commit.
+        """
 
-    def stamp_instructions(self, message: Message) -> None: ...
+    # [DRIVEN-PORT]: RoomPostContext.stamp_instructions(message)
+    def stamp_instructions(self, message: Message) -> None:
+        """Concept: the room, sender and held-work facts a room post is saved with.
+        Contract: adds the room's instructions for each addressed agent to the message's metadata.
+        """
 
 
 class RoomPostEffects(Protocol):
-    def after_save(self, posted: AppendedMessage, plan: PreparedRoomPost) -> tuple[Callable[[], None], ...]: ...
+    # [DRIVEN-PORT]: RoomPostEffects.after_save(posted, plan)
+    def after_save(self, posted: AppendedMessage, plan: PreparedRoomPost) -> tuple[Callable[[], None], ...]:
+        """Concept: what follows a saved room post once it commits.
+        Contract: returns the effects to run after commit. When a parent operation owns the commit: the
+        notices' publication unless the entry collects them, and the task-progress and completion-routing
+        follow-ups the plan asks for. Otherwise: telling the post's audience and sending the message to
+        live clients.
+        """
 
 
 class RoomFollowUps(Protocol):
-    async def complete_room(self, answer: Message) -> None: ...
+    async def complete_room(self, answer: Message) -> None:
+        """Runs completion routing for a committed answer in its own unit of work and logs a failure. The
+        startup wiring implements it; Boundary and Infrastructure call it.
+        """
 
-    async def classify_task_post(self, message: Message) -> None: ...
+    async def classify_task_post(self, message: Message) -> None:
+        """Moves the Kanban task of a committed post in its own unit of work and logs a failure. The
+        startup wiring implements it; Boundary and Infrastructure call it.
+        """
 
 
 class RoomMessagePort(Protocol):
-    async def post_message(self, message: RoomPostMessage, key: str | None = None) -> RoomPostResult: ...
+    # [DRIVING-PORT]: RoomMessagePort.post_message(message, key)
+    async def post_message(self, message: RoomPostMessage, key: str | None = None) -> RoomPostResult:
+        """Use case: R3.
+        Concept: a participant's post in a room.
+        Contract: with a retry key, refuses a bot whose session is revoked and returns a receipt of the
+        message already saved under the key, refusing one whose content differs. It prepares the post
+        outside a unit of work, then, in one unit of work, claims the key, stages the room changes and any
+        work held for approval, appends the message, registers its effects after commit and commits;
+        returns the appended message with the follow-ups it asks for. A concurrent save of the same key
+        returns that message's receipt. Any error rolls back. Boundary (app/boundary/conversations.py)
+        calls it.
+        """
 
-    async def answer(self, item: str, reply: RoomPostMessage, key: str | None = None) -> RoomPostResult: ...
+    # [DRIVING-PORT]: RoomMessagePort.answer(item, reply, key)
+    async def answer(self, item: str, reply: RoomPostMessage, key: str | None = None) -> RoomPostResult:
+        """Use case: R5.
+        Concept: an agent's answer to the item that addressed it.
+        Contract: records the item the reply answers, then posts the reply as post_message does. It does
+        not limit the number of answers to an item. Boundary (app/boundary/conversations.py) calls it.
+        """
 
 
 class RoomMessageStaging(Protocol):
+    # [DRIVING-PORT]: RoomMessageStaging.stage_message(message, prepared, *, mention_rule, stage_parent)
     async def stage_message(self, message: RoomPostMessage, prepared: PreparedDestination | None = None, *,
                             mention_rule: HumanMentionRule = HumanMentionRule.ANYWHERE,
-                            stage_parent: Callable[[], None] | None = None) -> AppendedMessage: ...
+                            stage_parent: Callable[[], None] | None = None) -> AppendedMessage:
+        """Use case: R3.
+        Concept: a room post staged in another operation's unit of work.
+        Contract: appends a recorded notice as it is. Otherwise it prepares the post, or, when the target
+        was already assigned or approved, addresses it to that target only; runs stage_parent; then saves
+        it as post_message does, without asking approval again for an approved target. Returns the
+        appended message. The caller owns commit. Boundary (app/boundary/conversations.py), Infrastructure
+        (the approval, held-work, issue-discussion, room-kickoff, scheduled-message and watch adapters
+        under app/infrastructure/postgres) and Business Logic (guest posting, routing choice) call it.
+        """
 
 
 class RoomMessages:

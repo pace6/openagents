@@ -62,28 +62,66 @@ class ReactionSummary(TypedDict):
 
 
 class LoadedReaction(Protocol):
-    def remove(self) -> None: ...
+    # [DRIVEN-PORT]: LoadedReaction.remove()
+    def remove(self) -> None:
+        """Concept: one person's stored reaction on a message.
+        Contract: stages the reaction's deletion. The caller owns commit.
+        """
 
 
 class ReactionRecords(Protocol):
-    def existing(self, key: ReactionKey) -> LoadedReaction | None: ...
+    # [DRIVEN-PORT]: ReactionRecords.existing(key)
+    def existing(self, key: ReactionKey) -> LoadedReaction | None:
+        """Concept: the stored reactions on messages.
+        Contract: returns the reaction of the message, person and emoji, or None. No lock.
+        """
 
-    def add(self, key: ReactionKey) -> None: ...
+    # [DRIVEN-PORT]: ReactionRecords.add(key)
+    def add(self, key: ReactionKey) -> None:
+        """Concept: the stored reactions on messages.
+        Contract: stages a new reaction of the message, person and emoji. The caller owns commit.
+        """
 
+    # [DRIVEN-PORT]: ReactionRecords.people(message_ids)
     def people(self, message_ids: Sequence[str]) -> Sequence[ReactedBy]:
-        """Return reactions in creation order, then by person email."""
-        ...
+        """Concept: the stored reactions on messages.
+        Contract: returns the reactions on the messages in creation order, then by person email. No lock.
+        """
 
 
 class ReactionWorker(Protocol):
-    def schedule(self, workspace_id: str, key: ReactionKey) -> None: ...
+    # [DRIVEN-PORT]: ReactionWorker.schedule(workspace_id, key)
+    def schedule(self, workspace_id: str, key: ReactionKey) -> None:
+        """Concept: the wake a new reaction may give a bot, run after the reaction is saved.
+        Contract: hands the reaction's wake to the caller's background scheduler; it runs later in its own
+        session, and its failure is logged, not raised.
+        Not guaranteed: that the bot is woken.
+        """
 
 
 class ReactionPort(Protocol):
+    # [DRIVING-PORT]: ReactionPort.set_reaction(workspace_id, viewer, role, message_id, emoji, active)
     def set_reaction(self, workspace_id: str, viewer: Principal, role: str | None,
-                     message_id: str, emoji: str, active: bool) -> list[ReactionSummary]: ...
+                     message_id: str, emoji: str, active: bool) -> list[ReactionSummary]:
+        """Use case: R3.
+        Concept: a person's reaction on a chat message.
+        Contract: in one unit of work, locks the message, adds or removes the person's reaction with the
+        emoji as asked (a repeat changes nothing) and commits. A new reaction on a bot's message then
+        schedules that bot's wake. Returns the message's reaction summaries. It refuses a caller who is not
+        a signed-in member, admin or owner (403), and a message that is missing, not a chat message of a
+        person or bot in this Workspace, or not visible to the person (404). Any error rolls back. Routers
+        (app/routers/reactions.py) call it.
+        Not guaranteed: that the bot is woken.
+        """
 
-    def summaries(self, message_ids: Sequence[str], email: str) -> dict[str, list[ReactionSummary]]: ...
+    # [DRIVING-PORT]: ReactionPort.summaries(message_ids, email)
+    def summaries(self, message_ids: Sequence[str], email: str) -> dict[str, list[ReactionSummary]]:
+        """Use case: R3.
+        Concept: the reactions shown on messages.
+        Contract: returns, for each message, its reactions grouped by emoji in emoji order, each with its
+        count, the people in creation order, and whether the person with the email is one of them. It
+        opens no unit of work and checks no access. Routers (app/routers/reactions.py) call it.
+        """
 
 
 class ReactionRefused(ValueError):
@@ -153,19 +191,38 @@ class Reactions:
 
 
 class ReactionWakeFacts(Protocol):
+    # [DRIVEN-PORT]: ReactionWakeFacts.availability(workspace_id, agent)
     def availability(self, workspace_id: str, agent: str) -> bool:
-        """Whether this server has an active configuration for the agent."""
-        ...
+        """Concept: an active hosted configuration and the reactor's identity.
+        Contract: answers whether this server has an active configuration for the agent in the Workspace.
+        No lock.
+        Not guaranteed: whether the agent exists or the reactor may use it.
+        """
 
+    # [DRIVEN-PORT]: ReactionWakeFacts.sender(workspace_id, source)
     def sender(self, workspace_id: str, source: str) -> Principal | None:
-        """Resolve the message sender, including a person without a Workspace role."""
-        ...
+        """Concept: an active hosted configuration and the reactor's identity.
+        Contract: resolves the source as a message sender; a person keeps a human principal even without a
+        Workspace role. None when it cannot be resolved. No lock.
+        """
 
 
 class ReactionWakeEffects(Protocol):
-    def claim(self, key: ReactionKey) -> bool: ...
+    # [DRIVEN-PORT]: ReactionWakeEffects.claim(key)
+    def claim(self, key: ReactionKey) -> bool:
+        """Concept: the once-a-minute wake of a bot by one person's emoji on one message.
+        Contract: answers yes for the first claim of the message, person and emoji in a minute, and no for
+        a repeat; it answers yes when the cache is missing or fails.
+        Not guaranteed: at most one wake a minute when the cache is unavailable.
+        """
 
-    def invoke(self, workspace_id: str, agent: str, key: ReactionKey, trigger: Message) -> None: ...
+    # [DRIVEN-PORT]: ReactionWakeEffects.invoke(workspace_id, agent, key, trigger)
+    def invoke(self, workspace_id: str, agent: str, key: ReactionKey, trigger: Message) -> None:
+        """Concept: the hosted run a reaction starts.
+        Contract: submits a hosted run of the agent with the trigger message, and returns at once. A run
+        that fails posts no error in the room.
+        Not guaranteed: that the run finishes or answers.
+        """
 
 
 class ReactionWake:

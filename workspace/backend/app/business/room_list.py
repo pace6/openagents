@@ -57,17 +57,38 @@ class DiscoveredRoom:
 
 
 class RoomDirectory(Protocol):
-    def rooms(self, pinned_by: str | None) -> list[RoomListing]: ...
+    # [DRIVEN-PORT]: RoomDirectory.rooms(pinned_by)
+    def rooms(self, pinned_by: str | None) -> list[RoomListing]:
+        """Concept: the Workspace's rooms as its room list shows them.
+        Contract: returns every room of the Workspace that is not deleted, with its stored agent members,
+        its person count, whether it is a personal assistant room and whether the named person pinned it.
+        It leaves out neither hidden rooms nor the built-in assistant. No lock.
+        Not guaranteed: that a room stays visible to the reader.
+        """
 
 
 class RoomListPort(Protocol):
+    # [DRIVING-PORT]: RoomListPort.read_room_previews(viewer, type_prefix, dm_addresses)
     def read_room_previews(self, viewer: Principal, type_prefix: str | None,
-                           dm_addresses: tuple[str, ...] | None) -> Mapping[str, Message]: ...
+                           dm_addresses: tuple[str, ...] | None) -> Mapping[str, Message]:
+        """Use case: R4.
+        Concept: each room's newest message.
+        Contract: returns the newest message of each room, of the type prefix when one is given. For a
+        person it leaves out the rooms hidden from them and other people's direct messages in a room
+        before the newest message is picked; any other caller gets every room's newest message. It opens no
+        unit of work. Routers (app/routers/events.py) call it.
+        """
 
-    def read_room_activity(self, viewer: Principal, sent_markers: Mapping[str, int],
-                           rooms: Collection[str]) -> Mapping[str, RoomUnread]: ...
-
-    def discover_rooms(self, viewer: Principal, sent_markers: Mapping[str, int]) -> list[DiscoveredRoom]: ...
+    # [DRIVING-PORT]: RoomListPort.discover_rooms(viewer, sent_markers)
+    def discover_rooms(self, viewer: Principal, sent_markers: Mapping[str, int]) -> list[DiscoveredRoom]:
+        """Use case: R4.
+        Concept: the rooms a participant can see, with their unread activity.
+        Contract: returns the rooms not hidden from the viewer, in the directory's order, each with its
+        unread activity where a stored or sent marker exists: counted from the newer of the two markers,
+        over the last 30 days at most, stopping at 100. Outside a personal room the built-in assistant is
+        neither an agent nor the master; a personal room is private, and another room's visibility
+        defaults to public. It opens no unit of work. Routers (app/routers/network.py) call it.
+        """
 
 
 class RoomList:

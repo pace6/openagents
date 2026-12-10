@@ -69,25 +69,66 @@ class RoutingCollaboration:
 
 
 class RoomCollaboration(Protocol):
-    def for_agent(self, name: str) -> RoutingCollaboration | None: ...
+    # [DRIVEN-PORT]: RoomCollaboration.for_agent(name)
+    def for_agent(self, name: str) -> RoutingCollaboration | None:
+        """Concept: a room's per-agent collaboration settings.
+        Contract: returns the agent's instructions in the room and the agent whose output it reviews, or
+        None when the room sets nothing for it.
+        """
 
 
 class RoomRecipientFacts(Protocol):
-    def members(self, names: Sequence[str], *, active_only: bool = False) -> Sequence[RoutingMember]: ...
+    # [DRIVEN-PORT]: RoomRecipientFacts.members(names, *, active_only)
+    def members(self, names: Sequence[str], *, active_only: bool = False) -> Sequence[RoutingMember]:
+        """Concept: the roster, people and recent messages a room's recipients are chosen from.
+        Contract: returns the Workspace's agent members with the names, without removed ones when
+        active_only, with their role, description, status, type and last heartbeat. No lock.
+        """
 
-    def room_people(self, room: RoutingRoom) -> set[str]: ...
+    # [DRIVEN-PORT]: RoomRecipientFacts.room_people(room)
+    def room_people(self, room: RoutingRoom) -> set[str]:
+        """Concept: the roster, people and recent messages a room's recipients are chosen from.
+        Contract: returns the email addresses of the room's people. No lock.
+        """
 
-    def people(self, emails: set[str]) -> Sequence[RoutingPerson]: ...
+    # [DRIVEN-PORT]: RoomRecipientFacts.people(emails)
+    def people(self, emails: set[str]) -> Sequence[RoutingPerson]:
+        """Concept: the roster, people and recent messages a room's recipients are chosen from.
+        Contract: returns the Workspace's collaborators among the emails, with their display names. No lock.
+        """
 
-    def collaboration(self, room: RoutingRoom) -> RoomCollaboration: ...
+    # [DRIVEN-PORT]: RoomRecipientFacts.collaboration(room)
+    def collaboration(self, room: RoutingRoom) -> RoomCollaboration:
+        """Concept: the roster, people and recent messages a room's recipients are chosen from.
+        Contract: returns the room's collaboration settings; empty when thread collaboration is switched
+        off. No lock.
+        """
 
-    def recent_turns(self, room: RoutingRoom, before: Message) -> Sequence[Message]: ...
+    # [DRIVEN-PORT]: RoomRecipientFacts.recent_turns(room, before)
+    def recent_turns(self, room: RoutingRoom, before: Message) -> Sequence[Message]:
+        """Concept: the roster, people and recent messages a room's recipients are chosen from.
+        Contract: returns the room's latest chat messages of people and agents before the message's time,
+        oldest first, leaving out the message itself, recalled messages and routing messages. No lock.
+        """
 
-    def latest_human_routing(self, room: RoutingRoom) -> dict: ...
+    # [DRIVEN-PORT]: RoomRecipientFacts.latest_human_routing(room)
+    def latest_human_routing(self, room: RoutingRoom) -> dict:
+        """Concept: the roster, people and recent messages a room's recipients are chosen from.
+        Contract: returns the metadata of the room's newest person message; empty when there is none.
+        No lock.
+        """
 
-    def agent_timeout(self) -> timedelta: ...
+    # [DRIVEN-PORT]: RoomRecipientFacts.agent_timeout()
+    def agent_timeout(self) -> timedelta:
+        """Concept: the roster, people and recent messages a room's recipients are chosen from.
+        Contract: returns how long after its last heartbeat an agent still counts as online.
+        """
 
-    def routing_enabled(self) -> bool: ...
+    # [DRIVEN-PORT]: RoomRecipientFacts.routing_enabled()
+    def routing_enabled(self) -> bool:
+        """Concept: the roster, people and recent messages a room's recipients are chosen from.
+        Contract: answers whether model routing is switched on for this server.
+        """
 
 
 class RoutingClient(Enum):
@@ -124,9 +165,21 @@ class RoutingQuestion:
 
 
 class RecipientModel(Protocol):
-    def client(self, *, human_stop: bool) -> RoutingClient | None: ...
+    # [DRIVEN-PORT]: RecipientModel.client(*, human_stop)
+    def client(self, *, human_stop: bool) -> RoutingClient | None:
+        """Concept: the model that picks who answers a room message.
+        Contract: returns the dedicated client for a person's message when a dedicated router model and its
+        key are set, otherwise the general client when its key is set, otherwise None.
+        """
 
-    async def decide(self, client: RoutingClient, question: RoutingQuestion) -> RoutingDecision: ...
+    # [DRIVEN-PORT]: RecipientModel.decide(client, question)
+    async def decide(self, client: RoutingClient, question: RoutingQuestion) -> RoutingDecision:
+        """Concept: the model that picks who answers a room message.
+        Contract: asks the client's model and returns its choice: an agent to assign, stop, ask, or
+        unselected for an answer out of form. The dedicated client falls back to the general model when
+        it fails or answers out of form. Any other failure answers unavailable.
+        Not guaranteed: that an assigned agent is a candidate; Business Logic checks it.
+        """
 
 
 class RoomRecipientSelection:

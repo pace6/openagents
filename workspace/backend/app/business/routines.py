@@ -41,7 +41,14 @@ class RoutineCaller:
 
 
 class RoutineRequestPort(Protocol):
-    def authorize_request(self, workspace: WorkspaceRef | None, credentials: WorkspaceCredentials) -> RoutineCaller: ...
+    # [DRIVING-PORT]: RoutineRequestPort.authorize_request(workspace, credentials)
+    def authorize_request(self, workspace: WorkspaceRef | None, credentials: WorkspaceCredentials) -> RoutineCaller:
+        """Use case: E1.
+        Concept: the caller of a routine request.
+        Contract: returns the Workspace's id and whether the credentials may make a request there; no
+        Workspace and not allowed when the Workspace is missing. It refuses nothing itself. Boundary
+        (app/boundary/routines.py) calls it.
+        """
 
 
 class RoutineRequestOperations:
@@ -189,33 +196,162 @@ class QueueHistory:
 
 
 class Routines(Protocol):
-    def get(self, routine_id: str) -> Routine | None: ...
-    def for_cancel(self, routine_id: str) -> Routine | None: ...
-    def lock_for_run(self, routine_id: str) -> Routine | None: ...
+    # [DRIVEN-PORT]: Routines.get(routine_id)
+    def get(self, routine_id: str) -> Routine | None:
+        """Concept: a routine, its schedule and the runs it fired.
+        Contract: returns the Workspace's routine with the id, any status, or None. No lock.
+        """
+
+    # [DRIVEN-PORT]: Routines.for_cancel(routine_id)
+    def for_cancel(self, routine_id: str) -> Routine | None:
+        """Concept: a routine, its schedule and the runs it fired.
+        Contract: returns the routine with the id in any Workspace, or None. No lock.
+        """
+
+    # [DRIVEN-PORT]: Routines.lock_for_run(routine_id)
+    def lock_for_run(self, routine_id: str) -> Routine | None:
+        """Concept: a routine, its schedule and the runs it fired.
+        Contract: returns the Workspace's routine with the id, locked until commit, or None.
+        """
+
+    # [DRIVEN-PORT]: Routines.save(routine, *, previous, supplied)
     def save(self, routine: Routine, *, previous: Routine | None = None,
-             supplied: tuple[str, ...] = ()) -> None: ...
-    def list(self, status: str | None, channel: str | None) -> list[Routine]: ...
-    def for_source_room(self, channel: str) -> list[Routine]: ...
-    def runs(self, routine: Routine, limit: int) -> list[RoutineFire]: ...
-    def due(self, now: datetime) -> list[Routine]: ...
-    def claim_due(self, routine_id: str, now: datetime, next_fire: datetime) -> bool: ...
-    def latest_fire(self, workspace: str, room: str) -> int | None: ...
-    def answered(self, workspace: str, room: str, agent: str, after: int) -> bool: ...
-    def recent_runs(self, workspace: str, room: str, agent: str) -> QueueHistory: ...
-    def stamp_fire(self, routine_id: str, when: datetime) -> None: ...
+             supplied: tuple[str, ...] = ()) -> None:
+        """Concept: a routine, its schedule and the runs it fired.
+        Contract: without previous, stages a new routine; with it, stages only the fields that differ from
+        previous, and marks the row changed when supplied names fields the request assigned. The caller
+        owns commit.
+        """
+
+    # [DRIVEN-PORT]: Routines.list(status, channel)
+    def list(self, status: str | None, channel: str | None) -> list[Routine]:
+        """Concept: a routine, its schedule and the runs it fired.
+        Contract: returns the Workspace's routines of the status, or every one not cancelled, whose source
+        or queue room is the channel when one is given, soonest next fire first. No lock.
+        """
+
+    # [DRIVEN-PORT]: Routines.for_source_room(channel)
+    def for_source_room(self, channel: str) -> list[Routine]:
+        """Concept: a routine, its schedule and the runs it fired.
+        Contract: returns the Workspace's routines not cancelled whose source room is the channel, oldest
+        first. No lock.
+        """
+
+    # [DRIVEN-PORT]: Routines.runs(routine, limit)
+    def runs(self, routine: Routine, limit: int) -> list[RoutineFire]:
+        """Concept: a routine, its schedule and the runs it fired.
+        Contract: returns the routine's latest fires, up to the limit, each with the time of the next fire
+        in its room and up to 100 replies of the routine's agent between them. No lock.
+        """
+
+    # [DRIVEN-PORT]: Routines.due(now)
+    def due(self, now: datetime) -> list[Routine]:
+        """Concept: a routine, its schedule and the runs it fired.
+        Contract: returns up to 50 active routines of any Workspace whose next fire is at or before now.
+        No lock.
+        """
+
+    # [DRIVEN-PORT]: Routines.claim_due(routine_id, now, next_fire)
+    def claim_due(self, routine_id: str, now: datetime, next_fire: datetime) -> bool:
+        """Concept: a routine, its schedule and the runs it fired.
+        Contract: moves an active routine that is still due to its next fire, and answers whether this call
+        moved it, so only one claimer fires it. The caller owns commit.
+        """
+
+    # [DRIVEN-PORT]: Routines.latest_fire(workspace, room)
+    def latest_fire(self, workspace: str, room: str) -> int | None:
+        """Concept: a routine, its schedule and the runs it fired.
+        Contract: returns the time of the newest routine fire in the room, or None. No lock.
+        """
+
+    # [DRIVEN-PORT]: Routines.answered(workspace, room, agent, after)
+    def answered(self, workspace: str, room: str, agent: str, after: int) -> bool:
+        """Concept: a routine, its schedule and the runs it fired.
+        Contract: answers whether the agent posted a chat message in the room after the time. No lock.
+        """
+
+    # [DRIVEN-PORT]: Routines.recent_runs(workspace, room, agent)
+    def recent_runs(self, workspace: str, room: str, agent: str) -> QueueHistory:
+        """Concept: a routine, its schedule and the runs it fired.
+        Contract: returns the times of the room's newest 8 routine fires and the agent's replies since the
+        oldest of them. No lock.
+        """
+
+    # [DRIVEN-PORT]: Routines.stamp_fire(routine_id, when)
+    def stamp_fire(self, routine_id: str, when: datetime) -> None:
+        """Concept: a routine, its schedule and the runs it fired.
+        Contract: stages the routine's last fire time. The caller owns commit.
+        """
 
 
 class RoutineContext(Protocol):
-    async def prepare(self, name: str, message: str, schedule: str, history: str | None) -> str: ...
+    # [DRIVEN-PORT]: RoutineContext.prepare(name, message, schedule, history)
+    async def prepare(self, name: str, message: str, schedule: str, history: str | None) -> str:
+        """Concept: the instructions an agent receives each time its routine fires.
+        Contract: returns instructions the model writes from the routine's name, task, schedule and the
+        conversation history; the plain fallback text when no model key is set or the model fails.
+        """
 
 
 class RoutinePort(Protocol):
-    async def agree_routine(self, caller: RoutineCaller, agreement: CreateRoutine | EditRoutine) -> Routine: ...
-    def routine_for_cancel(self, routine_id: str) -> Routine: ...
-    def control_routine(self, caller: RoutineCaller, control: CancelRoutine | QueueRoutine) -> None: ...
-    def list_routines(self, caller: RoutineCaller, status: str | None, channel: str | None) -> list[ListedRoutine]: ...
-    def list_runs(self, caller: RoutineCaller, routine_id: str, limit: int) -> list[RoutineRun]: ...
-    def source_room_summary(self, channel: str) -> list[RoutineSummary]: ...
+    # [DRIVING-PORT]: RoutinePort.agree_routine(caller, agreement)
+    async def agree_routine(self, caller: RoutineCaller, agreement: CreateRoutine | EditRoutine) -> Routine:
+        """Use case: E1.
+        Concept: an agent's agreement to do a task on a schedule, created or edited.
+        Contract: in one unit of work, creates the routine for the source agent, or edits it, and commits;
+        returns the saved routine. A new agent gets its routine queue room when it has none. Instructions
+        are written by the model unless given; an edit rewrites them when the task changed and keeps
+        given ones otherwise. It refuses a missing Workspace (404), bad credentials (401), a missing or
+        cancelled routine (404, 400), an invalid schedule, time zone or status (400), a missing source
+        (400), a source that is not a member (403), the built-in assistant (403) and a missing source
+        room (400). Any error rolls back. Routers (app/routers/routines.py) call it.
+        """
+
+    # [DRIVING-PORT]: RoutinePort.routine_for_cancel(routine_id)
+    def routine_for_cancel(self, routine_id: str) -> Routine:
+        """Use case: E1.
+        Concept: the routine a cancel request names.
+        Contract: returns the routine with the id, in any Workspace; it refuses a missing one (404). It opens
+        no unit of work. Boundary (app/boundary/routines.py) calls it.
+        """
+
+    # [DRIVING-PORT]: RoutinePort.control_routine(caller, control)
+    def control_routine(self, caller: RoutineCaller, control: CancelRoutine | QueueRoutine) -> None:
+        """Use case: E1.
+        Concept: cancelling a routine, or running it now.
+        Contract: in one unit of work, cancels the routine, or locks it and moves its next fire to now, and
+        commits. It refuses a missing Workspace for a cancel (404), bad credentials (401), a routine of
+        another Workspace or a missing one (404), a routine already cancelled (400) and running one that is
+        not active (400). Any error rolls back. Routers (app/routers/routines.py) and Boundary
+        (app/boundary/routines.py) call it.
+        """
+
+    # [DRIVING-PORT]: RoutinePort.list_routines(caller, status, channel)
+    def list_routines(self, caller: RoutineCaller, status: str | None, channel: str | None) -> list[ListedRoutine]:
+        """Use case: E1.
+        Concept: the Workspace's routines with their latest run.
+        Contract: returns the routines of the status, or every one not cancelled, of the channel when one is
+        given, each with its latest run's outcome. It refuses a missing Workspace (404) and bad
+        credentials (401). Routers (app/routers/routines.py) call it.
+        """
+
+    # [DRIVING-PORT]: RoutinePort.list_runs(caller, routine_id, limit)
+    def list_runs(self, caller: RoutineCaller, routine_id: str, limit: int) -> list[RoutineRun]:
+        """Use case: E1.
+        Concept: a routine's recent runs and their outcomes.
+        Contract: returns the routine's latest runs up to the limit, each responded, failed, waiting, or
+        unanswered once a later fire came or 30 minutes passed, with the first answer's text cut to 2000
+        characters. It refuses bad credentials (401) and a missing routine (404). Routers
+        (app/routers/routines.py) call it.
+        """
+
+    # [DRIVING-PORT]: RoutinePort.source_room_summary(channel)
+    def source_room_summary(self, channel: str) -> list[RoutineSummary]:
+        """Use case: E1.
+        Concept: the routines a room started.
+        Contract: returns the routines not cancelled whose source room is the channel, oldest first, with
+        their schedule and fire times. It checks no credential. Boundary (app/boundary/routines.py) calls it.
+        """
 
 
 def fallback_context(name: str, message: str, schedule: str) -> str:

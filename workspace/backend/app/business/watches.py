@@ -161,61 +161,250 @@ class SavedWake:
 
 
 class WatchWork(Protocol):
-    def begin(self) -> AbstractContextManager[None]: ...
-    def expiry(self) -> AbstractContextManager[None]: ...
+    # [DRIVEN-PORT]: WatchWork.begin()
+    def begin(self) -> AbstractContextManager[None]:
+        """Concept: the Watch read and write scope.
+        Contract: joins the transaction the reads opened, or opens one, for a write; rolls back on an
+        unhandled failure.
+        """
+
+    # [DRIVEN-PORT]: WatchWork.expiry()
+    def expiry(self) -> AbstractContextManager[None]:
+        """Concept: the Watch read and write scope.
+        Contract: opens a savepoint for an expiry while the due pass carries timer writes, keeping their
+        pending effects; nothing otherwise.
+        """
+
+    # [DRIVEN-PORT]: WatchWork.reading(workspace)
     def reading(self, workspace: str) -> AbstractContextManager[None]:
-        """Make `workspace` the Workspace that Rooms, Agents and Access read, for one watch step."""
-        ...
-    def commit(self) -> None: ...
-    def rollback(self) -> None: ...
+        """Concept: the Watch read and write scope.
+        Contract: makes the Workspace the one Rooms, Agents and Access read on the watch's session, for one
+        watch step.
+        """
+
+    # [DRIVEN-PORT]: WatchWork.commit()
+    def commit(self) -> None:
+        """Concept: the Watch read and write scope.
+        Contract: releases an expiry savepoint, then commits the session's transaction.
+        Not guaranteed: a commit after a database failure that also invalidates the outer transaction.
+        """
+
+    # [DRIVEN-PORT]: WatchWork.rollback()
+    def rollback(self) -> None:
+        """Concept: the Watch read and write scope.
+        Contract: rolls back an expiry savepoint, keeping the earlier timer writes and restoring their
+        pending effects; without a savepoint, rolls back the session's transaction.
+        """
 
 
 class Watches(Protocol):
-    def get(self, watch_id: str) -> WatchRecord | None: ...
-    def find_active(self, enrollment: WatchEnrollment) -> WatchRecord | None: ...
-    def active_for(self, workspace: str, watcher: str) -> list[str]: ...
-    def list_active(self, workspace: str, watcher: str | None, origin: str | None) -> list[WatchRecord]: ...
-    def save(self, enrollment: WatchEnrollment, fires: int, watch_id: str | None = None) -> str: ...
-    def matching(self, workspace: str, origin: str, sender: str) -> list[WatchRecord]: ...
-    def record_fire(self, watches: list[WatchRecord]) -> None: ...
-    def expired(self, now: datetime, limit: int) -> list[str]: ...
-    def set_status(self, watch_id: str, status: str) -> None: ...
+    # [DRIVEN-PORT]: Watches.get(watch_id)
+    def get(self, watch_id: str) -> WatchRecord | None:
+        """Concept: a watch on a participant's progress.
+        Contract: returns the watch with the id, or None. No lock.
+        """
+
+    # [DRIVEN-PORT]: Watches.find_active(enrollment)
+    def find_active(self, enrollment: WatchEnrollment) -> WatchRecord | None:
+        """Concept: a watch on a participant's progress.
+        Contract: returns an active watch of the same Workspace, watcher, origin and subject, overdue ones
+        included, or None. No lock.
+        Not guaranteed: one enrollment under concurrent monitor requests.
+        """
+
+    # [DRIVEN-PORT]: Watches.active_for(workspace, watcher)
+    def active_for(self, workspace: str, watcher: str) -> list[str]:
+        """Concept: a watch on a participant's progress.
+        Contract: returns the ids of the watcher's active watches. No lock.
+        """
+
+    # [DRIVEN-PORT]: Watches.list_active(workspace, watcher, origin)
+    def list_active(self, workspace: str, watcher: str | None, origin: str | None) -> list[WatchRecord]:
+        """Concept: a watch on a participant's progress.
+        Contract: returns the Workspace's active watches, of the watcher and origin when given, soonest
+        expiry first. No lock.
+        """
+
+    # [DRIVEN-PORT]: Watches.save(enrollment, fires, watch_id)
+    def save(self, enrollment: WatchEnrollment, fires: int, watch_id: str | None = None) -> str:
+        """Concept: a watch on a participant's progress.
+        Contract: stages a new watch, or the refresh of the given one (expiry, fire limit, fire count and
+        note); returns its id. The caller owns commit.
+        """
+
+    # [DRIVEN-PORT]: Watches.matching(workspace, origin, sender)
+    def matching(self, workspace: str, origin: str, sender: str) -> list[WatchRecord]:
+        """Concept: a watch on a participant's progress.
+        Contract: returns the Workspace's active watches on the room or on the sending agent. No lock.
+        """
+
+    # [DRIVEN-PORT]: Watches.record_fire(watches)
+    def record_fire(self, watches: list[WatchRecord]) -> None:
+        """Concept: a watch on a participant's progress.
+        Contract: stages each watch's fire count, fire time and status, and flushes. The caller owns commit.
+        """
+
+    # [DRIVEN-PORT]: Watches.expired(now, limit)
+    def expired(self, now: datetime, limit: int) -> list[str]:
+        """Concept: a watch on a participant's progress.
+        Contract: returns up to the limit of active watch ids of any Workspace whose expiry is at or before
+        now. No lock.
+        Not guaranteed: an order, or that another scheduler does not pick the same watches.
+        """
+
+    # [DRIVEN-PORT]: Watches.set_status(watch_id, status)
+    def set_status(self, watch_id: str, status: str) -> None:
+        """Concept: a watch on a participant's progress.
+        Contract: stages the watch's status and flushes. The caller owns commit.
+        """
 
 
 class WatchAccess(Protocol):
-    def readers(self, workspace: str, name: str) -> OriginReaders: ...
-    def acting_person(self, workspace: str, name: str) -> str | None: ...
-    def event_write_allowed(self, workspace: str) -> bool: ...
+    # [DRIVEN-PORT]: WatchAccess.readers(workspace, name)
+    def readers(self, workspace: str, name: str) -> OriginReaders:
+        """Concept: Watch audience facts.
+        Contract: returns the room's people and owner, and whether it is a personal assistant room with
+        neither. No lock.
+        Not guaranteed: everyone who can read the room through Workspace grants.
+        """
+
+    # [DRIVEN-PORT]: WatchAccess.acting_person(workspace, name)
+    def acting_person(self, workspace: str, name: str) -> str | None:
+        """Concept: Watch audience facts.
+        Contract: returns the owner of a personal assistant room, or None for any other room. No lock.
+        """
+
+    # [DRIVEN-PORT]: WatchAccess.event_write_allowed(workspace)
+    def event_write_allowed(self, workspace: str) -> bool:
+        """Concept: Watch audience facts.
+        Contract: answers whether the loaded Workspace's shared credential may write an event, with no
+        bearer and the member minimum.
+        Not guaranteed: that the answer stays true after the read.
+        """
 
 
 class WatchSubjects(Protocol):
-    def exists(self, workspace: str, subject: WatchSubject) -> bool: ...
-    def workspace_state(self, workspace: str) -> Literal["missing", "deleted", "available"]: ...
-    def sender_is_guest(self, workspace: str, sender: str) -> bool: ...
-    def task(self, workspace: str, room: str) -> SubjectTask | None: ...
-    def title(self, workspace: str, room: str) -> str | None: ...
+    # [DRIVEN-PORT]: WatchSubjects.exists(workspace, subject)
+    def exists(self, workspace: str, subject: WatchSubject) -> bool:
+        """Concept: facts about the watched subject and its reply.
+        Contract: answers whether the room, or the Workspace's agent member, exists. No lock.
+        """
+
+    # [DRIVEN-PORT]: WatchSubjects.workspace_state(workspace)
+    def workspace_state(self, workspace: str) -> Literal["missing", "deleted", "available"]:
+        """Concept: facts about the watched subject and its reply.
+        Contract: answers whether the Workspace is missing, deleted or available, and keeps it loaded for
+        later reads. No lock.
+        """
+
+    # [DRIVEN-PORT]: WatchSubjects.sender_is_guest(workspace, sender)
+    def sender_is_guest(self, workspace: str, sender: str) -> bool:
+        """Concept: facts about the watched subject and its reply.
+        Contract: answers whether the sending agent is a guest's agent. No lock.
+        """
+
+    # [DRIVEN-PORT]: WatchSubjects.task(workspace, room)
+    def task(self, workspace: str, room: str) -> SubjectTask | None:
+        """Concept: facts about the watched subject and its reply.
+        Contract: returns the title and column of the Kanban task the room works on, or None. No lock.
+        """
+
+    # [DRIVEN-PORT]: WatchSubjects.title(workspace, room)
+    def title(self, workspace: str, room: str) -> str | None:
+        """Concept: facts about the watched subject and its reply.
+        Contract: returns the room's title, or None. No lock.
+        """
 
 
 class WatchMessages(Protocol):
-    async def stage(self, wake: Wake) -> SavedWake: ...
+    # [DRIVEN-PORT]: WatchMessages.stage(wake)
+    async def stage(self, wake: Wake) -> SavedWake:
+        """Concept: the wake post in its origin room.
+        Contract: stages the wake through room post staging in the caller's transaction, with the shared
+        Workspace credential; a room-post refusal is raised as WakeRefused. The caller owns commit.
+        Not guaranteed: that a flushed post is durable before the commit.
+        """
 
 
 class WatchDelivery(Protocol):
-    def publish(self, workspace: str, wake: SavedWake) -> None: ...
-    async def dispatch(self, workspace: str, wake: SavedWake, *, wait: bool) -> None: ...
+    # [DRIVEN-PORT]: WatchDelivery.publish(workspace, wake)
+    def publish(self, workspace: str, wake: SavedWake) -> None:
+        """Concept: the effects of a committed wake.
+        Contract: tries, each on its own, to clear the Workspace's poll cache and to publish the wake.
+        Not guaranteed: that a subscriber receives it.
+        """
+
+    # [DRIVEN-PORT]: WatchDelivery.dispatch(workspace, wake, *, wait)
+    async def dispatch(self, workspace: str, wake: SavedWake, *, wait: bool) -> None:
+        """Concept: the effects of a committed wake.
+        Contract: invokes the hosted target of the wake, waiting for it when wait, otherwise scheduling it.
+        Not guaranteed: hosted completion, including when the due pass's loop ends first.
+        """
 
 
 class WatchFollowUp(Protocol):
-    def wake_watchers(self, workspace: str, item: WatchItem) -> None: ...
+    # [DRIVING-PORT]: WatchFollowUp.wake_watchers(workspace, item)
+    def wake_watchers(self, workspace: str, item: WatchItem) -> None:
+        """Use case: D4.
+        Concept: waking the agents that watch a room or an agent when it answers, completes or fails.
+        Contract: for an agent's nonempty chat or error in a room, wakes each watcher of that room or agent
+        once per origin room, in its own unit of work: it counts the fires, exhausting a watch at its limit,
+        and posts the wake in the origin, then publishes and dispatches it. It skips a Watch message, a
+        guest agent, a missing or deleted Workspace, the watcher's own reply, a reply in the origin, an
+        expired watch, and an origin whose readers may not all read the source room. A refused or failed
+        wake rolls back its group. It commits once more after the groups. Boundary
+        (app/boundary/watches.py) calls it, and so does the startup wiring's follow-up runner.
+        Not guaranteed: that the hosted watcher runs.
+        """
 
 
 class WatchPort(WatchFollowUp, Protocol):
-    def monitor(self, caller: WatchCaller, request: MonitorRequest) -> tuple[WatchRecord, bool]: ...
-    def list_watches(self, caller: WatchCaller, source: str | None, channel: str | None) -> list[WatchRecord]: ...
-    def workspace_for_watch(self, watch_id: str) -> str: ...
-    def stop_watch(self, caller: WatchCaller, watch_id: str) -> None: ...
-    def expired_watches(self, now: datetime, limit: int) -> list[str]: ...
-    async def expire_watch(self, watch_id: str) -> None: ...
+    # [DRIVING-PORT]: WatchPort.monitor(caller, request)
+    def monitor(self, caller: WatchCaller, request: MonitorRequest) -> tuple[WatchRecord, bool]:
+        """Use case: D4.
+        Concept: an agent watching a room or an agent for progress, reported in its origin room.
+        Contract: in one unit of work, saves the watch, or refreshes the matching active one (resetting its
+        fires and keeping its note when none is given), and commits; returns it and whether it was a
+        refresh. The duration is 120 minutes by default, 1 to 1440; the fire limit 10 by default, 1 to 50;
+        the note at most 500 characters. Unless the caller is the machine, it must read the origin and an
+        existing subject room, or use an existing subject agent. It refuses an unknown Workspace (404), bad
+        credentials (401), a source that is not an agent or no origin (400), missing access (403), a
+        self-watch (400), a missing subject (404) and a 21st active watch of the watcher (400). Routers
+        (app/routers/watches.py) call it.
+        """
+
+    # [DRIVING-PORT]: WatchPort.list_watches(caller, source, channel)
+    def list_watches(self, caller: WatchCaller, source: str | None, channel: str | None) -> list[WatchRecord]:
+        """Use case: D4.
+        Concept: the active watches a participant may see.
+        Contract: returns the Workspace's active watches, overdue ones included, of the watcher and origin
+        when given, soonest expiry first; a caller that is not the machine sees only those whose origin it
+        may read. It refuses an unknown Workspace (404) and bad credentials (401). Routers
+        (app/routers/watches.py) call it.
+        """
+
+    # [DRIVING-PORT]: WatchPort.workspace_for_watch(watch_id)
+    def workspace_for_watch(self, watch_id: str) -> str:
+        """Use case: D4.
+        Concept: the Workspace of a watch, found before its stop is authorized.
+        Contract: returns the watch's Workspace id. It refuses a missing watch or Workspace (404). Boundary
+        (app/boundary/watches.py) calls it.
+        """
+
+    # [DRIVING-PORT]: WatchPort.stop_watch(caller, watch_id)
+    def stop_watch(self, caller: WatchCaller, watch_id: str) -> None:
+        """Use case: D4.
+        Concept: a participant stopping an active watch.
+        Contract: in one unit of work, marks the watch stopped and commits. It refuses a missing watch or
+        Workspace (404), bad credentials (401), a caller that is not the machine and may not read the
+        watch's origin (403), and an inactive watch (400). Routers (app/routers/watches.py) call it.
+        """
+
+    def expired_watches(self, now: datetime, limit: int) -> list[str]:
+        """The ids of up to `limit` active watches due by now. Only the due job calls it."""
+
+    async def expire_watch(self, watch_id: str) -> None:
+        """Closes an expired watch; a watch that never fired gets one final wake. Only the due job calls it."""
 
 
 async def expire_watch_batch(watches: WatchPort, now: datetime, limit: int) -> int:

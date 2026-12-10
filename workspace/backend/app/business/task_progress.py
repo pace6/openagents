@@ -108,22 +108,58 @@ class TaskProgressState:
 
 
 class TaskProgressStore(Protocol):
-    def read(self, message: Message) -> TaskProgressState | None: ...
+    # [DRIVEN-PORT]: TaskProgressStore.read(message)
+    def read(self, message: Message) -> TaskProgressState | None:
+        """Concept: the Kanban task a room works on, and its column.
+        Contract: returns the task of the message's room with its status, assignee and whether an approval
+        holds it; None when the room has no task. No lock.
+        """
 
-    def prompt(self, message: Message, task: TaskProgressState) -> str: ...
+    # [DRIVEN-PORT]: TaskProgressStore.prompt(message, task)
+    def prompt(self, message: Message, task: TaskProgressState) -> str:
+        """Concept: the Kanban task a room works on, and its column.
+        Contract: returns the classifier prompt from the task, the room's recent messages and the post's
+        content. No lock.
+        """
 
-    def end_read(self) -> None: ...
+    # [DRIVEN-PORT]: TaskProgressStore.end_read()
+    def end_read(self) -> None:
+        """Concept: the Kanban task a room works on, and its column.
+        Contract: rolls back the reads, so no transaction stays open while the model runs.
+        """
 
+    # [DRIVEN-PORT]: TaskProgressStore.move(task, status, *, notify, after_commit)
     def move(self, task: TaskProgressState, status: str, *, notify: bool,
-             after_commit: Callable[[Callable[[], None]], None]) -> None: ...
+             after_commit: Callable[[Callable[[], None]], None]) -> None:
+        """Concept: the Kanban task a room works on, and its column.
+        Contract: locks the task until commit and stages it at the bottom of the status's column; when
+        notify, stages the notification of a move to Need Input or Done, with its push after commit.
+        Nothing for a task that is gone. The caller owns commit.
+        """
 
 
 class TaskProgressModel(Protocol):
-    async def classify(self, prompt: str, task_id: str) -> str: ...
+    # [DRIVEN-PORT]: TaskProgressModel.classify(prompt, task_id)
+    async def classify(self, prompt: str, task_id: str) -> str:
+        """Concept: the model that reads a task's column from its agent's latest post.
+        Contract: returns done, need_input or in_progress; in_progress when model routing is off or the
+        model fails.
+        """
 
 
 class TaskProgressPort(Protocol):
-    async def classify_post(self, message: Message) -> None: ...
+    # [DRIVING-PORT]: TaskProgressPort.classify_post(message)
+    async def classify_post(self, message: Message) -> None:
+        """Use case: R5.
+        Concept: moving a Kanban task's card after its assigned agent posts in the task's room.
+        Contract: for a post by the task's assignee on a task not done, asks the model for the column,
+        outside a unit of work; a task held by an approval goes to Need Input without the model. When the
+        column changes, in one unit of work it moves the card, notifying unless an approval holds it, and
+        commits. Any error rolls back. It runs after the post's commit, in its own unit of work, through
+        the startup wiring's follow-up runner, which logs a failure. Boundary
+        (app/boundary/conversations.py), Infrastructure (app/infrastructure/postgres/room_messages.py) and
+        the hosted runtime (app/services/cloud_agent.py) start it.
+        """
 
 
 class TaskProgress:

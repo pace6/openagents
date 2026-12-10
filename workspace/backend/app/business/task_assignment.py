@@ -70,72 +70,133 @@ class TaskAssignmentRefused(Exception):
 
 
 class TaskCards(Protocol):
-    def task(self, task_id: str) -> TaskCard | None: ...
+    # [DRIVEN-PORT]: TaskCards.task(task_id)
+    def task(self, task_id: str) -> TaskCard | None:
+        """Concept: a board task card.
+        Contract: returns the Workspace's card with the id, or None. No lock.
+        """
 
+    # [DRIVEN-PORT]: TaskCards.next_position(status)
     def next_position(self, status: str) -> int:
-        """The bottom of a board column, counting the cards saved so far in this unit of work."""
-        ...
+        """Concept: a board task card.
+        Contract: returns the position below the last card of the column, counting the cards flushed so far
+        in this unit of work; 0 for an empty column. No lock.
+        """
 
+    # [DRIVEN-PORT]: TaskCards.save(card)
     def save(self, card: TaskCard) -> None:
-        """Stage the card's room, assignee, status and position, flushed for later reads."""
-        ...
+        """Concept: a board task card.
+        Contract: stages the card's room, assignee, status and position and flushes them for later reads.
+        The caller owns commit.
+        """
 
 
 class TaskRooms(Protocol):
+    # [DRIVEN-PORT]: TaskRooms.stage_room(name, title, master, agents, source)
     def stage_room(self, name: str, title: str, master: str | None, agents: Sequence[str], source: str) -> bool:
-        """Stage the task room with its agents; False when the room rules refuse it, with nothing staged."""
-        ...
+        """Concept: a task's room and its kickoff, staged in the task's unit of work.
+        Contract: stages the task room with its agents and master through room creation staging; False,
+        with nothing staged, when the room rules refuse it. The caller owns commit.
+        """
 
+    # [DRIVEN-PORT]: TaskRooms.stage_kickoff(room, source, content, attachments, agent, credential)
     def stage_kickoff(self, room: str, source: str, content: str, attachments: Sequence[FileView], agent: str,
                       credential: str | None) -> bool:
-        """Stage the kickoff with the leading-mention rule; False when the room refuses it."""
-        ...
+        """Concept: a task's room and its kickoff, staged in the task's unit of work.
+        Contract: stages the kickoff, with its attachments, addressed to the agent through room post staging
+        with the leading-mention rule and the given credential; False when the room refuses it. The caller
+        owns commit.
+        """
 
 
 class TaskIssueWork(Protocol):
+    # [DRIVEN-PORT]: TaskIssueWork.write_allowed(caller)
     def write_allowed(self, caller: TaskCaller) -> bool:
-        """Whether the caller may write in this Workspace's issues (a member role or more)."""
-        ...
+        """Concept: the Issue a task card belongs to.
+        Contract: answers whether the caller's credentials may write in the Workspace as at least a member.
+        """
 
+    # [DRIVEN-PORT]: TaskIssueWork.author(caller)
     def author(self, caller: TaskCaller) -> str | None:
-        """The caller as an issue author: the signed-in person, else the named source when it names a
-        person or an agent ("human:<x>" or "openagents:<x>", "human:user" when none is named); None otherwise."""
-        ...
+        """Concept: the Issue a task card belongs to.
+        Contract: returns the caller as an issue author's source: the signed-in person, else the named
+        source when it names a person or an agent ("human:user" when none is named); None otherwise.
+        """
 
+    # [DRIVEN-PORT]: TaskIssueWork.machine(caller)
     def machine(self, caller: TaskCaller) -> bool:
-        """Whether the caller is the Workspace's machine credential."""
-        ...
+        """Concept: the Issue a task card belongs to.
+        Contract: answers whether the caller is the Workspace's machine credential.
+        """
 
+    # [DRIVEN-PORT]: TaskIssueWork.issue(issue_id)
     def issue(self, issue_id: str) -> str:
-        """The issue's status; an unknown issue is refused as Issues refuses it."""
-        ...
+        """Concept: the Issue a task card belongs to.
+        Contract: returns the Issue's status; it refuses an unknown Issue as Issues refuses it.
+        """
 
+    # [DRIVEN-PORT]: TaskIssueWork.request_right(issue_id, agent, email)
     def request_right(self, issue_id: str, agent: str, email: str) -> str:
-        """The issue's request right for the agent and person: "no", "yes" or "approval"."""
-        ...
+        """Concept: the Issue a task card belongs to.
+        Contract: returns the Issue's request right for the agent and person: "no", "yes" or "approval".
+        """
 
-    def link(self, issue_id: str, room: str) -> None: ...
+    # [DRIVEN-PORT]: TaskIssueWork.link(issue_id, room)
+    def link(self, issue_id: str, room: str) -> None:
+        """Concept: the Issue a task card belongs to.
+        Contract: stages the room as the Issue's work room through Issue discussion; nothing when the Issue
+        or room is missing. The caller owns commit.
+        """
 
-    def context(self, issue_id: str | None, knowledge_ids: Sequence[str]) -> str: ...
+    # [DRIVEN-PORT]: TaskIssueWork.context(issue_id, knowledge_ids)
+    def context(self, issue_id: str | None, knowledge_ids: Sequence[str]) -> str:
+        """Concept: the Issue a task card belongs to.
+        Contract: returns the context text the kickoff carries, from the Issue and the named Knowledge
+        entries, through Issue discussion.
+        """
 
-    def attachments(self, issue_id: str | None, file_ids: Sequence[str]) -> list[FileView]: ...
+    # [DRIVEN-PORT]: TaskIssueWork.attachments(issue_id, file_ids)
+    def attachments(self, issue_id: str | None, file_ids: Sequence[str]) -> list[FileView]:
+        """Concept: the Issue a task card belongs to.
+        Contract: returns the files the kickoff attaches, through Issue discussion.
+        """
 
 
 class Workflows(Protocol):
-    def workflow(self, workflow_id: str) -> WorkflowPlan | None: ...
+    # [DRIVEN-PORT]: Workflows.workflow(workflow_id)
+    def workflow(self, workflow_id: str) -> WorkflowPlan | None:
+        """Concept: a workflow a task runs.
+        Contract: returns the Workspace's workflow with its steps, or None. No lock.
+        """
 
+    # [DRIVEN-PORT]: Workflows.resume_or_restart(room, workflow_id, prev_output, attachments)
     def resume_or_restart(self, room: str, workflow_id: str, prev_output: str,
                           attachments: Sequence[FileView]) -> None:
-        """Today's Run semantics in services/workflow.py: leave a running run, resume a paused one, else start.
-
-        It is legacy code: it commits the unit of work itself when it posts a step, before the caller's
-        own commit.
+        """Concept: a workflow a task runs.
+        Contract: leaves a running run in the room as it is, resumes a paused one, or starts a new one with
+        the previous output and attachments.
+        Not guaranteed: the caller's commit boundary; posting a step commits the unit of work itself,
+        before the caller's own commit.
         """
-        ...
 
 
 class TaskAssignmentPort(Protocol):
-    def assign_task(self, caller: TaskCaller, task_id: str, agent: str | None) -> TaskCard: ...
+    # [DRIVING-PORT]: TaskAssignmentPort.assign_task(caller, task_id, agent)
+    def assign_task(self, caller: TaskCaller, task_id: str, agent: str | None) -> TaskCard:
+        """Use case: I3.
+        Concept: running a board task on an agent or a workflow.
+        Contract: finds or stages the task's room and commits it, then links it to the card and the Issue,
+        stages the kickoff addressed to the agent and commits, then moves the card to the bottom of In
+        Progress and commits; for a workflow it starts or resumes the workflow instead of a kickoff. A
+        reassignment makes the new agent the existing room's master. A caller whose credential may not
+        write events gets no new room and no kickoff. Returns the saved card. It refuses a missing card or
+        workflow (404), a caller who may not write in the Issue (403), a closed Issue (400), a source that
+        names no person or agent (422), an agent the Issue does not share with the caller (403), no agent
+        (400), an agent that is not a member (403) and a workflow without steps (400). Any error rolls back
+        what is not committed yet. Boundary (app/boundary/tasks.py) calls it.
+        Not guaranteed: one commit for the whole run; a failed kickoff or workflow start leaves the
+        committed room and loses the card's link.
+        """
 
 
 def bare_agent(name: str | None) -> str | None:

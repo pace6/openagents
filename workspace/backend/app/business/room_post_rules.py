@@ -60,35 +60,107 @@ class ActiveRoomWorkflow:
 
 
 class RoomRoutingFacts(Protocol):
-    def session_revoked(self, message: Message) -> bool: ...
+    # [DRIVEN-PORT]: RoomRoutingFacts.session_revoked(message)
+    def session_revoked(self, message: Message) -> bool:
+        """Concept: the sender, member and room facts a room post is routed with.
+        Contract: answers whether a bot's message comes from a revoked session; no for any other sender.
+        No lock.
+        """
 
-    def reply_requester(self, message: Message) -> str | None: ...
+    # [DRIVEN-PORT]: RoomRoutingFacts.reply_requester(message)
+    def reply_requester(self, message: Message) -> str | None:
+        """Concept: the sender, member and room facts a room post is routed with.
+        Contract: returns the email of the person a bot's reply answers for, or None. No lock.
+        """
 
-    def guest_person(self, source: str) -> bool: ...
+    # [DRIVEN-PORT]: RoomRoutingFacts.guest_person(source)
+    def guest_person(self, source: str) -> bool:
+        """Concept: the sender, member and room facts a room post is routed with.
+        Contract: answers whether the source is a guest's address.
+        """
 
-    def failure_report(self, message: Message) -> bool: ...
+    # [DRIVEN-PORT]: RoomRoutingFacts.failure_report(message)
+    def failure_report(self, message: Message) -> bool:
+        """Concept: the sender, member and room facts a room post is routed with.
+        Contract: answers whether the message is an agent's report of a failed run.
+        """
 
-    def identity(self, message: Message) -> RoomPostingIdentity: ...
+    # [DRIVEN-PORT]: RoomRoutingFacts.identity(message)
+    def identity(self, message: Message) -> RoomPostingIdentity:
+        """Concept: the sender, member and room facts a room post is routed with.
+        Contract: returns the poster as the entry sees it: a person's email and display name, whether the
+        source is a guest, whether mentions are checked against the poster's access (a person's email or a
+        bearer credential), and the entry's switches for deferred routing and explicit mentions.
+        """
 
-    def agents(self) -> tuple[RoomAgent, ...]: ...
+    # [DRIVEN-PORT]: RoomRoutingFacts.agents()
+    def agents(self) -> tuple[RoomAgent, ...]:
+        """Concept: the sender, member and room facts a room post is routed with.
+        Contract: returns every agent member of the Workspace, removed ones included, with its display
+        name and type. No lock.
+        """
 
-    def attach_reply(self, message: Message, room: Room | None) -> None: ...
+    # [DRIVEN-PORT]: RoomRoutingFacts.attach_reply(message, room)
+    def attach_reply(self, message: Message, room: Room | None) -> None:
+        """Concept: the sender, member and room facts a room post is routed with.
+        Contract: adds to a person's message the reply details of the message it cites.
+        """
 
-    def service_target(self, message: Message, room: Room, email: str | None) -> str: ...
+    # [DRIVEN-PORT]: RoomRoutingFacts.service_target(message, room, email)
+    def service_target(self, message: Message, room: Room, email: str | None) -> str:
+        """Concept: the sender, member and room facts a room post is routed with.
+        Contract: returns the agent of the room's service when the poster may use that service, and puts
+        the poster's email on the message; it refuses otherwise (EventRejected, service_access_denied).
+        """
 
-    def hidden_agents(self, email: str | None) -> set[str]: ...
+    # [DRIVEN-PORT]: RoomRoutingFacts.hidden_agents(email)
+    def hidden_agents(self, email: str | None) -> set[str]:
+        """Concept: the sender, member and room facts a room post is routed with.
+        Contract: returns the names of the agents hidden from the person. No lock.
+        """
 
-    def request_modes(self, room: Room, email: str | None) -> dict[str, SharingMode]: ...
+    # [DRIVEN-PORT]: RoomRoutingFacts.request_modes(room, email)
+    def request_modes(self, room: Room, email: str | None) -> dict[str, SharingMode]:
+        """Concept: the sender, member and room facts a room post is routed with.
+        Contract: returns, for each agent member of the Workspace, the person's request mode for it in the
+        room. No lock.
+        """
 
-    def blocked_notice(self, room: Room, agent: str) -> RoomNotice: ...
+    # [DRIVEN-PORT]: RoomRoutingFacts.blocked_notice(room, agent)
+    def blocked_notice(self, room: Room, agent: str) -> RoomNotice:
+        """Concept: the sender, member and room facts a room post is routed with.
+        Contract: returns the notice that tells the poster the agent needs access first.
+        """
 
-    def workflow(self, room: Room) -> ActiveRoomWorkflow | None: ...
+    # [DRIVEN-PORT]: RoomRoutingFacts.workflow(room)
+    def workflow(self, room: Room) -> ActiveRoomWorkflow | None:
+        """Concept: the sender, member and room facts a room post is routed with.
+        Contract: returns the room's running workflow with its current step's agent (none for a person's
+        step or the built-in assistant), or None when no workflow runs. No lock.
+        """
 
-    def stopped(self, room: Room) -> bool: ...
+    # [DRIVEN-PORT]: RoomRoutingFacts.stopped(room)
+    def stopped(self, room: Room) -> bool:
+        """Concept: the sender, member and room facts a room post is routed with.
+        Contract: answers whether a Stop applies to the room: one among the newest 50 commands after the
+        room's last person post that names the room or no room. When the history cannot be read it answers
+        no. No lock.
+        """
 
-    def review_handoff(self, message: Message, room: Room) -> list[str] | None: ...
+    # [DRIVEN-PORT]: RoomRoutingFacts.review_handoff(message, room)
+    def review_handoff(self, message: Message, room: Room) -> list[str] | None:
+        """Concept: the sender, member and room facts a room post is routed with.
+        Contract: returns the room's agents that review the answering agent's work on the latest person
+        request and that the requester may use without approval; an empty list when automatic review is off
+        or does not apply. It locks the room until commit, and records the handoff once on the request and
+        the message. The caller owns commit.
+        """
 
-    def completion_enabled(self) -> bool: ...
+    # [DRIVEN-PORT]: RoomRoutingFacts.completion_enabled()
+    def completion_enabled(self) -> bool:
+        """Concept: the sender, member and room facts a room post is routed with.
+        Contract: answers whether completion routing is switched on for this server.
+        """
 
 
 

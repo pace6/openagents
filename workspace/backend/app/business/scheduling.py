@@ -81,48 +81,157 @@ class TimerCancellation:
 
 
 class Timers(Protocol):
-    def cancellation_target(self, timer_id: str) -> TimerCancellation | None: ...
-    def get(self, timer_id: str) -> Timer | None: ...
-    def add(self, timer: Timer) -> None: ...
-    def active(self, channel: str | None) -> list[Timer]: ...
-    def due(self, now: datetime) -> list[Timer]: ...
-    def set_status(self, timer: Timer | TimerCancellation, status: str) -> None: ...
+    # [DRIVEN-PORT]: Timers.cancellation_target(timer_id)
+    def cancellation_target(self, timer_id: str) -> TimerCancellation | None:
+        """Concept: an agent's one-shot timer.
+        Contract: returns the timer with the id, in any Workspace, with its status, and holds it for a
+        later status change in this unit of work; None when there is none. No lock.
+        """
+
+    # [DRIVEN-PORT]: Timers.get(timer_id)
+    def get(self, timer_id: str) -> Timer | None:
+        """Concept: an agent's one-shot timer.
+        Contract: returns the Workspace's timer with the id, or None. No lock.
+        """
+
+    # [DRIVEN-PORT]: Timers.add(timer)
+    def add(self, timer: Timer) -> None:
+        """Concept: an agent's one-shot timer.
+        Contract: stages the new timer. The caller owns commit.
+        """
+
+    # [DRIVEN-PORT]: Timers.active(channel)
+    def active(self, channel: str | None) -> list[Timer]:
+        """Concept: an agent's one-shot timer.
+        Contract: returns the Workspace's active timers, of the room when one is given, soonest first. No
+        lock.
+        """
+
+    # [DRIVEN-PORT]: Timers.due(now)
+    def due(self, now: datetime) -> list[Timer]:
+        """Concept: an agent's one-shot timer.
+        Contract: returns up to 50 active timers of any Workspace that fire at or before now, held for a
+        status change in this unit of work. No lock.
+        """
+
+    # [DRIVEN-PORT]: Timers.set_status(timer, status)
+    def set_status(self, timer: Timer | TimerCancellation, status: str) -> None:
+        """Concept: an agent's one-shot timer.
+        Contract: stages the new status of a timer this unit of work read; nothing when it is unchanged.
+        The caller owns commit.
+        """
 
 
 class ScheduledWorkspace(Protocol):
-    def event_write_allowed(self) -> bool: ...
-    async def stage(self, chat: ScheduledChat) -> None: ...
+    # [DRIVEN-PORT]: ScheduledWorkspace.event_write_allowed()
+    def event_write_allowed(self) -> bool:
+        """Concept: a Workspace a scheduled chat is posted in.
+        Contract: answers whether the Workspace's own credential may post there as at least a member.
+        """
+
+    # [DRIVEN-PORT]: ScheduledWorkspace.stage(chat)
+    async def stage(self, chat: ScheduledChat) -> None:
+        """Concept: a Workspace a scheduled chat is posted in.
+        Contract: stages the system chat in its room through room post staging, addressed to its agent, in
+        the caller's unit of work. The caller owns commit.
+        """
 
 
 class ScheduledMessages(Protocol):
-    def workspace(self, workspace: str) -> ScheduledWorkspace | None: ...
+    # [DRIVEN-PORT]: ScheduledMessages.workspace(workspace)
+    def workspace(self, workspace: str) -> ScheduledWorkspace | None:
+        """Concept: the Workspaces scheduled chats are posted in.
+        Contract: returns the Workspace with the id, or None. No lock.
+        """
 
 
 class TimerPort(Protocol):
-    def timer_for_cancel(self, timer_id: str) -> TimerCancellation: ...
-    def set_timer(self, caller: RoutineCaller, request: TimerRequest) -> Timer: ...
-    def list_timers(self, caller: RoutineCaller, channel: str | None) -> list[Timer]: ...
-    def cancel_timer(self, caller: RoutineCaller, timer: TimerCancellation) -> None: ...
-    async def stage_due_timers(self, now: datetime) -> int: ...
+    # [DRIVING-PORT]: TimerPort.timer_for_cancel(timer_id)
+    def timer_for_cancel(self, timer_id: str) -> TimerCancellation:
+        """Use case: G3.
+        Concept: the timer a cancel request names.
+        Contract: returns the timer with the id, in any Workspace, with its status; it refuses a missing
+        one (404). Boundary (app/boundary/routines.py) calls it.
+        """
+
+    # [DRIVING-PORT]: TimerPort.set_timer(caller, request)
+    def set_timer(self, caller: RoutineCaller, request: TimerRequest) -> Timer:
+        """Use case: G3.
+        Concept: an agent setting a one-shot timer.
+        Contract: in one unit of work, saves a timer that fires after the delay in the room, "default"
+        when none is named, and commits; returns it. It refuses a missing Workspace (404), bad credentials
+        (401) and a delay outside 1 to 86400 seconds (400). Any error rolls back. Routers
+        (app/routers/timers.py) call it.
+        """
+
+    # [DRIVING-PORT]: TimerPort.list_timers(caller, channel)
+    def list_timers(self, caller: RoutineCaller, channel: str | None) -> list[Timer]:
+        """Use case: G3.
+        Concept: the Workspace's active timers.
+        Contract: returns the active timers, of the room when one is given, soonest first. It refuses a
+        missing Workspace (404) and bad credentials (401). Routers (app/routers/timers.py) call it.
+        """
+
+    # [DRIVING-PORT]: TimerPort.cancel_timer(caller, timer)
+    def cancel_timer(self, caller: RoutineCaller, timer: TimerCancellation) -> None:
+        """Use case: G3.
+        Concept: an agent cancelling a timer.
+        Contract: in one unit of work, marks the timer cancelled and commits. It refuses a missing
+        Workspace (404), bad credentials (401), a timer of another Workspace (404) and one that is not
+        active (400). Any error rolls back. Boundary (app/boundary/routines.py) calls it.
+        """
+
+    async def stage_due_timers(self, now: datetime) -> int:
+        """Marks the due timers fired and stages each one's chat in its room, logging a failed post; returns
+        how many were due. The caller owns commit. Only the due job calls it.
+        """
 
 
 class RoutineSchedulePort(Protocol):
-    def due_routines(self, now: datetime) -> list[DueRoutine]: ...
-    def claim_due_routine(self, candidate: DueRoutine, now: datetime) -> bool: ...
-    async def fire_routine(self, candidate: DueRoutine, now: datetime) -> None: ...
+    def due_routines(self, now: datetime) -> list[DueRoutine]:
+        """The due routines with their next fire time. Only the due job calls it."""
+
+    def claim_due_routine(self, candidate: DueRoutine, now: datetime) -> bool:
+        """Moves a due routine to its next fire in its own commit; answers whether this call claimed it.
+        Only the due job calls it.
+        """
+
+    async def fire_routine(self, candidate: DueRoutine, now: datetime) -> None:
+        """Posts the routine's chat in its queue room and stamps the fire, unless the last run is still
+        unanswered and not stuck, or repeated failures back it off. Only the due job calls it.
+        """
 
 
 class DueTick(Protocol):
-    def watch_expiry(self, *, protect_timer_writes: bool) -> AbstractContextManager[None]: ...
-    def finish(self) -> None: ...
+    # [DRIVEN-PORT]: DueTick.watch_expiry(*, protect_timer_writes)
+    def watch_expiry(self, *, protect_timer_writes: bool) -> AbstractContextManager[None]:
+        """Concept: one pass of the due job, in one session.
+        Contract: opens the watch scope on the pass's session for watch expiry. When a watch failure leaves
+        the session needing a rollback while protect_timer_writes is set, it keeps the failure to raise
+        after finish has committed the timer writes.
+        """
+
+    # [DRIVEN-PORT]: DueTick.finish()
+    def finish(self) -> None:
+        """Concept: one pass of the due job, in one session.
+        Contract: commits the pass's session, then raises a watch failure kept by watch_expiry.
+        """
 
 
 class DuePassWork(Protocol):
-    def open(self) -> AbstractContextManager[DueTick]: ...
+    # [DRIVEN-PORT]: DuePassWork.open()
+    def open(self) -> AbstractContextManager[DueTick]:
+        """Concept: one pass of the due job, in one session.
+        Contract: opens a new session for the pass, with a scope bound to no Workspace, and closes it when
+        the pass ends.
+        """
 
 
 class DueJobPort(Protocol):
-    async def run_due_tick(self, clock: Callable[[], datetime]) -> None: ...
+    async def run_due_tick(self, clock: Callable[[], datetime]) -> None:
+        """One pass of the due job, started by the scheduler: fires due timers and routines, expires watches
+        and approvals, and commits. Left untagged until the ruling on job-started functions.
+        """
 
 
 class DueJobs:

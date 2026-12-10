@@ -41,25 +41,68 @@ def service_view(service: ServiceRecord, person: str | None) -> dict:
 
 
 class ServiceAgreementsStore(Protocol):
-    def service(self, workspace: str, key: str) -> ServiceRecord | None: ...
+    # [DRIVEN-PORT]: ServiceAgreementsStore.service(workspace, key)
+    def service(self, workspace: str, key: str) -> ServiceRecord | None:
+        """Concept: an agent service and the owner's conditions for it.
+        Contract: returns the Workspace's service with the id, or None. No lock.
+        """
 
-    def backing_agent(self, workspace: str, name: str) -> RequestAgent | None: ...
+    # [DRIVEN-PORT]: ServiceAgreementsStore.backing_agent(workspace, name)
+    def backing_agent(self, workspace: str, name: str) -> RequestAgent | None:
+        """Concept: an agent service and the owner's conditions for it.
+        Contract: returns the Workspace's agent member with the name, removed ones included, or None. No
+        lock.
+        """
 
-    def reviewer(self, workspace: str, email: str) -> bool: ...
+    # [DRIVEN-PORT]: ServiceAgreementsStore.reviewer(workspace, email)
+    def reviewer(self, workspace: str, email: str) -> bool:
+        """Concept: an agent service and the owner's conditions for it.
+        Contract: answers whether the email is a person with the owner, admin or member role in the
+        Workspace. No lock.
+        """
 
-    def all_services(self, workspace: str) -> Iterable[ServiceRecord]: ...
+    # [DRIVEN-PORT]: ServiceAgreementsStore.all_services(workspace)
+    def all_services(self, workspace: str) -> Iterable[ServiceRecord]:
+        """Concept: an agent service and the owner's conditions for it.
+        Contract: returns the Workspace's services, oldest first. No lock.
+        """
 
-    def service_act(self, workspace: str, service: ServiceRecord) -> bool: ...
+    # [DRIVEN-PORT]: ServiceAgreementsStore.service_act(workspace, service)
+    def service_act(self, workspace: str, service: ServiceRecord) -> bool:
+        """Concept: an agent service and the owner's conditions for it.
+        Contract: answers whether the request's caller may use the service. No lock.
+        """
 
+    # [DRIVEN-PORT]: ServiceAgreementsStore.save(workspace, owner, agreement, service)
     def save(self, workspace: str, owner: str, agreement: ServiceAgreement,
-             service: ServiceRecord | None) -> ServiceRecord: ...
+             service: ServiceRecord | None) -> ServiceRecord:
+        """Concept: an agent service and the owner's conditions for it.
+        Contract: stages a new service of the owner when none is given, or the given one, with the
+        agreement's fields; returns it. The caller owns commit.
+        """
 
 
 class ServiceAgreementsPort(Protocol):
-    def list_services(self, workspace: str, person: str | None) -> list[dict]: ...
+    # [DRIVING-PORT]: ServiceAgreementsPort.list_services(workspace, person)
+    def list_services(self, workspace: str, person: str | None) -> list[dict]:
+        """Use case: G7.
+        Concept: the agent services a person may use.
+        Contract: returns the Workspace's services the caller may use, oldest first; the instructions only
+        to the service's owner, with whether the person may manage it. It opens no unit of work. Routers
+        (app/routers/agent_services.py) call it.
+        """
 
+    # [DRIVING-PORT]: ServiceAgreementsPort.agree_service(workspace, person, agreement, key)
     def agree_service(self, workspace: str, person: str | None, agreement: ServiceAgreement,
-                      key: str | None = None) -> dict: ...
+                      key: str | None = None) -> dict:
+        """Use case: G7.
+        Concept: an agent's owner offering it as a service under their conditions, created or changed.
+        Contract: in one unit of work, saves the service, a new one or the one with the key, with the
+        approver's email lowercased, and commits; returns its view for the owner. It refuses a missing
+        service (404), an agent that is missing, removed or not the person's own (403), a change by
+        anyone but the service's owner (403), a change of agent (422) and an approver who is not a
+        Workspace member (422). Any error rolls back. Routers (app/routers/agent_services.py) call it.
+        """
 
 
 class ServiceAgreements:

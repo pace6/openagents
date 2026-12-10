@@ -23,7 +23,10 @@ class ActingPerson:
 
 
 class ActingPeople(Protocol):
-    def person(self, email: str) -> ActingPerson | None: ...
+    def person(self, email: str) -> ActingPerson | None:
+        """The person a client acts for, by email, or None. Infrastructure implements it and the assistant
+        client in app/services calls it; Business Logic does not.
+        """
 
 
 @dataclass(frozen=True)
@@ -35,12 +38,27 @@ class BuilderProgressLine:
 
 
 class BuilderProgress(Protocol):
-    def send(self, url: str, key: str, progress: BuilderProgressLine) -> None: ...
+    # [DRIVEN-PORT]: BuilderProgress.send(url, key, progress)
+    def send(self, url: str, key: str, progress: BuilderProgressLine) -> None:
+        """Concept: a coding worker's progress sent to Erawan's control plane.
+        Contract: posts the line's room, agent and text to the address with the key as a bearer, waiting
+        at most 5 seconds. A connection failure or timeout is raised; an error status from the control plane
+        is not.
+        Not guaranteed: that the control plane accepted the line.
+        """
 
 
 class BuilderProgressPort(Protocol):
+    # [DRIVING-PORT]: BuilderProgressPort.forward_builder_progress(workspace_id, message, *, url, key, builder_workspace)
     def forward_builder_progress(self, workspace_id: str, message: Mapping, *, url: str, key: str,
-                                 builder_workspace: Callable[[], str]) -> BuilderProgressLine | None: ...
+                                 builder_workspace: Callable[[], str]) -> BuilderProgressLine | None:
+        """Use case: G8.
+        Concept: an Erawan website job's progress, followed on the customer's page.
+        Contract: sends an agent's status line that starts with the progress prefix, in a room of the
+        builder's Workspace, to Erawan's control plane, its text cut to 200 characters; returns the line
+        sent, or None for any other message, a missing address or key, or another Workspace. The builder's
+        Workspace is read only for such a line. Routers (app/routers/erawan_builder.py) call it.
+        """
 
 
 class BuilderProgressForwarding:

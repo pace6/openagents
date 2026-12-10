@@ -40,33 +40,85 @@ class ChoiceRequest:
 
 
 class RoutingChoiceFacts(Protocol):
-    def in_room(self, room: Room, agent: str) -> bool: ...
+    # [DRIVEN-PORT]: RoutingChoiceFacts.in_room(room, agent)
+    def in_room(self, room: Room, agent: str) -> bool:
+        """Concept: the facts a person's choice of agent for a message is checked and saved with.
+        Contract: answers whether the agent is a member of the room. No lock.
+        """
 
-    def latest_human_message(self, target: str) -> Message | None: ...
+    # [DRIVEN-PORT]: RoutingChoiceFacts.latest_human_message(target)
+    def latest_human_message(self, target: str) -> Message | None:
+        """Concept: the facts a person's choice of agent for a message is checked and saved with.
+        Contract: returns the newest person message at the address, read afresh, or None. No lock.
+        """
 
+    # [DRIVEN-PORT]: RoutingChoiceFacts.may_post()
     def may_post(self) -> bool:
-        """Whether the signed-in person's credentials may post in the workspace."""
+        """Concept: the facts a person's choice of agent for a message is checked and saved with.
+        Contract: answers whether the request's credentials may post in the Workspace as at least a member.
+        """
 
-    def save_choice(self, original: Message, choice: dict) -> None: ...
+    # [DRIVEN-PORT]: RoutingChoiceFacts.save_choice(original, choice)
+    def save_choice(self, original: Message, choice: dict) -> None:
+        """Concept: the facts a person's choice of agent for a message is checked and saved with.
+        Contract: stages the choice on the message, which this unit of work read. The caller owns commit.
+        """
 
-    def draft(self, source: str, target: str, visibility: str, payload: dict, metadata: dict) -> RoomPostMessage: ...
+    # [DRIVEN-PORT]: RoutingChoiceFacts.draft(source, target, visibility, payload, metadata)
+    def draft(self, source: str, target: str, visibility: str, payload: dict, metadata: dict) -> RoomPostMessage:
+        """Concept: the facts a person's choice of agent for a message is checked and saved with.
+        Contract: returns a new room message with a fresh id and the current time. It stores nothing.
+        """
 
 
 class RoomActivity(Protocol):
+    # [DRIVEN-PORT]: RoomActivity.workflow(room)
     def workflow(self, room: Room) -> object | None:
-        """The room's running workflow, if any."""
+        """Concept: what is running in a room.
+        Contract: returns the room's running workflow, or None. No lock.
+        """
 
-    def stopped(self, room: Room) -> bool: ...
+    # [DRIVEN-PORT]: RoomActivity.stopped(room)
+    def stopped(self, room: Room) -> bool:
+        """Concept: what is running in a room.
+        Contract: answers whether a Stop applies to the room: one among the newest 50 commands after the
+        room's last person post that names the room or no room. When the history cannot be read it answers
+        no. No lock.
+        """
 
 
 class RoutingChoiceDelivery(Protocol):
-    def dismissed(self, original: Message) -> None: ...
+    # [DRIVEN-PORT]: RoutingChoiceDelivery.dismissed(original)
+    def dismissed(self, original: Message) -> None:
+        """Concept: what follows a committed choice of agent.
+        Contract: clears the poll cache for the message's kind, so readers see the dismissed choice.
+        """
 
-    def assigned(self, posted: AppendedMessage) -> None: ...
+    # [DRIVEN-PORT]: RoutingChoiceDelivery.assigned(posted)
+    def assigned(self, posted: AppendedMessage) -> None:
+        """Concept: what follows a committed choice of agent.
+        Contract: clears the poll cache and publishes the assignment to live clients, then hands to the
+        request's deferred effects the wake of the hosted agents it addresses and telling the room's
+        audience without person notices. A publication failure is logged.
+        Not guaranteed: that the hosted agent runs.
+        """
 
 
 class RoutingChoicePort(Protocol):
-    async def resolve(self, request: ChoiceRequest, viewer: Principal) -> dict: ...
+    # [DRIVING-PORT]: RoutingChoicePort.resolve(request, viewer)
+    async def resolve(self, request: ChoiceRequest, viewer: Principal) -> dict:
+        """Use case: R5.
+        Concept: a message's sender choosing which agent answers it, or dismissing the choice.
+        Contract: in one unit of work, locks the message and, for a pending choice, either dismisses it or
+        assigns the chosen agent: it saves the choice and stages a copy of the message, or the request a
+        continuation carries on, addressed to that agent only, then commits and delivers it. A choice no
+        longer pending is returned as it is; a repeat assignment keeps its answer. With reclassify, the
+        sender asks again for an agent on a message no agent was asked to answer. It refuses a missing
+        choice (not found), a caller who is not the sender, a room that is inactive or hidden from them,
+        an agent that is not a candidate, removed, not in the room or not one the sender may ask, and
+        credentials that may not post (forbidden); a running workflow and a stopped or superseded
+        continuation (conflict). Any error rolls back. Boundary (app/boundary/routing_choice.py) calls it.
+        """
 
 
 def _refuse(kind: str, reason: str):

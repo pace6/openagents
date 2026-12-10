@@ -90,26 +90,70 @@ def plan_completion_update(reply: Message, handoff: CompletionHandoff | None) ->
 
 
 class CompletionStore(Protocol):
-    async def question(self, answer: Message) -> CompletionQuestion | None: ...
+    # [DRIVEN-PORT]: CompletionStore.question(answer)
+    async def question(self, answer: Message) -> CompletionQuestion | None:
+        """Concept: the request a completed answer may advance, and its saved progress.
+        Contract: reads the saved answer, its Workspace and room afresh, and returns the question for the
+        model: the request, the results so far and the other agents the requester may already use. None
+        when the answer cannot advance the request (not a final correlated chat reply, a stopped room, a
+        newer person's message, an answer already counted, other agents still working, or no candidate).
+        It takes no lock and rolls back what it read.
+        """
 
+    # [DRIVEN-PORT]: CompletionStore.apply(answer, decision, plan)
     async def apply(
         self, answer: Message, decision: CompletionDecision | None,
         plan: Callable[[Message, CompletionHandoff | None], CompletionUpdate],
-    ) -> CompletionUpdate | ReprepareCompletion | None: ...
+    ) -> CompletionUpdate | ReprepareCompletion | None:
+        """Concept: the request a completed answer may advance, and its saved progress.
+        Contract: locks the room until commit and checks the request again. It returns ReprepareCompletion
+        when the request moved on since the question was read, and None when the answer changes nothing.
+        Otherwise it stages the request's progress on the request and the answer, appends the hidden
+        assignment the plan makes for the chosen agent, still a room member it may use, and returns the
+        update. A stop, a newer person's message or an access change since the question ends the request
+        without an assignment. The caller owns commit.
+        """
 
-    def publish_effect(self, update: CompletionUpdate) -> Callable[[], None]: ...
+    # [DRIVEN-PORT]: CompletionStore.publish_effect(update)
+    def publish_effect(self, update: CompletionUpdate) -> Callable[[], None]:
+        """Concept: the request a completed answer may advance, and its saved progress.
+        Contract: returns the effect that sends the updated answer, and the assignment when there is one, to
+        the room's live clients; it runs after commit.
+        """
 
 
 class CompletionAccess(Protocol):
-    def __call__(self, room: RoomRecord, agent: RoomAgent, requester: str) -> str: ...
+    def __call__(self, room: RoomRecord, agent: RoomAgent, requester: str) -> str:
+        """The requester's grant to use an agent in a room ("yes" allows it), which Infrastructure's
+        completion store checks before it offers or assigns the agent. Business Logic does not call it.
+        """
 
 
 class CompletionModel(Protocol):
-    async def decide(self, context: dict) -> dict: ...
+    # [DRIVEN-PORT]: CompletionModel.decide(context)
+    async def decide(self, context: dict) -> dict:
+        """Concept: the model that chooses what happens after a completed answer.
+        Contract: returns the model's action (next, ask, wait or stop) with the agent, task and reason, the
+        text cut to size. It answers wait when continuation is not configured, when the model fails or
+        answers out of form, and when it chooses next or ask without saying no person's input is needed.
+        Not guaranteed: that a chosen agent is a candidate; Business Logic checks it.
+        """
 
 
 class RoomCompletionPort(Protocol):
-    async def route_completion(self, answer: Message) -> CompletionUpdate | None: ...
+    # [DRIVING-PORT]: RoomCompletionPort.route_completion(answer)
+    async def route_completion(self, answer: Message) -> CompletionUpdate | None:
+        """Use case: R5.
+        Concept: choosing the next agent after an agent's answer completes its turn.
+        Contract: reads the question and asks the model outside a unit of work, then, in one unit of work,
+        applies the decision: when the request moved on meanwhile it rolls back and starts again; when the
+        answer changes nothing it rolls back and returns None. Otherwise it commits the update, then sends
+        it to live clients and delivers the hidden assignment to the chosen agent, and returns the update.
+        Any error rolls back. It runs after the answer's commit, in its own unit of work, through the
+        startup wiring's follow-up runner, which logs a failure. Boundary (app/boundary/conversations.py),
+        Infrastructure (app/infrastructure/postgres/room_messages.py) and the hosted runtime
+        (app/services/cloud_agent.py) start it.
+        """
 
 
 class RoomCompletion:

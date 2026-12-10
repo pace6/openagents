@@ -58,9 +58,17 @@ class StartService(Protocol):
 
 
 class StarterFacts(Protocol):
-    def service(self, workspace: str, service_id: str) -> StartService | None: ...
+    # [DRIVEN-PORT]: StarterFacts.service(workspace, service_id)
+    def service(self, workspace: str, service_id: str) -> StartService | None:
+        """Concept: service startup facts.
+        Contract: returns the Workspace's service with the id, or None. No lock.
+        """
 
-    def service_act(self, workspace: str, service: StartService) -> bool: ...
+    # [DRIVEN-PORT]: StarterFacts.service_act(workspace, service)
+    def service_act(self, workspace: str, service: StartService) -> bool:
+        """Concept: service startup facts.
+        Contract: answers whether the request's caller may use the service. No lock.
+        """
 
 
 class StartRefused(SharingDecisionRefused):
@@ -97,21 +105,38 @@ class StartedRequest:
 class RequestRooms(Protocol):
     """The room a request starts in, staged in the starter's unit of work."""
 
+    # [DRIVEN-PORT]: RequestRooms.event_write_allowed()
     def event_write_allowed(self) -> bool:
-        """Whether the Workspace's own credential may write events (SharedEventAccess.event_write_allowed)."""
-        ...
+        """Concept: the room a request starts in, staged in the starter's unit of work.
+        Contract: answers whether the Workspace's own credential may write events.
+        """
 
+    # [DRIVEN-PORT]: RequestRooms.stage_room(source, creation, metadata)
     def stage_room(self, source: str, creation: dict, metadata: dict) -> bool:
-        """Stage the room and its create event; False when the room rules refuse it, with nothing staged."""
-        ...
+        """Concept: the room a request starts in, staged in the starter's unit of work.
+        Contract: stages the room and its creation event through room creation staging; False, with
+        nothing staged, when the room rules refuse it. The caller owns commit.
+        """
 
-    def link_service(self, room: str, service: str) -> None: ...
+    # [DRIVEN-PORT]: RequestRooms.link_service(room, service)
+    def link_service(self, room: str, service: str) -> None:
+        """Concept: the room a request starts in, staged in the starter's unit of work.
+        Contract: stages the room's link to the service. The caller owns commit.
+        """
 
+    # [DRIVEN-PORT]: RequestRooms.stage_post(post)
     def stage_post(self, post: RequestPost) -> PostedRequest | None:
-        """Stage the first message; None when the room refuses it, with nothing staged."""
-        ...
+        """Concept: the room a request starts in, staged in the starter's unit of work.
+        Contract: stages the first message through room post staging, with the Workspace's own credential
+        and the leading-mention rule when asked; returns it with its notices, or None, with nothing staged,
+        when the room refuses it. The caller owns commit.
+        """
 
-    def keep_director(self, room: str, email: str) -> None: ...
+    # [DRIVEN-PORT]: RequestRooms.keep_director(room, email)
+    def keep_director(self, room: str, email: str) -> None:
+        """Concept: the room a request starts in, staged in the starter's unit of work.
+        Contract: stages the person as the room's director. The caller owns commit.
+        """
 
 
 def request_title(title: str | None, content: str) -> str:
@@ -128,16 +153,45 @@ def request_title(title: str | None, content: str) -> str:
 
 class StarterAccessPort(Protocol):
     def authorize_agent_start(self, workspace: str, viewer: Principal, agent: str,
-                              content: str) -> tuple[Agent, str]: ...
+                              content: str) -> tuple[Agent, str]:
+        """Checks that a signed-in person may start a request with the agent directly, and returns the agent
+        with the trimmed content. Only this module's start_agent_request calls it.
+        """
 
     def authorize_service_start(self, workspace: str, person: str | None, service_id: str,
-                                content: str) -> tuple[StartService, str]: ...
+                                content: str) -> tuple[StartService, str]:
+        """Checks that a signed-in person may use the service, and returns it with the trimmed content.
+        Only this module's start_service_request calls it.
+        """
 
+    # [DRIVING-PORT]: StarterAccessPort.start_service_request(workspace, viewer, service_id, content)
     def start_service_request(self, workspace: str, viewer: Principal, service_id: str,
-                              content: str) -> StartedRequest: ...
+                              content: str) -> StartedRequest:
+        """Use case: G9.
+        Concept: a person's request to an agent offered as a service, in a private request room.
+        Contract: opens a private room on the service, owned and directed by the person, with the service's
+        agent, and posts the request addressed to that agent. The room, the service link and the first
+        message each commit in their own unit of work, so a refused first message leaves the room and its
+        link. It refuses a caller who is not a signed-in person (400), a missing service (404), a service
+        the person may not use (403), an empty request (422), and a room or first message the Workspace
+        refuses (502). Routers (app/routers/agent_services.py) call it.
+        Not guaranteed: one commit for the whole request.
+        """
 
+    # [DRIVING-PORT]: StarterAccessPort.start_agent_request(workspace, viewer, agent, content, title, actor_name)
     def start_agent_request(self, workspace: str, viewer: Principal, agent: str, content: str,
-                            title: str | None, actor_name: str) -> StartedRequest: ...
+                            title: str | None, actor_name: str) -> StartedRequest:
+        """Use case: R1.
+        Concept: a person opening a fresh private room with one agent for a request.
+        Contract: opens a private room owned and directed by the person, with the agent, titled as asked or
+        from the request's first line, and posts the request mentioning the agent. The room and the first
+        message commit in their own units of work; the director is set again afterwards when the room does
+        not name the person. It refuses a caller who is not a signed-in person or an empty request (400), a
+        missing or removed agent (404), an agent the person may not use directly or the built-in assistant
+        (403), and a room or first message the Workspace refuses (500). Routers (app/routers/sharing.py)
+        call it.
+        Not guaranteed: one commit for the whole request.
+        """
 
 
 class StarterAccess:
@@ -284,45 +338,123 @@ class GuestLinkFacts:
 
 
 class GuestAgentRights(Protocol):
-    def is_guest(self, email: str | None) -> bool: ...
+    # [DRIVEN-PORT]: GuestAgentRights.is_guest(email)
+    def is_guest(self, email: str | None) -> bool:
+        """Concept: guests and the agents they bring or use.
+        Contract: answers whether the email is a guest's address.
+        """
 
-    def guest_owner_can_connect(self, room: Room, agent: Agent) -> bool: ...
+    # [DRIVEN-PORT]: GuestAgentRights.guest_owner_can_connect(room, agent)
+    def guest_owner_can_connect(self, room: Room, agent: Agent) -> bool:
+        """Concept: guests and the agents they bring or use.
+        Contract: answers whether a guest's agent is live in the room. No lock.
+        """
 
-    def session_link(self, email: str) -> GuestLinkFacts | None: ...
+    # [DRIVEN-PORT]: GuestAgentRights.session_link(email)
+    def session_link(self, email: str) -> GuestLinkFacts | None:
+        """Concept: guests and the agents they bring or use.
+        Contract: returns the guest link of a guest address whose guest is not revoked, with its room,
+        posting right, expiry and approval mode; None for any other address. No lock.
+        """
 
-    def supports_guest_turns(self, agent: Agent) -> bool: ...
+    # [DRIVEN-PORT]: GuestAgentRights.supports_guest_turns(agent)
+    def supports_guest_turns(self, agent: Agent) -> bool:
+        """Concept: guests and the agents they bring or use.
+        Contract: answers whether the agent declares the guest-turn capability.
+        """
 
-    def supports_scoped_turns(self, agent: Agent) -> bool: ...
+    # [DRIVEN-PORT]: GuestAgentRights.supports_scoped_turns(agent)
+    def supports_scoped_turns(self, agent: Agent) -> bool:
+        """Concept: guests and the agents they bring or use.
+        Contract: answers whether the agent declares the scoped-turn capability.
+        """
 
-    def now(self) -> datetime: ...
+    # [DRIVEN-PORT]: GuestAgentRights.now()
+    def now(self) -> datetime:
+        """Concept: guests and the agents they bring or use.
+        Contract: returns the current time in UTC.
+        """
 
 
 class RoomRequestFacts(Protocol):
-    def explicit_act(self, email: str, agent: Agent) -> bool: ...
+    # [DRIVEN-PORT]: RoomRequestFacts.explicit_act(email, agent)
+    def explicit_act(self, email: str, agent: Agent) -> bool:
+        """Concept: the facts a person's right to ask an agent in a room is decided from.
+        Contract: answers whether the person has an act right on the agent outside room sharing. No lock.
+        """
 
-    def people(self, room: Room) -> Collection[str]: ...
+    # [DRIVEN-PORT]: RoomRequestFacts.people(room)
+    def people(self, room: Room) -> Collection[str]:
+        """Concept: the facts a person's right to ask an agent in a room is decided from.
+        Contract: returns the email addresses of the room's people. No lock.
+        """
 
-    def has_agent(self, room: Room, agent: Agent) -> bool: ...
+    # [DRIVEN-PORT]: RoomRequestFacts.has_agent(room, agent)
+    def has_agent(self, room: Room, agent: Agent) -> bool:
+        """Concept: the facts a person's right to ask an agent in a room is decided from.
+        Contract: answers whether the agent is a member of the room. No lock.
+        """
 
-    def room_grants(self, room: Room, agent: Agent, email: str) -> Collection[AgentGrant]: ...
+    # [DRIVEN-PORT]: RoomRequestFacts.room_grants(room, agent, email)
+    def room_grants(self, room: Room, agent: Agent, email: str) -> Collection[AgentGrant]:
+        """Concept: the facts a person's right to ask an agent in a room is decided from.
+        Contract: returns the person's active grants on the agent in the room. No lock.
+        """
 
-    def room_setting(self, room: Room, owner: str) -> SharingSetting | None: ...
+    # [DRIVEN-PORT]: RoomRequestFacts.room_setting(room, owner)
+    def room_setting(self, room: Room, owner: str) -> SharingSetting | None:
+        """Concept: the facts a person's right to ask an agent in a room is decided from.
+        Contract: returns the owner's sharing setting for their agents in the room, or None. No lock.
+        """
 
 
 class IssueRequestFacts(Protocol):
-    def request_access_in_room(self, room: Room, agent: Agent, email: str) -> SharingMode | None: ...
+    # [DRIVEN-PORT]: IssueRequestFacts.request_access_in_room(room, agent, email)
+    def request_access_in_room(self, room: Room, agent: Agent, email: str) -> SharingMode | None:
+        """Concept: an Issue's say over who may ask its agents in its work room.
+        Contract: returns the person's request right for the agent set by the Issue the room works on;
+        None when the room works on no Issue. No lock.
+        """
 
 
 class RoomRequests(Protocol):
+    # [DRIVING-PORT]: RoomRequests.room_request_access(workspace, room, agent, email)
     def room_request_access(self, workspace: str, room: Room | None, agent: Agent | None,
-                            email: str | None) -> SharingMode: ...
+                            email: str | None) -> SharingMode:
+        """Use case: S1.
+        Concept: a person's right to ask an agent in a room: no, yes, or with the owner's approval.
+        Contract: answers no for a missing or removed agent or no person. A guest's agent answers yes only
+        when it is live in the room and the person is its owner or it supports guest and scoped turns; a
+        guest answers yes only through a usable link to that room and an agent that supports guest turns.
+        The built-in assistant answers yes only to the owner of a personal room. Otherwise an act right on
+        the agent answers yes; then, in a room that is not a service room, the owner's act grant in the
+        room, the Issue's right, and the owner's sharing setting when both are in the room with the agent.
+        It reads only. Boundary (app/boundary/sharing.py) and Infrastructure
+        (app/infrastructure/postgres/request_rights.py, room_messages.py) call it, and so do Business Logic
+        modules.
+        """
 
 
 class SharingProjections(Protocol):
+    # [DRIVING-PORT]: SharingProjections.for_room(room, agents, requester, people)
     def for_room(self, room: Room, agents: Collection[Agent], requester: str | None,
-                 people: set[str]) -> dict[str, SharingMode]: ...
+                 people: set[str]) -> dict[str, SharingMode]:
+        """Use case: S1.
+        Concept: every agent's request right in a room for one person.
+        Contract: returns each agent's right as room_request_access answers it, reading the ordinary agents'
+        facts in one batch; empty without agents or a requester. It reads only. Boundary
+        (app/boundary/sharing.py) and Infrastructure (app/infrastructure/postgres/request_rights.py) call it.
+        """
 
-    def shared_agents(self) -> set[str]: ...
+    # [DRIVING-PORT]: SharingProjections.shared_agents()
+    def shared_agents(self) -> set[str]:
+        """Use case: S1.
+        Concept: the agents shared in rooms or by Issues, for discovery.
+        Contract: returns the agents not removed whose owner shares them in a room outside a service room
+        (on, or with approval), and the agents Issues share. It reads only. Boundary
+        (app/boundary/sharing.py) and Infrastructure (app/infrastructure/postgres/request_rights.py) call it.
+        Not guaranteed: that a person may act on a listed agent.
+        """
 
 
 @dataclass(frozen=True)
@@ -335,12 +467,28 @@ class DiscoverySharingFact:
 
 
 class SharingProjectionFacts(Protocol):
+    # [DRIVEN-PORT]: SharingProjectionFacts.room_batch(room, agents, requester, people, read_room_sharing)
     def room_batch(self, room: Room, agents: Collection[Agent], requester: str,
-                   people: set[str], read_room_sharing: bool) -> RoomRequestFacts: ...
+                   people: set[str], read_room_sharing: bool) -> RoomRequestFacts:
+        """Concept: room and discovery sharing projections.
+        Contract: returns the room request facts of the agents read in one batch: the person's explicit act
+        rights, and, when read_room_sharing, their grants in the room and each owner's sharing setting. No
+        lock.
+        """
 
-    def discovery_sharing(self) -> Sequence[DiscoverySharingFact]: ...
+    # [DRIVEN-PORT]: SharingProjectionFacts.discovery_sharing()
+    def discovery_sharing(self) -> Sequence[DiscoverySharingFact]:
+        """Concept: room and discovery sharing projections.
+        Contract: returns, for each agent attached to a room where its owner is a member and has a sharing
+        setting, the agent's status, the room's service and the setting. No lock.
+        """
 
-    def issue_shared_agents(self) -> set[str]: ...
+    # [DRIVEN-PORT]: SharingProjectionFacts.issue_shared_agents()
+    def issue_shared_agents(self) -> set[str]:
+        """Concept: room and discovery sharing projections.
+        Contract: returns the agents the Workspace's Issues share. No lock.
+        Not guaranteed: an act right for a listed agent.
+        """
 
 
 class SharingProjectionOperations:
@@ -444,12 +592,28 @@ class ApprovalPostDraft:
 
 
 class SharingMessages(Protocol):
-    def prepare(self, workspace: ApprovalWorkspace, draft: ApprovalPostDraft) -> Message: ...
+    # [DRIVEN-PORT]: SharingMessages.prepare(workspace, draft)
+    def prepare(self, workspace: ApprovalWorkspace, draft: ApprovalPostDraft) -> Message:
+        """Concept: the approval cards and decisions Sharing posts in a room or a DM.
+        Contract: returns a new message from the draft with a fresh id and the current time. It stores
+        nothing.
+        """
 
+    # [DRIVEN-PORT]: SharingMessages.stage(workspace, message, *, approved_agent, allow_refusal)
     async def stage(self, workspace: ApprovalWorkspace, message: Message, *, approved_agent: str | None = None,
-                    allow_refusal: bool = False) -> bool: ...
+                    allow_refusal: bool = False) -> bool:
+        """Concept: the approval cards and decisions Sharing posts in a room or a DM.
+        Contract: stages the message through DM or room post staging in the caller's unit of work, addressed
+        only to the approved agent when one is given; answers yes. A refused post answers no when
+        allow_refusal, and is raised otherwise. The caller owns commit.
+        """
 
-    def refused(self, workspace: ApprovalWorkspace, *, allow_refusal: bool) -> None: ...
+    # [DRIVEN-PORT]: SharingMessages.refused(workspace, *, allow_refusal)
+    def refused(self, workspace: ApprovalWorkspace, *, allow_refusal: bool) -> None:
+        """Concept: the approval cards and decisions Sharing posts in a room or a DM.
+        Contract: logs a message the Workspace's credential may not write, and raises the refusal unless
+        allow_refusal.
+        """
 
 
 def stage_sharing_message(access: SharedEventAccess, messages: SharingMessages, workspace: ApprovalWorkspace,
@@ -465,25 +629,58 @@ def stage_sharing_message(access: SharedEventAccess, messages: SharingMessages, 
 
 
 class HeldReleaseFacts(Protocol):
-    def release_people(self, room: Room | None, issue_request: bool) -> Collection[str]: ...
+    # [DRIVEN-PORT]: HeldReleaseFacts.release_people(room, issue_request)
+    def release_people(self, room: Room | None, issue_request: bool) -> Collection[str]:
+        """Concept: the facts a held request is released with when it is approved.
+        Contract: returns the people of the Issue the room works on for an Issue request, otherwise the
+        room's people; empty without a room or Issue. No lock.
+        """
 
-    def attached(self, room: Room, agent: Agent) -> bool: ...
+    # [DRIVEN-PORT]: HeldReleaseFacts.attached(room, agent)
+    def attached(self, room: Room, agent: Agent) -> bool:
+        """Concept: the facts a held request is released with when it is approved.
+        Contract: answers whether the agent is a member of the room. No lock.
+        """
 
-    def service_act(self, workspace: str, service: str, person: str | None) -> bool: ...
+    # [DRIVEN-PORT]: HeldReleaseFacts.service_act(workspace, service, person)
+    def service_act(self, workspace: str, service: str, person: str | None) -> bool:
+        """Concept: the facts a held request is released with when it is approved.
+        Contract: answers whether the person may use the service; no for a missing service. No lock.
+        """
 
 
 class HeldTasks(Protocol):
-    def linked_task(self, workspace: str, room: str) -> TaskSubject | None: ...
+    # [DRIVEN-PORT]: HeldTasks.linked_task(workspace, room)
+    def linked_task(self, workspace: str, room: str) -> TaskSubject | None:
+        """Concept: the Kanban task a held request pauses and resumes.
+        Contract: returns the task the room works on, or None. No lock.
+        """
 
-    def resume(self, task: TaskSubject) -> None: ...
+    # [DRIVEN-PORT]: HeldTasks.resume(task)
+    def resume(self, task: TaskSubject) -> None:
+        """Concept: the Kanban task a held request pauses and resumes.
+        Contract: stages the task in progress. The caller owns commit.
+        """
 
-    def park(self, task: TaskSubject) -> None: ...
+    # [DRIVEN-PORT]: HeldTasks.park(task)
+    def park(self, task: TaskSubject) -> None:
+        """Concept: the Kanban task a held request pauses and resumes.
+        Contract: stages the task as needing input. The caller owns commit.
+        """
 
 
 class HeldDecisionWrites(Protocol):
-    def update(self, request: ApprovalRecord, values: dict) -> None: ...
+    # [DRIVEN-PORT]: HeldDecisionWrites.update(request, values)
+    def update(self, request: ApprovalRecord, values: dict) -> None:
+        """Concept: the Approval request a held decision records on.
+        Contract: stages the values on the request this unit of work holds. The caller owns commit.
+        """
 
-    def flush(self) -> None: ...
+    # [DRIVEN-PORT]: HeldDecisionWrites.flush()
+    def flush(self) -> None:
+        """Concept: the Approval request a held decision records on.
+        Contract: flushes the staged changes. The caller owns commit.
+        """
 
 
 class HoldableMessage(Protocol):

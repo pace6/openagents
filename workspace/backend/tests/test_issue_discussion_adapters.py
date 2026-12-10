@@ -340,7 +340,7 @@ def test_room_reads_the_active_workflow_steps_assignee(db, member_issue):
 
 
 def test_append_persists_issue_room_target_order_and_body(db, engine,member_issue):
-    """Messages.append saves the ordered Issue reply targets and the original body."""
+    """RoomMessageStore.append saves the ordered Issue reply targets and the original body."""
     workspace_id = member_issue.workspace_id
     room = Channel(workspace_id=workspace_id, name="issue-work-existing", status="active", visibility="public")
     db.add(room)
