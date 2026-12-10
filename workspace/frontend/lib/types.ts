@@ -174,6 +174,47 @@ export interface PairingCode {
   expiresInSeconds: number;
 }
 
+/** A run a linked bot reported for one of its routines. */
+export interface BotRoutineRun {
+  id: string;
+  routine: string;
+  runId: string;
+  dueAt: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  status: 'ok' | 'failed' | 'missed';
+  summary: string;
+  messageId: string | null;
+}
+
+/** A routine a linked bot brings: what and when are the bot's; taken and room are the team's. */
+export interface BotRoutineItem {
+  agentName: string;
+  key: string;
+  name: string;
+  what: string;
+  schedule: { cron: string; timezone: string };
+  nextAt: string | null;
+  enabled: boolean;
+  taken: boolean;
+  room: string | null;
+  decidedAt: string | null;
+  pending: boolean;
+  lastRun?: BotRoutineRun | null;
+}
+
+/** A bot linked with a pairing code (Erawan OPS first), with the routines it brings. */
+export interface LinkedBot {
+  agentName: string;
+  displayName: string;
+  ownerEmail: string;
+  firstRoom: string | null;
+  connectedAt: string | null;
+  revokedAt: string | null;
+  connected: boolean;
+  routines: BotRoutineItem[];
+}
+
 /** A connected chat-platform bot (Slack app / Telegram bot) bridging
  * external conversations into workspace channels. */
 export interface IntegrationBinding {

@@ -151,6 +151,8 @@ def test_only_its_owner_or_an_admin_changes_it_and_disconnect_ends_the_token(cli
     saved(client.delete("/v1/bot-links/erawan-ops", headers=owner, params={"network": workspace["id"]}))
     gone = client.get("/v1/bot/me", headers=bot)
     assert gone.status_code == 401 and gone.json()["data"]["error"] == "revoked"
+    db.expire_all()
+    assert db.get(WorkspaceMember, (workspace["id"], "erawan-ops")).status == "offline"
 
 
 def test_an_agent_already_here_pairs_by_reconnecting(client, db, workspace, sign_in):
@@ -168,3 +170,18 @@ def test_an_agent_already_here_pairs_by_reconnecting(client, db, workspace, sign
     db.expire_all()
     # It keeps its kind: the cloud agent's settings are not touched.
     assert db.get(WorkspaceMember, (workspace["id"], "erawan-ops")).agent_type == "cloud:erawanops"
+
+
+def test_a_disconnected_bot_pairs_again_with_a_new_code(client, db, workspace, sign_in):
+    owner = sign_in(workspace, "mia", role="admin")
+    _, _, old = _pair(client, workspace, owner)
+    saved(client.put("/v1/bot/routines", headers=old, json={"routines": [_routine("daily")]}))
+    saved(client.patch("/v1/bot-routines/erawan-ops/daily", headers=owner, params={"network": workspace["id"]},
+                       json={"taken": False}))
+    saved(client.delete("/v1/bot-links/erawan-ops", headers=owner, params={"network": workspace["id"]}))
+
+    _, _, bot = _pair(client, workspace, owner)
+    assert client.get("/v1/bot/me", headers=old).status_code == 401
+    # Its routines come back as the team left them.
+    again = saved(client.put("/v1/bot/routines", headers=bot, json={"routines": [_routine("daily")]}))
+    assert again["routines"][0]["taken"] is False

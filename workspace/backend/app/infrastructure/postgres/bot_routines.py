@@ -183,6 +183,12 @@ class PostgresBotWorkspace:
             member.display_name = display_name
         self.db.flush()
 
+    def set_online(self, workspace, agent_name, online):
+        member = self.db.get(WorkspaceMember, (workspace, agent_name))
+        if member is not None and member.agent_type == BOT_AGENT_TYPE:
+            member.status = "online" if online else "offline"
+            self.db.flush()
+
     def join_room(self, workspace, agent_name, room):
         row = self._room_row(workspace, room)
         if row is None:

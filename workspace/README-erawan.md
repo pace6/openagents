@@ -418,7 +418,23 @@ These routes take `Authorization: Bearer pbt_…`:
   of each routine.
 
 A token stops working (401 `revoked`) when the link is disconnected, or when
-whoever connected the bot is no longer a member.
+whoever connected the bot is no longer a member. A disconnected bot shows
+offline; its messages stay. It can pair again with an ordinary code, and its
+routines come back as the team left them.
+
+**On the web**, the Erawan OPS card in Manage Agents › Cloud Agents follows
+these steps (`frontend/components/connect/bot-link-setup.tsx`):
+
+1. Pick the first room and get a code. An Erawan OPS that was added with a key
+   gets "Reconnect with a code" instead.
+2. Copy the code. The page waits while the bot redeems it.
+3. The routines the bot brings appear, each with a checkbox and a room. Done
+   saves the choices.
+
+Later, the same card shows the routines and their last run. New routines carry
+a New badge. Save and Disconnect are on the card. The old key form stays one
+link away ("Connect with a key instead") until Erawan OPS pairs by code
+everywhere.
 
 **The team** uses these routes, as a signed-in member:
 

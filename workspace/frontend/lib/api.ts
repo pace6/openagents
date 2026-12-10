@@ -44,6 +44,8 @@ import type {
   ONMEvent,
   IntegrationBinding,
   PairingCode,
+  LinkedBot,
+  BotRoutineItem,
   RoutineDraft,
   RoutineItem,
   RoutineRun,
@@ -492,6 +494,34 @@ class WorkspaceApi {
    */
   async getPairingCodeStatus(code: string): Promise<{ redeemed: boolean; nodeId: string | null; expired: boolean }> {
     return this.request(`/v1/workspaces/${this.requireWorkspace()}/pairing-codes/${encodeURIComponent(code)}`);
+  }
+
+  /** A one-time code a bot that brings its own routines pairs with: the room it joins first, or the bot to reconnect. */
+  async createBotPairingCode(input: { room?: string; reconnect?: string }): Promise<PairingCode> {
+    return this.request<PairingCode>(`/v1/workspaces/${this.requireWorkspace()}/bot-pairing-codes`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  }
+
+  async getBotPairingCodeStatus(code: string): Promise<{ redeemed: boolean; expired: boolean; agentName: string | null; displayName: string | null }> {
+    return this.request(`/v1/workspaces/${this.requireWorkspace()}/bot-pairing-codes/${encodeURIComponent(code)}`);
+  }
+
+  async listLinkedBots(): Promise<LinkedBot[]> {
+    const res = await this.request<{ bots: LinkedBot[] }>(`/v1/bot-routines?network=${this.requireWorkspace()}`);
+    return res.bots;
+  }
+
+  async chooseBotRoutine(agentName: string, key: string, choice: { taken?: boolean; room?: string }): Promise<BotRoutineItem> {
+    return this.request<BotRoutineItem>(
+      `/v1/bot-routines/${encodeURIComponent(agentName)}/${encodeURIComponent(key)}?network=${this.requireWorkspace()}`,
+      { method: 'PATCH', body: JSON.stringify(choice) },
+    );
+  }
+
+  async disconnectBot(agentName: string): Promise<void> {
+    await this.request(`/v1/bot-links/${encodeURIComponent(agentName)}?network=${this.requireWorkspace()}`, { method: 'DELETE' });
   }
 
   /** Queue a remote agent-management command for a node (owner/admin only). */

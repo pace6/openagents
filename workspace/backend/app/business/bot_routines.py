@@ -304,6 +304,11 @@ class BotWorkspace(Protocol):
         """Concept: an agent in the Workspace. Contract: stages the bot as an agent of the Workspace owned
         by owner_email, or updates the display name of one that is there. The caller owns commit."""
 
+    # [DRIVEN-PORT]: BotWorkspace.set_online(workspace, agent_name, online)
+    def set_online(self, workspace: str, agent_name: str, online: bool) -> None:
+        """Concept: an agent in the Workspace. Contract: stages whether a bot added by pairing shows online; an
+        agent that came another way keeps its own presence. The caller owns commit."""
+
     # [DRIVEN-PORT]: BotWorkspace.join_room(workspace, agent_name, room)
     def join_room(self, workspace: str, agent_name: str, room: str) -> None:
         """Concept: a room's members. Contract: stages the bot as a member of the room unless it is one."""
@@ -345,7 +350,7 @@ class BotRoutinePort(Protocol):
     def redeem(self, request: Redeem) -> Redeemed:
         """Concept: a paired bot.
         Contract: the code is the credential. It refuses a code used, expired or unknown, and a name that
-        belongs to another agent unless the code reconnects that bot. It adds the bot to the Workspace and
+        belongs to another agent unless the code reconnects that bot or the bot was disconnected. It adds the bot to the Workspace and
         to the code's room, links it with a new token (an earlier token of the bot stops working) and
         returns the token once. The caller owns commit.
         """
@@ -517,6 +522,7 @@ class BotRoutineOperations:
         self._may_change(member, link)
         if link.revoked_at is None:
             self.store.revoke_link(member.workspace, agent_name, self.clock())
+            self.workspace.set_online(member.workspace, agent_name, False)
 
     def _may_change(self, member: Member, link: BotLink) -> None:
         if not (member.admin or member.email == link.owner_email):
@@ -547,11 +553,14 @@ class BotRoutineOperations:
             owner = earlier.owner_email if earlier else code.created_by
             first_room = earlier.first_room if earlier and earlier.first_room else code.room
         else:
-            if earlier is not None or self.workspace.agent_taken(code.workspace, name):
+            # A bot that was disconnected pairs again with an ordinary code; a live one reconnects from its page.
+            mine = earlier is not None and earlier.revoked_at is not None
+            if (earlier is not None and not mine) or (not mine and self.workspace.agent_taken(code.workspace, name)):
                 raise BotRoutineRejected(409, "another agent has this name; reconnect it with a code made on its page",
                                          "name_taken")
             owner, first_room = code.created_by, code.room
         self.workspace.add_bot(code.workspace, name, display, owner)
+        self.workspace.set_online(code.workspace, name, True)
         if first_room:
             self.workspace.join_room(code.workspace, name, first_room)
         token = self.make_token()
@@ -574,6 +583,7 @@ class BotRoutineOperations:
 
     def unlink(self, link: BotLink) -> None:
         self.store.revoke_link(link.workspace, link.agent_name, self.clock())
+        self.workspace.set_online(link.workspace, link.agent_name, False)
 
     def declare(self, link: BotLink, routines: list[DeclaredRoutine]) -> list[BotRoutine]:
         if len(routines) > MAX_ROUTINES:
