@@ -71,7 +71,7 @@ class RoomListPort(Protocol):
     # [DRIVING-PORT]: RoomListPort.read_room_previews(viewer, type_prefix, dm_addresses)
     def read_room_previews(self, viewer: Principal, type_prefix: str | None,
                            dm_addresses: tuple[str, ...] | None) -> Mapping[str, Message]:
-        """Use case: R4.
+        """Use case: R4.3.
         Concept: each room's newest message.
         Contract: returns the newest message of each room, of the type prefix when one is given. For a
         person it leaves out the rooms hidden from them and other people's direct messages in a room
@@ -81,7 +81,7 @@ class RoomListPort(Protocol):
 
     # [DRIVING-PORT]: RoomListPort.discover_rooms(viewer, sent_markers)
     def discover_rooms(self, viewer: Principal, sent_markers: Mapping[str, int]) -> list[DiscoveredRoom]:
-        """Use case: R4.
+        """Use case: R4.4.
         Concept: the rooms a participant can see, with their unread activity.
         Contract: returns the rooms not hidden from the viewer, in the directory's order, each with its
         unread activity where a stored or sent marker exists: counted from the newer of the two markers,

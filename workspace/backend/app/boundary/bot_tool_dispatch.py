@@ -1,4 +1,9 @@
-"""Dispatch run-reference tools and MCP requests through the bot tool entries."""
+"""Dispatch run-reference tools and MCP requests through the bot tool entries.
+
+Signed HTTP tools, hosted MCP, Grok and Dots keep their own credential checks and wire replies. A wake
+reference that fails verification is refused; it does not fall back to a free context. A tool call made
+with a hosted run's reference records no provider contact.
+"""
 
 import asyncio
 import re
@@ -44,6 +49,7 @@ def resolve_run_bot(db, configuration_id: str | None) -> BotToolActor | None:
 
 
 def connector_tool_access(db, workspace_id: str, agent_name: str, token: str) -> ConnectorAccess:
+    """The connector entry's check of a tool call. The connector entry accepts only the Issue tools."""
     with _tool_scope(db, workspace_id):
         return _tool_access.connector_access(workspace_id, agent_name, token)
 
@@ -73,6 +79,10 @@ def call_run_tool(db, reference: str, name: str, args: dict) -> dict:
 
 
 def _read_thread(db, cfg, fields, args):
+    """The thread-history tool: applies the cursor to the planned history and formats it before the
+    addressed message and its file note. A successful first page calls the provider's read
+    acknowledgement.
+    """
     from fastapi import HTTPException
 
     from app.services.room_roster import safe_room_note

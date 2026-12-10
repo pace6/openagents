@@ -183,7 +183,7 @@ class Workflows(Protocol):
 class TaskAssignmentPort(Protocol):
     # [DRIVING-PORT]: TaskAssignmentPort.assign_task(caller, task_id, agent)
     def assign_task(self, caller: TaskCaller, task_id: str, agent: str | None) -> TaskCard:
-        """Use case: I3.
+        """Use case: I3.3.
         Concept: running a board task on an agent or a workflow.
         Contract: finds or stages the task's room and commits it, then links it to the card and the Issue,
         stages the kickoff addressed to the agent and commits, then moves the card to the bottom of In

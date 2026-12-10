@@ -167,12 +167,14 @@ class StarterAccessPort(Protocol):
     # [DRIVING-PORT]: StarterAccessPort.start_service_request(workspace, viewer, service_id, content)
     def start_service_request(self, workspace: str, viewer: Principal, service_id: str,
                               content: str) -> StartedRequest:
-        """Use case: G9.
+        """Use case: G9.1.
         Concept: a person's request to an agent offered as a service, in a private request room.
         Contract: opens a private room on the service, owned and directed by the person, with the service's
         agent, and posts the request addressed to that agent. The room, the service link and the first
-        message each commit in their own unit of work, so a refused first message leaves the room and its
-        link. It refuses a caller who is not a signed-in person (400), a missing service (404), a service
+        message each commit in their own unit of work, in that order, so a refused first message leaves the
+        room and its link and the caller gets the delivery error. Each step checks the event credential as
+        it stages its write. After the first message commits, the poll invalidation, publication, push,
+        hosted invocation and Watch follow-up run in that order. It refuses a caller who is not a signed-in person (400), a missing service (404), a service
         the person may not use (403), an empty request (422), and a room or first message the Workspace
         refuses (502). Routers (app/routers/agent_services.py) call it.
         Not guaranteed: one commit for the whole request.
@@ -181,12 +183,13 @@ class StarterAccessPort(Protocol):
     # [DRIVING-PORT]: StarterAccessPort.start_agent_request(workspace, viewer, agent, content, title, actor_name)
     def start_agent_request(self, workspace: str, viewer: Principal, agent: str, content: str,
                             title: str | None, actor_name: str) -> StartedRequest:
-        """Use case: R1.
+        """Use case: R1.2.
         Concept: a person opening a fresh private room with one agent for a request.
         Contract: opens a private room owned and directed by the person, with the agent, titled as asked or
-        from the request's first line, and posts the request mentioning the agent. The room and the first
-        message commit in their own units of work; the director is set again afterwards when the room does
-        not name the person. It refuses a caller who is not a signed-in person or an empty request (400), a
+        from the request's first line, and posts the request mentioning the agent. The room commits before
+        the first message, each in its own unit of work, and each checks the event credential as it stages
+        its write; the director is set again, and committed, only when the room does not name the person.
+        After the first message commits, the follow-ups run as for `start_service_request`. It refuses a caller who is not a signed-in person or an empty request (400), a
         missing or removed agent (404), an agent the person may not use directly or the built-in assistant
         (403), and a room or first message the Workspace refuses (500). Routers (app/routers/sharing.py)
         call it.
@@ -421,14 +424,17 @@ class RoomRequests(Protocol):
     # [DRIVING-PORT]: RoomRequests.room_request_access(workspace, room, agent, email)
     def room_request_access(self, workspace: str, room: Room | None, agent: Agent | None,
                             email: str | None) -> SharingMode:
-        """Use case: S1.
+        """Use case: S1.6.
         Concept: a person's right to ask an agent in a room: no, yes, or with the owner's approval.
         Contract: answers no for a missing or removed agent or no person. A guest's agent answers yes only
         when it is live in the room and the person is its owner or it supports guest and scoped turns; a
         guest answers yes only through a usable link to that room and an agent that supports guest turns.
         The built-in assistant answers yes only to the owner of a personal room. Otherwise an act right on
-        the agent answers yes; then, in a room that is not a service room, the owner's act grant in the
-        room, the Issue's right, and the owner's sharing setting when both are in the room with the agent.
+        the agent answers yes; then, in a room that is not a service room, a live act grant in the room
+        that the owner issued while the person, the owner and the agent are all still attached. For an
+        Issue's work room the Issue's right decides next, which needs the person, the owner and the agent
+        on the Issue's effective roster; any other linked room has no such fallback. Last, when all three
+        are still attached, the owner's sharing setting, in which the old enabled field wins over the mode.
         It reads only. Boundary (app/boundary/sharing.py) and Infrastructure
         (app/infrastructure/postgres/request_rights.py, room_messages.py) call it, and so do Business Logic
         modules.
@@ -439,7 +445,7 @@ class SharingProjections(Protocol):
     # [DRIVING-PORT]: SharingProjections.for_room(room, agents, requester, people)
     def for_room(self, room: Room, agents: Collection[Agent], requester: str | None,
                  people: set[str]) -> dict[str, SharingMode]:
-        """Use case: S1.
+        """Use case: S1.6.
         Concept: every agent's request right in a room for one person.
         Contract: returns each agent's right as room_request_access answers it, reading the ordinary agents'
         facts in one batch; empty without agents or a requester. It reads only. Boundary
@@ -448,7 +454,7 @@ class SharingProjections(Protocol):
 
     # [DRIVING-PORT]: SharingProjections.shared_agents()
     def shared_agents(self) -> set[str]:
-        """Use case: S1.
+        """Use case: S1.5.
         Concept: the agents shared in rooms or by Issues, for discovery.
         Contract: returns the agents not removed whose owner shares them in a room outside a service room
         (on, or with approval), and the agents Issues share. It reads only. Boundary
@@ -749,6 +755,14 @@ class HeldWork:
         self.room_requests = room_requests
 
     def stage_held_decision(self, workspace: ApprovalWorkspace, request: ApprovalRecord, actor_label: str) -> None:
+        """In the decision's transaction, stages the release or refusal of held work. An approved room or
+        Issue release checks current ownership, membership, attachment and request access; an approved
+        service release checks the requester's service act right again; a refusal answers 403 with the
+        request still pending. A rejection skips these checks and keeps a parked task parked. An approval
+        stages a message addressed to the agent and resumes a parked task. The decision, the message and
+        the task change commit together, and a staging failure rolls them back. The poll uses the saved
+        message; the hosted invocation after the commit cannot undo the decision.
+        """
         requirements = request.policy_requirements
         original = requirements["service_trigger"]
         approved = request.status == STATUS_APPROVED

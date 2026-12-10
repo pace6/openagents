@@ -642,7 +642,10 @@ export function WorkspaceProvider({
     };
   }, []);
 
-  // Presence heartbeat
+  // Presence heartbeat. The browser reports presence with its connection id and label (joined, a
+  // heartbeat every 15 s, left), and reads the newest 200 presence events: a leave event removes that
+  // connection, a connection is stale 45 s after its last presence event, and the connections of one
+  // person are combined into one row.
   useEffect(() => {
     if (!currentUser.id || !currentUser.name.trim()) return;
 

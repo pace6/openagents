@@ -125,6 +125,11 @@ def _update(operations, agent, args, asker):
 
 
 def call_issue_tool(db, workspace_id, agent, name, args, *, room="", asker="", network_entry=False):
+    """A bot's issue tool. The create tool links the room from the run's context, or the name the network
+    entry supplies, when that room exists, without checking the bot's membership of it; its receipt says
+    it linked to the thread even when the context was a DM or the room was absent. A refusal returns a tool
+    error; the signed run entry returns one too for an invalid or expired reference or a removed agent.
+    """
     workspace = str(workspace_id)
     if name == "workspace_comment_issue":
         with issue_discussions(db, workspace) as operations:

@@ -64,6 +64,11 @@ def agent_tool(
     db: Session = Depends(get_db),
     x_workspace_token: Optional[str] = Header(None),
 ):
+    """The connector's issue tools. It needs a Workspace or unscoped connection credential, and a
+    connection credential must belong to the device that runs the named agent: it answers 403 for a
+    missing or refused credential or the wrong device, 404 for a missing or removed agent, and 422 for an
+    unknown tool.
+    """
     workspace = _resolve_workspace(db, network)
     # A machine credential only: a person opens issues through /v1/issues.
     if workspace is None or not x_workspace_token or not _verify_workspace_access(workspace, x_workspace_token, None):

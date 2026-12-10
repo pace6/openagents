@@ -29,6 +29,15 @@ def bind_timers(timers: TimerPort) -> None:
 
 
 def _caller(workspace, token, authorization) -> RoutineCaller:
+    """The caller of a routine or timer request, by Sharing/Access's credential rule: the shared Workspace
+    credential, a Workspace-wide connection credential, a recognized role in the Workspace, or no
+    credential when sign-in is optional and the shared credential is empty. A bearer that does not repeat
+    the machine credential takes precedence over machine access; one that repeats it is checked as the
+    machine credential. It refuses a deleted Workspace, an invalid sign-in and a room-scoped credential
+    alone; the operation then answers 401. Create, edit and list answer 404 for a missing Workspace;
+    history and run now answer 401. A cancel reads the routine or timer first, ignores the Workspace the
+    request names, and answers 404 when it or its Workspace is missing.
+    """
     return _request_access.authorize_request(workspace, WorkspaceCredentials(token, authorization))
 
 

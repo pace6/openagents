@@ -85,7 +85,7 @@ class ServiceAgreementsStore(Protocol):
 class ServiceAgreementsPort(Protocol):
     # [DRIVING-PORT]: ServiceAgreementsPort.list_services(workspace, person)
     def list_services(self, workspace: str, person: str | None) -> list[dict]:
-        """Use case: G7.
+        """Use case: G7.1.
         Concept: the agent services a person may use.
         Contract: returns the Workspace's services the caller may use, oldest first; the instructions only
         to the service's owner, with whether the person may manage it. It opens no unit of work. Routers
@@ -95,7 +95,7 @@ class ServiceAgreementsPort(Protocol):
     # [DRIVING-PORT]: ServiceAgreementsPort.agree_service(workspace, person, agreement, key)
     def agree_service(self, workspace: str, person: str | None, agreement: ServiceAgreement,
                       key: str | None = None) -> dict:
-        """Use case: G7.
+        """Use case: G7.1.
         Concept: an agent's owner offering it as a service under their conditions, created or changed.
         Contract: in one unit of work, saves the service, a new one or the one with the key, with the
         approver's email lowercased, and commits; returns its view for the owner. It refuses a missing

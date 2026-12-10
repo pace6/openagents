@@ -504,11 +504,11 @@ class ConversationReadPort(Protocol):
     def read_room(self, request: Poll | RoomHistory | AssistantHistory, *,
                   assistant_page: AssistantTimeline | AssistantTextPage = AssistantTextPage(0),
                   present: Callable[[Page], Result] | None = None) -> Page | Result | None:
-        """Use case: R4.
+        """Use case: R4.1.
         Concept: the messages of a room.
         Contract: in one unit of work, returns a page of the room's messages. A poll page carries
         `has_more` and the ids of its oldest and newest returned items, and refuses a room hidden from the
-        caller (RoomHidden). A history page leaves out routing copies and recalled messages, except a guest
+        caller (RoomHidden; Boundary answers 403 "No access to this thread"). A history page leaves out routing copies and recalled messages, except a guest
         history, which reads the room's channel history. For an assistant note's private room it returns
         the note with its context and the assistant's posts, through `present` when given, and marks the
         note delivered when the page includes it; it returns None when the note cannot be read or
@@ -517,7 +517,7 @@ class ConversationReadPort(Protocol):
 
     # [DRIVING-PORT]: ConversationReadPort.read_dm(request)
     def read_dm(self, request: Poll | DirectHistory) -> Page:
-        """Use case: D1.
+        """Use case: D1.4.
         Concept: the messages of a direct conversation.
         Contract: in one unit of work, returns a page of the DM's messages. A poll page carries `has_more`
         and the ids of its oldest and newest returned items, and refuses a target hidden from the caller
@@ -535,7 +535,7 @@ class ConversationReadPort(Protocol):
     # [DRIVING-PORT]: ConversationReadPort.plan_bot_thread(target, source, snapshot, message_id, reaction, until_id)
     def plan_bot_thread(self, target: str, source: str | None, snapshot: int, message_id: str | None,
                         reaction: str, until_id: str | None) -> BotThread:
-        """Use case: R5.
+        """Use case: R5.3.
         Concept: the thread a bot's tool call reads from a verified wake.
         Contract: in one unit of work, finds the receipt of the wake `message_id` names and plans the
         history to read before the snapshot: the room's, or the DM's between source and target, and the
@@ -546,7 +546,7 @@ class ConversationReadPort(Protocol):
 
     # [DRIVING-PORT]: ConversationReadPort.complete_assistant_read(room, agent, note)
     def complete_assistant_read(self, room: str, agent: str, note: str) -> bool:
-        """Use case: D3.
+        """Use case: D3.3.
         Concept: an assistant note that reached its agent.
         Contract: in one unit of work, marks an assistant note delivered after a successful hosted run, for
         a note whose ordinary read defers confirmation, and says whether the note could be confirmed. The
@@ -555,7 +555,7 @@ class ConversationReadPort(Protocol):
 
     # [DRIVING-PORT]: ConversationReadPort.take_inbox(agent, request)
     def take_inbox(self, agent: str, request: Poll) -> Page:
-        """Use case: R5.
+        """Use case: R5.2.
         Concept: the items waiting for an agent.
         Contract: in one unit of work, returns the page of the agent's inbox after the request's cursor,
         with `has_more`, the ids of its oldest and newest returned items, and the next cursor. It marks
@@ -566,7 +566,7 @@ class ConversationReadPort(Protocol):
 
     # [DRIVING-PORT]: ConversationReadPort.mark_read(person, markers)
     def mark_read(self, person: str, markers: dict[str, int | None]) -> tuple[dict, dict]:
-        """Use case: R4.
+        """Use case: R4.2.
         Concept: what a person has read in a room or a DM.
         Contract: in one unit of work, saves the person's read markers and returns the effective markers
         and the changed ones. A marker only moves forward, never past the server's time. The changes are

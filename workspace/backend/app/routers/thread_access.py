@@ -260,6 +260,7 @@ class AgentSharingRequest(BaseModel):
 def request_thread_agent_access(channel: str, agent: str, body: AgentSharingRequest,
     db: Session = Depends(get_db), x_workspace_token: Optional[str] = Header(None),
     authorization: Optional[str] = Header(None)):
+    """The room-only consent request. While it is disabled it answers 403 before the Workspace gate."""
     from app.config import config
     if not config.THREAD_AGENT_ACCESS_ENABLED:
         return json_response(ResponseCode.FORBIDDEN, "Thread access requests are not enabled yet")

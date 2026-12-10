@@ -114,6 +114,9 @@ def bind_deferred_routing(operation: DeferredRoutingPort, run):
 
 
 async def post_direct_event(event, context, *, key=None, item=None, schedule=None):
+    """The entry of a message that names a person or an agent. A message names a room (post_room_event),
+    a person or an agent; the event entry refuses a missing or unsupported destination before either.
+    """
     operations, http_scope, _ = _direct_posts
     return await _invoke_direct_post(operations, http_scope, event, context, key=key, item=item, schedule=schedule)
 

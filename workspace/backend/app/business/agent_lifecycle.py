@@ -223,11 +223,14 @@ class AgentLifecyclePort(Protocol):
     # [DRIVING-PORT]: AgentLifecyclePort.connect_agent(event, token, *, rollback_revoked)
     def connect_agent(self, event: AgentLifecycleEvent, token: str | None, *, rollback_revoked: bool
                       ) -> AgentLifecycleEvent:
-        """Use case: W1.
+        """Use case: W1.2.
         Concept: an agent's connection to the Workspace.
         Contract: in one unit of work, saves the member online with a new session, which revokes the prior
         one, and appends the join event carrying the role and session id. A first connection creates the
-        member. A join with no agent name only records the event. It refuses an invalid agent name, a removed
+        member. A join with no agent name only records the event. When the credential is the shared
+        Workspace credential and names no connection, it claims the member's established connection id,
+        else the one the caller supplies, and uses that connection only when it was migrated to use the
+        shared Workspace credential. It refuses an invalid agent name, a removed
         agent, an invalid connection id, a connection without an owner when legacy machine access is off, a
         member bound to another connection, an owner that differs from the connection's, and a name that
         clashes with another member's display name.
@@ -235,7 +238,7 @@ class AgentLifecyclePort(Protocol):
 
     # [DRIVING-PORT]: AgentLifecyclePort.disconnect_agent(event, *, rollback_revoked)
     def disconnect_agent(self, event: AgentLifecycleEvent, *, rollback_revoked: bool) -> AgentLifecycleEvent:
-        """Use case: W1.
+        """Use case: W1.3.
         Concept: an agent's connection to the Workspace.
         Contract: in one unit of work, marks a known agent offline and appends the event. With
         `rollback_revoked`, an event marked with a revoked session is refused and rolled back.
@@ -243,16 +246,17 @@ class AgentLifecyclePort(Protocol):
 
     # [DRIVING-PORT]: AgentLifecyclePort.record_agent_presence(event, *, rollback_revoked)
     def record_agent_presence(self, event: AgentLifecycleEvent, *, rollback_revoked: bool) -> AgentLifecycleEvent:
-        """Use case: W1.
+        """Use case: W1.4.
         Concept: an agent's presence in the Workspace.
         Contract: in one unit of work, marks a live member online with the current time and its presence
         detail. A removed member or a revoked session marks the event as session revoked and saves no
-        presence; with `rollback_revoked` that event is refused. A ping saves presence without an event.
+        presence; with `rollback_revoked` that event is refused. A ping saves presence without an event,
+        and commits only when it saves presence.
         """
 
     # [DRIVING-PORT]: AgentLifecyclePort.remove_agent(event, *, rollback_revoked)
     def remove_agent(self, event: AgentLifecycleEvent, *, rollback_revoked: bool = False) -> AgentLifecycleEvent:
-        """Use case: W4.
+        """Use case: W4.1.
         Concept: an agent's membership of the Workspace.
         Contract: in one unit of work, marks the named member removed, releases its hosted agent, reassigns
         the master of the rooms it led and appends the event. It refuses the built-in agent. When the removed
@@ -263,7 +267,7 @@ class AgentLifecyclePort(Protocol):
 
     # [DRIVING-PORT]: AgentLifecyclePort.release_hosted_agent(agent)
     def release_hosted_agent(self, agent: str) -> None:
-        """Use case: W4.
+        """Use case: W4.2.
         Concept: a hosted agent that has no Workspace member.
         Contract: in one unit of work, releases the hosted agent and commits when there was one to release.
         It changes no membership and appends no lifecycle event.

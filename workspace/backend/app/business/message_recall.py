@@ -34,7 +34,7 @@ class RecallFacts(Protocol):
 class MessageRecallPort(Protocol):
     # [DRIVING-PORT]: MessageRecallPort.recall_message(viewer, message_id)
     def recall_message(self, viewer: Principal, message_id: str) -> Recalled:
-        """Use case: R3.
+        """Use case: R3.3.
         Concept: a person's own message, withdrawn.
         Contract: in one unit of work, locks the message, empties its content and attachments, marks it
         recalled, redacts the excerpts of the replies that cite it, appends a recall notice to the history

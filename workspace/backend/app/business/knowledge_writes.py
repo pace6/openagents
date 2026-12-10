@@ -309,9 +309,19 @@ class BotEntryChanged:
 
 
 class KnowledgeWritePort(Protocol):
+    """The Knowledge writes. They write on the caller's session. The decision-log rule applies to create
+    and edit, a rename into a decision-log title included; delete and restore use the ordinary act rule.
+    A shared bot writes without the access it inherits from its owner, a policy held for the whole
+    operation. Folder writes take the Workspace lock; each restored ancestor folder is made as a new
+    folder is. After the state commit, the event credential is checked: a refused credential is logged
+    and the record skipped, and an accepted event commits separately. Edit, delete and restore build the
+    event from the row read after the state commit. A bot's write reads its receipt before recording; a
+    REST write after.
+    """
+
     # [DRIVING-PORT]: KnowledgeWritePort.locate_active(key)
     def locate_active(self, key: str) -> HeldEntry | None:
-        """Use case: K1.
+        """Use case: K1.1.
         Concept: a Knowledge entry located for a write.
         Contract: returns the active entry with the global id, in any Workspace, held for the write, or
         None. REST update and delete locate it before resolving the Workspace.
@@ -319,7 +329,7 @@ class KnowledgeWritePort(Protocol):
 
     # [DRIVING-PORT]: KnowledgeWritePort.locate_local(key)
     def locate_local(self, key: str) -> HeldEntry | None:
-        """Use case: K1.
+        """Use case: K1.2.
         Concept: a Knowledge entry located for a write.
         Contract: returns the entry with the id within the authorised Workspace, in any status, held for
         the write, or None. REST restore uses it.
@@ -328,7 +338,7 @@ class KnowledgeWritePort(Protocol):
     # [DRIVING-PORT]: KnowledgeWritePort.create_entry(workspace_id, viewer, credentials, draft, source)
     def create_entry(self, workspace_id: str, viewer: Principal, credentials: WorkspaceCredentials,
                      draft: EntryCreation, source: str) -> EntryView:
-        """Use case: K1.
+        """Use case: K1.1.
         Concept: a new Knowledge entry.
         Contract: on the caller's session, commits the entry details and Markdown in one transaction under
         a unique slug, then records the change's event in its own commit when the event credential allows
@@ -341,7 +351,7 @@ class KnowledgeWritePort(Protocol):
     # [DRIVING-PORT]: KnowledgeWritePort.edit_entry(workspace_id, viewer, credentials, entry, draft, source)
     def edit_entry(self, workspace_id: str, viewer: Principal, credentials: WorkspaceCredentials,
                    entry: HeldEntry, draft: EntryEdit, source: str) -> EntryView:
-        """Use case: K1.
+        """Use case: K1.1.
         Concept: an edit of a Knowledge entry.
         Contract: on the caller's session, commits the given changes (visibility, folder, title with a new
         unique slug, description, Markdown) in one transaction, then records the event as `create_entry`
@@ -354,7 +364,7 @@ class KnowledgeWritePort(Protocol):
     # [DRIVING-PORT]: KnowledgeWritePort.delete_entry(workspace_id, viewer, credentials, entry)
     def delete_entry(self, workspace_id: str, viewer: Principal, credentials: WorkspaceCredentials,
                      entry: HeldEntry) -> None:
-        """Use case: K1.
+        """Use case: K1.2.
         Concept: a Knowledge entry moved to the trash.
         Contract: on the caller's session, marks the entry deleted and stages Sharing's public-link
         revocation in the same transaction, commits, then records the event. The entry keeps its slug in
@@ -365,7 +375,7 @@ class KnowledgeWritePort(Protocol):
     # [DRIVING-PORT]: KnowledgeWritePort.restore_entry(workspace_id, viewer, credentials, entry, source)
     def restore_entry(self, workspace_id: str, viewer: Principal, credentials: WorkspaceCredentials,
                       entry: HeldEntry, source: str) -> EntryView:
-        """Use case: K1.
+        """Use case: K1.2.
         Concept: a Knowledge entry restored from the trash.
         Contract: on the caller's session, recreates each missing ancestor folder, marks the entry active
         and commits, then records the event. A refusal rolls back. It refuses an entry of another Workspace
@@ -375,7 +385,7 @@ class KnowledgeWritePort(Protocol):
 
     # [DRIVING-PORT]: KnowledgeWritePort.create_folder(credentials, path)
     def create_folder(self, credentials: WorkspaceCredentials, path: str) -> str:
-        """Use case: K1.
+        """Use case: K1.3.
         Concept: a Knowledge folder.
         Contract: takes the Workspace lock, adds the folder when it does not exist and commits; returns its
         path. It records no event. It refuses a caller who is not a Workspace member (403), an empty or
@@ -385,7 +395,7 @@ class KnowledgeWritePort(Protocol):
     # [DRIVING-PORT]: KnowledgeWritePort.rename_folder(credentials, agent_name, path, new_path, source)
     def rename_folder(self, credentials: WorkspaceCredentials, agent_name: str | None,
                       path: str, new_path: str, source: str) -> FolderMove:
-        """Use case: K1.
+        """Use case: K1.3.
         Concept: a Knowledge folder renamed or moved.
         Contract: takes the Workspace lock, moves the folder with its descendants and their entries,
         trashed ones included, commits, then records the event with the count of active entries. An
@@ -397,7 +407,7 @@ class KnowledgeWritePort(Protocol):
 
     # [DRIVING-PORT]: KnowledgeWritePort.delete_folder(credentials, path, source)
     def delete_folder(self, credentials: WorkspaceCredentials, path: str, source: str) -> str:
-        """Use case: K1.
+        """Use case: K1.3.
         Concept: a Knowledge folder deleted.
         Contract: takes the Workspace lock, removes the folder with its descendants, commits, then records
         the event; returns the folder's path. A refusal rolls back. It refuses a caller who is not a member
@@ -408,7 +418,7 @@ class KnowledgeWritePort(Protocol):
     # [DRIVING-PORT]: KnowledgeWritePort.bot_create(workspace_id, bot, title, content, folder, description, make_folders)
     def bot_create(self, workspace_id: str, bot: AgentReader, title: str, content: str | None,
                    folder: str, description: str | None, make_folders: bool) -> BotEntryChanged:
-        """Use case: K1.
+        """Use case: K1.1.
         Concept: a Knowledge entry a bot writes with its tool.
         Contract: on the caller's session, creates the entry as the bot and commits, then records the event
         with the shared Workspace credential. With `make_folders` it makes a missing folder, only when the
@@ -419,7 +429,7 @@ class KnowledgeWritePort(Protocol):
     # [DRIVING-PORT]: KnowledgeWritePort.bot_edit(workspace_id, bot, key, draft, make_folders)
     def bot_edit(self, workspace_id: str, bot: AgentReader, key: object,
                  draft: EntryEdit, make_folders: bool) -> BotEntryChanged:
-        """Use case: K1.
+        """Use case: K1.1.
         Concept: a Knowledge entry a bot edits with its tool.
         Contract: on the caller's session, resolves an active id or slug in the Workspace, checks read
         before act with the bot's rights (a shared bot without its owner's), reads act again after folder
@@ -429,7 +439,7 @@ class KnowledgeWritePort(Protocol):
 
     # [DRIVING-PORT]: KnowledgeWritePort.bot_delete(workspace_id, bot, key)
     def bot_delete(self, workspace_id: str, bot: AgentReader, key: object) -> BotEntryChanged:
-        """Use case: K1.
+        """Use case: K1.2.
         Concept: a Knowledge entry a bot moves to the trash with its tool.
         Contract: on the caller's session, resolves an active id or slug in the Workspace, checks read
         before act with the bot's rights, marks the entry deleted with its public links revoked, commits,

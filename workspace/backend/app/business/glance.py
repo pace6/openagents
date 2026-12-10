@@ -68,32 +68,36 @@ class GlanceBot:
 class GlancePort(Protocol):
     # [DRIVING-PORT]: GlancePort.read(workspace_id, viewer)
     def read(self, workspace_id: str, viewer: Principal) -> GlanceRead:
-        """Use case: A4.
+        """Use case: A4.1.
         Concept: a person's card of what matters now across their rooms.
         Contract: returns the person's kept card: its items whose room the person may still see, that are
         inside the window, not put away and whose message is still there, with the picker, when the card
-        was made and the time of a later failure. When a refresh is due (no card yet, or the picker's
-        interval has passed, and there is a newer eligible message) it claims the attempt and names the
-        picker for the refresh. It writes nothing to the database. A card that is turned off, or a Glance
+        was made and the time of a later failure; a card keeps up to three items. Eligible chat is from
+        the active rooms the person may see, other than direct chats, routine rooms and service rooms, in
+        the last 48 hours (three hours for a bot picker, within the bot's advertised input limit). A
+        refresh is due when there is no card yet and eligible chat exists, or when there is a newer
+        message and at least an hour has passed since the last answer; it then claims the attempt for ten
+        minutes (one hour for a bot) and names the picker for the refresh. It writes nothing to the database. A card that is turned off, or a Glance
         that is not enabled, returns no items.
         Not guaranteed: that the claimed refresh succeeds.
         """
 
     # [DRIVING-PORT]: GlancePort.refresh(workspace_id, viewer, by)
     def refresh(self, workspace_id: str, viewer: Principal, by: str) -> None:
-        """Use case: A4.
+        """Use case: A4.1.
         Concept: remaking a person's card with the picker its read claimed.
         Contract: on its own read session, which it closes before asking, checks that the person's choice
         is still `by`, reads the eligible chat of the rooms the person may see, asks the chosen bot or the
         Workspace model, and saves the merged card. It does nothing when the choice changed or there is no
-        eligible chat. Any failure, including a bot that cannot answer, records the failure time and keeps
-        the previous card; nothing is raised. Boundary starts it as a background task after the read.
+        eligible chat. It checks the backing message of each kept item. Any failure, including a bot that
+        cannot answer, records the failure time and keeps the previous card; a selected bot is never
+        replaced by the Workspace picker. Nothing is raised. Boundary starts it as a background task after the read.
         Not guaranteed: a new card.
         """
 
     # [DRIVING-PORT]: GlancePort.choices(viewer)
     def choices(self, viewer: Principal) -> dict:
-        """Use case: A4.
+        """Use case: A4.2.
         Concept: who may pick the items of a person's card.
         Contract: returns whether Glance is enabled, the person's current picker and their own bots, each
         with whether it can answer. It releases its transaction before reading a bot's capability.
@@ -101,7 +105,7 @@ class GlancePort(Protocol):
 
     # [DRIVING-PORT]: GlancePort.choose(viewer, by)
     def choose(self, viewer: Principal, by: str) -> bool:
-        """Use case: A4.
+        """Use case: A4.2.
         Concept: who may pick the items of a person's card.
         Contract: saves the person's picker and commits; returns True. It returns False, saving nothing,
         for a picker that is not the Workspace, off, or one of the person's own bots that can answer.
@@ -109,7 +113,7 @@ class GlancePort(Protocol):
 
     # [DRIVING-PORT]: GlancePort.put_away(workspace_id, viewer, message_id, away)
     def put_away(self, workspace_id: str, viewer: Principal, message_id: str, away: bool) -> bool:
-        """Use case: A4.
+        """Use case: A4.3.
         Concept: an item a person put away from their card.
         Contract: adds the item to the person's put-away items, or removes it when `away` is false, saves
         them and commits; returns True. It keeps only items inside the window, up to the cap. It returns

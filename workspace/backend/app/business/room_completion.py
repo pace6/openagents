@@ -143,7 +143,7 @@ class CompletionModel(Protocol):
 class RoomCompletionPort(Protocol):
     # [DRIVING-PORT]: RoomCompletionPort.route_completion(answer)
     async def route_completion(self, answer: Message) -> CompletionUpdate | None:
-        """Use case: R5.
+        """Use case: R5.4.
         Concept: choosing the next agent after an agent's answer completes its turn.
         Contract: reads the question and asks the model outside a unit of work, then, in one unit of work,
         applies the decision: when the request moved on meanwhile it rolls back and starts again; when the

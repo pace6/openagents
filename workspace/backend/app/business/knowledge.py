@@ -254,9 +254,20 @@ class KnowledgeAccess(Protocol):
 
 
 class KnowledgePort(Protocol):
+    """The Knowledge reads. They use the caller's session and do not commit it. The REST id entry
+    locates an active entry before resolving and authorising its Workspace; the REST slug entry authorises
+    the named Workspace before locating its active entry. A point read checks readability before it reads
+    management metadata or the body. The legacy machine list pages the selected rows in storage and counts
+    the active rows for a blank status; every other list filters for readability before paging and counts
+    the filtered rows. A shared bot reads without the access it inherits from its owner: the policy is
+    held for a whole search or wake, and looked up after the entry is found for a tool's point read. A
+    search checks readability before applying the visible offset and reads excerpts only for the body
+    matches it returns.
+    """
+
     # [DRIVING-PORT]: KnowledgePort.folders()
     def folders(self) -> list[str]:
-        """Use case: K1.
+        """Use case: K1.4.
         Concept: the folders holding Knowledge entries.
         Contract: returns the Workspace's folder paths in path order, read on the caller's session, which
         it does not commit.
@@ -264,7 +275,7 @@ class KnowledgePort(Protocol):
 
     # [DRIVING-PORT]: KnowledgePort.locate_active(entry_id)
     def locate_active(self, entry_id: str) -> Entry | None:
-        """Use case: K1.
+        """Use case: K1.4.
         Concept: a Knowledge entry.
         Contract: locates an active entry by its global id, in any Workspace, before its Workspace is
         resolved and authorised; None when there is none.
@@ -272,7 +283,7 @@ class KnowledgePort(Protocol):
 
     # [DRIVING-PORT]: KnowledgePort.list_entries(reader, status, offset, limit)
     def list_entries(self, reader: FileReader, status: str | None, offset: int, limit: int) -> EntryPage:
-        """Use case: K1.
+        """Use case: K1.4.
         Concept: the Workspace's Knowledge entries.
         Contract: returns a page of entries with their access metadata and the total. For a machine
         credential it pages the selected rows in storage and counts active rows for a blank status; for
@@ -281,7 +292,7 @@ class KnowledgePort(Protocol):
 
     # [DRIVING-PORT]: KnowledgePort.read_entry(reader, entry)
     def read_entry(self, reader: FileReader, entry: Entry) -> EntryDocument | None:
-        """Use case: K1.
+        """Use case: K1.4.
         Concept: a Knowledge entry.
         Contract: returns the entry with its access metadata and Markdown, or None when the reader may not
         read it. Point readability is checked before the metadata or the body is read.
@@ -289,14 +300,14 @@ class KnowledgePort(Protocol):
 
     # [DRIVING-PORT]: KnowledgePort.entry_by_slug(slug)
     def entry_by_slug(self, slug: str) -> Entry | None:
-        """Use case: K1.
+        """Use case: K1.4.
         Concept: a Knowledge entry.
         Contract: returns the active entry with the exact slug in the request Workspace, or None.
         """
 
     # [DRIVING-PORT]: KnowledgePort.tool_search(bot, query)
     def tool_search(self, bot: AgentReader, query: object) -> ToolSearch:
-        """Use case: K1.
+        """Use case: K1.4.
         Concept: a bot's search of Knowledge.
         Contract: returns the words and a lazy sequence of the matching active entries the bot may read,
         metadata matches before body matches; an excerpt is read only for an emitted body match. A shared
@@ -305,7 +316,7 @@ class KnowledgePort(Protocol):
 
     # [DRIVING-PORT]: KnowledgePort.tool_read(bot, entry_id)
     def tool_read(self, bot: AgentReader, entry_id: object) -> ToolDocument | None:
-        """Use case: K1.
+        """Use case: K1.4.
         Concept: a Knowledge entry a bot reads.
         Contract: returns the active entry of the Workspace that the id or slug names, with a read of its
         Markdown, when the bot may read it; None for a blank key, an unknown entry or one the bot may not
@@ -314,7 +325,7 @@ class KnowledgePort(Protocol):
 
     # [DRIVING-PORT]: KnowledgePort.wake_context(agent_name, message, *, titles_only)
     def wake_context(self, agent_name: str, message: str, *, titles_only: bool = False) -> str:
-        """Use case: K1.
+        """Use case: R5.2.
         Concept: the Knowledge that accompanies an agent's wake.
         Contract: returns the text of the Knowledge the agent may read that bears on the message: entries
         the message names, whole; a small knowledge base whole; otherwise the entries closest to the
@@ -324,7 +335,7 @@ class KnowledgePort(Protocol):
 
     # [DRIVING-PORT]: KnowledgePort.artifact(entry_id)
     def artifact(self, entry_id: str) -> Entry | None:
-        """Use case: K1.
+        """Use case: S4.1, S4.2, S4.3, S4.4, S4.5.
         Concept: a Knowledge entry as a shareable artifact.
         Contract: returns the entry with the id, in any Workspace and any status, or None. Sharing's
         public-share adapter (app/infrastructure/postgres/public_shares.py) calls it.
@@ -332,7 +343,7 @@ class KnowledgePort(Protocol):
 
     # [DRIVING-PORT]: KnowledgePort.body(entry_id)
     def body(self, entry_id: str) -> str:
-        """Use case: K1.
+        """Use case: S4.1, S4.4, R5.2.
         Concept: a Knowledge entry's Markdown.
         Contract: returns the entry's current Markdown, or an empty string, with no access check. Agent
         Profile and Sharing's public-share adapter call it.
@@ -340,7 +351,7 @@ class KnowledgePort(Protocol):
 
     # [DRIVING-PORT]: KnowledgePort.readable(reader, entry)
     def readable(self, reader: FileReader | HeldReader, entry: KnowledgeSubject) -> bool:
-        """Use case: K1.
+        """Use case: S4.1, S4.2, S4.3, S4.4.
         Concept: who may read a Knowledge entry.
         Contract: answers whether the reader may read the entry, directly or through its owner. Sharing's
         public-share adapter (app/infrastructure/postgres/public_shares.py) calls it.
@@ -348,7 +359,7 @@ class KnowledgePort(Protocol):
 
     # [DRIVING-PORT]: KnowledgePort.manageable(reader, entry)
     def manageable(self, reader: FileReader | HeldReader, entry: KnowledgeSubject) -> bool:
-        """Use case: K1.
+        """Use case: S4.1, S4.2, S4.3, S4.5.
         Concept: who may manage a Knowledge entry.
         Contract: answers whether the reader may manage the entry. Sharing's public-share adapter
         (app/infrastructure/postgres/public_shares.py) calls it.
@@ -356,7 +367,7 @@ class KnowledgePort(Protocol):
 
     # [DRIVING-PORT]: KnowledgePort.local_readable(reader, workspace_id, entry_id)
     def local_readable(self, reader: FileReader | HeldReader, workspace_id: str, entry_id: str) -> bool:
-        """Use case: K1.
+        """Use case: G2.8.
         Concept: who may read a Knowledge entry.
         Contract: answers whether the id names an active entry of that Workspace that the reader may read.
         Thread Access calls it.
@@ -364,7 +375,7 @@ class KnowledgePort(Protocol):
 
     # [DRIVING-PORT]: KnowledgePort.selection(ids, reader)
     def selection(self, ids: Sequence[str], reader: FileReader) -> list[EntryReadFact]:
-        """Use case: K1.
+        """Use case: I1.1.
         Concept: Knowledge entries selected for an issue.
         Contract: returns a fact for each id that names an entry of the Workspace, with the reader's
         readability. Readability is not evaluated when the selection contains a missing or inactive entry,
@@ -374,7 +385,7 @@ class KnowledgePort(Protocol):
 
     # [DRIVING-PORT]: KnowledgePort.active_facts(ids, reader)
     def active_facts(self, ids: Sequence[str], reader: FileReader) -> list[tuple[Entry, bool]]:
-        """Use case: K1.
+        """Use case: I2.8.
         Concept: Knowledge entries referenced by an issue discussion.
         Contract: returns the active entries of the Workspace among the ids, each with whether the reader
         may read it. Issues' discussion adapter (app/infrastructure/postgres/issue_discussion.py) calls it.
@@ -382,7 +393,7 @@ class KnowledgePort(Protocol):
 
     # [DRIVING-PORT]: KnowledgePort.ordered_ids(ids)
     def ordered_ids(self, ids: Sequence[str]) -> list[str]:
-        """Use case: K1.
+        """Use case: I3.3.
         Concept: Knowledge entries referenced by a Task or a Workflow.
         Contract: returns the ids that name an active entry of the Workspace, in the order given. Tasks and
         Workflow call it.
@@ -390,7 +401,7 @@ class KnowledgePort(Protocol):
 
     # [DRIVING-PORT]: KnowledgePort.active_references(ids)
     def active_references(self, ids: Sequence[str]) -> list[Entry]:
-        """Use case: K1.
+        """Use case: I3.3.
         Concept: Knowledge entries referenced by a Task or a Workflow.
         Contract: returns the active entries of the Workspace among the ids, in the order given. Workflow
         (app/services/workflow.py) and Issues' discussion adapter call it.
@@ -398,7 +409,7 @@ class KnowledgePort(Protocol):
 
     # [DRIVING-PORT]: KnowledgePort.configured_entries(slugs)
     def configured_entries(self, slugs: Sequence[str]) -> list[Entry]:
-        """Use case: K1.
+        """Use case: R5.2.
         Concept: the Knowledge entries an agent's profile names.
         Contract: returns the active entries of the Workspace among the slugs, in the order given. Agent
         Profile calls it.

@@ -84,7 +84,7 @@ class BotToolIdentityFacts(Protocol):
 class BotToolAccessPort(Protocol):
     # [DRIVING-PORT]: BotToolAccessPort.resolve_run_bot(configuration_id)
     def resolve_run_bot(self, configuration_id: str | None) -> BotToolActor | None:
-        """Use case: R5.
+        """Use case: R5.4.
         Concept: the bot a hosted run's tool call acts as.
         Contract: in one unit of work, returns the bot of the hosted configuration, or None when the
         configuration or its Workspace member is not found or the member is removed.
@@ -92,7 +92,7 @@ class BotToolAccessPort(Protocol):
 
     # [DRIVING-PORT]: BotToolAccessPort.connector_access(workspace_id, agent_name, token)
     def connector_access(self, workspace_id: str, agent_name: str, token: str) -> ConnectorAccess:
-        """Use case: R5.
+        """Use case: R5.4.
         Concept: whether a connector's tool call may act as a bot.
         Contract: in one unit of work, answers that the bot is missing when the Workspace has no such member
         or it is removed, that the token belongs to a different Node when the token names a Node of the

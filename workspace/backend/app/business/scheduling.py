@@ -148,7 +148,7 @@ class ScheduledMessages(Protocol):
 class TimerPort(Protocol):
     # [DRIVING-PORT]: TimerPort.timer_for_cancel(timer_id)
     def timer_for_cancel(self, timer_id: str) -> TimerCancellation:
-        """Use case: G3.
+        """Use case: G3.3.
         Concept: the timer a cancel request names.
         Contract: returns the timer with the id, in any Workspace, with its status; it refuses a missing
         one (404). Boundary (app/boundary/routines.py) calls it.
@@ -156,17 +156,18 @@ class TimerPort(Protocol):
 
     # [DRIVING-PORT]: TimerPort.set_timer(caller, request)
     def set_timer(self, caller: RoutineCaller, request: TimerRequest) -> Timer:
-        """Use case: G3.
+        """Use case: G3.1.
         Concept: an agent setting a one-shot timer.
         Contract: in one unit of work, saves a timer that fires after the delay in the room, "default"
-        when none is named, and commits; returns it. It refuses a missing Workspace (404), bad credentials
-        (401) and a delay outside 1 to 86400 seconds (400). Any error rolls back. Routers
+        when none or an empty one is named, keeping the given source, message and thread id, and commits;
+        returns it. It refuses, in order, a missing Workspace (404), bad credentials (401) and a delay
+        outside 1 to 86400 seconds (400). Any error rolls back. Routers
         (app/routers/timers.py) call it.
         """
 
     # [DRIVING-PORT]: TimerPort.list_timers(caller, channel)
     def list_timers(self, caller: RoutineCaller, channel: str | None) -> list[Timer]:
-        """Use case: G3.
+        """Use case: G3.2.
         Concept: the Workspace's active timers.
         Contract: returns the active timers, of the room when one is given, soonest first. It refuses a
         missing Workspace (404) and bad credentials (401). Routers (app/routers/timers.py) call it.
@@ -174,11 +175,12 @@ class TimerPort(Protocol):
 
     # [DRIVING-PORT]: TimerPort.cancel_timer(caller, timer)
     def cancel_timer(self, caller: RoutineCaller, timer: TimerCancellation) -> None:
-        """Use case: G3.
+        """Use case: G3.3.
         Concept: an agent cancelling a timer.
-        Contract: in one unit of work, marks the timer cancelled and commits. It refuses a missing
-        Workspace (404), bad credentials (401), a timer of another Workspace (404) and one that is not
-        active (400). Any error rolls back. Boundary (app/boundary/routines.py) calls it.
+        Contract: in one unit of work, marks the timer cancelled and commits. It decides from the status
+        `timer_for_cancel` read and stages against that read, so two callers that both read it active can
+        each cancel it. It refuses a missing Workspace (404), bad credentials (401), a timer of another
+        Workspace (404) and one that is not active (400, naming the status read). Any error rolls back. Boundary (app/boundary/routines.py) calls it.
         """
 
     async def stage_due_timers(self, now: datetime) -> int:
@@ -228,9 +230,41 @@ class DuePassWork(Protocol):
 
 
 class DueJobPort(Protocol):
+    # [DRIVING-PORT]: DueJobPort.run_due_tick(clock)
     async def run_due_tick(self, clock: Callable[[], datetime]) -> None:
-        """One pass of the due job, started by the scheduler: fires due timers and routines, expires watches
-        and approvals, and commits. Left untagged until the ruling on job-started functions.
+        """Use case: G3.4, E1.7, D4.7, E2.7.
+        Concept: one pass of the scheduler over what has fallen due: timers, routines, watches and approval
+        requests.
+        Contract: opens the pass's own session, then reads the cutoff from the clock. In order:
+        1. Timers: stages up to 50 active timers due by the cutoff, of any Workspace, without claiming or
+           ordering them. Each is marked fired before its Workspace is looked up; a missing Workspace skips
+           the post. The post is a `system:timer` chat in the timer's room, addressed to the agent that set
+           the timer, staged through Room's message staging when the Workspace's shared credential may
+           write an event. A refused or failed post is logged and the batch goes on, so a timer can be
+           fired with no message.
+        2. Routines: takes up to 50 active routines due by the cutoff, without ordering them. For each, a
+           claim moves a routine that is still active and due to its next fire, in a commit of its own,
+           even when nothing matched; the first claim's commit also saves the timer writes. Only the claim
+           that matched fires the routine: a missing Workspace skips it; a previous fire in its queue room
+           less than 30 minutes old and not yet answered by the assigned agent makes it wait; two or more
+           failed runs in a row back it off 30 minutes from the latest failed fire, doubling with each
+           further failure up to six hours. A fire is a `system:routine` chat in the queue room, addressed
+           to the assigned agent, carrying the routine id, the agent and the source room, staged through
+           Room's message staging; the chat and the routine's fire time commit together, and a refused or
+           failed post is logged while the fire time is still saved. A skipped or failed fire leaves the
+           claim committed.
+        3. Watches: closes up to 50 active watches whose expiry has come, of any Workspace, without
+           ordering, locking or claiming them (`WatchPort.expire_watch`). When timer writes were staged and
+           no routine was due, the first expiry's commit saves the timer writes, and the watch writes use a
+           savepoint, so a refused or failed expiry keeps the timer writes and their pending effects. A
+           failure stops the remaining expiries; it is logged and the pass goes on.
+        4. Approvals: expires due pending approval requests on a separate session; a failure is logged.
+        Then it commits the pass's session, which saves any timer writes no earlier commit saved. A watch
+        failure kept for after that commit is raised then.
+        Neither a timer nor a routine fire invokes a hosted agent directly: the agent finds the committed
+        message as any other. Boundary (app/boundary/jobs.py) calls it, from the scheduler's trigger.
+        Not guaranteed: that no other scheduler handles the same due timers or watches; one fire per due
+        timer when two passes overlap.
         """
 
 

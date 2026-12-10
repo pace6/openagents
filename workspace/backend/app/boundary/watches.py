@@ -24,6 +24,16 @@ def bind_watches(operations: WatchPort, follow_up: WatchFollowUp, open_scope) ->
 
 @contextmanager
 def watch_request(db, ref, token, authorization, *, stop=False, agent=None, identify=True):
+    """The caller of a Watch request. For monitor and list, `ref` names the Workspace; for stop, it names
+    the watch, and the Workspace comes from `workspace_for_watch`, which refuses a missing watch or
+    Workspace. The credential is checked with `verify_workspace_access` against that Workspace and the
+    caller resolved with `resolve_viewer`, until the Sharing/Access slice moves those rules. The check
+    accepts any recognized Workspace role, a matching shared credential, a Workspace-wide connection
+    credential, or no credential when the Workspace has no shared credential and does not require sign-in.
+    It refuses a deleted Workspace, an invalid signed-in identity and a room-scoped credential presented
+    alone. A valid sign-in takes precedence; a bearer that repeats the machine credential is checked as
+    the machine credential.
+    """
     with _open_scope(db) as scope:
         if stop:
             workspace = scope.workspaces[_operations.workspace_for_watch(ref)]

@@ -149,7 +149,8 @@ class GuestLinkReads:
         self.read_room = read_room
 
     def describe(self, token: str, person: Person, session: str | None) -> GuestLinkDescription:
-        """Describe the admitted link and, if known, its already saved guest."""
+        """Describe the admitted link and, if known, its already saved guest. It uses the same link and
+        invitation checks as posting, may open a read-only link and never registers a guest."""
         link = self.open_link(token, person)
         guest = self.links.guest(link, session)
         if guest is not None and guest.removed:
@@ -165,7 +166,9 @@ class GuestLinkReads:
         )
 
     def messages(self, token: str, person: Person, before: str | None, after: str | None, limit: int) -> GuestMessagePage:
-        """After link admission, return a page from the one room it opens."""
+        """After link admission (as `describe` admits it), return a page of the one room's ordered
+        messages, with a single cursor, projecting only public fields. The owner's view of the room keeps its
+        owner check and reads the same projection."""
         link = self.open_link(token, person)
         return room_message_page(lambda request: self.read_room(link.workspace, request), link.room, before, after, limit)
 
@@ -254,7 +257,8 @@ class GuestLinkSettings:
         self.now = now
 
     def update(self, workspace: str, link: str, changes: LinkChanges) -> SavedGuestLink:
-        """Apply supplied settings in order, committing each accepted field."""
+        """Apply only the supplied settings, in expiry, approval, posting, access and guest-agent order,
+        committing each accepted field."""
         saved = None
         for field in ("expires_at", "approval_mode", "can_post", "access", "allow_guest_agents"):
             if field not in changes:

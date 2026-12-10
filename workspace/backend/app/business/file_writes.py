@@ -547,50 +547,81 @@ class FileEvents(Protocol):
 # ---------------------------------------------------------------------------
 
 class FileWritesPort(Protocol):
+    """The Files writes. Every write acts on the file record the request found first, as that request
+    loaded it, in the Workspace the request resolved. Each REST write except make_folder holds the
+    caller's reader once and asks every access fact about a file record with that held reader; move_file
+    also asks whether the request's credentials hold the member role. bot_upload and bot_change take the
+    bot's name and its owner's email instead of a FileWriter; they first check that the owner is still in
+    the Workspace, in any role, before any other check or write, and a shared bot does not use the access
+    it inherits from its owner.
+    A new file record is owned by the signed-in person, else the identified agent, else the request's
+    `source`. It is private, or in a room has no visibility of its own and follows the room's people; from
+    a machine credential it is public. A request that asks for private or public gets it, and "inherit"
+    in a room gets the room's people; a bot's upload that asks for private or public is not attached to
+    the room. An upload into an assistant note's room is private. A folder's `.keep` record is public and
+    never refuses a folder change.
+    A write that records events commits its change first and returns the events; Boundary then records
+    each, in order, with its own commit. When a record fails after the change committed, the request
+    answers an error although the change is saved; in a batch, a failed record stops the later ones.
+    """
+
     # [DRIVING-PORT]: FileWritesPort.upload_file(writer, upload)
     async def upload_file(self, writer: FileWriter, upload: SingleUpload) -> Uploaded:
-        """Use case: F1.
+        """Use case: F1.1.
         Concept: one file uploaded over HTTP (multipart, base64 or a URL).
         Contract: stores the content, then saves the file's record into the folder its name or the chat
-        gives. An assistant note's room keeps the upload private to the note, owned by the note's bot, and
-        commits it through the note with no event. Otherwise the upload event is staged and the upload
-        commits only when the event credential allowed it; when it did not, nothing is saved and the stored
-        content stays.
+        gives: a name with a "/" as given, else a bare name into the folder FilePlacement gives for the
+        caller, the room and the one-to-one chat (or "uploaded_files"), under a free name. It checks an
+        assistant note's room first ("gone" 410 for a note that is gone, "unavailable" 503 for an
+        unreachable note store); a URL upload then downloads the content, before any database write. An
+        upload carries bytes with a name, or a URL with an optional name, never both. An assistant note's
+        room keeps the upload private to the note, owned by the note's bot, and commits it through the
+        note, which checks the note again under its lock and drops the content when it is gone, with no
+        event. Otherwise the upload event is staged and the upload commits only when the event credential
+        allowed it; when it did not, the request answers success, nothing is saved and the stored content
+        stays. It returns the name, media type and byte count it saved.
         Not guaranteed: one change across the record and the content store.
         """
 
     # [DRIVING-PORT]: FileWritesPort.upload_files(writer, folder, incoming, on_conflict, room, visibility)
     async def upload_files(self, writer: FileWriter, folder: str | None, incoming: Sequence[IncomingFile],
                            on_conflict: str, room: str | None, visibility: str | None) -> BatchUpload:
-        """Use case: F1.
+        """Use case: F1.2.
         Concept: several files uploaded into one folder.
         Contract: saves the files into one folder, under their own names, each on its own: a bad one is
-        skipped with its reason while the rest land. One commit for the whole batch; Boundary then records
+        skipped with its reason while the rest land. A taken name gets the next free "(2)" name; with
+        "replace" the old record is deleted (only when the caller may change it) and its public links move
+        to the new file; with "error" the name is refused. A name held only by records the caller may not
+        read gets the next free name whatever the mode. One commit for the whole batch; Boundary then records
         one event per file, in order.
         """
 
     # [DRIVING-PORT]: FileWritesPort.make_folder(writer, path)
     def make_folder(self, writer: FileWriter, path: str) -> FileChange:
-        """Use case: F1.
+        """Use case: F1.3.
         Concept: an empty folder.
-        Contract: saves the folder's zero-byte, public `.keep` record and commits. It returns the change,
+        Contract: saves the folder's zero-byte, public `.keep` record and commits. It asks no access fact.
+        It stores the content holding the event loop until the store answers, so no other request on that
+        loop runs between its free-name check and its record write (bot_upload and bot_change's folder do
+        the same; upload_file and upload_files do not). It returns the change,
         which Boundary then records as an event.
         """
 
     # [DRIVING-PORT]: FileWritesPort.rename_folder(writer, path, new_path)
     def rename_folder(self, writer: FileWriter, path: str, new_path: str) -> tuple[int, FileChange | None]:
-        """Use case: F1.
+        """Use case: F1.3.
         Concept: renaming or moving a folder.
         Contract: rewrites the path prefix of the folder's records and commits; Boundary then records the
         change. It returns the count of records moved with the change. A rename to the same path changes
-        nothing and commits nothing: (0, None). It refuses a folder with no record the caller may read
-        ("missing"), a record the caller may not act on ("forbidden"), a move into itself and a destination
-        that exists ("invalid").
+        nothing and commits nothing: (0, None), decided before the Workspace is resolved, as is the refusal
+        of a move into itself ("invalid"). It then refuses a folder with no record the caller may read
+        ("missing"), the whole change when the caller may not act on one of its records, read or not
+        ("forbidden"), and a destination where a folder is ("invalid").
         """
 
     # [DRIVING-PORT]: FileWritesPort.delete_folder(writer, path)
     def delete_folder(self, writer: FileWriter, path: str) -> tuple[int, FileChange]:
-        """Use case: F1.
+        """Use case: F1.3.
         Concept: the legacy folder delete.
         Contract: marks every record of the folder deleted with no trash metadata, stages the revocation of
         their public links and commits; Boundary then records the change. It returns the count with the
@@ -599,35 +630,41 @@ class FileWritesPort(Protocol):
 
     # [DRIVING-PORT]: FileWritesPort.move_file(writer, file, path)
     def move_file(self, writer: FileWriter, file: StoredFile, path: str) -> Moved:
-        """Use case: F1.
+        """Use case: F1.3.
         Concept: renaming one file or moving it into an existing folder.
-        Contract: renames one file or moves it into an existing folder (found whatever its letter case). A
-        folder's `.keep` record is not a file to move: not found. An unreadable file is not found; then
-        only a caller whose credential holds the member role may move. A refused move rolls back; a move to
+        Contract: renames one file or moves it into an existing folder (found whatever its letter case). It
+        refuses, in order: a folder's `.keep` record ("missing", before the Workspace is resolved); a file
+        the caller may not read ("missing"); a caller whose request credential does not hold the member
+        role ("forbidden"); a new path with no file name ("invalid"); a folder that does not exist
+        ("missing"); a new path where a folder is ("conflict"); a caller without the act right
+        ("forbidden"); and a new path another file has ("conflict"). A refused move rolls back; a move to
         where the file is commits nothing. Otherwise it commits, then Boundary records.
         """
 
     # [DRIVING-PORT]: FileWritesPort.trash(writer, file_ids, paths)
     def trash(self, writer: FileWriter, file_ids: Sequence[str], paths: Sequence[str]) -> tuple:
-        """Use case: F1.
+        """Use case: F1.3.
         Concept: moving files and folders to the trash.
         Contract: moves the named files and folders to the trash, by the caller's read and act rights, and
-        commits; Boundary then records one event per entry. It returns the entries, the names not found and
+        commits, staging the revocation of their public links; Boundary then records one event per entry.
+        A name that is gone or unreadable goes in the not-found list; the whole request is refused before
+        any change when the caller may not act on one of them. It returns the entries, the names not found and
         the changes.
         """
 
     # [DRIVING-PORT]: FileWritesPort.restore(writer, trash_ids)
     def restore(self, writer: FileWriter, trash_ids: Sequence[str] | None) -> tuple:
-        """Use case: F1.
+        """Use case: F1.3.
         Concept: restoring trash entries.
         Contract: restores the named trash entries, or all of them when none is named. It commits only when
-        an entry was restored; Boundary then records one event per entry. An entry is restored when the
-        caller may read one of its records; it is refused when the caller may not act on one of them.
+        an entry was restored; Boundary then records one event per entry. An entry none of whose records
+        the caller may read is left out; the whole request is refused when the caller may not act on one
+        record of a named entry. purge leaves out and refuses entries the same way.
         """
 
     # [DRIVING-PORT]: FileWritesPort.purge(writer, trash_ids)
     async def purge(self, writer: FileWriter, trash_ids: Sequence[str] | None) -> Purged:
-        """Use case: F1.
+        """Use case: F1.3.
         Concept: deleting trash entries for good.
         Contract: deletes the named trash entries for good, or all of them when none is named. Each
         record's content is dropped before the commit, a failed drop only counted; the records are then
@@ -637,7 +674,7 @@ class FileWritesPort(Protocol):
 
     # [DRIVING-PORT]: FileWritesPort.delete_file(writer, file)
     def delete_file(self, writer: FileWriter, file: StoredFile) -> None:
-        """Use case: F1.
+        """Use case: F1.3.
         Concept: the legacy one-file delete.
         Contract: marks the file deleted with no trash metadata, stages the revocation of its public links
         and stages its event with the source "human:user". It commits only when the event was staged. It
@@ -646,22 +683,25 @@ class FileWritesPort(Protocol):
 
     # [DRIVING-PORT]: FileWritesPort.replace_file(writer, file, text, base_sha256)
     async def replace_file(self, writer: FileWriter, file: StoredFile, text: str, base_sha256: str | None) -> Replaced:
-        """Use case: F1.
+        """Use case: F1.4.
         Concept: a markdown file's new text.
         Contract: saves the new text under a fresh content key and commits. It is refused when the text
         the editor opened (`base_sha256`) is not the stored one, and when the file changed while the new
         content was stored: that content is dropped. After the commit the old content is dropped; Boundary
-        then records the update. It refuses a file the caller may not read ("missing"), a file that is not
-        markdown ("invalid") and a caller who may not act on it ("forbidden").
+        then records the update; a failed drop does not fail the edit. It refuses, in order, a file the
+        caller may not read ("missing"), a file that is not markdown ("invalid"), a caller who may not act
+        on it ("forbidden"), content over the size limit ("invalid") and a `base_sha256` that is not the
+        stored content's hash ("conflict").
         """
 
     # [DRIVING-PORT]: FileWritesPort.set_file_visibility(writer, file, visibility)
     def set_file_visibility(self, writer: FileWriter, file: StoredFile, visibility: str | None) -> HeldReader:
-        """Use case: F1.
+        """Use case: F1.5.
         Concept: who sees a file: private, public, or (a room's file only) its room's people.
         Contract: sets the file's visibility and commits, even when nothing changed, with no file event and
         no public link revoked. It returns the held reader. Only who may manage the file may change it
-        ("forbidden"): not found when the caller cannot read it either ("missing").
+        ("forbidden"): not found when the caller cannot read it either ("missing"); the visibility value is
+        checked after those.
         """
 
     def bot_may_write(self, owner_email: str | None) -> None:
@@ -671,7 +711,7 @@ class FileWritesPort(Protocol):
 
     # [DRIVING-PORT]: FileWritesPort.bot_upload(agent_name, owner_email, wake, upload)
     async def bot_upload(self, agent_name: str, owner_email: str | None, wake: BotWake, upload: BotUpload) -> BotUploaded:
-        """Use case: F1.
+        """Use case: F1.1.
         Concept: a bot saving a file into Files (workspace_upload_file).
         Contract: saves text, base64 or a URL's content into a folder, always under a free name. The
         default folder is where a file sent in the wake's chat goes. An assistant note's room keeps the
@@ -682,7 +722,7 @@ class FileWritesPort(Protocol):
 
     # [DRIVING-PORT]: FileWritesPort.bot_change(agent_name, owner_email, change)
     async def bot_change(self, agent_name: str, owner_email: str | None, change: BotChange) -> BotChanged:
-        """Use case: F1.
+        """Use case: F1.3.
         Concept: a bot organising files (workspace_manage_files).
         Contract: makes a folder, moves, trashes or restores, never purges. The bot's rights decide,
         without its owner's when other people may call it. Restore needs every record of the entry

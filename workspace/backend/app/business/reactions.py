@@ -94,7 +94,8 @@ class ReactionWorker(Protocol):
     def schedule(self, workspace_id: str, key: ReactionKey) -> None:
         """Concept: the wake a new reaction may give a bot, run after the reaction is saved.
         Contract: hands the reaction's wake to the caller's background scheduler; it runs later in its own
-        session, and its failure is logged, not raised.
+        session, and its failure is logged, not raised. The wake reads the message and the current hosted
+        configuration, agent and sender again, and applies the current agent-use check.
         Not guaranteed: that the bot is woken.
         """
 
@@ -103,11 +104,12 @@ class ReactionPort(Protocol):
     # [DRIVING-PORT]: ReactionPort.set_reaction(workspace_id, viewer, role, message_id, emoji, active)
     def set_reaction(self, workspace_id: str, viewer: Principal, role: str | None,
                      message_id: str, emoji: str, active: bool) -> list[ReactionSummary]:
-        """Use case: R3.
+        """Use case: R3.2.
         Concept: a person's reaction on a chat message.
         Contract: in one unit of work, locks the message, adds or removes the person's reaction with the
-        emoji as asked (a repeat changes nothing) and commits. A new reaction on a bot's message then
-        schedules that bot's wake. Returns the message's reaction summaries. It refuses a caller who is not
+        emoji as asked (a repeat changes nothing) and commits. After a new reaction commits, it reads the
+        message again and, when it is still there and a bot's, schedules that bot's wake; a reaction removed
+        or repeated wakes no one. Returns the message's reaction summaries. It refuses a caller who is not
         a signed-in member, admin or owner (403), and a message that is missing, not a chat message of a
         person or bot in this Workspace, or not visible to the person (404). Any error rolls back. Routers
         (app/routers/reactions.py) call it.
@@ -116,7 +118,7 @@ class ReactionPort(Protocol):
 
     # [DRIVING-PORT]: ReactionPort.summaries(message_ids, email)
     def summaries(self, message_ids: Sequence[str], email: str) -> dict[str, list[ReactionSummary]]:
-        """Use case: R3.
+        """Use case: R4.1.
         Concept: the reactions shown on messages.
         Contract: returns, for each message, its reactions grouped by emoji in emoji order, each with its
         count, the people in creation order, and whether the person with the email is one of them. It

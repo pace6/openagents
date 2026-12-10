@@ -1,4 +1,10 @@
-"""Bind Glance operations to the request session and the background entry."""
+"""Bind Glance operations to the request session and the background entry.
+
+The Glance entries require, after the Workspace credential check, a signed-in person with an email and a
+member, admin or owner role. A read takes its response snapshot before starting the background refresh,
+and gives the worker the exact picker the read claimed. A valid picker change or put-away commits the
+person's setting in the request transaction.
+"""
 
 from contextlib import contextmanager
 

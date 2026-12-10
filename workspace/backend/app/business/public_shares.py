@@ -415,7 +415,7 @@ class PublicViewer:
 class PublicSharePort(Protocol):
     # [DRIVING-PORT]: PublicSharePort.locate(network, kind, key)
     def locate(self, network: str, kind: str, key: str) -> LocatedArtifact:
-        """Use case: S4.
+        """Use case: S4.1, S4.2, S4.3, S4.4.
         Concept: the artifact a public-link request names.
         Contract: returns the active artifact of the kind and id in the network's Workspace. It refuses a
         kind other than file or knowledge (400), and a missing or deleted Workspace or an artifact that is
@@ -425,7 +425,7 @@ class PublicSharePort(Protocol):
 
     # [DRIVING-PORT]: PublicSharePort.read_public_share(located)
     def read_public_share(self, located: LocatedArtifact) -> dict:
-        """Use case: S4.
+        """Use case: S4.3.
         Concept: an artifact's public link as its reader sees it.
         Contract: returns the artifact's current link when it is unrevoked, unexpired and its creator may
         still manage the artifact, otherwise no link, and whether the caller may manage it; the token,
@@ -435,10 +435,16 @@ class PublicSharePort(Protocol):
 
     # [DRIVING-PORT]: PublicSharePort.publish_public_share(located, expiry)
     def publish_public_share(self, located: LocatedArtifact, expiry: datetime | None) -> dict:
-        """Use case: S4.
+        """Use case: S4.1.
         Concept: a person creating or renewing an artifact's public link.
         Contract: in one unit of work, saves a copy of the artifact as it is now and points the link at it:
-        the current usable link keeps its token, an unusable one is revoked and a new link is made. A
+        the current usable link keeps its token, an unusable one (expired, or its creator may no longer
+        share) is revoked, flushed before the new objects are written, and a new link is made. It checks
+        readability, then a signed-in manager, then the expiry. It prepares the copy before it reads the
+        current link (for Markdown, the image store too, even with no eligible image). The new pointer is
+        exposed only once the objects are saved and the transaction commits; a failed object write or
+        commit can leave bytes outside the database, and a deleted, missing or unreadable object never makes
+        a token serve other content. A
         Markdown copy embeds up to 20 active images of the same Workspace, each at most 10 MiB, that the
         person may manage. It commits, then deletes the link's previous copies, and returns the link with
         its token and address. When another link for the artifact was created first, it rolls back, deletes
@@ -451,44 +457,50 @@ class PublicSharePort(Protocol):
 
     # [DRIVING-PORT]: PublicSharePort.revoke_public_share(located)
     def revoke_public_share(self, located: LocatedArtifact) -> dict:
-        """Use case: S4.
+        """Use case: S4.2.
         Concept: a person ending an artifact's public link.
-        Contract: in one unit of work, revokes every unrevoked link of the artifact and commits; returns no
-        link. It refuses a caller who may not read the artifact, is not a signed-in person or may not
+        Contract: in one unit of work, revokes every unrevoked link of the artifact and commits, without
+        writing or deleting an object; returns no link. Readability is checked before management. It refuses a caller who may not read the artifact, is not a signed-in person or may not
         manage it (403). Any error rolls back.
         Not guaranteed: deletion of the saved copies.
         """
 
     # [DRIVING-PORT]: PublicSharePort.request_public_share(located, request)
     def request_public_share(self, located: LocatedArtifact, request: PublicShareRequest) -> dict:
-        """Use case: S4.
+        """Use case: S4.4.
         Concept: an agent asking a person to approve a public link.
-        Contract: in one unit of work, returns the pending request for the artifact in the room, or files a
-        new one: the Approval request with the artifact's digest and expiry, its approval card in the room,
-        and a high-priority notification to the requester and the agent's owner. It commits; the request
-        and its card commit before the notifications when the card is staged. It returns the request's
-        receipt. It refuses a caller who may not read the artifact (403), a missing or deleted room (404),
+        Contract: in one unit of work, returns the pending request for the same Workspace, room and
+        artifact, whatever its agent, reason or expiry, or files a new one: the Approval request with the
+        digest of the artifact's primary bytes and the expiry, its approval card in the room, and a
+        high-priority notification to the requester and the agent's owner. It checks readability, then an
+        active room of the Workspace (neither participation nor readability), then the agent (a signed
+        person may name it in the source), then the expiry. It commits; the request and its card commit
+        before the notifications when the card is staged, so a notice failure leaves them saved, and a
+        refused card means no early commit. It commits before reading the receipt, a reused request too,
+        and returns the request's receipt. It refuses a caller who may not read the artifact (403), a missing or deleted room (404),
         a request with no agent (400) and an expiry not in the future (400). Any error rolls back.
         Not guaranteed: one commit for the whole request.
         """
 
     # [DRIVING-PORT]: PublicSharePort.read_token(token, query)
     def read_token(self, token: str, query: TokenRead) -> dict | PublicBytes | PublicViewer:
-        """Use case: S4.
+        """Use case: S4.5.
         Concept: anyone opening a public link, without signing in.
         Contract: for an unrevoked, unexpired link whose artifact is still active in a Workspace that is
-        not deleted and whose creator may still manage it, returns what the query asks for: the link's
+        not deleted and whose creator may still manage it (checked from the token in that order:
+        revocation, expiry, Workspace, artifact, the creator's membership and management), returns what the
+        query asks for, the content and asset queries from the saved objects: the link's
         metadata and addresses, an embedded image by index, the viewer with its text content for Markdown,
         sheet and text copies, an inline image, video, audio or PDF, a web project's file or an HTML page's
-        index.html, or the copy itself. It refuses any other link (404) and a copy that cannot be read
-        (404). It opens no unit of work.
+        index.html, or the copy itself. It refuses an expired link (404, with its expiry message), any
+        other link (404, unavailable) and a copy that cannot be read (404). It opens no unit of work.
         """
 
 
 class PublicLinkStaging(Protocol):
     # [DRIVING-PORT]: PublicLinkStaging.stage_revocation(kind, ids)
     def stage_revocation(self, kind: ArtifactKind, ids: Iterable[str]) -> None:
-        """Use case: S4.
+        """Use case: F1.3, K1.2.
         Concept: public links staged in the caller's transaction when their artifacts go away.
         Contract: stages every unrevoked link of the kind and ids as revoked now. The caller owns commit.
         Infrastructure (app/infrastructure/postgres/file_bridges.py) and Business Logic (knowledge writes)
@@ -497,7 +509,7 @@ class PublicLinkStaging(Protocol):
 
     # [DRIVING-PORT]: PublicLinkStaging.stage_file_relocation(old_ids, new_id)
     def stage_file_relocation(self, old_ids: Iterable[str], new_id: str) -> None:
-        """Use case: S4.
+        """Use case: F1.4.
         Concept: public links staged in the caller's transaction when their files are replaced.
         Contract: stages the newest unrevoked link of the old files to point at the new file and revokes
         the others. The caller owns commit. Infrastructure (app/infrastructure/postgres/file_bridges.py)
@@ -510,7 +522,13 @@ class PublicShareDecisionStaging(Protocol):
                                     actor: DecisionActor) -> None:
         """Stages a person's decision on an agent's public-link request in the caller's transaction:
         an approved request publishes the link with the approval's id, and the decision is posted to the
-        request's room. Only the startup wiring of Approvals' decision staging (app/read_composition.py)
+        request's room. It writes in Approval's session under Approval's lock, and Approval owns commit and
+        rollback. An approval checks current membership, artifact existence, management, the stored digest
+        and the requested expiry, in that order; a rejection skips those checks. On approval it locks the
+        link row, writes the new objects, then flushes the revocation, and saves the link in the approval
+        note; a collision reads the winner. Replaced objects stay in storage. It records the id of one
+        decision message addressed to the requester; a refused message rolls back the decision and the link
+        pointer. No hosted wake runs directly. Only the startup wiring of Approvals' decision staging (app/read_composition.py)
         calls it.
         """
 

@@ -197,6 +197,11 @@ def post_http_room_message(event, context, background_tasks, key, preview_url):
 
 
 def post_non_message_event(event, context, background_tasks, *, publish=publish_event_snapshot):
+    """The raw entry of a command, an agent lifecycle event, a room lifecycle event, a presence or an
+    open-ended event. A revoked session answers 401. After a successful no-op ping it commits any identity
+    refresh the sign-in check staged; after any successful write it publishes the event before returning
+    the receipt, which leaves out the visibility that the poll shows.
+    """
     db, workspace = context.extra["db"], context.extra["workspace"]
     control = event.type == CONTROL_EVENT
     lifecycle = event.type in AGENT_LIFECYCLE_EVENTS

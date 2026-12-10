@@ -100,7 +100,7 @@ class BrowserTabChangeEvents(Protocol):
 class FileChangeRecording(Protocol):
     # [DRIVING-PORT]: FileChangeRecording.stage_file_change(change)
     def stage_file_change(self, change: FileChange) -> None:
-        """Use case: F1.
+        """Use case: F1.1, F1.3.
         Concept: the event of a file change, staged with the change.
         Contract: stages the event in the caller's unit of work and marks a write; the caller commits.
         Files' event adapter (app/infrastructure/postgres/files.py) also calls it.
@@ -109,7 +109,7 @@ class FileChangeRecording(Protocol):
 
     # [DRIVING-PORT]: FileChangeRecording.record_file_change(change)
     def record_file_change(self, change: FileChange) -> None:
-        """Use case: F1.
+        """Use case: F1.1, F1.2, F1.3, F1.4.
         Concept: the event of a committed file, folder or trash change.
         Contract: in its own unit of work, stages the event and commits. A failure rolls back and is
         raised: the change it records is already saved.
@@ -120,7 +120,7 @@ class FileChangeRecording(Protocol):
 class EntryChangeRecording(Protocol):
     # [DRIVING-PORT]: EntryChangeRecording.record_entry_change(change)
     def record_entry_change(self, change: EntryChange) -> None:
-        """Use case: K1.
+        """Use case: K1.1, K1.2, K1.3.
         Concept: the event of a committed entry or folder change.
         Contract: in its own unit of work, stages the event and commits. A failure rolls back and is
         raised: the change it records is already saved. Knowledge's change recorder
@@ -132,7 +132,7 @@ class EntryChangeRecording(Protocol):
 class BrowserChangeRecording(Protocol):
     # [DRIVING-PORT]: BrowserChangeRecording.stage_browser_change(change)
     def stage_browser_change(self, change: BrowserChange) -> None:
-        """Use case: G1.
+        """Use case: G1.1, G1.5.
         Concept: the event of a browser change, staged with the change.
         Contract: stages the event in the caller's unit of work and marks a write; the caller commits.
         Browser's lifecycle operations also call it.
@@ -141,7 +141,7 @@ class BrowserChangeRecording(Protocol):
 
     # [DRIVING-PORT]: BrowserChangeRecording.record_browser_change(change)
     def record_browser_change(self, change: BrowserChange) -> None:
-        """Use case: G1.
+        """Use case: G1.1, G1.2.
         Concept: the event of a committed tab open or close.
         Contract: in its own unit of work, stages the event and commits. A failure rolls back and is
         raised. Browser's lifecycle operations also call it.

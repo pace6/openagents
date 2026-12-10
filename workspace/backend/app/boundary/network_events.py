@@ -31,6 +31,12 @@ def is_room_stopped(db, workspace_id, room):
 
 
 def record_network_event(event, context):
+    """The entry of a person's browser presence and of an open-ended event. It accepts the shared
+    Workspace credential, an unscoped connection credential of the same Workspace, a member-or-higher
+    sign-in, or no credential when the Workspace has no shared credential and does not require sign-in. It
+    refuses a viewer sign-in and a room-scoped credential alone, which authorizes only its own agent's
+    join, heartbeat, leave and posts in its own room. A refusal answers 401 "rejected by guard".
+    """
     if authorize_event(event, context) is None:
         raise EventRejected("auth", "rejected by guard")
     visibility = getattr(event.visibility, "value", event.visibility)

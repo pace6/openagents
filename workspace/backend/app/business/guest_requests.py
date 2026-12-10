@@ -78,7 +78,11 @@ class GuestRequestDecisions:
         self, workspace: str, room: str, request_id: str, decision: str, decider: str, owner_label: str,
         stage: StageRoomMessage,
     ) -> GuestRequestDecision:
-        """Commit the decision and notice before trying to release the saved guest message."""
+        """Decide a held request once, under its row lock: commit the decision and its receipt notice
+        together before trying to release the saved guest message. Approval restages the original guest
+        message through the Room guard; a refused release leaves the decision committed. A successful
+        release commits the message, then saves its id on the request in a separate commit before
+        publishing."""
         if decision not in ("approve", "decline"):
             raise LinkError(400, "decision must be 'approve' or 'decline'")
         self.work.open()

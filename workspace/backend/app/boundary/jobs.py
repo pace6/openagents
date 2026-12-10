@@ -29,6 +29,11 @@ def _run_due_pass_blocking() -> None:
 
 
 async def run_scheduler(maintenance, onboarding, *, sleep=asyncio.sleep) -> None:
+    """The scheduler's trigger, mounted by the app's lifespan when background jobs are on. Each cycle runs
+    one due pass on a worker thread with its own event loop; after a pass that succeeds it picks up stale
+    hosted runs every third cycle, and runs maintenance, onboarding and the browser sweep every thirtieth.
+    It logs a failed cycle and waits 10 seconds after each one.
+    """
     from app.boundary.browser_maintenance import sweep_browser_tabs
 
     cycle = 0

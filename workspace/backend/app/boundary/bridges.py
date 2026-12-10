@@ -1,4 +1,8 @@
-"""Bind the provider webhook background entry to the bridge driving port."""
+"""Bind the provider webhook background entry to the bridge driving port.
+
+The receiving entry verifies the platform credential, handles challenges and deduplication, and queues
+admitted text. Slack threads and Lark topics get one Workspace room per root; Telegram uses the chat.
+"""
 
 from app.business.bridges import BridgePort, BridgedMessage
 

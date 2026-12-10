@@ -144,13 +144,16 @@ class DirectNotifications(Protocol):
 class DirectMessagePort(Protocol):
     # [DRIVING-PORT]: DirectMessagePort.send_message(message, key)
     async def send_message(self, message: Message, key: str | None = None) -> DirectPostResult:
-        """Use case: D1.
+        """Use case: D1.1.
         Concept: a private message to a person or an agent.
         Contract: in one unit of work, prepares the message (its recipients, the sender's display name, the
         reply it cites), applies the request gate, saves it and commits; it notifies the audience and
         publishes the message after the commit. It returns the saved message with its notices. With `key`
         it claims the delivery key, and a retry returns the saved message; a retry with a different
-        message is refused as a delivery conflict. It refuses an agent's message on a revoked session and a
+        message is refused as a delivery conflict. A reply may cite a message posted between the same two
+        addresses outside a room. A DM one agent sends to another starts no bot that the Workspace runs; a
+        connector agent finds it when it reads its inbox, until the loop guard quiets two agents that keep
+        messaging each other with no person in between. It refuses an agent's message on a revoked session and a
         reply to a message that is not of this conversation (DirectMessageRejected). A hosted sender's post
         on a revoked session is saved with the session error marked on it.
         Not guaranteed: notification and publication after the commit.
@@ -158,7 +161,7 @@ class DirectMessagePort(Protocol):
 
     # [DRIVING-PORT]: DirectMessagePort.answer(item, reply, key)
     async def answer(self, item: str, reply: Message, key: str | None = None) -> DirectPostResult:
-        """Use case: D1.
+        """Use case: D1.3.
         Concept: an answer to an item in a direct conversation.
         Contract: as `send_message`, with the reply marked as answering `item`.
         """
@@ -168,7 +171,7 @@ class DirectMessageStaging(Protocol):
     # [DRIVING-PORT]: DirectMessageStaging.stage_message(message, *, item, approved)
     async def stage_message(self, message: Message, *, item: str | None = None,
                             approved: ApprovedTarget | None = None) -> AppendedMessage:
-        """Use case: D1.
+        """Use case: D1.1.
         Concept: a direct message staged in a caller's transaction.
         Contract: prepares the message as `send_message` does, applies the request gate and stages it; with
         `item` it is marked as answering that item. With `approved` it stages the message for the approved

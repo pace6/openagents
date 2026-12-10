@@ -153,22 +153,24 @@ class DirectChatPort(Protocol):
     # [DRIVING-PORT]: DirectChatPort.list_conversations(viewer, sent_markers, *, agent, limit)
     def list_conversations(self, viewer: DmViewer, sent_markers: Mapping[str, int], *,
                            agent: str | None = None, limit: int = 20) -> ConversationList:
-        """Use case: D2.
+        """Use case: D2.3.
         Concept: a person's direct chats.
         Contract: in one unit of work, returns the direct pairs the viewer may see, newest first and up to
-        the limit, with only the pairs of `agent` when given. Each carries its newest message, its message
-        count, the viewer's pin and star, and its unread count after the newer of the sent marker and the
+        the limit, with only the pairs of `agent` when given. A viewer sees a pair when no side of it is a
+        person with an email, or when the viewer is one side; a viewer with no DM addresses (a machine)
+        sees every pair. Each pair carries its newest message, its message count, the viewer's pin and star, and its unread count after the newer of the sent marker and the
         stored one (no count when there is no marker). It may raise ConversationsWarming.
         """
 
     # [DRIVING-PORT]: DirectChatPort.set_dm_preference(viewer, pair, pinned, starred)
     def set_dm_preference(self, viewer: DmViewer, pair: str | None, pinned: bool | None,
                           starred: bool | None) -> DmPreference:
-        """Use case: D2.
+        """Use case: D2.3.
         Concept: a person's pin and star on a direct chat.
         Contract: in one unit of work, changes the values it is given and returns the stored pin and star.
-        It refuses a viewer who is not signed in (SignInRequired) and a pair the viewer is not a party to
-        or that is not a direct pair (NotAParty).
+        A pin and a star belong to one signed-in person. It refuses a viewer who is not signed in
+        (SignInRequired; Boundary answers forbidden) and a pair that list_conversations does not show the
+        viewer or that is not a direct pair (NotAParty; Boundary answers not found).
         """
 
 

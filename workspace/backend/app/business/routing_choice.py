@@ -107,7 +107,7 @@ class RoutingChoiceDelivery(Protocol):
 class RoutingChoicePort(Protocol):
     # [DRIVING-PORT]: RoutingChoicePort.resolve(request, viewer)
     async def resolve(self, request: ChoiceRequest, viewer: Principal) -> dict:
-        """Use case: R5.
+        """Use case: R5.1.
         Concept: a message's sender choosing which agent answers it, or dismissing the choice.
         Contract: in one unit of work, locks the message and, for a pending choice, either dismisses it or
         assigns the chosen agent: it saves the choice and stages a copy of the message, or the request a

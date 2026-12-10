@@ -88,12 +88,14 @@ class BridgePostRejected(ValueError):
 class BridgePort(Protocol):
     # [DRIVING-PORT]: BridgePort.receive(message)
     def receive(self, message: BridgedMessage) -> None:
-        """Use case: G6.
+        """Use case: G6.1.
         Concept: a chat message a person sent through Slack, Telegram or Lark.
         Contract: resolves the sender's name, then, in the ingest session, reads the active binding with
         its live Workspace, reuses the room mapped to the chat or topic or stages a new one with the
-        binding's default agent as master (never the built-in assistant), stages the message as a room
-        post, commits the room and the post together and runs the effects of the post. It records the
+        binding's default agent as master and participant (never the built-in assistant), with the shared
+        Workspace credential, stages the message as a room post, commits the room and the post together
+        and runs the effects of the post, while the ingest session is open: poll-cache invalidation, feed
+        publication, hosted work and workflow advancement, in that order. It records the
         binding's result on its own session after the ingest session closes. It does nothing for an empty
         text, a sender whose name cannot be resolved and a binding that is not active. A Room refusal rolls
         back and is recorded as the binding's error; any other failure is logged and recorded, not raised.
@@ -102,11 +104,13 @@ class BridgePort(Protocol):
 
     # [DRIVING-PORT]: BridgePort.relay(message)
     def relay(self, message: RelayMessage) -> None:
-        """Use case: G6.
+        """Use case: G6.2.
         Concept: a saved room reply relayed to the chat platform.
         Contract: sends a saved room reply to the chat platform its room is bridged to, and records the
         result on the binding. It takes only a posted chat message with text, from a person or an agent, in
-        a bridged room, that did not come in through an integration; anything else is left out. A failed
+        a bridged room, that did not come in through an integration; anything else is left out. It closes
+        its binding read session before sending to the chat or topic, and records the result separately. A
+        failed
         send is logged and recorded as the binding's error; the committed post stays in the room. The
         integrations service (app/services/integrations.py) calls it after a post commits. It opens no unit
         of work.

@@ -332,7 +332,7 @@ class SharingInvites(Protocol):
 class AgentSharingPort(Protocol):
     # [DRIVING-PORT]: AgentSharingPort.list_agent_grants(workspace, actor, agent)
     def list_agent_grants(self, workspace: str, actor: Principal, agent: str) -> list[DirectGrantView]:
-        """Use case: S1.
+        """Use case: S1.7.
         Concept: who an agent is shared with.
         Contract: returns the people the agent is shared with directly. It refuses a missing or removed agent
         (404) and a caller who does not own the agent (403). It opens no unit of work.
@@ -341,10 +341,12 @@ class AgentSharingPort(Protocol):
     # [DRIVING-PORT]: AgentSharingPort.grant_agent(workspace, actor, agent, email, note)
     def grant_agent(self, workspace: ApprovalWorkspace, actor: Principal, agent: str, email: str,
                     note: str | None) -> GrantedAgent | AgentInvitation:
-        """Use case: S1.
+        """Use case: S1.7.
         Concept: who an agent is shared with.
         Contract: in one unit of work, grants the agent to a Workspace member and stages a notification to
-        them, or reports that the member already has it. For an email that is not a member it stages a
+        them, or, for an active matching grant, returns the same receipt without another write. A grant
+        changes no held work. Invite acceptance later commits the membership, the grant and the acceptance
+        together. For an email that is not a member it stages a
         targeted invitation, commits, and sends the invitation email. It refuses a missing or removed agent
         (404), the built-in assistant (403), a caller who does not own the agent (403) and an invalid email
         (400).
@@ -352,25 +354,27 @@ class AgentSharingPort(Protocol):
 
     # [DRIVING-PORT]: AgentSharingPort.revoke_agent(workspace, actor, agent, email)
     def revoke_agent(self, workspace: str, actor: Principal, agent: str, email: str) -> str | None:
-        """Use case: S1.
+        """Use case: S1.7.
         Concept: who an agent is shared with.
-        Contract: in one unit of work, revokes the person's direct grants on the agent and returns the
-        normalized email. It refuses a missing or removed agent (404) and a caller who does not own it (403).
+        Contract: in one unit of work, stamps each of the person's active direct grants on the agent
+        revoked and returns the normalized email. A caller who does not own the agent, an admin included,
+        gets the existing owner-or-admin refusal text. It refuses a missing or removed agent (404) and a caller who does not own it (403).
         """
 
     # [DRIVING-PORT]: AgentSharingPort.set_room_sharing(workspace, actor, room, mode, enabled)
     def set_room_sharing(self, workspace: str, actor: Principal, room: str, mode: SharingMode | None,
                          enabled: bool | None) -> RoomSharingView:
-        """Use case: S1.
+        """Use case: S1.9.
         Concept: how other participants of a room may ask for a person's agents.
-        Contract: in one unit of work, saves the signed-in person's sharing mode for the room and returns it.
+        Contract: in one unit of work, saves the signed-in person's sharing mode for the room and returns
+        the enabled switch and the mode read after the commit.
         It refuses a missing or deleted room (404), a caller who is not a signed-in person (403), a person
         who is not in the room (403), and a request that names neither a mode nor a switch (400).
         """
 
     # [DRIVING-PORT]: AgentSharingPort.revoke_room_agent(workspace, actor, room, agent, email)
     def revoke_room_agent(self, workspace: str, actor: Principal, room: str, agent: str, email: str) -> None:
-        """Use case: S1.
+        """Use case: S1.9.
         Concept: a person's access to an agent in one room.
         Contract: in one unit of work, revokes the person's grants on the agent in that room; a removed
         agent's room access can still be revoked. It refuses a missing or deleted room, a missing agent or a
@@ -380,7 +384,7 @@ class AgentSharingPort(Protocol):
     # [DRIVING-PORT]: AgentSharingPort.invite_room_participant(workspace, actor, room, email, note)
     def invite_room_participant(self, workspace: ApprovalWorkspace, actor: Principal, room: str,
                                 email: str, note: str | None) -> AgentInvitation:
-        """Use case: R2.
+        """Use case: R2.6.
         Concept: an invitation of a person who is not a Workspace member to a room.
         Contract: stages the invitation naming the room, commits, then links it and sends the email, and
         returns the invitation with whether the email was sent. It checks neither the caller, the email nor
@@ -389,7 +393,7 @@ class AgentSharingPort(Protocol):
 
     # [DRIVING-PORT]: AgentSharingPort.resource_grants(workspace, resource)
     def resource_grants(self, workspace: str, resource: GrantResource) -> list[GrantRecord]:
-        """Use case: S1.
+        """Use case: S1.8.
         Concept: the grants on an agent or a service.
         Contract: returns the active grants on the resource. It refuses a caller who may not manage its
         grants (403). It opens no unit of work.
@@ -398,10 +402,11 @@ class AgentSharingPort(Protocol):
     # [DRIVING-PORT]: AgentSharingPort.preview_grant(workspace, resource, grantee_kind, grantee_id)
     def preview_grant(self, workspace: ApprovalWorkspace, resource: GrantResource,
                       grantee_kind: str | None, grantee_id: str | None) -> dict:
-        """Use case: S1.
+        """Use case: S1.8.
         Concept: the grants on an agent or a service.
-        Contract: returns what a grant on the resource would share, with an agent's example requests, and the
-        grantee's label when a grantee is named. It refuses a caller who may not manage the grants (403), an
+        Contract: checks management first, then returns what a grant on the resource (an agent or a
+        service) would share, with an agent's example requests, and validates and labels the grantee when
+        the request gives both its kind and its id. It refuses a caller who may not manage the grants (403), an
         unknown grantee kind, a grantee id that is not an email, or a person who is not a Workspace member
         (400), and a missing agent or group (404). It opens no unit of work.
         """
@@ -409,27 +414,29 @@ class AgentSharingPort(Protocol):
     # [DRIVING-PORT]: AgentSharingPort.grant_resource(workspace, actor, resource, query, by)
     def grant_resource(self, workspace: ApprovalWorkspace, actor: Principal, resource: GrantResource,
                        query: ResourceGrantInput, by: str) -> tuple[GrantRecord, bool]:
-        """Use case: S1.
+        """Use case: S1.8.
         Concept: the grants on an agent or a service.
         Contract: in one unit of work, stages the grant, with read and act when no rights are given, and
         returns it with whether it was created. A new grant to another person stages a notification to them.
-        It refuses as `preview_grant` does, and rights outside the allowed set (400).
+        It checks management, then the grantee, the rights, the expiry and the budget, in that order. A
+        grant on the agent gives no right on its services. It refuses as `preview_grant` does, and rights
+        outside the allowed set (400).
         """
 
     # [DRIVING-PORT]: AgentSharingPort.revoke_resource_grant(workspace, resource, grant, administrator, by)
     def revoke_resource_grant(self, workspace: str, resource: GrantResource | None, grant: GrantRecord,
                               administrator: bool, by: str) -> bool:
-        """Use case: S1.
+        """Use case: S1.8.
         Concept: the grants on an agent or a service.
         Contract: in one unit of work, revokes the grant and returns whether it was already revoked. It
         refuses a caller who may not manage the resource's grants and, for a deleted resource, a caller who
-        is not an admin (403).
+        is not an admin (403). A refusal leaves the grant unchanged.
         """
 
     # [DRIVING-PORT]: AgentSharingPort.stage_request_reviewer(workspace, email, human, admin, agent, reviewer)
     def stage_request_reviewer(self, workspace: str, email: str | None, human: bool, admin: bool,
                                agent: ManagedAgent, reviewer: str) -> None:
-        """Use case: S1.
+        """Use case: S1.10.
         Concept: the reviewer of an agent's future requests.
         Contract: stages the reviewer, or none for a blank value, on the loaded agent; the Workspace edit
         commits it. It refuses a caller who is not the agent's owner or an admin (403) and a reviewer who is

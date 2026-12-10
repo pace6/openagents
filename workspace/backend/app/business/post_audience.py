@@ -198,7 +198,7 @@ class RoomPushDelivery(Protocol):
 class PostAudiencePort(Protocol):
     # [DRIVING-PORT]: PostAudiencePort.tell(message, *, person_notices)
     def tell(self, message: Message, *, person_notices: bool = True) -> None:
-        """Use case: R3.
+        """Use case: R3.1.
         Concept: telling the people a posted message concerns.
         Contract: in one unit of work, works out the message's audience, stages a notice for each person it
         concerns, or refreshes their unread DM notice, and commits; a room push to the recipients' devices

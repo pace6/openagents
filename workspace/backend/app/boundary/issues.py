@@ -74,6 +74,12 @@ def issue_people(db: Session, workspace_id: str, issue: IssueRecord) -> set[str]
 
 
 def issue_access(network, db, token, authorization, write=False):
+    """The Issues REST entries' Workspace check: Workspace access for a read; a member-or-higher sign-in
+    or an accepted machine credential for a write, refusing a signed-in viewer even with a shared
+    Workspace credential. A Workspace with no shared credential and no sign-in requirement also accepts a
+    request without a credential. An unknown Workspace answers 404, a refusal 403; invalid request fields
+    answer 422.
+    """
     workspace = resolve_workspace(db, network)
     if not workspace:
         raise HTTPException(404, "Workspace not found")
@@ -95,6 +101,10 @@ def require_issue_author(db, authorization, source, source_name=None):
 
 
 def resolve_issue_viewer(db, workspace, token, authorization):
+    """The caller of an Issues write, resolved before the operation locks the issue. Resolving can write
+    the caller's user record on first sign-in; the entry uses the operation's request transaction, so a
+    refusal or failed write rolls that record back with the operation.
+    """
     return resolve_viewer(db, workspace, token, authorization)
 
 

@@ -103,7 +103,7 @@ class DeferredModel(Protocol):
 class DeferredRoutingPort(Protocol):
     # [DRIVING-PORT]: DeferredRoutingPort.route_deferred(message_id)
     async def route_deferred(self, message_id: str) -> DeferredUpdate | None:
-        """Use case: R5.
+        """Use case: R5.1.
         Concept: choosing the recipients of a message that was saved before the model was asked.
         Contract: reads the pending message and, for a message in an active room with candidates that is
         not recalled, asks the model, outside the unit of work; it ends that read, then in one unit of work

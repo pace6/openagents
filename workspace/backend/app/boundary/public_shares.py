@@ -23,6 +23,11 @@ def public_shares(db):
 
 @contextmanager
 def artifact_request(db, network, kind, key, token, authorization, source_agent=None):
+    """A public-link request's artifact and caller. It finds the artifact before it checks the Workspace
+    credential (a refusal answers 401) and resolves the caller, and carries that resolved Access principal
+    into the operation so the Access reads keep the request's cache. The share-host gate, response format,
+    range rules and sandbox of the site, viewer and raw token routes stay with those routes.
+    """
     with public_shares(db) as operations:
         located = operations.locate(network, kind, key)
     if not verify_workspace_access(located.workspace, token, authorization, db=db):

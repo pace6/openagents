@@ -150,7 +150,7 @@ class TaskProgressModel(Protocol):
 class TaskProgressPort(Protocol):
     # [DRIVING-PORT]: TaskProgressPort.classify_post(message)
     async def classify_post(self, message: Message) -> None:
-        """Use case: R5.
+        """Use case: I3.3.
         Concept: moving a Kanban task's card after its assigned agent posts in the task's room.
         Contract: for a post by the task's assignee on a task not done, asks the model for the column,
         outside a unit of work; a task held by an approval goes to Need Input without the model. When the

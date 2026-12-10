@@ -56,10 +56,11 @@ class BotRoomReadPort(Protocol):
     # [DRIVING-PORT]: BotRoomReadPort.read(bot, asker, name, present)
     def read(self, bot: BotToolActor, asker: str, name: str,
              present: Callable[[BotRoomName, RoomMessages], T]) -> T | tuple[BotRoomName, ...]:
-        """Use case: R5.
+        """Use case: R5.3.
         Concept: a room's chat, read by a bot for itself or for the one who asked it.
         Contract: in one unit of work, finds the room named by name or title among the bot's rooms the
-        asker may see and returns what `present` makes of it and of a reader of its latest history by
+        asker may see (for the bot itself, its active rooms other than DMs; for another asker, only the
+        bot's active rooms that asker may see) and returns what `present` makes of it and of a reader of its latest history by
         offset and limit. `present` runs inside the unit of work. It returns the rooms themselves when none
         matches.
         """
@@ -67,7 +68,7 @@ class BotRoomReadPort(Protocol):
     # [DRIVING-PORT]: BotRoomReadPort.activity(bot, asker, hours, present)
     def activity(self, bot: BotToolActor, asker: str, hours: int,
                  present: Callable[[Callable[[int, int], Iterator[ActivityItem]]], T]) -> T | None:
-        """Use case: R5.
+        """Use case: R5.3.
         Concept: recent activity in the rooms a bot is in.
         Contract: in one unit of work, returns what `present` makes of a reader that yields, for a snapshot
         time and an offset, each of the bot's rooms the asker may see with its chat count in the last
@@ -78,7 +79,7 @@ class BotRoomReadPort(Protocol):
     # [DRIVING-PORT]: BotRoomReadPort.search(bot, asker, words, present)
     def search(self, bot: BotToolActor, asker: str, words: tuple[str, ...],
                present: Callable[[dict[str, BotRoomName], RoomMessages], T]) -> T:
-        """Use case: R5.
+        """Use case: R5.3.
         Concept: a search of the chat in the rooms a bot is in.
         Contract: in one unit of work, returns what `present` makes of the bot's rooms the asker may see,
         by name, and of a reader of the latest chat in them that contains the words, by offset and limit.

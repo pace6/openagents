@@ -568,9 +568,37 @@ class BrowserLifecycle:
 
 
 class BrowserLifecyclePort(Protocol):
+    """Browser's tab and context lifecycle. The caller says, as data, whether the request's event
+    credential may record the operation's event, by the Access rule that stage_browser_change and
+    record_browser_change apply.
+    Reconnect: a closed tab reopens only when the request asks to reopen it (404 otherwise). The
+    Workspace's key is resolved before the tab is held, because provisioning a key commits; the tab is
+    then held without waiting until the operation commits or ends. Replacing an open tab's session needs
+    the request's confirmation (400) and its current session id (409). An open tab without a saved context
+    first saves its login as one; a failed save is refused (400) and closes nothing. The old session is
+    released with the key it was created with; one not confirmed released, or whose key was rotated, is
+    kept as a tombstone the maintenance sweep retries: a closed row created by "system:orphaned-session",
+    close status "close_failed", not released, with one attempt and the release error ("close failed
+    during reconnect" when there is none). The new session opens with the saved context's provider id, on
+    about:blank with a warning when the saved page is Chromium's error page. A provider refusal of the
+    saved page is refused (400, with the provider's error code) after the old session is released, keeping
+    the tombstone; any other failed open keeps the tab as it was and the tombstone (Boundary answers the
+    tab-limit 429 or 500). The tab's session and live link are the provider's creation answer, written
+    only while the tab still has the session and status it was held with (409 otherwise). A cloud tab
+    without a saved context then saves one; a failed save is a warning. A reopen starts a usage record. One
+    commit writes the outcome, and a reconnect records no browser change.
+    Close: the close outcome is "none" for a tab without a session, "closed" when the provider released
+    the session, and otherwise "close_failed" with the provider's error ("unknown close failure" when
+    there is none); a tab with a session counts the attempt. A rotated key releases nothing and drops this
+    worker's mapping.
+    Saving a context: for a cloud key the tab's session is adopted without being replaced; a refused tab
+    key or an unsafe page answers 400, another provider failure 500. The context takes the tab's host as
+    its domain and is shared as the tab is.
+    """
+
     # [DRIVING-PORT]: BrowserLifecyclePort.reconnect_tab(caller, tab_id, request)
     async def reconnect_tab(self, caller: BrowserCaller, tab_id: str, request: ReconnectRequest) -> Reconnected:
-        """Use case: G1.
+        """Use case: G1.3.
         Concept: reopening a closed tab, or replacing an open tab's session.
         Contract: in one unit of work, reads the Workspace's key, locks the tab, saves a legacy tab's login
         as a context, releases the old session, opens a new session on the tab's URL with its saved
@@ -585,7 +613,7 @@ class BrowserLifecyclePort(Protocol):
 
     # [DRIVING-PORT]: BrowserLifecyclePort.close_tab(caller, tab_id)
     async def close_tab(self, caller: BrowserCaller, tab_id: str) -> bool | None:
-        """Use case: G1.
+        """Use case: G1.2.
         Concept: closing an open tab.
         Contract: closes an active tab: None when it is not open, else whether its saved context survives.
         In one unit of work it locks the tab, marks it closed, ends its usage record, releases its session
@@ -598,7 +626,7 @@ class BrowserLifecyclePort(Protocol):
 
     # [DRIVING-PORT]: BrowserLifecyclePort.save_context(caller, tab_id, name)
     async def save_context(self, caller: BrowserCaller, tab_id: str, name: str) -> SavedContext:
-        """Use case: G1.
+        """Use case: G1.4.
         Concept: saving an open tab's login as a named context.
         Contract: in one unit of work, saves the session's login at a cloud provider, adds the named
         context, links the tab to it, stages the context-created event and commits. It returns the
@@ -610,7 +638,7 @@ class BrowserLifecyclePort(Protocol):
 
     # [DRIVING-PORT]: BrowserLifecyclePort.close_agent_tabs_on(caller, publisher, url)
     async def close_agent_tabs_on(self, caller: BrowserCaller, publisher: PreviewPublisher, url: str) -> list[str]:
-        """Use case: G1.
+        """Use case: G2.2.
         Concept: an agent's live preview replacing the agents' tabs on its site.
         Contract: closes the agents' tabs on the site an agent's live preview shows: the preview replaces
         them. It closes each active agent tab on the URL's origin as `close_tab` does, each in its own unit

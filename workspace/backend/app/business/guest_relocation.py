@@ -175,7 +175,9 @@ class GuestConversationMoves:
         self.commands = commands
 
     def move_guest_conversation(self, mover: str, room: MoveRoom, target_id: str) -> MoveDestination:
-        """Stage the move and its commands in one transaction."""
+        """Stage the move and its commands in one transaction: the destination room, its roster, history
+        and guest links (which keep their URLs and guests) and the source launcher's commands commit
+        together."""
         target = self.records.target(target_id) if target_id else None
         if target is None or target.deleted or target.id == room.workspace:
             raise LinkError(404, "Workspace not found")
@@ -221,7 +223,8 @@ class GuestConversationMoves:
         self, source: str, credential: str | None, token: str | None, agent: str, relocation_id: str,
         session_id: str | None,
     ) -> RelocationReceipt:
-        """Hand over an agent's connection once, retiring the source after its last acceptance."""
+        """Hand over an agent's connection once: the launcher collects the new node credential once under
+        its recorded session. Only the final acceptance retires the source and rotates its credential."""
         if not token or not secrets.compare_digest(str(token), str(credential or "")):
             raise LinkError(403, "Not allowed")
         state = self.records.relocation_state(source)

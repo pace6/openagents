@@ -345,14 +345,27 @@ class WatchDelivery(Protocol):
 class WatchFollowUp(Protocol):
     # [DRIVING-PORT]: WatchFollowUp.wake_watchers(workspace, item)
     def wake_watchers(self, workspace: str, item: WatchItem) -> None:
-        """Use case: D4.
+        """Use case: D4.6.
         Concept: waking the agents that watch a room or an agent when it answers, completes or fails.
         Contract: for an agent's nonempty chat or error in a room, wakes each watcher of that room or agent
         once per origin room, in its own unit of work: it counts the fires, exhausting a watch at its limit,
         and posts the wake in the origin, then publishes and dispatches it. It skips a Watch message, a
         guest agent, a missing or deleted Workspace, the watcher's own reply, a reply in the origin, an
-        expired watch, and an origin whose readers may not all read the source room. A refused or failed
-        wake rolls back its group. It commits once more after the groups. Boundary
+        expired watch, and an origin whose readers may not all read the source room. The status is the
+        payload's when present and nonempty, else the metadata's. The source room must exist; it is read
+        once per group, and the excerpt is allowed when an anonymous person can see it. Otherwise the
+        origin must exist and be hidden from that person, and its explicit human members and owner must
+        each be able to read the source room; an empty audience in an origin that is not personal is
+        refused. Matches are grouped by watcher and origin, and a group's matches count as one wake in the
+        group's transaction. Just before staging each wake it asks whether the Workspace's current shared
+        credential is accepted for an event write, and refuses the wake when it is not. A wake in a
+        personal assistant room carries the room owner's acting identity. After a wake commits, poll-cache
+        invalidation and publication on the Workspace event channel are each attempted, then the hosted
+        dispatch, which the message follow-up waits on in its background worker; a hosted failure does not
+        undo the wake. The message's ordinary committed event hint remains available to connector
+        readers. It sends no notification or device push to people. A refused wake, or a post that
+        fails before the group commits, rolls back that group; a failed count flush rolls back the group
+        and ends the follow-up. It commits once more after the groups. Boundary
         (app/boundary/watches.py) calls it, and so does the startup wiring's follow-up runner.
         Not guaranteed: that the hosted watcher runs.
         """
@@ -361,12 +374,14 @@ class WatchFollowUp(Protocol):
 class WatchPort(WatchFollowUp, Protocol):
     # [DRIVING-PORT]: WatchPort.monitor(caller, request)
     def monitor(self, caller: WatchCaller, request: MonitorRequest) -> tuple[WatchRecord, bool]:
-        """Use case: D4.
+        """Use case: D4.3.
         Concept: an agent watching a room or an agent for progress, reported in its origin room.
         Contract: in one unit of work, saves the watch, or refreshes the matching active one (resetting its
         fires and keeping its note when none is given), and commits; returns it and whether it was a
-        refresh. The duration is 120 minutes by default, 1 to 1440; the fire limit 10 by default, 1 to 50;
-        the note at most 500 characters. Unless the caller is the machine, it must read the origin and an
+        refresh. The matching watch is an active one, overdue included, of the same Workspace, watcher,
+        origin, subject kind and subject. The duration is 120 minutes by default, clamped to 1 to 1440; the
+        fire limit 10 by default, clamped to 1 to 50; the note is trimmed and kept to 500 characters. It
+        produces no wake. Unless the caller is the machine, it must read the origin and an
         existing subject room, or use an existing subject agent. It refuses an unknown Workspace (404), bad
         credentials (401), a source that is not an agent or no origin (400), missing access (403), a
         self-watch (400), a missing subject (404) and a 21st active watch of the watcher (400). Routers
@@ -375,7 +390,7 @@ class WatchPort(WatchFollowUp, Protocol):
 
     # [DRIVING-PORT]: WatchPort.list_watches(caller, source, channel)
     def list_watches(self, caller: WatchCaller, source: str | None, channel: str | None) -> list[WatchRecord]:
-        """Use case: D4.
+        """Use case: D4.4.
         Concept: the active watches a participant may see.
         Contract: returns the Workspace's active watches, overdue ones included, of the watcher and origin
         when given, soonest expiry first; a caller that is not the machine sees only those whose origin it
@@ -385,7 +400,7 @@ class WatchPort(WatchFollowUp, Protocol):
 
     # [DRIVING-PORT]: WatchPort.workspace_for_watch(watch_id)
     def workspace_for_watch(self, watch_id: str) -> str:
-        """Use case: D4.
+        """Use case: D4.5.
         Concept: the Workspace of a watch, found before its stop is authorized.
         Contract: returns the watch's Workspace id. It refuses a missing watch or Workspace (404). Boundary
         (app/boundary/watches.py) calls it.
@@ -393,7 +408,7 @@ class WatchPort(WatchFollowUp, Protocol):
 
     # [DRIVING-PORT]: WatchPort.stop_watch(caller, watch_id)
     def stop_watch(self, caller: WatchCaller, watch_id: str) -> None:
-        """Use case: D4.
+        """Use case: D4.5.
         Concept: a participant stopping an active watch.
         Contract: in one unit of work, marks the watch stopped and commits. It refuses a missing watch or
         Workspace (404), bad credentials (401), a caller that is not the machine and may not read the
@@ -404,7 +419,12 @@ class WatchPort(WatchFollowUp, Protocol):
         """The ids of up to `limit` active watches due by now. Only the due job calls it."""
 
     async def expire_watch(self, watch_id: str) -> None:
-        """Closes an expired watch; a watch that never fired gets one final wake. Only the due job calls it."""
+        """Closes an expired watch. A watch that fired before, or whose Workspace is missing or deleted,
+        closes quietly; a watch that never fired closes with one final wake to its watcher in its origin
+        room, without quoting the subject or checking the origin's readers again. The closing and the wake
+        commit together, then the wake is published and its hosted dispatch is scheduled without waiting.
+        A refused wake rolls back the closing, so the watch stays active. Only the due job calls it.
+        """
 
 
 async def expire_watch_batch(watches: WatchPort, now: datetime, limit: int) -> int:

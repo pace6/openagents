@@ -273,16 +273,17 @@ class RoomAccess(Protocol):
 class RoomLifecyclePort(Protocol):
     # [DRIVING-PORT]: RoomLifecyclePort.check_room_create(person, request)
     def check_room_create(self, person: Principal, request: RoomCreation) -> RoomCreation:
-        """Use case: R1.
+        """Use case: R1.1.
         Concept: a signed person's raw room-creation request.
-        Contract: returns the request with the person as creator and owner. It refuses (RoomLifecycleRejected)
-        when a named participant or master is missing, removed, or not an agent the person may start
-        directly. It reads only. Boundary (app/boundary/room_lifecycle.py) calls it.
+        Contract: returns the request with the person as creator and owner. It refuses (RoomLifecycleRejected,
+        "You do not have direct access to this agent") when a named participant or master is missing,
+        removed, or not an agent the person may start directly. It reads only. Boundary
+        (app/boundary/room_lifecycle.py) calls it.
         """
 
     # [DRIVING-PORT]: RoomLifecyclePort.create_room(change)
     def create_room(self, change: RoomLifecycleEvent) -> RoomLifecycleEvent:
-        """Use case: R1.
+        """Use case: R1.1.
         Concept: a room opened for a topic, with its members.
         Contract: in one unit of work, stages the room as stage_create_room does and commits; returns the
         saved creation event. It refuses a revoked bot session. Any error rolls back. Boundary
@@ -291,7 +292,7 @@ class RoomLifecyclePort(Protocol):
 
     # [DRIVING-PORT]: RoomLifecyclePort.stage_create_room(change)
     def stage_create_room(self, change: RoomLifecycleEvent) -> RoomLifecycleEvent:
-        """Use case: R1.
+        """Use case: R1.1.
         Concept: a room opened for a topic, staged in another operation's unit of work.
         Contract: stages the room, its owner, creator and named people and agents as members, collaborator
         records for named people, and read and act grants for the named groups of the Workspace; then
@@ -304,7 +305,7 @@ class RoomLifecyclePort(Protocol):
 
     # [DRIVING-PORT]: RoomLifecyclePort.add_member(change, token, bearer)
     def add_member(self, change: RoomLifecycleEvent, token: str | None, bearer: str | None) -> RoomLifecycleEvent:
-        """Use case: R2.
+        """Use case: R2.1.
         Concept: an agent added to a room, including one joining as itself.
         Contract: in one unit of work, adds the agent when it is not a member yet, making it master of a
         room with none, records the event and commits; a repeat or an event that names no room or agent
@@ -315,7 +316,7 @@ class RoomLifecyclePort(Protocol):
 
     # [DRIVING-PORT]: RoomLifecyclePort.remove_member(change, token, bearer)
     def remove_member(self, change: RoomLifecycleEvent, token: str | None, bearer: str | None) -> RoomLifecycleEvent:
-        """Use case: R2.
+        """Use case: R2.2.
         Concept: an agent removed from a room, including one leaving as itself.
         Contract: in one unit of work, removes the agent's membership when there is one; when it was the
         master, the first remaining agent by name becomes master, or none. It records the event and
@@ -327,7 +328,7 @@ class RoomLifecyclePort(Protocol):
 
     # [DRIVING-PORT]: RoomLifecyclePort.record_transfer(change)
     def record_transfer(self, change: RoomLifecycleEvent) -> RoomLifecycleEvent:
-        """Use case: R2.
+        """Use case: R2.5.
         Concept: a submitted room transfer event.
         Contract: in one unit of work, records the event and commits, without changing the owner. It
         refuses a revoked bot session. Boundary (app/boundary/room_lifecycle.py) calls it.
@@ -336,13 +337,14 @@ class RoomLifecyclePort(Protocol):
     # [DRIVING-PORT]: RoomLifecyclePort.update_room_settings(caller, room, changes)
     def update_room_settings(self, caller: RoomSettingsCaller, room: RoomSettingsTarget,
                              changes: RoomSettingsChanges) -> dict:
-        """Use case: R2.
+        """Use case: R2.5.
         Concept: a room owner or admin changing a room's icon, visibility, participant switches or owner.
         Contract: in one unit of work, applies the requested changes and commits; returns what changed.
         Making a room private keeps the caller and the owner in it. A transfer adds the new owner to the
         room, is audited when the Workspace has a token or does not require sign-in, and notifies the new
         owner unless they made the change; an audited transfer commits before its notification is staged,
-        so a failing notification leaves the transfer saved. It refuses a missing, deleted or hidden room
+        so a failing notification leaves the transfer saved, and a transfer whose audit is refused commits
+        together with its notification. It refuses a missing, deleted or hidden room
         (404), a personal room's sharing settings (403), an icon change by anyone but the owner (403), a
         visibility or switch change by anyone but the owner or an admin in the room (403), a transfer by
         anyone but the owner or an admin (403), and an invalid icon, visibility or new owner (400). A

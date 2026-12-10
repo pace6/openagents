@@ -21,6 +21,10 @@ def bind_room_lifecycle(operations: RoomLifecyclePort, open_scope):
 
 
 def check_room_create(db, workspace_id: str, person: Principal, request: RoomCreation) -> RoomCreation:
+    """The raw event entry calls this for a signed person's room creation, and hub delegation uses the
+    same entry. It runs before the raw idempotency and event credential checks; a refusal answers 403 with
+    the check's message.
+    """
     with _open_scope(db, workspace_id):
         return _rooms.check_room_create(person, request)
 

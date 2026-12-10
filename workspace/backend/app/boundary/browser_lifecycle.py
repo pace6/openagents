@@ -1,4 +1,10 @@
-"""Bind Browser's lifecycle operations to a request's database session and event credential."""
+"""Bind Browser's lifecycle operations to a request's database session and event credential.
+
+Boundary keeps the browser HTTP entries, the control guard every browser entry runs first (a tab held by
+another request or a teammate's control is refused before the entry) and the Workspace and credential
+checks. It maps a refusal to the existing answer: an HTTP error detail for a held, missing or changed tab
+and for a tab that is not alive (503, retried after 2 seconds), a JSON error body for every other refusal.
+"""
 
 from app.boundary.owned_change_recording import may_record_change
 from app.business.browser import (

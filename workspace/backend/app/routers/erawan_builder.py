@@ -29,6 +29,9 @@ by hand would have. The lines are posted the way a cloud agent's answer is
 (cloud_agent._post_response), as the agent, waking exactly the agents in
 `wake` — the coding worker that takes the job — and nobody else. Both push to the phone as any message does.
 
+The door answers 404 when no key is configured, 401 for a wrong key, 503 when no workspace or owner is
+configured, and 404 for a line to an unknown thread.
+
 Erawan's control plane also runs Erawan Builder in these threads; that is an
 ordinary Hermes agent here (provider "hermes"), whose address is the control
 plane's door for it. Nothing in this file is involved in that.

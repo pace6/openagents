@@ -285,7 +285,10 @@ class GuestPosting:
         self.limits = limits
 
     def open_link(self, token: str, person: Person) -> GuestLink:
-        """The live link of a token, or why it cannot be used."""
+        """The live link of a token, or why it cannot be used. It runs before any Workspace is chosen;
+        `person` resolves the signed-in person once, only for an invite-only link. An unknown, revoked or
+        deleted link answers 404 and an expired one 410; on an invite-only link a person who is not signed
+        in answers 401, and one who is neither invited nor an owner or admin 403."""
         if not token or len(token) > MAX_TOKEN_CHARS:
             raise LinkUnavailable()
         link = self.links.live(token)
@@ -305,6 +308,15 @@ class GuestPosting:
 
     async def post_as_guest(self, link: GuestLink, session: str | None, person: Person, content: str,
                             key: str | None) -> GuestPost | SavedReceipt:
+        """A guest's post, in the link's Workspace. A read-only link answers 403, a removed guest 403 and
+        a guest with no session 401; on an invite-only link the signed-in person is the guest. The text must
+        be present and at most 8000 characters. An agent's display name is rewritten to its handle, and
+        naming an agent of the Workspace that is not in the room answers 403. A keyed post returns the
+        saved message for its key, checked before and after the budget check, and echoes its key. A full
+        budget answers 429 and the post is never routed; the charge runs inside staging after routing and
+        the key claim, so a keyed retry is not charged. In owner-approval mode a post that addresses an
+        agent is held, and its request is recorded after the commit. The post answers 502 when the room
+        refuses it, or when the Workspace has no token and requires sign-in."""
         if not link.can_post:
             raise LinkReadOnly()
         found = self.links.guest(link, session)
@@ -378,6 +390,7 @@ class GuestPosting:
 
     async def post_as_link_owner(self, room: LinkOwnerRoom, owner_name: str, content: str,
                                  key: str | None) -> GuestPost | SavedReceipt:
+        """The link owner's post in the shared room: as `post_as_guest`, with no budget and no hold."""
         text = (content or "").strip()
         if not text or len(text) > MAX_MESSAGE_CHARS:
             raise EmptyMessage()

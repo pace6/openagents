@@ -373,9 +373,47 @@ class PublicationContent(FileContent, Protocol):
 # ---------------------------------------------------------------------------
 
 class FilePublicationsPort(Protocol):
+    """Web projects and live previews. Each operation a caller makes holds the caller's reader once and
+    asks every access fact with it; project_asset instead rebuilds the reader its ticket names, as the
+    Workspace knows it at the read (a person's role then, an agent's owner then).
+    Reads: project_info, open_project_preview, open_live_preview and live_preview find the record by id,
+    unlocked, in any Workspace and state, and refuse as "missing" ("Project not available." or "Live
+    preview not available.") a record that does not exist, is in another Workspace, is not active, lacks
+    the publication's media type or that the reader may not read, the read right asked last. Stored content
+    that cannot be read or is not a live preview's, JSON nested deeper than the decoder allows included,
+    is refused as "missing". open_project_preview reads the bundle (an outside wait) before it drops every
+    expired ticket and adds an hour's ticket for the current bundle and the reader, then answers the act
+    right.
+    A bundle is built from the request's files after the title is checked, refusing as "invalid", in
+    order: an entry page that is not an HTML path a bundle may hold; a path a bundle may not hold, or one
+    given twice; content that is not base64; more than 25 MB of files; an entry page the files do not
+    include. A path a bundle may hold is relative, at most 512 characters, has no hidden or dependency
+    folder, holds none of `\\ : % ? #` or a control character, and is not the manifest's name. A live
+    preview shows an https URL on any host, or an http URL on localhost, 127.0.0.1 or ::1.
+    The room of a new publication: a name starting "dm:" is a one-to-one chat, open to the caller when
+    the caller's label is one side, the other side is a named person or agent, and the chat holds a posted
+    message, stored under its two sides in sorted order; any other name is a room, open when no room has
+    that name, or when it is not deleted and the caller may read it; an empty name is kept unchecked.
+    What a publication writes: a new record is owned as a Files upload's is, its uploader the caller's
+    label, private or public as asked or inheriting; an update keeps the room, visibility, owner and
+    uploader. The record's name is the title with ".webproject.zip" or ".livepreview.json"; a live
+    preview's title is the request's, else on an update the stored one, else the URL's host. Content is
+    stored under a new name ("project.zip" or "live-preview.json").
+    Commit points: a publication runs on a worker thread; it opens its unit of work before holding the
+    reader. An update locks its record before reading the stored title and before the storage save, until
+    its commit, so a competing update waits and then reads the committed record (a stale web project
+    revision is refused; a live preview proceeds). A new publication takes no lock, so two with one title
+    are both saved under the same name. The storage save precedes any record write; one commit writes the
+    record. The upload event is built after the old content is dropped, from the record as then stored.
+    Boundary then records the event (a file upload event to the record's room or the Workspace, presenting
+    the request's token, else the shared credential as held after the commit); a refused record leaves
+    the publication saved. A live preview an agent published then closes the agents' tabs on its site,
+    whether or not the event was recorded.
+    """
+
     # [DRIVING-PORT]: FilePublicationsPort.project_info(reader, project_id)
     def project_info(self, reader: FileReader, project_id: str) -> ProjectInfo:
-        """Use case: G2.
+        """Use case: G2.3.
         Concept: a web project's identity and revision.
         Contract: returns the id and revision of the web project. It refuses as "missing" a record that is
         not an active web project of the scope's Workspace or that the reader may not read. It opens no
@@ -384,7 +422,7 @@ class FilePublicationsPort(Protocol):
 
     # [DRIVING-PORT]: FilePublicationsPort.open_project_preview(reader, project_id)
     def open_project_preview(self, reader: FileReader, project_id: str) -> ProjectPreview:
-        """Use case: G2.
+        """Use case: G2.4.
         Concept: opening a web project's preview.
         Contract: commits a ticket for the project's current bundle, then answers the project's revision,
         entrypoint and files, the ticket's token and its lifetime, and whether the reader may update the
@@ -394,7 +432,7 @@ class FilePublicationsPort(Protocol):
 
     # [DRIVING-PORT]: FilePublicationsPort.project_asset(ticket, path)
     def project_asset(self, ticket: str, path: str) -> bytes:
-        """Use case: G2.
+        """Use case: G2.5.
         Concept: one file of a web project's bundle, read with a preview ticket.
         Contract: returns the content of the file `path` in the bundle a preview ticket names, in any
         Workspace. It refuses as "missing" with the preview's message, in order: no ticket, or an expired
@@ -407,7 +445,7 @@ class FilePublicationsPort(Protocol):
 
     # [DRIVING-PORT]: FilePublicationsPort.open_live_preview(reader, preview_id)
     def open_live_preview(self, reader: FileReader, preview_id: str) -> LivePreviewView:
-        """Use case: G2.
+        """Use case: G2.6.
         Concept: a live preview's URL and title.
         Contract: returns the live preview's id, URL and title, and whether the reader may update it. It
         refuses as "missing" a record that is not an active live preview of the scope's Workspace, that
@@ -416,7 +454,7 @@ class FilePublicationsPort(Protocol):
 
     # [DRIVING-PORT]: FilePublicationsPort.live_preview(reader, preview_id)
     def live_preview(self, reader: FileReader, preview_id: str) -> LivePreview:
-        """Use case: G2.
+        """Use case: G2.7.
         Concept: a live preview's URL and title.
         Contract: returns the live preview's URL and title, with the refusals of `open_live_preview`. It
         opens no unit of work.
@@ -424,7 +462,7 @@ class FilePublicationsPort(Protocol):
 
     # [DRIVING-PORT]: FilePublicationsPort.stored_live_preview(data)
     def stored_live_preview(self, data: bytes) -> LivePreview:
-        """Use case: G2.
+        """Use case: G1.1.
         Concept: a live preview's URL and title.
         Contract: returns the URL and title in a live preview's stored content; refused as "missing" when
         the content is not a live preview's. It reads no store.
@@ -432,7 +470,7 @@ class FilePublicationsPort(Protocol):
 
     # [DRIVING-PORT]: FilePublicationsPort.publish_web_project(writer, project_id, request)
     def publish_web_project(self, writer: FileWriter, project_id: str | None, request: ProjectRequest) -> Published:
-        """Use case: G2.
+        """Use case: G2.1.
         Concept: publishing or updating a web project.
         Contract: in one unit of work, locks an updated project's record, stores the bundle, adds or
         updates the record and commits. A failed commit rolls back and drops the new content. After the
@@ -448,7 +486,7 @@ class FilePublicationsPort(Protocol):
     # [DRIVING-PORT]: FilePublicationsPort.publish_live_preview(writer, preview_id, request)
     def publish_live_preview(self, writer: FileWriter, preview_id: str | None,
                              request: PreviewRequest) -> PublishedPreview:
-        """Use case: G2.
+        """Use case: G2.2.
         Concept: publishing or updating a live preview.
         Contract: in one unit of work, locks an updated preview's record, stores the URL and title, adds or
         updates the record and commits, as `publish_web_project` does. It returns the record with its

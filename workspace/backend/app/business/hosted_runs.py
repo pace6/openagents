@@ -206,7 +206,11 @@ def coordinated_handoff(handoff, limits: HostedLimits) -> bool:
 
 
 def hosted_targets(targets, depth: int, handoff, limits: HostedLimits) -> list[str]:
-    """The agents to run on an item, in order, each once."""
+    """The hosted agents to run on an item, in order, each once. A hosted agent is one this server runs.
+    It returns none for an item with no target agents or with only the no-response target, and none past
+    the depth limit unless the item is a bounded coordinated handoff; otherwise it drops the no-response
+    target and repeated names. The dispatcher (app/services/cloud_agent.py) calls it.
+    """
     if not targets or targets == [NO_RESPONSE]:
         return []
     if depth >= limits.max_depth and not coordinated_handoff(handoff, limits):
@@ -236,6 +240,17 @@ class HostedRuns:
         self.submit = submit
 
     async def run_hosted(self, item: HostedItem, agent: str) -> None:
+        """Runs one hosted agent on an item. The dispatcher (app/services/cloud_agent.py) starts an item's
+        targets concurrently, each in its own unit of work bound to the item's Workspace, and calls this for
+        each. An agent with no active hosted configuration runs nothing. The agent is working in the item's
+        room only while its runner runs. The runner posts its own answer through the hosted reply path;
+        this posts nothing on success. A run the far side took is recorded from its start until it ends,
+        before its answer is posted. A failed run posts one error where the item was, after the agent is
+        idle and the unit of work is rolled back: the far side's own wording when the runner marks it so
+        (at most 500 characters), otherwise "Failed to get a response from {provider}/{model}: {detail}"
+        (at most 200 characters of detail); a reaction gets nothing. A cancelled run posts an error only
+        for an assistant-note target of Hermes or Pixel Bot, then the cancellation goes on.
+        """
         config = self.configs.active([agent]).get(agent)
         if config is None:
             return
@@ -266,10 +281,17 @@ class HostedRuns:
             await self.errors.post(item, agent, failure_text(outcome, config))
 
     def resume_runs(self) -> None:
+        """Claims at most 10 stale run records, the runs a stopped server was following, and hands each to
+        a worker. Boundary (app/boundary/hosted_runs.py) calls it from the scheduler, every third cycle.
+        """
         for record in self.records.claim_stale(CLAIM_AT_ONCE):
             self.submit(record)
 
     async def resume_run(self, record: RunRecord) -> None:
+        """Finishes a claimed record with no active configuration; otherwise keeps the record fresh while
+        the runner polls the run, and finishes it however the poll ends. A worker
+        (app/services/cloud_agent.py) calls it.
+        """
         try:
             config = self.configs.active([record.agent]).get(record.agent)
             if config is None:
@@ -280,6 +302,9 @@ class HostedRuns:
             self.records.finished(record)
 
     def clear_hosted_presence(self) -> None:
+        """Ends every room's hosted-agent busy mark a stopped server left. Boundary
+        (app/boundary/hosted_runs.py) calls it at startup.
+        """
         self.presence.clear()
 
     def _mark(self, agent: str, room: str | None, busy: bool) -> None:

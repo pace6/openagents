@@ -123,17 +123,19 @@ class BotPostRuntime(Protocol):
 class BotPostPort(Protocol):
     # [DRIVING-PORT]: BotPostPort.list_rooms(bot)
     def list_rooms(self, bot: BotToolActor) -> Sequence[Room]:
-        """Use case: R5.
+        """Use case: R3.1.
         Concept: the rooms a bot may post in.
         Contract: returns the active rooms the bot is a member of, oldest first, read in one unit of work.
+        It records no provider contact.
         """
 
     # [DRIVING-PORT]: BotPostPort.free_context(bot, room, message, *, needs_room)
     def free_context(self, bot: BotToolActor, room: str, message: str, *, needs_room: bool) -> BotFreeContext | BotPostReceipt:
-        """Use case: R5.
+        """Use case: R3.1.
         Concept: where a bot's tool call without a wake applies, and who asked.
         Contract: in one unit of work, resolves the address and the asker from the named message, else
-        from the named room, else none, and commits the bot's provider contact. A message or room of an
+        from the named room, else none, and commits the bot's provider contact before the requested tool
+        runs, so a later refusal by the tool keeps the contact. A message or room of an
         assistant note resolves to the note's owner as the asker. It returns an error receipt, and commits
         no contact, when the message is not in a room the bot is in, the note is gone or another bot's,
         the room name is missing where `needs_room`, the title is ambiguous or the bot is not in the room.
@@ -142,22 +144,26 @@ class BotPostPort(Protocol):
     # [DRIVING-PORT]: BotPostPort.post(bot, room, text, files, key, message_id)
     async def post(self, bot: BotToolActor, room: str, text: str, files: object, key: str,
                    message_id: str | None) -> BotPostReceipt:
-        """Use case: R5.
+        """Use case: R3.1.
         Concept: a bot's new post in a room it is in.
         Contract: in one unit of work, chooses the room, attaches the named files, addresses the room's
-        bots the text mentions, sends the post through the hosted runtime and commits the bot's provider
-        contact. It returns a receipt that says where it posted. Text over 16,000 characters is cut. With
-        `key`, a post already made at that room with the key in the last 24 hours is not posted again. It
+        bots the text mentions, sends the post through the hosted runtime and, once that send succeeds,
+        records the bot's provider contact. It returns a receipt that says where it posted. Text over
+        16,000 characters is cut. With `key`, a post already made at that room with the key, among the
+        bot's newest 500 posts there in the last 24 hours, is not posted again: the receipt reports it and
+        nothing is written, contact included. It
         returns an error receipt for a room it cannot choose, an empty post and a refused file. A refusal
         by Room is raised and rolls the unit of work back.
         """
 
     # [DRIVING-PORT]: BotPostPort.reply(bot, target, text, files)
     async def reply(self, bot: BotToolActor, target: BotAnswerTarget, text: str, files: object) -> BotPostReceipt:
-        """Use case: R5.
+        """Use case: R5.4.
         Concept: a bot's reply where it was asked.
         Contract: in one unit of work, attaches the named files and sends the reply to the target through
-        the hosted runtime. In a room the bot is in, it addresses the room's bots the text mentions. It
+        the hosted runtime. In a room the bot is in, it addresses the room's bots the text mentions: a reply
+        that names bots starts a new request (depth 0), and one addressed to all bots keeps the original
+        depth. It
         returns a receipt that says where it posted, or that no reply was needed for a silent reply to an
         assistant note. It returns an error receipt for an empty reply, files for a room the bot is not in,
         an assistant note that is gone or another bot's, a refused file and a post that Room or the message

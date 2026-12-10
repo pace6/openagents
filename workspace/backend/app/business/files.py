@@ -605,7 +605,7 @@ class AttachedFile(OpenedFile):
 class FilesPort(Protocol):
     # [DRIVING-PORT]: FilesPort.list_files(reader, query)
     def list_files(self, reader: FileReader, query: FileQuery) -> FilePage:
-        """Use case: F1.
+        """Use case: F1.6.
         Concept: a page of the Workspace's files.
         Contract: returns one page of the records the reader may read, newest first, with their total,
         each record's owner and effective visibility for the reader and, on the first page, the storage
@@ -614,7 +614,7 @@ class FilesPort(Protocol):
 
     # [DRIVING-PORT]: FilesPort.browse(reader, query)
     def browse(self, reader: FileReader, query: BrowseQuery) -> Browse:
-        """Use case: F1.
+        """Use case: F1.7.
         Concept: what is inside one folder.
         Contract: returns the folder's subfolders and its files that the reader may read, with their
         counts; paging applies to files only. It refuses an include, sort, order or type it does not know
@@ -623,7 +623,7 @@ class FilesPort(Protocol):
 
     # [DRIVING-PORT]: FilesPort.list_trash(reader)
     def list_trash(self, reader: FileReader) -> list[dict]:
-        """Use case: F1.
+        """Use case: F1.8.
         Concept: the Workspace's trash.
         Contract: returns the trash entries of the deleted records the reader may read; a machine
         credential sees all of them. It opens no unit of work.
@@ -631,7 +631,7 @@ class FilesPort(Protocol):
 
     # [DRIVING-PORT]: FilesPort.locate(file_id, *, trashed, movable)
     def locate(self, file_id: str, *, trashed: bool = False, movable: bool = False) -> StoredFile:
-        """Use case: F1.
+        """Use case: F1.9.
         Concept: the record a file id names.
         Contract: returns the record a file id names in any Workspace, before the caller is known, or
         FileRejected "missing" when there is none in a readable state. With `movable`, a folder's `.keep`
@@ -641,7 +641,7 @@ class FilesPort(Protocol):
 
     # [DRIVING-PORT]: FilesPort.read_file(reader, file, *, details)
     def read_file(self, reader: FileReader, file: StoredFile, *, details: bool = False) -> OpenedFile:
-        """Use case: F1.
+        """Use case: F1.9.
         Concept: a file opened for a reader.
         Contract: returns the located `file` opened for `reader`, or FileRejected "forbidden" when the
         reader may not read it; with its metadata when `details`. The stored bytes are reached only through
@@ -650,7 +650,7 @@ class FilesPort(Protocol):
 
     # [DRIVING-PORT]: FilesPort.details(reader, file)
     def details(self, reader: Reader, file: StoredFile) -> dict:
-        """Use case: F1.
+        """Use case: F1.1, F1.2, F1.3, F1.4, F1.5.
         Concept: a reader's access metadata on a file.
         Contract: returns the reader's access metadata on a file a write returned: its owner, effective
         visibility and whether the reader may manage it.
@@ -658,7 +658,7 @@ class FilesPort(Protocol):
 
     # [DRIVING-PORT]: FilesPort.poster_owner(reader, credential)
     def poster_owner(self, reader: FileReader, credential: str | None) -> tuple[str, str]:
-        """Use case: F1.
+        """Use case: F1.9.
         Concept: whose slot a video poster is made in.
         Contract: returns a signed-in person's slot, else that of the connection the credential names
         (never the shared Workspace credential), else the Workspace's. The slot follows the verified
@@ -667,7 +667,7 @@ class FilesPort(Protocol):
 
     # [DRIVING-PORT]: FilesPort.bot_reader(agent_name, owner_email)
     def bot_reader(self, agent_name: str, owner_email: str | None) -> BotReader:
-        """Use case: F1.
+        """Use case: F1.9.
         Concept: a bot reading Files.
         Contract: returns the bot as a reader held for its whole tool call, with its owner, and whether
         anyone other than its owner may call it.
@@ -680,7 +680,7 @@ class FilesPort(Protocol):
 
     # [DRIVING-PORT]: FilesPort.bot_read(bot, file_id, path)
     def bot_read(self, bot: BotReader, file_id: str | None, path: str | None) -> OpenedFile | None:
-        """Use case: F1.
+        """Use case: F1.9.
         Concept: a file a bot opens.
         Contract: returns the active file a file id or a path names, opened, when the bot may read it; None
         when there is none, when it is a folder's `.keep` record, or when the bot may not read it.
@@ -688,14 +688,14 @@ class FilesPort(Protocol):
 
     # [DRIVING-PORT]: FilesPort.bot_folder(folder)
     def bot_folder(self, folder: str) -> str:
-        """Use case: F1.
+        """Use case: F1.6.
         Concept: the folder a bot's listing names.
         Contract: returns the folder a bot's listing names, in the letter case Files holds it, or as named.
         """
 
     # [DRIVING-PORT]: FilesPort.bot_files(bot, folder)
     def bot_files(self, bot: BotReader, folder: str) -> list[StoredFile]:
-        """Use case: F1.
+        """Use case: F1.6.
         Concept: the files a bot may list.
         Contract: returns the active records in the folder, or in the whole Workspace, that the bot may
         read, by name.
@@ -703,7 +703,7 @@ class FilesPort(Protocol):
 
     # [DRIVING-PORT]: FilesPort.bot_trash(bot)
     def bot_trash(self, bot: BotReader) -> list[dict]:
-        """Use case: F1.
+        """Use case: F1.8.
         Concept: the trash as a bot sees it.
         Contract: returns the trash entries of the deleted records the bot may read.
         """
@@ -711,7 +711,7 @@ class FilesPort(Protocol):
     # [DRIVING-PORT]: FilesPort.post_attachments(agent_name, owner_email, wanted, room, reader_address)
     def post_attachments(self, agent_name: str, owner_email: str | None, wanted, room,
                          reader_address: str | None) -> list[StoredFile]:
-        """Use case: F1.
+        """Use case: R3.1.
         Concept: the files a bot's post carries.
         Contract: returns the files a bot's post carries, each once, in the order asked for. Each is found
         by file id or path with the bot's rights, as the bot reads a file: one it may not read is answered
@@ -723,20 +723,24 @@ class FilesPort(Protocol):
 
     # [DRIVING-PORT]: FilesPort.attached_items(items, earlier)
     def attached_items(self, items: list[dict], earlier: Callable[[int], Iterable[list[dict]]] | None) -> list[dict]:
-        """Use case: F1.
+        """Use case: R5.3.
         Concept: the files a message carries.
-        Contract: returns the message's attachment entries, or those of the sender's own message with files
-        just before it in the same thread. `earlier(window_ms)` gives the attachment entries of the
-        sender's messages in that window, newest first; None when the message cannot be placed. It reads
-        no store.
+        Contract: returns the message's attachment entries, or, for a message with no files of its own
+        that is not given to another reader, those of the sender's newest earlier message with files in the
+        same room from the 15 minutes before it, searching only the sender's five newest messages there.
+        `earlier(window_ms)` gives the attachment entries of the sender's messages in that window, newest
+        first; None when the message cannot be placed; the caller reads the room for them. It reads no
+        store.
         """
 
     # [DRIVING-PORT]: FilesPort.attached_files(sender, reader, items)
     def attached_files(self, sender: str, reader: str | None, items: list[dict]) -> list[AttachedFile]:
-        """Use case: F1.
+        """Use case: R5.3.
         Concept: the files a message carries.
         Contract: returns each attached file both the sender and the reader may read, at most
-        MAX_ATTACHED_FILES, under the name it was sent as, without folders. `reader` None: the sender reads
+        MAX_ATTACHED_FILES, under the name it was sent as, without folders. Only the first five items, in
+        the message's order, are considered before any is left out; a considered file goes when it is
+        active and the sender, checked first, and the reader may read it. `reader` None: the sender reads
         them itself. It returns none when the sender or the reader names no person or member agent.
         """
 

@@ -342,14 +342,30 @@ class IssueDiscussionSignals(IssueSignals, Protocol):
 class IssueDiscussionPort(Protocol):
     # [DRIVING-PORT]: IssueDiscussionPort.comment(key, author, reader, draft)
     def comment(self, key: str, author: IssueAuthor | None, reader: Principal, draft: CommentDraft) -> CommentReceipt:
-        """Use case: I2.
+        """Use case: I2.1.
         Concept: a comment on an issue, optionally asking agents to work in a linked room.
         Contract: in one unit of work, locks the issue and commits the comment, the issue activity, the
-        attachment visibility changes and its signals together. Agents tagged in a human comment are then
-        asked to work: after the commit, and each in its own unit of work, a work room is created and
-        linked when none fits, the kickoff or continuation is posted, and the issue moves from open to in
-        progress. A failure of one of these effects keeps the saved comment and is reported in the
-        receipt's dispatch error. It refuses a missing issue, a missing, hidden or wrong reply reference
+        attachment visibility changes and its signals together; attachments are checked as open_issue
+        checks them. Only a human comment takes files, Knowledge references or a reply to linked work; a
+        reply must name a qualifying agent chat in a visible linked room, and every tagged agent must be in
+        that room. An agent's comment starts no work and sends no signal.
+        Agents tagged in a human comment are then asked to work. The candidates are the exact handles in
+        ordinary text (not in code, quoted lines, email addresses or longer handles), less members marked
+        removed. An explicit reply uses its room; otherwise the room is the latest, by activity time,
+        creation time and name, of the active, visible rooms that do not provide a service and include
+        every candidate. After the commit the request right is checked on current facts, except for the
+        machine caller; a refusal keeps the comment and reports the last refusal and its owner. Then, each
+        in its own unit of work: a public work room with the issue's title and the chosen agents, owned by
+        the person a source email names, is created and linked when none is linked yet; the kickoff (the
+        instruction, the issue's title and description, the latest twenty eligible discussion entries from
+        public linked rooms that do not provide a service, active Knowledge references and attachments) or
+        the continuation (the comment and its attachments) is posted, and Room may hold it for approval;
+        the issue moves from open to in progress, with no activity comment, even when approval is pending,
+        and the hosted wake follows that commit. Just before the room creation and the post, it asks
+        whether the Workspace's current shared credential is accepted for an event write. Issues does not
+        publish the post to the feed; the connector sees it through its stream and poll. A failure of one
+        of these effects, or of preparing the room draft or the kickoff, keeps what earlier steps saved and
+        is reported in the receipt's dispatch error; a failed progress write schedules no wake. It refuses a missing issue, a missing, hidden or wrong reply reference
         and an unavailable attachment ("missing"); an empty comment, a source that may not comment and tags
         that do not fit the reply's room ("invalid"); an inactive or service room and a tag in a closed
         issue ("conflict"); and a private attachment the caller may not share ("forbidden").
@@ -359,19 +375,21 @@ class IssueDiscussionPort(Protocol):
     # [DRIVING-PORT]: IssueDiscussionPort.copy_linked_result(key, author, reader, event_id, draft)
     def copy_linked_result(self, key: str, author: IssueAuthor | None, reader: Principal,
                            event_id: str, draft: CommentDraft) -> CommentReceipt:
-        """Use case: I2.
+        """Use case: I2.3.
         Concept: a linked agent result copied into the issue by its source event id.
         Contract: in one unit of work, locks the issue and commits a copy of a qualifying agent chat of a
         visible linked room, under the event's author, with its source id and the follower signals. A
-        result already copied returns the stored receipt and rolls back to release the lock. When the
-        commit collides with another copy of the same result, it rolls back and returns the winner's
-        receipt. It refuses a missing issue and a refused source ("missing"), and attachments, a reply
+        result already copied returns the stored receipt, before the remaining fields are checked, and
+        rolls back to release the lock. When the commit collides with another copy of the same result, it
+        rolls back and returns the winner's receipt, looked up by the submitted issue key and source; that
+        lookup can fail for a numeric key, which leaves the write failure as the error. An explicitly empty
+        source id fails the database reference check and saves nothing. It refuses a missing issue and a refused source ("missing"), and attachments, a reply
         reference, Knowledge references or an empty result ("invalid").
         """
 
     # [DRIVING-PORT]: IssueDiscussionPort.bot_comment(number, agent, text)
     def bot_comment(self, number: int | str | None, agent: str, text: str) -> IssueRecord:
-        """Use case: I2.
+        """Use case: I2.2.
         Concept: a comment an agent leaves on an issue with its tool.
         Contract: in one unit of work, saves the text as the agent's comment with the issue signals and
         commits; returns the issue. It starts no work. It refuses an empty text and a missing or invalid
@@ -380,9 +398,10 @@ class IssueDiscussionPort(Protocol):
 
     # [DRIVING-PORT]: IssueDiscussionPort.link_room(key, reader, room)
     def link_room(self, key: str, reader: Principal, room: str) -> None:
-        """Use case: I2.
+        """Use case: I2.4.
         Concept: a room linked to an issue.
-        Contract: in one unit of work, locks the issue, links the named room and commits. Linking is
+        Contract: in one unit of work, looks up and locks the issue, then checks the room, links it and
+        commits. Linking is
         idempotent for the link and updates the issue's activity time on every successful request. It
         refuses a missing issue, then a room that is missing, deleted or hidden from the reader
         ("missing").
@@ -390,17 +409,18 @@ class IssueDiscussionPort(Protocol):
 
     # [DRIVING-PORT]: IssueDiscussionPort.add_participants(key, author, entries)
     def add_participants(self, key: str, author: IssueAuthor, entries: list[ParticipantEntry]) -> list[RosterEntry]:
-        """Use case: I2.
+        """Use case: I2.5.
         Concept: people or agents added to an issue's roster.
         Contract: in one unit of work, locks the issue, adds the entries to its roster, notifies the newly
-        added followers and commits; returns the roster. No participant is added when any proposed addition
-        is refused. It refuses a missing issue ("missing"), the personal assistant ("forbidden"), and a
+        added followers and commits; returns the roster. It accepts an existing Workspace member or an
+        agent that is not removed; adding an agent again replaces its removal entry. No participant is
+        added when any proposed addition is refused. It refuses a missing issue ("missing"), the personal assistant ("forbidden"), and a
         person who is not a Workspace member or an agent that is missing or removed ("invalid").
         """
 
     # [DRIVING-PORT]: IssueDiscussionPort.remove_agent(key, entry)
     def remove_agent(self, key: str, entry: ParticipantEntry) -> None:
-        """Use case: I2.
+        """Use case: I2.6.
         Concept: an agent removed from an issue's roster.
         Contract: in one unit of work, locks the issue, adds a removal entry for the agent, even for a name
         absent from the roster, and commits. It refuses a missing issue ("missing") and the removal of a
@@ -409,7 +429,7 @@ class IssueDiscussionPort(Protocol):
 
     # [DRIVING-PORT]: IssueDiscussionPort.set_agent_sharing(key, person, mode)
     def set_agent_sharing(self, key: str, person: IssueAuthor | None, mode: SharingMode) -> None:
-        """Use case: I2.
+        """Use case: I2.7.
         Concept: a person's request rule for their own agents on an issue.
         Contract: in one unit of work, locks the issue, saves the person's preference, adds the person to
         the roster, keeps the issue's activity time and commits. It refuses a missing issue ("missing") and
@@ -418,18 +438,19 @@ class IssueDiscussionPort(Protocol):
 
     # [DRIVING-PORT]: IssueDiscussionPort.read_discussion(key, reader)
     def read_discussion(self, key: str, reader: Principal) -> IssueReadback:
-        """Use case: I2.
+        """Use case: I2.8.
         Concept: an issue with its discussion.
         Contract: returns the issue, its effective roster, its attached Files and Knowledge that the reader
         may read, and its discussion: the stored comments, the issue-request approvals in the linked rooms
-        the reader can read and the agent chat of those work rooms, ordered by creation time then id. A
-        stored copy suppresses the projection of the same result. It commits nothing. It refuses a missing
+        the reader can read and the nonblank agent chat of those work rooms (not ordinary team-channel
+        messages), ordered by creation time then id. A stored copy suppresses the projection of the same
+        result. An entry from an active room that provides no service carries its room's name for a reply. It commits nothing. It refuses a missing
         issue ("missing").
         """
 
     # [DRIVING-PORT]: IssueDiscussionPort.stage_task_work_link(issue_id, room_name)
     def stage_task_work_link(self, issue_id: str, room_name: str) -> None:
-        """Use case: I2.
+        """Use case: I3.3.
         Concept: a Task's work room linked to its issue.
         Contract: stages the link between the issue and the named room in the caller's transaction, without
         opening or committing a unit of work and without updating issue activity. Task assignment's adapter
@@ -439,7 +460,7 @@ class IssueDiscussionPort(Protocol):
 
     # [DRIVING-PORT]: IssueDiscussionPort.task_context(issue_id, knowledge_ids)
     def task_context(self, issue_id: str | None, knowledge_ids: Sequence[str]) -> str:
-        """Use case: I2.
+        """Use case: I3.3.
         Concept: the issue and Knowledge context of a Task's kickoff.
         Contract: returns the text of the issue with its latest comments and the named active Knowledge
         entries, read on the caller's session. Task assignment's adapter
@@ -448,7 +469,7 @@ class IssueDiscussionPort(Protocol):
 
     # [DRIVING-PORT]: IssueDiscussionPort.task_attachments(issue_id, file_ids)
     def task_attachments(self, issue_id: str | None, file_ids: Sequence[str]) -> list[FileView]:
-        """Use case: I2.
+        """Use case: I3.3.
         Concept: the files a Task's kickoff carries.
         Contract: returns the active files among the Task's own and its issue's, read on the caller's
         session. Task assignment's adapter (app/infrastructure/postgres/task_assignment.py) calls it.
@@ -456,7 +477,7 @@ class IssueDiscussionPort(Protocol):
 
     # [DRIVING-PORT]: IssueDiscussionPort.issue_for_room(room)
     def issue_for_room(self, room: LinkedIssueRoom | None) -> IssueRecord | None:
-        """Use case: I2.
+        """Use case: R5.1, E2.6.
         Concept: the issue attached to a work room.
         Contract: returns the issue linked to the work room or to its Task, or None, read on the caller's
         session with no commit or rollback. It answers None, reading nothing, for a room whose name is not
@@ -465,7 +486,7 @@ class IssueDiscussionPort(Protocol):
 
     # [DRIVING-PORT]: IssueDiscussionPort.request_access(issue, agent, email)
     def request_access(self, issue: IssueRecord, agent: RequestAgent | None, email: str | None) -> SharingMode:
-        """Use case: I2.
+        """Use case: R5.1.
         Concept: whether an agent can be asked to work on an issue.
         Contract: returns yes, approval or no. An explicit agent work right is enough; otherwise the
         requester, the owner and the agent must belong to the effective roster, taken from all linked rooms
@@ -477,7 +498,7 @@ class IssueDiscussionPort(Protocol):
 
     # [DRIVING-PORT]: IssueDiscussionPort.shared_agents()
     def shared_agents(self) -> set[str]:
-        """Use case: I2.
+        """Use case: S1.5.
         Concept: the agents shared through issues.
         Contract: returns the names of the agents that are not removed whose owner enabled issue sharing on
         an issue where both the owner and the agent are in the effective roster. It reads on the caller's
@@ -486,7 +507,7 @@ class IssueDiscussionPort(Protocol):
 
     # [DRIVING-PORT]: IssueDiscussionPort.people(issue)
     def people(self, issue: IssueRecord) -> set[str]:
-        """Use case: I2.
+        """Use case: E2.6.
         Concept: the people in an issue's effective roster.
         Contract: returns the people in the issue's effective roster, taken from its linked rooms and its
         comment authors, read on the caller's session. Approval also calls it.

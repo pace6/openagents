@@ -143,8 +143,8 @@ class RoomRoutingFacts(Protocol):
     def stopped(self, room: Room) -> bool:
         """Concept: the sender, member and room facts a room post is routed with.
         Contract: answers whether a Stop applies to the room: one among the newest 50 commands after the
-        room's last person post that names the room or no room. When the history cannot be read it answers
-        no. No lock.
+        room's last person post (from the start when there is none) that names the room or no room, so a
+        later person post lifts a Stop. When the history cannot be read it answers no. No lock.
         """
 
     # [DRIVEN-PORT]: RoomRoutingFacts.review_handoff(message, room)

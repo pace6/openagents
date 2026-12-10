@@ -43,7 +43,7 @@ class RoutineCaller:
 class RoutineRequestPort(Protocol):
     # [DRIVING-PORT]: RoutineRequestPort.authorize_request(workspace, credentials)
     def authorize_request(self, workspace: WorkspaceRef | None, credentials: WorkspaceCredentials) -> RoutineCaller:
-        """Use case: E1.
+        """Use case: E1.2.
         Concept: the caller of a routine request.
         Contract: returns the Workspace's id and whether the credentials may make a request there; no
         Workspace and not allowed when the Workspace is missing. It refuses nothing itself. Boundary
@@ -92,6 +92,13 @@ class EditRoutine:
 
 @dataclass(frozen=True)
 class Routine:
+    """A routine as Routines reads it. Its schedule is complete (daily or interval) when the row has one,
+    an interval winning over daily fields that concurrent edits left behind; otherwise it carries the
+    stored fields, and a complete schedule must match them. The full and shared views return the stored
+    fields unchanged. A row without a complete schedule stays readable, but an edit that must describe or
+    calculate its schedule fails.
+    """
+
     id: str
     workspace: str
     name: str
@@ -296,12 +303,32 @@ class RoutineContext(Protocol):
 class RoutinePort(Protocol):
     # [DRIVING-PORT]: RoutinePort.agree_routine(caller, agreement)
     async def agree_routine(self, caller: RoutineCaller, agreement: CreateRoutine | EditRoutine) -> Routine:
-        """Use case: E1.
+        """Use case: E1.2.
         Concept: an agent's agreement to do a task on a schedule, created or edited.
         Contract: in one unit of work, creates the routine for the source agent, or edits it, and commits;
-        returns the saved routine. A new agent gets its routine queue room when it has none. Instructions
-        are written by the model unless given; an edit rewrites them when the task changed and keeps
-        given ones otherwise. It refuses a missing Workspace (404), bad credentials (401), a missing or
+        returns the saved routine. Creation needs exactly one schedule: an interval of 1 to 1440 minutes
+        with no weekdays, or a daily hour (0 to 23) and minute (0 to 59) in the routine's IANA time zone
+        (UTC when omitted) with an optional nonempty weekday list, Monday 0 to Sunday 6. An edit may take
+        the stored hour, minute and weekdays for an omitted daily field, and refuses a cancelled routine
+        and a status other than active or paused. Creation and an owner edit need an agent source. On
+        create an empty `source_channel` uses the legacy room hint, which links only an existing,
+        undeleted room outside `routine:` and `routines:`; on edit an omitted or null one keeps the link;
+        every other named room must pass the same checks (400). Neither room membership nor a Sharing
+        grant is required.
+        The assigned agent's queue is `routines:<agent>`, reused when it exists; a new queue is active and
+        public, titled with the agent, which is its master and first member, staged through Room's storage
+        port in this unit of work with no Room lifecycle event or notification. When reassignment needs a
+        new queue, the name, task and source room changes are staged first, flushed with the queue, then
+        the first membership is staged; generated context is awaited after those writes with the
+        transaction open.
+        Context is generated when the supplied one is empty on create, or when an edit changes the task and
+        supplies none; an explicitly supplied context, an empty one included, is used as given, and a
+        rename or reschedule rewrites only a context that exactly matches the old fallback; an unavailable
+        or failing provider gives the fallback. An edit trims name and task changes and ignores blank
+        ones. A changed schedule, a paused routine made active, or a daily routine's changed time zone
+        computes a new next fire in that zone, stored in UTC; every other edit keeps it. It writes only the
+        columns whose values differ from the row as read; a supplied status, context or source room marks
+        the row for a panel refresh on commit. It refuses a missing Workspace (404), bad credentials (401), a missing or
         cancelled routine (404, 400), an invalid schedule, time zone or status (400), a missing source
         (400), a source that is not a member (403), the built-in assistant (403) and a missing source
         room (400). Any error rolls back. Routers (app/routers/routines.py) call it.
@@ -309,7 +336,7 @@ class RoutinePort(Protocol):
 
     # [DRIVING-PORT]: RoutinePort.routine_for_cancel(routine_id)
     def routine_for_cancel(self, routine_id: str) -> Routine:
-        """Use case: E1.
+        """Use case: E1.3.
         Concept: the routine a cancel request names.
         Contract: returns the routine with the id, in any Workspace; it refuses a missing one (404). It opens
         no unit of work. Boundary (app/boundary/routines.py) calls it.
@@ -317,10 +344,12 @@ class RoutinePort(Protocol):
 
     # [DRIVING-PORT]: RoutinePort.control_routine(caller, control)
     def control_routine(self, caller: RoutineCaller, control: CancelRoutine | QueueRoutine) -> None:
-        """Use case: E1.
+        """Use case: E1.3.
         Concept: cancelling a routine, or running it now.
-        Contract: in one unit of work, cancels the routine, or locks it and moves its next fire to now, and
-        commits. It refuses a missing Workspace for a cancel (404), bad credentials (401), a routine of
+        Contract: in one unit of work, cancels an active or paused routine, keeping its queue and history,
+        or locks it and moves its next fire to now, and commits; a run now posts nothing, and the scheduler
+        applies its usual claim and eligibility checks. A cancel decides from the routine read by
+        `routine_for_cancel` and writes only within the authorized Workspace. It refuses a missing Workspace for a cancel (404), bad credentials (401), a routine of
         another Workspace or a missing one (404), a routine already cancelled (400) and running one that is
         not active (400). Any error rolls back. Routers (app/routers/routines.py) and Boundary
         (app/boundary/routines.py) call it.
@@ -328,29 +357,35 @@ class RoutinePort(Protocol):
 
     # [DRIVING-PORT]: RoutinePort.list_routines(caller, status, channel)
     def list_routines(self, caller: RoutineCaller, status: str | None, channel: str | None) -> list[ListedRoutine]:
-        """Use case: E1.
+        """Use case: E1.4.
         Concept: the Workspace's routines with their latest run.
         Contract: returns the routines of the status, or every one not cancelled, of the channel when one is
-        given, each with its latest run's outcome. It refuses a missing Workspace (404) and bad
+        given (as the source room or the queue), soonest next fire first, each with its full agreement and
+        latest run's outcome. It refuses a missing Workspace (404) and bad
         credentials (401). Routers (app/routers/routines.py) call it.
         """
 
     # [DRIVING-PORT]: RoutinePort.list_runs(caller, routine_id, limit)
     def list_runs(self, caller: RoutineCaller, routine_id: str, limit: int) -> list[RoutineRun]:
-        """Use case: E1.
+        """Use case: E1.5.
         Concept: a routine's recent runs and their outcomes.
-        Contract: returns the routine's latest runs up to the limit, each responded, failed, waiting, or
-        unanswered once a later fire came or 30 minutes passed, with the first answer's text cut to 2000
-        characters. It refuses bad credentials (401) and a missing routine (404). Routers
+        Contract: returns the routine's latest runs up to the limit, from its tagged fires across the
+        Workspace, former queues included; a skip without a fire message has none. The next fire in the
+        same queue closes a run's answer window; the replies are the recorded agent's, else the current
+        owner's. A run is failed when all its answers are errors or carry a failure status, else responded;
+        unanswered once a later fire came or 30 minutes passed, else waiting. The newest chat or error
+        gives at most 2000 characters of summary. It refuses bad credentials (401) and a missing routine (404). Routers
         (app/routers/routines.py) call it.
         """
 
     # [DRIVING-PORT]: RoutinePort.source_room_summary(channel)
     def source_room_summary(self, channel: str) -> list[RoutineSummary]:
-        """Use case: E1.
+        """Use case: E1.6.
         Concept: the routines a room started.
         Contract: returns the routines not cancelled whose source room is the channel, oldest first, with
-        their schedule and fire times. It checks no credential. Boundary (app/boundary/routines.py) calls it.
+        their id, name, status, schedule, time zone and next and last fire times, but not their
+        instructions, queue or history. It checks no credential: the guest and owner share entries check
+        their link or owner first. Boundary (app/boundary/routines.py) calls it.
         """
 
 

@@ -52,10 +52,11 @@ class BuilderProgressPort(Protocol):
     # [DRIVING-PORT]: BuilderProgressPort.forward_builder_progress(workspace_id, message, *, url, key, builder_workspace)
     def forward_builder_progress(self, workspace_id: str, message: Mapping, *, url: str, key: str,
                                  builder_workspace: Callable[[], str]) -> BuilderProgressLine | None:
-        """Use case: G8.
+        """Use case: G8.2.
         Concept: an Erawan website job's progress, followed on the customer's page.
         Contract: sends an agent's status line that starts with the progress prefix, in a room of the
-        builder's Workspace, to Erawan's control plane, its text cut to 200 characters; returns the line
+        builder's Workspace, to Erawan's control plane, without the prefix and cut to 200 characters (a
+        failed send is logged and dropped); returns the line
         sent, or None for any other message, a missing address or key, or another Workspace. The builder's
         Workspace is read only for such a line. Routers (app/routers/erawan_builder.py) call it.
         """

@@ -127,7 +127,7 @@ class NotificationStaging(Protocol):
     # [DRIVING-PORT]: NotificationStaging.notify(workspace, draft, *, after_commit)
     def notify(self, workspace: str, draft: NotificationDraft, *,
                after_commit: AfterCommit | None = None) -> NotificationRow:
-        """Use case: A3.
+        """Use case: A3.1.
         Concept: a notification staged in the caller's transaction.
         Contract: stages the notification and flushes it to get its id; returns the row. Business Logic
         decides whether a push should follow: a push-enabled draft registers its dispatch after the
@@ -288,46 +288,50 @@ class NotificationStager:
 class NotificationPort(Protocol):
     # [DRIVING-PORT]: NotificationPort.notify(workspace, draft)
     def notify(self, workspace: str, draft: NotificationDraft) -> NotificationRow:
-        """Use case: A3.
+        """Use case: A3.1.
         Concept: a notification a participant files.
         Contract: in one unit of work, stages the notification with a normal priority when none is given,
         and commits; returns the row. A push-enabled notification registers its dispatch after the commit.
-        It refuses an unsupported priority (400).
+        The entry refuses, in order, a missing Workspace (404), refused credentials (401) and an
+        unsupported priority (400).
         Not guaranteed: push arrival.
         """
 
     # [DRIVING-PORT]: NotificationPort.read_notification(notification_id, caller)
     def read_notification(self, notification_id: str, caller: WorkspaceCredentials) -> NotificationRow:
-        """Use case: A3.
+        """Use case: A3.4.
         Concept: one notification, read by id or opened from a push.
         Contract: loads the notification and its Workspace, then asks Access about the credential; returns
-        the row. It opens no unit of work and adds no audience check. It refuses a missing notification or
+        the row it loaded (mark_read and dismiss also write that same loaded row). It opens no unit of work and adds no audience check. It refuses a missing notification or
         Workspace (404), before a refused credential (401).
         """
 
     # [DRIVING-PORT]: NotificationPort.list_notifications(workspace, viewer, query)
     def list_notifications(self, workspace: str, viewer: Principal, query: NotificationQuery) -> InboxPage:
-        """Use case: A3.
+        """Use case: A3.2.
         Concept: a person's notifications and the unread count.
         Contract: returns the page of the Workspace's notifications, scoped for a person to their own rows
         and their readable rooms, with the unread count for the same audience and kinds, and the current
         Approval status of each row whose action names an approval. Signals need a signed-in person, are
         addressed to that person and inside the unread window; a caller who asks for signals without being
-        one gets an empty page. It opens no unit of work.
+        one gets an empty page. A list that mixes signals and inbox items applies the personal audience to
+        the whole list; the unread count does not depend on the page. A machine keeps the Workspace's
+        scope. It opens no unit of work.
         """
 
     # [DRIVING-PORT]: NotificationPort.badge(email)
     def badge(self, email: str) -> int:
-        """Use case: A3.
+        """Use case: A3.3.
         Concept: the count on a person's phone badge.
         Contract: returns the person's unread active mentions and direct messages plus their distinct
-        pending approvals, across Workspaces, capped at 999; zero for no email. The account entry and the
+        pending approvals, across Workspaces, capped at 999; zero for no email. A pending approval counts
+        even when its notice was read or dismissed. The account entry and the
         APNs delivery (app/infrastructure/postgres/notifications.py) call it.
         """
 
     # [DRIVING-PORT]: NotificationPort.mark_read(notification_id, caller)
     def mark_read(self, notification_id: str, caller: WorkspaceCredentials) -> str:
-        """Use case: A3.
+        """Use case: A3.5.
         Concept: one notification marked read.
         Contract: loads and authorises the notification as `read_notification` does, then in one unit of
         work marks it read and commits, even for a repeat; returns its id.
@@ -335,7 +339,7 @@ class NotificationPort(Protocol):
 
     # [DRIVING-PORT]: NotificationPort.mark_all_read(workspace)
     def mark_all_read(self, workspace: str) -> int:
-        """Use case: A3.
+        """Use case: A3.6.
         Concept: the active inbox items marked read.
         Contract: in one unit of work, marks all active unread non-signal rows of the Workspace read and
         commits; returns their count.
@@ -343,7 +347,7 @@ class NotificationPort(Protocol):
 
     # [DRIVING-PORT]: NotificationPort.mark_channel_read(workspace, viewer, channel)
     def mark_channel_read(self, workspace: str, viewer: NotificationViewer, channel: str) -> int:
-        """Use case: A3.
+        """Use case: A3.7.
         Concept: a person's signals of one channel cleared.
         Contract: in one unit of work, marks the signed-in person's unread signals in that channel read and
         commits; returns their count. It answers zero without committing for any other caller.
@@ -351,7 +355,7 @@ class NotificationPort(Protocol):
 
     # [DRIVING-PORT]: NotificationPort.dismiss(notification_id, caller)
     def dismiss(self, notification_id: str, caller: WorkspaceCredentials) -> str:
-        """Use case: A3.
+        """Use case: A3.8.
         Concept: one notification dismissed.
         Contract: loads and authorises the notification as `read_notification` does, then in one unit of
         work dismisses it and commits, even for a repeat; returns its id.

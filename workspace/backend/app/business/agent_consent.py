@@ -137,12 +137,15 @@ class ConsentRefused(SharingDecisionRefused):
 class ConsentPort(Protocol):
     # [DRIVING-PORT]: ConsentPort.request_agent_access(workspace, query)
     def request_agent_access(self, workspace: ApprovalWorkspace, query: ConsentRequest) -> dict:
-        """Use case: S1.
+        """Use case: S1.11.
         Concept: a person's request to use another person's agent.
         Contract: in one unit of work, stages a pending consent request with its card in the room and a
         notification to the agent's owner, and returns the request's receipt; a person who already has a
-        pending request for the agent, room and scope gets that request back. The card commits early when
-        the event credential accepts it. It refuses a caller who is not signed in (403), a room that is
+        pending request for the agent, room and scope gets that request back. The card, which carries the
+        requester's sender email, commits early with the request when the event credential accepts it,
+        before the notice is staged, so a failed notice write answers an error with the request and card
+        saved; a refused card means no early commit. It checks a signed-in person, then a visible room,
+        then locks the agent before the other checks. A consent request changes no held work. It refuses a caller who is not signed in (403), a room that is
         missing, deleted or hidden from the caller (404), a request where the agent is missing, removed or
         has no owner, the room serves a service, the person or the owner is not in the room, the person is
         not a Workspace member or the agent is not in the room (403), and a person who already has access to
@@ -152,7 +155,7 @@ class ConsentPort(Protocol):
     # [DRIVING-PORT]: ConsentPort.pending_agent_access(workspace, room, agents, person)
     def pending_agent_access(self, workspace: str, room: str, agents: Collection[str],
                              person: str | None) -> tuple[set[str], set[str]]:
-        """Use case: S1.
+        """Use case: S1.11.
         Concept: a person's request to use another person's agent.
         Contract: returns the named agents the person has a pending direct request for in the room, and those
         the person has a pending room-scoped request for. Both sets are empty when no agent or no person is
@@ -164,8 +167,11 @@ class ConsentPort(Protocol):
         the decision card in the room. The card commits early when the event credential accepts it. It
         refuses an actor who is not the recorded owner (403), an approval whose ownership or room membership
         has changed since the request (403), and a room-scoped share approved through a request of another
-        scope (409). It locks the agent for an approved request. When the card is refused it does not
-        commit; the enclosing operation commits.
+        scope (409); a refused recheck leaves the request pending. It locks the agent for an approved
+        request. A rejection stages the card only. The decision card leaves out the sender's email, and no
+        consent card replays the original work. When the card is accepted, the decision, any grant and the
+        card commit together under the approval lock; when the card is refused it does not commit, and the
+        enclosing operation commits.
         """
 
 

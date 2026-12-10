@@ -360,6 +360,15 @@ async def _post_attachment_message(
     Same payload shape as the cloud image agents (services/cloud_agent.py),
     which the frontend already renders inline. Returns False when the file
     has no channel to post into.
+
+    It runs after the upload committed, in a second transaction this entry
+    owns. A post into an ordinary room stages the message with the request's
+    event credential and commits it; a refused message saves nothing and the
+    request still answers that the file was posted. A post into an assistant
+    note's room is delivered to the note, which commits in its own
+    transaction, and then waits for the push. When this transaction fails,
+    the upload (and, in an ordinary room, its file event) stays saved and the
+    request answers an error.
     """
     if not record.channel_name and virtual is None:
         return False

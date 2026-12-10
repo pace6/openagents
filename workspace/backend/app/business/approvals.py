@@ -514,25 +514,39 @@ class ApprovalExpiryPort(Protocol):
     def expire_approvals(self, cutoff: datetime | None = None, *, tell_agents: bool = True) -> list[str]:
         """In one unit of work, marks the pending requests due at the cutoff (now when not given) as expired
         and, with `tell_agents`, stages a notice to each requesting agent in its room. It returns the expired
-        ids. Each notice commits early when the event credential accepts it. The due pass's job runner
-        starts it.
+        ids. It takes no lock and flushes the whole batch before the first notice. Each notice reads its
+        Workspace and stages only when the Workspace's event credential is accepted, committing the batch
+        with it; a missing Workspace or a refused credential leaves that expiry without a notice. A final
+        commit saves the rest. An expiry records no resolution message, wakes no hosted agent and leaves a
+        parked task parked. The due pass's job runner starts it.
         """
 
 
 class ApprovalPort(ApprovalExpiryPort, Protocol):
     # [DRIVING-PORT]: ApprovalPort.request_approval(workspace, request)
     def request_approval(self, workspace: ApprovalWorkspace | str, request: ActionApproval) -> dict:
-        """Use case: E2.
+        """Use case: E2.1.
         Concept: an agent's request for approval of an action.
         Contract: in one unit of work, evaluates the effective policy, stages the request with its card in
         the room and returns its receipt. A request the policy allows or blocks is resolved at once; a
-        pending one gets a deadline, parks the room's task and notifies its reviewers. It refuses an
-        unsupported kind (400).
+        pending one gets a deadline, parks the room's task and notifies its reviewers. The policy applies
+        saved rules, named reviewers, the owning person and the fallback for uncovered kinds: a saved block
+        never becomes an allow or an owner exception; an owned agent acting for a named person other than
+        its owner can require the owner's decision in place of a saved allow or named reviewers; uncovered
+        repository reads are allowed, and other uncovered kinds ask the owner when there is one, else need
+        an admin. The model classifies only whether a custom condition applies, before any write; only
+        `no_match` removes a safeguard. The record is flushed and its card staged, committing at once when
+        an unpinned card is accepted; then the task is parked, the notifications staged and the rest
+        committed. A refused unpinned card can leave the request without its card; a failure after the
+        card's commit leaves both saved. The REST entry refuses, in order, a missing Workspace (404), bad
+        credentials (401), then an unsupported kind, a blank action or a blank room (400); a bot tool
+        derives the requester from its signed room context and refuses a direct chat, an unknown kind or a
+        blank action in that order.
         """
 
     # [DRIVING-PORT]: ApprovalPort.read_approval(workspace, approval_id, requesting_agent)
     def read_approval(self, workspace: str, approval_id: str, requesting_agent: str | None = None) -> dict:
-        """Use case: E2.
+        """Use case: E2.2.
         Concept: an approval request.
         Contract: returns the request's receipt. It refuses with 404 a request that is missing, belongs to
         another Workspace or, with `requesting_agent`, was requested by another agent. It opens no unit of
@@ -541,41 +555,56 @@ class ApprovalPort(ApprovalExpiryPort, Protocol):
 
     # [DRIVING-PORT]: ApprovalPort.list_approvals(workspace, query)
     def list_approvals(self, workspace: str, query: ApprovalQuery) -> dict:
-        """Use case: E2.
+        """Use case: E2.3.
         Concept: the approval requests of a Workspace.
         Contract: returns the page of requests matching the query, each with its agent's owner, and the
-        pending count by agent. It opens no unit of work.
+        pending count by agent for the whole Workspace. Listing `assignee=me` needs a signed-in caller. It
+        checks no room. It opens no unit of work.
         """
 
     # [DRIVING-PORT]: ApprovalPort.read_policy(workspace, scope)
     def read_policy(self, workspace: str, scope: str) -> dict:
-        """Use case: E2.
+        """Use case: E2.4.
         Concept: the approval policy of a Workspace or a room.
-        Contract: returns the effective rules of the scope with the saved Workspace rules and room rules. It
-        opens no unit of work.
+        Contract: returns the effective rules of the scope with the saved Workspace rules and room rules. A
+        room's legacy rule replaces the Workspace's legacy rule of the same kind; custom conditions add up.
+        It opens no unit of work.
         """
 
     # [DRIVING-PORT]: ApprovalPort.replace_policy(workspace, scope, rules, caller)
     def replace_policy(self, workspace: ApprovalWorkspace | None, scope: str, rules: list[PolicyRule],
                        caller: WorkspaceCredentials) -> dict:
-        """Use case: E2.
+        """Use case: E2.5.
         Concept: the approval policy of a Workspace or a room.
         Contract: in one unit of work, validates the rules and their reviewers, replaces the scope's policy
-        and returns the saved and effective rules. It refuses a missing Workspace (404) and a caller without
-        the admin role (403).
+        and returns the saved and effective rules. It refuses, in order, a missing Workspace (404), a caller
+        without the admin role (403), and invalid rules (400): too many rules, duplicate ids, malformed
+        conditions or unknown kinds, invalid named member requirements, stray approver emails and
+        unsupported policies, in the request's order.
         """
 
     # [DRIVING-PORT]: ApprovalPort.decide_approval(workspace, approval_id, caller, decision)
     def decide_approval(self, workspace: ApprovalWorkspace, approval_id: str, caller: ApprovalCaller,
                         decision: ApprovalDecision) -> DecisionReceipt:
-        """Use case: E2.
+        """Use case: E2.6.
         Concept: an approver's decision on a pending request.
         Contract: in one unit of work, locks the request, checks it is pending and that the caller may
         decide it, and applies the decision: a partial vote when more reviewers are required, otherwise the
         resolution with its message in the room, or the decision of the feature the request belongs to
         (public share, consent, held work). It returns the saved request and, when the decision calls for
-        one, the message that wakes the agent. It refuses a missing request (404), one already resolved
-        (400) and a caller who may not decide it (403).
+        one, the message that wakes the agent. It refuses a missing request (404), then one already
+        resolved (400), and a caller who may not decide it (403, with distinct no-actor, named-reviewer,
+        assignee and role refusals). The reviewer's profile is read and refreshed after the lock; the role
+        is the one the entry's access check cached; on a legacy Workspace that does not require sign-in the
+        matching shared credential can act. An owner-only request admits only the named owner; one with
+        named reviewers a current member or higher who has not voted and is a named reviewer or fills an
+        unmet role requirement; otherwise the minimum role. An assignee must meet the role, and only an
+        admin or owner meeting it may replace one. A rejection resolves at once; an approval records its
+        vote and stays pending until every named and role requirement is met, a saved partial card
+        committing the vote and card early, with no wake and no resumed task. A terminal ordinary decision
+        flushes the resolution, stages its chat, restores a parked linked task to In progress and commits
+        once; a failed pinned append or task write aborts it. After an approval's commit the entry may
+        submit a hosted wake; a rejection submits none.
         """
 
 

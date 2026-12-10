@@ -205,23 +205,28 @@ class RoomFollowUps(Protocol):
 class RoomMessagePort(Protocol):
     # [DRIVING-PORT]: RoomMessagePort.post_message(message, key)
     async def post_message(self, message: RoomPostMessage, key: str | None = None) -> RoomPostResult:
-        """Use case: R3.
+        """Use case: R3.1.
         Concept: a participant's post in a room.
         Contract: with a retry key, refuses a bot whose session is revoked and returns a receipt of the
         message already saved under the key, refusing one whose content differs. It prepares the post
         outside a unit of work, then, in one unit of work, claims the key, stages the room changes and any
         work held for approval, appends the message, registers its effects after commit and commits;
         returns the appended message with the follow-ups it asks for. A concurrent save of the same key
-        returns that message's receipt. Any error rolls back. Boundary (app/boundary/conversations.py)
-        calls it.
+        returns that message's receipt. It takes a fresh lock on the room when it stages a title or archive
+        change. A person's access to a private room is checked by their email, without a Workspace role.
+        Only an agent named among the message's recipients finds it in its inbox. Any error rolls back.
+        Boundary (app/boundary/conversations.py) calls it.
         """
 
     # [DRIVING-PORT]: RoomMessagePort.answer(item, reply, key)
     async def answer(self, item: str, reply: RoomPostMessage, key: str | None = None) -> RoomPostResult:
-        """Use case: R5.
+        """Use case: R5.4.
         Concept: an agent's answer to the item that addressed it.
         Contract: records the item the reply answers, then posts the reply as post_message does. It does
-        not limit the number of answers to an item. Boundary (app/boundary/conversations.py) calls it.
+        not limit the number of answers to an item: an agent may answer in several messages, and every
+        agent the item addressed may answer it. Its key makes a retry of the same answer safe. It returns
+        a receipt of what the answer committed; a person's later choice of the next agent arrives as an
+        update of the reply. Boundary (app/boundary/conversations.py) calls it.
         """
 
 
@@ -230,7 +235,7 @@ class RoomMessageStaging(Protocol):
     async def stage_message(self, message: RoomPostMessage, prepared: PreparedDestination | None = None, *,
                             mention_rule: HumanMentionRule = HumanMentionRule.ANYWHERE,
                             stage_parent: Callable[[], None] | None = None) -> AppendedMessage:
-        """Use case: R3.
+        """Use case: R3.1.
         Concept: a room post staged in another operation's unit of work.
         Contract: appends a recorded notice as it is. Otherwise it prepares the post, or, when the target
         was already assigned or approved, addresses it to that target only; runs stage_parent; then saves
