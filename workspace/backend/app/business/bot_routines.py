@@ -33,10 +33,12 @@ _CRON_FIELD = re.compile(r"^[0-9*/,\-A-Za-z?LW#]+$")
 
 
 class BotRoutineRejected(ValueError):
-    def __init__(self, status: int, message: str, code: str | None = None):
+    def __init__(self, status: int, message: str, code: str | None = None, agent_name: str | None = None):
         super().__init__(message)
         self.status = status
         self.code = code
+        # The bot a refusal is about, for a caller that shows it (wrong_bot: the one the code reconnects).
+        self.agent_name = agent_name
 
 
 def _now() -> datetime:
@@ -562,7 +564,8 @@ class BotRoutineOperations:
         earlier = self.store.link(code.workspace, name)
         if code.reconnect_agent:
             if name != code.reconnect_agent:
-                raise BotRoutineRejected(409, f"this code reconnects {code.reconnect_agent} only", "wrong_bot")
+                raise BotRoutineRejected(409, f"this code reconnects {code.reconnect_agent} only", "wrong_bot",
+                                         agent_name=code.reconnect_agent)
             owner = earlier.owner_email if earlier else code.created_by
             first_room = earlier.first_room if earlier and earlier.first_room else code.room
         else:

@@ -151,7 +151,7 @@ def test_reconnect_keeps_the_bot_and_retires_its_old_token(client, db, workspace
     _, _, old = _pair(client, workspace, owner)
     code = saved(_mint(client, workspace, owner, reconnect="erawan-ops"))["code"]
     wrong = client.post("/v1/bots/redeem", json={"code": code, "agent_name": "someone-else"})
-    assert wrong.status_code == 409 and wrong.json()["data"]["error"] == "wrong_bot"
+    assert wrong.status_code == 409 and wrong.json()["data"] == {"error": "wrong_bot", "agent_name": "erawan-ops"}
     fresh = saved(client.post("/v1/bots/redeem", json={"code": saved(_mint(client, workspace, owner,
                                                                           reconnect="erawan-ops"))["code"],
                                                         "agent_name": "erawan-ops"}))

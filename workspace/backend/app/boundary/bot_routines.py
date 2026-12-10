@@ -69,7 +69,10 @@ def bot_request(db, authorization, commit: bool = False, redeeming: bool = False
 
 
 def bot_refusal(exc: BotRoutineRejected):
-    return json_response(exc.status, str(exc), {"error": exc.code} if exc.code else None)
+    data = {"error": exc.code} if exc.code else None
+    if data is not None and exc.agent_name:
+        data["agent_name"] = exc.agent_name
+    return json_response(exc.status, str(exc), data)
 
 
 def _iso(value):

@@ -408,7 +408,7 @@ is refused with `name_taken`. Redeem errors, in `data.error`:
 | `expired_code` | 410 |
 | `owner_gone` | 403 |
 | `invalid_name` | 400 |
-| `wrong_bot` | 409 |
+| `wrong_bot` (with `agent_name`, the bot the code reconnects) | 409 |
 | `answer_key_refused` | 400 |
 
 The person who made the code polls
