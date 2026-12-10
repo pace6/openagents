@@ -7,7 +7,7 @@
 * *Requirements:* the Workspace Vision and Domain model (knowledge base, Pixel Team folder).
 * *Governing rules:* Constitution Articles 3, 9, 10 and 13, and the "Three Tiers" section of Software Design.
 * *Views:* Logical and Implementation. The Process, Deployment, Data and Security Views are not covered.
-* *Terms:* this document uses the Domain model's words, with one exception: the Domain model's Bot is called *Agent* here, as the Vision calls it.
+* *Terms:* this document uses the Domain model's words, with one exception: the Domain model's Bot is called *Agent* here, as the Vision calls it. A *hosted agent* is one this server runs (Hermes, Pixel Bot, Erawan OPS, Grok Bot, a ChatGPT dot, an API-key bot).
 
 [[1-logical-view]]
 == 1. Logical View
@@ -15,7 +15,7 @@
 [[11-tiers-and-modules]]
 === 1.1 Tiers and modules
 
-Business Logic is split into modules by the concepts in the Domain model and by the use cases in 1.3. Each module owns its driving port, the use-case operations that implement it, and its own driven ports. A driving port is an interface, like a driven port: Boundary depends only on it, and startup binds it to the module's operations. Five driven ports serve several modules and belong to no single one: UnitOfWork, Messages, Delivery, Notifications and AgentCommands.
+Business Logic is split into modules by the concepts in the Domain model and by the use cases in 1.3.
 
 The Room module covers every room the app has today, whether the app labels it a channel or a thread; the Domain model treats both as rooms. A Thread concept of its own is planned; it will get its own module when the Domain model defines it.
 
@@ -103,6 +103,8 @@ endlegend
 
 Authentication and authorization apply across the tiers (Software Design, "From Use Cases to Ports"). The HTTP and bot-tool entry paths in Boundary authenticate the caller and authorize the request, as they do today, and pass what the caller may see to the operation as data, such as the rooms hidden from the caller. Every other permission check is made in the operations. Sharing owns the grants and groups that these checks read.
 
+Boundary checks the event credential before calling a file, knowledge or browser stage or record operation, and skips the call when that credential is refused. Without an event credential, Boundary allows recording only in an open Workspace with no shared Workspace credential and no sign-in requirement. A caller commits its own change before it calls a record operation; a record operation's rollback covers the whole session.
+
 [[12-actors]]
 === 1.2 Actors
 
@@ -146,7 +148,7 @@ Person <|-- Approver
 [[13-use-cases-and-their-ports]]
 === 1.3 Use cases
 
-A main use case is an actor's goal and why it matters. Its sub use cases are the steps actors take to reach it; each sub use case is one use-case operation, a method of its module's driving port, which Boundary calls. Where one sub use case has several entry paths, they all call the same operation (item 4 of "Ports and Their Contracts" in Three Tiers). A sub use case's id is its main use case's id, a dot, and its place in its table (`R3.2`). The docstring of each driving-port function names the sub use case it carries out or serves. Every operation uses UnitOfWork (1.4).
+How use cases map to driving ports is set by Software Design's "From Use Cases to Ports". Where the code has more than one driving-port function for a sub use case, or a driving-port function that only serves a step, it departs from that rule, and that function's docstring says "serves". A sub use case's id is its main use case's id, a dot, and its place in its table (`R3.2`). The docstring of each driving-port function names the sub use case it carries out or serves. Every operation uses UnitOfWork (1.4).
 
 *Room*
 
@@ -171,7 +173,7 @@ Issue, task, sharing and service entries stage room creation through `stage++_++
 |*R2.3* Person: join an open room _Not in Business Logic yet._
 |*R2.4* Person: leave an open room _Not in Business Logic yet._
 |*R2.5* Sharer (room owner) or Admin: change a room's icon, visibility, participant switches or owner
-|*R2.6* Room owner or Admin: invite a person who is not a Workspace member to a room
+|*R2.6* Sharer (room owner) or Admin: invite a person who is not a Workspace member to a room
 |===
 *R3. Person: talk in a room.* Why: discuss with the team and agents.
 
@@ -193,8 +195,6 @@ Issue, task, sharing and service entries stage room creation through `stage++_++
 |*R4.4* Participant: list the rooms I can see, with my unread
 |===
 
-Agent runtimes (P23–P25) remove the BotContact and BotPostRuntime bridges.
-
 *R5. Person: get an agent's help in a room.* Why: the person gets help where the matter is discussed.
 
 [cols="1",options="header",]
@@ -206,8 +206,6 @@ Agent runtimes (P23–P25) remove the BotContact and BotPostRuntime bridges.
 |*R5.4* Agent: answer the item that addressed it
 |*R5.5* Person: stop work by an agent in a room or across the Workspace
 |===
-
-A hosted agent is one this server runs (Hermes, Pixel Bot, Erawan OPS, Grok Bot, a ChatGPT dot, an API-key bot).
 
 Choosing the next agent after an answer (completion routing) and moving a Kanban task on an assigned agent's post each run after the commit of the post that caused them, as their own operation in their own unit of work. An agent that completion routing chooses is woken the way deferred routing wakes one: by a hidden assignment, saved in the routing operation's unit of work, that points at the visible reply.
 
@@ -270,7 +268,7 @@ Boundary publishes a new DM and tells its audience through PostAudience `tell`. 
 |*D4.8* Agent: report the outcome to its owner
 |===
 
-`wake++_++watchers` is the Watch follow-up of an event HTTP post, a hosted answer and a Sharing request kickoff. It runs after the post commits in each path's existing follow-up order. The hosted runtime temporarily receives the Watch follow-up with the posted answer and submits it after the workflow and integration hooks. The hosted-agent runtime slice removes that handoff.
+`wake++_++watchers` is the Watch follow-up of an event HTTP post, a hosted answer and a Sharing request kickoff. It runs after the post commits in each path's existing follow-up order. The hosted runtime temporarily receives the Watch follow-up with the posted answer and submits it after the workflow and integration hooks.
 
 *Workspace*
 
@@ -493,7 +491,7 @@ Issues and Sharing read Knowledge through its operations in their existing scope
 [cols="1",options="header",]
 |===
 |Sub use case
-|*S1.5* Participant: see an agent in the directory, use it, or start a new private room with it
+|*S1.5* Participant: see an agent in the directory, or use it
 |*S1.6* Person: ask an agent in a room or an Issue
 |*S1.7* Owner: read, add or revoke direct grants
 |*S1.8* Resource manager: preview, list, add or revoke grants on an agent or service
@@ -503,7 +501,7 @@ Issues and Sharing read Knowledge through its operations in their existing scope
 |*S1.12* Recorded owner: allow or refuse requested access
 |===
 
-Directory visibility uses the agent's read right. Generic agent use uses its act right. Both can use the enabled-room setting when the owner, requester and agent are in that room. Starting a new private room requires the act right with that setting excluded. Service use checks the service's act right and the backing agent's availability. A grant on the agent gives no service right. Discovery shows whether the agent is shared separately from whether the caller can use it. Sharing owns the agent and service explanation rule, the room and Issue request decisions, the discovery sharing projection and the starter decisions. Sharing/Workspace push 2 owns the remaining Access paths. The legacy evaluator still composes service act for service startup, listing, room routing and held release, explicit agent start for specialist startup, raw room creation and discovery, and bulk agent rights for the directory, Workspace reads, discovery and room routing. The room roster reads bulk explicit act from that evaluator. Watch still reads agent act through `can++_++use++_++agent` and Issues still reads explicit act through `explain`. Sharing/Workspace push 2 also owns `agent++_++usable++_++by` for the network discovery, the room roster and agent directory in Sharing, and the agent profile. It owns the remaining `can++_++use++_++agent` calls in the agent profile and Sharing's pin entry.
+Directory visibility uses the agent's read right. Generic agent use uses its act right. Both can use the enabled-room setting when the owner, requester and agent are in that room. Starting a new private room requires the act right with that setting excluded. Service use checks the service's act right and the backing agent's availability. A grant on the agent gives no service right. Discovery shows whether the agent is shared separately from whether the caller can use it. Sharing owns the agent and service explanation rule, the room and Issue request decisions, the discovery sharing projection and the starter decisions.
 
 Room routing and deferred assignment read the right to ask an agent in a room when choosing targets. Completion and review handoff require a current yes.
 
@@ -594,7 +592,7 @@ A web project and a live preview are each one file record that holds its content
 [cols="1",options="header",]
 |===
 |Sub use case
-|*G7.1* Participant: list and use services, or agree a service on an agent they own
+|*G7.1* Person: agree the conditions for offering my agent as a service
 |===
 
 *G9. Person: get work from another person's agent that is offered as a service.* Why: I get the work done without owning that agent.
@@ -602,7 +600,8 @@ A web project and a live preview are each one file record that holds its content
 [cols="1",options="header",]
 |===
 |Sub use case
-|*G9.1* Person: send a request to an agent offered as a service, in a private request room under its owner's conditions
+|*G9.1* Person: list the services I may use
+|*G9.2* Person: send a request to an agent offered as a service, in a private request room under its owner's conditions
 |===
 
 *Routine*
@@ -681,7 +680,7 @@ A push follows a notification's commit and is checked against the committed row 
 |*A4.3* Person: put away an item or undo that
 |===
 
-*G6. Person, through a Service: take part in a room from a chat platform.*
+*G6. Person, through a Service: take part in a room from a chat platform.* Why: team members on Slack, Telegram or Lark talk with the room both ways.
 
 [cols="1",options="header",]
 |===
@@ -694,20 +693,6 @@ The ordinary event follow-up and the hosted reply follow-up each submit relay af
 
 [[14-driven-ports-and-their-contracts]]
 === 1.4 One operation, one unit of work
-
-Each driven port is an interface Business Logic declares and owns. A contract states what Business Logic may rely on and what it may not. Where the system is unstable (Article 3), every read is best effort.
-
-Business Logic owns initial Room recipient selection. It reads the roster, participant names, current request rights and recent chat through ports and constructs the model question when a rule needs it. Infrastructure supplies StopHistory and calls the configured model. Deferred assignment, continuation after a reply and the manual choice keep their existing entry points until Room follow-ups move.
-
-Initial selection keeps the mention rule supplied by the producer. Explicit selection of no agents records the no-response target. An unselected post can leave its target list absent. The recipient question uses the bounded chat evidence, roster and collaboration settings read in the existing request. The model port preserves the dedicated classifier and its independently configured fallback. Room interprets the reply against the offered agents. Any quiet notice is flushed with the triggering post before further room changes. The message store orders the notice after the post and the existing commit controls publication.
-
-Knowledge decides a bot's read rights. Boundary retains the bot write check until Knowledge P3.
-
-The hosted-agent runtime, the shared cloud worker that starts Hermes, Pixel Bot and Erawan OPS, still reads bot context through Boundary helpers. This moves with the hosted-agent runtime slice.
-
-Boundary checks the event credential before calling a file, knowledge or browser stage or record operation and skips the call when that credential is refused. Without an event credential, Boundary allows recording only in an open Workspace with no shared Workspace credential and no sign-in requirement. A caller commits its own change before it calls a record operation; a record operation's rollback covers the whole session.
-
-For a raw event, a presented person’s bearer identity takes precedence over the Workspace credential unless it repeats the machine token. A person needs at least the member role. Without a separate person identity, the shared Workspace credential or an unscoped connection credential from the same Workspace can authorize the event. A live room-scoped credential alone authorizes only its own agent’s join, heartbeat, leave and posts in its own room. Boundary cleans such posts and scopes the reply. The raw entry refuses all other uses of that scoped credential unless the ordinary access check already authorized the request. A deleted Workspace is closed to all callers. Credential-free access is available when there is no shared Workspace credential and sign-in is not required. If authorization fails, the raw write answers 401. If a person targets a room they cannot see, the request answers 403. A missing Workspace identifier or a non-message idempotency key answers 400. An unknown Workspace answers 404. Boundary also refuses the recall and collaboration event kinds on the raw entry with 403. Their feature entries authorize and write them. Reserved assistant-room targets are refused unless the call is an authorized agent reply for that room.
 
 *One operation, one unit of work* (decided). Each use-case operation runs in one unit of work, which it opens and ends through the UnitOfWork port.
 
@@ -737,8 +722,8 @@ Every main use case the backend serves today, read from its API (59 HTTP route m
 |ID |Actor |Goal |Why it matters |Existing features that serve it
 |A1 |Person |Sign in to my Workspaces |Reach my team, on web or phone |Sessions, Apple sign-in, Erawan door sign-in, app sign-in codes
 |A2 |Person |Keep my account and profile |Others see who I am; I control my data |Account and profile, picture upload, personal settings, delete account
-|A3 |Person |Not miss what concerns me |I learn of mentions, answers and requests even when away |Device registration and push, notification list, unread badge
-|A4 |Person |See what matters now across my rooms ++*++ |One look tells me what needs me |Glance card, optionally picked by one of my agents; dismiss and undo, kept across devices so a settled item does not come back
+|A3 | |(1.3) | |Device registration and push, notification list, unread badge
+|A4 | |(1.3) | |Glance card, optionally picked by one of my agents; dismiss and undo, kept across devices so a settled item does not come back
 |A5 |Person |Bring a past conversation from my machine into the Workspace ++*++ |Continue it where my team and agents are |Imported sessions: on my command, the daemon on my device sends a local CLI conversation into a private room; history only, it wakes no agent
 |W1–W2 | |(1.3) | |Launcher pairing and agent network join; cloud agents with saved model access keys and model-gateway access checks (TokenPay); hosted agents at Acenta, either bought through Acenta's sign-in and checkout or an existing Acenta agent linked without a purchase; Pixel Bot (a hosted Hermes behind an Erawan gateway); Workspace-run bots; agent profile; invites, team and roles
 |W3 |Person |Start a Workspace for my team |A new team gets its place |Create workspace, claim, mobile "finish on your computer" email
@@ -757,16 +742,16 @@ Every main use case the backend serves today, read from its API (59 HTTP route m
 |F1, K1 | |(1.3) | |Folders, upload (file, base64, from a URL), replace, trash, restore and purge, video posters; knowledge folders, entries, restore
 |S1 | |(1.3) | |Grants, groups, room participants, an agent's grants, access explanations
 |S2 |Person |Ask for access I do not have |I get to use an agent or room its owner controls |Agent access requests, room access and sharing requests
-|S3 |Sharer |Work with people outside the team in one room |Guests join without becoming members |Guest links (OpenAgents Share), guests' requests and the owner's decision, a guest's private copy, keeping or moving a guest workspace
-|S4 |Sharer |Show work to anyone with a link |Results reach people with no account |Public conversation snapshots, public shares of files and sites
-|G1 |Person |Have an agent work in a browser that people can watch and take over ++*++ |Web tasks are done in the open, can be checked, and a person can step in |Shared browser: tabs, navigation, input, screenshots, persisted sessions, taking and releasing control
-|G2 |Person |See what an agent built, inside the Workspace ++*++ |The result is reviewed where the work was discussed |Web projects and previews, live previews of an agent's dev server, a room's artifact
-|G3 |Person |Have an agent plan and pace long work ++*++ |It keeps track of steps and comes back on time |Agent to-dos, timers
+|S3 | |(1.3) | |Guest links (OpenAgents Share), guests' requests and the owner's decision, a guest's private copy, keeping or moving a guest workspace
+|S4 | |(1.3) | |Public conversation snapshots, public shares of files and sites
+|G1 | |(1.3) | |Shared browser: tabs, navigation, input, screenshots, persisted sessions, taking and releasing control
+|G2 | |(1.3) | |Web projects and previews, live previews of an agent's dev server, a room's artifact
+|G3 | |(1.3) | |Agent to-dos, timers
 |G5 |Person, through a Service |Use my agents from another app (1.3) |ChatGPT, Claude or Cursor can delegate work to my agents |Agent hub API and its MCP endpoint, OAuth, personal API keys
-|G6 |Person, through a Service |Take part in a room from a chat platform ++*++ |Team members on Slack, Telegram or Lark talk with the room both ways |Chat-platform integrations: their webhooks in, and room replies relayed out with a loop guard
-|G7 |Person |Offer my agent as a service to others ++*++ |Others in the team get work from my agent under my rules |Agent services: the owner's configuration and conditions (Domain model, open question 4)
-|G8 |Person, through a Service |Get an Erawan website job done and followed ++*++ |The job is worked on, and its progress is seen in a room and on the customer's page |Erawan builder jobs: intake with the workers Erawan's control plane selected (the control plane checks their availability; Workspace does not), progress forwarded to the customer's page
-|G9 |Person |Get work from another person's agent that is offered as a service ++*++ |I get the work done without owning that agent |Service requests: a private request room under the owner's conditions
+|G6 | |(1.3) | |Chat-platform integrations: their webhooks in, and room replies relayed out with a loop guard
+|G7 | |(1.3) | |Agent services: the owner's configuration and conditions (Domain model, open question 4)
+|G8 | |(1.3) | |Erawan builder jobs: intake with the workers Erawan's control plane selected (the control plane checks their availability; Workspace does not), progress forwarded to the customer's page
+|G9 | |(1.3) | |Service requests: a private request room under the owner's conditions
 |E1–E2 | |(1.3) | |Routines and their runs; approvals and the approval policy
 |X1 |Person |Tell the Workspace team about a problem or an idea |The product improves from use |In-app feedback
 |===
@@ -808,8 +793,8 @@ package "app" {
     [services] as Svc
   }
   package "business" #D6EAF8 {
-    [one package per module\n(workspace, room, dm, inbox, watch, issues,\nfiles, knowledge, sharing, routine, approval)\noperations, domain types, port interfaces] as Mod
-    [shared ports\n(unit of work, messages,\ndelivery, notifications)] as Shared
+    [one package per module of 1.1\n(workspace, room, dm, inbox, watch, glance,\nbridges, hosted runs, issues, files, knowledge,\nbrowser, sharing, tasks, routine, approval,\nnotifications)\noperations, domain types, port interfaces] as Mod
+    [(shared)\nthe driven ports no single module owns] as Shared
   }
   package "infrastructure" {
     [postgres] as Pg

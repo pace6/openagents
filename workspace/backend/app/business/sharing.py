@@ -167,7 +167,7 @@ class StarterAccessPort(Protocol):
     # [DRIVING-PORT]: StarterAccessPort.start_service_request(workspace, viewer, service_id, content)
     def start_service_request(self, workspace: str, viewer: Principal, service_id: str,
                               content: str) -> StartedRequest:
-        """Use case: G9.1.
+        """Use case: G9.2.
         Concept: a person's request to an agent offered as a service, in a private request room.
         Contract: opens a private room on the service, owned and directed by the person, with the service's
         agent, and posts the request addressed to that agent. The room, the service link and the first

@@ -85,7 +85,7 @@ class ServiceAgreementsStore(Protocol):
 class ServiceAgreementsPort(Protocol):
     # [DRIVING-PORT]: ServiceAgreementsPort.list_services(workspace, person)
     def list_services(self, workspace: str, person: str | None) -> list[dict]:
-        """Use case: G7.1.
+        """Use case: G9.1.
         Concept: the agent services a person may use.
         Contract: returns the Workspace's services the caller may use, oldest first; the instructions only
         to the service's owner, with whether the person may manage it. It opens no unit of work. Routers

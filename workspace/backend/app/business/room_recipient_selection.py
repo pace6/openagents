@@ -183,6 +183,17 @@ class RecipientModel(Protocol):
 
 
 class RoomRecipientSelection:
+    """Initial recipient selection for a room post. It reads the roster, participant names, current request
+    rights and recent chat through RoomRecipientFacts, and builds the model question when a rule needs it;
+    Infrastructure supplies StopHistory and calls the configured model. It keeps the mention rule the
+    producer supplied. An explicit selection of no agents records the no-response target; an unselected
+    post can leave its target list absent. The question uses the bounded chat evidence, roster and
+    collaboration settings read in the request. The model port keeps the dedicated classifier and its
+    separately configured fallback, and the reply is read against the offered agents only. A quiet notice
+    is flushed with the triggering post before any further room change; the message store orders it after
+    the post, and the post's commit controls its publication.
+    """
+
     def __init__(self, facts: RoomRecipientFacts, model: RecipientModel):
         self.facts = facts
         self.model = model

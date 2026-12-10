@@ -1,4 +1,18 @@
-"""Apply the Workspace event entry checks and queue the response's effects."""
+"""Apply the Workspace event entry checks and queue the response's effects.
+
+The raw event entry: a presented person's bearer identity takes precedence over the Workspace credential
+unless it repeats the machine token, and a person needs at least the member role. Without a separate person
+identity, the shared Workspace credential or an unscoped connection credential of the same Workspace can
+authorize the event. A live room-scoped credential alone authorizes only its own agent's join, heartbeat,
+leave and posts in its own room; Boundary cleans such posts and scopes the reply, and refuses every other
+use of that credential unless the ordinary access check already authorized the request. A deleted Workspace
+is closed to every caller. Credential-free access is open when there is no shared Workspace credential and
+sign-in is not required. The entry answers 401 when authorization fails, 403 when a person targets a room
+they cannot see, 400 for a missing Workspace identifier or a non-message idempotency key, and 404 for an
+unknown Workspace. It refuses the recall and collaboration event kinds with 403 (their feature entries
+authorize and write them), and a reserved assistant-room target unless the call is an authorized agent
+reply for that room.
+"""
 
 import asyncio
 import logging
