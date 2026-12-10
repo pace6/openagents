@@ -177,49 +177,257 @@ class BotIssueUpdated:
 
 
 class Boards(Protocol):
-    def get(self, board_id: str, *, lock: bool = False) -> BoardRecord | None: ...
-    def list(self) -> list[BoardRecord]: ...
-    def name_in_use(self, name: str, *, exclude: str | None = None) -> bool: ...
-    def lock_order(self, board: str) -> None: ...
-    def keep_destination(self, board_id: str) -> str | None: ...
-    def new_id(self) -> str: ...
-    def create(self, name: str, creator: str, *, board_id: str | None = None) -> BoardRecord: ...
-    def rename(self, board: BoardRecord, name: str) -> None: ...
-    def delete(self, board: BoardRecord) -> None: ...
+    # [DRIVEN-PORT]: Boards.get(board_id, *, lock)
+    def get(self, board_id: str, *, lock: bool = False) -> BoardRecord | None:
+        """Concept: named issue boards in a Workspace.
+        Contract: finds a stored board of the Workspace by id, or None. With `lock` it locks the board
+        until the unit of work ends.
+        Not guaranteed: storage for Team issues, the default when an issue has no board id.
+        """
+
+    # [DRIVEN-PORT]: Boards.list()
+    def list(self) -> list[BoardRecord]:
+        """Concept: named issue boards in a Workspace.
+        Contract: returns the Workspace's stored boards in creation and id order.
+        """
+
+    # [DRIVEN-PORT]: Boards.name_in_use(name, *, exclude)
+    def name_in_use(self, name: str, *, exclude: str | None = None) -> bool:
+        """Concept: named issue boards in a Workspace.
+        Contract: checks case-insensitive name equality among the Workspace's boards, excluding the board
+        being renamed.
+        Not guaranteed: that the name stays free after the read.
+        """
+
+    # [DRIVEN-PORT]: Boards.lock_order(board)
+    def lock_order(self, board: str) -> None:
+        """Concept: named issue boards in a Workspace.
+        Contract: takes the named board's order lock until the unit of work ends, which serializes
+        card-order writes and board deletion on that board.
+        """
+
+    # [DRIVEN-PORT]: Boards.keep_destination(board_id)
+    def keep_destination(self, board_id: str) -> str | None:
+        """Concept: named issue boards in a Workspace.
+        Contract: rereads a bot's destination board and keeps its key locked, shared, until the unit of
+        work ends; returns its name, or None when it is gone.
+        """
+
+    # [DRIVEN-PORT]: Boards.new_id()
+    def new_id(self) -> str:
+        """Concept: named issue boards in a Workspace.
+        Contract: supplies the identity for a board the bot will create.
+        """
+
+    # [DRIVEN-PORT]: Boards.create(name, creator, *, board_id)
+    def create(self, name: str, creator: str, *, board_id: str | None = None) -> BoardRecord:
+        """Concept: named issue boards in a Workspace.
+        Contract: stages and flushes a new board in the unit of work, with the given id when supplied, and
+        returns it.
+        """
+
+    # [DRIVEN-PORT]: Boards.rename(board, name)
+    def rename(self, board: BoardRecord, name: str) -> None:
+        """Concept: named issue boards in a Workspace.
+        Contract: stages the new name on the loaded board, in the unit of work.
+        """
+
+    # [DRIVEN-PORT]: Boards.delete(board)
+    def delete(self, board: BoardRecord) -> None:
+        """Concept: named issue boards in a Workspace.
+        Contract: stages the board's deletion in the same unit of work as any card moves.
+        """
 
 
 class Issues(Protocol):
-    def highest_number(self) -> int | None: ...
-    def share_workspace_key(self) -> None: ...
+    # [DRIVEN-PORT]: Issues.highest_number()
+    def highest_number(self) -> int | None:
+        """Concept: an issue, its rank, its room links and its comments.
+        Contract: locks the Workspace until the unit of work ends and returns its highest existing issue
+        number, or None.
+        Not guaranteed: an issue number being reserved permanently after its issue is deleted.
+        """
+
+    # [DRIVEN-PORT]: Issues.share_workspace_key()
+    def share_workspace_key(self) -> None:
+        """Concept: an issue, its rank, its room links and its comments.
+        Contract: takes a shared lock on the Workspace's key before an ordered write, until the unit of
+        work ends.
+        """
+
+    # [DRIVEN-PORT]: Issues.create(number, author, draft, assignee_name, participants)
     def create(self, number: int, author: IssueAuthor, draft: IssueDraft, assignee_name: str | None,
-               participants: list[dict]) -> IssueRecord: ...
-    def get(self, key: str | int, *, lock: bool = False) -> IssueRecord | None: ...
-    def find(self, query: IssueListQuery | IssueLaneQuery, board_id: str | None) -> IssuePage: ...
-    def count(self, filters: IssueFilter, board_id: str | None) -> int: ...
-    def active_counts(self): ...
-    def board_version(self, board_id: str | None) -> tuple[int, datetime | None]: ...
-    def labels(self): ...
-    def list_details(self, issue_ids): ...
-    def linked_rooms(self, issue): ...
-    def stored_comments(self, issue, offset, limit): ...
-    def board_cards(self, board_id: str): ...
-    def lane_ranks(self, issue, status: str): ...
-    def spread_lane(self, issue, status: str, positions: list[tuple[str, int]]) -> None: ...
-    def participant(self, email: str) -> PersonRecord | None: ...
-    def agent_author(self, agent: str) -> IssueAuthor: ...
-    def link_room(self, issue, room: str, *, bot: bool = False) -> None: ...
-    def append_comment(self, issue, author: IssueAuthor, text: str, kind: str) -> None: ...
-    def save(self, issue) -> None: ...
-    def room_is_shared(self, issue, room) -> bool: ...
-    def touch(self, issue) -> None: ...
-    def delete(self, issue: IssueRecord, retired_rooms: list[RoomRecord], email: str | None) -> None: ...
+               participants: list[dict]) -> IssueRecord:
+        """Concept: an issue, its rank, its room links and its comments.
+        Contract: stages and flushes the issue with the number chosen by the operation, and returns it.
+        """
+
+    # [DRIVEN-PORT]: Issues.get(key, *, lock)
+    def get(self, key: str | int, *, lock: bool = False) -> IssueRecord | None:
+        """Concept: an issue, its rank, its room links and its comments.
+        Contract: finds the issue of the Workspace by number (an integer or up to nine digits) or by id, or
+        None. With `lock` it locks the issue for a write until the unit of work ends.
+        """
+
+    # [DRIVEN-PORT]: Issues.find(query, board_id)
+    def find(self, query: IssueListQuery | IssueLaneQuery, board_id: str | None) -> IssuePage:
+        """Concept: an issue, its rank, its room links and its comments.
+        Contract: returns the requested list or lane page with the next offset. A list pages by latest
+        change then id, or by board, status, rank and id for a Kanban list; a lane query returns a page per
+        status with the next card of each lane. No lock.
+        """
+
+    # [DRIVEN-PORT]: Issues.count(filters, board_id)
+    def count(self, filters: IssueFilter, board_id: str | None) -> int:
+        """Concept: an issue, its rank, its room links and its comments.
+        Contract: counts the Workspace's issues that match the supplied board and filters.
+        """
+
+    # [DRIVEN-PORT]: Issues.active_counts()
+    def active_counts(self):
+        """Concept: an issue, its rank, its room links and its comments.
+        Contract: returns the count of the Workspace's active issues by board id.
+        """
+
+    # [DRIVEN-PORT]: Issues.board_version(board_id)
+    def board_version(self, board_id: str | None) -> tuple[int, datetime | None]:
+        """Concept: an issue, its rank, its room links and its comments.
+        Contract: returns the board's card count and its newest update time.
+        """
+
+    # [DRIVEN-PORT]: Issues.labels()
+    def labels(self):
+        """Concept: an issue, its rank, its room links and its comments.
+        Contract: returns the stored label lists of the Workspace's issues, one per issue.
+        """
+
+    # [DRIVEN-PORT]: Issues.list_details(issue_ids)
+    def list_details(self, issue_ids):
+        """Concept: an issue, its rank, its room links and its comments.
+        Contract: returns, for the issues in a list, the count of comments other than status changes and
+        the names of the linked rooms that are not deleted.
+        """
+
+    # [DRIVEN-PORT]: Issues.linked_rooms(issue)
+    def linked_rooms(self, issue):
+        """Concept: an issue, its rank, its room links and its comments.
+        Contract: returns the issue's existing room links.
+        """
+
+    # [DRIVEN-PORT]: Issues.stored_comments(issue, offset, limit)
+    def stored_comments(self, issue, offset, limit):
+        """Concept: an issue, its rank, its room links and its comments.
+        Contract: reads the persisted comments and copies of results of the issue, newest first, for a
+        bot's page.
+        """
+
+    # [DRIVEN-PORT]: Issues.board_cards(board_id)
+    def board_cards(self, board_id: str):
+        """Concept: an issue, its rank, its room links and its comments.
+        Contract: locks the board's issues in id order until the unit of work ends, and returns them.
+        """
+
+    # [DRIVEN-PORT]: Issues.lane_ranks(issue, status)
+    def lane_ranks(self, issue, status: str):
+        """Concept: an issue, its rank, its room links and its comments.
+        Contract: returns the id and rank of the other cards in the issue's board with that status, in rank
+        order. No lock.
+        """
+
+    # [DRIVEN-PORT]: Issues.spread_lane(issue, status, positions)
+    def spread_lane(self, issue, status: str, positions: list[tuple[str, int]]) -> None:
+        """Concept: an issue, its rank, its room links and its comments.
+        Contract: writes the given ranks only to cards still in that lane, preserving their activity times.
+        """
+
+    # [DRIVEN-PORT]: Issues.participant(email)
+    def participant(self, email: str) -> PersonRecord | None:
+        """Concept: an issue, its rank, its room links and its comments.
+        Contract: finds a person who belongs to the Workspace by email, whatever its letter case, or None.
+        """
+
+    # [DRIVEN-PORT]: Issues.agent_author(agent)
+    def agent_author(self, agent: str) -> IssueAuthor:
+        """Concept: an issue, its rank, its room links and its comments.
+        Contract: returns the author and display name for the bot's issue receipt and activity; the agent's
+        own name when it has no display name or is not a member.
+        """
+
+    # [DRIVEN-PORT]: Issues.link_room(issue, room, *, bot)
+    def link_room(self, issue, room: str, *, bot: bool = False) -> None:
+        """Concept: an issue, its rank, its room links and its comments.
+        Contract: stages a link between the issue and the room and updates the issue's activity. The room
+        is named by id, or by name in the Workspace when `bot`. It stages nothing when the room is not
+        found.
+        """
+
+    # [DRIVEN-PORT]: Issues.append_comment(issue, author, text, kind)
+    def append_comment(self, issue, author: IssueAuthor, text: str, kind: str) -> None:
+        """Concept: an issue, its rank, its room links and its comments.
+        Contract: records the comment and its activity together, in the unit of work.
+        """
+
+    # [DRIVEN-PORT]: Issues.save(issue)
+    def save(self, issue) -> None:
+        """Concept: an issue, its rank, its room links and its comments.
+        Contract: stages the changed issue and rank in the same unit of work as its history and
+        notifications.
+        Not guaranteed: delivery of a live update.
+        """
+
+    # [DRIVEN-PORT]: Issues.room_is_shared(issue, room)
+    def room_is_shared(self, issue, room) -> bool:
+        """Concept: an issue, its rank, its room links and its comments.
+        Contract: reports whether another issue links the room.
+        """
+
+    # [DRIVEN-PORT]: Issues.touch(issue)
+    def touch(self, issue) -> None:
+        """Concept: an issue, its rank, its room links and its comments.
+        Contract: updates the issue's activity time, in the unit of work.
+        """
+
+    # [DRIVEN-PORT]: Issues.delete(issue, retired_rooms, email)
+    def delete(self, issue: IssueRecord, retired_rooms: list[RoomRecord], email: str | None) -> None:
+        """Concept: an issue, its rank, its room links and its comments.
+        Contract: writes the issue-deletion log line and stages removal of the issue before the operation
+        commits. The database drops the issue's comments, room links and agent-sharing preferences with it.
+        """
 
 
 class IssueAttachments(Protocol):
-    def knowledge(self, ids: list[str], reader: Principal) -> list[IssueKnowledgeFact]: ...
-    def files(self, ids: list[str], reader: Principal) -> list[IssueFileFact]: ...
-    def may_share_file(self, file: IssueFile, reader: Principal) -> bool: ...
-    def make_public(self, file: IssueFile) -> None: ...
+    # [DRIVEN-PORT]: IssueAttachments.knowledge(ids, reader)
+    def knowledge(self, ids: list[str], reader: Principal) -> list[IssueKnowledgeFact]:
+        """Concept: files and Knowledge selected for an issue.
+        Contract: returns a fact for each supplied id that exists in the Workspace, with its active status
+        and the caller's readability. The adapter reads them through Knowledge's `selection`, on the
+        caller's session.
+        Not guaranteed: that a selected item exists, is active, or can be read.
+        """
+
+    # [DRIVEN-PORT]: IssueAttachments.files(ids, reader)
+    def files(self, ids: list[str], reader: Principal) -> list[IssueFileFact]:
+        """Concept: files and Knowledge selected for an issue.
+        Contract: returns a fact for each supplied id that exists in the Workspace, with its active status
+        and the caller's readability, read through `FileAccess.readable` with one held reader for the
+        selection. Readability is not evaluated when the selection contains a missing or inactive item, nor
+        after the first unreadable one.
+        Not guaranteed: that a selected item exists, is active, or can be read.
+        """
+
+    # [DRIVEN-PORT]: IssueAttachments.may_share_file(file, reader)
+    def may_share_file(self, file: IssueFile, reader: Principal) -> bool:
+        """Concept: files and Knowledge selected for an issue.
+        Contract: reports whether the caller may share the selected file, through `FileAccess.manageable`
+        with a reader that is not held, which reads the caller's group memberships again.
+        """
+
+    # [DRIVEN-PORT]: IssueAttachments.make_public(file)
+    def make_public(self, file: IssueFile) -> None:
+        """Concept: files and Knowledge selected for an issue.
+        Contract: stages the file's visibility as public through `FileRecords.make_public`, in the caller's
+        unit of work.
+        """
 
 
 def select_issue_attachments(attachments: IssueAttachments, knowledge_ids, file_ids, reader: Principal):
@@ -241,36 +449,223 @@ def select_issue_attachments(attachments: IssueAttachments, knowledge_ids, file_
 
 
 class IssueBridges(Protocol):
-    def cancel_workflow(self, room: RoomRecord) -> None: ...
+    # [DRIVEN-PORT]: IssueBridges.cancel_workflow(room)
+    def cancel_workflow(self, room: RoomRecord) -> None:
+        """Concept: workflow cancellation on room retirement.
+        Contract: stages and flushes the cancellation in the caller's unit of work: running and paused runs
+        of the retired work room in the Workspace become cancelled. The Workflow slice replaces the bridge
+        with Workflow's port.
+        Not guaranteed: an update to a live subscriber.
+        """
 
 
 class IssueSignals(Protocol):
-    def status_changed(self, issue, author: IssueAuthor, status: str) -> None: ...
-    def assigned(self, issue, author: IssueAuthor) -> None: ...
-    def mentioned(self, issue, author: IssueAuthor) -> None: ...
-    def activity(self, issue, author: IssueAuthor, content: str, activity: str | None = None) -> None: ...
+    # [DRIVEN-PORT]: IssueSignals.status_changed(issue, author, status)
+    def status_changed(self, issue, author: IssueAuthor, status: str) -> None:
+        """Concept: an issue's in-app notifications.
+        Contract: stages notifications of the old and new status for the people following the issue, in
+        the issue's unit of work. The actor and people without Workspace membership are excluded.
+        Not guaranteed: device push for an issue notification.
+        """
+
+    # [DRIVEN-PORT]: IssueSignals.assigned(issue, author)
+    def assigned(self, issue, author: IssueAuthor) -> None:
+        """Concept: an issue's in-app notifications.
+        Contract: stages the new assignee's notification, in the issue's unit of work. The actor and people
+        without Workspace membership are excluded.
+        Not guaranteed: device push for an issue notification.
+        """
+
+    # [DRIVEN-PORT]: IssueSignals.mentioned(issue, author)
+    def mentioned(self, issue, author: IssueAuthor) -> None:
+        """Concept: an issue's in-app notifications.
+        Contract: stages notifications for people mentioned in the issue description, in the issue's unit
+        of work. The actor and people without Workspace membership are excluded.
+        Not guaranteed: device push for an issue notification.
+        """
+
+    # [DRIVEN-PORT]: IssueSignals.activity(issue, author, content, activity)
+    def activity(self, issue, author: IssueAuthor, content: str, activity: str | None = None) -> None:
+        """Concept: an issue's in-app notifications.
+        Contract: stages notifications for people mentioned in the supplied text and, when the caller
+        supplies an activity, for followers, in the issue's unit of work. It updates an existing unread
+        issue notification when there is one. The actor and people without Workspace membership are
+        excluded.
+        Not guaranteed: device push for an issue notification.
+        """
 
 
 class IssuesPort(Protocol):
-    def search_issues(self, query: IssueListQuery | IssueLaneQuery, *, sign_in_required: bool = False) -> IssuePage: ...
-    def count_issues(self, filters: IssueFilter) -> int: ...
-    def list_details(self, issue_ids): ...
-    def read_issue_record(self, key: str | int): ...
-    def stored_comments(self, issue, offset: int, limit: int): ...
-    def list_boards(self): ...
-    def board_catalog(self): ...
-    def board_version(self, board: str): ...
-    def list_labels(self) -> list[str]: ...
-    def create_board(self, viewer: IssueViewer, name: str): ...
-    def rename_board(self, viewer: IssueViewer, board_id: str, name: str): ...
-    def delete_board(self, viewer: IssueViewer, board_id: str) -> int: ...
-    def open_issue(self, author: IssueAuthor, draft: IssueDraft, reader: Principal): ...
+    # [DRIVING-PORT]: IssuesPort.search_issues(query, *, sign_in_required)
+    def search_issues(self, query: IssueListQuery | IssueLaneQuery, *, sign_in_required: bool = False) -> IssuePage:
+        """Use case: I4.
+        Concept: the Workspace's issues, as a list or as the lanes of a board.
+        Contract: returns the page of issues that match the query: a list on all boards or a named board,
+        or a page per status of a Kanban board with the next card in each lane. It opens no unit of work.
+        It refuses an unknown board ("missing"), checked first, and a request for the caller's own
+        assignments without sign-in ("sign_in").
+        """
+
+    # [DRIVING-PORT]: IssuesPort.count_issues(filters)
+    def count_issues(self, filters: IssueFilter) -> int:
+        """Use case: I4.
+        Concept: the Workspace's issues.
+        Contract: returns the count of issues that match the filters. It opens no unit of work. It refuses
+        an unknown board ("missing").
+        """
+
+    # [DRIVING-PORT]: IssuesPort.list_details(issue_ids)
+    def list_details(self, issue_ids):
+        """Use case: I4.
+        Concept: the Workspace's issues.
+        Contract: returns, for the listed issues, the counts of comments other than status changes and the
+        names of their linked rooms that are not deleted. It opens no unit of work.
+        """
+
+    # [DRIVING-PORT]: IssuesPort.read_issue_record(key)
+    def read_issue_record(self, key: str | int):
+        """Use case: I4.
+        Concept: one issue.
+        Contract: returns the issue by its number or id, without a lock. It opens no unit of work. It
+        refuses a missing issue ("missing").
+        """
+
+    # [DRIVING-PORT]: IssuesPort.stored_comments(issue, offset, limit)
+    def stored_comments(self, issue, offset: int, limit: int):
+        """Use case: I4.
+        Concept: an issue's persisted comments, for a bot's page.
+        Contract: returns the issue's persisted comments and copies of results, newest first, by offset and
+        limit. It opens no unit of work.
+        """
+
+    # [DRIVING-PORT]: IssuesPort.list_boards()
+    def list_boards(self):
+        """Use case: I4.
+        Concept: the Workspace's issue boards.
+        Contract: returns the stored boards in creation order, with the count of active issues by board id.
+        It opens no unit of work.
+        """
+
+    # [DRIVING-PORT]: IssuesPort.board_catalog()
+    def board_catalog(self):
+        """Use case: I4.
+        Concept: the Workspace's issue boards.
+        Contract: returns the stored boards in creation order. It opens no unit of work.
+        """
+
+    # [DRIVING-PORT]: IssuesPort.board_version(board)
+    def board_version(self, board: str):
+        """Use case: I4.
+        Concept: a board's version.
+        Contract: returns the board's card count and newest update time. It opens no unit of work. It
+        refuses an unknown board ("missing").
+        """
+
+    # [DRIVING-PORT]: IssuesPort.list_labels()
+    def list_labels(self) -> list[str]:
+        """Use case: I4.
+        Concept: the labels in use on the Workspace's issues.
+        Contract: returns the labels, one spelling per case-insensitive name, in name order. It opens no
+        unit of work.
+        """
+
+    # [DRIVING-PORT]: IssuesPort.create_board(viewer, name)
+    def create_board(self, viewer: IssueViewer, name: str):
+        """Use case: I1.
+        Concept: a named issue board.
+        Contract: in one unit of work, creates the board with the normalized name, owned by the viewer, and
+        commits; returns it. It refuses a viewer who is not signed in ("forbidden"), and the reserved name
+        Team issues or a case-insensitive duplicate ("conflict").
+        """
+
+    # [DRIVING-PORT]: IssuesPort.rename_board(viewer, board_id, name)
+    def rename_board(self, viewer: IssueViewer, board_id: str, name: str):
+        """Use case: I1.
+        Concept: a named issue board.
+        Contract: in one unit of work, locks the board, renames it and commits; returns it. It refuses a
+        missing board ("missing"), a viewer who is neither its creator nor an administrator ("forbidden"),
+        and the reserved name or a duplicate ("conflict").
+        """
+
+    # [DRIVING-PORT]: IssuesPort.delete_board(viewer, board_id)
+    def delete_board(self, viewer: IssueViewer, board_id: str) -> int:
+        """Use case: I1.
+        Concept: a named issue board.
+        Contract: in one unit of work, locks the board's order, then the board and its cards, moves the
+        cards to Team issues with their ranks cleared, deletes the board and commits. It returns the count
+        of cards moved. It refuses a missing board ("missing") and a viewer who is neither its creator nor
+        an administrator ("forbidden").
+        """
+
+    # [DRIVING-PORT]: IssuesPort.open_issue(author, draft, reader)
+    def open_issue(self, author: IssueAuthor, draft: IssueDraft, reader: Principal):
+        """Use case: I1.
+        Concept: a new issue, on its own or linked to a room.
+        Contract: in one unit of work, checks the requested room, the assignee and the attachments, locks
+        the Workspace and assigns the next issue number, and commits the issue, its room link, the
+        attachment visibility changes and its first notifications together. It refuses a room that is
+        missing, deleted or hidden, a missing board, and a missing, inactive or unreadable attachment
+        ("missing"); an assignee who is an agent or not a Workspace member ("invalid"); and a private
+        attachment the caller may not share ("forbidden").
+        """
+
+    # [DRIVING-PORT]: IssuesPort.update_issue(key, author, actor, change, reader)
     def update_issue(self, key: str, author: IssueAuthor | None, actor: IssueViewer, change: IssueChange,
-                     reader: Principal | None): ...
-    def move_card(self, key: str, author: IssueAuthor | None, move: CardMove): ...
-    def delete_issue(self, key: str, viewer: IssueViewer) -> None: ...
-    def bot_open_issue(self, agent: str, asker: str, draft: BotIssueDraft) -> BotIssueOpened: ...
-    def bot_update_issue(self, agent: str, asker: str, number: int | str | None, change: BotIssueChange) -> BotIssueUpdated: ...
+                     reader: Principal | None):
+        """Use case: I3.
+        Concept: a change to an issue's status, assignee, due date, board, title or description.
+        Contract: in one unit of work, locks the issue, applies the change with its history comments and
+        notifications, and commits. It refuses a missing issue, a missing board and a missing, inactive or
+        unreadable attachment ("missing"); a due date change by anyone but the signed-in creator or an
+        administrator, an assignee change by a caller who may not make it, and a private attachment the
+        caller may not share ("forbidden"); and an assignee who is an agent or not a member ("invalid").
+        """
+
+    # [DRIVING-PORT]: IssuesPort.move_card(key, author, move)
+    def move_card(self, key: str, author: IssueAuthor | None, move: CardMove):
+        """Use case: I4.
+        Concept: a card's place within a board.
+        Contract: in one unit of work, takes the Workspace key and the board's order lock, locks the card,
+        writes its new rank with any status history and notifications, and commits. When the gap between
+        adjacent cards has run out, it spaces the remaining cards of the lane. It refuses a missing card
+        ("missing"), and a source board that changed or a destination anchor that is not in the lane
+        ("conflict").
+        """
+
+    # [DRIVING-PORT]: IssuesPort.delete_issue(key, viewer)
+    def delete_issue(self, key: str, viewer: IssueViewer) -> None:
+        """Use case: I1.
+        Concept: deleting an issue by its number or id.
+        Contract: in one unit of work, locks the issue, retires the linked rooms that are its own work
+        rooms and no other issue links, cancels their workflows, expires their pending approvals, dismisses
+        the issue's and the retired rooms' notifications, deletes the issue and commits. It refuses a
+        missing issue ("missing") and a viewer who is neither its creator nor an administrator
+        ("forbidden").
+        """
+
+    # [DRIVING-PORT]: IssuesPort.bot_open_issue(agent, asker, draft)
+    def bot_open_issue(self, agent: str, asker: str, draft: BotIssueDraft) -> BotIssueOpened:
+        """Use case: I1.
+        Concept: an issue a bot opens with its tool.
+        Contract: in one unit of work, creates the issue as the agent with the next number, on the named
+        board (created when asked), links the named room when it exists, notifies the assignee and commits.
+        It returns the issue with its board's name, whether the board was made and the assignee's name. It
+        refuses a missing title and an assignee who is not a person of the team ("invalid"), and an unknown
+        board when creation was not asked ("missing").
+        """
+
+    # [DRIVING-PORT]: IssuesPort.bot_update_issue(agent, asker, number, change)
+    def bot_update_issue(self, agent: str, asker: str, number: int | str | None, change: BotIssueChange) -> BotIssueUpdated:
+        """Use case: I3.
+        Concept: a change a bot makes to an issue with its tool.
+        Contract: in one unit of work, takes the Workspace key and the destination board's order lock,
+        locks the issue, applies the board, assignee, title, description and status changes with their
+        history and notifications, and commits; returns what changed. A change that changes nothing rolls
+        back and returns an empty receipt. It refuses a missing or invalid number and an invalid status or
+        assignee ("invalid"), an unknown or deleted board and an unknown issue ("missing"), and a
+        reassignment when neither the bot nor the asker is the creator or the current assignee
+        ("forbidden").
+        """
 
 
 def parse_bot_issue_number(value: int | str | None) -> int | None:

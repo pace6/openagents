@@ -85,9 +85,21 @@ class ArtifactActor(Protocol):
     email: str | None
     agent_name: str | None
 
-    def may_read(self, located: "LocatedArtifact") -> bool: ...
+    # [DRIVEN-PORT]: ArtifactActor.may_read(located)
+    def may_read(self, located: "LocatedArtifact") -> bool:
+        """Concept: a person or agent acting on an artifact.
+        Contract: answers whether this actor may read the located artifact under the File and Knowledge
+        access rules.
+        Not guaranteed: that the answer still holds at a later read.
+        """
 
-    def may_manage(self, located: "LocatedArtifact") -> bool: ...
+    # [DRIVEN-PORT]: ArtifactActor.may_manage(located)
+    def may_manage(self, located: "LocatedArtifact") -> bool:
+        """Concept: a person or agent acting on an artifact.
+        Contract: answers whether this actor may manage the located artifact (its owner or an admin) under
+        the File and Knowledge access rules.
+        Not guaranteed: that the answer still holds at a later read.
+        """
 
 
 @dataclass(frozen=True)
@@ -163,49 +175,194 @@ class PublicLink(PublicLinkIdentity):
 
 
 class PublicArtifacts(Protocol):
-    def workspace_by_network(self, network: str) -> WorkspaceAccessSnapshot | None: ...
-    def workspace(self, key: str) -> WorkspaceAccessSnapshot | None: ...
-    def file(self, key: str) -> FileArtifact | None: ...
-    def knowledge(self, key: str) -> KnowledgeArtifact | None: ...
-    def caller(self) -> ArtifactActor: ...
-    def member(self, workspace: WorkspaceAccessSnapshot, email: str) -> ArtifactActor | None: ...
-    def agent(self, workspace: str, agent: str) -> ArtifactActor: ...
+    # [DRIVEN-PORT]: PublicArtifacts.workspace_by_network(network)
+    def workspace_by_network(self, network: str) -> WorkspaceAccessSnapshot | None:
+        """Concept: the Workspaces, artifacts and actors a public link is checked against.
+        Contract: returns the Workspace of the network name, deleted ones included, or None. No lock.
+        """
+
+    # [DRIVEN-PORT]: PublicArtifacts.workspace(key)
+    def workspace(self, key: str) -> WorkspaceAccessSnapshot | None:
+        """Concept: the Workspaces, artifacts and actors a public link is checked against.
+        Contract: returns the Workspace with the id, deleted ones included, or None. No lock.
+        """
+
+    # [DRIVEN-PORT]: PublicArtifacts.file(key)
+    def file(self, key: str) -> FileArtifact | None:
+        """Concept: the Workspaces, artifacts and actors a public link is checked against.
+        Contract: returns the file with the id, in any Workspace and status, or None. No lock.
+        """
+
+    # [DRIVEN-PORT]: PublicArtifacts.knowledge(key)
+    def knowledge(self, key: str) -> KnowledgeArtifact | None:
+        """Concept: the Workspaces, artifacts and actors a public link is checked against.
+        Contract: returns the Knowledge entry with the id, in any Workspace and status, or None. No lock.
+        """
+
+    # [DRIVEN-PORT]: PublicArtifacts.caller()
+    def caller(self) -> ArtifactActor:
+        """Concept: the Workspaces, artifacts and actors a public link is checked against.
+        Contract: returns the actor of the request's credential, a person or an agent.
+        """
+
+    # [DRIVEN-PORT]: PublicArtifacts.member(workspace, email)
+    def member(self, workspace: WorkspaceAccessSnapshot, email: str) -> ArtifactActor | None:
+        """Concept: the Workspaces, artifacts and actors a public link is checked against.
+        Contract: returns the person as an actor with their current Workspace role; None for no email or no
+        Workspace role. No lock.
+        """
+
+    # [DRIVEN-PORT]: PublicArtifacts.agent(workspace, agent)
+    def agent(self, workspace: str, agent: str) -> ArtifactActor:
+        """Concept: the Workspaces, artifacts and actors a public link is checked against.
+        Contract: returns the named agent as an actor; an agent that is not a member is still returned,
+        with no owner. No lock.
+        """
 
 
 class PublicLinks(Protocol):
-    def current(self, kind: ArtifactKind, key: str) -> PublicLink | None: ...
-    def by_token(self, token: str) -> PublicLink | None: ...
-    def new(self, located: LocatedArtifact) -> PublicLinkIdentity: ...
-    def lock_retiring(self, link: PublicLink) -> None: ...
-    def retire(self, link: PublicLink, stamp: datetime) -> None: ...
+    # [DRIVEN-PORT]: PublicLinks.current(kind, key)
+    def current(self, kind: ArtifactKind, key: str) -> PublicLink | None:
+        """Concept: the stored public links of artifacts.
+        Contract: returns the newest unrevoked link of the artifact kind and id, in any Workspace, or None.
+        No lock.
+        Not guaranteed: that the link is unexpired or its creator may still share it.
+        """
+
+    # [DRIVEN-PORT]: PublicLinks.by_token(token)
+    def by_token(self, token: str) -> PublicLink | None:
+        """Concept: the stored public links of artifacts.
+        Contract: returns the link with the token, revoked or not, or None. No lock.
+        """
+
+    # [DRIVEN-PORT]: PublicLinks.new(located)
+    def new(self, located: LocatedArtifact) -> PublicLinkIdentity:
+        """Concept: the stored public links of artifacts.
+        Contract: returns a new link identity for the artifact, with a fresh id and an unguessable token.
+        It stores nothing.
+        """
+
+    # [DRIVEN-PORT]: PublicLinks.lock_retiring(link)
+    def lock_retiring(self, link: PublicLink) -> None:
+        """Concept: the stored public links of artifacts.
+        Contract: takes a key-share lock on the link's row until commit; it raises when the row is gone.
+        """
+
+    # [DRIVEN-PORT]: PublicLinks.retire(link, stamp)
+    def retire(self, link: PublicLink, stamp: datetime) -> None:
+        """Concept: the stored public links of artifacts.
+        Contract: stages the link as revoked at the stamp and flushes. The caller owns commit.
+        """
+
+    # [DRIVEN-PORT]: PublicLinks.stage_snapshot(link, snapshot, keys, *, creator, expiry, stamp, approval)
     def stage_snapshot(self, link: PublicLinkIdentity, snapshot: ShareSnapshot, keys: SnapshotKeys, *,
-                       creator: str, expiry: datetime | None, stamp: datetime, approval: str | None) -> PublicLink: ...
-    def flush_approval(self) -> None: ...
-    def refresh(self, link: PublicLink) -> PublicLink: ...
-    def revoke(self, kind: ArtifactKind, keys: Iterable[str], when: datetime) -> None: ...
-    def relocate_files(self, old_keys: Iterable[str], new_key: str) -> None: ...
+                       creator: str, expiry: datetime | None, stamp: datetime, approval: str | None) -> PublicLink:
+        """Concept: the stored public links of artifacts.
+        Contract: stages the link, creating its row or updating it, with the snapshot's title, type, size,
+        entrypoint and storage keys, the creator, expiry and snapshot stamp, and the approval id when one is
+        given; returns the link. The caller owns commit.
+        """
+
+    # [DRIVEN-PORT]: PublicLinks.flush_approval()
+    def flush_approval(self) -> None:
+        """Concept: the stored public links of artifacts.
+        Contract: flushes the staged link inside a savepoint; raises PublicLinkCollision when another link
+        for the same artifact was created first. The caller owns commit.
+        """
+
+    # [DRIVEN-PORT]: PublicLinks.refresh(link)
+    def refresh(self, link: PublicLink) -> PublicLink:
+        """Concept: the stored public links of artifacts.
+        Contract: returns the link as stored now.
+        """
+
+    # [DRIVEN-PORT]: PublicLinks.revoke(kind, keys, when)
+    def revoke(self, kind: ArtifactKind, keys: Iterable[str], when: datetime) -> None:
+        """Concept: the stored public links of artifacts.
+        Contract: stages every unrevoked link of the kind and ids as revoked at the time. The caller owns
+        commit.
+        """
+
+    # [DRIVEN-PORT]: PublicLinks.relocate_files(old_keys, new_key)
+    def relocate_files(self, old_keys: Iterable[str], new_key: str) -> None:
+        """Concept: the stored public links of artifacts.
+        Contract: stages the newest unrevoked link of the old files to point at the new file and revokes
+        the others. The caller owns commit.
+        """
 
 
 class PublicImageCopies(Protocol):
-    def read_image(self, image: FileArtifact) -> bytes | None: ...
+    # [DRIVEN-PORT]: PublicImageCopies.read_image(image)
+    def read_image(self, image: FileArtifact) -> bytes | None:
+        """Concept: the image files a public copy of a Markdown artifact embeds.
+        Contract: returns the image file's bytes; None when it cannot be read.
+        """
 
 
 class PublicCopies(Protocol):
-    def read_artifact(self, located: LocatedArtifact) -> bytes: ...
-    def prepare_images(self) -> PublicImageCopies: ...
-    def read_snapshot(self, key: str) -> bytes | None: ...
-    def write_snapshot(self, link: PublicLinkIdentity, snapshot: ShareSnapshot) -> SnapshotKeys: ...
-    def delete_objects(self, keys: Iterable[str]) -> None: ...
+    # [DRIVEN-PORT]: PublicCopies.read_artifact(located)
+    def read_artifact(self, located: LocatedArtifact) -> bytes:
+        """Concept: the saved copies a public link serves.
+        Contract: returns the artifact's current bytes: a Knowledge entry's body, or the file from file
+        storage. It raises ArtifactUnreadable when they cannot be read.
+        """
+
+    # [DRIVEN-PORT]: PublicCopies.prepare_images()
+    def prepare_images(self) -> PublicImageCopies:
+        """Concept: the saved copies a public link serves.
+        Contract: returns the reader of the images one copy embeds.
+        """
+
+    # [DRIVEN-PORT]: PublicCopies.read_snapshot(key)
+    def read_snapshot(self, key: str) -> bytes | None:
+        """Concept: the saved copies a public link serves.
+        Contract: returns the saved object's bytes; None when it cannot be read, and the failure is logged.
+        """
+
+    # [DRIVEN-PORT]: PublicCopies.write_snapshot(link, snapshot)
+    def write_snapshot(self, link: PublicLinkIdentity, snapshot: ShareSnapshot) -> SnapshotKeys:
+        """Concept: the saved copies a public link serves.
+        Contract: saves the snapshot's content and each embedded image under fresh keys in the link's own
+        folder, and returns the keys. It is outside the unit of work: a rollback does not remove them.
+        """
+
+    # [DRIVEN-PORT]: PublicCopies.delete_objects(keys)
+    def delete_objects(self, keys: Iterable[str]) -> None:
+        """Concept: the saved copies a public link serves.
+        Contract: deletes the saved objects; a failure is logged, not raised.
+        Not guaranteed: that every object is gone.
+        """
 
 
 class PublicShareAddress(Protocol):
-    def url(self, token: str) -> str: ...
-    def render_url(self, token: str, entrypoint: str | None) -> str | None: ...
+    # [DRIVEN-PORT]: PublicShareAddress.url(token)
+    def url(self, token: str) -> str:
+        """Concept: the public addresses of a link.
+        Contract: returns the link's public address, on the share host when one is configured, otherwise
+        under the front end's share path.
+        """
+
+    # [DRIVEN-PORT]: PublicShareAddress.render_url(token, entrypoint)
+    def render_url(self, token: str, entrypoint: str | None) -> str | None:
+        """Concept: the public addresses of a link.
+        Contract: returns the address that renders the shared page; None without a share host or an
+        entrypoint.
+        """
 
 
 class PublicShareArchive(Protocol):
-    def entrypoint(self, data: bytes) -> str | None: ...
-    def asset(self, data: bytes, path: str) -> tuple[bytes, str] | None: ...
+    # [DRIVEN-PORT]: PublicShareArchive.entrypoint(data)
+    def entrypoint(self, data: bytes) -> str | None:
+        """Concept: a web project's bundle.
+        Contract: returns the bundle's entry page path; None for an invalid bundle.
+        """
+
+    # [DRIVEN-PORT]: PublicShareArchive.asset(data, path)
+    def asset(self, data: bytes, path: str) -> tuple[bytes, str] | None:
+        """Concept: a web project's bundle.
+        Contract: returns the file at the path inside the bundle with its guessed media type; None for an
+        invalid bundle or path.
+        """
 
 
 @dataclass(frozen=True)
@@ -256,22 +413,106 @@ class PublicViewer:
 
 
 class PublicSharePort(Protocol):
-    def locate(self, network: str, kind: str, key: str) -> LocatedArtifact: ...
-    def read_public_share(self, located: LocatedArtifact) -> dict: ...
-    def publish_public_share(self, located: LocatedArtifact, expiry: datetime | None) -> dict: ...
-    def revoke_public_share(self, located: LocatedArtifact) -> dict: ...
-    def request_public_share(self, located: LocatedArtifact, request: PublicShareRequest) -> dict: ...
-    def read_token(self, token: str, query: TokenRead) -> dict | PublicBytes | PublicViewer: ...
+    # [DRIVING-PORT]: PublicSharePort.locate(network, kind, key)
+    def locate(self, network: str, kind: str, key: str) -> LocatedArtifact:
+        """Use case: S4.
+        Concept: the artifact a public-link request names.
+        Contract: returns the active artifact of the kind and id in the network's Workspace. It refuses a
+        kind other than file or knowledge (400), and a missing or deleted Workspace or an artifact that is
+        missing, not active or in another Workspace (404). It opens no unit of work. Routers and the
+        Boundary (app/boundary/public_shares.py) call it.
+        """
+
+    # [DRIVING-PORT]: PublicSharePort.read_public_share(located)
+    def read_public_share(self, located: LocatedArtifact) -> dict:
+        """Use case: S4.
+        Concept: an artifact's public link as its reader sees it.
+        Contract: returns the artifact's current link when it is unrevoked, unexpired and its creator may
+        still manage the artifact, otherwise no link, and whether the caller may manage it; the token,
+        address and creator only for a signed-in person who may manage it. It refuses a caller who may not
+        read the artifact (403). It opens no unit of work.
+        """
+
+    # [DRIVING-PORT]: PublicSharePort.publish_public_share(located, expiry)
+    def publish_public_share(self, located: LocatedArtifact, expiry: datetime | None) -> dict:
+        """Use case: S4.
+        Concept: a person creating or renewing an artifact's public link.
+        Contract: in one unit of work, saves a copy of the artifact as it is now and points the link at it:
+        the current usable link keeps its token, an unusable one is revoked and a new link is made. A
+        Markdown copy embeds up to 20 active images of the same Workspace, each at most 10 MiB, that the
+        person may manage. It commits, then deletes the link's previous copies, and returns the link with
+        its token and address. When another link for the artifact was created first, it rolls back, deletes
+        its own copy and returns that link (500 when there is none). It refuses a caller who may not read
+        the artifact, is not a signed-in person or may not manage it (403); an expiry not in the future, a
+        live preview or an invalid web project bundle (400); and an unreadable artifact (404). Any error
+        rolls back.
+        Not guaranteed: that the previous copies are deleted.
+        """
+
+    # [DRIVING-PORT]: PublicSharePort.revoke_public_share(located)
+    def revoke_public_share(self, located: LocatedArtifact) -> dict:
+        """Use case: S4.
+        Concept: a person ending an artifact's public link.
+        Contract: in one unit of work, revokes every unrevoked link of the artifact and commits; returns no
+        link. It refuses a caller who may not read the artifact, is not a signed-in person or may not
+        manage it (403). Any error rolls back.
+        Not guaranteed: deletion of the saved copies.
+        """
+
+    # [DRIVING-PORT]: PublicSharePort.request_public_share(located, request)
+    def request_public_share(self, located: LocatedArtifact, request: PublicShareRequest) -> dict:
+        """Use case: S4.
+        Concept: an agent asking a person to approve a public link.
+        Contract: in one unit of work, returns the pending request for the artifact in the room, or files a
+        new one: the Approval request with the artifact's digest and expiry, its approval card in the room,
+        and a high-priority notification to the requester and the agent's owner. It commits; the request
+        and its card commit before the notifications when the card is staged. It returns the request's
+        receipt. It refuses a caller who may not read the artifact (403), a missing or deleted room (404),
+        a request with no agent (400) and an expiry not in the future (400). Any error rolls back.
+        Not guaranteed: one commit for the whole request.
+        """
+
+    # [DRIVING-PORT]: PublicSharePort.read_token(token, query)
+    def read_token(self, token: str, query: TokenRead) -> dict | PublicBytes | PublicViewer:
+        """Use case: S4.
+        Concept: anyone opening a public link, without signing in.
+        Contract: for an unrevoked, unexpired link whose artifact is still active in a Workspace that is
+        not deleted and whose creator may still manage it, returns what the query asks for: the link's
+        metadata and addresses, an embedded image by index, the viewer with its text content for Markdown,
+        sheet and text copies, an inline image, video, audio or PDF, a web project's file or an HTML page's
+        index.html, or the copy itself. It refuses any other link (404) and a copy that cannot be read
+        (404). It opens no unit of work.
+        """
 
 
 class PublicLinkStaging(Protocol):
-    def stage_revocation(self, kind: ArtifactKind, ids: Iterable[str]) -> None: ...
-    def stage_file_relocation(self, old_ids: Iterable[str], new_id: str) -> None: ...
+    # [DRIVING-PORT]: PublicLinkStaging.stage_revocation(kind, ids)
+    def stage_revocation(self, kind: ArtifactKind, ids: Iterable[str]) -> None:
+        """Use case: S4.
+        Concept: public links staged in the caller's transaction when their artifacts go away.
+        Contract: stages every unrevoked link of the kind and ids as revoked now. The caller owns commit.
+        Infrastructure (app/infrastructure/postgres/file_bridges.py) and Business Logic (knowledge writes)
+        call it.
+        """
+
+    # [DRIVING-PORT]: PublicLinkStaging.stage_file_relocation(old_ids, new_id)
+    def stage_file_relocation(self, old_ids: Iterable[str], new_id: str) -> None:
+        """Use case: S4.
+        Concept: public links staged in the caller's transaction when their files are replaced.
+        Contract: stages the newest unrevoked link of the old files to point at the new file and revokes
+        the others. The caller owns commit. Infrastructure (app/infrastructure/postgres/file_bridges.py)
+        calls it.
+        """
 
 
 class PublicShareDecisionStaging(Protocol):
     def stage_public_share_decision(self, workspace: WorkspaceAccessSnapshot, request: PublicArtifactApproval,
-                                    actor: DecisionActor) -> None: ...
+                                    actor: DecisionActor) -> None:
+        """Stages a person's decision on an agent's public-link request in the caller's transaction:
+        an approved request publishes the link with the approval's id, and the decision is posted to the
+        request's room. Only the startup wiring of Approvals' decision staging (app/read_composition.py)
+        calls it.
+        """
 
 
 class StagePublicLinks:

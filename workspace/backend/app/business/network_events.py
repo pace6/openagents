@@ -88,23 +88,60 @@ class CommandSessionRevoked(Exception):
 
 
 class NetworkEvents(Protocol):
-    def page(self, query: Poll) -> NetworkEventPage: ...
+    # [DRIVEN-PORT]: NetworkEvents.page(query)
+    def page(self, query: Poll) -> NetworkEventPage:
+        """Concept: the events exchanged over the agent network.
+        Contract: returns events the caller may read, filtered by the requested scope, event kind or kind
+        prefix, and text. Events follow the requested (time, id) order and can be paged using before or
+        after cursors. A page can contain both commands and other events. No lock.
+        Not guaranteed: that a reader is told of a new event; a reader pages for it.
+        """
 
-    def append(self, event: NetworkEvent, *, room_activity: str | None = None) -> NetworkEvent: ...
+    # [DRIVEN-PORT]: NetworkEvents.append(event, *, room_activity)
+    def append(self, event: NetworkEvent, *, room_activity: str | None = None) -> NetworkEvent:
+        """Concept: the events exchanged over the agent network.
+        Contract: stages and flushes an accepted open-ended event with its kind, sender, destination,
+        visibility, payload and metadata, stamped with the later of its own time and the current time, and
+        returns it. When the operation names a room whose activity the event represents, it stages that
+        room's activity time in the same unit of work.
+        """
 
 
 class Presence(Protocol):
-    def append(self, event: PersonPresence) -> PersonPresence: ...
+    # [DRIVEN-PORT]: Presence.append(event)
+    def append(self, event: PersonPresence) -> PersonPresence:
+        """Concept: a browser connection joining, reporting presence or leaving.
+        Contract: stages and flushes the presence event with its sender, destination, payload, visibility
+        and metadata, in the unit of work. It returns the saved event with its id and time for the presence
+        poll.
+        Not guaranteed: a browser reporting when it leaves, or a live subscriber receiving the event.
+        """
 
 
 class AgentCommands(Protocol):
-    def append(self, command: AgentCommand) -> AgentCommand: ...
+    # [DRIVEN-PORT]: AgentCommands.append(command)
+    def append(self, command: AgentCommand) -> AgentCommand:
+        """Concept: a command a runtime reads from the network.
+        Contract: stages and flushes the addressed command in the caller's unit of work, marks a write, and
+        returns the saved command with its id and time. A committed command can be read through
+        `NetworkEvents.page`.
+        Not guaranteed: that the agent reads the command.
+        """
 
 
 class StopHistory(Protocol):
-    def latest_human_post_at(self, room: str) -> int | None: ...
+    # [DRIVEN-PORT]: StopHistory.latest_human_post_at(room)
+    def latest_human_post_at(self, room: str) -> int | None:
+        """Concept: human posts and commands used to determine whether agent work in a room was stopped.
+        Contract: returns the time of the room's most recent human post, or None if there is none.
+        """
 
-    def commands_after(self, timestamp: int, limit: int) -> list[dict | None]: ...
+    # [DRIVEN-PORT]: StopHistory.commands_after(timestamp, limit)
+    def commands_after(self, timestamp: int, limit: int) -> list[dict | None]:
+        """Concept: human posts and commands used to determine whether agent work in a room was stopped.
+        Contract: returns Workspace command payloads strictly newer than the given time, newest first, up
+        to the requested limit.
+        """
 
 
 def agent_work_stopped(history: StopHistory, room: str) -> bool:
@@ -124,19 +161,62 @@ def agent_work_stopped(history: StopHistory, room: str) -> bool:
 
 
 class WorkspaceEventPort(Protocol):
-    def poll_network_events(self, query: Poll) -> NetworkEventPage: ...
+    # [DRIVING-PORT]: WorkspaceEventPort.poll_network_events(query)
+    def poll_network_events(self, query: Poll) -> NetworkEventPage:
+        """Use case: W8.
+        Concept: the commands addressed to an agent and the other Workspace events it may see.
+        Contract: in one unit of work, returns the page of events that match the query, with `has_more` and
+        the ids of its oldest and newest returned items. It refuses a room hidden from the caller
+        (RoomHidden).
+        """
 
-    def submit_agent_command(self, command: AgentCommand) -> AgentCommand: ...
+    # [DRIVING-PORT]: WorkspaceEventPort.submit_agent_command(command)
+    def submit_agent_command(self, command: AgentCommand) -> AgentCommand:
+        """Use case: W11.
+        Concept: an open-ended command a participant sends to an agent.
+        Contract: in one unit of work, saves the command and commits; returns the saved command with its id
+        and time. A command whose metadata marks a revoked session rolls back and raises
+        CommandSessionRevoked.
+        Not guaranteed: that the agent reads the command.
+        """
 
-    def record_network_event(self, actor: str, envelope: OpaqueEventEnvelope) -> NetworkEvent: ...
+    # [DRIVING-PORT]: WorkspaceEventPort.record_network_event(actor, envelope)
+    def record_network_event(self, actor: str, envelope: OpaqueEventEnvelope) -> NetworkEvent:
+        """Use case: W10.
+        Concept: an open-ended event a service records in the Workspace.
+        Contract: in one unit of work, saves the event under the actor, with its room's activity time when
+        it is a message event in a room, and commits; returns the saved event. It refuses a posted message
+        (MessagePostingRequired), which must use the posting operations, and rolls back with
+        CommandSessionRevoked when the metadata marks a revoked session.
+        """
 
-    def record_person_presence(self, presence: PersonPresence) -> PersonPresence: ...
+    # [DRIVING-PORT]: WorkspaceEventPort.record_person_presence(presence)
+    def record_person_presence(self, presence: PersonPresence) -> PersonPresence:
+        """Use case: W9.
+        Concept: a browser connection that joined, is still present or left.
+        Contract: in one unit of work, saves the presence event and commits; returns the saved event. It
+        rolls back with CommandSessionRevoked when the metadata marks a revoked session.
+        """
 
 
 class RoomAgentWorkPort(Protocol):
-    def stop_agent_work(self, command: AgentCommand) -> AgentCommand: ...
+    # [DRIVING-PORT]: RoomAgentWorkPort.stop_agent_work(command)
+    def stop_agent_work(self, command: AgentCommand) -> AgentCommand:
+        """Use case: R5.
+        Concept: a person stopping work by an agent in a room or across the Workspace.
+        Contract: in one unit of work, saves the stop command and commits; returns the saved command. A
+        command whose metadata marks a revoked session rolls back and raises CommandSessionRevoked.
+        Not guaranteed: that the agent reads the command.
+        """
 
-    def is_room_stopped(self, room: str) -> bool: ...
+    # [DRIVING-PORT]: RoomAgentWorkPort.is_room_stopped(room)
+    def is_room_stopped(self, room: str) -> bool:
+        """Use case: R5.
+        Concept: whether agent work in a room was stopped.
+        Contract: answers whether a stop command for the room, or for the whole Workspace, was sent after
+        the room's most recent human post, among the newest fifty commands since then. It answers no when
+        the lookup fails, which is logged. It opens no unit of work.
+        """
 
 
 def _commit_command(work: UnitOfWork, commands: AgentCommands, command: AgentCommand) -> AgentCommand:

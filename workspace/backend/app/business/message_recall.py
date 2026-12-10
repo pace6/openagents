@@ -22,11 +22,28 @@ class Recalled:
 
 
 class RecallFacts(Protocol):
-    def work_started(self, message_id: str) -> bool: ...
+    # [DRIVEN-PORT]: RecallFacts.work_started(message_id)
+    def work_started(self, message_id: str) -> bool:
+        """Concept: whether a message has started agent work.
+        Contract: reports an approval the message triggered or an agent reply to it, in the Workspace. No
+        lock.
+        Not guaranteed: that agent work cannot start after the read.
+        """
 
 
 class MessageRecallPort(Protocol):
-    def recall_message(self, viewer: Principal, message_id: str) -> Recalled: ...
+    # [DRIVING-PORT]: MessageRecallPort.recall_message(viewer, message_id)
+    def recall_message(self, viewer: Principal, message_id: str) -> Recalled:
+        """Use case: R3.
+        Concept: a person's own message, withdrawn.
+        Contract: in one unit of work, locks the message, empties its content and attachments, marks it
+        recalled, redacts the excerpts of the replies that cite it, appends a recall notice to the history
+        and commits; the notice is published after the commit. A message already recalled returns with
+        nothing changed. It refuses a viewer who is not the signed-in sender (403), a room the viewer may
+        not see (403), and a message that is not plain chat, is assigned to an agent, has an approval, or
+        has already started agent work (409).
+        Not guaranteed: the publication after the commit.
+        """
 
 
 class MessageRecall:

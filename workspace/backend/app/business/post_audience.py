@@ -108,43 +108,105 @@ class IssueRoom:
 
 
 class PostAudienceFacts(Protocol):
+    # [DRIVEN-PORT]: PostAudienceFacts.person_keys()
     def person_keys(self) -> Mapping[str, str]:
-        """What a person can be @-named by (email local part, display-name slug, first name) → email."""
+        """Concept: the people, rooms and notices a post's audience is worked out from.
+        Contract: returns what a person can be @-named by (email local part, display-name slug, first name),
+        each with its email. It reads in the operation's unit of work and takes no lock.
+        """
 
-    def agent_names(self) -> frozenset[str]: ...
+    # [DRIVEN-PORT]: PostAudienceFacts.agent_names()
+    def agent_names(self) -> frozenset[str]:
+        """Concept: the people, rooms and notices a post's audience is worked out from.
+        Contract: returns the names of the Workspace's agents, removed ones included. No lock.
+        """
 
-    def display_name(self, email: str) -> str | None: ...
+    # [DRIVEN-PORT]: PostAudienceFacts.display_name(email)
+    def display_name(self, email: str) -> str | None:
+        """Concept: the people, rooms and notices a post's audience is worked out from.
+        Contract: returns a person's display name, or None. No lock.
+        """
 
-    def member(self, email: str) -> Principal | None: ...
+    # [DRIVEN-PORT]: PostAudienceFacts.member(email)
+    def member(self, email: str) -> Principal | None:
+        """Concept: the people, rooms and notices a post's audience is worked out from.
+        Contract: returns the person's principal with their current Workspace role, or None for a person
+        without a Workspace role. No lock.
+        Not guaranteed: whether that person can read a particular room.
+        """
 
-    def joined_people(self, room: str) -> tuple[str, ...]: ...
+    # [DRIVEN-PORT]: PostAudienceFacts.joined_people(room)
+    def joined_people(self, room: str) -> tuple[str, ...]:
+        """Concept: the people, rooms and notices a post's audience is worked out from.
+        Contract: returns the email addresses of the named room's person members. No lock.
+        """
 
+    # [DRIVEN-PORT]: PostAudienceFacts.unread_dm(recipient, sender)
     def unread_dm(self, recipient: str, sender: str) -> UnreadDm | None:
-        """The latest unread, active "dm" notice from this sender address to the recipient."""
+        """Concept: the people, rooms and notices a post's audience is worked out from.
+        Contract: returns the latest unread, active "dm" notice from this sender address to the recipient,
+        or None. No lock.
+        """
 
+    # [DRIVEN-PORT]: PostAudienceFacts.persisted_post(message_id)
     def persisted_post(self, message_id: str) -> Message | None:
-        """The saved message, locked until commit so a second delivery of it waits."""
+        """Concept: the people, rooms and notices a post's audience is worked out from.
+        Contract: returns the saved message, locked until commit so a second delivery of it waits; None
+        when it is not saved.
+        """
 
+    # [DRIVEN-PORT]: PostAudienceFacts.issue_room(room)
     def issue_room(self, room: str) -> IssueRoom | None:
-        """The room, unless deleted, with the issues it works on."""
+        """Concept: the people, rooms and notices a post's audience is worked out from.
+        Contract: returns the room, unless deleted, with the issues it works on; None otherwise. No lock.
+        """
 
+    # [DRIVEN-PORT]: PostAudienceFacts.workspace_ref()
     def workspace_ref(self) -> str:
-        """The workspace's slug, or its id when it has none: the first part of an issue link."""
+        """Concept: the people, rooms and notices a post's audience is worked out from.
+        Contract: returns the workspace's slug, or its id when it has none: the first part of an issue
+        link.
+        """
 
-    def completion_sent(self, ref: str, requester: str) -> bool: ...
+    # [DRIVEN-PORT]: PostAudienceFacts.completion_sent(ref, requester)
+    def completion_sent(self, ref: str, requester: str) -> bool:
+        """Concept: the people, rooms and notices a post's audience is worked out from.
+        Contract: reports whether a completion notice with that reference already went to the requester.
+        No lock.
+        """
 
 
 class DmNotices(Protocol):
-    def refresh_dm(self, refresh: DmRefresh, when: datetime) -> None: ...
+    # [DRIVEN-PORT]: DmNotices.refresh_dm(refresh, when)
+    def refresh_dm(self, refresh: DmRefresh, when: datetime) -> None:
+        """Concept: a person's unread DM notice.
+        Contract: replaces the loaded notice's text, title, time and room with the newer message's and
+        flushes it in the unit of work.
+        """
 
 
 class RoomPushDelivery(Protocol):
+    # [DRIVEN-PORT]: RoomPushDelivery.push(workspace, push)
     def push(self, workspace: str, push: RoomPush) -> None:
-        """Send to the recipients' devices, after their own device preferences."""
+        """Concept: a push to the devices of a room post's recipients.
+        Contract: sends to the recipients' devices, after their own device preferences. A failed send is
+        logged and not raised.
+        Not guaranteed: that a device receives it.
+        """
 
 
 class PostAudiencePort(Protocol):
-    def tell(self, message: Message, *, person_notices: bool = True) -> None: ...
+    # [DRIVING-PORT]: PostAudiencePort.tell(message, *, person_notices)
+    def tell(self, message: Message, *, person_notices: bool = True) -> None:
+        """Use case: R3.
+        Concept: telling the people a posted message concerns.
+        Contract: in one unit of work, works out the message's audience, stages a notice for each person it
+        concerns, or refreshes their unread DM notice, and commits; a room push to the recipients' devices
+        follows the commit. The audience decision takes `person_notices`. It runs as the
+        effect of a committed post: message adapters, routing choice delivery and link previews also call
+        it.
+        Not guaranteed: that a person is notified or a device receives the push.
+        """
 
 
 # ---------------------------------------------------------------------------

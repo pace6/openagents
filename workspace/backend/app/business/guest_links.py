@@ -95,8 +95,15 @@ class GuestLinkDescriptionFacts:
 
 
 class GuestLinkDetails(Protocol):
+    # [DRIVEN-PORT]: GuestLinkDetails.describe_facts(link, guest)
     def describe_facts(self, link: GuestLink, guest: Guest | None) -> GuestLinkDescriptionFacts:
-        """Read presentation facts from the live link, its room and Workspace."""
+        """Concept: the shared room's presentation, roster, guest-owned agents and pinned artifact.
+        Contract: reads presentation facts from the live link, its room and Workspace: the room's title,
+        the Workspace's name and whether it is a share Workspace, the owner's name, the expiry, whether
+        guest agents are allowed, the room's agents, the agents the guest owns and the pinned artifact. No
+        lock.
+        Not guaranteed: that the room or its artifact stays live.
+        """
 
 
 @dataclass(frozen=True)
@@ -195,24 +202,45 @@ class SavedGuestLink:
 
 
 class GuestLinkSettingsStore(Protocol):
+    # [DRIVEN-PORT]: GuestLinkSettingsStore.owned(workspace, link)
     def owned(self, workspace: str, link: str) -> LinkInvitationFacts:
-        """Read the Workspace's unrevoked link or report that it was not found."""
+        """Concept: settings and invitations on a Workspace's guest link.
+        Contract: reads the Workspace's unrevoked link, with its token, owner name, access and invitees, or
+        reports that it was not found (LinkError 404).
+        """
 
+    # [DRIVEN-PORT]: GuestLinkSettingsStore.save(link, field, value)
     def save(
         self, link: str, field: str, value: datetime | bool | str | list[str] | None,
     ) -> Callable[[], SavedGuestLink]:
-        """Stage one change and give the caller a read of the same row for after commit."""
+        """Concept: settings and invitations on a Workspace's guest link.
+        Contract: stages one change on the link and gives the caller a read of the same row for after
+        commit.
+        Not guaranteed: that the staged change commits.
+        """
 
+    # [DRIVEN-PORT]: GuestLinkSettingsStore.invite_title(workspace, link)
     def invite_title(self, workspace: str, link: str) -> str:
-        """Read the room title after the invitations have been saved."""
+        """Concept: settings and invitations on a Workspace's guest link.
+        Contract: reads the shared room's title after the invitations have been saved, for the mail, or a
+        default title when the room is not found.
+        """
 
+    # [DRIVEN-PORT]: GuestLinkSettingsStore.revoke_invited_guest(link, email)
     def revoke_invited_guest(self, link: str, email: str) -> None:
-        """Stage revocation of the link's unrevoked guests with this email."""
+        """Concept: settings and invitations on a Workspace's guest link.
+        Contract: stages revocation of the link's unrevoked guests with this email.
+        Not guaranteed: that the staged change commits.
+        """
 
 
 class GuestInviteMail(Protocol):
+    # [DRIVEN-PORT]: GuestInviteMail.send(token, title, inviter, emails)
     def send(self, token: str, title: str, inviter: str, emails: list[str]) -> None:
-        """Send each new invitation independently and log recipient failures."""
+        """Concept: email to newly invited guests.
+        Contract: sends each new invitation for the saved link independently and logs recipient failures.
+        Not guaranteed: that the invitation email arrives.
+        """
 
 
 class GuestLinkSettings:

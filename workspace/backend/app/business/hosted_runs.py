@@ -108,54 +108,90 @@ RunOutcome = Completed | Failed | Cancelled | NotPollable
 
 
 class HostedConfigs(Protocol):
+    # [DRIVEN-PORT]: HostedConfigs.active(agent_names)
     def active(self, agent_names: Iterable[str]) -> dict[str, HostedConfig]:
-        """The active hosted configurations among these agents, in the bound Workspace."""
-        ...
+        """Concept: a hosted agent's runtime configuration.
+        Contract: returns the active hosted configurations among these agents, in the bound Workspace, each
+        with its provider and model, by agent name.
+        Not guaranteed: that a configuration stays active after the read.
+        """
 
 
 class HostedRunners(Protocol):
+    # [DRIVEN-PORT]: HostedRunners.run(config, item, on_started, on_finished)
     async def run(self, config: HostedConfig, item: HostedItem,
                   on_started: Callable[[str], Awaitable[None]], on_finished: Callable[[], None]) -> RunOutcome:
-        """Run the provider the config names and post its answer through the hosted reply path.
-
-        Calls `on_started` with the run id when the far side takes the run, and `on_finished`
-        when the run ends, before the answer is posted.
+        """Concept: a run of a hosted agent.
+        Contract: runs the provider the config names and posts its answer through the hosted reply path.
+        It calls `on_started` with the run id when the far side takes the run, and `on_finished` when the
+        run ends, before the answer is posted. It returns completed (an answer posted, or nothing to post),
+        failed (with its text, marked when the far side worded it for the room) or cancelled; it does not
+        raise for a failed run.
+        Not guaranteed: that the far side keeps a run it took; that a bot woken by a wake answers.
         """
-        ...
 
+    # [DRIVEN-PORT]: HostedRunners.poll(config, record)
     async def poll(self, config: HostedConfig, record: RunRecord) -> RunOutcome:
-        """Follow a picked-up run to its end and post its answer or the interrupted line."""
-        ...
+        """Concept: a run of a hosted agent.
+        Contract: follows a picked-up run to its end and posts its answer or the interrupted line. It
+        returns completed, or not pollable for a provider whose runs are not recorded.
+        Not guaranteed: that the far side kept the run.
+        """
 
 
 class HostedPresence(Protocol):
+    # [DRIVEN-PORT]: HostedPresence.mark(agent, room, busy)
     def mark(self, agent: str, room: str, busy: bool) -> None:
-        """The room in or out of the agent's busy rooms, in its own unit of work; never raises."""
-        ...
+        """Concept: a hosted agent working in a room.
+        Contract: puts the room in or out of the agent's busy rooms, under the agent's row lock and in its
+        own unit of work: a busy room moves to the end of the busy rooms (at most 50), an idle one is
+        dropped, and the agent is working while any room is busy, otherwise idle. It never raises.
+        Not guaranteed: that the presence is saved or seen by a subscriber.
+        """
 
+    # [DRIVEN-PORT]: HostedPresence.clear()
     def clear(self) -> None:
-        """Every hosted agent idle with no busy room, in every Workspace."""
-        ...
+        """Concept: a hosted agent working in a room.
+        Contract: sets every hosted agent idle with no busy room, in every Workspace, in its own unit of
+        work. A failure is logged, not raised.
+        """
 
 
 class RunRecords(Protocol):
+    # [DRIVEN-PORT]: RunRecords.started(record)
     async def started(self, record: RunRecord) -> None:
-        """Record the run and keep it fresh while its holder runs it, until `finished`."""
-        ...
+        """Concept: a run the far side took, kept so another server can pick it up.
+        Contract: records the run (trigger, run id, agent, depth) with this process as its holder, in its
+        own unit of work, and keeps it fresh while its holder runs it, until `finished`. A failure to
+        record is logged, not raised.
+        Not guaranteed: two agents running on one trigger share one record.
+        """
 
+    # [DRIVEN-PORT]: RunRecords.finished(record)
     def finished(self, record: RunRecord) -> None:
-        """Remove the run's record, whoever holds it."""
-        ...
+        """Concept: a run the far side took, kept so another server can pick it up.
+        Contract: removes the run's record, whoever holds it, in its own unit of work, and stops keeping it
+        fresh. A failure is not raised.
+        """
 
+    # [DRIVEN-PORT]: RunRecords.claim_stale(limit)
     def claim_stale(self, limit: int) -> list[RunRecord]:
-        """Take stale records, oldest first, skipping those another worker holds."""
-        ...
+        """Concept: a run the far side took, kept so another server can pick it up.
+        Contract: takes stale records, oldest first and at most `limit`, skipping those another worker
+        holds, and makes this process their holder, in its own unit of work. It returns none when the
+        claim fails.
+        Not guaranteed: that a stopped holder's record is claimed by exactly the next pass.
+        """
 
 
 class HostedErrors(Protocol):
+    # [DRIVEN-PORT]: HostedErrors.post(item, agent, text)
     async def post(self, item: HostedItem, agent: str, text: str) -> None:
-        """Post an error line where the item was, in its own unit of work; a failure is logged only."""
-        ...
+        """Concept: an error line where the item was.
+        Contract: posts an error line as the agent where the item was, in its own unit of work; a failure
+        is logged only.
+        Not guaranteed: that the post is accepted.
+        """
 
 
 def coordinated_handoff(handoff, limits: HostedLimits) -> bool:

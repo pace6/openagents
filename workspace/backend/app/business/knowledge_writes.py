@@ -95,35 +95,124 @@ class HeldEntry(Protocol):
     @property
     def workspace_id(self) -> str: ...
 
-    def read(self) -> Entry: ...
-    def stage(self, change: EntryPatch) -> None: ...
+    # [DRIVEN-PORT]: HeldEntry.read()
+    def read(self) -> Entry:
+        """Concept: an entry row loaded for a write.
+        Contract: reads the loaded row as it is now, staged changes included.
+        """
+
+    # [DRIVEN-PORT]: HeldEntry.stage(change)
+    def stage(self, change: EntryPatch) -> None:
+        """Concept: an entry row loaded for a write.
+        Contract: stages the fields the change sets on the loaded row, in the caller's session; a field
+        left unset is kept.
+        """
 
 
 class FolderBranch(Protocol):
     @property
     def paths(self) -> Iterable[str]: ...
 
-    def remove(self) -> None: ...
+    # [DRIVEN-PORT]: FolderBranch.remove()
+    def remove(self) -> None:
+        """Concept: a folder path and its descendants in the Workspace.
+        Contract: stages removal of the branch's folder rows, in the caller's session.
+        Not guaranteed: permission to move an entry in the branch.
+        """
 
 
 class KnowledgeFolders(Protocol):
-    def exists(self, path: str) -> bool: ...
-    def paths(self) -> Iterable[str]: ...
-    def lock_workspace(self) -> None: ...
-    def add(self, path: str) -> None: ...
-    def branch(self, path: str) -> FolderBranch: ...
+    # [DRIVEN-PORT]: KnowledgeFolders.exists(path)
+    def exists(self, path: str) -> bool:
+        """Concept: Workspace folder paths.
+        Contract: checks whether the Workspace has a folder at the exact path.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeFolders.paths()
+    def paths(self) -> Iterable[str]:
+        """Concept: Workspace folder paths.
+        Contract: supplies the Workspace's folder paths, in no set order.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeFolders.lock_workspace()
+    def lock_workspace(self) -> None:
+        """Concept: Workspace folder paths.
+        Contract: locks the Workspace row at the caller's request, until its transaction ends.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeFolders.add(path)
+    def add(self, path: str) -> None:
+        """Concept: Workspace folder paths.
+        Contract: stages a folder at the path, in the caller's session.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeFolders.branch(path)
+    def branch(self, path: str) -> FolderBranch:
+        """Concept: Workspace folder paths.
+        Contract: selects the path and its descendants in the Workspace, for the caller to read or remove.
+        """
 
 
 class KnowledgeEntryWrites(Protocol):
-    def active(self, entry_id: str) -> HeldEntry | None: ...
-    def local(self, entry_id: str) -> HeldEntry | None: ...
-    def named(self, key: str) -> HeldEntry | None: ...
-    def slug_taken(self, slug: str, exclude_id: str | None) -> bool: ...
-    def add(self, draft: NewEntry) -> HeldEntry: ...
-    def flush(self) -> None: ...
-    def write_body(self, entry_id: str, content: str) -> None: ...
-    def in_folder(self, path: str) -> Iterable[HeldEntry]: ...
-    def live_in_folder(self, path: str) -> int: ...
+    # [DRIVEN-PORT]: KnowledgeEntryWrites.active(entry_id)
+    def active(self, entry_id: str) -> HeldEntry | None:
+        """Concept: entry rows and Markdown.
+        Contract: looks up an active entry by its global id, in any Workspace, and holds its row; None when
+        there is none.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeEntryWrites.local(entry_id)
+    def local(self, entry_id: str) -> HeldEntry | None:
+        """Concept: entry rows and Markdown.
+        Contract: looks up an entry by id within the Workspace, in any status, and holds its row; None when
+        there is none.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeEntryWrites.named(key)
+    def named(self, key: str) -> HeldEntry | None:
+        """Concept: entry rows and Markdown.
+        Contract: looks up an active entry of the Workspace by id or slug and holds its row; None when
+        there is none.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeEntryWrites.slug_taken(slug, exclude_id)
+    def slug_taken(self, slug: str, exclude_id: str | None) -> bool:
+        """Concept: entry rows and Markdown.
+        Contract: answers whether an entry of the Workspace has the slug, trashed entries included, leaving
+        out the entry under edit.
+        Not guaranteed: a free slug staying free before insertion.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeEntryWrites.add(draft)
+    def add(self, draft: NewEntry) -> HeldEntry:
+        """Concept: entry rows and Markdown.
+        Contract: stages a new entry row in the Workspace, in the caller's session, and holds it.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeEntryWrites.flush()
+    def flush(self) -> None:
+        """Concept: entry rows and Markdown.
+        Contract: flushes the staged writes without committing.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeEntryWrites.write_body(entry_id, content)
+    def write_body(self, entry_id: str, content: str) -> None:
+        """Concept: entry rows and Markdown.
+        Contract: stages the entry's Markdown: it inserts the body or replaces it, and clears the legacy
+        missing-file marker on replacement.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeEntryWrites.in_folder(path)
+    def in_folder(self, path: str) -> Iterable[HeldEntry]:
+        """Concept: entry rows and Markdown.
+        Contract: returns the Workspace's entries at the path or under it, in any status, each held.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeEntryWrites.live_in_folder(path)
+    def live_in_folder(self, path: str) -> int:
+        """Concept: entry rows and Markdown.
+        Contract: counts the Workspace's active entries at the path or under it; trash is excluded.
+        """
 
 
 @dataclass(frozen=True)
@@ -133,19 +222,78 @@ class EntryRecordTarget:
 
 
 class KnowledgeWriteAccess(Protocol):
-    def point(self, reader: Principal, entry: Entry) -> ReadRight: ...
-    def act(self, reader: Principal, entry: Entry) -> ReadRight: ...
-    def manageable(self, reader: Principal, entry: Entry) -> bool: ...
-    def metadata(self, reader: Principal, entry: Entry) -> EntryMetadata: ...
-    def agent_grants(self, agent: str) -> AgentActGrants: ...
-    def folder_member(self, credentials: WorkspaceCredentials) -> bool: ...
-    def folder_actor(self, credentials: WorkspaceCredentials, agent_name: str | None) -> Principal: ...
-    def owner_role(self, email: str | None) -> str | None: ...
-    def recording_target(self, credentials: WorkspaceCredentials | None) -> EntryRecordTarget | None: ...
+    # [DRIVEN-PORT]: KnowledgeWriteAccess.point(reader, entry)
+    def point(self, reader: Principal, entry: Entry) -> ReadRight:
+        """Concept: point, act, management, membership and event credential facts.
+        Contract: supplies the point read right on the entry: denial, access or owner-inherited access.
+        Not guaranteed: a right that stays current across requests.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeWriteAccess.act(reader, entry)
+    def act(self, reader: Principal, entry: Entry) -> ReadRight:
+        """Concept: point, act, management, membership and event credential facts.
+        Contract: supplies the act right on the entry: denial, access or owner-inherited access.
+        Not guaranteed: a right that stays current across requests.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeWriteAccess.manageable(reader, entry)
+    def manageable(self, reader: Principal, entry: Entry) -> bool:
+        """Concept: point, act, management, membership and event credential facts.
+        Contract: supplies the visibility management fact: whether the reader may change who sees the
+        entry.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeWriteAccess.metadata(reader, entry)
+    def metadata(self, reader: Principal, entry: Entry) -> EntryMetadata:
+        """Concept: point, act, management, membership and event credential facts.
+        Contract: supplies the entry's owner, visibility and management fields for the reader.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeWriteAccess.agent_grants(agent)
+    def agent_grants(self, agent: str) -> AgentActGrants:
+        """Concept: point, act, management, membership and event credential facts.
+        Contract: supplies the agent's act grants: who may use the agent.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeWriteAccess.folder_member(credentials)
+    def folder_member(self, credentials: WorkspaceCredentials) -> bool:
+        """Concept: point, act, management, membership and event credential facts.
+        Contract: answers the membership gate of a REST folder write: whether the request's credentials
+        hold the member role or more in the request's Workspace.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeWriteAccess.folder_actor(credentials, agent_name)
+    def folder_actor(self, credentials: WorkspaceCredentials, agent_name: str | None) -> Principal:
+        """Concept: point, act, management, membership and event credential facts.
+        Contract: resolves the folder actor from the request's credentials and the named agent, after the
+        membership gate.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeWriteAccess.owner_role(email)
+    def owner_role(self, email: str | None) -> str | None:
+        """Concept: point, act, management, membership and event credential facts.
+        Contract: reads the owner's role in the Workspace, for a bot that needs to make a folder; None for
+        no email or no role.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeWriteAccess.recording_target(credentials)
+    def recording_target(self, credentials: WorkspaceCredentials | None) -> EntryRecordTarget | None:
+        """Concept: point, act, management, membership and event credential facts.
+        Contract: reads the event-credential fact after the state commit: the Workspace to record in and
+        whether its event credential is allowed. A REST write uses the request's Workspace credential
+        without the bearer; a bot write reads its current Workspace and shared credential at that point,
+        and returns None when that Workspace is missing.
+        """
 
 
 class KnowledgeChangeRecorder(Protocol):
-    def record(self, workspace_id: str, change: EntryChange) -> None: ...
+    # [DRIVEN-PORT]: KnowledgeChangeRecorder.record(workspace_id, change)
+    def record(self, workspace_id: str, change: EntryChange) -> None:
+        """Concept: committed entry or folder changes.
+        Contract: calls EntryChangeRecording on the same session to stage and commit the event. The error
+        propagates when this recording fails.
+        Not guaranteed: delivery to a live subscriber.
+        """
 
 
 @dataclass(frozen=True)
@@ -161,25 +309,133 @@ class BotEntryChanged:
 
 
 class KnowledgeWritePort(Protocol):
-    def locate_active(self, key: str) -> HeldEntry | None: ...
-    def locate_local(self, key: str) -> HeldEntry | None: ...
+    # [DRIVING-PORT]: KnowledgeWritePort.locate_active(key)
+    def locate_active(self, key: str) -> HeldEntry | None:
+        """Use case: K1.
+        Concept: a Knowledge entry located for a write.
+        Contract: returns the active entry with the global id, in any Workspace, held for the write, or
+        None. REST update and delete locate it before resolving the Workspace.
+        """
+
+    # [DRIVING-PORT]: KnowledgeWritePort.locate_local(key)
+    def locate_local(self, key: str) -> HeldEntry | None:
+        """Use case: K1.
+        Concept: a Knowledge entry located for a write.
+        Contract: returns the entry with the id within the authorised Workspace, in any status, held for
+        the write, or None. REST restore uses it.
+        """
+
+    # [DRIVING-PORT]: KnowledgeWritePort.create_entry(workspace_id, viewer, credentials, draft, source)
     def create_entry(self, workspace_id: str, viewer: Principal, credentials: WorkspaceCredentials,
-                     draft: EntryCreation, source: str) -> EntryView: ...
+                     draft: EntryCreation, source: str) -> EntryView:
+        """Use case: K1.
+        Concept: a new Knowledge entry.
+        Contract: on the caller's session, commits the entry details and Markdown in one transaction under
+        a unique slug, then records the change's event in its own commit when the event credential allows
+        it. It returns the entry with its access metadata. It refuses content that is too large or holds a
+        NUL, a decision-log title from an agent (403) and a folder that does not exist (404).
+        Not guaranteed: the event; when the record fails after the commit, the error propagates although
+        the change is saved.
+        """
+
+    # [DRIVING-PORT]: KnowledgeWritePort.edit_entry(workspace_id, viewer, credentials, entry, draft, source)
     def edit_entry(self, workspace_id: str, viewer: Principal, credentials: WorkspaceCredentials,
-                   entry: HeldEntry, draft: EntryEdit, source: str) -> EntryView: ...
+                   entry: HeldEntry, draft: EntryEdit, source: str) -> EntryView:
+        """Use case: K1.
+        Concept: an edit of a Knowledge entry.
+        Contract: on the caller's session, commits the given changes (visibility, folder, title with a new
+        unique slug, description, Markdown) in one transaction, then records the event as `create_entry`
+        does. It refuses an entry of another Workspace (404), a caller without the act right (403), a
+        visibility change by a caller who may not manage the entry (403), an invalid visibility (400), a
+        decision-log title from an agent (403) and a folder that does not exist (404).
+        Not guaranteed: the event, as for `create_entry`.
+        """
+
+    # [DRIVING-PORT]: KnowledgeWritePort.delete_entry(workspace_id, viewer, credentials, entry)
     def delete_entry(self, workspace_id: str, viewer: Principal, credentials: WorkspaceCredentials,
-                     entry: HeldEntry) -> None: ...
+                     entry: HeldEntry) -> None:
+        """Use case: K1.
+        Concept: a Knowledge entry moved to the trash.
+        Contract: on the caller's session, marks the entry deleted and stages Sharing's public-link
+        revocation in the same transaction, commits, then records the event. The entry keeps its slug in
+        the trash. It refuses an entry of another Workspace (404) and a caller without the act right (403).
+        Not guaranteed: the event, as for `create_entry`.
+        """
+
+    # [DRIVING-PORT]: KnowledgeWritePort.restore_entry(workspace_id, viewer, credentials, entry, source)
     def restore_entry(self, workspace_id: str, viewer: Principal, credentials: WorkspaceCredentials,
-                      entry: HeldEntry, source: str) -> EntryView: ...
-    def create_folder(self, credentials: WorkspaceCredentials, path: str) -> str: ...
+                      entry: HeldEntry, source: str) -> EntryView:
+        """Use case: K1.
+        Concept: a Knowledge entry restored from the trash.
+        Contract: on the caller's session, recreates each missing ancestor folder, marks the entry active
+        and commits, then records the event. A refusal rolls back. It refuses an entry of another Workspace
+        or one that is not in the trash (404) and a caller without the act right (403).
+        Not guaranteed: the event, as for `create_entry`.
+        """
+
+    # [DRIVING-PORT]: KnowledgeWritePort.create_folder(credentials, path)
+    def create_folder(self, credentials: WorkspaceCredentials, path: str) -> str:
+        """Use case: K1.
+        Concept: a Knowledge folder.
+        Contract: takes the Workspace lock, adds the folder when it does not exist and commits; returns its
+        path. It records no event. It refuses a caller who is not a Workspace member (403), an empty or
+        invalid path (400) and a parent folder that does not exist (404).
+        """
+
+    # [DRIVING-PORT]: KnowledgeWritePort.rename_folder(credentials, agent_name, path, new_path, source)
     def rename_folder(self, credentials: WorkspaceCredentials, agent_name: str | None,
-                      path: str, new_path: str, source: str) -> FolderMove: ...
-    def delete_folder(self, credentials: WorkspaceCredentials, path: str, source: str) -> str: ...
+                      path: str, new_path: str, source: str) -> FolderMove:
+        """Use case: K1.
+        Concept: a Knowledge folder renamed or moved.
+        Contract: takes the Workspace lock, moves the folder with its descendants and their entries,
+        trashed ones included, commits, then records the event with the count of active entries. An
+        unchanged rename commits nothing and records no event. A refusal rolls back. It refuses a caller
+        who is not a member (403), a folder that does not exist (404), an empty name or a move into itself
+        (400), a name another folder has (409) and an active entry the caller may not act on (403).
+        Not guaranteed: the event, as for `create_entry`.
+        """
+
+    # [DRIVING-PORT]: KnowledgeWritePort.delete_folder(credentials, path, source)
+    def delete_folder(self, credentials: WorkspaceCredentials, path: str, source: str) -> str:
+        """Use case: K1.
+        Concept: a Knowledge folder deleted.
+        Contract: takes the Workspace lock, removes the folder with its descendants, commits, then records
+        the event; returns the folder's path. A refusal rolls back. It refuses a caller who is not a member
+        (403), a folder that does not exist (404) and a folder that still has active entries (409).
+        Not guaranteed: the event, as for `create_entry`.
+        """
+
+    # [DRIVING-PORT]: KnowledgeWritePort.bot_create(workspace_id, bot, title, content, folder, description, make_folders)
     def bot_create(self, workspace_id: str, bot: AgentReader, title: str, content: str | None,
-                   folder: str, description: str | None, make_folders: bool) -> BotEntryChanged: ...
+                   folder: str, description: str | None, make_folders: bool) -> BotEntryChanged:
+        """Use case: K1.
+        Concept: a Knowledge entry a bot writes with its tool.
+        Contract: on the caller's session, creates the entry as the bot and commits, then records the event
+        with the shared Workspace credential. With `make_folders` it makes a missing folder, only when the
+        bot's owner has a Workspace role of member or higher. The decision-log rule applies.
+        Not guaranteed: the event, as for `create_entry`.
+        """
+
+    # [DRIVING-PORT]: KnowledgeWritePort.bot_edit(workspace_id, bot, key, draft, make_folders)
     def bot_edit(self, workspace_id: str, bot: AgentReader, key: object,
-                 draft: EntryEdit, make_folders: bool) -> BotEntryChanged: ...
-    def bot_delete(self, workspace_id: str, bot: AgentReader, key: object) -> BotEntryChanged: ...
+                 draft: EntryEdit, make_folders: bool) -> BotEntryChanged:
+        """Use case: K1.
+        Concept: a Knowledge entry a bot edits with its tool.
+        Contract: on the caller's session, resolves an active id or slug in the Workspace, checks read
+        before act with the bot's rights (a shared bot without its owner's), reads act again after folder
+        preparation, commits the edit, then records the event. The decision-log rule applies.
+        Not guaranteed: the event, as for `create_entry`.
+        """
+
+    # [DRIVING-PORT]: KnowledgeWritePort.bot_delete(workspace_id, bot, key)
+    def bot_delete(self, workspace_id: str, bot: AgentReader, key: object) -> BotEntryChanged:
+        """Use case: K1.
+        Concept: a Knowledge entry a bot moves to the trash with its tool.
+        Contract: on the caller's session, resolves an active id or slug in the Workspace, checks read
+        before act with the bot's rights, marks the entry deleted with its public links revoked, commits,
+        then records the event.
+        Not guaranteed: the event, as for `create_entry`.
+        """
 
 
 def folder_path(value: str) -> str:

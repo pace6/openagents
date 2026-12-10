@@ -111,28 +111,97 @@ class GuestRequest:
 
 
 class GuestLinks(Protocol):
-    def live(self, token: str) -> GuestLink | None: ...
+    # [DRIVEN-PORT]: GuestLinks.live(token)
+    def live(self, token: str) -> GuestLink | None:
+        """Concept: a guest link, its Workspace and room, and its guests.
+        Contract: returns the link of a token with whether it is revoked, whether its Workspace and room
+        are live, whether it has expired, its access, invitees, `can_post`, approval mode, and whether the
+        Workspace has a token and requires login; None when no link has the token. It reads the room only
+        for a live, unexpired link. No lock.
+        Not guaranteed: that the link stays live after the read.
+        """
 
-    def owns(self, link: GuestLink, person: str) -> bool: ...
+    # [DRIVEN-PORT]: GuestLinks.owns(link, person)
+    def owns(self, link: GuestLink, person: str) -> bool:
+        """Concept: a guest link, its Workspace and room, and its guests.
+        Contract: says whether a signed-in person is an owner or admin of the link's Workspace.
+        """
 
-    def guest(self, link: GuestLink, session: str | None) -> Guest | None: ...
+    # [DRIVEN-PORT]: GuestLinks.guest(link, session)
+    def guest(self, link: GuestLink, session: str | None) -> Guest | None:
+        """Concept: a guest link, its Workspace and room, and its guests.
+        Contract: returns the guest of a session on this link, removed or not; None for no session, a
+        session that is too long, or a session of another link.
+        """
 
-    def invited_guest(self, link: GuestLink, person: str) -> Guest: ...
+    # [DRIVEN-PORT]: GuestLinks.invited_guest(link, person)
+    def invited_guest(self, link: GuestLink, person: str) -> Guest:
+        """Concept: a guest link, its Workspace and room, and its guests.
+        Contract: returns the signed-in invitee's guest on this link, or a new unsaved one named after the
+        email. The unsaved guest is saved with its first charge.
+        """
 
 
 class GuestBudgets(Protocol):
-    def available(self, guest: Guest, link: GuestLink, limits: GuestBudgetLimits) -> BudgetCheck: ...
+    # [DRIVEN-PORT]: GuestBudgets.available(guest, link, limits)
+    def available(self, guest: Guest, link: GuestLink, limits: GuestBudgetLimits) -> BudgetCheck:
+        """Concept: a guest's and a link's posts in the last hour.
+        Contract: checks the guest's budget (skipped for an unsaved guest), then the link's, each under
+        PostgreSQL's `FOR NO KEY UPDATE` row lock, and returns the full budget or none with the times it
+        checked.
+        Not guaranteed: that a budget checked as available is still available at the charge.
+        """
 
-    def charge(self, guest: Guest, link: GuestLink, limits: GuestBudgetLimits, check: BudgetCheck) -> FullBudget | None: ...
+    # [DRIVEN-PORT]: GuestBudgets.charge(guest, link, limits, check)
+    def charge(self, guest: Guest, link: GuestLink, limits: GuestBudgetLimits, check: BudgetCheck) -> FullBudget | None:
+        """Concept: a guest's and a link's posts in the last hour.
+        Contract: saves an unsaved guest, then charges the guest and the link at the check's times, in the
+        unit of work: a window older than the hour restarts at 1, otherwise the count rises while under the
+        limit. It returns the full budget, or None when charged, and then stamps the guest's last post
+        time.
+        """
 
 
 class GuestRequests(Protocol):
-    def add(self, request: GuestRequest) -> None: ...
-    def pending(self, workspace: str, room: str) -> list[HeldGuestRequest]: ...
-    def lock(self, request: str) -> HeldGuestRequest | None: ...
-    def details(self, workspace: str, request: HeldGuestRequest) -> GuestRequestDetails: ...
-    def save_decision(self, request: HeldGuestRequest, decider: str) -> None: ...
-    def save_release(self, request: str, message_id: str) -> None: ...
+    # [DRIVEN-PORT]: GuestRequests.add(request)
+    def add(self, request: GuestRequest) -> None:
+        """Concept: a guest's request held for the owner.
+        Contract: stores the held request and stages a notice to the Workspace's keeper, in the unit of
+        work. A failure to stage the notice is logged, not raised.
+        Not guaranteed: that a keeper reads the notice.
+        """
+
+    # [DRIVEN-PORT]: GuestRequests.pending(workspace, room)
+    def pending(self, workspace: str, room: str) -> list[HeldGuestRequest]:
+        """Concept: a guest's request held for the owner.
+        Contract: reads the room's pending requests.
+        """
+
+    # [DRIVEN-PORT]: GuestRequests.lock(request)
+    def lock(self, request: str) -> HeldGuestRequest | None:
+        """Concept: a guest's request held for the owner.
+        Contract: locks a request by id, in any Workspace, until the unit of work ends, and returns it with
+        its link's Workspace and room; None when there is none.
+        """
+
+    # [DRIVEN-PORT]: GuestRequests.details(workspace, request)
+    def details(self, workspace: str, request: HeldGuestRequest) -> GuestRequestDetails:
+        """Concept: a guest's request held for the owner.
+        Contract: reads the request's guest name and its original message, each None when it is not found.
+        """
+
+    # [DRIVEN-PORT]: GuestRequests.save_decision(request, decider)
+    def save_decision(self, request: HeldGuestRequest, decider: str) -> None:
+        """Concept: a guest's request held for the owner.
+        Contract: stages the request's status, decider and decision time in the caller's transaction.
+        Not guaranteed: that a room release is accepted.
+        """
+
+    # [DRIVEN-PORT]: GuestRequests.save_release(request, message_id)
+    def save_release(self, request: str, message_id: str) -> None:
+        """Concept: a guest's request held for the owner.
+        Contract: stages the id of the released message on the request, in the caller's transaction.
+        """
 
 
 class GuestPostRefused(Exception):

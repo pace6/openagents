@@ -124,44 +124,129 @@ class InboxPage:
 
 
 class NotificationStaging(Protocol):
+    # [DRIVING-PORT]: NotificationStaging.notify(workspace, draft, *, after_commit)
     def notify(self, workspace: str, draft: NotificationDraft, *,
-               after_commit: AfterCommit | None = None) -> NotificationRow: ...
+               after_commit: AfterCommit | None = None) -> NotificationRow:
+        """Use case: A3.
+        Concept: a notification staged in the caller's transaction.
+        Contract: stages the notification and flushes it to get its id; returns the row. Business Logic
+        decides whether a push should follow: a push-enabled draft registers its dispatch after the
+        caller's commit. The caller owns commit and rollback. Other Business Logic modules call it, and so
+        does the legacy producers' entry (app/infrastructure/postgres/notifications.py).
+        Not guaranteed: a commit, or a push for a stage with push disabled.
+        """
 
-    def dismiss_issue(self, workspace: str, issue: str, rooms: Sequence[str]) -> None: ...
+    def dismiss_issue(self, workspace: str, issue: str, rooms: Sequence[str]) -> None:
+        """Stages dismissal of the active notifications that point at the issue or at its retired rooms, in
+        the Issue delete transaction. The caller owns commit and rollback.
+        """
 
 
 class NotificationWrites(Protocol):
-    def insert(self, draft: NotificationInsert) -> NotificationRow: ...
+    # [DRIVEN-PORT]: NotificationWrites.insert(draft)
+    def insert(self, draft: NotificationInsert) -> NotificationRow:
+        """Concept: notification writes in the caller's transaction.
+        Contract: stages the notification and flushes to get its id; returns the row. The caller owns
+        commit and rollback.
+        Not guaranteed: a commit.
+        """
 
-    def dismiss_issue(self, workspace: str, issue: str, rooms: Sequence[str]) -> None: ...
+    # [DRIVEN-PORT]: NotificationWrites.dismiss_issue(workspace, issue, rooms)
+    def dismiss_issue(self, workspace: str, issue: str, rooms: Sequence[str]) -> None:
+        """Concept: notification writes in the caller's transaction.
+        Contract: stages dismissal of the Workspace's active notifications of the issue's signal channel or
+        of the given rooms, and of the issue's completion notices, in the Issue transaction.
+        Not guaranteed: a commit.
+        """
 
 
 class NotificationDelivery(Protocol):
-    def schedule(self, push: NotificationPush, after_commit: AfterCommit | None) -> None: ...
+    # [DRIVEN-PORT]: NotificationDelivery.schedule(push, after_commit)
+    def schedule(self, push: NotificationPush, after_commit: AfterCommit | None) -> None:
+        """Concept: push for a committed notification.
+        Contract: registers delivery after the caller's commit. Infrastructure rechecks the notification on
+        a separate session before sending. Legacy producers use the same Business Logic push decision and
+        the same delivery primitive.
+        Not guaranteed: push arrival, push order, or push for a missing row.
+        """
 
 
 class Notifications(Protocol):
-    def locate(self, notification_id: str) -> tuple[NotificationRow | None, WorkspaceRef | None]: ...
+    # [DRIVEN-PORT]: Notifications.locate(notification_id)
+    def locate(self, notification_id: str) -> tuple[NotificationRow | None, WorkspaceRef | None]:
+        """Concept: Workspace notifications and personal signals.
+        Contract: returns the notification by id, in any Workspace, with its Workspace, for the following
+        credential check; each is None when it is not found.
+        """
 
-    def page(self, workspace: str, query: NotificationQuery, audience: NotificationAudience) -> Sequence[NotificationRow]: ...
+    # [DRIVEN-PORT]: Notifications.page(workspace, query, audience)
+    def page(self, workspace: str, query: NotificationQuery, audience: NotificationAudience) -> Sequence[NotificationRow]:
+        """Concept: Workspace notifications and personal signals.
+        Contract: returns a page of the Workspace's notifications for the operation's audience and signal
+        criteria, filtered by the query's status and read state, newest first.
+        Not guaranteed: that a recipient has access to a room.
+        """
 
-    def unread_count(self, workspace: str, audience: NotificationAudience) -> int: ...
+    # [DRIVEN-PORT]: Notifications.unread_count(workspace, audience)
+    def unread_count(self, workspace: str, audience: NotificationAudience) -> int:
+        """Concept: Workspace notifications and personal signals.
+        Contract: counts the Workspace's active unread notifications for the same audience and kinds,
+        independently of the page.
+        """
 
-    def badge_unread(self, email: str) -> int: ...
+    # [DRIVEN-PORT]: Notifications.badge_unread(email)
+    def badge_unread(self, email: str) -> int:
+        """Concept: Workspace notifications and personal signals.
+        Contract: counts active unread mentions and direct messages addressed to the supplied person across
+        Workspaces.
+        """
 
-    def mark_read(self, row: NotificationRow, when: datetime) -> None: ...
+    # [DRIVEN-PORT]: Notifications.mark_read(row, when)
+    def mark_read(self, row: NotificationRow, when: datetime) -> None:
+        """Concept: Workspace notifications and personal signals.
+        Contract: stages the read marker on the loaded row, in the open unit of work.
+        Not guaranteed: that a staged write commits.
+        """
 
-    def mark_all_read(self, workspace: str, when: datetime) -> int: ...
+    # [DRIVEN-PORT]: Notifications.mark_all_read(workspace, when)
+    def mark_all_read(self, workspace: str, when: datetime) -> int:
+        """Concept: Workspace notifications and personal signals.
+        Contract: marks all active unread non-signal rows of the Workspace read, in the open unit of work,
+        and returns their count.
+        Not guaranteed: that a staged write commits.
+        """
 
-    def mark_channel_read(self, workspace: str, recipient: str, channel: str, when: datetime) -> int: ...
+    # [DRIVEN-PORT]: Notifications.mark_channel_read(workspace, recipient, channel, when)
+    def mark_channel_read(self, workspace: str, recipient: str, channel: str, when: datetime) -> int:
+        """Concept: Workspace notifications and personal signals.
+        Contract: marks the recipient's unread signals in that channel read, in the open unit of work, and
+        returns their count.
+        Not guaranteed: that a staged write commits.
+        """
 
-    def dismiss(self, row: NotificationRow) -> None: ...
+    # [DRIVEN-PORT]: Notifications.dismiss(row)
+    def dismiss(self, row: NotificationRow) -> None:
+        """Concept: Workspace notifications and personal signals.
+        Contract: stages dismissal of the loaded row, in the open unit of work.
+        Not guaranteed: that a staged write commits.
+        """
 
 
 class NotificationApprovalStatuses(Protocol):
-    def statuses(self, workspace: str, ids: Sequence[str]) -> dict[str, str]: ...
+    # [DRIVEN-PORT]: NotificationApprovalStatuses.statuses(workspace, ids)
+    def statuses(self, workspace: str, ids: Sequence[str]) -> dict[str, str]:
+        """Concept: approval state for the inbox and badge.
+        Contract: supplies the current status of the listed references in the Workspace.
+        Not guaranteed: a notice for every approval.
+        """
 
-    def badge_pending(self, email: str) -> int: ...
+    # [DRIVEN-PORT]: NotificationApprovalStatuses.badge_pending(email)
+    def badge_pending(self, email: str) -> int:
+        """Concept: approval state for the inbox and badge.
+        Contract: counts distinct pending approvals with a notice addressed to the supplied person across
+        Workspaces, regardless of the notice's read or dismissal state.
+        Not guaranteed: a count that holds across separate reads.
+        """
 
 
 def _sender_from_source(source: str) -> str:
@@ -201,21 +286,76 @@ class NotificationStager:
 
 
 class NotificationPort(Protocol):
-    def notify(self, workspace: str, draft: NotificationDraft) -> NotificationRow: ...
+    # [DRIVING-PORT]: NotificationPort.notify(workspace, draft)
+    def notify(self, workspace: str, draft: NotificationDraft) -> NotificationRow:
+        """Use case: A3.
+        Concept: a notification a participant files.
+        Contract: in one unit of work, stages the notification with a normal priority when none is given,
+        and commits; returns the row. A push-enabled notification registers its dispatch after the commit.
+        It refuses an unsupported priority (400).
+        Not guaranteed: push arrival.
+        """
 
-    def read_notification(self, notification_id: str, caller: WorkspaceCredentials) -> NotificationRow: ...
+    # [DRIVING-PORT]: NotificationPort.read_notification(notification_id, caller)
+    def read_notification(self, notification_id: str, caller: WorkspaceCredentials) -> NotificationRow:
+        """Use case: A3.
+        Concept: one notification, read by id or opened from a push.
+        Contract: loads the notification and its Workspace, then asks Access about the credential; returns
+        the row. It opens no unit of work and adds no audience check. It refuses a missing notification or
+        Workspace (404), before a refused credential (401).
+        """
 
-    def list_notifications(self, workspace: str, viewer: Principal, query: NotificationQuery) -> InboxPage: ...
+    # [DRIVING-PORT]: NotificationPort.list_notifications(workspace, viewer, query)
+    def list_notifications(self, workspace: str, viewer: Principal, query: NotificationQuery) -> InboxPage:
+        """Use case: A3.
+        Concept: a person's notifications and the unread count.
+        Contract: returns the page of the Workspace's notifications, scoped for a person to their own rows
+        and their readable rooms, with the unread count for the same audience and kinds, and the current
+        Approval status of each row whose action names an approval. Signals need a signed-in person, are
+        addressed to that person and inside the unread window; a caller who asks for signals without being
+        one gets an empty page. It opens no unit of work.
+        """
 
-    def badge(self, email: str) -> int: ...
+    # [DRIVING-PORT]: NotificationPort.badge(email)
+    def badge(self, email: str) -> int:
+        """Use case: A3.
+        Concept: the count on a person's phone badge.
+        Contract: returns the person's unread active mentions and direct messages plus their distinct
+        pending approvals, across Workspaces, capped at 999; zero for no email. The account entry and the
+        APNs delivery (app/infrastructure/postgres/notifications.py) call it.
+        """
 
-    def mark_read(self, notification_id: str, caller: WorkspaceCredentials) -> str: ...
+    # [DRIVING-PORT]: NotificationPort.mark_read(notification_id, caller)
+    def mark_read(self, notification_id: str, caller: WorkspaceCredentials) -> str:
+        """Use case: A3.
+        Concept: one notification marked read.
+        Contract: loads and authorises the notification as `read_notification` does, then in one unit of
+        work marks it read and commits, even for a repeat; returns its id.
+        """
 
-    def mark_all_read(self, workspace: str) -> int: ...
+    # [DRIVING-PORT]: NotificationPort.mark_all_read(workspace)
+    def mark_all_read(self, workspace: str) -> int:
+        """Use case: A3.
+        Concept: the active inbox items marked read.
+        Contract: in one unit of work, marks all active unread non-signal rows of the Workspace read and
+        commits; returns their count.
+        """
 
-    def mark_channel_read(self, workspace: str, viewer: NotificationViewer, channel: str) -> int: ...
+    # [DRIVING-PORT]: NotificationPort.mark_channel_read(workspace, viewer, channel)
+    def mark_channel_read(self, workspace: str, viewer: NotificationViewer, channel: str) -> int:
+        """Use case: A3.
+        Concept: a person's signals of one channel cleared.
+        Contract: in one unit of work, marks the signed-in person's unread signals in that channel read and
+        commits; returns their count. It answers zero without committing for any other caller.
+        """
 
-    def dismiss(self, notification_id: str, caller: WorkspaceCredentials) -> str: ...
+    # [DRIVING-PORT]: NotificationPort.dismiss(notification_id, caller)
+    def dismiss(self, notification_id: str, caller: WorkspaceCredentials) -> str:
+        """Use case: A3.
+        Concept: one notification dismissed.
+        Contract: loads and authorises the notification as `read_notification` does, then in one unit of
+        work dismisses it and commits, even for a repeat; returns its id.
+        """
 
 
 class NotificationOperations:

@@ -86,40 +86,82 @@ class RelocationReceipt:
 
 
 class GuestRelocations(Protocol):
+    # [DRIVEN-PORT]: GuestRelocations.target(reference)
     def target(self, reference: str) -> MoveWorkspace | None:
-        """Find the target Workspace by id or slug."""
+        """Concept: a shared conversation's destination and launcher handovers.
+        Contract: finds the target Workspace by id or slug, with whether it is deleted, or None.
+        """
 
+    # [DRIVEN-PORT]: GuestRelocations.role(target, mover)
     def role(self, target: str, mover: str) -> str | None:
-        """Read the mover's role in the target."""
+        """Concept: a shared conversation's destination and launcher handovers.
+        Contract: reads the mover's role in the target, or None.
+        """
 
+    # [DRIVEN-PORT]: GuestRelocations.roster(room)
     def roster(self, room: MoveRoom) -> list[MoveAgent]:
-        """Read non-removed agents attached to the source room."""
+        """Concept: a shared conversation's destination and launcher handovers.
+        Contract: reads the non-removed agents attached to the source room, each with whether a guest owns
+        it.
+        """
 
+    # [DRIVEN-PORT]: GuestRelocations.name_taken(target, agent)
     def name_taken(self, target: str, agent: str) -> bool:
-        """Whether the target has an agent of this name that has not been removed."""
+        """Concept: a shared conversation's destination and launcher handovers.
+        Contract: answers whether the target has an agent of this name that has not been removed.
+        Not guaranteed: that the name stays free after the read.
+        """
 
+    # [DRIVEN-PORT]: GuestRelocations.stage_destination(room, target, agents)
     def stage_destination(
         self, room: MoveRoomDraft, target: MoveWorkspace, agents: list[MoveAgent],
     ) -> MoveDestination:
-        """Stage the private destination and its memberships and agent nodes."""
+        """Concept: a shared conversation's destination and launcher handovers.
+        Contract: stages and flushes the private destination room in the target, the owner's membership,
+        and for each agent its Workspace membership, its room membership and a node with a new credential.
+        It returns the destination with one handover per agent.
+        Not guaranteed: that the staged change commits.
+        """
 
+    # [DRIVEN-PORT]: GuestRelocations.source_history(room)
     def source_history(self, room: MoveRoom) -> list[Message]:
-        """Read the original history, oldest first, as the service."""
+        """Concept: a shared conversation's destination and launcher handovers.
+        Contract: reads the original room's history, oldest first, as the service.
+        """
 
+    # [DRIVEN-PORT]: GuestRelocations.move_links(room, destination)
     def move_links(self, room: MoveRoom, destination: MoveDestination) -> None:
-        """Stage repointing the room's existing links so their URLs and guests follow."""
+        """Concept: a shared conversation's destination and launcher handovers.
+        Contract: stages repointing the room's existing links at the destination so their URLs and guests
+        follow.
+        """
 
+    # [DRIVEN-PORT]: GuestRelocations.record_move(source, destination)
     def record_move(self, source: str, destination: MoveDestination) -> None:
-        """Stage the destination and the agent handovers on the source Workspace."""
+        """Concept: a shared conversation's destination and launcher handovers.
+        Contract: stages the destination and the agent handovers on the source Workspace's settings.
+        """
 
+    # [DRIVEN-PORT]: GuestRelocations.relocation_state(source)
     def relocation_state(self, source: str) -> RelocationState:
-        """Read saved handovers from the source Workspace."""
+        """Concept: a shared conversation's destination and launcher handovers.
+        Contract: reads the saved destination and handovers from the source Workspace.
+        """
 
+    # [DRIVEN-PORT]: GuestRelocations.node_token(node)
     def node_token(self, node: str) -> Callable[[], str] | None:
-        """Find the destination node and read its agent credential after commit."""
+        """Concept: a shared conversation's destination and launcher handovers.
+        Contract: finds the destination node and returns a read of its agent credential for after commit;
+        None when the node is not found.
+        """
 
+    # [DRIVEN-PORT]: GuestRelocations.save_accept(source, relocation, retire)
     def save_accept(self, source: str, relocation: Relocation, retire: bool) -> None:
-        """Mark the relocation accepted, retiring the source and rotating its token if requested."""
+        """Concept: a shared conversation's destination and launcher handovers.
+        Contract: stages the relocation as accepted on the source Workspace and, with `retire`, marks the
+        source deleted and rotates its credential, keeping a hash of the retired one.
+        Not guaranteed: that the staged change commits.
+        """
 
 
 class GuestConversationMoves:

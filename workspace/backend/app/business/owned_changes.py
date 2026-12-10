@@ -65,29 +65,88 @@ class BrowserChange(_Change):
 
 
 class FileChangeEvents(Protocol):
-    def record_change(self, change: FileChange) -> None: ...
+    # [DRIVEN-PORT]: FileChangeEvents.record_change(change)
+    def record_change(self, change: FileChange) -> None:
+        """Concept: the event of a change to a file, a folder or the trash.
+        Contract: stages and flushes an upload, update, deletion, restore, folder creation, folder rename,
+        folder deletion or trash purge event in the supplied unit of work, stamped with the later of its
+        own time and the current time. A web project or live preview uses the upload event with its own
+        media type.
+        Not guaranteed: delivery to a live subscriber.
+        """
 
 
 class EntryChangeEvents(Protocol):
-    def record_change(self, change: EntryChange) -> None: ...
+    # [DRIVEN-PORT]: EntryChangeEvents.record_change(change)
+    def record_change(self, change: EntryChange) -> None:
+        """Concept: the event of a change to a Knowledge entry or folder.
+        Contract: stages and flushes the entry or folder event in the supplied unit of work, stamped with
+        the later of its own time and the current time.
+        Not guaranteed: delivery to a live subscriber.
+        """
 
 
 class BrowserTabChangeEvents(Protocol):
-    def record_change(self, change: BrowserChange) -> None: ...
+    # [DRIVEN-PORT]: BrowserTabChangeEvents.record_change(change)
+    def record_change(self, change: BrowserChange) -> None:
+        """Concept: changes to a browser tab or context.
+        Contract: stages and flushes a tab open, navigation or close, or a context creation or deletion
+        event in the supplied unit of work. A deletion can name a deleted context or the tab whose context
+        was removed. An idle close includes its reason.
+        Not guaranteed: delivery to a live subscriber.
+        """
 
 
 class FileChangeRecording(Protocol):
-    def stage_file_change(self, change: FileChange) -> None: ...
-    def record_file_change(self, change: FileChange) -> None: ...
+    # [DRIVING-PORT]: FileChangeRecording.stage_file_change(change)
+    def stage_file_change(self, change: FileChange) -> None:
+        """Use case: F1.
+        Concept: the event of a file change, staged with the change.
+        Contract: stages the event in the caller's unit of work and marks a write; the caller commits.
+        Files' event adapter (app/infrastructure/postgres/files.py) also calls it.
+        Not guaranteed: a commit.
+        """
+
+    # [DRIVING-PORT]: FileChangeRecording.record_file_change(change)
+    def record_file_change(self, change: FileChange) -> None:
+        """Use case: F1.
+        Concept: the event of a committed file, folder or trash change.
+        Contract: in its own unit of work, stages the event and commits. A failure rolls back and is
+        raised: the change it records is already saved.
+        Not guaranteed: delivery to a live subscriber.
+        """
 
 
 class EntryChangeRecording(Protocol):
-    def record_entry_change(self, change: EntryChange) -> None: ...
+    # [DRIVING-PORT]: EntryChangeRecording.record_entry_change(change)
+    def record_entry_change(self, change: EntryChange) -> None:
+        """Use case: K1.
+        Concept: the event of a committed entry or folder change.
+        Contract: in its own unit of work, stages the event and commits. A failure rolls back and is
+        raised: the change it records is already saved. Knowledge's change recorder
+        (app/infrastructure/postgres/knowledge_writes.py) calls it.
+        Not guaranteed: delivery to a live subscriber.
+        """
 
 
 class BrowserChangeRecording(Protocol):
-    def stage_browser_change(self, change: BrowserChange) -> None: ...
-    def record_browser_change(self, change: BrowserChange) -> None: ...
+    # [DRIVING-PORT]: BrowserChangeRecording.stage_browser_change(change)
+    def stage_browser_change(self, change: BrowserChange) -> None:
+        """Use case: G1.
+        Concept: the event of a browser change, staged with the change.
+        Contract: stages the event in the caller's unit of work and marks a write; the caller commits.
+        Browser's lifecycle operations also call it.
+        Not guaranteed: a commit.
+        """
+
+    # [DRIVING-PORT]: BrowserChangeRecording.record_browser_change(change)
+    def record_browser_change(self, change: BrowserChange) -> None:
+        """Use case: G1.
+        Concept: the event of a committed tab open or close.
+        Contract: in its own unit of work, stages the event and commits. A failure rolls back and is
+        raised. Browser's lifecycle operations also call it.
+        Not guaranteed: delivery to a live subscriber.
+        """
 
 
 @contextmanager

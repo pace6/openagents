@@ -66,63 +66,195 @@ class GlanceBot:
 
 
 class GlancePort(Protocol):
-    def read(self, workspace_id: str, viewer: Principal) -> GlanceRead: ...
+    # [DRIVING-PORT]: GlancePort.read(workspace_id, viewer)
+    def read(self, workspace_id: str, viewer: Principal) -> GlanceRead:
+        """Use case: A4.
+        Concept: a person's card of what matters now across their rooms.
+        Contract: returns the person's kept card: its items whose room the person may still see, that are
+        inside the window, not put away and whose message is still there, with the picker, when the card
+        was made and the time of a later failure. When a refresh is due (no card yet, or the picker's
+        interval has passed, and there is a newer eligible message) it claims the attempt and names the
+        picker for the refresh. It writes nothing to the database. A card that is turned off, or a Glance
+        that is not enabled, returns no items.
+        Not guaranteed: that the claimed refresh succeeds.
+        """
 
-    def refresh(self, workspace_id: str, viewer: Principal, by: str) -> None: ...
+    # [DRIVING-PORT]: GlancePort.refresh(workspace_id, viewer, by)
+    def refresh(self, workspace_id: str, viewer: Principal, by: str) -> None:
+        """Use case: A4.
+        Concept: remaking a person's card with the picker its read claimed.
+        Contract: on its own read session, which it closes before asking, checks that the person's choice
+        is still `by`, reads the eligible chat of the rooms the person may see, asks the chosen bot or the
+        Workspace model, and saves the merged card. It does nothing when the choice changed or there is no
+        eligible chat. Any failure, including a bot that cannot answer, records the failure time and keeps
+        the previous card; nothing is raised. Boundary starts it as a background task after the read.
+        Not guaranteed: a new card.
+        """
 
-    def choices(self, viewer: Principal) -> dict: ...
+    # [DRIVING-PORT]: GlancePort.choices(viewer)
+    def choices(self, viewer: Principal) -> dict:
+        """Use case: A4.
+        Concept: who may pick the items of a person's card.
+        Contract: returns whether Glance is enabled, the person's current picker and their own bots, each
+        with whether it can answer. It releases its transaction before reading a bot's capability.
+        """
 
-    def choose(self, viewer: Principal, by: str) -> bool: ...
+    # [DRIVING-PORT]: GlancePort.choose(viewer, by)
+    def choose(self, viewer: Principal, by: str) -> bool:
+        """Use case: A4.
+        Concept: who may pick the items of a person's card.
+        Contract: saves the person's picker and commits; returns True. It returns False, saving nothing,
+        for a picker that is not the Workspace, off, or one of the person's own bots that can answer.
+        """
 
-    def put_away(self, workspace_id: str, viewer: Principal, message_id: str, away: bool) -> bool: ...
+    # [DRIVING-PORT]: GlancePort.put_away(workspace_id, viewer, message_id, away)
+    def put_away(self, workspace_id: str, viewer: Principal, message_id: str, away: bool) -> bool:
+        """Use case: A4.
+        Concept: an item a person put away from their card.
+        Contract: adds the item to the person's put-away items, or removes it when `away` is false, saves
+        them and commits; returns True. It keeps only items inside the window, up to the cap. It returns
+        False, saving nothing, when the item to put away is not on the kept card.
+        """
 
 
 class GlanceSettings(Protocol):
-    def choice(self, email: str) -> object: ...
+    # [DRIVEN-PORT]: GlanceSettings.choice(email)
+    def choice(self, email: str) -> object:
+        """Concept: a person's picker and dismissed items in this Workspace.
+        Contract: reads the person's stored picker on the bound session, or None. The value is returned as
+        stored; Glance decides whether it is a valid picker.
+        """
 
-    def save_choice(self, email: str, by: str) -> None: ...
+    # [DRIVEN-PORT]: GlanceSettings.save_choice(email, by)
+    def save_choice(self, email: str, by: str) -> None:
+        """Concept: a person's picker and dismissed items in this Workspace.
+        Contract: stages the person's picker in the bound session's transaction and leaves the commit to
+        Glance.
+        Not guaranteed: whether a requested picker is allowed.
+        """
 
-    def put_away(self, email: str) -> list[dict] | None: ...
+    # [DRIVEN-PORT]: GlanceSettings.put_away(email)
+    def put_away(self, email: str) -> list[dict] | None:
+        """Concept: a person's picker and dismissed items in this Workspace.
+        Contract: reads the person's stored put-away items on the bound session, or None.
+        """
 
-    def save_put_away(self, email: str, items: list[dict]) -> None: ...
+    # [DRIVEN-PORT]: GlanceSettings.save_put_away(email, items)
+    def save_put_away(self, email: str, items: list[dict]) -> None:
+        """Concept: a person's picker and dismissed items in this Workspace.
+        Contract: stages the person's put-away items in the bound session's transaction and leaves the
+        commit to Glance.
+        Not guaranteed: whether a requested dismissal is allowed.
+        """
 
 
 class GlanceBots(Protocol):
-    def members(self) -> Sequence[GlanceBot]: ...
+    # [DRIVEN-PORT]: GlanceBots.members()
+    def members(self) -> Sequence[GlanceBot]:
+        """Concept: Workspace bot membership and answer-only destinations.
+        Contract: reads the names, labels and owners of the Workspace's members that are not removed.
+        """
 
-    def targets(self, names: Sequence[str]) -> Mapping[str, Any]: ...
+    # [DRIVEN-PORT]: GlanceBots.targets(names)
+    def targets(self, names: Sequence[str]) -> Mapping[str, Any]:
+        """Concept: Workspace bot membership and answer-only destinations.
+        Contract: snapshots, through HostedConfigs, the destination of each named bot that has an active
+        configuration of a supported kind, by name. A bot without one is left out.
+        Not guaranteed: the bot still being available at refresh time.
+        """
 
-    def capability(self, target: Any) -> dict | None: ...
+    # [DRIVEN-PORT]: GlanceBots.capability(target)
+    def capability(self, target: Any) -> dict | None:
+        """Concept: Workspace bot membership and answer-only destinations.
+        Contract: reads the destination's answer capability through its gateway, or None when it has none.
+        """
 
-    def answer(self, target: Any, instructions: str, text: str) -> tuple[Any, dict]: ...
+    # [DRIVEN-PORT]: GlanceBots.answer(target, instructions, text)
+    def answer(self, target: Any, instructions: str, text: str) -> tuple[Any, dict]:
+        """Concept: Workspace bot membership and answer-only destinations.
+        Contract: requests one answer through the chosen gateway and returns the decoded answer with an
+        empty usage. It raises on an HTTP error, a timeout or an answer that is not JSON.
+        Not guaranteed: the selected bot answering.
+        """
 
 
 class GlanceModel(Protocol):
-    def answer(self, instructions: str, text: str) -> tuple[Any, dict]: ...
+    # [DRIVEN-PORT]: GlanceModel.answer(instructions, text)
+    def answer(self, instructions: str, text: str) -> tuple[Any, dict]:
+        """Concept: the Workspace Glance model.
+        Contract: asks with the supplied instructions and text, and returns the decoded answer and the
+        usage from the configured provider. It raises on an HTTP error, a timeout or an answer that is not
+        JSON.
+        Not guaranteed: a valid or useful model answer.
+        """
 
 
 class GlanceCards(Protocol):
-    def kept(self, key: str) -> dict | None: ...
+    # [DRIVEN-PORT]: GlanceCards.kept(key)
+    def kept(self, key: str) -> dict | None:
+        """Concept: a person's cached card and refresh attempt.
+        Contract: reads the card under the key, or None when there is none or it cannot be read.
+        Not guaranteed: the cache being available.
+        """
 
-    def save_kept(self, key: str, card: dict, expiry: int) -> None: ...
+    # [DRIVEN-PORT]: GlanceCards.save_kept(key, card, expiry)
+    def save_kept(self, key: str, card: dict, expiry: int) -> None:
+        """Concept: a person's cached card and refresh attempt.
+        Contract: saves the card under the key with the expiry.
+        Not guaranteed: the cache being available.
+        """
 
-    def failed(self, key: str) -> dict | None: ...
+    # [DRIVEN-PORT]: GlanceCards.failed(key)
+    def failed(self, key: str) -> dict | None:
+        """Concept: a person's cached card and refresh attempt.
+        Contract: reads the failure timestamp under the key, or None.
+        """
 
-    def save_failed(self, key: str, at: int, expiry: int) -> None: ...
+    # [DRIVEN-PORT]: GlanceCards.save_failed(key, at, expiry)
+    def save_failed(self, key: str, at: int, expiry: int) -> None:
+        """Concept: a person's cached card and refresh attempt.
+        Contract: saves the failure timestamp under the key with the expiry.
+        """
 
-    def claim(self, key: str, seconds: int) -> bool: ...
+    # [DRIVEN-PORT]: GlanceCards.claim(key, seconds)
+    def claim(self, key: str, seconds: int) -> bool:
+        """Concept: a person's cached card and refresh attempt.
+        Contract: claims a refresh once for the supplied interval, and says whether it did. It answers no
+        when the cache is not available.
+        Not guaranteed: a claimed attempt succeeding.
+        """
 
 
 class GlanceHistory(Protocol):
-    def rooms(self) -> Mapping[str, str | None]: ...
+    # [DRIVEN-PORT]: GlanceHistory.rooms()
+    def rooms(self) -> Mapping[str, str | None]:
+        """Concept: active non-service rooms and candidate messages.
+        Contract: reads the titles of the Workspace's active rooms that are not service rooms, by name.
+        """
 
-    def recent(self, rooms: Sequence[str], since_ms: int, limit: int) -> Sequence[Message]: ...
+    # [DRIVEN-PORT]: GlanceHistory.recent(rooms, since_ms, limit)
+    def recent(self, rooms: Sequence[str], since_ms: int, limit: int) -> Sequence[Message]:
+        """Concept: active non-service rooms and candidate messages.
+        Contract: reads the messages in the selected rooms since the given time, newest first, up to the
+        limit.
+        """
 
-    def still(self, ids: Sequence[str]) -> set[str]: ...
+    # [DRIVEN-PORT]: GlanceHistory.still(ids)
+    def still(self, ids: Sequence[str]) -> set[str]:
+        """Concept: active non-service rooms and candidate messages.
+        Contract: returns the ids among those given whose message exists and is not recalled.
+        Not guaranteed: a stored item remaining visible to the person.
+        """
 
 
 class GlanceWork(Protocol):
-    def reading(self, workspace_id: str) -> AbstractContextManager[None]: ...
+    # [DRIVEN-PORT]: GlanceWork.reading(workspace_id)
+    def reading(self, workspace_id: str) -> AbstractContextManager[None]:
+        """Concept: the refresh input's own database session.
+        Contract: opens a Workspace read scope on a new session and closes the session at scope exit,
+        before the model is asked.
+        Not guaranteed: any database commit in a refresh.
+        """
 
 
 def _key(kind: str, workspace_id: str, email: str, by: str) -> str:

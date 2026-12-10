@@ -125,49 +125,284 @@ class ToolDocument:
 
 
 class KnowledgeEntries(Protocol):
-    def folders(self) -> list[str]: ...
-    def active_id(self, entry_id: str) -> Entry | None: ...
-    def active_slug(self, slug: str) -> Entry | None: ...
-    def by_id(self, entry_id: str) -> Entry | None: ...
-    def active_key(self, key: str) -> Entry | None: ...
-    def active_ids(self, ids: Sequence[str]) -> set[str]: ...
-    def by_ids(self, ids: Sequence[str], *, active_only: bool) -> list[Entry]: ...
-    def active_slugs(self, slugs: Sequence[str]) -> list[Entry]: ...
-    def listing(self, status: str | None, *, offset: int = 0, limit: int | None = None) -> list[Entry]: ...
-    def count(self, status: str) -> int: ...
-    def candidates(self, words: str) -> Iterable[SearchCandidate]: ...
-    def body(self, entry_id: str) -> str: ...
+    # [DRIVEN-PORT]: KnowledgeEntries.folders()
+    def folders(self) -> list[str]:
+        """Concept: entry and folder snapshots.
+        Contract: returns the Workspace's folder paths in path order.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeEntries.active_id(entry_id)
+    def active_id(self, entry_id: str) -> Entry | None:
+        """Concept: entry and folder snapshots.
+        Contract: locates an active entry by its global id, in any Workspace, or None.
+        Not guaranteed: permission to read, or an unchanging entry after its lookup.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeEntries.active_slug(slug)
+    def active_slug(self, slug: str) -> Entry | None:
+        """Concept: entry and folder snapshots.
+        Contract: returns the active entry with the exact slug in the request Workspace, or None.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeEntries.by_id(entry_id)
+    def by_id(self, entry_id: str) -> Entry | None:
+        """Concept: entry and folder snapshots.
+        Contract: returns the entry with the id, in any Workspace, with its stored status, for artifact and
+        availability checks; None when there is none.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeEntries.active_key(key)
+    def active_key(self, key: str) -> Entry | None:
+        """Concept: entry and folder snapshots.
+        Contract: returns the active entry of the request Workspace whose id or slug is the key, or None.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeEntries.active_ids(ids)
+    def active_ids(self, ids: Sequence[str]) -> set[str]:
+        """Concept: entry and folder snapshots.
+        Contract: returns the ids among those given that name an active entry of the request Workspace.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeEntries.by_ids(ids, *, active_only)
+    def by_ids(self, ids: Sequence[str], *, active_only: bool) -> list[Entry]:
+        """Concept: entry and folder snapshots.
+        Contract: returns the entries of the request Workspace among the ids, only the active ones with
+        `active_only`, in no set order.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeEntries.active_slugs(slugs)
+    def active_slugs(self, slugs: Sequence[str]) -> list[Entry]:
+        """Concept: entry and folder snapshots.
+        Contract: returns the active entries of the request Workspace among the slugs, in no set order.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeEntries.listing(status, *, offset, limit)
+    def listing(self, status: str | None, *, offset: int = 0, limit: int | None = None) -> list[Entry]:
+        """Concept: entry and folder snapshots.
+        Contract: returns the request Workspace's entries in the most-recently-updated order, applying a
+        nonblank status and any requested storage page.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeEntries.count(status)
+    def count(self, status: str) -> int:
+        """Concept: entry and folder snapshots.
+        Contract: counts the request Workspace's entries with the supplied status.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeEntries.candidates(words)
+    def candidates(self, words: str) -> Iterable[SearchCandidate]:
+        """Concept: entry and folder snapshots.
+        Contract: yields the active entries of the request Workspace that match the words, read in batches:
+        case-insensitive title, description, folder and slug matches before escaped literal Markdown
+        matches, then newest first with an id tie-break. Each says whether its metadata matched. With no
+        words it yields every active entry.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeEntries.body(entry_id)
+    def body(self, entry_id: str) -> str:
+        """Concept: entry and folder snapshots.
+        Contract: reads the entry's current Markdown; an empty string when it has no body row.
+        Not guaranteed: an existing body row.
+        """
 
 
 class KnowledgeAccess(Protocol):
-    def hold(self, reader: FileReader | HeldReader) -> HeldReader: ...
-    def visible_ids(self, reader: HeldReader, entries: Sequence[Entry]) -> set[str]: ...
-    def point(self, reader: HeldReader, entry: KnowledgeSubject) -> ReadRight: ...
-    def metadata(self, reader: HeldReader, entry: Entry) -> EntryMetadata: ...
-    def manageable(self, reader: HeldReader, entry: KnowledgeSubject) -> bool: ...
-    def agent_grants(self, agent: str) -> AgentActGrants: ...
-    def owner_email(self, agent: str) -> str | None: ...
+    # [DRIVEN-PORT]: KnowledgeAccess.hold(reader)
+    def hold(self, reader: FileReader | HeldReader) -> HeldReader:
+        """Concept: read, management and sharing facts.
+        Contract: preserves the request reader across access checks.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeAccess.visible_ids(reader, entries)
+    def visible_ids(self, reader: HeldReader, entries: Sequence[Entry]) -> set[str]:
+        """Concept: read, management and sharing facts.
+        Contract: gives the bulk list facts: the ids of the entries the reader may read.
+        Not guaranteed: equal results from bulk and point reads.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeAccess.point(reader, entry)
+    def point(self, reader: HeldReader, entry: KnowledgeSubject) -> ReadRight:
+        """Concept: read, management and sharing facts.
+        Contract: reports denial, access or owner-inherited access to the entry for the reader.
+        Not guaranteed: access that stays current across requests.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeAccess.metadata(reader, entry)
+    def metadata(self, reader: HeldReader, entry: Entry) -> EntryMetadata:
+        """Concept: read, management and sharing facts.
+        Contract: supplies the visible entry's owner, visibility and management fields for the reader.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeAccess.manageable(reader, entry)
+    def manageable(self, reader: HeldReader, entry: KnowledgeSubject) -> bool:
+        """Concept: read, management and sharing facts.
+        Contract: supplies the management fact for artifacts: whether the reader may manage the entry.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeAccess.agent_grants(agent)
+    def agent_grants(self, agent: str) -> AgentActGrants:
+        """Concept: read, management and sharing facts.
+        Contract: supplies who may use the agent (everyone, groups, people, agents), for the wake and tool
+        policy.
+        """
+
+    # [DRIVEN-PORT]: KnowledgeAccess.owner_email(agent)
+    def owner_email(self, agent: str) -> str | None:
+        """Concept: read, management and sharing facts.
+        Contract: returns the email of the agent's owner in the Workspace, or None.
+        """
 
 
 class KnowledgePort(Protocol):
-    def folders(self) -> list[str]: ...
-    def locate_active(self, entry_id: str) -> Entry | None: ...
-    def list_entries(self, reader: FileReader, status: str | None, offset: int, limit: int) -> EntryPage: ...
-    def read_entry(self, reader: FileReader, entry: Entry) -> EntryDocument | None: ...
-    def entry_by_slug(self, slug: str) -> Entry | None: ...
-    def tool_search(self, bot: AgentReader, query: object) -> ToolSearch: ...
-    def tool_read(self, bot: AgentReader, entry_id: object) -> ToolDocument | None: ...
-    def wake_context(self, agent_name: str, message: str, *, titles_only: bool = False) -> str: ...
-    def artifact(self, entry_id: str) -> Entry | None: ...
-    def body(self, entry_id: str) -> str: ...
-    def readable(self, reader: FileReader | HeldReader, entry: KnowledgeSubject) -> bool: ...
-    def manageable(self, reader: FileReader | HeldReader, entry: KnowledgeSubject) -> bool: ...
-    def local_readable(self, reader: FileReader | HeldReader, workspace_id: str, entry_id: str) -> bool: ...
-    def selection(self, ids: Sequence[str], reader: FileReader) -> list[EntryReadFact]: ...
-    def active_facts(self, ids: Sequence[str], reader: FileReader) -> list[tuple[Entry, bool]]: ...
-    def ordered_ids(self, ids: Sequence[str]) -> list[str]: ...
-    def active_references(self, ids: Sequence[str]) -> list[Entry]: ...
-    def configured_entries(self, slugs: Sequence[str]) -> list[Entry]: ...
+    # [DRIVING-PORT]: KnowledgePort.folders()
+    def folders(self) -> list[str]:
+        """Use case: K1.
+        Concept: the folders holding Knowledge entries.
+        Contract: returns the Workspace's folder paths in path order, read on the caller's session, which
+        it does not commit.
+        """
+
+    # [DRIVING-PORT]: KnowledgePort.locate_active(entry_id)
+    def locate_active(self, entry_id: str) -> Entry | None:
+        """Use case: K1.
+        Concept: a Knowledge entry.
+        Contract: locates an active entry by its global id, in any Workspace, before its Workspace is
+        resolved and authorised; None when there is none.
+        """
+
+    # [DRIVING-PORT]: KnowledgePort.list_entries(reader, status, offset, limit)
+    def list_entries(self, reader: FileReader, status: str | None, offset: int, limit: int) -> EntryPage:
+        """Use case: K1.
+        Concept: the Workspace's Knowledge entries.
+        Contract: returns a page of entries with their access metadata and the total. For a machine
+        credential it pages the selected rows in storage and counts active rows for a blank status; for
+        any other reader it filters for readability before paging and counts the filtered rows.
+        """
+
+    # [DRIVING-PORT]: KnowledgePort.read_entry(reader, entry)
+    def read_entry(self, reader: FileReader, entry: Entry) -> EntryDocument | None:
+        """Use case: K1.
+        Concept: a Knowledge entry.
+        Contract: returns the entry with its access metadata and Markdown, or None when the reader may not
+        read it. Point readability is checked before the metadata or the body is read.
+        """
+
+    # [DRIVING-PORT]: KnowledgePort.entry_by_slug(slug)
+    def entry_by_slug(self, slug: str) -> Entry | None:
+        """Use case: K1.
+        Concept: a Knowledge entry.
+        Contract: returns the active entry with the exact slug in the request Workspace, or None.
+        """
+
+    # [DRIVING-PORT]: KnowledgePort.tool_search(bot, query)
+    def tool_search(self, bot: AgentReader, query: object) -> ToolSearch:
+        """Use case: K1.
+        Concept: a bot's search of Knowledge.
+        Contract: returns the words and a lazy sequence of the matching active entries the bot may read,
+        metadata matches before body matches; an excerpt is read only for an emitted body match. A shared
+        bot does not use the access it inherits from its owner; that policy is held for the whole search.
+        """
+
+    # [DRIVING-PORT]: KnowledgePort.tool_read(bot, entry_id)
+    def tool_read(self, bot: AgentReader, entry_id: object) -> ToolDocument | None:
+        """Use case: K1.
+        Concept: a Knowledge entry a bot reads.
+        Contract: returns the active entry of the Workspace that the id or slug names, with a read of its
+        Markdown, when the bot may read it; None for a blank key, an unknown entry or one the bot may not
+        read.
+        """
+
+    # [DRIVING-PORT]: KnowledgePort.wake_context(agent_name, message, *, titles_only)
+    def wake_context(self, agent_name: str, message: str, *, titles_only: bool = False) -> str:
+        """Use case: K1.
+        Concept: the Knowledge that accompanies an agent's wake.
+        Contract: returns the text of the Knowledge the agent may read that bears on the message: entries
+        the message names, whole; a small knowledge base whole; otherwise the entries closest to the
+        message with the other titles. With `titles_only`, titles and update times. It returns an empty
+        string when there is nothing to read or the read fails, which is logged.
+        """
+
+    # [DRIVING-PORT]: KnowledgePort.artifact(entry_id)
+    def artifact(self, entry_id: str) -> Entry | None:
+        """Use case: K1.
+        Concept: a Knowledge entry as a shareable artifact.
+        Contract: returns the entry with the id, in any Workspace and any status, or None. Sharing's
+        public-share adapter (app/infrastructure/postgres/public_shares.py) calls it.
+        """
+
+    # [DRIVING-PORT]: KnowledgePort.body(entry_id)
+    def body(self, entry_id: str) -> str:
+        """Use case: K1.
+        Concept: a Knowledge entry's Markdown.
+        Contract: returns the entry's current Markdown, or an empty string, with no access check. Agent
+        Profile and Sharing's public-share adapter call it.
+        """
+
+    # [DRIVING-PORT]: KnowledgePort.readable(reader, entry)
+    def readable(self, reader: FileReader | HeldReader, entry: KnowledgeSubject) -> bool:
+        """Use case: K1.
+        Concept: who may read a Knowledge entry.
+        Contract: answers whether the reader may read the entry, directly or through its owner. Sharing's
+        public-share adapter (app/infrastructure/postgres/public_shares.py) calls it.
+        """
+
+    # [DRIVING-PORT]: KnowledgePort.manageable(reader, entry)
+    def manageable(self, reader: FileReader | HeldReader, entry: KnowledgeSubject) -> bool:
+        """Use case: K1.
+        Concept: who may manage a Knowledge entry.
+        Contract: answers whether the reader may manage the entry. Sharing's public-share adapter
+        (app/infrastructure/postgres/public_shares.py) calls it.
+        """
+
+    # [DRIVING-PORT]: KnowledgePort.local_readable(reader, workspace_id, entry_id)
+    def local_readable(self, reader: FileReader | HeldReader, workspace_id: str, entry_id: str) -> bool:
+        """Use case: K1.
+        Concept: who may read a Knowledge entry.
+        Contract: answers whether the id names an active entry of that Workspace that the reader may read.
+        Thread Access calls it.
+        """
+
+    # [DRIVING-PORT]: KnowledgePort.selection(ids, reader)
+    def selection(self, ids: Sequence[str], reader: FileReader) -> list[EntryReadFact]:
+        """Use case: K1.
+        Concept: Knowledge entries selected for an issue.
+        Contract: returns a fact for each id that names an entry of the Workspace, with the reader's
+        readability. Readability is not evaluated when the selection contains a missing or inactive entry,
+        nor after the first unreadable one. Issues' attachment adapter
+        (app/infrastructure/postgres/issues.py) calls it.
+        """
+
+    # [DRIVING-PORT]: KnowledgePort.active_facts(ids, reader)
+    def active_facts(self, ids: Sequence[str], reader: FileReader) -> list[tuple[Entry, bool]]:
+        """Use case: K1.
+        Concept: Knowledge entries referenced by an issue discussion.
+        Contract: returns the active entries of the Workspace among the ids, each with whether the reader
+        may read it. Issues' discussion adapter (app/infrastructure/postgres/issue_discussion.py) calls it.
+        """
+
+    # [DRIVING-PORT]: KnowledgePort.ordered_ids(ids)
+    def ordered_ids(self, ids: Sequence[str]) -> list[str]:
+        """Use case: K1.
+        Concept: Knowledge entries referenced by a Task or a Workflow.
+        Contract: returns the ids that name an active entry of the Workspace, in the order given. Tasks and
+        Workflow call it.
+        """
+
+    # [DRIVING-PORT]: KnowledgePort.active_references(ids)
+    def active_references(self, ids: Sequence[str]) -> list[Entry]:
+        """Use case: K1.
+        Concept: Knowledge entries referenced by a Task or a Workflow.
+        Contract: returns the active entries of the Workspace among the ids, in the order given. Workflow
+        (app/services/workflow.py) and Issues' discussion adapter call it.
+        """
+
+    # [DRIVING-PORT]: KnowledgePort.configured_entries(slugs)
+    def configured_entries(self, slugs: Sequence[str]) -> list[Entry]:
+        """Use case: K1.
+        Concept: the Knowledge entries an agent's profile names.
+        Contract: returns the active entries of the Workspace among the slugs, in the order given. Agent
+        Profile calls it.
+        """
 
 
 _ALL_UNDER = 12_000   # a small knowledge base goes along whole

@@ -124,73 +124,373 @@ class WorkRequest:
 
 
 class IssueDiscussionWork(UnitOfWork, Protocol):
-    def commit_copy(self) -> None: ...
+    # [DRIVEN-PORT]: IssueDiscussionWork.commit_copy()
+    def commit_copy(self) -> None:
+        """Concept: the unit of work of a copied result.
+        Contract: commits as `UnitOfWork.commit` does and raises a copy collision when the commit breaks a
+        uniqueness rule of the store.
+        """
 
 
 class IssueSharingStore(Protocol):
-    def authors(self, issue: IssueRecord) -> list[IssueAuthor]: ...
-    def sharing(self, issue: IssueRecord, person_email: str) -> SharingMode: ...
-    def issued_shares(self) -> list[tuple[str, IssueRecord]]: ...
-    def active_agents(self) -> list[RequestAgent]: ...
-    def issue_for_room(self, room: LinkedIssueRoom, *, task_room: bool) -> IssueRecord | None: ...
+    # [DRIVEN-PORT]: IssueSharingStore.authors(issue)
+    def authors(self, issue: IssueRecord) -> list[IssueAuthor]:
+        """Concept: an issue's authors, its sharing preferences and the issue of a work room.
+        Contract: loads the authors of the issue's saved comments, one per comment.
+        """
+
+    # [DRIVEN-PORT]: IssueSharingStore.sharing(issue, person_email)
+    def sharing(self, issue: IssueRecord, person_email: str) -> SharingMode:
+        """Concept: an issue's authors, its sharing preferences and the issue of a work room.
+        Contract: reads the person's issue-sharing preference; "no" when none is saved.
+        """
+
+    # [DRIVEN-PORT]: IssueSharingStore.issued_shares()
+    def issued_shares(self) -> list[tuple[str, IssueRecord]]:
+        """Concept: an issue's authors, its sharing preferences and the issue of a work room.
+        Contract: lists the Workspace's enabled issue-sharing preferences (yes or approval), each as the
+        owner's email with its issue.
+        """
+
+    # [DRIVEN-PORT]: IssueSharingStore.active_agents()
+    def active_agents(self) -> list[RequestAgent]:
+        """Concept: an issue's authors, its sharing preferences and the issue of a work room.
+        Contract: lists the Workspace's agents that are not removed.
+        """
+
+    # [DRIVEN-PORT]: IssueSharingStore.issue_for_room(room, *, task_room)
+    def issue_for_room(self, room: LinkedIssueRoom, *, task_room: bool) -> IssueRecord | None:
+        """Concept: an issue's authors, its sharing preferences and the issue of a work room.
+        Contract: reads the issue linked to the specified work room, or with `task_room` the issue of the
+        Task whose room it is; None when there is none.
+        """
 
 
 class IssueDiscussionStore(IssueSharingStore, Protocol):
-    def copied(self, issue_key: str, event_id: str) -> dict | None: ...
+    # [DRIVEN-PORT]: IssueDiscussionStore.copied(issue_key, event_id)
+    def copied(self, issue_key: str, event_id: str) -> dict | None:
+        """Concept: stored discussion, roster and linked work.
+        Contract: finds a saved copy by issue id and source receipt id and returns its saved fields, or
+        None.
+        Not guaranteed: an issue number being usable as the stored issue id for a copy-collision lookup.
+        """
+
+    # [DRIVEN-PORT]: IssueDiscussionStore.append(issue, author, text, file_ids, source_event_id)
     def append(self, issue: IssueRecord, author: IssueAuthor, text: str, file_ids: list[str],
-               source_event_id: str | None) -> object: ...
-    def comment_receipt(self, comment: object) -> dict: ...
-    def discussion(self, issue: IssueRecord, rooms: list[LinkedIssueRoom], limit: int | None = None) -> list[dict]: ...
-    def latest(self, rooms: list[LinkedIssueRoom]) -> dict[str, dict]: ...
-    def save_sharing(self, issue: IssueRecord, person_email: str, mode: SharingMode) -> None: ...
-    def stage_task_work_link(self, issue_id: str, room_name: str) -> None: ...
-    def issue_by_id(self, issue_id: str) -> IssueRecord | None: ...
-    def task_context(self, issue_id: str) -> tuple[IssueRecord | None, list[tuple[str, str]]]: ...
-    def knowledge_references(self, ids: Sequence[str]) -> list[KnowledgeView]: ...
-    def ordered_files(self, ids: Sequence[str]) -> list[FileView]: ...
+               source_event_id: str | None) -> object:
+        """Concept: stored discussion, roster and linked work.
+        Contract: stages a comment, or a result when it has a source event id, with its files and its issue
+        activity, in the unit of work; returns the staged comment.
+        """
+
+    # [DRIVEN-PORT]: IssueDiscussionStore.comment_receipt(comment)
+    def comment_receipt(self, comment: object) -> dict:
+        """Concept: stored discussion, roster and linked work.
+        Contract: returns the saved fields of a comment.
+        """
+
+    # [DRIVEN-PORT]: IssueDiscussionStore.discussion(issue, rooms, limit)
+    def discussion(self, issue: IssueRecord, rooms: list[LinkedIssueRoom], limit: int | None = None) -> list[dict]:
+        """Concept: stored discussion, roster and linked work.
+        Contract: loads the issue's comments and the eligible work replies in the supplied rooms, up to the
+        limit when given.
+        """
+
+    # [DRIVEN-PORT]: IssueDiscussionStore.latest(rooms)
+    def latest(self, rooms: list[LinkedIssueRoom]) -> dict[str, dict]:
+        """Concept: stored discussion, roster and linked work.
+        Contract: returns the latest agent reply per requested room, by room name, with its id, author and
+        content.
+        """
+
+    # [DRIVEN-PORT]: IssueDiscussionStore.save_sharing(issue, person_email, mode)
+    def save_sharing(self, issue: IssueRecord, person_email: str, mode: SharingMode) -> None:
+        """Concept: stored discussion, roster and linked work.
+        Contract: stages the person's issue-sharing preference, in the unit of work.
+        """
+
+    # [DRIVEN-PORT]: IssueDiscussionStore.stage_task_work_link(issue_id, room_name)
+    def stage_task_work_link(self, issue_id: str, room_name: str) -> None:
+        """Concept: stored discussion, roster and linked work.
+        Contract: stages an absent link between the issue and the named room, without a commit or an
+        activity change. It stages nothing when the issue or the room is not found in the Workspace.
+        """
+
+    # [DRIVEN-PORT]: IssueDiscussionStore.issue_by_id(issue_id)
+    def issue_by_id(self, issue_id: str) -> IssueRecord | None:
+        """Concept: stored discussion, roster and linked work.
+        Contract: finds the issue of the Workspace by its stored id, or None.
+        """
+
+    # [DRIVEN-PORT]: IssueDiscussionStore.task_context(issue_id)
+    def task_context(self, issue_id: str) -> tuple[IssueRecord | None, list[tuple[str, str]]]:
+        """Concept: stored discussion, roster and linked work.
+        Contract: reads the issue and its ten most recent non-status comments, newest first, for the Task;
+        no issue and no comments when the issue is not found.
+        """
+
+    # [DRIVEN-PORT]: IssueDiscussionStore.knowledge_references(ids)
+    def knowledge_references(self, ids: Sequence[str]) -> list[KnowledgeView]:
+        """Concept: stored discussion, roster and linked work.
+        Contract: returns the active Knowledge entries among the ids, through Knowledge's
+        `active_references`.
+        """
+
+    # [DRIVEN-PORT]: IssueDiscussionStore.ordered_files(ids)
+    def ordered_files(self, ids: Sequence[str]) -> list[FileView]:
+        """Concept: stored discussion, roster and linked work.
+        Contract: returns the active files among the ids, in the requested order.
+        """
 
 
 class IssueRequestRight(Protocol):
-    def can_request(self, agent: RequestAgent, email: str | None) -> RequestRight: ...
+    # [DRIVEN-PORT]: IssueRequestRight.can_request(agent, email)
+    def can_request(self, agent: RequestAgent, email: str | None) -> RequestRight:
+        """Concept: the right to ask an agent on an issue.
+        Contract: returns whether the agent is the personal assistant and whether the person holds an
+        explicit act right on the agent, read through `access_model.explain` and `personal_assistant.is_yumi`
+        without room sharing. A removed agent, the personal assistant and a caller with no email have no
+        grant. Sharing/Workspace push 2 moves the `explain` read.
+        Not guaranteed: that the right stays true after the request's transaction.
+        """
 
 
 class IssueDiscussionAccess(IssueRequestRight, Protocol):
-    def participant(self, kind: str, key: str) -> ParticipantFact | None: ...
-    def owner_name(self, email: str | None) -> str | None: ...
-    def file_facts(self, ids: Sequence[str], reader: Principal) -> list[tuple[FileView, bool]]: ...
-    def knowledge_facts(self, ids: Sequence[str], reader: Principal) -> list[tuple[KnowledgeView, bool]]: ...
+    # [DRIVEN-PORT]: IssueDiscussionAccess.participant(kind, key)
+    def participant(self, kind: str, key: str) -> ParticipantFact | None:
+        """Concept: visibility, membership and request-right facts.
+        Contract: returns the person's Workspace membership, or the agent's status and personal-assistant
+        identity; None for a person who is not a member or an agent that is not one. It checks the agent's
+        identity through `personal_assistant.is_yumi` until the personal assistant's rules move.
+        Not guaranteed: that an eligible agent is online.
+        """
+
+    # [DRIVEN-PORT]: IssueDiscussionAccess.owner_name(email)
+    def owner_name(self, email: str | None) -> str | None:
+        """Concept: visibility, membership and request-right facts.
+        Contract: reads the agent owner's display name from the user record when present.
+        """
+
+    # [DRIVEN-PORT]: IssueDiscussionAccess.file_facts(ids, reader)
+    def file_facts(self, ids: Sequence[str], reader: Principal) -> list[tuple[FileView, bool]]:
+        """Concept: visibility, membership and request-right facts.
+        Contract: returns the active files among the ids with the caller's read access, through Files'
+        FileAccess with one held reader for the selection.
+        Not guaranteed: that a fact stays true after the request's transaction.
+        """
+
+    # [DRIVEN-PORT]: IssueDiscussionAccess.knowledge_facts(ids, reader)
+    def knowledge_facts(self, ids: Sequence[str], reader: Principal) -> list[tuple[KnowledgeView, bool]]:
+        """Concept: visibility, membership and request-right facts.
+        Contract: returns the active Knowledge entries among the ids with the caller's read access, through
+        Knowledge's `active_facts`.
+        Not guaranteed: that a fact stays true after the request's transaction.
+        """
 
 
 class IssueWorkRooms(Protocol):
-    def workspace_id(self) -> str: ...
-    def event_write_allowed(self) -> bool: ...
-    def stage_room(self, request: WorkRequest) -> str: ...
-    def stage_post(self, room: str, request: WorkRequest, content: str, files: list[FileView]) -> Message: ...
+    # [DRIVEN-PORT]: IssueWorkRooms.workspace_id()
+    def workspace_id(self) -> str:
+        """Concept: the work room of an issue request and its post.
+        Contract: names the Workspace of the operation's scope.
+        """
+
+    # [DRIVEN-PORT]: IssueWorkRooms.event_write_allowed()
+    def event_write_allowed(self) -> bool:
+        """Concept: the work room of an issue request and its post.
+        Contract: asks SharedEventAccess whether the Workspace's current shared credential may write an
+        event.
+        """
+
+    # [DRIVEN-PORT]: IssueWorkRooms.stage_room(request)
+    def stage_room(self, request: WorkRequest) -> str:
+        """Concept: the work room of an issue request and its post.
+        Contract: stages a public work room with the request's title and agents through Room's
+        `stage_create_room`, in the caller's unit of work, and returns its new name. A person named by
+        email owns the room.
+        Not guaranteed: a commit; that Room accepts the room.
+        """
+
+    # [DRIVEN-PORT]: IssueWorkRooms.stage_post(room, request, content, files)
+    def stage_post(self, room: str, request: WorkRequest, content: str, files: list[FileView]) -> Message:
+        """Concept: the work room of an issue request and its post.
+        Contract: stages the kickoff or continuation in the room through Room's `stage_message`, with the
+        shared Workspace credential and the leading-mention rule, addressed to the request's agents, in the
+        caller's transaction. It returns the staged message. Room can hold the request for approval.
+        Not guaranteed: a commit; that Room accepts the post.
+        """
 
 
 class IssueDiscussionSignals(IssueSignals, Protocol):
-    def result_shared(self, issue: IssueRecord, sharer: IssueAuthor, result_author: IssueAuthor, content: str) -> None: ...
-    def participants_added(self, issue: IssueRecord, author: IssueAuthor, recipients: set[str]) -> None: ...
+    # [DRIVEN-PORT]: IssueDiscussionSignals.result_shared(issue, sharer, result_author, content)
+    def result_shared(self, issue: IssueRecord, sharer: IssueAuthor, result_author: IssueAuthor, content: str) -> None:
+        """Concept: an issue discussion's in-app notifications.
+        Contract: stages a notification for followers when an agent result is copied, in the issue's unit
+        of work. The actor and people without Workspace membership are excluded.
+        Not guaranteed: device push for an issue notification.
+        """
+
+    # [DRIVEN-PORT]: IssueDiscussionSignals.participants_added(issue, author, recipients)
+    def participants_added(self, issue: IssueRecord, author: IssueAuthor, recipients: set[str]) -> None:
+        """Concept: an issue discussion's in-app notifications.
+        Contract: stages a notification for newly added followers, in the issue's unit of work. The actor
+        and people without Workspace membership are excluded.
+        Not guaranteed: device push for an issue notification.
+        """
 
 
 class IssueDiscussionPort(Protocol):
-    def comment(self, key: str, author: IssueAuthor | None, reader: Principal, draft: CommentDraft) -> CommentReceipt: ...
-    def copy_linked_result(self, key: str, author: IssueAuthor | None, reader: Principal,
-                           event_id: str, draft: CommentDraft) -> CommentReceipt: ...
-    def bot_comment(self, number: int | str | None, agent: str, text: str) -> IssueRecord: ...
-    def link_room(self, key: str, reader: Principal, room: str) -> None: ...
-    def add_participants(self, key: str, author: IssueAuthor, entries: list[ParticipantEntry]) -> list[RosterEntry]: ...
-    def remove_agent(self, key: str, entry: ParticipantEntry) -> None: ...
-    def set_agent_sharing(self, key: str, person: IssueAuthor | None, mode: SharingMode) -> None: ...
-    def read_discussion(self, key: str, reader: Principal) -> IssueReadback: ...
-    def stage_task_work_link(self, issue_id: str, room_name: str) -> None: ...
-    def task_context(self, issue_id: str | None, knowledge_ids: Sequence[str]) -> str: ...
-    def task_attachments(self, issue_id: str | None, file_ids: Sequence[str]) -> list[FileView]: ...
+    # [DRIVING-PORT]: IssueDiscussionPort.comment(key, author, reader, draft)
+    def comment(self, key: str, author: IssueAuthor | None, reader: Principal, draft: CommentDraft) -> CommentReceipt:
+        """Use case: I2.
+        Concept: a comment on an issue, optionally asking agents to work in a linked room.
+        Contract: in one unit of work, locks the issue and commits the comment, the issue activity, the
+        attachment visibility changes and its signals together. Agents tagged in a human comment are then
+        asked to work: after the commit, and each in its own unit of work, a work room is created and
+        linked when none fits, the kickoff or continuation is posted, and the issue moves from open to in
+        progress. A failure of one of these effects keeps the saved comment and is reported in the
+        receipt's dispatch error. It refuses a missing issue, a missing, hidden or wrong reply reference
+        and an unavailable attachment ("missing"); an empty comment, a source that may not comment and tags
+        that do not fit the reply's room ("invalid"); an inactive or service room and a tag in a closed
+        issue ("conflict"); and a private attachment the caller may not share ("forbidden").
+        Not guaranteed: that the tagged work starts.
+        """
 
-    def issue_for_room(self, room: LinkedIssueRoom | None) -> IssueRecord | None: ...
-    def request_access(self, issue: IssueRecord, agent: RequestAgent | None, email: str | None) -> SharingMode: ...
-    def shared_agents(self) -> set[str]: ...
-    def people(self, issue: IssueRecord) -> set[str]: ...
+    # [DRIVING-PORT]: IssueDiscussionPort.copy_linked_result(key, author, reader, event_id, draft)
+    def copy_linked_result(self, key: str, author: IssueAuthor | None, reader: Principal,
+                           event_id: str, draft: CommentDraft) -> CommentReceipt:
+        """Use case: I2.
+        Concept: a linked agent result copied into the issue by its source event id.
+        Contract: in one unit of work, locks the issue and commits a copy of a qualifying agent chat of a
+        visible linked room, under the event's author, with its source id and the follower signals. A
+        result already copied returns the stored receipt and rolls back to release the lock. When the
+        commit collides with another copy of the same result, it rolls back and returns the winner's
+        receipt. It refuses a missing issue and a refused source ("missing"), and attachments, a reply
+        reference, Knowledge references or an empty result ("invalid").
+        """
+
+    # [DRIVING-PORT]: IssueDiscussionPort.bot_comment(number, agent, text)
+    def bot_comment(self, number: int | str | None, agent: str, text: str) -> IssueRecord:
+        """Use case: I2.
+        Concept: a comment an agent leaves on an issue with its tool.
+        Contract: in one unit of work, saves the text as the agent's comment with the issue signals and
+        commits; returns the issue. It starts no work. It refuses an empty text and a missing or invalid
+        number ("invalid"), and a number no issue uses ("missing").
+        """
+
+    # [DRIVING-PORT]: IssueDiscussionPort.link_room(key, reader, room)
+    def link_room(self, key: str, reader: Principal, room: str) -> None:
+        """Use case: I2.
+        Concept: a room linked to an issue.
+        Contract: in one unit of work, locks the issue, links the named room and commits. Linking is
+        idempotent for the link and updates the issue's activity time on every successful request. It
+        refuses a missing issue, then a room that is missing, deleted or hidden from the reader
+        ("missing").
+        """
+
+    # [DRIVING-PORT]: IssueDiscussionPort.add_participants(key, author, entries)
+    def add_participants(self, key: str, author: IssueAuthor, entries: list[ParticipantEntry]) -> list[RosterEntry]:
+        """Use case: I2.
+        Concept: people or agents added to an issue's roster.
+        Contract: in one unit of work, locks the issue, adds the entries to its roster, notifies the newly
+        added followers and commits; returns the roster. No participant is added when any proposed addition
+        is refused. It refuses a missing issue ("missing"), the personal assistant ("forbidden"), and a
+        person who is not a Workspace member or an agent that is missing or removed ("invalid").
+        """
+
+    # [DRIVING-PORT]: IssueDiscussionPort.remove_agent(key, entry)
+    def remove_agent(self, key: str, entry: ParticipantEntry) -> None:
+        """Use case: I2.
+        Concept: an agent removed from an issue's roster.
+        Contract: in one unit of work, locks the issue, adds a removal entry for the agent, even for a name
+        absent from the roster, and commits. It refuses a missing issue ("missing") and the removal of a
+        person ("invalid").
+        """
+
+    # [DRIVING-PORT]: IssueDiscussionPort.set_agent_sharing(key, person, mode)
+    def set_agent_sharing(self, key: str, person: IssueAuthor | None, mode: SharingMode) -> None:
+        """Use case: I2.
+        Concept: a person's request rule for their own agents on an issue.
+        Contract: in one unit of work, locks the issue, saves the person's preference, adds the person to
+        the roster, keeps the issue's activity time and commits. It refuses a missing issue ("missing") and
+        an unsigned caller ("forbidden").
+        """
+
+    # [DRIVING-PORT]: IssueDiscussionPort.read_discussion(key, reader)
+    def read_discussion(self, key: str, reader: Principal) -> IssueReadback:
+        """Use case: I2.
+        Concept: an issue with its discussion.
+        Contract: returns the issue, its effective roster, its attached Files and Knowledge that the reader
+        may read, and its discussion: the stored comments, the issue-request approvals in the linked rooms
+        the reader can read and the agent chat of those work rooms, ordered by creation time then id. A
+        stored copy suppresses the projection of the same result. It commits nothing. It refuses a missing
+        issue ("missing").
+        """
+
+    # [DRIVING-PORT]: IssueDiscussionPort.stage_task_work_link(issue_id, room_name)
+    def stage_task_work_link(self, issue_id: str, room_name: str) -> None:
+        """Use case: I2.
+        Concept: a Task's work room linked to its issue.
+        Contract: stages the link between the issue and the named room in the caller's transaction, without
+        opening or committing a unit of work and without updating issue activity. Task assignment's adapter
+        (app/infrastructure/postgres/task_assignment.py) calls it.
+        Not guaranteed: a commit.
+        """
+
+    # [DRIVING-PORT]: IssueDiscussionPort.task_context(issue_id, knowledge_ids)
+    def task_context(self, issue_id: str | None, knowledge_ids: Sequence[str]) -> str:
+        """Use case: I2.
+        Concept: the issue and Knowledge context of a Task's kickoff.
+        Contract: returns the text of the issue with its latest comments and the named active Knowledge
+        entries, read on the caller's session. Task assignment's adapter
+        (app/infrastructure/postgres/task_assignment.py) calls it.
+        """
+
+    # [DRIVING-PORT]: IssueDiscussionPort.task_attachments(issue_id, file_ids)
+    def task_attachments(self, issue_id: str | None, file_ids: Sequence[str]) -> list[FileView]:
+        """Use case: I2.
+        Concept: the files a Task's kickoff carries.
+        Contract: returns the active files among the Task's own and its issue's, read on the caller's
+        session. Task assignment's adapter (app/infrastructure/postgres/task_assignment.py) calls it.
+        """
+
+    # [DRIVING-PORT]: IssueDiscussionPort.issue_for_room(room)
+    def issue_for_room(self, room: LinkedIssueRoom | None) -> IssueRecord | None:
+        """Use case: I2.
+        Concept: the issue attached to a work room.
+        Contract: returns the issue linked to the work room or to its Task, or None, read on the caller's
+        session with no commit or rollback. It answers None, reading nothing, for a room whose name is not
+        a task room's or an issue work room's. Room routing and approval also call it.
+        """
+
+    # [DRIVING-PORT]: IssueDiscussionPort.request_access(issue, agent, email)
+    def request_access(self, issue: IssueRecord, agent: RequestAgent | None, email: str | None) -> SharingMode:
+        """Use case: I2.
+        Concept: whether an agent can be asked to work on an issue.
+        Contract: returns yes, approval or no. An explicit agent work right is enough; otherwise the
+        requester, the owner and the agent must belong to the effective roster, taken from all linked rooms
+        that are not deleted, and the owner's issue preference decides. The personal assistant cannot be
+        requested. It reads on the caller's session with no commit or rollback. Room routing and approval,
+        Tasks and Sharing also call it.
+        Not guaranteed: that the right stays true after the read.
+        """
+
+    # [DRIVING-PORT]: IssueDiscussionPort.shared_agents()
+    def shared_agents(self) -> set[str]:
+        """Use case: I2.
+        Concept: the agents shared through issues.
+        Contract: returns the names of the agents that are not removed whose owner enabled issue sharing on
+        an issue where both the owner and the agent are in the effective roster. It reads on the caller's
+        session with no commit or rollback.
+        """
+
+    # [DRIVING-PORT]: IssueDiscussionPort.people(issue)
+    def people(self, issue: IssueRecord) -> set[str]:
+        """Use case: I2.
+        Concept: the people in an issue's effective roster.
+        Contract: returns the people in the issue's effective roster, taken from its linked rooms and its
+        comment authors, read on the caller's session. Approval also calls it.
+        """
 
 
 def effective_roster(creator: IssueAuthor, authors: Sequence[IssueAuthor], rooms: Sequence[LinkedIssueRoom],
