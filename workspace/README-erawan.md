@@ -454,9 +454,10 @@ these steps (`frontend/components/connect/bot-link-setup.tsx`):
    ticked. A ticked one needs its room before Done saves the choices.
 
 Later, the same card shows the routines and their last run. New routines carry
-a New badge. Save and Disconnect are on the card. The old key form stays one
-link away ("Connect with a key instead") until Erawan OPS pairs by code
-everywhere.
+a New badge. Save and Disconnect are on the card. Erawan OPS pairs only with a
+code (founder, 2026-12-10): Erawan no longer makes an `eops_` key by hand, so
+the card has no key form; the Workspace still accepts the key the bot sends
+as `answer_key`.
 
 **The team** uses these routes, as a signed-in member:
 

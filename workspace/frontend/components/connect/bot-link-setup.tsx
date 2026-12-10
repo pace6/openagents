@@ -78,13 +78,11 @@ function left(expiresAt: string, now: number) {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
 }
 
-export function BotLinkSetup({ label, legacyAgent, canUseKey, onUseKey }: {
+export function BotLinkSetup({ label, legacyAgent }: {
   /** The bot's name as people know it, e.g. "Erawan OPS". */
   label: string;
   /** An agent of this kind already here by key: the code reconnects it instead of adding another. */
   legacyAgent?: string | null;
-  canUseKey?: boolean;
-  onUseKey?: () => void;
 }) {
   const t = useT();
   const rooms = useRooms();
@@ -199,11 +197,6 @@ export function BotLinkSetup({ label, legacyAgent, canUseKey, onUseKey }: {
         {minting && <Spinner data-icon="inline-start" />}
         {legacyAgent ? t('connect.botLinkReconnect') : t('connect.botLinkGetCode')}
       </Button>
-      {canUseKey && onUseKey && (
-        <Button variant="link" size="xs" className="h-auto self-start px-0 text-muted-foreground" onClick={onUseKey}>
-          {t('connect.botLinkUseKey')}
-        </Button>
-      )}
     </CardContent>
   );
 }

@@ -86,16 +86,13 @@ export function CloudAgentsTab({
 }) {
   const t = useT();
   const isTokenPay = selectedProvider === 'tokenpay';
-  // Erawan OPS brings its own routines: it pairs with a code. The key form stays one link away until
-  // every Erawan OPS has moved over to the code.
-  const [erawanOpsByKey, setErawanOpsByKey] = useState(false);
   const isHermes = selectedProvider === 'hermes';
   // Somebody's own Pixel Bot: a connection token from the Pixel Bot app, nothing else.
   const isChangbot = selectedProvider === 'changbot';
-  // Erawan OPS, the operators' agent: a key from the ops page, nothing else.
-  const isErawanOps = selectedProvider === 'erawanops';
-  const isTokenOnly = isChangbot || isErawanOps;
-  const erawanOpsLink = isErawanOps && !erawanOpsByKey;
+  // Erawan OPS, the operators' agent, brings its own routines and pairs only with a code (Erawan
+  // makes no key by hand any more, founder 2026-12-10).
+  const erawanOpsLink = selectedProvider === 'erawanops';
+  const isTokenOnly = isChangbot;
   const legacyErawanOps = cloudAgents.find((agent) => agent.provider === 'erawanops')?.agentName ?? null;
   // Somebody's own Grok Bot: a plugin and a webhook routine, set up in steps.
   const isGrokbot = selectedProvider === 'grokbot';
@@ -137,15 +134,14 @@ export function CloudAgentsTab({
               {selectedProviderInfo.label}
             </CardTitle>
             <CardDescription>
-              {isGrokbot ? t('connect.grokSubtitle') : isChangbot ? t('connect.changbotSubtitle') : erawanOpsLink ? t('connect.botLinkSubtitle') : isErawanOps ? t('connect.erawanopsSubtitle') : isHermes ? t('connect.hermesSubtitle') : isCustomProvider ? t('connect.customSubtitle') : t('connect.providerSubtitle')}
+              {isGrokbot ? t('connect.grokSubtitle') : isChangbot ? t('connect.changbotSubtitle') : erawanOpsLink ? t('connect.botLinkSubtitle') : isHermes ? t('connect.hermesSubtitle') : isCustomProvider ? t('connect.customSubtitle') : t('connect.providerSubtitle')}
             </CardDescription>
           </CardHeader>
 
           {isGrokbot ? (
             <GrokBotSetup onAdded={onGrokAdded} onDone={() => onSelectProvider(null)} />
           ) : erawanOpsLink ? (
-            <BotLinkSetup label={selectedProviderInfo.label} legacyAgent={legacyErawanOps}
-              canUseKey onUseKey={() => setErawanOpsByKey(true)} />
+            <BotLinkSetup label={selectedProviderInfo.label} legacyAgent={legacyErawanOps} />
           ) : (
           <CardContent className="flex flex-col gap-4">
             {isTokenPay && (
@@ -280,13 +276,6 @@ export function CloudAgentsTab({
               />
               {isHermes && <FieldDescription>{t('connect.hermesKeyHint')}</FieldDescription>}
               {isChangbot && <FieldDescription>{t('connect.changbotTokenHint')}</FieldDescription>}
-              {isErawanOps && <FieldDescription>{t('connect.erawanopsKeyHint')}</FieldDescription>}
-              {isErawanOps && (
-                <Button variant="link" size="xs" className="h-auto self-start px-0 text-muted-foreground"
-                  onClick={() => setErawanOpsByKey(false)}>
-                  {t('connect.botLinkUseCode')}
-                </Button>
-              )}
             </Field>}
 
             {/* Advanced */}
