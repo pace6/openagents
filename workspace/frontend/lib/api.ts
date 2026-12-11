@@ -515,7 +515,7 @@ class WorkspaceApi {
     return res.bots;
   }
 
-  async chooseBotRoutine(agentName: string, key: string, choice: { taken?: boolean; room?: string }): Promise<BotRoutineItem> {
+  async chooseBotRoutine(agentName: string, key: string, choice: { taken?: boolean; room?: string; dm?: boolean }): Promise<BotRoutineItem> {
     return this.request<BotRoutineItem>(
       `/v1/bot-routines/${encodeURIComponent(agentName)}/${encodeURIComponent(key)}?network=${this.requireWorkspace()}`,
       { method: 'PATCH', body: JSON.stringify(choice) },

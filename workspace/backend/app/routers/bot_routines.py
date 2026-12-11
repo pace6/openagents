@@ -4,7 +4,7 @@ Team side, a signed-in member of the Workspace:
   POST   /v1/workspaces/{id}/bot-pairing-codes        {} or {reconnect: agent_name}; {room} optional
   GET    /v1/workspaces/{id}/bot-pairing-codes/{code}  has the bot redeemed it?
   GET    /v1/bot-routines?network=                     linked bots, their routines and latest runs
-  PATCH  /v1/bot-routines/{agent}/{key}?network=       {taken, room}
+  PATCH  /v1/bot-routines/{agent}/{key}?network=       {taken, room} or {taken, dm: true} (the caller's DM)
   GET    /v1/bot-routines/{agent}/{key}/runs?network=
   DELETE /v1/bot-links/{agent}?network=                disconnect
   POST   /v1/workspaces/{id}/bot-pairing-codes        {source: true}: a code that connects a bot source
@@ -96,6 +96,7 @@ class RunRequest(BaseModel):
 class ChoiceRequest(BaseModel):
     taken: bool | None = None
     room: str | None = None
+    dm: bool | None = None
 
 
 # ── team side ───────────────────────────────────────────────────────────────
@@ -139,7 +140,7 @@ def choose(body: ChoiceRequest, agent_name: str = Path(...), key: str = Path(...
            db: Session = Depends(get_db), authorization: str | None = Header(None)):
     try:
         with member_request(db, network, authorization, commit=True) as (ops, member):
-            routine = ops.choose(member, agent_name, key, TeamChoice(body.taken, body.room))
+            routine = ops.choose(member, agent_name, key, TeamChoice(body.taken, body.room, body.dm))
     except BotRoutineRejected as exc:
         return bot_refusal(exc)
     return success_response(routine_payload(routine))

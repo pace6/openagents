@@ -9,7 +9,7 @@ from typing import Callable
 from app.access import resolve_current_user
 from app.business.bot_routines import (
     BotLink, BotRoutine, BotRoutinePort, BotRoutineRejected, BotRun, BotSelf, BotSource, Member, Redeemed, RoomName,
-    SourceBot, TeamBot,
+    SourceBot, TeamBot, dm_person,
 )
 from app.response import json_response
 from app.services.workspace_directory import resolve_workspace
@@ -33,6 +33,9 @@ def bind_bot_routines(make_operations, role_of) -> None:
 def _session(db, commit: bool):
     try:
         yield
+    except BotRoutineRejected as exc:
+        db.commit() if exc.keep else db.rollback()
+        raise
     except BaseException:
         db.rollback()
         raise
@@ -98,14 +101,17 @@ def routine_payload(routine: BotRoutine):
     """A routine as the team sees it."""
     return {"agentName": routine.agent_name, "key": routine.key, "name": routine.name, "what": routine.what,
             "schedule": {"cron": routine.cron, "timezone": routine.timezone}, "nextAt": _iso(routine.next_at),
-            "enabled": routine.enabled, "taken": routine.taken, "room": routine.room,
+            "enabled": routine.enabled, "taken": routine.taken,
+            # A routine reports to a room, or to one person's direct message with the bot (dmOf).
+            "room": None if dm_person(routine.room) else routine.room, "dmOf": dm_person(routine.room),
             "decidedAt": _iso(routine.decided_at), "pending": routine.decided_at is None}
 
 
 def bot_payload(routine: BotRoutine):
     """A routine as the bot that declared it sees it: what the team chose."""
     return {"key": routine.key, "name": routine.name, "taken": routine.taken,
-            "room": routine.room if routine.taken else None, "decided": routine.decided_at is not None}
+            "room": routine.room if routine.taken and not dm_person(routine.room) else None,
+            "direct": bool(routine.taken and dm_person(routine.room)), "decided": routine.decided_at is not None}
 
 
 def run_payload(run: BotRun):

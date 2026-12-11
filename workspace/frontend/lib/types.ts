@@ -198,6 +198,8 @@ export interface BotRoutineItem {
   enabled: boolean;
   taken: boolean;
   room: string | null;
+  /** The member whose direct message with the bot it reports to, instead of a room. */
+  dmOf?: string | null;
   decidedAt: string | null;
   pending: boolean;
   lastRun?: BotRoutineRun | null;

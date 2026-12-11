@@ -4,7 +4,8 @@ import uuid
 
 from sqlalchemy import delete, select
 
-from app.business.bot_routines import BotLink, BotRoutine, BotRun, BotSource, PairingCode, RoomName
+from app.business.bot_routines import BotLink, BotRoutine, BotRun, BotSource, PairingCode, RoomName, dm_person
+from app.business.conversations import Message
 from app.business.direct_messages import NO_RESPONSE
 from app.business.room_messages import RoomAddress, RoomPostMessage, RoutingAssignment
 from app.infrastructure.postgres.access_resources import workspace_human_role
@@ -289,16 +290,22 @@ class PostgresBotReportPoster:
     """Post a run's message in its room as the bot, addressed to nobody, in its own unit of work so it reaches
     people live and in their notifications like any bot message."""
 
-    def __init__(self, db, rooms, open_room_scope, work):
+    def __init__(self, db, rooms, open_room_scope, work, direct=None, open_direct_scope=None):
         self.db = db
         self.rooms = rooms
         self.open_room_scope = open_room_scope
         self.work = work
+        # A routine that reports to a person's direct message with the bot posts there (idea/routine-dm.html).
+        self.direct = direct
+        self.open_direct_scope = open_direct_scope
 
     async def post(self, workspace, agent_name, room, text, run_id):
         message_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"pixelteam:bot-run:{workspace}:{agent_name}:{run_id}"))
         if self.db.get(EventRecord, message_id) is not None:
             return message_id
+        person = dm_person(room)
+        if person is not None:
+            return await self._post_direct(workspace, agent_name, person, text, run_id, message_id)
         row = self.db.get(Workspace, workspace)
         event = Event(id=message_id, type="workspace.message.posted", source=f"openagents:{agent_name}",
                       target=f"channel/{room}", payload={"content": text, "message_type": "chat"},
@@ -314,4 +321,16 @@ class PostgresBotReportPoster:
             except Exception:
                 self.work.rollback()
                 raise
+        return message_id
+
+    async def _post_direct(self, workspace, agent_name, person, text, run_id, message_id):
+        if self.direct is None:
+            raise RuntimeError("this Workspace posts no routine report in a direct message")
+        event = Event(id=message_id, type="workspace.message.posted", source=f"openagents:{agent_name}",
+                      target=f"human:{person}", payload={"content": text, "message_type": "chat"},
+                      metadata={"bot_routine_run": run_id, "target_agents": [NO_RESPONSE]}, visibility="direct")
+        message = Message(event.id, workspace, event.type, event.source, event.target, event.timestamp,
+                          event.payload, event.metadata, event.visibility)
+        with self.open_direct_scope(self.db, workspace):
+            await self.direct.send_message(message)
         return message_id

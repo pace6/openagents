@@ -5,7 +5,8 @@
  * ones that join. A ticked bot shows its Routines under it: which the team takes, and the room each reports
  * to. Save pairs the newly ticked bots (the Workspace hands Erawan a code for each), takes the unticked
  * ones out, and saves the routines. The bots run their routines on their own side; the Workspace only
- * posts what they report.
+ * posts what they report. A routine reports to a room or to My chat, the chooser's own direct message with
+ * the bot (founder, 2026-12-11: design B of pixel-team idea/routine-dm.html).
  */
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
@@ -19,8 +20,11 @@ import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
   AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
+import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard';
+import { useMe } from '@/hooks/use-me';
+import { displayNameFromEmail } from '@/lib/collab';
 import { useT } from '@/lib/i18n';
 import { workspaceApi } from '@/lib/api';
 import { useWorkspace } from '@/lib/workspace-context';
@@ -32,7 +36,8 @@ const FRESH_MS = 45000;
 const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
 type Room = { name: string; title: string };
-type Choice = { taken: boolean; room: string | null };
+/** Where a routine reports: a room, or a direct message with the bot (mine, or another member's as it was). */
+type Choice = { taken: boolean; room: string | null; dm: 'mine' | 'theirs' | null };
 /** What the code on screen is for: Erawan itself, or one bot (a key-added agent reconnecting). */
 type CodeFor = { kind: 'source' } | { kind: 'bot'; reconnect: string | null };
 /** One row of Select bots: a bot Erawan lists, or a linked bot it does not. */
@@ -310,6 +315,10 @@ function SelectBots({ rows, source, rooms, fresh, onSaved }: {
 }) {
   const t = useT();
   const schedule = useScheduleText();
+  const { workspace } = useWorkspace();
+  const me = useMe(workspace?.workspaceId);
+  const dmOf = (r: BotRoutineItem): Choice['dm'] =>
+    !r.dmOf ? null : me?.email && r.dmOf.toLowerCase() === me.email.toLowerCase() ? 'mine' : 'theirs';
   const [ticks, setTicks] = useState<Record<string, boolean>>({});
   const [choices, setChoices] = useState<Record<string, Choice>>({});
   const [saving, setSaving] = useState(false);
@@ -318,7 +327,7 @@ function SelectBots({ rows, source, rooms, fresh, onSaved }: {
   const ticked = (row: Row) => ticks[row.agentName] ?? row.link !== null;
   const keyOf = (bot: string, r: BotRoutineItem) => `${bot}/${r.key}`;
   const choiceOf = (bot: LinkedBot, r: BotRoutineItem): Choice =>
-    choices[keyOf(bot.agentName, r)] ?? { taken: r.taken, room: r.room ?? bot.firstRoom };
+    choices[keyOf(bot.agentName, r)] ?? { taken: r.taken, room: r.room ?? (r.dmOf ? null : bot.firstRoom), dm: dmOf(r) };
 
   const toPair = rows.filter((row) => ticked(row) && !row.link);
   const toDrop = rows.filter((row) => !ticked(row) && row.link);
@@ -326,11 +335,15 @@ function SelectBots({ rows, source, rooms, fresh, onSaved }: {
   const routineChanges = kept.flatMap((bot) => bot.routines
     .filter((r) => {
       const c = choices[keyOf(bot.agentName, r)];
-      return (c && (c.taken !== r.taken || c.room !== (r.room ?? bot.firstRoom))) || r.pending;
+      return (c && (c.taken !== r.taken || c.dm !== dmOf(r) || (!c.dm && c.room !== (r.room ?? bot.firstRoom))))
+        || r.pending;
     })
     .map((r) => ({ bot, r })));
   // A routine taken without a room has nowhere to report: Save waits for its room.
-  const roomless = kept.some((bot) => bot.routines.some((r) => { const c = choiceOf(bot, r); return c.taken && !c.room; }));
+  const roomless = kept.some((bot) => bot.routines.some((r) => {
+    const c = choiceOf(bot, r);
+    return c.taken && !c.dm && !c.room;
+  }));
   const changed = toPair.length + toDrop.length + routineChanges.length > 0;
 
   const save = async () => {
@@ -349,7 +362,9 @@ function SelectBots({ rows, source, rooms, fresh, onSaved }: {
       // A new routine left unticked is still a choice: the team saw it and left it.
       for (const { bot, r } of routineChanges) {
         const c = choiceOf(bot, r);
-        await workspaceApi.chooseBotRoutine(bot.agentName, r.key, { taken: c.taken, room: c.room ?? undefined });
+        // Another member's chat stays theirs: only the taken flag changes.
+        await workspaceApi.chooseBotRoutine(bot.agentName, r.key, c.dm === 'mine' ? { taken: c.taken, dm: true }
+          : c.dm === 'theirs' ? { taken: c.taken } : { taken: c.taken, room: c.room ?? undefined });
       }
       setTicks({});
       setChoices({});
@@ -410,10 +425,14 @@ function SelectBots({ rows, source, rooms, fresh, onSaved }: {
                         const status = run ? t(run.status === 'ok' ? 'connect.botLinkStatusOk' : run.status === 'failed' ? 'connect.botLinkStatusFailed' : 'connect.botLinkStatusMissed') : null;
                         const when = run?.dueAt ? new Date(run.dueAt).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
                         const id = `bot-routine-${bot.agentName}-${r.key}`;
+                        const set = (next: Partial<Choice>) =>
+                          setChoices((all) => ({ ...all, [keyOf(bot.agentName, r)]: { ...c, ...next } }));
+                        const theirs = c.dm === 'theirs' && r.dmOf ? displayNameFromEmail(r.dmOf) : null;
                         return (
-                          <div key={r.key} className="flex items-center gap-3 py-2">
+                          <div key={r.key} className="py-2">
+                          <div className="flex items-center gap-3">
                             <Checkbox id={id} checked={c.taken}
-                              onCheckedChange={(v) => setChoices((all) => ({ ...all, [keyOf(bot.agentName, r)]: { ...c, taken: v === true } }))} />
+                              onCheckedChange={(v) => set({ taken: v === true })} />
                             <label htmlFor={id} className="min-w-0 flex-1 cursor-pointer">
                               <div className="flex items-center gap-1.5 text-sm">
                                 <span className="truncate">{r.name}</span>
@@ -424,8 +443,28 @@ function SelectBots({ rows, source, rooms, fresh, onSaved }: {
                                 {r.pending ? ` · ${t('connect.botLinkWaitingForYou')}` : run ? ` · ${t('connect.botLinkLastRan', { when, status: status ?? '' })}` : ''}
                               </div>
                             </label>
-                            <RoomSelect rooms={rooms} value={c.room} disabled={!c.taken} placeholder={t('connect.botLinkPickRoom')}
-                              onChange={(room) => setChoices((all) => ({ ...all, [keyOf(bot.agentName, r)]: { ...c, room } }))} />
+                            {/* Room or My chat, as a segmented control: the room picker shows only for Room. */}
+                            <ToggleGroup type="single" size="sm" spacing={0} disabled={!c.taken}
+                              className="h-8 shrink-0 rounded-md bg-muted p-0.5" aria-label={t('connect.botLinkReportsTo')}
+                              value={c.dm ? 'dm' : 'room'}
+                              onValueChange={(v) => { if (v) set(v === 'dm' ? { dm: c.dm ?? 'mine' } : { dm: null }); }}>
+                              {(['room', 'dm'] as const).map((v) => (
+                                <ToggleGroupItem key={v} value={v}
+                                  className="h-7 rounded-[5px]! px-2.5 text-xs text-muted-foreground data-[state=on]:bg-background data-[state=on]:text-foreground data-[state=on]:shadow-sm">
+                                  {v === 'room' ? t('connect.botLinkRoom')
+                                    : theirs ? t('connect.botLinkTheirChat', { name: theirs }) : t('connect.botLinkMyChat')}
+                                </ToggleGroupItem>
+                              ))}
+                            </ToggleGroup>
+                            {c.dm ? (
+                              <span className="w-40 shrink-0 text-xs text-muted-foreground">
+                                {theirs ? t('connect.botLinkTheirChatNote', { name: theirs }) : t('connect.botLinkMyChatNote')}
+                              </span>
+                            ) : (
+                              <RoomSelect rooms={rooms} value={c.room} disabled={!c.taken} placeholder={t('connect.botLinkPickRoom')}
+                                onChange={(room) => set({ room })} />
+                            )}
+                          </div>
                           </div>
                         );
                       })}

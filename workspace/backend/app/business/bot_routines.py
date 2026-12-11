@@ -37,12 +37,15 @@ SOURCE_RUNS = frozenset({"cloud", "local"})
 
 
 class BotRoutineRejected(ValueError):
-    def __init__(self, status: int, message: str, code: str | None = None, agent_name: str | None = None):
+    def __init__(self, status: int, message: str, code: str | None = None, agent_name: str | None = None,
+                 keep: bool = False):
         super().__init__(message)
         self.status = status
         self.code = code
         # The bot a refusal is about, for a caller that shows it (wrong_bot: the one the code reconnects).
         self.agent_name = agent_name
+        # True: what was saved before the refusal stays (a routine put back to waiting).
+        self.keep = keep
 
 
 def _now() -> datetime:
@@ -202,6 +205,9 @@ class ReportedRun:
 class TeamChoice:
     taken: bool | None = None
     room: str | None = None
+    # True: the routine reports to the chooser's own direct message with the bot, not a room (founder
+    # 2026-12-11, idea/routine-dm.html design B). False with a room moves it back to that room.
+    dm: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -538,6 +544,24 @@ class BotRoutinePort(Protocol):
 
 # ── the operations ──────────────────────────────────────────────────────────
 
+def dm_report_key(email: str, agent_name: str) -> str:
+    """Where a routine reporting to a person's direct message with the bot is kept, as its room."""
+    return "dm:" + ",".join(sorted((f"human:{email.strip().lower()}", f"openagents:{agent_name}")))
+
+
+def dm_person(room: str | None) -> str | None:
+    """The person a routine reports to in a direct message, or None for a room."""
+    if not room or not room.startswith("dm:"):
+        return None
+    person = next((side for side in room[3:].split(",") if side.startswith("human:")), None)
+    return person[len("human:"):] if person else None
+
+
+def _waiting(routine: BotRoutine) -> BotRoutine:
+    """A routine back to waiting for the team: nobody has taken it."""
+    return replace(routine, taken=False, room=None, decided_at=None)
+
+
 def _code() -> str:
     return "".join(secrets.choice(_CODE_ALPHABET) for _ in range(_CODE_LEN))
 
@@ -630,6 +654,9 @@ class BotRoutineOperations:
                 continue
             rows = []
             for routine in self.store.routines(member.workspace, link.agent_name):
+                person = dm_person(routine.room)
+                if person is not None and not self.workspace.is_member(member.workspace, person):
+                    routine = _waiting(routine)  # its person left: it waits until the bot next reports, then saved
                 latest = self.store.runs(member.workspace, link.agent_name, routine.key, 1)
                 rows.append((routine, latest[0] if latest else None))
             bots.append(TeamBot(link, rows))
@@ -644,7 +671,11 @@ class BotRoutineOperations:
         if routine is None:
             raise BotRoutineRejected(404, "no such routine")
         room = routine.room
-        if choice.room is not None:
+        if choice.dm:
+            if not member.email:
+                raise BotRoutineRejected(400, "only a person has a direct message to report to")
+            room = dm_report_key(member.email, agent_name)
+        elif choice.room is not None:
             if self.workspace.room(member.workspace, choice.room) is None:
                 raise BotRoutineRejected(400, "no such room")
             room = choice.room
@@ -653,7 +684,7 @@ class BotRoutineOperations:
             room = link.first_room
             if not room:
                 raise BotRoutineRejected(400, "pick the room it reports to")
-        if taken and room:
+        if taken and room and dm_person(room) is None:
             self.workspace.join_room(member.workspace, agent_name, room)
         changed = replace(routine, taken=taken, room=room, decided_at=self.clock())
         self.store.save_routine(changed)
@@ -861,6 +892,11 @@ class BotRoutineOperations:
             raise BotRoutineRejected(404, "no such routine; declare it first", "unknown_routine")
         if not routine.taken or not routine.room:
             raise BotRoutineRejected(409, "this workspace did not take this routine", "not_taken")
+        person = dm_person(routine.room)
+        if person is not None and not self.workspace.is_member(link.workspace, person):
+            # Whoever it reported to left the team: the routine waits for the team again.
+            self.store.save_routine(_waiting(routine))
+            raise BotRoutineRejected(409, "this workspace did not take this routine", "not_taken", keep=True)
         saved = self.store.run(link.workspace, link.agent_name, run.run_id)
         message_id = saved.message_id if saved else None
         text = (run.message or "").strip()

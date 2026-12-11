@@ -427,7 +427,8 @@ credential: `resolve_machine_token` and `connection_trust` do not know it.
 These routes take `Authorization: Bearer pbt_…`:
 
 - `GET /v1/bot/me` returns the bot's rooms and routines as the team chose
-  them.
+  them. A routine reporting to a person's direct message has `room: null`
+  and `direct: true`.
 - `DELETE /v1/bot/me` unlinks the bot.
 - `PUT /v1/bot/routines {routines: [{key, name, what, schedule: {cron,
   timezone}, next_at, enabled}]}` sends the bot's full list. A routine left
@@ -440,7 +441,10 @@ These routes take `Authorization: Bearer pbt_…`:
   the team left and 404 `unknown_routine` for one never declared. A retry with
   the same `run_id` saves nothing new and posts nothing again. The message is
   posted in the routine's room from `openagents:<bot>`, with `target_agents
-  ["__no_response__"]`, so it wakes no agent. People get it live and in their
+  ["__no_response__"]`, so it wakes no agent. A routine taken into somebody's
+  direct message posts there instead (`human:<email>`, visibility `direct`);
+  once that person is no longer a member, the run is refused with `not_taken`
+  and the routine waits for the team again. People get it live and in their
   notifications, like any bot message. The Workspace keeps the latest 20 runs
   of each routine.
 
@@ -510,7 +514,8 @@ by the founder, 2026-12-11) in Manage Agents › Cloud Agents
   its name, on cloud or local, and what it does (or offline). A ticked bot not
   yet here says it joins when you save. A ticked bot that is here shows a
   Routines title and its routines: a checkbox, the schedule and last run, a
-  New badge, and the room.
+  New badge, and where it reports: Room or My chat. Room shows the room
+  picker; My chat shows that only you see its reports.
 - One Save pairs the newly ticked bots, disconnects the unticked ones (after
   asking), and saves every routine choice; a new routine left unticked counts
   as left. Save waits while a taken routine has no room.
@@ -525,6 +530,13 @@ still accepts the key the bot sends as `answer_key`.
   routines and their last run.
 - `PATCH /v1/bot-routines/{bot}/{key}?network= {taken, room}` takes or leaves
   a routine, or moves it to another room. The bot joins that room.
+  `{taken, dm: true}` sends its reports to the caller's own direct message
+  with the bot instead (Pixel Team #183, founder 2026-12-11,
+  `idea/routine-dm.html` design B): only your own direct message can be
+  chosen, and the store keeps it as the room `dm:<sorted sides>`. The team's
+  list shows `room: null` and `dmOf: <email>`, so others see whose chat it
+  reports to, never the messages. A routine whose person left shows as
+  waiting.
 - `GET …/{bot}/{key}/runs` lists a routine's runs.
 - `DELETE /v1/bot-links/{bot}?network=` disconnects the bot.
 

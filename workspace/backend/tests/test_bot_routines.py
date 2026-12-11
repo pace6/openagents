@@ -128,6 +128,53 @@ def test_a_bot_paired_without_a_room_joins_the_team_and_its_routines_wait(client
     assert [r["name"] for r in saved(client.get("/v1/bot/me", headers=bot))["rooms"]] == [_room(workspace)]
 
 
+def test_a_routine_reports_to_the_choosers_own_direct_message(client, db, workspace, sign_in):
+    owner = sign_in(workspace, "mia", role="admin")
+    _, _, bot = _pair(client, workspace, owner)
+    saved(client.put("/v1/bot/routines", headers=bot, json={"routines": [_routine("daily")]}))
+
+    mine = saved(client.patch("/v1/bot-routines/erawan-ops/daily", headers=owner,
+                              params={"network": workspace["id"]}, json={"taken": True, "dm": True}))
+    assert mine["taken"] is True and mine["room"] is None and mine["dmOf"] == "mia@issue.test"
+    seen = saved(client.put("/v1/bot/routines", headers=bot, json={"routines": [_routine("daily")]}))["routines"]
+    assert (seen[0]["taken"], seen[0]["direct"], seen[0]["room"]) == (True, True, None)
+
+    run = saved(client.post("/v1/bot/runs", headers=bot, json={"routine": "daily", "run_id": "r1", "due_at": _due(),
+                                                                "status": "ok", "message": "All fine."}))
+    db.expire_all()
+    posted = db.get(EventRecord, run["messageId"])
+    assert posted.source == "openagents:erawan-ops"
+    assert posted.target == "human:mia@issue.test"
+    assert posted.visibility == "direct"
+    assert posted.metadata_["target_agents"] == ["__no_response__"]
+
+    # Back to a room: the room shows again and the bot reports there.
+    back = saved(client.patch("/v1/bot-routines/erawan-ops/daily", headers=owner,
+                              params={"network": workspace["id"]}, json={"taken": True, "room": _room(workspace)}))
+    assert back["room"] == _room(workspace) and back["dmOf"] is None
+
+
+def test_a_direct_message_routine_waits_again_once_its_person_leaves(client, db, workspace, sign_in):
+    owner = sign_in(workspace, "mia", role="admin")
+    other = sign_in(workspace, "noa", role="admin")
+    _, _, bot = _pair(client, workspace, owner)
+    saved(client.put("/v1/bot/routines", headers=bot, json={"routines": [_routine("daily")]}))
+    saved(client.patch("/v1/bot-routines/erawan-ops/daily", headers=other,
+                       params={"network": workspace["id"]}, json={"taken": True, "dm": True}))
+
+    from app.models import User, WorkspaceMembership
+    noa = db.query(User).filter(User.email == "noa@issue.test").one()
+    db.query(WorkspaceMembership).filter(WorkspaceMembership.user_id == noa.id).delete()
+    db.commit()
+
+    refused = client.post("/v1/bot/runs", headers=bot, json={"routine": "daily", "run_id": "r1", "due_at": _due(),
+                                                              "status": "ok", "message": "hello"})
+    assert refused.status_code == 409 and refused.json()["data"]["error"] == "not_taken"
+    bots = saved(client.get("/v1/bot-routines", headers=owner, params={"network": workspace["id"]}))["bots"]
+    daily = bots[0]["routines"][0]
+    assert (daily["taken"], daily["room"], daily["dmOf"], daily["pending"]) == (False, None, None, True)
+
+
 def test_a_code_works_once_and_not_after_it_expires(client, db, workspace, sign_in):
     owner = sign_in(workspace, "mia", role="admin")
     code, _, _ = _pair(client, workspace, owner)

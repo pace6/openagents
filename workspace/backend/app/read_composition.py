@@ -563,7 +563,8 @@ def bind_read_ports():
 
     bind_bot_routines(
         lambda db: BotRoutineOperations(PostgresBotRoutineStore(db), PostgresBotWorkspace(db),
-                                        PostgresBotReportPoster(db, posts, open_room_post_scope, work),
+                                        PostgresBotReportPoster(db, posts, open_room_post_scope, work, direct,
+                                                                        partial(open_read_scope, direct_effects=http)),
                                         answer_check=_bot_answer_check, door=HttpBotSourceDoor()),
         lambda db, workspace, email: PostgresBotWorkspace(db).role(workspace, email),
     )
