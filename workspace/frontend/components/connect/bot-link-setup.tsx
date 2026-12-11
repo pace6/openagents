@@ -327,7 +327,9 @@ function SelectBots({ rows, source, rooms, fresh, onSaved }: {
   const ticked = (row: Row) => ticks[row.agentName] ?? row.link !== null;
   const keyOf = (bot: string, r: BotRoutineItem) => `${bot}/${r.key}`;
   const choiceOf = (bot: LinkedBot, r: BotRoutineItem): Choice =>
-    choices[keyOf(bot.agentName, r)] ?? { taken: r.taken, room: r.room ?? (r.dmOf ? null : bot.firstRoom), dm: dmOf(r) };
+    choices[keyOf(bot.agentName, r)] ?? { taken: r.taken, room: r.room ?? (r.dmOf ? null : bot.firstRoom),
+      // A routine with no room to go to starts on My chat: ticking it is then enough.
+      dm: dmOf(r) ?? (!r.room && !bot.firstRoom ? 'mine' : null) };
 
   const toPair = rows.filter((row) => ticked(row) && !row.link);
   const toDrop = rows.filter((row) => !ticked(row) && row.link);
@@ -363,7 +365,8 @@ function SelectBots({ rows, source, rooms, fresh, onSaved }: {
       for (const { bot, r } of routineChanges) {
         const c = choiceOf(bot, r);
         // Another member's chat stays theirs: only the taken flag changes.
-        await workspaceApi.chooseBotRoutine(bot.agentName, r.key, c.dm === 'mine' ? { taken: c.taken, dm: true }
+        await workspaceApi.chooseBotRoutine(bot.agentName, r.key, c.dm === 'mine'
+          ? (c.taken || r.dmOf ? { taken: c.taken, dm: true } : { taken: false })
           : c.dm === 'theirs' ? { taken: c.taken } : { taken: c.taken, room: c.room ?? undefined });
       }
       setTicks({});

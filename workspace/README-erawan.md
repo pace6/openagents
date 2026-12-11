@@ -518,7 +518,9 @@ by the founder, 2026-12-11) in Manage Agents › Cloud Agents
   picker; My chat shows that only you see its reports.
 - One Save pairs the newly ticked bots, disconnects the unticked ones (after
   asking), and saves every routine choice; a new routine left unticked counts
-  as left. Save waits while a taken routine has no room.
+  as left. Save waits while a taken routine has no room. A routine with no
+  room to go to (the bot joined in none) starts on My chat, so ticking it is
+  enough.
 
 Erawan OPS pairs only with a code (founder, 2026-12-10): Erawan no longer
 makes an `eops_` key by hand, so the card has no key form; the Workspace
