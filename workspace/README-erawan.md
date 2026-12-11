@@ -458,7 +458,7 @@ so another source can use it; nothing in it names Erawan. The table is
 
 1. A member makes a code with `POST …/bot-pairing-codes {source: true}`
    (`purpose = source`; no room, no reconnect). It is pasted into the source
-   (on Erawan's ops page, in Thai: Agent list › ที่เลือกบอทได้ › เชื่อม Workspace).
+   (on Erawan's ops page, where it asks for a workspace code; the card's hint names no menu of Erawan's, which changes).
 2. The source redeems it at `POST /v1/bot-sources/redeem {code, name,
    root_url, key}`. The Workspace first calls `GET {root_url}/bots` with
    `Authorization: Bearer <key>`; a refused or unreachable source is
