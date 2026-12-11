@@ -618,9 +618,16 @@ class BotRoutineOperations:
         return CodeStatus(found.redeemed_at is not None, _aware(found.expires_at) < self.clock(),
                           found.agent_name, link.display_name if link else None)
 
+    def _live(self, link: BotLink) -> bool:
+        # An agent removed from the Workspace (by any of its doors) takes its link with it, even though the
+        # removal does not know about bot links: the link stays on record, so pairing again finds it.
+        return link.revoked_at is None and self.workspace.agent_taken(link.workspace, link.agent_name)
+
     def team_bots(self, member: Member) -> list[TeamBot]:
         bots = []
         for link in self.store.links(member.workspace):
+            if link.revoked_at is None and not self._live(link):
+                continue
             rows = []
             for routine in self.store.routines(member.workspace, link.agent_name):
                 latest = self.store.runs(member.workspace, link.agent_name, routine.key, 1)
@@ -714,7 +721,7 @@ class BotRoutineOperations:
         if problem:
             raise BotRoutineRejected(400, f"invalid agent name: {problem}", "invalid_name")
         link = self.store.link(member.workspace, agent_name)
-        if link is not None and link.revoked_at is None:
+        if link is not None and self._live(link):
             return PairPlan(source, key, agent_name, None)
         # An agent here under that name that is not linked (added by key, or by a connector) is paired by
         # reconnecting, so it keeps its kind; a disconnected link pairs again with an ordinary code.
@@ -772,7 +779,7 @@ class BotRoutineOperations:
             first_room = earlier.first_room if earlier and earlier.first_room else code.room
         else:
             # A bot that was disconnected pairs again with an ordinary code; a live one reconnects from its page.
-            mine = earlier is not None and earlier.revoked_at is not None
+            mine = earlier is not None and not self._live(earlier)
             if (earlier is not None and not mine) or (not mine and self.workspace.agent_taken(code.workspace, name)):
                 raise BotRoutineRejected(409, "another agent has this name; reconnect it with a code made on its page",
                                          "name_taken")
@@ -797,7 +804,7 @@ class BotRoutineOperations:
         link = self.store.link_by_token(token_hash(token)) if is_bot_token(token) else None
         if link is None:
             raise BotRoutineRejected(401, "unknown bot token", "unknown_token")
-        if link.revoked_at is not None or not self.workspace.is_member(link.workspace, link.owner_email):
+        if not self._live(link) or not self.workspace.is_member(link.workspace, link.owner_email):
             raise BotRoutineRejected(401, "this connection was revoked", "revoked")
         return link
 

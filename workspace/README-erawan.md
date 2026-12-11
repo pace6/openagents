@@ -439,8 +439,11 @@ These routes take `Authorization: Bearer pbt_…`:
   notifications, like any bot message. The Workspace keeps the latest 20 runs
   of each routine.
 
-A token stops working (401 `revoked`) when the link is disconnected, or when
-whoever connected the bot is no longer a member. A disconnected bot shows
+A token stops working (401 `revoked`) when the link is disconnected, when
+whoever connected the bot is no longer a member, or when the agent is removed
+from the Workspace by any door (Manage Agents, the network): the link stays on
+record but counts as disconnected, leaves the team's list, and the name pairs
+again with an ordinary code (founder, 2026-12-11). A disconnected bot shows
 offline and stops answering too (its `CloudAgentConfig` is `disabled`), even
 one first added with a pasted key; its messages stay. It can pair again with
 an ordinary code, or a reconnect code for one added with a key, and its

@@ -299,6 +299,23 @@ def test_a_removed_agent_frees_its_name_for_pairing(client, db, workspace, sign_
     assert (member.status, member.agent_type, member.owner_email) == ("online", "bot:linked", "mia@issue.test")
 
 
+
+def test_removing_a_paired_agent_takes_its_link_and_token_with_it(client, db, workspace, sign_in):
+    owner = sign_in(workspace, "mia", role="admin")
+    _, _, bot = _pair(client, workspace, owner)
+    # The agent is removed by a door that knows nothing of bot links (Manage Agents, the network).
+    db.delete(db.get(WorkspaceMember, (workspace["id"], "erawan-ops")))
+    db.commit()
+
+    listed = saved(client.get("/v1/bot-routines", headers=owner, params={"network": workspace["id"]}))
+    assert listed["bots"] == []
+    gone = client.get("/v1/bot/me", headers=bot)
+    assert gone.status_code == 401 and gone.json()["data"]["error"] == "revoked"
+    # Its name pairs again with an ordinary code, as a disconnected bot's does.
+    _pair(client, workspace, owner)
+    listed = saved(client.get("/v1/bot-routines", headers=owner, params={"network": workspace["id"]}))
+    assert [b["agentName"] for b in listed["bots"] if b["connected"]] == ["erawan-ops"]
+
 # ── bot sources: connect Erawan once, then pair the bots the team ticks ─────
 
 class _FakeSource:
