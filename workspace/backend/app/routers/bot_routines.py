@@ -7,6 +7,11 @@ Team side, a signed-in member of the Workspace:
   PATCH  /v1/bot-routines/{agent}/{key}?network=       {taken, room}
   GET    /v1/bot-routines/{agent}/{key}/runs?network=
   DELETE /v1/bot-links/{agent}?network=                disconnect
+  POST   /v1/workspaces/{id}/bot-pairing-codes        {source: true}: a code that connects a bot source
+  GET    /v1/bot-sources?network=                      the connected sources
+  GET    /v1/bot-sources/{id}/bots?network=            a source's bots, asked of it now
+  POST   /v1/bot-sources/{id}/bots/{agent}/pair?network=   pair one: the code goes to the source
+  DELETE /v1/bot-sources/{id}?network=                 stop using the source's key; its bots stay linked
 
 Bot side, the code once and then the bot's own token (Authorization: Bearer pbt_…):
   POST   /v1/bots/redeem      {code, agent_name, display_name, answer_key}
@@ -14,6 +19,9 @@ Bot side, the code once and then the bot's own token (Authorization: Bearer pbt_
   DELETE /v1/bot/me
   PUT    /v1/bot/routines     {routines: [{key, name, what, schedule: {cron, timezone}, next_at, enabled}]}
   POST   /v1/bot/runs         {routine, run_id, due_at, started_at, finished_at, status, summary, message}
+
+Source side, the code once (a code made with {source: true}):
+  POST   /v1/bot-sources/redeem   {code, name, root_url, key}
 """
 
 from datetime import datetime
@@ -24,9 +32,11 @@ from sqlalchemy.orm import Session
 
 from app.boundary.bot_routines import (
     bot_payload, bot_refusal, bot_request, member_request, redeemed_payload, routine_payload, run_payload,
-    self_payload, team_bot_payload,
+    self_payload, source_bot_payload, source_payload, team_bot_payload,
 )
-from app.business.bot_routines import BotRoutineRejected, DeclaredRoutine, MintCode, Redeem, ReportedRun, TeamChoice
+from app.business.bot_routines import (
+    BotRoutineRejected, DeclaredRoutine, MintCode, Redeem, ReportedRun, SourceRedeem, TeamChoice,
+)
 from app.database import get_db
 from app.response import success_response
 
@@ -37,6 +47,14 @@ router = APIRouter(prefix="/v1", tags=["Bot routines"])
 class MintCodeRequest(BaseModel):
     room: str | None = None
     reconnect: str | None = None
+    source: bool = False
+
+
+class SourceRedeemRequest(BaseModel):
+    code: str
+    name: str
+    root_url: str
+    key: str
 
 
 class RedeemRequest(BaseModel):
@@ -87,7 +105,7 @@ def mint_code(body: MintCodeRequest, workspace_id: str = Path(...), db: Session 
               authorization: str | None = Header(None)):
     try:
         with member_request(db, workspace_id, authorization, commit=True) as (ops, member):
-            minted = ops.mint_code(member, MintCode(body.room, body.reconnect))
+            minted = ops.mint_code(member, MintCode(body.room, body.reconnect, body.source))
     except BotRoutineRejected as exc:
         return bot_refusal(exc)
     return success_response({"code": minted.code, "expiresAt": minted.expires_at.isoformat(),
@@ -147,6 +165,63 @@ def disconnect(agent_name: str = Path(...), network: str = Query(...), db: Sessi
     except BotRoutineRejected as exc:
         return bot_refusal(exc)
     return success_response({"agentName": agent_name, "revoked": True})
+
+
+@router.get("/bot-sources")
+def sources(network: str = Query(...), db: Session = Depends(get_db), authorization: str | None = Header(None)):
+    try:
+        with member_request(db, network, authorization) as (ops, member):
+            found = ops.sources(member)
+    except BotRoutineRejected as exc:
+        return bot_refusal(exc)
+    return success_response({"sources": [source_payload(s) for s in found]})
+
+
+@router.get("/bot-sources/{source_id}/bots")
+def source_bots(source_id: str = Path(...), network: str = Query(...), db: Session = Depends(get_db),
+                authorization: str | None = Header(None)):
+    try:
+        with member_request(db, network, authorization) as (ops, member):
+            found = ops.source_bots(member, source_id)
+    except BotRoutineRejected as exc:
+        return bot_refusal(exc)
+    return success_response({"bots": [source_bot_payload(b) for b in found]})
+
+
+@router.post("/bot-sources/{source_id}/bots/{agent_name}/pair")
+def pair_from_source(source_id: str = Path(...), agent_name: str = Path(...), network: str = Query(...),
+                     db: Session = Depends(get_db), authorization: str | None = Header(None)):
+    try:
+        # The code is committed before the source gets it: the source redeems it at this Workspace.
+        with member_request(db, network, authorization, commit=True) as (ops, member):
+            plan = ops.plan_pair(member, source_id, agent_name)
+        paired = ops.pair_through(plan)
+    except BotRoutineRejected as exc:
+        return bot_refusal(exc)
+    return success_response({"agentName": agent_name, "paired": paired, "code": None if paired else plan.code})
+
+
+@router.delete("/bot-sources/{source_id}")
+def disconnect_source(source_id: str = Path(...), network: str = Query(...), db: Session = Depends(get_db),
+                      authorization: str | None = Header(None)):
+    try:
+        with member_request(db, network, authorization, commit=True) as (ops, member):
+            ops.disconnect_source(member, source_id)
+    except BotRoutineRejected as exc:
+        return bot_refusal(exc)
+    return success_response({"id": source_id, "revoked": True})
+
+
+# ── source side ─────────────────────────────────────────────────────────────
+
+@router.post("/bot-sources/redeem")
+def redeem_source(body: SourceRedeemRequest, db: Session = Depends(get_db)):
+    try:
+        with bot_request(db, None, redeeming=True) as (ops, _):
+            source = ops.redeem_source(SourceRedeem(body.code, body.name, body.root_url, body.key))
+    except BotRoutineRejected as exc:
+        return bot_refusal(exc)
+    return success_response({"source": source_payload(source), "workspace": {"id": source.workspace}})
 
 
 # ── bot side ────────────────────────────────────────────────────────────────

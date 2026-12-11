@@ -30,6 +30,10 @@ _CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 _CODE_LEN = 8
 _KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 _CRON_FIELD = re.compile(r"^[0-9*/,\-A-Za-z?LW#]+$")
+# A code made to connect a bot source (Erawan, first): redeemed at /v1/bot-sources/redeem, never by a bot.
+SOURCE_PURPOSE = "source"
+MAX_SOURCE_NAME = 80
+SOURCE_RUNS = frozenset({"cloud", "local"})
 
 
 class BotRoutineRejected(ValueError):
@@ -79,6 +83,19 @@ class PairingCode:
     reconnect_agent: str | None = None
     redeemed_at: datetime | None = None
     agent_name: str | None = None
+    purpose: str | None = None
+
+
+@dataclass(frozen=True)
+class BotSource:
+    """A place a team brings bots from (Erawan, first): it lists its bots and pairs the ones the team ticks."""
+    id: str
+    workspace: str
+    name: str
+    root_url: str
+    created_by: str
+    created_at: datetime | None = None
+    revoked_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -136,6 +153,16 @@ class RoomName:
 class MintCode:
     room: str | None = None
     reconnect: str | None = None
+    # A code that connects a bot source rather than pairing a bot.
+    source: bool = False
+
+
+@dataclass(frozen=True)
+class SourceRedeem:
+    code: str
+    name: str
+    root_url: str
+    key: str
 
 
 @dataclass(frozen=True)
@@ -216,6 +243,35 @@ class BotSelf:
 
 
 @dataclass(frozen=True)
+class SourceBot:
+    """One of a source's bots, as the source tells it: never stored, asked each time."""
+    agent_name: str
+    display_name: str
+    what: str = ""
+    runs: str = "cloud"
+    online: bool = True
+    answers: bool = False
+
+
+@dataclass(frozen=True)
+class PairPlan:
+    """What the router hands the source once the code is committed; code None: the bot is linked already."""
+    source: BotSource
+    key: str
+    agent_name: str
+    code: str | None
+
+
+class SourceDoorError(Exception):
+    """A source refused or could not be reached; message is fit to show."""
+
+    def __init__(self, status: int, message: str, code: str | None = None):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+
+
+@dataclass(frozen=True)
 class TeamBot:
     link: BotLink
     routines: list[tuple[BotRoutine, BotRun | None]] = field(default_factory=list)
@@ -257,6 +313,23 @@ class BotRoutineStore(Protocol):
     # [DRIVEN-PORT]: BotRoutineStore.revoke_link(workspace, agent_name, at)
     def revoke_link(self, workspace: str, agent_name: str, at: datetime) -> None:
         """Concept: a paired bot. Contract: stages the link as revoked. The caller owns commit."""
+
+    # [DRIVEN-PORT]: BotRoutineStore.add_source(source, key)
+    def add_source(self, source: BotSource, key: str) -> None:
+        """Concept: a bot source. Contract: stages the source with the key the Workspace calls it with,
+        revoking an earlier live source of the Workspace at the same root. The caller owns commit."""
+
+    # [DRIVEN-PORT]: BotRoutineStore.source(workspace, source_id)
+    def source(self, workspace: str, source_id: str) -> tuple[BotSource, str] | None:
+        """Concept: a bot source. Contract: returns a live source of the Workspace and its key."""
+
+    # [DRIVEN-PORT]: BotRoutineStore.sources(workspace)
+    def sources(self, workspace: str) -> list[BotSource]:
+        """Concept: a bot source. Contract: returns the Workspace's live sources, oldest first."""
+
+    # [DRIVEN-PORT]: BotRoutineStore.revoke_source(workspace, source_id, at)
+    def revoke_source(self, workspace: str, source_id: str, at: datetime) -> None:
+        """Concept: a bot source. Contract: stages the source as revoked; its key is no longer used."""
 
     # [DRIVEN-PORT]: BotRoutineStore.routines(workspace, agent_name)
     def routines(self, workspace: str, agent_name: str | None = None) -> list[BotRoutine]:
@@ -342,6 +415,19 @@ class BotReportPoster(Protocol):
         the message already saved. The caller owns commit."""
 
 
+class BotSourceDoor(Protocol):
+    # [DRIVEN-PORT]: BotSourceDoor.bots(root_url, key)
+    def bots(self, root_url: str, key: str) -> list[SourceBot]:
+        """Concept: a bot source. Contract: asks GET {root}/bots with the key; raises SourceDoorError when
+        the root is not a public https address, the source refuses the key or cannot be reached."""
+
+    # [DRIVEN-PORT]: BotSourceDoor.pair(root_url, key, agent_name, code)
+    def pair(self, root_url: str, key: str, agent_name: str, code: str) -> bool:
+        """Concept: a bot source. Contract: hands the source a pairing code for one of its bots
+        (POST {root}/bots/{agent_name}/pair); True once the bot redeemed it, False when the source will
+        redeem it later (202); raises SourceDoorError with the source's own message otherwise."""
+
+
 class BotRoutinePort(Protocol):
     # [DRIVING-PORT]: BotRoutinePort.mint_code(member, request)
     def mint_code(self, member: Member, request: MintCode) -> MintedCode:
@@ -351,6 +437,37 @@ class BotRoutinePort(Protocol):
         owner or an admin may ask.
         The caller owns commit.
         """
+
+    # [DRIVING-PORT]: BotRoutinePort.redeem_source(request)
+    def redeem_source(self, request: SourceRedeem) -> BotSource:
+        """Concept: a bot source.
+        Contract: the code (one made for a source) is the credential. It checks the source answers its
+        list with the key it sent, then keeps the source and its key. The caller owns commit."""
+
+    # [DRIVING-PORT]: BotRoutinePort.sources(member)
+    def sources(self, member: Member) -> list[BotSource]:
+        """Concept: a bot source. Contract: the Workspace's live sources."""
+
+    # [DRIVING-PORT]: BotRoutinePort.source_bots(member, source_id)
+    def source_bots(self, member: Member, source_id: str) -> list[SourceBot]:
+        """Concept: a bot source. Contract: the source's bots as it tells them now."""
+
+    # [DRIVING-PORT]: BotRoutinePort.plan_pair(member, source_id, agent_name)
+    def plan_pair(self, member: Member, source_id: str, agent_name: str) -> PairPlan:
+        """Concept: a bot source.
+        Contract: a code for one of the source's bots, made by the member (a reconnect code for an
+        agent already in the Workspace), for the caller to commit and then hand over with
+        pair_through; no code when the bot is linked already. The caller owns commit."""
+
+    # [DRIVING-PORT]: BotRoutinePort.pair_through(plan)
+    def pair_through(self, plan: PairPlan) -> bool:
+        """Concept: a bot source. Contract: hands the committed code to the source; True once paired."""
+
+    # [DRIVING-PORT]: BotRoutinePort.disconnect_source(member, source_id)
+    def disconnect_source(self, member: Member, source_id: str) -> None:
+        """Concept: a bot source.
+        Contract: stops using the source's key; its bots stay linked. Whoever connected it, or an
+        admin, may. The caller owns commit."""
 
     # [DRIVING-PORT]: BotRoutinePort.code_status(member, code)
     def code_status(self, member: Member, code: str) -> CodeStatus:
@@ -447,8 +564,10 @@ class BotRoutineOperations:
     def __init__(self, store: BotRoutineStore, workspace: BotWorkspace, poster: BotReportPoster,
                  clock: Callable[[], datetime] = _now, make_code: Callable[[], str] = _code,
                  make_token: Callable[[], str] = _token, make_id: Callable[[], str] | None = None,
-                 answer_check: Callable[[str], str | None] | None = None):
+                 answer_check: Callable[[str], str | None] | None = None, door: BotSourceDoor | None = None):
         self.store = store
+        # The door to bot sources; None: this Workspace connects none.
+        self.door = door
         # Whether the bot's own door takes its answer key: None when it does, otherwise why not.
         self.answer_check = answer_check or (lambda key: "this Workspace cannot call a bot back")
         self.workspace = workspace
@@ -461,6 +580,14 @@ class BotRoutineOperations:
     # team side
 
     def mint_code(self, member: Member, request: MintCode) -> MintedCode:
+        if request.source:
+            if request.reconnect or request.room:
+                raise BotRoutineRejected(400, "a code for a bot source names no bot and no room")
+            now = self.clock()
+            code = self.make_code()
+            self.store.add_code(PairingCode(code, member.workspace, member.email, now + PAIRING_TTL,
+                                            purpose=SOURCE_PURPOSE))
+            return MintedCode(format_code(code), now + PAIRING_TTL)
         if request.reconnect:
             link = self.store.link(member.workspace, request.reconnect)
             if link is not None:
@@ -543,19 +670,94 @@ class BotRoutineOperations:
         if not (member.admin or member.email == link.owner_email):
             raise BotRoutineRejected(403, "only whoever connected this bot, or an admin, may change it")
 
+    # bot sources
+
+    def redeem_source(self, request: SourceRedeem) -> BotSource:
+        code = self._usable_code(request.code, SOURCE_PURPOSE)
+        name = _text(request.name, MAX_SOURCE_NAME)
+        root = (request.root_url or "").strip().rstrip("/")
+        key = (request.key or "").strip()
+        if not name or not root or not key or len(key) > 4096:
+            raise BotRoutineRejected(400, "a source sends its name, root_url and key", "invalid_source")
+        if self.door is None:
+            raise BotRoutineRejected(400, "this Workspace connects no bot source", "source_refused")
+        try:
+            self.door.bots(root, key)
+        except SourceDoorError as exc:
+            raise BotRoutineRejected(400, f"the source's list did not answer with this key: {exc}",
+                                     "source_refused")
+        now = self.clock()
+        source = BotSource(self.make_id(), code.workspace, name, root, code.created_by, now)
+        self.store.add_source(source, key)
+        self.store.redeem_code(code.code, name, now)
+        return source
+
+    def sources(self, member: Member) -> list[BotSource]:
+        return self.store.sources(member.workspace)
+
+    def _source(self, member: Member, source_id: str) -> tuple[BotSource, str]:
+        found = self.store.source(member.workspace, source_id)
+        if found is None or self.door is None:
+            raise BotRoutineRejected(404, "no such bot source")
+        return found
+
+    def source_bots(self, member: Member, source_id: str) -> list[SourceBot]:
+        source, key = self._source(member, source_id)
+        try:
+            return self.door.bots(source.root_url, key)
+        except SourceDoorError as exc:
+            raise BotRoutineRejected(502, f"{source.name} did not answer: {exc}", exc.code or "source_unreachable")
+
+    def plan_pair(self, member: Member, source_id: str, agent_name: str) -> PairPlan:
+        source, key = self._source(member, source_id)
+        problem = agent_name_problem(agent_name or "")
+        if problem:
+            raise BotRoutineRejected(400, f"invalid agent name: {problem}", "invalid_name")
+        link = self.store.link(member.workspace, agent_name)
+        if link is not None and link.revoked_at is None:
+            return PairPlan(source, key, agent_name, None)
+        # An agent here under that name that is not linked (added by key, or by a connector) is paired by
+        # reconnecting, so it keeps its kind; a disconnected link pairs again with an ordinary code.
+        reconnect = None
+        if link is None and self.workspace.agent_taken(member.workspace, agent_name):
+            reconnect = agent_name
+        minted = self.mint_code(member, MintCode(reconnect=reconnect))
+        return PairPlan(source, key, agent_name, minted.code)
+
+    def pair_through(self, plan: PairPlan) -> bool:
+        if plan.code is None:
+            return True
+        try:
+            return self.door.pair(plan.source.root_url, plan.key, plan.agent_name, plan.code)
+        except SourceDoorError as exc:
+            raise BotRoutineRejected(exc.status if 400 <= exc.status < 500 else 502, str(exc),
+                                     exc.code or "pair_refused", agent_name=plan.agent_name)
+
+    def disconnect_source(self, member: Member, source_id: str) -> None:
+        found = self.store.source(member.workspace, source_id)
+        if found is None:
+            raise BotRoutineRejected(404, "no such bot source")
+        if not (member.admin or member.email == found[0].created_by):
+            raise BotRoutineRejected(403, "only whoever connected this source, or an admin, may disconnect it")
+        self.store.revoke_source(member.workspace, source_id, self.clock())
+
     # bot side
 
-    def redeem(self, request: Redeem) -> Redeemed:
-        code = self.store.code(normalize_code(request.code), lock=True)
-        now = self.clock()
-        if code is None:
+    def _usable_code(self, given: str, purpose: str | None) -> PairingCode:
+        code = self.store.code(normalize_code(given), lock=True)
+        if code is None or code.purpose != purpose:
             raise BotRoutineRejected(404, "invalid pairing code", "invalid_code")
         if code.redeemed_at is not None:
             raise BotRoutineRejected(409, "pairing code already used", "used_code")
-        if _aware(code.expires_at) < now:
+        if _aware(code.expires_at) < self.clock():
             raise BotRoutineRejected(410, "pairing code expired", "expired_code")
         if not self.workspace.is_member(code.workspace, code.created_by):
             raise BotRoutineRejected(403, "whoever made this code is no longer a member", "owner_gone")
+        return code
+
+    def redeem(self, request: Redeem) -> Redeemed:
+        code = self._usable_code(request.code, None)
+        now = self.clock()
         name = (request.agent_name or "").strip()
         problem = agent_name_problem(name)
         if problem:

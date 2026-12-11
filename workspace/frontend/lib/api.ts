@@ -45,6 +45,8 @@ import type {
   IntegrationBinding,
   PairingCode,
   LinkedBot,
+  BotSource,
+  SourceBot,
   BotRoutineItem,
   RoutineDraft,
   RoutineItem,
@@ -496,8 +498,8 @@ class WorkspaceApi {
     return this.request(`/v1/workspaces/${this.requireWorkspace()}/pairing-codes/${encodeURIComponent(code)}`);
   }
 
-  /** A one-time code a bot pairs with; {reconnect} re-pairs a bot already here. */
-  async createBotPairingCode(input: { reconnect?: string }): Promise<PairingCode> {
+  /** A one-time code a bot pairs with; {reconnect} re-pairs a bot already here; {source} connects a bot source. */
+  async createBotPairingCode(input: { reconnect?: string; source?: boolean }): Promise<PairingCode> {
     return this.request<PairingCode>(`/v1/workspaces/${this.requireWorkspace()}/bot-pairing-codes`, {
       method: 'POST',
       body: JSON.stringify(input),
@@ -518,6 +520,30 @@ class WorkspaceApi {
       `/v1/bot-routines/${encodeURIComponent(agentName)}/${encodeURIComponent(key)}?network=${this.requireWorkspace()}`,
       { method: 'PATCH', body: JSON.stringify(choice) },
     );
+  }
+
+  async listBotSources(): Promise<BotSource[]> {
+    const res = await this.request<{ sources: BotSource[] }>(`/v1/bot-sources?network=${this.requireWorkspace()}`);
+    return res.sources;
+  }
+
+  /** The source's bots, asked of it now. */
+  async listSourceBots(sourceId: string): Promise<SourceBot[]> {
+    const res = await this.request<{ bots: SourceBot[] }>(
+      `/v1/bot-sources/${encodeURIComponent(sourceId)}/bots?network=${this.requireWorkspace()}`);
+    return res.bots;
+  }
+
+  /** Pair one of the source's bots: the Workspace hands the source a code. paired false: it pairs later. */
+  async pairSourceBot(sourceId: string, agentName: string): Promise<{ paired: boolean }> {
+    return this.request<{ paired: boolean }>(
+      `/v1/bot-sources/${encodeURIComponent(sourceId)}/bots/${encodeURIComponent(agentName)}/pair?network=${this.requireWorkspace()}`,
+      { method: 'POST' },
+    );
+  }
+
+  async disconnectBotSource(sourceId: string): Promise<void> {
+    await this.request(`/v1/bot-sources/${encodeURIComponent(sourceId)}?network=${this.requireWorkspace()}`, { method: 'DELETE' });
   }
 
   async disconnectBot(agentName: string): Promise<void> {

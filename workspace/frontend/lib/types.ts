@@ -215,6 +215,24 @@ export interface LinkedBot {
   routines: BotRoutineItem[];
 }
 
+/** A place a team brings bots from (Erawan, first), connected once with a code. */
+export interface BotSource {
+  id: string;
+  name: string;
+  connectedBy: string;
+  connectedAt: string | null;
+}
+
+/** One of a source's bots, as the source tells it now. */
+export interface SourceBot {
+  agentName: string;
+  displayName: string;
+  what: string;
+  runs: 'cloud' | 'local';
+  online: boolean;
+  answers: boolean;
+}
+
 /** A connected chat-platform bot (Slack app / Telegram bot) bridging
  * external conversations into workspace channels. */
 export interface IntegrationBinding {

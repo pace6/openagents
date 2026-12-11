@@ -4,12 +4,13 @@ import uuid
 
 from sqlalchemy import delete, select
 
-from app.business.bot_routines import BotLink, BotRoutine, BotRun, PairingCode, RoomName
+from app.business.bot_routines import BotLink, BotRoutine, BotRun, BotSource, PairingCode, RoomName
 from app.business.direct_messages import NO_RESPONSE
 from app.business.room_messages import RoomAddress, RoomPostMessage, RoutingAssignment
 from app.infrastructure.postgres.access_resources import workspace_human_role
 from app.models import (
-    BotLinkRecord, BotPairingCodeRecord, BotRoutineRecord, BotRoutineRunRecord, Channel, ChannelMember,
+    BotLinkRecord, BotPairingCodeRecord, BotRoutineRecord, BotRoutineRunRecord, BotSourceRecord, Channel,
+    ChannelMember,
     CloudAgentConfig, EventRecord, Workspace, WorkspaceMember,
 )
 from openagents.core.onm_events import Event
@@ -29,7 +30,12 @@ MEMBER_ROLES = ("member", "admin", "owner")
 
 def _code(row):
     return PairingCode(row.code, str(row.workspace_id), row.created_by, row.expires_at, row.room,
-                       row.reconnect_agent, row.redeemed_at, row.agent_name)
+                       row.reconnect_agent, row.redeemed_at, row.agent_name, row.purpose)
+
+
+def _source(row):
+    return BotSource(row.id, str(row.workspace_id), row.name, row.root_url, row.created_by, row.created_at,
+                     row.revoked_at)
 
 
 def _link(row):
@@ -54,7 +60,7 @@ class PostgresBotRoutineStore:
     def add_code(self, code):
         self.db.add(BotPairingCodeRecord(code=code.code, workspace_id=code.workspace, created_by=code.created_by,
                                          room=code.room, reconnect_agent=code.reconnect_agent,
-                                         expires_at=code.expires_at))
+                                         expires_at=code.expires_at, purpose=code.purpose))
         self.db.flush()
 
     def code(self, code, lock=False):
@@ -96,6 +102,38 @@ class PostgresBotRoutineStore:
 
     def revoke_link(self, workspace, agent_name, at):
         row = self._link_row(workspace, agent_name)
+        if row is not None:
+            row.revoked_at = at
+            self.db.flush()
+
+    def add_source(self, source, key):
+        for row in self.db.execute(select(BotSourceRecord).where(
+            BotSourceRecord.workspace_id == source.workspace, BotSourceRecord.root_url == source.root_url,
+            BotSourceRecord.revoked_at.is_(None),
+        )).scalars():
+            row.revoked_at = source.created_at
+        self.db.add(BotSourceRecord(id=source.id, workspace_id=source.workspace, name=source.name,
+                                    root_url=source.root_url, api_key=key, created_by=source.created_by,
+                                    created_at=source.created_at))
+        self.db.flush()
+
+    def _source_row(self, workspace, source_id):
+        row = self.db.get(BotSourceRecord, source_id)
+        if row is None or str(row.workspace_id) != str(workspace) or row.revoked_at is not None:
+            return None
+        return row
+
+    def source(self, workspace, source_id):
+        row = self._source_row(workspace, source_id)
+        return None if row is None else (_source(row), row.api_key)
+
+    def sources(self, workspace):
+        return [_source(row) for row in self.db.execute(select(BotSourceRecord).where(
+            BotSourceRecord.workspace_id == workspace, BotSourceRecord.revoked_at.is_(None),
+        ).order_by(BotSourceRecord.created_at)).scalars()]
+
+    def revoke_source(self, workspace, source_id, at):
+        row = self._source_row(workspace, source_id)
         if row is not None:
             row.revoked_at = at
             self.db.flush()

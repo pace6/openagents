@@ -1,8 +1,11 @@
 'use client';
 /**
- * Connect a bot that brings its own routines (Erawan OPS first) with a one-time pairing code. It joins
- * the team like any bot, in no room; the team takes the routines it wants, each into a room.
- * The bot runs its routines on its own side; the Workspace only posts what it reports.
+ * The Erawan Bot card (founder, 2026-12-11: design A of pixel-team idea/erawan-bot.html). A team connects
+ * Erawan once with a one-time code; Erawan then lists its bots, on cloud or local, and the team ticks the
+ * ones that join. A ticked bot shows its Routines under it: which the team takes, and the room each reports
+ * to. Save pairs the newly ticked bots (the Workspace hands Erawan a code for each), takes the unticked
+ * ones out, and saves the routines. The bots run their routines on their own side; the Workspace only
+ * posts what they report.
  */
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
@@ -21,13 +24,20 @@ import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard';
 import { useT } from '@/lib/i18n';
 import { workspaceApi } from '@/lib/api';
 import { useWorkspace } from '@/lib/workspace-context';
-import type { BotRoutineItem, LinkedBot, PairingCode } from '@/lib/types';
+import type { BotRoutineItem, BotSource, LinkedBot, PairingCode, SourceBot } from '@/lib/types';
 
 const POLL_MS = 3000;
+// After a pairing the bot sends its routines on its own; the card keeps asking this long.
+const FRESH_MS = 45000;
 const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
 type Room = { name: string; title: string };
 type Choice = { taken: boolean; room: string | null };
+/** What the code on screen is for: Erawan itself, or one bot (a key-added agent reconnecting). */
+type CodeFor = { kind: 'source' } | { kind: 'bot'; reconnect: string | null };
+/** One row of Select bots: a bot Erawan lists, or a linked bot it does not. */
+type Row = { agentName: string; displayName: string; what: string; runs: 'cloud' | 'local' | null; online: boolean;
+  link: LinkedBot | null };
 
 /** "0 9 * * *" → "Every day 09:00, Bangkok"; anything else stays as the bot wrote it. */
 function useScheduleText() {
@@ -55,15 +65,14 @@ function useRooms(): Room[] {
     .map((s) => ({ name: s.sessionId, title: s.title })), [sessions]);
 }
 
-function RoomSelect({ rooms, value, onChange, disabled, className, placeholder }: {
-  rooms: Room[]; value: string | null; onChange: (room: string) => void; disabled?: boolean; className?: string;
-  placeholder?: string;
+function RoomSelect({ rooms, value, onChange, disabled, placeholder }: {
+  rooms: Room[]; value: string | null; onChange: (room: string) => void; disabled?: boolean; placeholder?: string;
 }) {
   // A room the list does not hold (archived since) still shows by its name.
   const known = value && !rooms.some((r) => r.name === value) ? [{ name: value, title: value }, ...rooms] : rooms;
   return (
     <Select value={value ?? undefined} onValueChange={onChange} disabled={disabled}>
-      <SelectTrigger className={className ?? 'h-9 w-full'}><SelectValue placeholder={placeholder} /></SelectTrigger>
+      <SelectTrigger className="h-8 w-40 shrink-0 text-xs"><SelectValue placeholder={placeholder} /></SelectTrigger>
       <SelectContent>
         <SelectGroup>
           {known.map((r) => <SelectItem key={r.name} value={r.name}>{r.title}</SelectItem>)}
@@ -78,6 +87,10 @@ function left(expiresAt: string, now: number) {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
 }
 
+function errorText(err: unknown) {
+  return err instanceof Error ? err.message : String(err);
+}
+
 export function BotLinkSetup({ keyAgents = [] }: {
   /** Agents of this kind added by key. One that is not linked yet gets a code that reconnects it
    *  instead of adding another; one paired since (it sent its key) is a linked bot like the rest. */
@@ -86,34 +99,52 @@ export function BotLinkSetup({ keyAgents = [] }: {
   const t = useT();
   const rooms = useRooms();
   const [bots, setBots] = useState<LinkedBot[] | null>(null);
+  const [source, setSource] = useState<BotSource | null>(null);
+  const [sourceBots, setSourceBots] = useState<SourceBot[] | null>(null);
+  const [sourceError, setSourceError] = useState<string | null>(null);
   const [code, setCode] = useState<PairingCode | null>(null);
+  const [codeFor, setCodeFor] = useState<CodeFor>({ kind: 'source' });
   const [expired, setExpired] = useState(false);
   const [minting, setMinting] = useState(false);
-  // The bot the code on screen reconnects (null: a plain code), so a new code after it expires is the same kind.
-  const [codeFor, setCodeFor] = useState<string | null>(null);
-  const [justLinked, setJustLinked] = useState<string | null>(null);
+  const [freshUntil, setFreshUntil] = useState(0);
   const [now, setNow] = useState(() => Date.now());
+  const [confirmSource, setConfirmSource] = useState(false);
   const { isCopied, copyToClipboard } = useCopyToClipboard();
 
   const load = useCallback(async () => {
     try {
-      setBots(await workspaceApi.listLinkedBots());
+      const [linked, sources] = await Promise.all([workspaceApi.listLinkedBots(), workspaceApi.listBotSources()]);
+      setBots(linked);
+      const first = sources[0] ?? null;
+      setSource(first);
+      if (!first) {
+        setSourceBots(null);
+        setSourceError(null);
+        return;
+      }
+      try {
+        setSourceBots(await workspaceApi.listSourceBots(first.id));
+        setSourceError(null);
+      } catch (err) {
+        setSourceError(errorText(err));
+      }
     } catch {
       setBots((current) => current ?? []);
     }
   }, []);
 
   useEffect(() => { void load(); }, [load]);
-  // Wait for the bot to redeem the code.
+
+  // Wait for Erawan (or a bot) to redeem the code on screen.
   useEffect(() => {
     if (!code || expired) return;
     const tick = setInterval(() => setNow(Date.now()), 1000);
     const poll = setInterval(async () => {
       try {
         const status = await workspaceApi.getBotPairingCodeStatus(code.code);
-        if (status.redeemed && status.agentName) {
-          setJustLinked(status.agentName);
+        if (status.redeemed) {
           setCode(null);
+          setFreshUntil(Date.now() + FRESH_MS);
           await load();
         } else if (status.expired) {
           setExpired(true);
@@ -123,28 +154,42 @@ export function BotLinkSetup({ keyAgents = [] }: {
     return () => { clearInterval(tick); clearInterval(poll); };
   }, [code, expired, load]);
 
-  // Just linked: the bot sends its routines right after, maybe in more than one go; keep the list fresh until Done.
+  // Just paired: the bots send their routines right after, maybe in more than one go.
   useEffect(() => {
-    if (!justLinked) return;
-    const poll = setInterval(() => { void load(); }, POLL_MS);
+    if (freshUntil <= Date.now()) return;
+    const poll = setInterval(() => {
+      setNow(Date.now());
+      if (Date.now() > freshUntil) clearInterval(poll);
+      void load();
+    }, POLL_MS);
     return () => clearInterval(poll);
-  }, [justLinked, load]);
+  }, [freshUntil, load]);
 
   const legacyAgent = keyAgents.find((name) => !(bots ?? []).some((b) => b.agentName === name)) ?? null;
 
-  // Any number of bots pair, each with its own code, under any name; only a key-added agent reconnects.
-  const mint = async (reconnect: string | null) => {
+  const mint = async (what: CodeFor) => {
     setMinting(true);
     try {
-      const minted = await workspaceApi.createBotPairingCode(reconnect ? { reconnect } : {});
-      setCodeFor(reconnect);
+      const minted = await workspaceApi.createBotPairingCode(
+        what.kind === 'source' ? { source: true } : what.reconnect ? { reconnect: what.reconnect } : {});
+      setCodeFor(what);
       setExpired(false);
       setNow(Date.now());
       setCode(minted);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(errorText(err));
     } finally {
       setMinting(false);
+    }
+  };
+
+  const disconnectSource = async () => {
+    if (!source) return;
+    try {
+      await workspaceApi.disconnectBotSource(source.id);
+      await load();
+    } catch (err) {
+      toast.error(errorText(err));
     }
   };
 
@@ -152,25 +197,8 @@ export function BotLinkSetup({ keyAgents = [] }: {
     return <CardContent className="flex justify-center py-8"><Spinner /></CardContent>;
   }
 
-  const connected = bots.filter((b) => b.connected);
-  if (connected.length > 0 && !code) {
-    return (
-      <>
-        {connected.map((bot) => (
-          <LinkedBotRoutines key={bot.agentName} bot={bot} rooms={rooms} fresh={bot.agentName === justLinked}
-            onChanged={load} onDone={() => setJustLinked(null)} />
-        ))}
-        <CardContent className="border-t pt-4">
-          <Button variant="outline" size="sm" className="w-full" onClick={() => mint(null)} disabled={minting}>
-            {minting && <Spinner data-icon="inline-start" />}
-            {t('connect.botLinkAnother')}
-          </Button>
-        </CardContent>
-      </>
-    );
-  }
-
   if (code) {
+    const forSource = codeFor.kind === 'source';
     return (
       <CardContent className="flex flex-col gap-4">
         <Field>
@@ -181,7 +209,7 @@ export function BotLinkSetup({ keyAgents = [] }: {
               {isCopied ? t('connect.botLinkCopied') : t('connect.botLinkCopy')}
             </Button>
           </div>
-          <FieldDescription>{t('connect.botLinkPasteWhere')}</FieldDescription>
+          <FieldDescription>{forSource ? t('connect.botSourcePasteWhere') : t('connect.botLinkPasteWhere')}</FieldDescription>
         </Field>
         {expired ? (
           <div className="flex items-center justify-between gap-3 rounded-lg bg-muted px-3 py-2.5 text-sm">
@@ -191,7 +219,9 @@ export function BotLinkSetup({ keyAgents = [] }: {
         ) : (
           <div className="flex items-center gap-2 rounded-lg bg-muted px-3 py-2.5 text-sm text-muted-foreground">
             <Spinner className="size-3.5" />
-            {t('connect.botLinkWaiting', { left: left(code.expiresAt, now) })}
+            {forSource
+              ? t('connect.botSourceWaiting', { left: left(code.expiresAt, now) })
+              : t('connect.botLinkWaiting', { left: left(code.expiresAt, now) })}
           </div>
         )}
         <Button variant="ghost" size="sm" className="self-end" onClick={() => { setCode(null); setExpired(false); }}>
@@ -201,139 +231,229 @@ export function BotLinkSetup({ keyAgents = [] }: {
     );
   }
 
+  const linked = bots.filter((b) => b.connected);
+  // Erawan's bots first, as it lists them; then linked bots it does not list (paired before, or elsewhere).
+  const listed = sourceBots ?? [];
+  const rows: Row[] = [
+    ...listed.map((b) => ({ agentName: b.agentName, displayName: b.displayName, what: b.what, runs: b.runs,
+      online: b.online, link: linked.find((l) => l.agentName === b.agentName) ?? null })),
+    ...linked.filter((l) => !listed.some((b) => b.agentName === l.agentName))
+      .map((l) => ({ agentName: l.agentName, displayName: l.displayName, what: '', runs: null, online: true, link: l })),
+  ];
+
   return (
-    <CardContent className="flex flex-col gap-4">
-      {legacyAgent && <p className="text-sm text-muted-foreground">{t('connect.botLinkReconnectHint', { name: legacyAgent })}</p>}
-      <Button onClick={() => mint(legacyAgent)} disabled={minting} className="w-full" size="sm">
-        {minting && <Spinner data-icon="inline-start" />}
-        {legacyAgent ? t('connect.botLinkReconnect') : t('connect.botLinkGetCode')}
-      </Button>
-    </CardContent>
+    <>
+      {source ? (
+        <CardContent className="flex items-center gap-2 text-sm text-muted-foreground">
+          <span className={`size-1.5 shrink-0 rounded-full ${sourceError ? 'bg-destructive' : 'bg-emerald-500'}`} />
+          <span className="min-w-0 flex-1 truncate">
+            {t('connect.botSourceConnected', { name: source.name, count: listed.length })}
+          </span>
+          <Button variant="link" size="sm" className="h-auto px-0 text-destructive" onClick={() => setConfirmSource(true)}>
+            {t('connect.botSourceDisconnect')}
+          </Button>
+        </CardContent>
+      ) : (
+        <CardContent className="flex flex-col gap-3">
+          {legacyAgent ? (
+            <>
+              <p className="text-sm text-muted-foreground">{t('connect.botLinkReconnectHint', { name: legacyAgent })}</p>
+              <Button onClick={() => mint({ kind: 'bot', reconnect: legacyAgent })} disabled={minting} className="w-full" size="sm">
+                {t('connect.botLinkReconnect')}
+              </Button>
+            </>
+          ) : (
+            <>
+              <p className="text-sm text-muted-foreground">{t('connect.botSourceConnectHint')}</p>
+              <Button onClick={() => mint({ kind: 'source' })} disabled={minting} className="w-full" size="sm">
+                {minting && <Spinner data-icon="inline-start" />}
+                {t('connect.botSourceConnect')}
+              </Button>
+            </>
+          )}
+          <Button variant="link" size="xs" className="h-auto self-start px-0 text-muted-foreground"
+            onClick={() => mint({ kind: 'bot', reconnect: null })} disabled={minting}>
+            {t('connect.botSourcePairOne')}
+          </Button>
+        </CardContent>
+      )}
+
+      {sourceError && (
+        <CardContent className="pt-0 text-sm text-destructive">
+          {t('connect.botSourceUnreachable', { name: source?.name ?? '', reason: sourceError })}
+        </CardContent>
+      )}
+
+      {rows.length > 0 && (
+        <SelectBots rows={rows} source={source} rooms={rooms} fresh={freshUntil > now}
+          onSaved={(paired) => { if (paired) setFreshUntil(Date.now() + FRESH_MS); return load(); }} />
+      )}
+
+      <AlertDialog open={confirmSource} onOpenChange={setConfirmSource}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t('connect.botSourceDisconnectTitle', { name: source?.name ?? '' })}</AlertDialogTitle>
+            <AlertDialogDescription>{t('connect.botSourceDisconnectBody', { name: source?.name ?? '' })}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t('connect.botLinkCancel')}</AlertDialogCancel>
+            <AlertDialogAction variant="destructive" onClick={disconnectSource}>{t('connect.botSourceDisconnect')}</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </>
   );
 }
 
-function LinkedBotRoutines({ bot, rooms, fresh, onChanged, onDone }: {
-  bot: LinkedBot; rooms: Room[]; fresh: boolean; onChanged: () => Promise<void>; onDone: () => void;
+function SelectBots({ rows, source, rooms, fresh, onSaved }: {
+  rows: Row[]; source: BotSource | null; rooms: Room[]; fresh: boolean; onSaved: (paired: boolean) => Promise<void>;
 }) {
   const t = useT();
   const schedule = useScheduleText();
+  const [ticks, setTicks] = useState<Record<string, boolean>>({});
   const [choices, setChoices] = useState<Record<string, Choice>>({});
   const [saving, setSaving] = useState(false);
   const [confirming, setConfirming] = useState(false);
 
-  const choiceOf = (r: BotRoutineItem): Choice => choices[r.key] ?? { taken: r.taken, room: r.room ?? bot.firstRoom };
-  const changed = bot.routines.filter((r) => {
-    const c = choices[r.key];
-    return c && (c.taken !== r.taken || c.room !== (r.room ?? bot.firstRoom) || (r.pending && c.taken));
-  });
-  const taken = bot.routines.filter((r) => choiceOf(r).taken).length;
+  const ticked = (row: Row) => ticks[row.agentName] ?? row.link !== null;
+  const keyOf = (bot: string, r: BotRoutineItem) => `${bot}/${r.key}`;
+  const choiceOf = (bot: LinkedBot, r: BotRoutineItem): Choice =>
+    choices[keyOf(bot.agentName, r)] ?? { taken: r.taken, room: r.room ?? bot.firstRoom };
+
+  const toPair = rows.filter((row) => ticked(row) && !row.link);
+  const toDrop = rows.filter((row) => !ticked(row) && row.link);
+  const kept = rows.filter((row) => ticked(row) && row.link).map((row) => row.link as LinkedBot);
+  const routineChanges = kept.flatMap((bot) => bot.routines
+    .filter((r) => {
+      const c = choices[keyOf(bot.agentName, r)];
+      return (c && (c.taken !== r.taken || c.room !== (r.room ?? bot.firstRoom))) || r.pending;
+    })
+    .map((r) => ({ bot, r })));
   // A routine taken without a room has nowhere to report: Save waits for its room.
-  const roomless = bot.routines.some((r) => { const c = choiceOf(r); return c.taken && !c.room; });
+  const roomless = kept.some((bot) => bot.routines.some((r) => { const c = choiceOf(bot, r); return c.taken && !c.room; }));
+  const changed = toPair.length + toDrop.length + routineChanges.length > 0;
 
   const save = async () => {
+    setConfirming(false);
     setSaving(true);
+    let paired = false;
     try {
+      for (const row of toPair) {
+        if (!source) continue;
+        const done = await workspaceApi.pairSourceBot(source.id, row.agentName);
+        paired = true;
+        toast.success(done.paired ? t('connect.botSourcePaired', { name: row.displayName })
+          : t('connect.botSourcePairWaiting', { name: row.displayName }));
+      }
+      for (const row of toDrop) await workspaceApi.disconnectBot(row.agentName);
       // A new routine left unticked is still a choice: the team saw it and left it.
-      const pendingLeft = bot.routines.filter((r) => r.pending && !choices[r.key]);
-      for (const r of [...changed, ...pendingLeft]) {
-        const c = choiceOf(r);
+      for (const { bot, r } of routineChanges) {
+        const c = choiceOf(bot, r);
         await workspaceApi.chooseBotRoutine(bot.agentName, r.key, { taken: c.taken, room: c.room ?? undefined });
       }
+      setTicks({});
       setChoices({});
-      await onChanged();
       toast.success(t('connect.botLinkSaved'));
-      onDone();
     } catch (err) {
-      toast.error(err instanceof Error && err.message ? err.message : t('connect.botLinkSaveFailed'));
+      toast.error(errorText(err) || t('connect.botLinkSaveFailed'));
     } finally {
+      await onSaved(paired);
       setSaving(false);
     }
   };
 
-  const disconnect = async () => {
-    try {
-      await workspaceApi.disconnectBot(bot.agentName);
-      await onChanged();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const connectedOn = bot.connectedAt
-    ? new Date(bot.connectedAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })
-    : '';
-
   return (
-    <CardContent className="flex flex-col gap-4 [&+&]:border-t [&+&]:pt-6">
-      <p className="text-sm text-muted-foreground">
-        <span className="font-medium text-foreground">{bot.displayName}</span>
-        {' · '}
-        {fresh
-          ? t('connect.botLinkConnected', { name: bot.displayName })
-          : t('connect.botLinkConnectedOn', { date: connectedOn, taken, total: bot.routines.length })}
-      </p>
-
-      {bot.routines.length === 0 ? (
-        <div className="flex items-center gap-2 rounded-lg bg-muted px-3 py-2.5 text-sm text-muted-foreground">
-          {fresh && <Spinner className="size-3.5" />}
-          {fresh ? t('connect.botLinkWaitingRoutines', { name: bot.displayName }) : t('connect.botLinkNoRoutines', { name: bot.displayName })}
-        </div>
-      ) : (
-        <div className="flex flex-col gap-1.5">
-          <span className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
-            {t('connect.botLinkRoutines', { count: bot.routines.length })}
-          </span>
-          <div className="divide-y rounded-lg border">
-            {bot.routines.map((r) => {
-              const c = choiceOf(r);
-              const run = r.lastRun;
-              const status = run ? t(run.status === 'ok' ? 'connect.botLinkStatusOk' : run.status === 'failed' ? 'connect.botLinkStatusFailed' : 'connect.botLinkStatusMissed') : null;
-              const when = run?.dueAt ? new Date(run.dueAt).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
-              return (
-                <div key={r.key} className="flex items-center gap-3 px-3 py-2.5">
-                  <Checkbox id={`bot-routine-${r.key}`} checked={c.taken}
-                    onCheckedChange={(v) => setChoices((all) => ({ ...all, [r.key]: { ...c, taken: v === true } }))} />
-                  <label htmlFor={`bot-routine-${r.key}`} className="min-w-0 flex-1 cursor-pointer">
-                    <div className="flex items-center gap-1.5 text-sm font-medium">
-                      <span className="truncate">{r.name}</span>
-                      {r.pending && <Badge variant="secondary">{t('connect.botLinkNew')}</Badge>}
-                    </div>
+    <CardContent className="flex flex-col gap-3 border-t pt-4">
+      <span className="text-xs font-medium uppercase tracking-wider text-muted-foreground">{t('connect.botSourceSelect')}</span>
+      <div className="divide-y rounded-lg border">
+        {rows.map((row) => {
+          const on = ticked(row);
+          const bot = row.link;
+          return (
+            <div key={row.agentName}>
+              <div className="flex items-center gap-3 px-3 py-2.5">
+                <Checkbox id={`bot-${row.agentName}`} checked={on} disabled={!bot && !source}
+                  onCheckedChange={(v) => setTicks((all) => ({ ...all, [row.agentName]: v === true }))} />
+                <label htmlFor={`bot-${row.agentName}`} className="min-w-0 flex-1 cursor-pointer">
+                  <div className="flex items-center gap-1.5 text-sm font-medium">
+                    <span className="truncate">{row.displayName}</span>
+                    {row.runs && (
+                      <Badge variant="secondary">{row.runs === 'local' ? t('connect.botSourceLocal') : t('connect.botSourceOnCloud')}</Badge>
+                    )}
+                  </div>
+                  {(row.what || !row.online) && (
                     <div className="truncate text-xs text-muted-foreground">
-                      {schedule(r)}
-                      {r.pending ? ` · ${t('connect.botLinkWaitingForYou')}` : run ? ` · ${t('connect.botLinkLastRan', { when, status: status ?? '' })}` : ''}
+                      {[row.what, row.online ? '' : t('connect.botSourceOffline')].filter(Boolean).join(' · ')}
                     </div>
-                  </label>
-                  <RoomSelect rooms={rooms} value={c.room} disabled={!c.taken} className="h-8 w-40 shrink-0 text-xs"
-                    placeholder={t('connect.botLinkPickRoom')}
-                    onChange={(room) => setChoices((all) => ({ ...all, [r.key]: { ...c, room } }))} />
+                  )}
+                </label>
+              </div>
+              {on && !bot && (
+                <div className="bg-muted/50 px-3 py-2 pl-10 text-xs text-muted-foreground">{t('connect.botSourceJoinsOnSave')}</div>
+              )}
+              {on && bot && (
+                <div className="flex flex-col gap-1 bg-muted/50 px-3 pt-2 pb-1 pl-10">
+                  <span className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                    {t('connect.botSourceRoutines')}
+                  </span>
+                  {bot.routines.length === 0 ? (
+                    <div className="flex items-center gap-2 py-1.5 text-xs text-muted-foreground">
+                      {fresh && <Spinner className="size-3" />}
+                      {fresh ? t('connect.botLinkWaitingRoutines', { name: bot.displayName })
+                        : t('connect.botLinkNoRoutines', { name: bot.displayName })}
+                    </div>
+                  ) : (
+                    <div className="divide-y">
+                      {bot.routines.map((r) => {
+                        const c = choiceOf(bot, r);
+                        const run = r.lastRun;
+                        const status = run ? t(run.status === 'ok' ? 'connect.botLinkStatusOk' : run.status === 'failed' ? 'connect.botLinkStatusFailed' : 'connect.botLinkStatusMissed') : null;
+                        const when = run?.dueAt ? new Date(run.dueAt).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
+                        const id = `bot-routine-${bot.agentName}-${r.key}`;
+                        return (
+                          <div key={r.key} className="flex items-center gap-3 py-2">
+                            <Checkbox id={id} checked={c.taken}
+                              onCheckedChange={(v) => setChoices((all) => ({ ...all, [keyOf(bot.agentName, r)]: { ...c, taken: v === true } }))} />
+                            <label htmlFor={id} className="min-w-0 flex-1 cursor-pointer">
+                              <div className="flex items-center gap-1.5 text-sm">
+                                <span className="truncate">{r.name}</span>
+                                {r.pending && <Badge variant="secondary">{t('connect.botLinkNew')}</Badge>}
+                              </div>
+                              <div className="truncate text-xs text-muted-foreground">
+                                {schedule(r)}
+                                {r.pending ? ` · ${t('connect.botLinkWaitingForYou')}` : run ? ` · ${t('connect.botLinkLastRan', { when, status: status ?? '' })}` : ''}
+                              </div>
+                            </label>
+                            <RoomSelect rooms={rooms} value={c.room} disabled={!c.taken} placeholder={t('connect.botLinkPickRoom')}
+                              onChange={(room) => setChoices((all) => ({ ...all, [keyOf(bot.agentName, r)]: { ...c, room } }))} />
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
-              );
-            })}
-          </div>
-          <p className="text-xs text-muted-foreground">{t('connect.botLinkReportsHint', { name: bot.displayName })}</p>
-        </div>
-      )}
-
+              )}
+            </div>
+          );
+        })}
+      </div>
       <div className="flex items-center justify-between gap-3">
-        <Button variant="link" size="sm" className="px-0 text-destructive" onClick={() => setConfirming(true)}>
-          {t('connect.botLinkDisconnect')}
-        </Button>
-        <Button size="sm" onClick={save}
-          disabled={saving || roomless || (!fresh && changed.length === 0 && !bot.routines.some((r) => r.pending))}>
+        <span className="text-xs text-muted-foreground">{t('connect.botSourceTickedHint')}</span>
+        <Button size="sm" onClick={() => (toDrop.length ? setConfirming(true) : save())} disabled={saving || roomless || !changed}>
           {saving && <Spinner data-icon="inline-start" />}
-          {fresh ? t('connect.botLinkDone') : t('connect.botLinkSave')}
+          {t('connect.botLinkSave')}
         </Button>
       </div>
 
       <AlertDialog open={confirming} onOpenChange={setConfirming}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>{t('connect.botLinkDisconnectTitle', { name: bot.displayName })}</AlertDialogTitle>
+            <AlertDialogTitle>{t('connect.botSourceTakeOutTitle', { names: toDrop.map((r) => r.displayName).join(', ') })}</AlertDialogTitle>
             <AlertDialogDescription>{t('connect.botLinkDisconnectBody')}</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>{t('connect.botLinkCancel')}</AlertDialogCancel>
-            <AlertDialogAction variant="destructive" onClick={disconnect}>{t('connect.botLinkDisconnect')}</AlertDialogAction>
+            <AlertDialogAction variant="destructive" onClick={save}>{t('connect.botLinkSave')}</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

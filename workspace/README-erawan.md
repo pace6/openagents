@@ -266,6 +266,9 @@ ERAWAN_BUILDER_PROGRESS_URL=https://api.erawan.cloud/v1/builder/workspace/progre
 
 Rux set the session lifetime to seven days on 2026-12-04 until refresh tokens ship in #130.
 
+`BOT_SOURCE_DEV_HTTP=on` is for a local Workspace only (Bots that bring
+their own routines): never set it here.
+
 `DOOR_ALLOWED_DOMAIN` (default `pace6.tech`) is the Google Workspace domain the
 door lets in.
 
@@ -444,25 +447,68 @@ an ordinary code, or a reconnect code for one added with a key, and its
 routines come back as the team left them; pairing turns its answering back
 on, with the new key when it sends one.
 
-**On the web**, the Erawan Bot card (provider `erawanops`, titled "Erawan Bot" by the founder, 2026-12-11) in Manage Agents › Cloud Agents follows
-these steps (`frontend/components/connect/bot-link-setup.tsx`):
+**A bot source** (founder, 2026-12-11, design A of `idea/erawan-bot.html` in
+pace6/pixel-team) is a place a team brings bots from: Erawan first, connected
+once, after which the team ticks the bots that join. The contract is generic,
+so another source can use it; nothing in it names Erawan. The table is
+`bot_sources` (migration `e111`, which also adds `bot_pairing_codes.purpose`).
 
-1. Get a code; no room is asked. An Erawan OPS that was added with a key
-   gets "Reconnect with a code" instead.
-2. Copy the code. The page waits while the bot redeems it.
-3. The routines the bot brings appear, each with a checkbox and a room, none
-   ticked. A ticked one needs its room before Done saves the choices.
+1. A member makes a code with `POST …/bot-pairing-codes {source: true}`
+   (`purpose = source`; no room, no reconnect). It is pasted into the source
+   (on Erawan: Agent list › Connect a workspace).
+2. The source redeems it at `POST /v1/bot-sources/redeem {code, name,
+   root_url, key}`. The Workspace first calls `GET {root_url}/bots` with
+   `Authorization: Bearer <key>`; a refused or unreachable source is
+   `400 source_refused` and nothing is kept, the code stays usable. A bot code
+   and a source code do not stand in for each other. A source at a root the
+   workspace already has replaces it (the old key is revoked). The answer is
+   `{source: {id, name, …}, workspace: {id}}`.
+3. `GET {root_url}/bots` answers `{bots: [{agent_name, display_name, what,
+   runs: cloud|local, online, answers}]}` (at most 200 are read).
+4. Ticking a bot: the Workspace makes a plain code (or a reconnect code for an
+   agent already here by that name and not linked), commits it, then calls
+   `POST {root_url}/bots/{agent_name}/pair {code}`. The source has the bot
+   redeem the code at `/v1/bots/redeem` as above. `200` means it is paired;
+   `202` means it pairs later, within the code's 30 minutes. An error is
+   `{error: {message, code}}` and is passed to the person as is (502 when the
+   source does not answer).
+5. Unticking a bot is the bot's ordinary disconnect. Disconnecting the source
+   revokes only its key; the bots it brought stay, with their routines.
 
-Later, the same card shows each connected bot by its name, with its routines
-and their last run, and "Connect another bot" under them: a plain code, so any
-number of bots pair here, each under its own name (founder, 2026-12-11: an
-Erawan agent on a machine, such as Erawan Template Check, is the same kind of
-bot as Erawan OPS). Only an Erawan OPS added with a key and not linked since
-gets a reconnect code. New routines carry
-a New badge. Save and Disconnect are on the card. Erawan OPS pairs only with a
-code (founder, 2026-12-10): Erawan no longer makes an `eops_` key by hand, so
-the card has no key form; the Workspace still accepts the key the bot sends
-as `answer_key`.
+The Workspace calls a source only at a public `https://` address, through the
+same pinned-IP check as link previews (`app/infrastructure/bot_source_door.py`).
+`BOT_SOURCE_DEV_HTTP=on` lets it call `http://` and private addresses for a
+local test; it is never set on a deployed server. The source's key is kept in
+`bot_sources.api_key` and never sent to the web. Erawan's root is
+`https://api.erawan.cloud/v1/ops/workspace/v1`.
+
+Routes, as a signed-in member, each with `?network=`: `GET /v1/bot-sources`,
+`GET /v1/bot-sources/{source}/bots`, `POST
+/v1/bot-sources/{source}/bots/{agent}/pair` (answers `{agentName, paired,
+code}`, the code only when it pairs later), and `DELETE
+/v1/bot-sources/{source}` (whoever connected it, or an admin).
+
+**On the web**, the Erawan Bot card (provider `erawanops`, titled "Erawan Bot"
+by the founder, 2026-12-11) in Manage Agents › Cloud Agents
+(`frontend/components/connect/bot-link-setup.tsx`):
+
+- With no source: "Connect Erawan" shows a source code and waits while Erawan
+  redeems it. "Pair a single bot with a code instead" keeps the old way: a
+  plain code for one bot. An Erawan OPS added with a key and not linked since
+  gets "Reconnect with a code".
+- Connected: "Connected to Erawan · n bots" with Disconnect, then Select bots:
+  each bot the source lists, and each linked bot it does not, with a checkbox,
+  its name, on cloud or local, and what it does (or offline). A ticked bot not
+  yet here says it joins when you save. A ticked bot that is here shows a
+  Routines title and its routines: a checkbox, the schedule and last run, a
+  New badge, and the room.
+- One Save pairs the newly ticked bots, disconnects the unticked ones (after
+  asking), and saves every routine choice; a new routine left unticked counts
+  as left. Save waits while a taken routine has no room.
+
+Erawan OPS pairs only with a code (founder, 2026-12-10): Erawan no longer
+makes an `eops_` key by hand, so the card has no key form; the Workspace
+still accepts the key the bot sends as `answer_key`.
 
 **The team** uses these routes, as a signed-in member:
 

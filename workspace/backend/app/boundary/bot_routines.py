@@ -8,7 +8,8 @@ from typing import Callable
 
 from app.access import resolve_current_user
 from app.business.bot_routines import (
-    BotLink, BotRoutine, BotRoutinePort, BotRoutineRejected, BotRun, BotSelf, Member, Redeemed, RoomName, TeamBot,
+    BotLink, BotRoutine, BotRoutinePort, BotRoutineRejected, BotRun, BotSelf, BotSource, Member, Redeemed, RoomName,
+    SourceBot, TeamBot,
 )
 from app.response import json_response
 from app.services.workspace_directory import resolve_workspace
@@ -130,3 +131,14 @@ def redeemed_payload(db, done: Redeemed):
     return {"token": done.token, "agentName": done.link.agent_name, "displayName": done.link.display_name,
             "workspace": {"id": done.link.workspace, "name": getattr(workspace, "name", None)},
             "room": _room(done.room)}
+
+
+def source_payload(source: BotSource):
+    """A bot source as the team sees it; its root and key stay on the server."""
+    return {"id": source.id, "name": source.name, "connectedBy": source.created_by,
+            "connectedAt": _iso(source.created_at)}
+
+
+def source_bot_payload(bot: SourceBot):
+    return {"agentName": bot.agent_name, "displayName": bot.display_name, "what": bot.what, "runs": bot.runs,
+            "online": bot.online, "answers": bot.answers}

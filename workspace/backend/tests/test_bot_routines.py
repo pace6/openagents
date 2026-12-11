@@ -297,3 +297,124 @@ def test_a_removed_agent_frees_its_name_for_pairing(client, db, workspace, sign_
     db.expire_all()
     member = db.get(WorkspaceMember, (workspace["id"], "erawan-ops"))
     assert (member.status, member.agent_type, member.owner_email) == ("online", "bot:linked", "mia@issue.test")
+
+
+# ── bot sources: connect Erawan once, then pair the bots the team ticks ─────
+
+class _FakeSource:
+    """A source's door as the Workspace sees it (infrastructure/bot_source_door.py)."""
+
+    def __init__(self, refuse=None, pair_error=None):
+        self.bots_seen, self.paired, self.refuse, self.pair_error = [], [], refuse, pair_error
+
+    def install(self, monkeypatch):
+        from app.business.bot_routines import SourceBot, SourceDoorError
+        from app.infrastructure.bot_source_door import HttpBotSourceDoor
+        fake = self
+
+        def bots(_self, root_url, key):
+            fake.bots_seen.append((root_url, key))
+            if fake.refuse:
+                raise SourceDoorError(401, fake.refuse)
+            return [SourceBot("erawan-ops", "Erawan OPS", "Looks after Erawan Cloud", "cloud", True, True),
+                    SourceBot("erawan-template-check", "Erawan Template Check", "Checks templates", "local", False)]
+
+        def pair(_self, root_url, key, agent_name, code):
+            if fake.pair_error:
+                raise SourceDoorError(*fake.pair_error)
+            fake.paired.append((agent_name, code))
+            return False  # the source redeems it later (202)
+
+        monkeypatch.setattr(HttpBotSourceDoor, "bots", bots)
+        monkeypatch.setattr(HttpBotSourceDoor, "pair", pair)
+        return self
+
+
+def _connect_source(client, ws, headers):
+    code = saved(_mint(client, ws, headers, source=True))["code"]
+    done = saved(client.post("/v1/bot-sources/redeem", json={
+        "code": code, "name": "Erawan", "root_url": "https://ops.example.test/v1/", "key": "esrc_one"}))
+    return code, done["source"]["id"]
+
+
+def test_a_source_connects_once_with_its_own_code_and_lists_its_bots(client, db, workspace, sign_in, monkeypatch):
+    door = _FakeSource().install(monkeypatch)
+    owner = sign_in(workspace, "mia", role="admin")
+    code, source_id = _connect_source(client, workspace, owner)
+
+    assert door.bots_seen == [("https://ops.example.test/v1", "esrc_one")]
+    assert saved(client.get(f"/v1/workspaces/{workspace['id']}/bot-pairing-codes/{code}", headers=owner))["redeemed"]
+    listed = saved(client.get("/v1/bot-sources", headers=owner, params={"network": workspace["id"]}))["sources"]
+    assert [(s["id"], s["name"]) for s in listed] == [(source_id, "Erawan")]
+    assert "esrc_one" not in str(listed)
+    bots = saved(client.get(f"/v1/bot-sources/{source_id}/bots", headers=owner,
+                            params={"network": workspace["id"]}))["bots"]
+    assert [(b["agentName"], b["runs"], b["online"]) for b in bots] == [
+        ("erawan-ops", "cloud", True), ("erawan-template-check", "local", False)]
+
+    # A source's code pairs no bot, and a bot's code connects no source.
+    other = saved(_mint(client, workspace, owner, source=True))["code"]
+    as_bot = client.post("/v1/bots/redeem", json={"code": other, "agent_name": "erawan-ops"})
+    assert as_bot.status_code == 404 and as_bot.json()["data"]["error"] == "invalid_code"
+    bot_code = saved(_mint(client, workspace, owner, room=None))["code"]
+    as_source = client.post("/v1/bot-sources/redeem", json={"code": bot_code, "name": "Erawan",
+                                                             "root_url": "https://x.test", "key": "k"})
+    assert as_source.status_code == 404
+
+
+def test_a_source_whose_list_refuses_its_key_is_not_kept(client, db, workspace, sign_in, monkeypatch):
+    _FakeSource(refuse="unknown key").install(monkeypatch)
+    owner = sign_in(workspace, "mia", role="admin")
+    code = saved(_mint(client, workspace, owner, source=True))["code"]
+    refused = client.post("/v1/bot-sources/redeem", json={"code": code, "name": "Erawan",
+                                                           "root_url": "https://ops.example.test/v1", "key": "bad"})
+    assert refused.status_code == 400 and refused.json()["data"]["error"] == "source_refused"
+    assert saved(client.get("/v1/bot-sources", headers=owner, params={"network": workspace["id"]}))["sources"] == []
+    assert not saved(client.get(f"/v1/workspaces/{workspace['id']}/bot-pairing-codes/{code}",
+                                headers=owner))["redeemed"]
+
+
+def test_ticking_a_source_bot_hands_the_source_a_code_it_pairs_with(client, db, workspace, sign_in, monkeypatch):
+    door = _FakeSource().install(monkeypatch)
+    owner = sign_in(workspace, "mia", role="admin")
+    _, source_id = _connect_source(client, workspace, owner)
+    params = {"network": workspace["id"]}
+
+    asked = saved(client.post(f"/v1/bot-sources/{source_id}/bots/erawan-template-check/pair", headers=owner,
+                              params=params))
+    assert asked["paired"] is False and door.paired == [("erawan-template-check", asked["code"])]
+    # The source redeems the code as any bot does.
+    saved(client.post("/v1/bots/redeem", json={"code": door.paired[0][1], "agent_name": "erawan-template-check",
+                                               "display_name": "Erawan Template Check"}))
+    bots = saved(client.get("/v1/bot-routines", headers=owner, params=params))["bots"]
+    assert [(b["agentName"], b["ownerEmail"]) for b in bots] == [("erawan-template-check", "mia@issue.test")]
+
+    # A bot linked already needs no code.
+    again = saved(client.post(f"/v1/bot-sources/{source_id}/bots/erawan-template-check/pair", headers=owner,
+                              params=params))
+    assert again["paired"] is True and len(door.paired) == 1
+
+    # An agent already here under that name (a connector's) is paired by reconnecting, keeping its kind.
+    saved(client.post(f"/v1/bot-sources/{source_id}/bots/agent-alpha/pair", headers=owner, params=params))
+    wrong = client.post("/v1/bots/redeem", json={"code": door.paired[-1][1], "agent_name": "someone-else"})
+    assert wrong.json()["data"] == {"error": "wrong_bot", "agent_name": "agent-alpha"}
+
+
+def test_a_source_refusing_a_pair_says_why_and_disconnecting_it_keeps_its_bots(client, db, workspace, sign_in,
+                                                                              monkeypatch):
+    door = _FakeSource(pair_error=(409, "เครื่องของบอทยังไม่ได้เชื่อม", "offline")).install(monkeypatch)
+    owner = sign_in(workspace, "mia", role="admin")
+    _, source_id = _connect_source(client, workspace, owner)
+    params = {"network": workspace["id"]}
+    refused = client.post(f"/v1/bot-sources/{source_id}/bots/erawan-ops/pair", headers=owner, params=params)
+    assert refused.status_code == 409 and refused.json()["data"]["error"] == "offline"
+    assert "เครื่องของบอทยังไม่ได้เชื่อม" in refused.json()["message"]
+
+    door.pair_error = None
+    _pair(client, workspace, owner)  # erawan-ops paired with an ordinary code meanwhile
+    other = sign_in(workspace, "ben")
+    assert client.delete(f"/v1/bot-sources/{source_id}", headers=other, params=params).status_code == 403
+    saved(client.delete(f"/v1/bot-sources/{source_id}", headers=owner, params=params))
+    assert saved(client.get("/v1/bot-sources", headers=owner, params=params))["sources"] == []
+    assert client.get(f"/v1/bot-sources/{source_id}/bots", headers=owner, params=params).status_code == 404
+    assert [b["connected"] for b in saved(client.get("/v1/bot-routines", headers=owner, params=params))["bots"]] == [True]

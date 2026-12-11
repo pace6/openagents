@@ -157,6 +157,7 @@ from app.infrastructure.postgres.message_recall import PostgresRecallFacts, publ
 from app.infrastructure.postgres.rooms import PostgresRoomAccess, PostgresRooms
 from app.infrastructure.postgres.shared_facts import PostgresAccess, PostgresAgents
 from app.infrastructure.postgres.routines import PostgresRoutines, open_routine_scope
+from app.infrastructure.bot_source_door import HttpBotSourceDoor
 from app.infrastructure.postgres.bot_routines import (
     PostgresBotReportPoster, PostgresBotRoutineStore, PostgresBotWorkspace,
 )
@@ -563,7 +564,7 @@ def bind_read_ports():
     bind_bot_routines(
         lambda db: BotRoutineOperations(PostgresBotRoutineStore(db), PostgresBotWorkspace(db),
                                         PostgresBotReportPoster(db, posts, open_room_post_scope, work),
-                                        answer_check=_bot_answer_check),
+                                        answer_check=_bot_answer_check, door=HttpBotSourceDoor()),
         lambda db, workspace, email: PostgresBotWorkspace(db).role(workspace, email),
     )
     choice_facts = PostgresRoutingChoiceFacts()

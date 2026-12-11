@@ -1357,6 +1357,23 @@ class BotPairingCodeRecord(Base):
     expires_at = Column(DateTime(timezone=True), nullable=False)
     redeemed_at = Column(DateTime(timezone=True), nullable=True)
     agent_name = Column(Text, nullable=True)                # set on redeem
+    purpose = Column(Text, nullable=True)                   # "source": connects a bot source, not a bot
+
+
+class BotSourceRecord(Base):
+    """A place a team brings bots from (Erawan, first): it lists its bots and pairs the ones the team ticks."""
+    __tablename__ = "bot_sources"
+
+    id = Column(Text, primary_key=True)
+    workspace_id = Column(UUID(as_uuid=False), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False)
+    name = Column(Text, nullable=False)
+    root_url = Column(Text, nullable=False)                 # GET {root}/bots, POST {root}/bots/{agent}/pair
+    api_key = Column(Text, nullable=False)                  # the source's own key, not a bot's
+    created_by = Column(Text, nullable=False)               # the member whose code it redeemed
+    created_at = Column(DateTime(timezone=True), default=_now, server_default=text("NOW()"), nullable=False)
+    revoked_at = Column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (Index("ix_bot_sources_workspace", "workspace_id"),)
 
 
 class BotLinkRecord(Base):
