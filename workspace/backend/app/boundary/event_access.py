@@ -17,6 +17,11 @@ def authorize_event(event, context):
 
     db = getattr(context, "db", None) or context.extra.get("db")
     authorization = f"Bearer {bearer_token}" if bearer_token else None
+    if db is not None and _removed_agent(db, workspace.id, getattr(event, "source", None)):
+        # A machine's credential outlives one agent on it: the team removed this agent, so whatever still
+        # runs it (an old connector on a Mac) may not speak as it.
+        logger.warning("auth: rejected event from removed agent %s in workspace %s", event.source, workspace.id)
+        return None
     if verify_workspace_access(workspace, token, authorization, db=db, min_role="member"):
         event.network = str(workspace.id)
         return event
@@ -33,3 +38,14 @@ def authorize_event(event, context):
 
     logger.warning("auth: rejected unauthorized/insufficient-role event for workspace %s", workspace.id)
     return None
+
+
+def _removed_agent(db, workspace_id, source) -> bool:
+    from app.models import WorkspaceMember
+    from app.services.access_model import agent_name_from_source
+
+    name = agent_name_from_source(source)
+    if not name:
+        return False
+    member = db.get(WorkspaceMember, (str(workspace_id), name))
+    return member is not None and member.status == "removed"

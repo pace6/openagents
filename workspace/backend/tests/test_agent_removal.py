@@ -161,3 +161,28 @@ class TestReaddCloudAgent:
         readd_resp = self._add_cloud_agent(client, workspace)
         assert readd_resp.status_code == 200, readd_resp.text
         assert "openagents:cloud-bot" in _discover_agents(client, workspace)
+
+
+class TestRemovedAgentCannotSpeak:
+    """The machine that ran a removed agent keeps its credential (other agents may live on it), so
+    an old connector still running the agent could keep answering as it. Its posts are refused."""
+
+    def _post(self, client, workspace, source, target, **extra):
+        return client.post("/v1/events", json={
+            "type": "workspace.message.posted", "source": source, "target": target,
+            "network": workspace["id"], "payload": {"content": "still here"}, **extra,
+        }, headers={"X-Workspace-Token": workspace["token"]})
+
+    def test_a_removed_agent_cannot_post_a_dm_or_into_a_room(self, client, workspace):
+        _join(client, workspace, "agent-beta")
+        assert self._post(client, workspace, "openagents:agent-beta", "human:mia@acme.test",
+                          visibility="direct").status_code == 200
+        _remove(client, workspace, "agent-beta")
+
+        dm = self._post(client, workspace, "openagents:agent-beta", "human:mia@acme.test", visibility="direct")
+        room = self._post(client, workspace, "openagents:agent-beta", "channel/general")
+        assert dm.status_code in (401, 403), dm.text
+        assert room.status_code in (401, 403), room.text
+        # Another agent on the same credential still speaks.
+        assert self._post(client, workspace, "openagents:agent-alpha", "human:mia@acme.test",
+                          visibility="direct").status_code == 200

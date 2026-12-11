@@ -933,6 +933,16 @@ the picture. A room's `icon` (`PATCH /v1/channels/{name}`, its owner) takes
 directory. A URL not uploaded here is refused. The web draws a bot's and a
 person's value (`AgentAvatar`, `HumanAvatarFace`).
 
+## A removed agent
+
+Removing an agent marks it `removed` (Manage Agents, the network's
+`/v1/remove`): it leaves discovery, and its daemon can neither join nor
+heartbeat back. The machine that ran it keeps its credential, since other
+agents may run there, so an old connector still running the agent could go on
+answering as it. Since 2026-12-11 (founder, #183) every event whose source is
+a removed agent is refused (`app/boundary/event_access.py`), and a paired
+bot's link goes with its agent (Bots that bring their own routines).
+
 ## Who is online
 
 Upstream tracks bots only. Here a person's membership row keeps
