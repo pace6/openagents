@@ -139,6 +139,13 @@ def source_payload(source: BotSource):
             "connectedAt": _iso(source.created_at)}
 
 
+def source_redeemed_payload(db, source: BotSource):
+    """What the source learns on redeeming: itself, and the workspace by id and name."""
+    workspace = resolve_workspace(db, source.workspace)
+    return {"source": source_payload(source),
+            "workspace": {"id": source.workspace, "name": getattr(workspace, "name", None)}}
+
+
 def source_bot_payload(bot: SourceBot):
     return {"agentName": bot.agent_name, "displayName": bot.display_name, "what": bot.what, "runs": bot.runs,
             "online": bot.online, "answers": bot.answers}

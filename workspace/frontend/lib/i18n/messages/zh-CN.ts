@@ -2627,7 +2627,7 @@ export const messages: Messages = {
     botLinkReconnectHint: '{name} 目前用密钥连接。用配对码迁移后，它的名称、房间和消息都会保留。',
     botSourceConnectHint: "用一次性配对码把这个工作区连接到 Erawan。只需一次，之后 Erawan 的每个机器人都可以选择。",
     botSourceConnect: "连接 Erawan",
-    botSourcePasteWhere: "在 Erawan 的运维页面：Agent list › Connect a workspace，粘贴它。只能用一次，30 分钟内有效。",
+    botSourcePasteWhere: "在 Erawan 的运维页面：Agent list › ที่เลือกบอทได้ › เชื่อม Workspace，粘贴它。只能用一次，30 分钟内有效。",
     botSourceWaiting: "等待 Erawan… 剩余 {left}",
     botSourceConnected: "已连接 {name} · {count} 个机器人",
     botSourceDisconnect: "断开连接",

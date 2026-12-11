@@ -455,14 +455,15 @@ so another source can use it; nothing in it names Erawan. The table is
 
 1. A member makes a code with `POST …/bot-pairing-codes {source: true}`
    (`purpose = source`; no room, no reconnect). It is pasted into the source
-   (on Erawan: Agent list › Connect a workspace).
+   (on Erawan's ops page, in Thai: Agent list › ที่เลือกบอทได้ › เชื่อม Workspace).
 2. The source redeems it at `POST /v1/bot-sources/redeem {code, name,
    root_url, key}`. The Workspace first calls `GET {root_url}/bots` with
    `Authorization: Bearer <key>`; a refused or unreachable source is
    `400 source_refused` and nothing is kept, the code stays usable. A bot code
    and a source code do not stand in for each other. A source at a root the
    workspace already has replaces it (the old key is revoked). The answer is
-   `{source: {id, name, …}, workspace: {id}}`.
+   `{source: {id, name, …}, workspace: {id, name}}`: the source lists its
+   connected places by name.
 3. `GET {root_url}/bots` answers `{bots: [{agent_name, display_name, what,
    runs: cloud|local, online, answers}]}` (at most 200 are read).
 4. Ticking a bot: the Workspace makes a plain code (or a reconnect code for an

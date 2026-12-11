@@ -334,6 +334,8 @@ def _connect_source(client, ws, headers):
     code = saved(_mint(client, ws, headers, source=True))["code"]
     done = saved(client.post("/v1/bot-sources/redeem", json={
         "code": code, "name": "Erawan", "root_url": "https://ops.example.test/v1/", "key": "esrc_one"}))
+    # The source lists its connected places by name.
+    assert done["workspace"]["id"] == ws["id"] and done["workspace"]["name"]
     return code, done["source"]["id"]
 
 

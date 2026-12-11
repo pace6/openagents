@@ -2664,7 +2664,7 @@ export const messages = {
     botLinkReconnectHint: '{name} is connected with a key. A code moves it over: it keeps its name, rooms and messages.',
     botSourceConnectHint: "Connect this workspace to Erawan with a one-time code. You do it once; every Erawan bot is then yours to select.",
     botSourceConnect: "Connect Erawan",
-    botSourcePasteWhere: "On Erawan's ops page: Agent list › Connect a workspace, and paste it. It works once, for 30 minutes.",
+    botSourcePasteWhere: "On Erawan's ops page: Agent list › ที่เลือกบอทได้ › เชื่อม Workspace, and paste it there. It works once, for 30 minutes.",
     botSourceWaiting: "Waiting for Erawan… {left} left",
     botSourceConnected: "Connected to {name} · {count} bots",
     botSourceDisconnect: "Disconnect",

@@ -32,7 +32,7 @@ from sqlalchemy.orm import Session
 
 from app.boundary.bot_routines import (
     bot_payload, bot_refusal, bot_request, member_request, redeemed_payload, routine_payload, run_payload,
-    self_payload, source_bot_payload, source_payload, team_bot_payload,
+    self_payload, source_bot_payload, source_payload, source_redeemed_payload, team_bot_payload,
 )
 from app.business.bot_routines import (
     BotRoutineRejected, DeclaredRoutine, MintCode, Redeem, ReportedRun, SourceRedeem, TeamChoice,
@@ -221,7 +221,7 @@ def redeem_source(body: SourceRedeemRequest, db: Session = Depends(get_db)):
             source = ops.redeem_source(SourceRedeem(body.code, body.name, body.root_url, body.key))
     except BotRoutineRejected as exc:
         return bot_refusal(exc)
-    return success_response({"source": source_payload(source), "workspace": {"id": source.workspace}})
+    return success_response(source_redeemed_payload(db, source))
 
 
 # ── bot side ────────────────────────────────────────────────────────────────
