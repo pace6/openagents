@@ -64,7 +64,7 @@ def _pixelbot_target(token: str) -> RunTarget:
 
 def _ops_target(token: str) -> RunTarget:
     return RunTarget(root=_ops_root(), api_key=token, label=_OPS_LABEL, session_in_body=True,
-                     approvals="owner", own_errors=True, room_facts=True)
+                     approvals="owner", own_errors=True, room_facts=True, dm_facts=True)
 
 
 async def invoke_changbot_agent(db, workspace_id: str, event_data: dict, cloud_config, depth: int, *,

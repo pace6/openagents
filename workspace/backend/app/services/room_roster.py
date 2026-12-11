@@ -171,21 +171,24 @@ def safe_room_note(db, workspace_id, channel_target, agent_name, source, metadat
 
 
 def room_facts(db, workspace_id: str, channel_target: str, agent_name: str,
-               source: Optional[str], metadata: Optional[dict]) -> Optional[dict]:
+               source: Optional[str], metadata: Optional[dict], direct: bool = False) -> Optional[dict]:
     """The room as data, for a bot reached through Erawan's own platform.
 
     Unlike the note, this carries addresses: it goes to Erawan's platform (the
     Pixel Bot gateway, Erawan OPS), never to a third party, so the bot's side
     can decide by who is really there — Erawan OPS answers only a room of
     operators. The asker is set only when the server stamped the sender.
-    None outside a thread.
+    With ``direct``, a direct message is a room of two: the person and this
+    bot, keyed by the DM's conversation id. None for anything else.
     """
     from app.models import WorkspaceMember
 
+    me = db.get(WorkspaceMember, (str(workspace_id), agent_name))
+    if direct and (channel_target or "") == f"openagents:{agent_name}":
+        return _dm_facts(str(workspace_id), agent_name, me, source, metadata)
     channel = _channel(db, str(workspace_id), channel_target or "")
     if channel is None:
         return None
-    me = db.get(WorkspaceMember, (str(workspace_id), agent_name))
     asking_bot = (source or "")[len("openagents:"):] if (source or "").startswith("openagents:") else None
     return {
         "workspace": str(workspace_id),
@@ -202,12 +205,34 @@ def room_facts(db, workspace_id: str, channel_target: str, agent_name: str,
     }
 
 
-def safe_room_facts(db, workspace_id, channel_target, agent_name, source, metadata) -> Optional[dict]:
+def _dm_facts(workspace_id: str, agent_name: str, me, source: Optional[str],
+              metadata: Optional[dict]) -> Optional[dict]:
+    from app.business.direct_messages import dm_session_id
+
+    person = verified_sender(source, metadata)
+    if person is None:
+        # Only a person the server vouches for makes a DM a room the bot's side can judge.
+        return None
+    display = (_flat(me.display_name or "") if me is not None else "") or agent_name
+    return {
+        "workspace": workspace_id,
+        "room": dm_session_id(f"human:{person}", f"openagents:{agent_name}"),
+        "requester_email": person,
+        "requester_bot": None,
+        "people": [person],
+        "owner_email": _norm(me.owner_email) if me is not None else None,
+        "room_title": f"Direct message with {display}",
+        "agent_display": display,
+    }
+
+
+def safe_room_facts(db, workspace_id, channel_target, agent_name, source, metadata,
+                    direct: bool = False) -> Optional[dict]:
     """room_facts, or None if it fails; the bot's side then refuses what it must."""
     import logging
 
     try:
-        return room_facts(db, str(workspace_id), channel_target or "", agent_name, source, metadata)
+        return room_facts(db, str(workspace_id), channel_target or "", agent_name, source, metadata, direct)
     except Exception as e:  # pragma: no cover - defensive
         logging.getLogger(__name__).warning("room_roster: no facts for %s: %s", agent_name, e)
         try:

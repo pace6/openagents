@@ -100,6 +100,9 @@ class RunTarget:
     # who asked and who is in it — so its side can decide whether to answer
     # (room_roster.room_facts). Never set for a third party's bot.
     room_facts: bool = False
+    # A direct message counts as a room of two (the person and the bot) for the
+    # far sides that judge who asks in a DM too (Erawan's ops door).
+    dm_facts: bool = False
     room: Optional[dict] = None
     # The far side takes a message's files with the run when its capabilities
     # say "files" (the Pixel Bot gateway): photos go to the bot itself, which
@@ -184,7 +187,8 @@ async def invoke_run_agent(db, workspace_id: str, event_data: dict, cloud_config
     if target.room_facts:
         from app.services.room_roster import safe_room_facts
         target.room = safe_room_facts(db, workspace_id, channel_target, agent_name,
-                                      event_data.get("source"), event_data.get("metadata"))
+                                      event_data.get("source"), event_data.get("metadata"),
+                                      direct=target.dm_facts)
     # The team's knowledge base, what of it this bot may read and bears on the
     # message (app/services/bot_knowledge.py): Pixel Bot and Hermes call no
     # tools of ours, so it goes with the work.

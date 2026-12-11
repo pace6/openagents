@@ -391,7 +391,12 @@ Workspace probes it as the card does (`probe_ops`, wired in
 `read_composition.py`), then makes the agent a hosted one,
 `cloud:erawanops`, with a `CloudAgentConfig` holding the key. From then on it
 is the same Erawan OPS as one added with the key: it answers in a room of
-operators and joins more rooms like any bot. A refused key is
+operators and joins more rooms like any bot. In a direct message Erawan's door is
+told the DM as a room of two (`room_roster.room_facts(direct=True)`, set only
+for the ops door): `room` is the DM's conversation id (`dm:human:…,openagents:…`),
+`requester_email` and `people` the person the server vouches for. Before
+2026-12-11 a DM carried no room, so the door refused every DM ("ตอบเฉพาะ
+ผู้ดูแลระบบเอราวัณ"). A refused key is
 `400 answer_key_refused` and pairs nothing; the code stays usable. A bot
 that sends no key is `bot:linked`: it reports its routines and answers
 nothing.

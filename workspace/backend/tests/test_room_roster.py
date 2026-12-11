@@ -137,7 +137,7 @@ def test_facts_for_erawans_own_platform_carry_verified_addresses(workspace, db):
     assert room_facts(db, workspace["id"], "channel/sales", "nok", f"human:{SOMCHAI}", {})["requester_email"] is None
 
 
-def _platform_run(monkeypatch, workspace, db, token, ops=False):
+def _platform_run(monkeypatch, workspace, db, token, ops=False, target="channel/sales"):
     import asyncio
     import time
     from types import SimpleNamespace
@@ -172,7 +172,7 @@ def _platform_run(monkeypatch, workspace, db, token, ops=False):
     monkeypatch.setattr(hermes_agent, "_follow_stream", follow)
     monkeypatch.setattr(cloud_agent, "_post_response", fake_post)
     source, metadata = _human(SOMYING)
-    event = {"id": "evt-9", "source": source, "target": "channel/sales", "metadata": metadata,
+    event = {"id": "evt-9", "source": source, "target": target, "metadata": metadata,
              "payload": {"content": "@nok สถานะ"}, "timestamp": int(time.time() * 1000)}
     cfg = SimpleNamespace(agent_name="nok", api_key=token)
     invoke = changbot_agent.invoke_erawanops_agent if ops else changbot_agent.invoke_changbot_agent
@@ -193,6 +193,30 @@ def test_erawan_ops_runs_go_to_the_platforms_ops_door(workspace, db, monkeypatch
     ((url, body),) = _platform_run(monkeypatch, workspace, db, "eops_abc.def", ops=True)
     assert url == "https://api.erawan.cloud/v1/ops/workspace/v1/runs"
     assert body["room"]["people"] and body["session_key"]
+
+
+def test_erawan_ops_in_a_direct_message_is_told_who_asks(workspace, db, monkeypatch):
+    # A DM is a room of two: Erawan's door judges the asker as it does in a room.
+    _room(db, workspace)
+    ((url, body),) = _platform_run(monkeypatch, workspace, db, "eops_abc.def", ops=True, target="openagents:nok")
+    room = body["room"]
+    assert room["requester_email"] == SOMYING and room["people"] == [SOMYING]
+    assert room["room"] == f"dm:human:{SOMYING},openagents:nok" and room["workspace"] == workspace["id"]
+    assert room["agent_display"] == "นก" and room["owner_email"] == SOMCHAI
+
+
+def test_a_direct_message_from_an_unstamped_sender_has_no_room(workspace, db):
+    from app.services.room_roster import room_facts
+    _room(db, workspace)
+    assert room_facts(db, workspace["id"], "openagents:nok", "nok", f"human:{SOMYING}", {}, True) is None
+    # A DM to another bot is not this bot's room.
+    assert room_facts(db, workspace["id"], "openagents:grok", "nok", *_human(SOMYING), True) is None
+
+
+def test_a_pixel_bot_dm_carries_no_room_as_before(workspace, db, monkeypatch):
+    _room(db, workspace)
+    ((url, body),) = _platform_run(monkeypatch, workspace, db, "pbc_token", target="openagents:nok")
+    assert "room" not in body
 
 
 def test_a_third_partys_hermes_gets_no_addresses(workspace, db, monkeypatch):
