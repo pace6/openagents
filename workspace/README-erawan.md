@@ -453,7 +453,12 @@ these steps (`frontend/components/connect/bot-link-setup.tsx`):
 3. The routines the bot brings appear, each with a checkbox and a room, none
    ticked. A ticked one needs its room before Done saves the choices.
 
-Later, the same card shows the routines and their last run. New routines carry
+Later, the same card shows each connected bot by its name, with its routines
+and their last run, and "Connect another bot" under them: a plain code, so any
+number of bots pair here, each under its own name (founder, 2026-12-11: an
+Erawan agent on a machine, such as Erawan Template Check, is the same kind of
+bot as Erawan OPS). Only an Erawan OPS added with a key and not linked since
+gets a reconnect code. New routines carry
 a New badge. Save and Disconnect are on the card. Erawan OPS pairs only with a
 code (founder, 2026-12-10): Erawan no longer makes an `eops_` key by hand, so
 the card has no key form; the Workspace still accepts the key the bot sends

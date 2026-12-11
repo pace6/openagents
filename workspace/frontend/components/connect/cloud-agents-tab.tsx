@@ -93,7 +93,7 @@ export function CloudAgentsTab({
   // makes no key by hand any more, founder 2026-12-10).
   const erawanOpsLink = selectedProvider === 'erawanops';
   const isTokenOnly = isChangbot;
-  const legacyErawanOps = cloudAgents.find((agent) => agent.provider === 'erawanops')?.agentName ?? null;
+  const erawanOpsByKey = cloudAgents.filter((agent) => agent.provider === 'erawanops').map((agent) => agent.agentName);
   // Somebody's own Grok Bot: a plugin and a webhook routine, set up in steps.
   const isGrokbot = selectedProvider === 'grokbot';
   const tokenPay = useTokenPayModels(isTokenPay, cfgKey);
@@ -141,7 +141,7 @@ export function CloudAgentsTab({
           {isGrokbot ? (
             <GrokBotSetup onAdded={onGrokAdded} onDone={() => onSelectProvider(null)} />
           ) : erawanOpsLink ? (
-            <BotLinkSetup label={selectedProviderInfo.label} legacyAgent={legacyErawanOps} />
+            <BotLinkSetup keyAgents={erawanOpsByKey} />
           ) : (
           <CardContent className="flex flex-col gap-4">
             {isTokenPay && (

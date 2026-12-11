@@ -78,11 +78,10 @@ function left(expiresAt: string, now: number) {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
 }
 
-export function BotLinkSetup({ label, legacyAgent }: {
-  /** The bot's name as people know it, e.g. "Erawan OPS". */
-  label: string;
-  /** An agent of this kind already here by key: the code reconnects it instead of adding another. */
-  legacyAgent?: string | null;
+export function BotLinkSetup({ keyAgents = [] }: {
+  /** Agents of this kind added by key. One that is not linked yet gets a code that reconnects it
+   *  instead of adding another; one paired since (it sent its key) is a linked bot like the rest. */
+  keyAgents?: string[];
 }) {
   const t = useT();
   const rooms = useRooms();
@@ -90,6 +89,8 @@ export function BotLinkSetup({ label, legacyAgent }: {
   const [code, setCode] = useState<PairingCode | null>(null);
   const [expired, setExpired] = useState(false);
   const [minting, setMinting] = useState(false);
+  // The bot the code on screen reconnects (null: a plain code), so a new code after it expires is the same kind.
+  const [codeFor, setCodeFor] = useState<string | null>(null);
   const [justLinked, setJustLinked] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const { isCopied, copyToClipboard } = useCopyToClipboard();
@@ -129,10 +130,14 @@ export function BotLinkSetup({ label, legacyAgent }: {
     return () => clearInterval(poll);
   }, [justLinked, load]);
 
-  const mint = async () => {
+  const legacyAgent = keyAgents.find((name) => !(bots ?? []).some((b) => b.agentName === name)) ?? null;
+
+  // Any number of bots pair, each with its own code, under any name; only a key-added agent reconnects.
+  const mint = async (reconnect: string | null) => {
     setMinting(true);
     try {
-      const minted = await workspaceApi.createBotPairingCode(legacyAgent ? { reconnect: legacyAgent } : {});
+      const minted = await workspaceApi.createBotPairingCode(reconnect ? { reconnect } : {});
+      setCodeFor(reconnect);
       setExpired(false);
       setNow(Date.now());
       setCode(minted);
@@ -155,6 +160,12 @@ export function BotLinkSetup({ label, legacyAgent }: {
           <LinkedBotRoutines key={bot.agentName} bot={bot} rooms={rooms} fresh={bot.agentName === justLinked}
             onChanged={load} onDone={() => setJustLinked(null)} />
         ))}
+        <CardContent className="border-t pt-4">
+          <Button variant="outline" size="sm" className="w-full" onClick={() => mint(null)} disabled={minting}>
+            {minting && <Spinner data-icon="inline-start" />}
+            {t('connect.botLinkAnother')}
+          </Button>
+        </CardContent>
       </>
     );
   }
@@ -175,12 +186,12 @@ export function BotLinkSetup({ label, legacyAgent }: {
         {expired ? (
           <div className="flex items-center justify-between gap-3 rounded-lg bg-muted px-3 py-2.5 text-sm">
             <span className="text-muted-foreground">{t('connect.botLinkExpired')}</span>
-            <Button size="sm" onClick={mint} disabled={minting}>{t('connect.botLinkNewCode')}</Button>
+            <Button size="sm" onClick={() => mint(codeFor)} disabled={minting}>{t('connect.botLinkNewCode')}</Button>
           </div>
         ) : (
           <div className="flex items-center gap-2 rounded-lg bg-muted px-3 py-2.5 text-sm text-muted-foreground">
             <Spinner className="size-3.5" />
-            {t('connect.botLinkWaiting', { name: label, left: left(code.expiresAt, now) })}
+            {t('connect.botLinkWaiting', { left: left(code.expiresAt, now) })}
           </div>
         )}
         <Button variant="ghost" size="sm" className="self-end" onClick={() => { setCode(null); setExpired(false); }}>
@@ -192,8 +203,8 @@ export function BotLinkSetup({ label, legacyAgent }: {
 
   return (
     <CardContent className="flex flex-col gap-4">
-      {legacyAgent && <p className="text-sm text-muted-foreground">{t('connect.botLinkReconnectHint', { name: label })}</p>}
-      <Button onClick={mint} disabled={minting} className="w-full" size="sm">
+      {legacyAgent && <p className="text-sm text-muted-foreground">{t('connect.botLinkReconnectHint', { name: legacyAgent })}</p>}
+      <Button onClick={() => mint(legacyAgent)} disabled={minting} className="w-full" size="sm">
         {minting && <Spinner data-icon="inline-start" />}
         {legacyAgent ? t('connect.botLinkReconnect') : t('connect.botLinkGetCode')}
       </Button>
@@ -253,8 +264,10 @@ function LinkedBotRoutines({ bot, rooms, fresh, onChanged, onDone }: {
     : '';
 
   return (
-    <CardContent className="flex flex-col gap-4">
+    <CardContent className="flex flex-col gap-4 [&+&]:border-t [&+&]:pt-6">
       <p className="text-sm text-muted-foreground">
+        <span className="font-medium text-foreground">{bot.displayName}</span>
+        {' · '}
         {fresh
           ? t('connect.botLinkConnected', { name: bot.displayName })
           : t('connect.botLinkConnectedOn', { date: connectedOn, taken, total: bot.routines.length })}
