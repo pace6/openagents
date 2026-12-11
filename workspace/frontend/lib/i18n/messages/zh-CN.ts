@@ -2622,7 +2622,7 @@ export const messages: Messages = {
     changbotSubtitle: '把你在 Erawan 的 Pixel Bot 带进这个工作区',
     changbotTokenLabel: '连接令牌',
     changbotTokenHint: '在 Pixel Bot 应用中：ตั้งค่า → เชื่อมต่อเวิร์กสเปซ → สร้างรหัสเชื่อมต่อ。只显示一次；在应用中点 ตัดการเชื่อมต่อ 即可撤销。',
-    botLinkSubtitle: '照看 Erawan Cloud 的智能体。在全是运维人员的房间里 @ 它就会回答；它还自带例行任务，在 Erawan 那边运行，并在这里汇报。',
+    botLinkSubtitle: "Erawan 的智能体，例如 Erawan OPS 和 Erawan Template Check。每个都用自己的配对码连接，在全是运维人员的会话中被 @ 时回答，并带来自己的例行任务，在 Erawan 那边运行并在这里汇报。",
     botLinkGetCode: '获取配对码',
     botLinkAnother: '连接另一个机器人',
     botLinkReconnect: '用配对码重新连接',

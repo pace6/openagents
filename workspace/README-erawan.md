@@ -444,7 +444,7 @@ an ordinary code, or a reconnect code for one added with a key, and its
 routines come back as the team left them; pairing turns its answering back
 on, with the new key when it sends one.
 
-**On the web**, the Erawan OPS card in Manage Agents › Cloud Agents follows
+**On the web**, the Erawan Bot card (provider `erawanops`, titled "Erawan Bot" by the founder, 2026-12-11) in Manage Agents › Cloud Agents follows
 these steps (`frontend/components/connect/bot-link-setup.tsx`):
 
 1. Get a code; no room is asked. An Erawan OPS that was added with a key

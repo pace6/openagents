@@ -19,7 +19,7 @@ BOT_AGENT_TYPE = "bot:linked"
 # The answer keys a paired bot may bring, by prefix: the hosted provider the Workspace then calls it through
 # (services/changbot_agent.py, ERAWANOPS_PROVIDER), and the member's description, as when the key is pasted
 # into its card (routers/cloud_agents.py).
-ANSWER_PROVIDERS = {"eops_": ("erawanops", "Erawan OPS (answers a room of Erawan operators)")}
+ANSWER_PROVIDERS = {"eops_": ("erawanops", "Erawan agent (answers a room of Erawan operators)")}
 
 
 def answer_provider(key):

@@ -2659,7 +2659,7 @@ export const messages = {
     changbotSubtitle: 'Your Pixel Bot from Erawan, in this workspace',
     changbotTokenLabel: 'Connection token',
     changbotTokenHint: 'In the Pixel Bot app: ตั้งค่า → เชื่อมต่อเวิร์กสเปซ → สร้างรหัสเชื่อมต่อ. It is shown once; ตัดการเชื่อมต่อ there ends it.',
-    botLinkSubtitle: 'The agent that looks after Erawan Cloud. It answers when you @mention it in a room of operators, and brings its own routines, run on Erawan\'s side and reported here.',
+    botLinkSubtitle: "Erawan's agents, such as Erawan OPS and Erawan Template Check. Each pairs with its own code, answers when you @mention it in a room of operators, and brings its own routines, run on Erawan's side and reported here.",
     botLinkGetCode: 'Get a pairing code',
     botLinkAnother: 'Connect another bot',
     botLinkReconnect: 'Reconnect with a code',
