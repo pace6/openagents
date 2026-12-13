@@ -173,18 +173,35 @@ async def _thumbnail(url: str) -> str | None:
     return None
 
 
-async def _read_page(url: str) -> tuple[_Head, str] | None:
+def _host_path(url: str, *, path: bool = True) -> str:
+    """A URL's host and path (or its host alone), never its query string or fragment; never raises."""
+    try:
+        parts = urlsplit(url)
+        return f"{parts.hostname or ''}{parts.path if path else ''}" or "-"
+    except ValueError:
+        return "-"
+
+
+def _yes_no(value: bool | None) -> str:
+    return "-" if value is None else ("yes" if value else "no")
+
+
+async def _read_page(url: str, trace: dict | None = None) -> tuple[_Head, str] | None:
+    """Read a page's head. ``trace``, when given, receives what the read got, for the no-preview log."""
+    trace = {} if trace is None else trace
     try:
         page = await _fetch(
             url, accept="text/html, application/xhtml+xml", max_bytes=256 * 1024,
             deadline=4, truncate=True,
         )
+        trace.update(status=page.status_code, content_type=page.content_type, final=_host_path(page.final_url))
         if page.status_code != 200 or page.content_type not in ("text/html", "application/xhtml+xml"):
             return None
         parser = _Head()
         parser.feed(page.content.decode("utf-8-sig", errors="replace"))
         return parser, page.final_url
-    except _FETCH_ERRORS:
+    except _FETCH_ERRORS as exc:
+        trace["error"] = exc.code if isinstance(exc, UnsafeURLError) else type(exc).__name__
         return None
 
 
@@ -223,17 +240,35 @@ async def _load_preview(url: str) -> dict | None:
     endpoint = next((endpoint for domains, endpoint in _OEMBED_ENDPOINTS if _on_domains(url, domains)), None)
     embed = await _oembed(f"{endpoint}?{urlencode({'url': url})}") if endpoint else _EMPTY
     graph = _EMPTY
+    trace: dict = {}
+    head: _Head | None = None
+    asked_oembed = endpoint is not None
     if not embed.title or not embed.image_url:
-        page = await _read_page(url)
+        page = await _read_page(url, trace)
         if page:
             parser, page_url = page
+            head = parser
             graph = _open_graph(parser, page_url)
             if not endpoint and not _on_domains(url, _META_DOMAINS) and not _on_domains(page_url, _META_DOMAINS):
                 if discovered := _resolve_url(page_url, parser.oembed_href):
+                    asked_oembed = True
                     embed = await _oembed(discovered)
 
     title = embed.title or graph.title or embed.description
     if not title:
+        # What the page read got, so the log shows why a link has no preview.
+        # Never the page text, the query string, headers or cookies.
+        logger.info(
+            "link-preview none host=%s status=%s content_type=%s final=%s error=%s og_title=%s title=%s oembed_title=%s",
+            _host_path(url, path=False),
+            trace.get("status") if trace.get("status") is not None else "-",
+            trace.get("content_type") or "-",
+            trace.get("final") or "-",
+            trace.get("error") or "-",
+            _yes_no(bool(head.og.get("og:title")) if head else None),
+            _yes_no(bool("".join(head.title).strip()) if head else None),
+            _yes_no(bool(embed.title) if asked_oembed else None),
+        )
         return None
     preview = {
         "url": url,
