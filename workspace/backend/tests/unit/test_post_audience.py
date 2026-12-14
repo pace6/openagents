@@ -136,10 +136,11 @@ def mention(email, room, title, text):
 
 
 @pytest.mark.parametrize(("message", "notices", "pushes", "room"), [
-    pytest.param(  # rows 19 and 32: a named person is told; a person named by @-handle stops the room push
-        post(f"human:{MIA}", "@adam can you look?", room="t1", payload={"sender_email": MIA}),
-        [mention(ADAM, "t1", "Mia พูดถึงคุณใน Title t1", "@adam can you look?")], [(ADAM, "mention")], [],
-        id="named-person"),
+    pytest.param(  # rows 19 and 32: a named person is told once; naming a bot is no mention;
+        # the room is pushed as chat to everyone else
+        post(f"human:{MIA}", "@agent-alpha @adam can you look?", room="t1", payload={"sender_email": MIA}),
+        [mention(ADAM, "t1", "Mia พูดถึงคุณใน Title t1", "@agent-alpha @adam can you look?")], [(ADAM, "mention")],
+        [("chat", [OWNER], PushSender("person", MIA))], id="named-person"),
     pytest.param(  # row 20: the composer's list, @key and @email each tell one person once
         post(f"human:{MIA}", f"@adam and @{VIC} please review", room="t2",
              payload={"sender_email": MIA, "mentioned_humans": [ADAM]}),
@@ -147,10 +148,10 @@ def mention(email, room, title, text):
          mention(VIC, "t2", "Mia พูดถึงคุณใน Title t2", "@adam and @Vic please review")],
         [(ADAM, "mention"), (VIC, "mention")], [], id="two-people"),
     pytest.param(  # rows 24 and 25: @everyone tells the room's joined people, never the sender;
-        # a person's post that told someone still pushes the room (notices_replace_the_room_push)
+        # the room push leaves out everyone told, so no one is pushed twice
         post(f"human:{ADAM}", "@everyone please read", room="all-ping", payload={"sender_email": ADAM}),
         [mention(MIA, "all-ping", "Adam พูดถึงคุณใน Title all-ping", "@everyone please read")],
-        [(MIA, "mention")], [("chat", [MIA], PushSender("person", ADAM))], id="everyone"),
+        [(MIA, "mention")], [], id="everyone"),
     pytest.param(  # rows 24 and 25: @all with the same person named tells them once
         post(f"human:{ADAM}", f"@all @{MIA} update", room="all-ping",
              payload={"sender_email": ADAM, "mentioned_humans": [MIA]}),
@@ -245,7 +246,7 @@ AS_POSTED = {"saved": "as-posted", "setup": None}
     pytest.param(  # the completion marker in the payload beats a status message's type
         post(BOT, "hi", message_type="status", payload={"status_kind": "completed"}), AS_POSTED, [], [],
         [("task_completed", ROOM, NAMED_BOT)], id="completed-status"),
-    pytest.param(  # naming a bot is no mention push (#178): the completion marker decides
+    pytest.param(  # naming a bot is no mention push: the completion marker decides
         post(BOT, "done, over to you @agent-alpha", metadata={"status_kind": "completed"}), AS_POSTED, [], [],
         [("task_completed", ROOM, NAMED_BOT)], id="bot-mention-is-no-mention-push"),
     pytest.param(  # a failed turn pushes as an error

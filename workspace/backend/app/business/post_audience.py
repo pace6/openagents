@@ -310,8 +310,7 @@ def _is_chat(message: Message) -> bool:
 def notices_replace_the_room_push(message: Message) -> bool:
     """An agent's chat that told someone is not pushed to the room as well.
 
-    A person's post keeps its room push even when it told someone; only an
-    @-handle that names a person stops it (`room_push_reason`).
+    A person's post keeps its room push for everyone it did not tell (`_room_push`).
     """
     return message.source.startswith("openagents:") and _is_chat(message)
 
@@ -338,7 +337,7 @@ def decide(message: Message, facts: PostAudienceFacts, rooms: Rooms, access: Acc
         return Audience(notices + completions)
     if addressed:
         return Audience(notices)
-    return Audience(notices, _room_push(message, facts))
+    return Audience(notices, _room_push(message, facts, told))
 
 
 def _tell_people(message: Message, facts: PostAudienceFacts, rooms: Rooms, access: Access, now: datetime) -> tuple[tuple[Notice, ...], frozenset[str]]:
@@ -453,44 +452,45 @@ def _issue_completion(message: Message, facts: PostAudienceFacts, rooms: Rooms, 
     return True, tuple(notices)
 
 
-def room_push_reason(message: Message, facts: PostAudienceFacts) -> tuple[bool, str, str | None]:
-    """Whether the room is pushed, its reason, and the person an @-handle names (who stops it)."""
+def room_push_reason(message: Message, facts: PostAudienceFacts) -> tuple[bool, str, bool]:
+    """Whether the room is pushed, its reason, and whether an @-handle names a person.
+
+    An @-handle never changes the reason: naming a bot or a person pushes the message as it would be without it.
+    """
     payload = message.payload or {}
     message_type = str(payload.get("message_type") or "chat")
     content = str(payload.get("content")) if payload.get("content") else ""
     if message_type == "thinking" or is_intermediate_step(content):
-        return False, "", None
+        return False, "", False
 
-    # Naming a bot pushes no one as a mention (#178): the message is pushed as it would be without the @-handle.
     mentions = handles(content)
-    if mentions:
-        keys = facts.person_keys()
-        for mention in mentions:
-            if mention in keys:
-                return True, "mention", keys[mention]
+    keys = facts.person_keys() if mentions else {}
+    names_a_person = any(mention in keys for mention in mentions)
 
     status = structured_status_kind(message.payload, message.metadata)
     if status in COMPLETED_STATUS_KINDS:
-        return True, "task_completed", None
+        return True, "task_completed", names_a_person
     if status in FAILED_STATUS_KINDS or message_type == "error":
-        return True, "error", None
+        return True, "error", names_a_person
     if message_type == "chat":
         # An agent's visible reply counts as a completion for default phone preferences.
-        return True, ("task_completed" if message.source.startswith("openagents:") else "chat"), None
+        return True, ("task_completed" if message.source.startswith("openagents:") else "chat"), names_a_person
     if message_type == "status" and any(p in content.lower() for p in _TERMINAL_STATUS_PATTERNS):
-        return True, "status", None
-    return False, "", None
+        return True, "status", names_a_person
+    return False, "", names_a_person
 
 
-def _room_push(message: Message, facts: PostAudienceFacts) -> RoomPush | None:
-    should, reason, named_person = room_push_reason(message, facts)
-    if not should or named_person:
-        # A person named by @-handle is told by their own notice.
+def _room_push(message: Message, facts: PostAudienceFacts, told: frozenset[str]) -> RoomPush | None:
+    """The room push: everyone joined, except the sender and the people `told` by their own notice."""
+    should, reason, names_a_person = room_push_reason(message, facts)
+    if not should or (names_a_person and message.source.startswith("openagents:")):
+        # An agent's post that names a person by @-handle is not pushed to the room.
         return None
     target = message.target or ""
     room = target[len("channel/"):] if target.startswith("channel/") else ""
     sender_email = _push_sender_email(message)
-    recipients = frozenset(email for email in (facts.joined_people(room) if room else ()) if email) - {sender_email}
+    joined = frozenset(email for email in (facts.joined_people(room) if room else ()) if email)
+    recipients = joined - {sender_email} - told
     if not recipients:
         return None
     return RoomPush(message, reason, recipients, sender_email, push_sender(message.source, sender_email))
