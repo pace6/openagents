@@ -452,8 +452,8 @@ def _issue_completion(message: Message, facts: PostAudienceFacts, rooms: Rooms, 
     return True, tuple(notices)
 
 
-def room_push_reason(message: Message, facts: PostAudienceFacts) -> tuple[bool, str, bool]:
-    """Whether the room is pushed, its reason, and whether an @-handle names a person.
+def room_push_reason(message: Message) -> tuple[bool, str]:
+    """Whether the room is pushed, and its reason.
 
     An @-handle never changes the reason: naming a bot or a person pushes the message as it would be without it.
     """
@@ -461,30 +461,36 @@ def room_push_reason(message: Message, facts: PostAudienceFacts) -> tuple[bool, 
     message_type = str(payload.get("message_type") or "chat")
     content = str(payload.get("content")) if payload.get("content") else ""
     if message_type == "thinking" or is_intermediate_step(content):
-        return False, "", False
-
-    mentions = handles(content)
-    keys = facts.person_keys() if mentions else {}
-    names_a_person = any(mention in keys for mention in mentions)
+        return False, ""
 
     status = structured_status_kind(message.payload, message.metadata)
     if status in COMPLETED_STATUS_KINDS:
-        return True, "task_completed", names_a_person
+        return True, "task_completed"
     if status in FAILED_STATUS_KINDS or message_type == "error":
-        return True, "error", names_a_person
+        return True, "error"
     if message_type == "chat":
         # An agent's visible reply counts as a completion for default phone preferences.
-        return True, ("task_completed" if message.source.startswith("openagents:") else "chat"), names_a_person
+        return True, ("task_completed" if message.source.startswith("openagents:") else "chat")
     if message_type == "status" and any(p in content.lower() for p in _TERMINAL_STATUS_PATTERNS):
-        return True, "status", names_a_person
-    return False, "", names_a_person
+        return True, "status"
+    return False, ""
+
+
+def _names_a_person(message: Message, facts: PostAudienceFacts) -> bool:
+    """Whether the message's text names a person by @-handle."""
+    mentions = handles(str((message.payload or {}).get("content") or ""))
+    if not mentions:
+        return False
+    keys = facts.person_keys()
+    return any(mention in keys for mention in mentions)
 
 
 def _room_push(message: Message, facts: PostAudienceFacts, told: frozenset[str]) -> RoomPush | None:
     """The room push: everyone joined, except the sender and the people `told` by their own notice."""
-    should, reason, names_a_person = room_push_reason(message, facts)
-    if not should or (names_a_person and message.source.startswith("openagents:")):
-        # An agent's post that names a person by @-handle is not pushed to the room.
+    should, reason = room_push_reason(message)
+    if not should or (not told and _names_a_person(message, facts)):
+        # A post that names a person by @-handle but told no one by notice is not pushed to the room: an agent's
+        # post, or a copy that makes no notices (person_notices False).
         return None
     target = message.target or ""
     room = target[len("channel/"):] if target.startswith("channel/") else ""
