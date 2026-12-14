@@ -68,9 +68,6 @@ class Memory:
             keys[name.lower()] = email
         return keys
 
-    def agent_names(self):
-        return frozenset({"agent-alpha"})
-
     def display_name(self, email):
         return self.people.get(email)
 
@@ -248,9 +245,9 @@ AS_POSTED = {"saved": "as-posted", "setup": None}
     pytest.param(  # the completion marker in the payload beats a status message's type
         post(BOT, "hi", message_type="status", payload={"status_kind": "completed"}), AS_POSTED, [], [],
         [("task_completed", ROOM, NAMED_BOT)], id="completed-status"),
-    pytest.param(  # naming a bot wins over the completion marker
+    pytest.param(  # naming a bot is no mention push (#178): the completion marker decides
         post(BOT, "done, over to you @agent-alpha", metadata={"status_kind": "completed"}), AS_POSTED, [], [],
-        [("mention", ROOM, NAMED_BOT)], id="bot-mention-beats-completion"),
+        [("task_completed", ROOM, NAMED_BOT)], id="bot-mention-is-no-mention-push"),
     pytest.param(  # a failed turn pushes as an error
         post(BOT, "hi", metadata={"status_kind": "error"}), AS_POSTED, [], [], [("error", ROOM, NAMED_BOT)],
         id="error-kind"),

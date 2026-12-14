@@ -10,7 +10,7 @@ from app.business.post_audience import IssueRoom, LinkedIssue, UnreadDm
 from app.infrastructure.postgres.conversations import _scope_state
 from app.models import (
     Channel, ChannelHumanMember, Issue, IssueThread, NotificationRecord, User, Workspace, WorkspaceCollaborator,
-    WorkspaceMember, WorkspaceMembership,
+    WorkspaceMembership,
 )
 
 
@@ -83,12 +83,6 @@ class PostgresPostAudienceFacts:
 
     def person_keys(self):
         return person_keys(*self._db())
-
-    def agent_names(self):
-        db, workspace_id = self._db()
-        return frozenset(db.execute(
-            select(WorkspaceMember.agent_name).where(WorkspaceMember.workspace_id == workspace_id)
-        ).scalars())
 
     def display_name(self, email):
         return display_name(*self._db(), email)

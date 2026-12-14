@@ -115,12 +115,6 @@ class PostAudienceFacts(Protocol):
         each with its email. It reads in the operation's unit of work and takes no lock.
         """
 
-    # [DRIVEN-PORT]: PostAudienceFacts.agent_names()
-    def agent_names(self) -> frozenset[str]:
-        """Concept: the people, rooms and notices a post's audience is worked out from.
-        Contract: returns the names of the Workspace's agents, removed ones included. No lock.
-        """
-
     # [DRIVEN-PORT]: PostAudienceFacts.display_name(email)
     def display_name(self, email: str) -> str | None:
         """Concept: the people, rooms and notices a post's audience is worked out from.
@@ -467,10 +461,9 @@ def room_push_reason(message: Message, facts: PostAudienceFacts) -> tuple[bool, 
     if message_type == "thinking" or is_intermediate_step(content):
         return False, "", None
 
+    # Naming a bot pushes no one as a mention (#178): the message is pushed as it would be without the @-handle.
     mentions = handles(content)
     if mentions:
-        if mentions & {name.lower() for name in facts.agent_names()}:
-            return True, "mention", None
         keys = facts.person_keys()
         for mention in mentions:
             if mention in keys:
