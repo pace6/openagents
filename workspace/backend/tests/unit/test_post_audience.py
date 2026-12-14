@@ -115,12 +115,13 @@ def post(source, content, *, room="push-room", message_type="chat", payload=None
                    dict(metadata or {}), visibility)
 
 
-def tell(memory, message, *, now=NOW):
+def tell(memory, message, *, now=NOW, person_notices=True):
     memory.principals = {email: Principal("human", email=email, role="member") for email in memory.people}
     access = MemoryAccess()
     for room, viewers in (memory.viewers | {"issue-work": memory.issue_viewers}).items():
         access.viewable_rooms.update((memory.principals[email], room) for email in viewers if email in memory.principals)
-    PostAudience(Work(), memory, memory, memory, memory, lambda: now, MemoryRooms(memory.rooms.values()), access).tell(message)
+    PostAudience(Work(), memory, memory, memory, memory, lambda: now, MemoryRooms(memory.rooms.values()),
+                 access).tell(message, person_notices=person_notices)
 
 
 def told(memory):
@@ -180,6 +181,18 @@ def test_a_persons_room_post_tells_each_named_person_once(message, notices, push
     assert told(memory) == notices
     assert memory.pushes == pushes
     assert room_push(memory) == room
+
+
+def test_a_copy_of_a_post_that_names_a_person_tells_and_pushes_no_one():
+    # The "Ask an agent" copy of Mia's post: its own post effects do not run, and Adam was told by the original.
+    memory = Memory()
+
+    tell(memory, post(f"human:{MIA}", "@agent-alpha @adam can you look?", payload={"sender_email": MIA}),
+         person_notices=False)
+
+    assert told(memory) == []
+    assert memory.pushes == []
+    assert memory.room_pushes == []
 
 
 def test_a_dm_tells_its_recipient_once_and_a_burst_refreshes_the_unread_notice():
