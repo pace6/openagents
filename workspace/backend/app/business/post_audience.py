@@ -337,7 +337,7 @@ def decide(message: Message, facts: PostAudienceFacts, rooms: Rooms, access: Acc
         return Audience(notices + completions)
     if addressed:
         return Audience(notices)
-    return Audience(notices, _room_push(message, facts, told))
+    return Audience(notices, _room_push(message, facts, told, own_post=not agent and person_notices))
 
 
 def _tell_people(message: Message, facts: PostAudienceFacts, rooms: Rooms, access: Access, now: datetime) -> tuple[tuple[Notice, ...], frozenset[str]]:
@@ -485,12 +485,15 @@ def _names_a_person(message: Message, facts: PostAudienceFacts) -> bool:
     return any(mention in keys for mention in mentions)
 
 
-def _room_push(message: Message, facts: PostAudienceFacts, told: frozenset[str]) -> RoomPush | None:
-    """The room push: everyone joined, except the sender and the people `told` by their own notice."""
+def _room_push(message: Message, facts: PostAudienceFacts, told: frozenset[str], *,
+               own_post: bool) -> RoomPush | None:
+    """The room push: everyone joined, except the sender and the people `told` by their own notice.
+
+    `own_post` is a person's post told from its own post effects. Any other post (an agent's, or a person's
+    message whose own post effects did not run) that names a person by @-handle is not pushed to the room.
+    """
     should, reason = room_push_reason(message)
-    if not should or (not told and _names_a_person(message, facts)):
-        # A post that names a person by @-handle but told no one by notice is not pushed to the room: an agent's
-        # post, or a copy that makes no notices (person_notices False).
+    if not should or (not own_post and _names_a_person(message, facts)):
         return None
     target = message.target or ""
     room = target[len("channel/"):] if target.startswith("channel/") else ""
