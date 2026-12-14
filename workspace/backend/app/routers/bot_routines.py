@@ -19,6 +19,7 @@ Bot side, the code once and then the bot's own token (Authorization: Bearer pbt_
   DELETE /v1/bot/me
   PUT    /v1/bot/routines     {routines: [{key, name, what, schedule: {cron, timezone}, next_at, enabled}]}
   POST   /v1/bot/runs         {routine, run_id, due_at, started_at, finished_at, status, summary, message}
+  POST   /v1/bot/messages     {text, room?, ref?}: no room = the DM of whoever paired it
 
 Source side, the code once (a code made with {source: true}):
   POST   /v1/bot-sources/redeem   {code, name, root_url, key}
@@ -35,7 +36,8 @@ from app.boundary.bot_routines import (
     self_payload, source_bot_payload, source_payload, source_redeemed_payload, team_bot_payload,
 )
 from app.business.bot_routines import (
-    BotRoutineRejected, DeclaredRoutine, MintCode, Redeem, ReportedRun, SourceRedeem, TeamChoice,
+    BotMessage, BotRoutineRejected, DeclaredRoutine, MintCode, Redeem, ReportedRun, SourceRedeem, TeamChoice,
+    dm_person,
 )
 from app.database import get_db
 from app.response import success_response
@@ -91,6 +93,12 @@ class RunRequest(BaseModel):
     started_at: datetime | None = None
     finished_at: datetime | None = None
     message: str | None = None
+
+
+class MessageRequest(BaseModel):
+    text: str
+    room: str | None = None
+    ref: str | None = None
 
 
 class ChoiceRequest(BaseModel):
@@ -283,3 +291,14 @@ async def report(body: RunRequest, db: Session = Depends(get_db), authorization:
     except BotRoutineRejected as exc:
         return bot_refusal(exc)
     return success_response(run_payload(run))
+
+
+@router.post("/bot/messages")
+async def message(body: MessageRequest, db: Session = Depends(get_db), authorization: str | None = Header(None)):
+    try:
+        with bot_request(db, authorization, commit=True) as (ops, link):
+            sent = await ops.message(link, BotMessage(body.text, body.room, body.ref))
+    except BotRoutineRejected as exc:
+        return bot_refusal(exc)
+    return success_response({"messageId": sent.message_id, "room": None if dm_person(sent.room) else sent.room,
+                             "dmOf": dm_person(sent.room)})

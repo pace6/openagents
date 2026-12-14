@@ -484,3 +484,34 @@ def test_a_source_refusing_a_pair_says_why_and_disconnecting_it_keeps_its_bots(c
     assert saved(client.get("/v1/bot-sources", headers=owner, params=params))["sources"] == []
     assert client.get(f"/v1/bot-sources/{source_id}/bots", headers=owner, params=params).status_code == 404
     assert [b["connected"] for b in saved(client.get("/v1/bot-routines", headers=owner, params=params))["bots"]] == [True]
+
+
+def test_a_paired_bot_sends_a_message_to_whoever_paired_it_or_a_room_it_is_in(client, db, workspace, sign_in):
+    owner = sign_in(workspace, "mia", role="admin")
+    _, _, bot = _pair(client, workspace, owner)
+
+    # No room: the direct message of the person who paired it, once per ref.
+    sent = saved(client.post("/v1/bot/messages", headers=bot, json={"text": "A deploy was refused.", "ref": "gate-1"}))
+    again = saved(client.post("/v1/bot/messages", headers=bot, json={"text": "A deploy was refused.", "ref": "gate-1"}))
+    assert sent["dmOf"] == "mia@issue.test" and sent["room"] is None
+    assert again["messageId"] == sent["messageId"]
+    db.expire_all()
+    posted = db.get(EventRecord, sent["messageId"])
+    assert posted.source == "openagents:erawan-ops"
+    assert posted.target == "human:mia@issue.test" and posted.visibility == "direct"
+    assert posted.metadata_["target_agents"] == ["__no_response__"]
+
+    # A room the bot is in.
+    there = saved(client.post("/v1/bot/messages", headers=bot, json={"text": "Hello room.", "room": _room(workspace)}))
+    assert there["room"] == _room(workspace) and there["dmOf"] is None
+    db.expire_all()
+    assert db.get(EventRecord, there["messageId"]).target == f"channel/{_room(workspace)}"
+
+
+def test_a_bot_cannot_send_into_a_room_it_was_not_brought_into(client, db, workspace, sign_in):
+    owner = sign_in(workspace, "mia", role="admin")
+    _, _, bot = _pair(client, workspace, owner)
+    refused = client.post("/v1/bot/messages", headers=bot, json={"text": "hi", "room": "somewhere-else"})
+    assert refused.status_code == 403
+    assert client.post("/v1/bot/messages", headers=bot, json={"text": "  "}).status_code == 400
+    assert client.post("/v1/bot/messages", json={"text": "hi"}).status_code == 401

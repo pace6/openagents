@@ -202,6 +202,23 @@ class ReportedRun:
 
 
 @dataclass(frozen=True)
+class BotMessage:
+    """A message the bot sends of its own accord, not a routine's report (founder, 2026-12-14: a paired bot
+    sends messages, to a room it chose or by default to whoever paired it)."""
+    text: str
+    # A room the bot is in; None: the direct message of the person who paired it.
+    room: str | None = None
+    # The bot's own id for it: the same ref sent again posts nothing new.
+    ref: str | None = None
+
+
+@dataclass(frozen=True)
+class SentMessage:
+    message_id: str
+    room: str
+
+
+@dataclass(frozen=True)
 class TeamChoice:
     taken: bool | None = None
     room: str | None = None
@@ -517,6 +534,14 @@ class BotRoutinePort(Protocol):
         Contract: refuses a routine the bot did not declare (404) or the team did not take (409
         not_taken). Saves the run once per run id; a message is posted in the routine's room as the bot,
         once. Keeps the latest 20 runs of the routine. The caller owns commit.
+        """
+
+    # [DRIVING-PORT]: BotRoutinePort.message(link, message)
+    async def message(self, link: BotLink, message: BotMessage) -> SentMessage:
+        """Concept: a message the bot sends of its own accord.
+        Contract: posts the text as the bot, addressed to no agent, in a room the bot is a member of (403
+        not_in_room otherwise) or, with no room, in the direct message of the person who paired it. Once per
+        ref. The caller owns commit.
         """
 
     # [DRIVING-PORT]: BotRoutinePort.team_bots(member)
@@ -909,3 +934,21 @@ class BotRoutineOperations:
         self.store.save_run(stored)
         self.store.trim_runs(link.workspace, link.agent_name, routine.key, RUNS_KEPT)
         return stored
+
+    async def message(self, link: BotLink, message: BotMessage) -> SentMessage:
+        text = (message.text or "").strip()
+        if not text:
+            raise BotRoutineRejected(400, "text is required")
+        ref = (message.ref or "").strip() or self.make_id()
+        if len(ref) > 128:
+            raise BotRoutineRejected(400, "ref is at most 128 characters")
+        room = (message.room or "").strip()
+        if room:
+            # Only where people brought it: a bot does not walk into a room on its own.
+            if room not in {r.name for r in self.workspace.bot_rooms(link.workspace, link.agent_name)}:
+                raise BotRoutineRejected(403, "the bot is not a member of that room", "not_in_room")
+        else:
+            room = dm_report_key(link.owner_email, link.agent_name)
+        message_id = await self.poster.post(link.workspace, link.agent_name, room, text[:MAX_MESSAGE],
+                                            f"message:{ref}")
+        return SentMessage(message_id, room)

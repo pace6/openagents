@@ -447,6 +447,13 @@ These routes take `Authorization: Bearer pbt_…`:
   and the routine waits for the team again. People get it live and in their
   notifications, like any bot message. The Workspace keeps the latest 20 runs
   of each routine.
+- `POST /v1/bot/messages {text, room?, ref?}` sends a message of the bot's
+  own, not a routine's report. With no `room` it goes to the direct message of
+  the person who paired the bot (`human:<email>`, visibility `direct`); with
+  one, only to a room the bot is a member of (403 `not_in_room` otherwise), so
+  a bot never walks into a room on its own. The same `ref` sent again posts
+  nothing new. Like a run's message it is from `openagents:<bot>` with
+  `target_agents ["__no_response__"]`. Answers `{messageId, room, dmOf}`.
 
 A token stops working (401 `revoked`) when the link is disconnected, when
 whoever connected the bot is no longer a member, or when the agent is removed
