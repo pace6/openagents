@@ -515,3 +515,92 @@ def test_a_bot_cannot_send_into_a_room_it_was_not_brought_into(client, db, works
     assert refused.status_code == 403
     assert client.post("/v1/bot/messages", headers=bot, json={"text": "  "}).status_code == 400
     assert client.post("/v1/bot/messages", json={"text": "hi"}).status_code == 401
+
+
+def _notice(key, name="Deploy refused", loud=False):
+    return {"key": key, "name": name, "what": "A deploy the gate refused", "loud": loud}
+
+
+def test_a_bot_declares_notices_that_reach_whoever_paired_it_until_the_team_chooses(client, db, workspace, sign_in):
+    owner = sign_in(workspace, "mia", role="admin")
+    _, _, bot = _pair(client, workspace, owner)
+    params = {"network": workspace["id"]}
+
+    declared = saved(client.put("/v1/bot/notices", headers=bot,
+                                json={"notices": [_notice("alert", "System trouble", loud=True), _notice("deploy")]}))
+    assert [(n["key"], n["taken"], n["direct"], n["decided"]) for n in declared["notices"]] == [
+        ("alert", True, True, False), ("deploy", True, True, False)]
+
+    sent = saved(client.post("/v1/bot/messages", headers=bot,
+                             json={"text": "Deploy refused\nacme: strange image", "notice": "deploy", "ref": "d-1"}))
+    again = saved(client.post("/v1/bot/messages", headers=bot,
+                              json={"text": "Deploy refused\nacme: strange image", "notice": "deploy", "ref": "d-1"}))
+    assert sent["dmOf"] == "mia@issue.test" and sent["notice"] == "deploy" and again["messageId"] == sent["messageId"]
+    db.expire_all()
+    assert db.get(EventRecord, sent["messageId"]).target == "human:mia@issue.test"
+
+    bots = saved(client.get("/v1/bot-routines", headers=owner, params=params))["bots"]
+    notices = {n["key"]: n for n in bots[0]["notices"]}
+    assert [n["key"] for n in bots[0]["notices"]] == ["alert", "deploy"]
+    assert notices["alert"]["loud"] is True and notices["alert"]["pending"] is True
+    assert notices["deploy"]["dmOf"] == "mia@issue.test" and notices["deploy"]["lastSent"]["summary"] == "Deploy refused"
+    listed = saved(client.get("/v1/bot-notices/erawan-ops/deploy/sent", headers=owner, params=params))["sent"]
+    assert [s["ref"] for s in listed] == ["d-1"]
+
+    # The team sends it to a room instead: the bot joins it, and the notice is no longer new.
+    moved = saved(client.patch("/v1/bot-notices/erawan-ops/deploy", headers=owner, params=params,
+                               json={"taken": True, "room": _room(workspace)}))
+    assert moved["room"] == _room(workspace) and moved["dmOf"] is None and moved["pending"] is False
+    there = saved(client.post("/v1/bot/messages", headers=bot, json={"text": "Another", "notice": "deploy"}))
+    assert there["room"] == _room(workspace)
+    db.expire_all()
+    assert db.get(EventRecord, there["messageId"]).target == f"channel/{_room(workspace)}"
+
+    # Left: the bot is told, and its next one is refused so it can tell someone else.
+    saved(client.patch("/v1/bot-notices/erawan-ops/alert", headers=owner, params=params, json={"taken": False}))
+    refused = client.post("/v1/bot/messages", headers=bot, json={"text": "Down", "notice": "alert"})
+    assert refused.status_code == 409 and refused.json()["data"]["error"] == "not_taken"
+    me = saved(client.get("/v1/bot/me", headers=bot))
+    assert {n["key"]: n["taken"] for n in me["notices"]} == {"alert": False, "deploy": True}
+
+    unknown = client.post("/v1/bot/messages", headers=bot, json={"text": "x", "notice": "nope"})
+    assert unknown.status_code == 404 and unknown.json()["data"]["error"] == "unknown_notice"
+    both = client.post("/v1/bot/messages", headers=bot, json={"text": "x", "notice": "deploy", "room": _room(workspace)})
+    assert both.status_code == 400
+
+    # Declared again: a choice stays, a notice left out is retired, a new one is new.
+    saved(client.put("/v1/bot/notices", headers=bot, json={"notices": [_notice("deploy"), _notice("payment", "Paid")]}))
+    bots = saved(client.get("/v1/bot-routines", headers=owner, params=params))["bots"]
+    assert [(n["key"], n["pending"], n["room"]) for n in bots[0]["notices"]] == [
+        ("deploy", False, _room(workspace)), ("payment", True, None)]
+
+
+def test_only_whoever_paired_a_bot_or_an_admin_chooses_its_notices(client, db, workspace, sign_in):
+    owner = sign_in(workspace, "mia", role="admin")
+    _, _, bot = _pair(client, workspace, owner)
+    saved(client.put("/v1/bot/notices", headers=bot, json={"notices": [_notice("deploy")]}))
+    other = sign_in(workspace, "ben")
+    params = {"network": workspace["id"]}
+    assert client.patch("/v1/bot-notices/erawan-ops/deploy", headers=other, params=params,
+                        json={"dm": True}).status_code == 403
+    assert client.patch("/v1/bot-notices/erawan-ops/nope", headers=owner, params=params,
+                        json={"dm": True}).status_code == 404
+    assert client.patch("/v1/bot-notices/erawan-ops/deploy", headers=owner, params=params,
+                        json={"room": "nowhere"}).status_code == 400
+
+
+def test_a_notice_to_someone_who_left_goes_back_to_whoever_paired_the_bot(client, db, workspace, sign_in):
+    owner = sign_in(workspace, "mia", role="admin")
+    _, _, bot = _pair(client, workspace, owner)
+    saved(client.put("/v1/bot/notices", headers=bot, json={"notices": [_notice("payment", "Paid")]}))
+    ben = sign_in(workspace, "ben", role="admin")
+    params = {"network": workspace["id"]}
+    saved(client.patch("/v1/bot-notices/erawan-ops/payment", headers=ben, params=params, json={"dm": True}))
+    from app.models import User, WorkspaceMembership
+    gone = db.query(User).filter(User.email == "ben@issue.test").one()
+    db.query(WorkspaceMembership).filter(WorkspaceMembership.user_id == gone.id).delete()
+    db.commit()
+    body = saved(client.post("/v1/bot/messages", headers=bot, json={"text": "฿594 hobby", "notice": "payment"}))
+    assert body["dmOf"] == "mia@issue.test"
+    bots = saved(client.get("/v1/bot-routines", headers=owner, params=params))["bots"]
+    assert bots[0]["notices"][0]["pending"] is True and bots[0]["notices"][0]["dmOf"] == "mia@issue.test"

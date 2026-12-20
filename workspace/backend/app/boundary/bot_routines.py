@@ -8,7 +8,7 @@ from typing import Callable
 
 from app.access import resolve_current_user
 from app.business.bot_routines import (
-    BotLink, BotRoutine, BotRoutinePort, BotRoutineRejected, BotRun, BotSelf, BotSource, Member, Redeemed, RoomName,
+    BotLink, BotNotice, BotNoticeSent, BotRoutine, BotRoutinePort, BotRoutineRejected, BotRun, BotSelf, BotSource, Member, Redeemed, RoomName,
     SourceBot, TeamBot, dm_person,
 )
 from app.response import json_response
@@ -120,16 +120,39 @@ def run_payload(run: BotRun):
             "summary": run.summary, "messageId": run.message_id}
 
 
+def notice_payload(notice: BotNotice):
+    """A notice as the team sees it: new (pending) until somebody chose for it, though it is delivered already."""
+    return {"agentName": notice.agent_name, "key": notice.key, "name": notice.name, "what": notice.what,
+            "loud": notice.loud, "taken": notice.taken,
+            "room": None if dm_person(notice.room) else notice.room, "dmOf": dm_person(notice.room),
+            "decidedAt": _iso(notice.decided_at), "pending": notice.decided_at is None}
+
+
+def notice_bot_payload(notice: BotNotice):
+    """A notice as the bot that declared it sees it: whether it is taken and where it goes."""
+    return {"key": notice.key, "name": notice.name, "loud": notice.loud, "taken": notice.taken,
+            "room": notice.room if notice.taken and not dm_person(notice.room) else None,
+            "direct": bool(notice.taken and dm_person(notice.room)), "decided": notice.decided_at is not None}
+
+
+def sent_payload(sent: BotNoticeSent):
+    return {"id": sent.id, "ref": sent.ref, "summary": sent.summary, "sentAt": _iso(sent.sent_at),
+            "messageId": sent.message_id}
+
+
 def team_bot_payload(bot: TeamBot):
     return {**_link(bot.link), "routines": [
         {**routine_payload(routine), "lastRun": run_payload(run) if run else None} for routine, run in bot.routines
+    ], "notices": [
+        {**notice_payload(notice), "lastSent": sent_payload(sent) if sent else None} for notice, sent in bot.notices
     ]}
 
 
 def self_payload(found: BotSelf):
     return {"agentName": found.link.agent_name, "displayName": found.link.display_name,
             "workspace": found.link.workspace, "rooms": [_room(r) for r in found.rooms],
-            "routines": [bot_payload(r) for r in found.routines]}
+            "routines": [bot_payload(r) for r in found.routines],
+            "notices": [notice_bot_payload(n) for n in found.notices]}
 
 
 def redeemed_payload(db, done: Redeemed):

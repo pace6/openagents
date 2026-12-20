@@ -4,13 +4,15 @@ import uuid
 
 from sqlalchemy import delete, select
 
-from app.business.bot_routines import BotLink, BotRoutine, BotRun, BotSource, PairingCode, RoomName, dm_person
+from app.business.bot_routines import (
+    BotLink, BotNotice, BotNoticeSent, BotRoutine, BotRun, BotSource, PairingCode, RoomName, dm_person,
+)
 from app.business.conversations import Message
 from app.business.direct_messages import NO_RESPONSE
 from app.business.room_messages import RoomAddress, RoomPostMessage, RoutingAssignment
 from app.infrastructure.postgres.access_resources import workspace_human_role
 from app.models import (
-    BotLinkRecord, BotPairingCodeRecord, BotRoutineRecord, BotRoutineRunRecord, BotSourceRecord, Channel,
+    BotLinkRecord, BotNoticeRecord, BotNoticeSentRecord, BotPairingCodeRecord, BotRoutineRecord, BotRoutineRunRecord, BotSourceRecord, Channel,
     ChannelMember,
     CloudAgentConfig, EventRecord, Workspace, WorkspaceMember,
 )
@@ -47,6 +49,16 @@ def _link(row):
 def _routine(row):
     return BotRoutine(str(row.workspace_id), row.agent_name, row.key, row.name, row.what, row.cron, row.timezone,
                       row.next_at, row.enabled, row.taken, row.decided_at, row.room, row.retired_at)
+
+
+def _notice(row):
+    return BotNotice(str(row.workspace_id), row.agent_name, row.key, row.name, row.what, row.loud, row.taken, row.room,
+                     row.decided_at, row.retired_at)
+
+
+def _sent(row):
+    return BotNoticeSent(row.id, str(row.workspace_id), row.agent_name, row.notice_key, row.ref, row.summary,
+                         row.message_id, row.sent_at)
 
 
 def _run(row):
@@ -193,6 +205,58 @@ class PostgresBotRoutineStore:
         old = [r.id for r in self.db.execute(self._runs_query(workspace, agent_name, key).offset(keep)).scalars()]
         if old:
             self.db.execute(delete(BotRoutineRunRecord).where(BotRoutineRunRecord.id.in_(old)))
+            self.db.flush()
+
+
+    def _notice_query(self, workspace, agent_name):
+        query = select(BotNoticeRecord).where(BotNoticeRecord.workspace_id == workspace)
+        if agent_name is not None:
+            query = query.where(BotNoticeRecord.agent_name == agent_name)
+        return query.order_by(BotNoticeRecord.agent_name, BotNoticeRecord.position, BotNoticeRecord.key)
+
+    def notices(self, workspace, agent_name=None):
+        query = self._notice_query(workspace, agent_name).where(BotNoticeRecord.retired_at.is_(None))
+        return [_notice(r) for r in self.db.execute(query).scalars()]
+
+    def all_notices(self, workspace, agent_name):
+        return [_notice(r) for r in self.db.execute(self._notice_query(workspace, agent_name)).scalars()]
+
+    def save_notice(self, notice, position=None):
+        row = self.db.get(BotNoticeRecord, (notice.workspace, notice.agent_name, notice.key))
+        if row is None:
+            row = BotNoticeRecord(workspace_id=notice.workspace, agent_name=notice.agent_name, key=notice.key)
+            self.db.add(row)
+        row.name, row.what, row.loud, row.taken = notice.name, notice.what, notice.loud, notice.taken
+        row.room, row.decided_at, row.retired_at = notice.room, notice.decided_at, notice.retired_at
+        if position is not None:
+            row.position = position
+        self.db.flush()
+
+    def _sent_query(self, workspace, agent_name, key):
+        return select(BotNoticeSentRecord).where(
+            BotNoticeSentRecord.workspace_id == workspace, BotNoticeSentRecord.agent_name == agent_name,
+            BotNoticeSentRecord.notice_key == key,
+        ).order_by(BotNoticeSentRecord.sent_at.desc(), BotNoticeSentRecord.id.desc())
+
+    def sent(self, workspace, agent_name, key, limit):
+        return [_sent(r) for r in self.db.execute(self._sent_query(workspace, agent_name, key).limit(limit)).scalars()]
+
+    def sent_by_ref(self, workspace, agent_name, ref):
+        row = self.db.execute(select(BotNoticeSentRecord).where(
+            BotNoticeSentRecord.workspace_id == workspace, BotNoticeSentRecord.agent_name == agent_name,
+            BotNoticeSentRecord.ref == ref,
+        )).scalar_one_or_none()
+        return _sent(row) if row else None
+
+    def add_sent(self, sent, keep):
+        self.db.add(BotNoticeSentRecord(id=sent.id, workspace_id=sent.workspace, agent_name=sent.agent_name,
+                                        notice_key=sent.notice_key, ref=sent.ref, summary=sent.summary,
+                                        message_id=sent.message_id, sent_at=sent.sent_at))
+        self.db.flush()
+        old = [r.id for r in self.db.execute(
+            self._sent_query(sent.workspace, sent.agent_name, sent.notice_key).offset(keep)).scalars()]
+        if old:
+            self.db.execute(delete(BotNoticeSentRecord).where(BotNoticeSentRecord.id.in_(old)))
             self.db.flush()
 
 

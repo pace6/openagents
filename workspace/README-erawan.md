@@ -426,8 +426,8 @@ The person who made the code polls
 credential: `resolve_machine_token` and `connection_trust` do not know it.
 These routes take `Authorization: Bearer pbt_…`:
 
-- `GET /v1/bot/me` returns the bot's rooms and routines as the team chose
-  them. A routine reporting to a person's direct message has `room: null`
+- `GET /v1/bot/me` returns the bot's rooms, routines and notices as the team
+  chose them. A routine reporting to a person's direct message has `room: null`
   and `direct: true`.
 - `DELETE /v1/bot/me` unlinks the bot.
 - `PUT /v1/bot/routines {routines: [{key, name, what, schedule: {cron,
@@ -528,6 +528,12 @@ by the founder, 2026-12-11) in Manage Agents › Cloud Agents
   as left. Save waits while a taken routine has no room. A routine with no
   room to go to (the bot joined in none) starts on My chat, so ticking it is
   enough.
+- A ticked bot that is here shows "Can do": Answers chat (when the source
+  says it answers), its routine count and its notice count. Under Routines,
+  Notices has the same rows: a checkbox, the name with Loud when the bot says
+  it rings, what it is, New until somebody saves a choice, and Room or My
+  chat. The same Save saves them; a new notice counts as changed, so saving
+  records the team's choice even when nobody touched it.
 
 Erawan OPS pairs only with a code (founder, 2026-12-10): Erawan no longer
 makes an `eops_` key by hand, so the card has no key form; the Workspace
@@ -551,6 +557,41 @@ still accepts the key the bot sends as `answer_key`.
 
 Only whoever connected the bot, or an admin or owner, may take, leave, move or
 disconnect.
+
+**Notices** (founder, 2026-12-20, `idea/bot-notices.html` in pace6/pixel-team).
+Besides answering and its routines, a bot sends messages when something
+happens: a system alert, a refused deploy, a payment. A notice is one kind of
+such message. The bot declares what it sends, and the team chooses where each
+kind goes, so nothing about the destination is written into the bot. Together
+with `answers` from the source and its routines, the notices are the bot's
+spec: what the team sees it can do when it connects it. The tables are
+`bot_notices` and `bot_notice_sent` (migration `e112`).
+
+- `PUT /v1/bot/notices {notices: [{key, name, what, loud}]}` sends the bot's
+  full list, in the order it shows. As with routines, one left out is retired
+  and one that comes back keeps the team's choice. Unlike a routine, a new
+  notice is taken at once, into the direct message of whoever connected the
+  bot, so nothing is lost before anybody looks. It shows as new (`pending`)
+  until somebody saves a choice for it. `loud` is the bot's word that the
+  notice should ring; the Workspace shows it, it changes nothing in delivery.
+- `POST /v1/bot/messages {text, notice, ref?, summary?}` sends under a notice.
+  It goes where the team chose, never to a `room` the bot names (400 with
+  both). It answers 404 `unknown_notice` for a notice never declared and 409
+  `not_taken` for one the team left, so the bot can tell somebody another way.
+  A notice going to a person who is no longer a member, or to a room the bot is
+  no longer in, goes back to the direct message of whoever connected the bot
+  and shows as new again. The same `ref` sent again posts nothing. The
+  Workspace keeps the latest 20 of each notice with their `summary` (the text's
+  first line when the bot sends none).
+- `GET /v1/bot/me` carries `notices: [{key, name, loud, taken, room, direct,
+  decided}]`.
+- The team: `GET /v1/bot-routines` gives each bot `notices: [{key, name, what,
+  loud, taken, room, dmOf, pending, lastSent}]`; `PATCH
+  /v1/bot-notices/{bot}/{key}?network= {taken, room}` or `{taken, dm: true}`
+  chooses, with the same rights as a routine; `GET
+  /v1/bot-notices/{bot}/{key}/sent?network=` lists the latest. A notice turned
+  off does not come to this Workspace; what the bot does with it otherwise is
+  the bot's (Erawan OPS still keeps it in its own memory).
 
 ## Keys in a bot's progress
 

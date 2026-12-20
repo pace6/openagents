@@ -26,6 +26,8 @@ MAX_ROUTINES = 50
 MAX_TEXT = 2000
 MAX_MESSAGE = 20000
 RUNS_KEPT = 20
+MAX_NOTICES = 50
+SENT_KEPT = 20
 _CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 _CODE_LEN = 8
 _KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
@@ -145,6 +147,35 @@ class BotRun:
 
 
 @dataclass(frozen=True)
+class BotNotice:
+    """A kind of message the bot sends when something happens (idea/bot-notices.html): what it is and whether it
+    is loud are the bot's; taken and where it goes (a room, or a person's direct message) are the team's."""
+    workspace: str
+    agent_name: str
+    key: str
+    name: str
+    what: str = ""
+    loud: bool = False
+    taken: bool = True
+    room: str | None = None
+    decided_at: datetime | None = None
+    retired_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class BotNoticeSent:
+    """One message the bot sent under a notice, kept so the team sees the latest few."""
+    id: str
+    workspace: str
+    agent_name: str
+    notice_key: str
+    ref: str
+    summary: str
+    message_id: str
+    sent_at: datetime
+
+
+@dataclass(frozen=True)
 class RoomName:
     name: str
     title: str
@@ -190,6 +221,14 @@ class DeclaredRoutine:
 
 
 @dataclass(frozen=True)
+class DeclaredNotice:
+    key: str
+    name: str
+    what: str = ""
+    loud: bool = False
+
+
+@dataclass(frozen=True)
 class ReportedRun:
     routine: str
     run_id: str
@@ -210,12 +249,17 @@ class BotMessage:
     room: str | None = None
     # The bot's own id for it: the same ref sent again posts nothing new.
     ref: str | None = None
+    # A notice the bot declared: the message goes where the team chose for it, not to room.
+    notice: str | None = None
+    # A line for the notice's latest list; None: the text's first line.
+    summary: str | None = None
 
 
 @dataclass(frozen=True)
 class SentMessage:
     message_id: str
     room: str
+    notice: str | None = None
 
 
 @dataclass(frozen=True)
@@ -263,6 +307,7 @@ class BotSelf:
     link: BotLink
     rooms: list[RoomName]
     routines: list[BotRoutine]
+    notices: list[BotNotice] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -298,6 +343,7 @@ class SourceDoorError(Exception):
 class TeamBot:
     link: BotLink
     routines: list[tuple[BotRoutine, BotRun | None]] = field(default_factory=list)
+    notices: list[tuple[BotNotice, BotNoticeSent | None]] = field(default_factory=list)
 
 
 # ── ports ───────────────────────────────────────────────────────────────────
@@ -383,6 +429,33 @@ class BotRoutineStore(Protocol):
     # [DRIVEN-PORT]: BotRoutineStore.trim_runs(workspace, agent_name, key, keep)
     def trim_runs(self, workspace: str, agent_name: str, key: str, keep: int) -> None:
         """Concept: a run a bot reported. Contract: stages the removal of all but the latest keep runs."""
+
+    # [DRIVEN-PORT]: BotRoutineStore.notices(workspace, agent_name)
+    def notices(self, workspace: str, agent_name: str | None = None) -> list[BotNotice]:
+        """Concept: a bot's declared notice. Contract: returns the notices not retired, of one bot or of every
+        bot in the Workspace, in the order the bot declared them."""
+
+    # [DRIVEN-PORT]: BotRoutineStore.all_notices(workspace, agent_name)
+    def all_notices(self, workspace: str, agent_name: str) -> list[BotNotice]:
+        """Concept: a bot's declared notice. Contract: returns the bot's notices, retired ones too."""
+
+    # [DRIVEN-PORT]: BotRoutineStore.save_notice(notice, position)
+    def save_notice(self, notice: BotNotice, position: int | None = None) -> None:
+        """Concept: a bot's declared notice. Contract: stages the notice, inserting or replacing it by
+        Workspace, bot and key; position, when given, is its place in the bot's list. The caller owns commit."""
+
+    # [DRIVEN-PORT]: BotRoutineStore.sent(workspace, agent_name, key, limit)
+    def sent(self, workspace: str, agent_name: str, key: str, limit: int) -> list[BotNoticeSent]:
+        """Concept: a message sent under a notice. Contract: returns the notice's latest, newest first."""
+
+    # [DRIVEN-PORT]: BotRoutineStore.sent_by_ref(workspace, agent_name, ref)
+    def sent_by_ref(self, workspace: str, agent_name: str, ref: str) -> BotNoticeSent | None:
+        """Concept: a message sent under a notice. Contract: returns the one the bot sent with this ref."""
+
+    # [DRIVEN-PORT]: BotRoutineStore.add_sent(sent, keep)
+    def add_sent(self, sent: BotNoticeSent, keep: int) -> None:
+        """Concept: a message sent under a notice. Contract: stages it and the removal of all but the
+        notice's latest keep. The caller owns commit."""
 
 
 class BotWorkspace(Protocol):
@@ -540,9 +613,31 @@ class BotRoutinePort(Protocol):
     async def message(self, link: BotLink, message: BotMessage) -> SentMessage:
         """Concept: a message the bot sends of its own accord.
         Contract: posts the text as the bot, addressed to no agent, in a room the bot is a member of (403
-        not_in_room otherwise) or, with no room, in the direct message of the person who paired it. Once per
-        ref. The caller owns commit.
+        not_in_room otherwise) or, with no room, in the direct message of the person who paired it. Under a
+        notice it goes where the team chose instead: 404 unknown_notice for one the bot did not declare, 409
+        not_taken for one the team left; one going to a person who left, or a room the bot is no longer in,
+        goes back to whoever connected the bot and shows as new. Once per ref. The caller owns commit.
         """
+
+    # [DRIVING-PORT]: BotRoutinePort.declare_notices(link, notices)
+    def declare_notices(self, link: BotLink, notices: list[DeclaredNotice]) -> list[BotNotice]:
+        """Concept: a bot's declared notice.
+        Contract: the bot's full list replaces the last one: a notice left out is retired, one that comes back
+        keeps the team's choice. A new notice is taken at once into the direct message of whoever connected
+        the bot, and shows as new until somebody chooses for it. The caller owns commit.
+        """
+
+    # [DRIVING-PORT]: BotRoutinePort.choose_notice(member, agent_name, key, choice)
+    def choose_notice(self, member: Member, agent_name: str, key: str, choice: TeamChoice) -> BotNotice:
+        """Concept: a bot's declared notice.
+        Contract: takes or leaves the notice, or sends it to another room the Workspace has (the bot joins
+        it) or to the chooser's direct message with the bot. Only the link's owner or an admin may. The caller
+        owns commit.
+        """
+
+    # [DRIVING-PORT]: BotRoutinePort.sent(member, agent_name, key, limit)
+    def sent(self, member: Member, agent_name: str, key: str, limit: int) -> list[BotNoticeSent]:
+        """Concept: a message sent under a notice. Contract: the notice's latest, newest first."""
 
     # [DRIVING-PORT]: BotRoutinePort.team_bots(member)
     def team_bots(self, member: Member) -> list[TeamBot]:
@@ -580,6 +675,10 @@ def dm_person(room: str | None) -> str | None:
         return None
     person = next((side for side in room[3:].split(",") if side.startswith("human:")), None)
     return person[len("human:"):] if person else None
+
+
+def _summary(text: str) -> str:
+    return next((line.strip() for line in text.splitlines() if line.strip()), "")[:200]
 
 
 def _waiting(routine: BotRoutine) -> BotRoutine:
@@ -684,8 +783,57 @@ class BotRoutineOperations:
                     routine = _waiting(routine)  # its person left: it waits until the bot next reports, then saved
                 latest = self.store.runs(member.workspace, link.agent_name, routine.key, 1)
                 rows.append((routine, latest[0] if latest else None))
-            bots.append(TeamBot(link, rows))
+            notices = []
+            for notice in self.store.notices(member.workspace, link.agent_name):
+                notice = self._deliverable(link, notice)  # shown where it would go now; saved on its next send
+                latest = self.store.sent(member.workspace, link.agent_name, notice.key, 1)
+                notices.append((notice, latest[0] if latest else None))
+            bots.append(TeamBot(link, rows, notices))
         return bots
+
+    def _deliverable(self, link: BotLink, notice: BotNotice) -> BotNotice:
+        """The notice as it can be delivered: one whose person left, or whose room the bot is no longer in,
+        goes back to whoever connected the bot, and waits for the team's choice again."""
+        if not notice.taken or not notice.room:
+            return notice
+        person = dm_person(notice.room)
+        if person is not None:
+            if self.workspace.is_member(link.workspace, person):
+                return notice
+        elif notice.room in {r.name for r in self.workspace.bot_rooms(link.workspace, link.agent_name)}:
+            return notice
+        return replace(notice, room=dm_report_key(link.owner_email, link.agent_name), decided_at=None)
+
+    def choose_notice(self, member: Member, agent_name: str, key: str, choice: TeamChoice) -> BotNotice:
+        link = self.store.link(member.workspace, agent_name)
+        if link is None:
+            raise BotRoutineRejected(404, "no such bot")
+        self._may_change(member, link)
+        notice = next((n for n in self.store.notices(member.workspace, agent_name) if n.key == key), None)
+        if notice is None:
+            raise BotRoutineRejected(404, "no such notice")
+        room = notice.room
+        if choice.dm:
+            if not member.email:
+                raise BotRoutineRejected(400, "only a person has a direct message to send to")
+            room = dm_report_key(member.email, agent_name)
+        elif choice.room is not None:
+            if self.workspace.room(member.workspace, choice.room) is None:
+                raise BotRoutineRejected(400, "no such room")
+            room = choice.room
+        taken = notice.taken if choice.taken is None else choice.taken
+        if taken and not room:
+            room = dm_report_key(link.owner_email, agent_name)
+        if taken and dm_person(room) is None:
+            self.workspace.join_room(member.workspace, agent_name, room)
+        changed = replace(notice, taken=taken, room=room, decided_at=self.clock())
+        self.store.save_notice(changed)
+        return changed
+
+    def sent(self, member: Member, agent_name: str, key: str, limit: int) -> list[BotNoticeSent]:
+        if self.store.link(member.workspace, agent_name) is None:
+            raise BotRoutineRejected(404, "no such bot")
+        return self.store.sent(member.workspace, agent_name, key, max(1, min(limit, SENT_KEPT)))
 
     def choose(self, member: Member, agent_name: str, key: str, choice: TeamChoice) -> BotRoutine:
         link = self.store.link(member.workspace, agent_name)
@@ -866,7 +1014,8 @@ class BotRoutineOperations:
 
     def me(self, link: BotLink) -> BotSelf:
         return BotSelf(link, self.workspace.bot_rooms(link.workspace, link.agent_name),
-                       self.store.routines(link.workspace, link.agent_name))
+                       self.store.routines(link.workspace, link.agent_name),
+                       [self._deliverable(link, n) for n in self.store.notices(link.workspace, link.agent_name)])
 
     def unlink(self, link: BotLink) -> None:
         self.store.revoke_link(link.workspace, link.agent_name, self.clock())
@@ -907,6 +1056,32 @@ class BotRoutineOperations:
             self.workspace.join_room(link.workspace, link.agent_name, link.first_room)
         return out
 
+    def declare_notices(self, link: BotLink, notices: list[DeclaredNotice]) -> list[BotNotice]:
+        if len(notices) > MAX_NOTICES:
+            raise BotRoutineRejected(400, f"at most {MAX_NOTICES} notices")
+        keys = [n.key for n in notices]
+        if len(set(keys)) != len(keys) or not all(_KEY.match(k or "") for k in keys):
+            raise BotRoutineRejected(400, "each notice needs its own key: letters, digits, . _ : -")
+        now = self.clock()
+        known = {n.key: n for n in self.store.all_notices(link.workspace, link.agent_name)}
+        out = []
+        for position, n in enumerate(notices):
+            before = known.get(n.key)
+            notice = BotNotice(
+                link.workspace, link.agent_name, n.key, _text(n.name, 200) or n.key, _text(n.what), bool(n.loud),
+                # New: it reaches whoever connected the bot at once, and shows as new until the team chooses.
+                taken=before.taken if before else True,
+                room=before.room if before else dm_report_key(link.owner_email, link.agent_name),
+                decided_at=before.decided_at if before else None,
+                retired_at=None,
+            )
+            self.store.save_notice(notice, position)
+            out.append(notice)
+        for key, before in known.items():
+            if key not in keys and before.retired_at is None:
+                self.store.save_notice(replace(before, retired_at=now))
+        return out
+
     async def report(self, link: BotLink, run: ReportedRun) -> BotRun:
         if run.status not in RUN_STATUSES:
             raise BotRoutineRejected(400, "status is ok, failed or missed")
@@ -942,6 +1117,9 @@ class BotRoutineOperations:
         ref = (message.ref or "").strip() or self.make_id()
         if len(ref) > 128:
             raise BotRoutineRejected(400, "ref is at most 128 characters")
+        notice_key = (message.notice or "").strip()
+        if notice_key:
+            return await self._notice(link, message, notice_key, text, ref)
         room = (message.room or "").strip()
         if room:
             # Only where people brought it: a bot does not walk into a room on its own.
@@ -952,3 +1130,24 @@ class BotRoutineOperations:
         message_id = await self.poster.post(link.workspace, link.agent_name, room, text[:MAX_MESSAGE],
                                             f"message:{ref}")
         return SentMessage(message_id, room)
+
+    async def _notice(self, link: BotLink, message: BotMessage, key: str, text: str, ref: str) -> SentMessage:
+        if (message.room or "").strip():
+            raise BotRoutineRejected(400, "a notice goes where the team chose: send no room with it")
+        notice = next((n for n in self.store.notices(link.workspace, link.agent_name) if n.key == key), None)
+        if notice is None:
+            raise BotRoutineRejected(404, "no such notice; declare it first", "unknown_notice")
+        if not notice.taken:
+            raise BotRoutineRejected(409, "this workspace does not take this notice", "not_taken")
+        earlier = self.store.sent_by_ref(link.workspace, link.agent_name, ref)
+        if earlier is not None:
+            return SentMessage(earlier.message_id, notice.room, key)
+        deliverable = self._deliverable(link, notice)
+        if deliverable != notice:
+            self.store.save_notice(deliverable)
+        message_id = await self.poster.post(link.workspace, link.agent_name, deliverable.room, text[:MAX_MESSAGE],
+                                            f"message:{ref}")
+        summary = _text(message.summary, 200) if message.summary else _summary(text)
+        self.store.add_sent(BotNoticeSent(self.make_id(), link.workspace, link.agent_name, key, ref, summary,
+                                          message_id, self.clock()), SENT_KEPT)
+        return SentMessage(message_id, deliverable.room, key)

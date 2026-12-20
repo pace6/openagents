@@ -1414,6 +1414,45 @@ class BotRoutineRecord(Base):
     __table_args__ = (PrimaryKeyConstraint("workspace_id", "agent_name", "key"),)
 
 
+class BotNoticeRecord(Base):
+    """A notice a bot declared: what it is and whether it is loud are the bot's; taken and room are the team's."""
+    __tablename__ = "bot_notices"
+
+    workspace_id = Column(UUID(as_uuid=False), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False)
+    agent_name = Column(Text, nullable=False)
+    key = Column(Text, nullable=False)
+    name = Column(Text, nullable=False)
+    what = Column(Text, nullable=False, default="", server_default="")
+    loud = Column(Boolean, nullable=False, default=False, server_default=text("FALSE"))
+    position = Column(Integer, nullable=False, default=0, server_default="0")   # its place in the bot's list
+    taken = Column(Boolean, nullable=False, default=True, server_default=text("TRUE"))
+    room = Column(Text, nullable=True)                       # a room, or dm:<…> for a person's direct message
+    decided_at = Column(DateTime(timezone=True), nullable=True)   # null: new, nobody chose yet
+    declared_at = Column(DateTime(timezone=True), default=_now, server_default=text("NOW()"), nullable=False)
+    retired_at = Column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (PrimaryKeyConstraint("workspace_id", "agent_name", "key"),)
+
+
+class BotNoticeSentRecord(Base):
+    """A message a bot sent under one of its notices; the latest 20 of each are kept."""
+    __tablename__ = "bot_notice_sent"
+
+    id = Column(Text, primary_key=True, default=_uuid)
+    workspace_id = Column(UUID(as_uuid=False), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False)
+    agent_name = Column(Text, nullable=False)
+    notice_key = Column(Text, nullable=False)
+    ref = Column(Text, nullable=False)                       # the bot's own id: sent again, nothing new
+    summary = Column(Text, nullable=False, default="", server_default="")
+    message_id = Column(Text, nullable=False)
+    sent_at = Column(DateTime(timezone=True), default=_now, server_default=text("NOW()"), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "agent_name", "ref", name="uq_bot_notice_sent_ref"),
+        Index("idx_bot_notice_sent_notice", "workspace_id", "agent_name", "notice_key", "sent_at"),
+    )
+
+
 class BotRoutineRunRecord(Base):
     """One run of a bot's routine, as the bot reported it."""
     __tablename__ = "bot_routine_runs"

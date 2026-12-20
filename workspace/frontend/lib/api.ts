@@ -48,6 +48,7 @@ import type {
   BotSource,
   SourceBot,
   BotRoutineItem,
+  BotNoticeItem,
   RoutineDraft,
   RoutineItem,
   RoutineRun,
@@ -511,13 +512,23 @@ class WorkspaceApi {
   }
 
   async listLinkedBots(): Promise<LinkedBot[]> {
-    const res = await this.request<{ bots: LinkedBot[] }>(`/v1/bot-routines?network=${this.requireWorkspace()}`);
-    return res.bots;
+    const res = await this.request<{ bots: (Omit<LinkedBot, 'notices'> & { notices?: BotNoticeItem[] })[] }>(
+      `/v1/bot-routines?network=${this.requireWorkspace()}`);
+    // A server from before notices sends none.
+    return res.bots.map((b) => ({ ...b, notices: b.notices ?? [] }));
   }
 
   async chooseBotRoutine(agentName: string, key: string, choice: { taken?: boolean; room?: string; dm?: boolean }): Promise<BotRoutineItem> {
     return this.request<BotRoutineItem>(
       `/v1/bot-routines/${encodeURIComponent(agentName)}/${encodeURIComponent(key)}?network=${this.requireWorkspace()}`,
+      { method: 'PATCH', body: JSON.stringify(choice) },
+    );
+  }
+
+  /** Take a notice or leave it, and say where it goes: a room, or (dm) the caller's own chat with the bot. */
+  async chooseBotNotice(agentName: string, key: string, choice: { taken?: boolean; room?: string; dm?: boolean }): Promise<BotNoticeItem> {
+    return this.request<BotNoticeItem>(
+      `/v1/bot-notices/${encodeURIComponent(agentName)}/${encodeURIComponent(key)}?network=${this.requireWorkspace()}`,
       { method: 'PATCH', body: JSON.stringify(choice) },
     );
   }

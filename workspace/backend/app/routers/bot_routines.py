@@ -6,6 +6,8 @@ Team side, a signed-in member of the Workspace:
   GET    /v1/bot-routines?network=                     linked bots, their routines and latest runs
   PATCH  /v1/bot-routines/{agent}/{key}?network=       {taken, room} or {taken, dm: true} (the caller's DM)
   GET    /v1/bot-routines/{agent}/{key}/runs?network=
+  PATCH  /v1/bot-notices/{agent}/{key}?network=        {taken, room} or {taken, dm: true}: where a notice goes
+  GET    /v1/bot-notices/{agent}/{key}/sent?network=   its latest messages
   DELETE /v1/bot-links/{agent}?network=                disconnect
   POST   /v1/workspaces/{id}/bot-pairing-codes        {source: true}: a code that connects a bot source
   GET    /v1/bot-sources?network=                      the connected sources
@@ -19,7 +21,9 @@ Bot side, the code once and then the bot's own token (Authorization: Bearer pbt_
   DELETE /v1/bot/me
   PUT    /v1/bot/routines     {routines: [{key, name, what, schedule: {cron, timezone}, next_at, enabled}]}
   POST   /v1/bot/runs         {routine, run_id, due_at, started_at, finished_at, status, summary, message}
-  POST   /v1/bot/messages     {text, room?, ref?}: no room = the DM of whoever paired it
+  PUT    /v1/bot/notices      {notices: [{key, name, what, loud}]}: what it sends when something happens
+  POST   /v1/bot/messages     {text, room?, ref?} or {text, notice, ref?, summary?}: no room = the DM of whoever
+                              paired it; a notice goes where the team chose for it
 
 Source side, the code once (a code made with {source: true}):
   POST   /v1/bot-sources/redeem   {code, name, root_url, key}
@@ -32,11 +36,11 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.boundary.bot_routines import (
-    bot_payload, bot_refusal, bot_request, member_request, redeemed_payload, routine_payload, run_payload,
-    self_payload, source_bot_payload, source_payload, source_redeemed_payload, team_bot_payload,
+    bot_payload, bot_refusal, bot_request, member_request, notice_bot_payload, notice_payload, redeemed_payload,
+    routine_payload, run_payload, self_payload, sent_payload, source_bot_payload, source_payload, source_redeemed_payload, team_bot_payload,
 )
 from app.business.bot_routines import (
-    BotMessage, BotRoutineRejected, DeclaredRoutine, MintCode, Redeem, ReportedRun, SourceRedeem, TeamChoice,
+    BotMessage, BotRoutineRejected, DeclaredNotice, DeclaredRoutine, MintCode, Redeem, ReportedRun, SourceRedeem, TeamChoice,
     dm_person,
 )
 from app.database import get_db
@@ -84,6 +88,17 @@ class DeclareRequest(BaseModel):
     routines: list[DeclaredRoutineBody] = Field(default_factory=list)
 
 
+class DeclaredNoticeBody(BaseModel):
+    key: str
+    name: str
+    what: str | None = None
+    loud: bool = False
+
+
+class DeclareNoticesRequest(BaseModel):
+    notices: list[DeclaredNoticeBody] = Field(default_factory=list)
+
+
 class RunRequest(BaseModel):
     routine: str
     run_id: str
@@ -99,6 +114,8 @@ class MessageRequest(BaseModel):
     text: str
     room: str | None = None
     ref: str | None = None
+    notice: str | None = None
+    summary: str | None = None
 
 
 class ChoiceRequest(BaseModel):
@@ -163,6 +180,29 @@ def runs(agent_name: str = Path(...), key: str = Path(...), network: str = Query
     except BotRoutineRejected as exc:
         return bot_refusal(exc)
     return success_response({"runs": [run_payload(r) for r in found]})
+
+
+@router.patch("/bot-notices/{agent_name}/{key}")
+def choose_notice(body: ChoiceRequest, agent_name: str = Path(...), key: str = Path(...), network: str = Query(...),
+                  db: Session = Depends(get_db), authorization: str | None = Header(None)):
+    try:
+        with member_request(db, network, authorization, commit=True) as (ops, member):
+            notice = ops.choose_notice(member, agent_name, key, TeamChoice(body.taken, body.room, body.dm))
+    except BotRoutineRejected as exc:
+        return bot_refusal(exc)
+    return success_response(notice_payload(notice))
+
+
+@router.get("/bot-notices/{agent_name}/{key}/sent")
+def notice_sent(agent_name: str = Path(...), key: str = Path(...), network: str = Query(...),
+                limit: int = Query(20, ge=1, le=20), db: Session = Depends(get_db),
+                authorization: str | None = Header(None)):
+    try:
+        with member_request(db, network, authorization) as (ops, member):
+            found = ops.sent(member, agent_name, key, limit)
+    except BotRoutineRejected as exc:
+        return bot_refusal(exc)
+    return success_response({"sent": [sent_payload(s) for s in found]})
 
 
 @router.delete("/bot-links/{agent_name}")
@@ -281,6 +321,19 @@ def declare(body: DeclareRequest, db: Session = Depends(get_db), authorization: 
     return success_response(out)
 
 
+@router.put("/bot/notices")
+def declare_notices(body: DeclareNoticesRequest, db: Session = Depends(get_db),
+                    authorization: str | None = Header(None)):
+    try:
+        with bot_request(db, authorization, commit=True) as (ops, link):
+            declared = ops.declare_notices(link, [DeclaredNotice(n.key, n.name, n.what or "", n.loud)
+                                                  for n in body.notices])
+            out = {"notices": [notice_bot_payload(n) for n in declared]}
+    except BotRoutineRejected as exc:
+        return bot_refusal(exc)
+    return success_response(out)
+
+
 @router.post("/bot/runs")
 async def report(body: RunRequest, db: Session = Depends(get_db), authorization: str | None = Header(None)):
     try:
@@ -297,8 +350,8 @@ async def report(body: RunRequest, db: Session = Depends(get_db), authorization:
 async def message(body: MessageRequest, db: Session = Depends(get_db), authorization: str | None = Header(None)):
     try:
         with bot_request(db, authorization, commit=True) as (ops, link):
-            sent = await ops.message(link, BotMessage(body.text, body.room, body.ref))
+            sent = await ops.message(link, BotMessage(body.text, body.room, body.ref, body.notice, body.summary))
     except BotRoutineRejected as exc:
         return bot_refusal(exc)
     return success_response({"messageId": sent.message_id, "room": None if dm_person(sent.room) else sent.room,
-                             "dmOf": dm_person(sent.room)})
+                             "dmOf": dm_person(sent.room), "notice": sent.notice})

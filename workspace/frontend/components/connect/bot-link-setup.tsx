@@ -6,9 +6,12 @@
  * to. Save pairs the newly ticked bots (the Workspace hands Erawan a code for each), takes the unticked
  * ones out, and saves the routines. The bots run their routines on their own side; the Workspace only
  * posts what they report. A routine reports to a room or to My chat, the chooser's own direct message with
- * the bot (founder, 2026-12-11: design B of pixel-team idea/routine-dm.html).
+ * the bot (founder, 2026-12-11: design B of pixel-team idea/routine-dm.html). Under the routines sit the
+ * bot's Notices, what it tells the team when something happens, in the same rows: each starts in the DM of
+ * whoever connected the bot, marked New until somebody saves a choice for it (pixel-team idea/bot-notices.html).
+ * A "Can do" line above sums the bot up: answers chat, its routines, its notices.
  */
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { toast } from 'sonner';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -42,7 +45,8 @@ type Choice = { taken: boolean; room: string | null; dm: 'mine' | 'theirs' | nul
 type CodeFor = { kind: 'source' } | { kind: 'bot'; reconnect: string | null };
 /** One row of Select bots: a bot Erawan lists, or a linked bot it does not. */
 type Row = { agentName: string; displayName: string; what: string; runs: 'cloud' | 'local' | null; online: boolean;
-  link: LinkedBot | null };
+  /** The source says the bot answers when @mentioned; unknown for a bot the source does not list. */
+  answers: boolean; link: LinkedBot | null };
 
 /** "0 9 * * *" → "Every day 09:00, Bangkok"; anything else stays as the bot wrote it. */
 function useScheduleText() {
@@ -241,9 +245,9 @@ export function BotLinkSetup({ keyAgents = [] }: {
   const listed = sourceBots ?? [];
   const rows: Row[] = [
     ...listed.map((b) => ({ agentName: b.agentName, displayName: b.displayName, what: b.what, runs: b.runs,
-      online: b.online, link: linked.find((l) => l.agentName === b.agentName) ?? null })),
+      online: b.online, answers: b.answers === true, link: linked.find((l) => l.agentName === b.agentName) ?? null })),
     ...linked.filter((l) => !listed.some((b) => b.agentName === l.agentName))
-      .map((l) => ({ agentName: l.agentName, displayName: l.displayName, what: '', runs: null, online: true, link: l })),
+      .map((l) => ({ agentName: l.agentName, displayName: l.displayName, what: '', runs: null, online: true, answers: false, link: l })),
   ];
 
   return (
@@ -310,6 +314,51 @@ export function BotLinkSetup({ keyAgents = [] }: {
   );
 }
 
+
+/** A routine or a notice: what the team chooses about either is the same. */
+type Choosable = { key: string; taken: boolean; room: string | null; dmOf?: string | null; pending: boolean };
+type Kind = 'routine' | 'notice';
+
+/** One routine or notice: taken or not, and where it goes, a room or a direct message with the bot. */
+function ChoiceRow({ id, title, subline, choice, theirs, rooms, dmNote, onChange }: {
+  id: string; title: ReactNode; subline: string; choice: Choice; theirs: string | null; rooms: Room[];
+  /** Who sees it when it goes to a direct message. */
+  dmNote: string; onChange: (next: Partial<Choice>) => void;
+}) {
+  const t = useT();
+  const c = choice;
+  return (
+    <div className="py-2">
+      <div className="flex items-center gap-3">
+        <Checkbox id={id} checked={c.taken} onCheckedChange={(v) => onChange({ taken: v === true })} />
+        <label htmlFor={id} className="min-w-0 flex-1 cursor-pointer">
+          <div className="flex items-center gap-1.5 text-sm">{title}</div>
+          {subline && <div className="truncate text-xs text-muted-foreground">{subline}</div>}
+        </label>
+        {/* Room or My chat, as a segmented control: the room picker shows only for Room. */}
+        <ToggleGroup type="single" size="sm" spacing={0} disabled={!c.taken}
+          className="h-8 shrink-0 rounded-md bg-muted p-0.5" aria-label={t('connect.botLinkReportsTo')}
+          value={c.dm ? 'dm' : 'room'}
+          onValueChange={(v) => { if (v) onChange(v === 'dm' ? { dm: c.dm ?? 'mine' } : { dm: null }); }}>
+          {(['room', 'dm'] as const).map((v) => (
+            <ToggleGroupItem key={v} value={v}
+              className="h-7 rounded-[5px]! px-2.5 text-xs text-muted-foreground data-[state=on]:bg-background data-[state=on]:text-foreground data-[state=on]:shadow-sm">
+              {v === 'room' ? t('connect.botLinkRoom')
+                : theirs ? t('connect.botLinkTheirChat', { name: theirs }) : t('connect.botLinkMyChat')}
+            </ToggleGroupItem>
+          ))}
+        </ToggleGroup>
+        {c.dm ? (
+          <span className="w-40 shrink-0 text-xs text-muted-foreground">{dmNote}</span>
+        ) : (
+          <RoomSelect rooms={rooms} value={c.room} disabled={!c.taken} placeholder={t('connect.botLinkPickRoom')}
+            onChange={(room) => onChange({ room })} />
+        )}
+      </div>
+    </div>
+  );
+}
+
 function SelectBots({ rows, source, rooms, fresh, onSaved }: {
   rows: Row[]; source: BotSource | null; rooms: Room[]; fresh: boolean; onSaved: (paired: boolean) => Promise<void>;
 }) {
@@ -317,7 +366,7 @@ function SelectBots({ rows, source, rooms, fresh, onSaved }: {
   const schedule = useScheduleText();
   const { workspace } = useWorkspace();
   const me = useMe(workspace?.workspaceId);
-  const dmOf = (r: BotRoutineItem): Choice['dm'] =>
+  const dmOf = (r: Choosable): Choice['dm'] =>
     !r.dmOf ? null : me?.email && r.dmOf.toLowerCase() === me.email.toLowerCase() ? 'mine' : 'theirs';
   const [ticks, setTicks] = useState<Record<string, boolean>>({});
   const [choices, setChoices] = useState<Record<string, Choice>>({});
@@ -325,28 +374,35 @@ function SelectBots({ rows, source, rooms, fresh, onSaved }: {
   const [confirming, setConfirming] = useState(false);
 
   const ticked = (row: Row) => ticks[row.agentName] ?? row.link !== null;
-  const keyOf = (bot: string, r: BotRoutineItem) => `${bot}/${r.key}`;
-  const choiceOf = (bot: LinkedBot, r: BotRoutineItem): Choice =>
-    choices[keyOf(bot.agentName, r)] ?? { taken: r.taken, room: r.room ?? (r.dmOf ? null : bot.firstRoom),
-      // A routine with no room to go to starts on My chat: ticking it is then enough.
+  const keyOf = (kind: Kind, bot: string, r: Choosable) => `${kind}:${bot}/${r.key}`;
+  const choiceOf = (kind: Kind, bot: LinkedBot, r: Choosable): Choice =>
+    choices[keyOf(kind, bot.agentName, r)] ?? { taken: r.taken, room: r.room ?? (r.dmOf ? null : bot.firstRoom),
+      // One with no room to go to starts on My chat: ticking it is then enough.
       dm: dmOf(r) ?? (!r.room && !bot.firstRoom ? 'mine' : null) };
+  // A pending one counts as changed: saving it records the team's choice. For a notice that means it is
+  // already being delivered (to whoever connected the bot) and the team keeps or moves it.
+  const isChanged = (kind: Kind, bot: LinkedBot, r: Choosable) => {
+    const c = choices[keyOf(kind, bot.agentName, r)];
+    return (c && (c.taken !== r.taken || c.dm !== dmOf(r) || (!c.dm && c.room !== (r.room ?? bot.firstRoom))))
+      || r.pending;
+  };
+  const toBody = (c: Choice, r: Choosable) =>
+    // Another member's chat stays theirs: only the taken flag changes.
+    c.dm === 'mine' ? (c.taken || r.dmOf ? { taken: c.taken, dm: true } : { taken: false })
+      : c.dm === 'theirs' ? { taken: c.taken } : { taken: c.taken, room: c.room ?? undefined };
 
   const toPair = rows.filter((row) => ticked(row) && !row.link);
   const toDrop = rows.filter((row) => !ticked(row) && row.link);
   const kept = rows.filter((row) => ticked(row) && row.link).map((row) => row.link as LinkedBot);
   const routineChanges = kept.flatMap((bot) => bot.routines
-    .filter((r) => {
-      const c = choices[keyOf(bot.agentName, r)];
-      return (c && (c.taken !== r.taken || c.dm !== dmOf(r) || (!c.dm && c.room !== (r.room ?? bot.firstRoom))))
-        || r.pending;
-    })
-    .map((r) => ({ bot, r })));
-  // A routine taken without a room has nowhere to report: Save waits for its room.
-  const roomless = kept.some((bot) => bot.routines.some((r) => {
-    const c = choiceOf(bot, r);
-    return c.taken && !c.dm && !c.room;
-  }));
-  const changed = toPair.length + toDrop.length + routineChanges.length > 0;
+    .filter((r) => isChanged('routine', bot, r)).map((r) => ({ bot, r })));
+  const noticeChanges = kept.flatMap((bot) => bot.notices
+    .filter((n) => isChanged('notice', bot, n)).map((n) => ({ bot, n })));
+  // One taken without a room has nowhere to go: Save waits for its room.
+  const roomless = kept.some((bot) =>
+    [...bot.routines.map((r) => choiceOf('routine', bot, r)), ...bot.notices.map((n) => choiceOf('notice', bot, n))]
+      .some((c) => c.taken && !c.dm && !c.room));
+  const changed = toPair.length + toDrop.length + routineChanges.length + noticeChanges.length > 0;
 
   const save = async () => {
     setConfirming(false);
@@ -363,11 +419,10 @@ function SelectBots({ rows, source, rooms, fresh, onSaved }: {
       for (const row of toDrop) await workspaceApi.disconnectBot(row.agentName);
       // A new routine left unticked is still a choice: the team saw it and left it.
       for (const { bot, r } of routineChanges) {
-        const c = choiceOf(bot, r);
-        // Another member's chat stays theirs: only the taken flag changes.
-        await workspaceApi.chooseBotRoutine(bot.agentName, r.key, c.dm === 'mine'
-          ? (c.taken || r.dmOf ? { taken: c.taken, dm: true } : { taken: false })
-          : c.dm === 'theirs' ? { taken: c.taken } : { taken: c.taken, room: c.room ?? undefined });
+        await workspaceApi.chooseBotRoutine(bot.agentName, r.key, toBody(choiceOf('routine', bot, r), r));
+      }
+      for (const { bot, n } of noticeChanges) {
+        await workspaceApi.chooseBotNotice(bot.agentName, n.key, toBody(choiceOf('notice', bot, n), n));
       }
       setTicks({});
       setChoices({});
@@ -380,6 +435,20 @@ function SelectBots({ rows, source, rooms, fresh, onSaved }: {
     }
   };
 
+  const rowFor = (kind: Kind, bot: LinkedBot, r: Choosable, title: ReactNode, subline: string,
+    dmNote: (theirs: string | null) => string) => {
+    const c = choiceOf(kind, bot, r);
+    const theirs = c.dm === 'theirs' && r.dmOf ? displayNameFromEmail(r.dmOf) : null;
+    return (
+      <ChoiceRow key={r.key} id={`bot-${kind}-${bot.agentName}-${r.key}`} title={title} subline={subline}
+        choice={c} theirs={theirs} rooms={rooms}
+        dmNote={dmNote(theirs)}
+        onChange={(next) => setChoices((all) => ({ ...all, [keyOf(kind, bot.agentName, r)]: { ...c, ...next } }))} />
+    );
+  };
+
+  const heading = 'text-[11px] font-medium uppercase tracking-wider text-muted-foreground';
+
   return (
     <CardContent className="flex flex-col gap-3 border-t pt-4">
       <span className="text-xs font-medium uppercase tracking-wider text-muted-foreground">{t('connect.botSourceSelect')}</span>
@@ -387,6 +456,11 @@ function SelectBots({ rows, source, rooms, fresh, onSaved }: {
         {rows.map((row) => {
           const on = ticked(row);
           const bot = row.link;
+          const canDo = bot ? [
+            row.answers ? t('connect.botSourceAnswersChat') : '',
+            bot.routines.length ? t('connect.botSourceRoutineCount', { count: bot.routines.length }) : '',
+            bot.notices.length ? t('connect.botSourceNoticeCount', { count: bot.notices.length }) : '',
+          ].filter(Boolean) : [];
           return (
             <div key={row.agentName}>
               <div className="flex items-center gap-3 px-3 py-2.5">
@@ -411,9 +485,13 @@ function SelectBots({ rows, source, rooms, fresh, onSaved }: {
               )}
               {on && bot && (
                 <div className="flex flex-col gap-1 bg-muted/50 px-3 pt-2 pb-1 pl-10">
-                  <span className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-                    {t('connect.botSourceRoutines')}
-                  </span>
+                  {canDo.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 pb-1.5">
+                      <span className={`${heading} mr-1`}>{t('connect.botSourceCanDo')}</span>
+                      {canDo.map((text) => <Badge key={text} variant="outline" className="rounded-full font-normal">{text}</Badge>)}
+                    </div>
+                  )}
+                  <span className={heading}>{t('connect.botSourceRoutines')}</span>
                   {bot.routines.length === 0 ? (
                     <div className="flex items-center gap-2 py-1.5 text-xs text-muted-foreground">
                       {fresh && <Spinner className="size-3" />}
@@ -423,55 +501,33 @@ function SelectBots({ rows, source, rooms, fresh, onSaved }: {
                   ) : (
                     <div className="divide-y">
                       {bot.routines.map((r) => {
-                        const c = choiceOf(bot, r);
                         const run = r.lastRun;
                         const status = run ? t(run.status === 'ok' ? 'connect.botLinkStatusOk' : run.status === 'failed' ? 'connect.botLinkStatusFailed' : 'connect.botLinkStatusMissed') : null;
                         const when = run?.dueAt ? new Date(run.dueAt).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
-                        const id = `bot-routine-${bot.agentName}-${r.key}`;
-                        const set = (next: Partial<Choice>) =>
-                          setChoices((all) => ({ ...all, [keyOf(bot.agentName, r)]: { ...c, ...next } }));
-                        const theirs = c.dm === 'theirs' && r.dmOf ? displayNameFromEmail(r.dmOf) : null;
-                        return (
-                          <div key={r.key} className="py-2">
-                          <div className="flex items-center gap-3">
-                            <Checkbox id={id} checked={c.taken}
-                              onCheckedChange={(v) => set({ taken: v === true })} />
-                            <label htmlFor={id} className="min-w-0 flex-1 cursor-pointer">
-                              <div className="flex items-center gap-1.5 text-sm">
-                                <span className="truncate">{r.name}</span>
-                                {r.pending && <Badge variant="secondary">{t('connect.botLinkNew')}</Badge>}
-                              </div>
-                              <div className="truncate text-xs text-muted-foreground">
-                                {schedule(r)}
-                                {r.pending ? ` · ${t('connect.botLinkWaitingForYou')}` : run ? ` · ${t('connect.botLinkLastRan', { when, status: status ?? '' })}` : ''}
-                              </div>
-                            </label>
-                            {/* Room or My chat, as a segmented control: the room picker shows only for Room. */}
-                            <ToggleGroup type="single" size="sm" spacing={0} disabled={!c.taken}
-                              className="h-8 shrink-0 rounded-md bg-muted p-0.5" aria-label={t('connect.botLinkReportsTo')}
-                              value={c.dm ? 'dm' : 'room'}
-                              onValueChange={(v) => { if (v) set(v === 'dm' ? { dm: c.dm ?? 'mine' } : { dm: null }); }}>
-                              {(['room', 'dm'] as const).map((v) => (
-                                <ToggleGroupItem key={v} value={v}
-                                  className="h-7 rounded-[5px]! px-2.5 text-xs text-muted-foreground data-[state=on]:bg-background data-[state=on]:text-foreground data-[state=on]:shadow-sm">
-                                  {v === 'room' ? t('connect.botLinkRoom')
-                                    : theirs ? t('connect.botLinkTheirChat', { name: theirs }) : t('connect.botLinkMyChat')}
-                                </ToggleGroupItem>
-                              ))}
-                            </ToggleGroup>
-                            {c.dm ? (
-                              <span className="w-40 shrink-0 text-xs text-muted-foreground">
-                                {theirs ? t('connect.botLinkTheirChatNote', { name: theirs }) : t('connect.botLinkMyChatNote')}
-                              </span>
-                            ) : (
-                              <RoomSelect rooms={rooms} value={c.room} disabled={!c.taken} placeholder={t('connect.botLinkPickRoom')}
-                                onChange={(room) => set({ room })} />
-                            )}
-                          </div>
-                          </div>
-                        );
+                        return rowFor('routine', bot, r,
+                          <>
+                            <span className="truncate">{r.name}</span>
+                            {r.pending && <Badge variant="secondary">{t('connect.botLinkNew')}</Badge>}
+                          </>,
+                          `${schedule(r)}${r.pending ? ` · ${t('connect.botLinkWaitingForYou')}` : run ? ` · ${t('connect.botLinkLastRan', { when, status: status ?? '' })}` : ''}`,
+                          (theirs) => (theirs ? t('connect.botLinkTheirChatNote', { name: theirs }) : t('connect.botLinkMyChatNote')));
                       })}
                     </div>
+                  )}
+                  {bot.notices.length > 0 && (
+                    <>
+                      <span className={`${heading} pt-2`}>{t('connect.botSourceNotices')}</span>
+                      <div className="divide-y">
+                        {bot.notices.map((n) => rowFor('notice', bot, n,
+                          <>
+                            <span className="truncate">{n.name}</span>
+                            {n.loud && <span className="shrink-0 text-[11px] font-semibold text-destructive">{t('connect.botLinkLoud')}</span>}
+                            {n.pending && <Badge variant="secondary">{t('connect.botLinkNew')}</Badge>}
+                          </>,
+                          n.what,
+                          (theirs) => (theirs ? t('connect.botLinkNoticeTheirChatNote', { name: theirs }) : t('connect.botLinkNoticeMyChatNote'))))}
+                      </div>
+                    </>
                   )}
                 </div>
               )}

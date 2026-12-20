@@ -215,6 +215,32 @@ export interface LinkedBot {
   revokedAt: string | null;
   connected: boolean;
   routines: BotRoutineItem[];
+  /** What the bot tells the team when something happens. An older server sends none: the API reads that as []. */
+  notices: BotNoticeItem[];
+}
+
+/** The last message a notice posted. */
+export interface BotNoticeSent {
+  summary: string;
+  sentAt: string;
+  messageId: string | null;
+}
+
+/** A notice a linked bot declares: name, what and loud are the bot's; taken and where it goes are the team's.
+ *  One the bot declared starts taken, in the DM of whoever connected the bot, and pending until someone saves
+ *  a choice for it. */
+export interface BotNoticeItem {
+  agentName: string;
+  key: string;
+  name: string;
+  what: string;
+  loud: boolean;
+  taken: boolean;
+  room: string | null;
+  dmOf: string | null;
+  decidedAt: string | null;
+  pending: boolean;
+  lastSent?: BotNoticeSent | null;
 }
 
 /** A place a team brings bots from (Erawan, first), connected once with a code. */
