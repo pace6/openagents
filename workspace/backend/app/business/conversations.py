@@ -150,11 +150,13 @@ class ThreadHistory:
     request: RoomHistory | DirectHistory | None
     after: HistoryAnchor | None
     missing_until_id: bool
+    start: HistoryAnchor | None = None
 
     def batch(self, offset: int, limit: int) -> RoomHistory | DirectHistory | None:
         if self.request is None:
             return None
-        return replace(self.request, window=replace(self.request.window, offset=offset, limit=limit, after=self.after))
+        return replace(self.request, window=replace(self.request.window, offset=offset, limit=limit,
+                                                    after=self.after or self.start))
 
 
 @dataclass(frozen=True)
@@ -532,15 +534,16 @@ class ConversationReadPort(Protocol):
         that names no such message.
         """
 
-    # [DRIVING-PORT]: ConversationReadPort.plan_bot_thread(target, source, snapshot, message_id, reaction, until_id)
+    # [DRIVING-PORT]: ConversationReadPort.plan_bot_thread(target, source, snapshot, message_id, reaction, until_id, since)
     def plan_bot_thread(self, target: str, source: str | None, snapshot: int, message_id: str | None,
-                        reaction: str, until_id: str | None) -> BotThread:
+                        reaction: str, until_id: str | None, since: int = 0) -> BotThread:
         """Use case: R5.3.
         Concept: the thread a bot's tool call reads from a verified wake.
         Contract: in one unit of work, finds the receipt of the wake `message_id` names and plans the
         history to read before the snapshot: the room's, or the DM's between source and target, and the
         point after which to read when `until_id` names the wake's message or a message of that history
-        older than the snapshot. A wake by a reaction is not taken as the addressed message. It returns the
+        older than the snapshot. A DM's history starts at `since`, for a bot whose name an earlier bot had. A
+        wake by a reaction is not taken as the addressed message. It returns the
         receipt, or None for it, with the plan, which reports an `until_id` that names no such message.
         """
 
@@ -640,15 +643,15 @@ class ConversationReads:
         return self._run(self._plan_thread_history, target, source, snapshot, addressed, until_id)
 
     def plan_bot_thread(self, target: str, source: str | None, snapshot: int, message_id: str | None,
-                        reaction: str, until_id: str | None) -> BotThread:
+                        reaction: str, until_id: str | None, since: int = 0) -> BotThread:
         def plan():
             trigger = self.messages.signed_trigger(message_id) if message_id else None
             addressed = HistoryAnchor(trigger.timestamp, trigger.id) if trigger is not None and not reaction else None
-            return BotThread(trigger, self._plan_thread_history(target, source, snapshot, addressed, until_id))
+            return BotThread(trigger, self._plan_thread_history(target, source, snapshot, addressed, until_id, since))
 
         return self._run(plan)
 
-    def _plan_thread_history(self, target, source, snapshot, addressed, until_id):
+    def _plan_thread_history(self, target, source, snapshot, addressed, until_id, since=0):
         window = SnapshotHistory(snapshot, 0, 0, addressed.id if addressed is not None else None)
         request = None
         if target.startswith("channel/"):
@@ -657,14 +660,16 @@ class ConversationReads:
             request = DirectHistory(source, target, window)
 
         after = None
+        start = HistoryAnchor(since, "") if since and isinstance(request, DirectHistory) else None
         if until_id is not None:
             if addressed is not None and addressed.id == until_id:
                 after = addressed
             elif request is not None and "\x00" not in until_id:
                 anchor = self.messages.history_anchor(request, until_id, self._history_selection(window))
-                if anchor is not None and anchor.timestamp < snapshot:
+                if anchor is not None and (since if start else 0) <= anchor.timestamp < snapshot:
                     after = anchor
-        return ThreadHistory(request, after, missing_until_id=until_id is not None and after is None)
+        return ThreadHistory(request, after, missing_until_id=until_id is not None and after is None,
+                             start=start)
 
     def complete_assistant_read(self, room: str, agent: str, note: str) -> bool:
         return self._run(self.notes.complete_read, room, agent, note)

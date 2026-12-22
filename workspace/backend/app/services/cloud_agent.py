@@ -1000,15 +1000,18 @@ async def _post_response(
     dispatch_room_mentions: bool = False,
     *,
     only_if_unanswered: bool = False,
-) -> None:
-    """Post the cloud agent's response back to the conversation.
+    starts_direct: bool = False,
+) -> Optional[dict]:
+    """Post the cloud agent's response back to the conversation. Returns a saved DM, else None.
 
     ``explicit_targets`` (a list, possibly empty) declares exactly which
     agents the message addresses; the routing mod honors it instead of
     asking the LLM router. None means "let the router decide" (legacy).
     ``status_kind`` lets phone preferences distinguish a final reply from
-    an agent error.
+    an agent error. ``starts_direct`` marks a DM the bot starts itself, which
+    wakes any bot it goes to; an answer wakes only a hosted one.
     """
+    from app.business.direct_messages import STARTS_DIRECT
     from app.models import Workspace
     from openagents.core.onm_events import Event
     from openagents.core.onm_mods import EventRejected
@@ -1055,6 +1058,8 @@ async def _post_response(
     metadata: dict = {"cloud_agent_depth": depth + 1, "status_kind": status_kind}
     if in_reply_to:
         metadata["in_reply_to"] = in_reply_to
+    if starts_direct:
+        metadata[STARTS_DIRECT] = True
     if explicit_targets is not None:
         metadata["explicit_targets"] = list(explicit_targets)
     if extra_metadata:
@@ -1096,7 +1101,11 @@ async def _post_response(
     snapshot = event_payload(posted.message)
     if reply_visibility == "direct":
         await _follow_up_cloud_reply(result.watches, workspace_id, snapshot)
-        return
+        if reply_target.startswith("openagents:"):
+            # A bot's DM to a hosted bot runs it, as a person's does (#190). hosted_targets drops one the
+            # loop guard quieted and one past the run depth.
+            _cloud_executor.submit(_run_cloud_invocation, workspace_id, snapshot)
+        return snapshot
     if isinstance(posted, AppendedRoomMessage) and posted.classify_task:
         await _classify_task_post(posted.message)
     await _follow_up_cloud_reply(result.watches, workspace_id, snapshot, dispatch_room_mentions, explicit_targets)

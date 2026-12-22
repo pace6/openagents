@@ -54,10 +54,12 @@ def _list(operations, workspace, args, asker):
     wanted = _string(args, "assignee")
     assignees = ()
     if wanted and wanted.casefold() != "none":
-        email = asker.removeprefix("human:") if wanted.casefold() == "asker" else wanted.removeprefix("human:")
-        if "@" not in email:
-            return tool_text(f'"{wanted}" is not a person. Use "asker", a team member\'s email, or "none".', error=True)
-        assignees = (f"human:{email.lower()}",)
+        person = asker.removeprefix("human:") if wanted.casefold() == "asker" else wanted.removeprefix("human:")
+        address = f"human:{person.lower()}" if "@" in person else operations.person_address(person)
+        if address is None:
+            return tool_text(f'"{wanted}" is not a person. Use "asker", a team member\'s id (workspace_list_people) '
+                             'or email, or "none".', error=True)
+        assignees = (address,)
     filters = IssueFilter(board, status if status in STATUSES else None, status == "active",
                           assignees, unassigned=wanted.casefold() == "none")
     limit = args.get("limit")

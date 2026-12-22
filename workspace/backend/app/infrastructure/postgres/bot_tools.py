@@ -1,14 +1,21 @@
 """PostgreSQL facts for bot tool invocations."""
 
 from dataclasses import replace
+from datetime import timezone
 
 from sqlalchemy import select
 
-from app.business.bot_tools import BotRoomName, BotToolActor, ConnectorBotMembership, RunBotMembership
-from app.infrastructure.postgres.access_resources import can_view_channel, resolve_message_sender
+from app.business.access import Principal
+from app.business.bot_tools import BotPeer, BotRoomName, BotToolActor, ConnectorBotMembership, RunBotMembership
+from app.business.direct_messages import dm_session_id
+from app.infrastructure.postgres.access_resources import (
+    can_use_agent, can_view_channel, hidden_agent_names, resolve_message_sender,
+)
 from app.infrastructure.postgres.conversations import _message, _scope_state
 from app.infrastructure.postgres.rooms import room_value
-from app.models import Channel, ChannelMember, CloudAgentConfig, EventRecord, Node, WorkspaceMember
+from app.models import (
+    ApprovalRequest, Channel, ChannelMember, CloudAgentConfig, EventRecord, Node, User, WorkspaceMember, WorkspaceMembership,
+)
 from app.services.event_store import Channels, ChatKind, EventMatch, ExactTarget, Latest, Order, POSTED, Projection, Since
 
 
@@ -70,6 +77,17 @@ class PostgresBotRoomReads:
         return tuple(_message(row) for row in store.read_messages(Channels(rooms), Latest(limit, offset=offset), match))
 
 
+def held_message_ids(db, workspace_id: str, one: str, other: str) -> frozenset[str]:
+    """The DMs between two addresses held for a person's approval and not approved, and their cards."""
+    rows = db.execute(select(ApprovalRequest.policy_requirements, ApprovalRequest.request_event_id).where(
+        ApprovalRequest.workspace_id == workspace_id, ApprovalRequest.channel_name == dm_session_id(one, other),
+        ApprovalRequest.status != "approved",
+    )).all()
+    held = [(requirements["trigger_event_id"], card) for requirements, card in rows
+            if (requirements or {}).get("trigger_event_id")]
+    return frozenset(id_ for pair in held for id_ in pair if id_)
+
+
 class PostgresBotPostingFacts:
     @staticmethod
     def _rooms(bot):
@@ -82,6 +100,44 @@ class PostgresBotPostingFacts:
         db = _scope_state.get().store.db
         rows = db.scalars(self._rooms(bot).order_by(Channel.created_at, Channel.id))
         return tuple(room_value(db, row) for row in rows)
+
+    def people(self, bot):
+        from app.services.personal_assistant import is_yumi
+        from app.services.room_roster import person_name, short_name
+
+        db = _scope_state.get().store.db
+        users = db.execute(select(User.id, User.email, User.display_name).join(
+            WorkspaceMembership, WorkspaceMembership.user_id == User.id,
+        ).where(WorkspaceMembership.workspace_id == bot.workspace_id)).all()
+        people = [BotPeer(str(id_), person_name(email, name), f"human:{email.lower()}") for id_, email, name in users]
+        members = db.scalars(select(WorkspaceMember).where(
+            WorkspaceMember.workspace_id == bot.workspace_id, WorkspaceMember.status != "removed",
+        )).all()
+        me = Principal("agent", agent_name=bot.agent_name, owner_email=bot.owner_email)
+        # A bot it may only see is not one it may start: the second check is the right to act.
+        hidden = hidden_agent_names(db, bot.workspace_id, me, members)
+        bots = [BotPeer(row.agent_name, short_name(row.display_name) or row.agent_name,
+                        f"openagents:{row.agent_name}", True)
+                for row in members if row.agent_name != bot.agent_name and row.agent_name not in hidden
+                and not is_yumi(db, bot.workspace_id, row.agent_name)
+                and can_use_agent(db, bot.workspace_id, me, row, include_thread_sharing=False)]
+
+        def order(peer):
+            return peer.name.casefold(), peer.id
+
+        return (*sorted(people, key=order), *sorted(bots, key=order))
+
+    def named_since(self, bot):
+        # joined_at starts anew when the name goes to a new bot or owner (PostgresBotWorkspace.add_bot).
+        member = _scope_state.get().store.db.get(WorkspaceMember, (bot.workspace_id, bot.agent_name))
+        joined = member.joined_at if member is not None else None
+        if joined is None:
+            return 0
+        return int((joined if joined.tzinfo else joined.replace(tzinfo=timezone.utc)).timestamp() * 1000)
+
+    def held_messages(self, bot, other):
+        db = _scope_state.get().store.db
+        return held_message_ids(db, bot.workspace_id, f"openagents:{bot.agent_name}", other)
 
     def members(self, room):
         return tuple(_scope_state.get().store.db.scalars(

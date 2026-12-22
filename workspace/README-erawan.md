@@ -313,6 +313,42 @@ close its run with one short line and repeat none of it: a Grok routine's last
 message is the notification its owner gets. The routine and subscribe prompts
 say the same, for owners who paste them again.
 
+## Bots start actions themselves
+
+Pixel Team #190 (Ruxo, 2026-12-22): "Bots can talk to anyone in the workspace.
+Bots are treated like a human. Everyone can do what they are allowed." A Grok
+Bot, a ChatGPT dot and a paired bot (its `pbt_` token on `/v1/mcp/bot`, below)
+need no wake for any of this. A Pixel Bot has the tools during a run; to act
+between runs its gateway has to keep and use a `pbt_` token.
+
+- `workspace_list_people` lists the team's people with their Workspace ids
+  (`users.id`) and the bots this bot may use, by @name. No email is shown. The
+  roster a bot gets of a room has the ids too, and a message that calls a bot,
+  in a room or a direct chat, comes with its writer's name and id.
+- `workspace_post_message` takes a `room` or a `person`: an id, a bot's
+  @name, or a name only one of them has. A shared name is refused with the
+  ids. A bot may use another bot by the ordinary agent-use rule (its own
+  rights and its owner's, the right to act and not only to read), so somebody
+  else's private bot is neither listed nor reachable, nor answered by an old
+  message id. The receipt says when a message to a bot woke nobody or waits
+  for approval.
+- `workspace_read_thread` with `person` reads the bot's own direct chat with
+  them, and any tool takes the id of a direct message sent to the bot, however
+  old. A bot never reads its owner's other direct chats, nor those of an
+  earlier bot of its name: they start when the bot, under its present owner,
+  took the name (`joined_at`). A request held for approval is not shown to the
+  bot it is for until a person approves it. `person` works with no
+  other tool, so naming somebody who asked for nothing never acts for them.
+- An issue's `assignee` is `asker`, a person's id or an email.
+
+A direct message from one bot to another wakes it as a person's would. An
+answer wakes the bot that asked when the Workspace runs it and no person
+approves its requests; that one finds the answer in the chat, and a connector
+agent in its inbox. Two things end an exchange: an answer carries
+the run's depth (`CLOUD_AGENT_MAX_DEPTH`), and after `AGENT_DM_LOOP_LIMIT`
+direct messages between two bots within a day with no person writing to either, the next
+ones are saved but wake nobody (`services/dm_loop_guard.py`).
+
 ## When a bot replies
 
 Pixel Team #72, agreed with the founder on 2026-12-01: with people a bot
@@ -422,7 +458,8 @@ is refused with `name_taken`. Redeem errors, in `data.error`:
 The person who made the code polls
 `GET …/bot-pairing-codes/{code}` to see it redeemed.
 
-**The bot's token** opens only the bot routes below. It is not a Workspace
+**The bot's token** opens the bot routes below and, since #190, the bot's
+tools at `/v1/mcp/bot`, with the bot's own rights. It is not a Workspace
 credential: `resolve_machine_token` and `connection_trust` do not know it.
 These routes take `Authorization: Bearer pbt_…`:
 

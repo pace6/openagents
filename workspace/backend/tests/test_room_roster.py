@@ -1,5 +1,6 @@
 """The room note: who is in the thread, whose bot is whose, who is asking."""
 
+import re
 import uuid
 
 from app.models import Channel, ChannelHumanMember, ChannelMember, User, WorkspaceMember, WorkspaceMembership
@@ -47,15 +48,15 @@ def test_the_owner_calling_is_named_as_the_owner(workspace, db):
     _room(db, workspace)
     note = room_note(db, workspace["id"], "channel/sales", "nok", *_human(SOMCHAI))
     assert "Who is in this room (#ยอดขาย):" in note
-    assert "สมชาย (your owner)" in note and "สมหญิง" in note
+    assert re.search(r"สมชาย \(id [0-9a-f-]{36}, your owner\)", note) and "สมหญิง" in note
     assert "นก (you, owned by สมชาย)" in note and "Grok (owned by สมหญิง)" in note
-    assert note.endswith("This message is from สมชาย, your owner.")
+    assert re.search(r"This message is from สมชาย \(id [0-9a-f-]{36}\), your owner\.$", note)
 
 
 def test_a_teammate_calling_is_not_the_owner(workspace, db):
     _room(db, workspace)
     note = room_note(db, workspace["id"], "sales", "nok", *_human(SOMYING))
-    assert note.endswith("This message is from สมหญิง, a teammate, not your owner.")
+    assert re.search(r"This message is from สมหญิง \(id [0-9a-f-]{36}\), a teammate, not your owner\.$", note)
 
 
 def test_no_email_address_reaches_the_bot(workspace, db):
@@ -84,8 +85,18 @@ def test_a_private_room_lists_only_its_participants(workspace, db):
     db.add(ChannelHumanMember(channel_id=channel.id, user_email=SOMYING))
     db.commit()
     note = room_note(db, workspace["id"], "channel/sales", "nok", *_human(SOMYING))
-    assert "สมชาย (your owner), สมหญิง" in note
+    assert re.search(r"สมชาย \(id [0-9a-f-]{36}, your owner\), สมหญิง \(id [0-9a-f-]{36}\)", note)
     assert "คนนอก" not in note
+
+
+def test_a_direct_message_says_who_wrote_it_with_their_id(workspace, db):
+    _room(db, workspace)
+    somying = db.query(User).filter_by(email=SOMYING).one().id
+    note = room_note(db, workspace["id"], "openagents:nok", "nok", *_human(SOMYING))
+    assert note == f"This message is from สมหญิง (id {somying}), a teammate, not your owner."
+    # Unverified, or somebody else's DM: nothing is said.
+    assert room_note(db, workspace["id"], "openagents:nok", "nok", f"human:{SOMYING}", {}) == ""
+    assert room_note(db, workspace["id"], "openagents:grok", "nok", *_human(SOMYING)) == ""
 
 
 def test_no_note_outside_a_thread(workspace, db):
@@ -120,7 +131,7 @@ def test_a_hermes_run_starts_with_the_room_note(workspace, db, monkeypatch):
 
     (text,) = sent
     assert text.startswith("Who is in this room (#ยอดขาย):")
-    assert "This message is from สมหญิง, a teammate, not your owner." in text
+    assert re.search(r"This message is from สมหญิง \(id [0-9a-f-]{36}\), a teammate, not your owner\.", text)
     assert text.rstrip().endswith("@nok สรุปยอดขาย")
     assert posted == ["done"]
 

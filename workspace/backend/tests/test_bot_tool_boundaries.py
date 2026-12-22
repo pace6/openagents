@@ -97,11 +97,11 @@ class MemoryPosts:
     def list_rooms(self, bot):
         return self.rooms
 
-    async def post(self, bot, room, text, files, key, message_id):
+    async def post(self, bot, room, text, files, key, message_id, *, person="", depth=0):
         self.sent.append(bot)
         return BotPostReceipt("Posted in #general.")
 
-    def free_context(self, bot, room, message, *, needs_room):
+    def free_context(self, bot, room, message, *, needs_room, person=""):
         return self.contexts[bot, room, message, needs_room]
 
     async def reply(self, bot, target, text, files):
@@ -291,7 +291,7 @@ def test_dot_thread_read_translates_the_direct_history_page(dot_tools, monkeypat
     received = []
 
     class DirectHistoryReads:
-        def plan_bot_thread(self, target, source, snapshot, event, reaction, until_id):
+        def plan_bot_thread(self, target, source, snapshot, event, reaction, until_id, since=0):
             assert (target, source, event) == (request.recipient, request.sender, addressed_id)
             return BotThread(None, ThreadHistory(request, None, False))
 

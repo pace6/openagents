@@ -11,17 +11,21 @@ bot needs: its owner's word is an instruction, a teammate's is a request.
 ``room_note`` returns a short block for the run's input:
 
     Who is in this room (#sales):
-    People: Somchai (your owner), Somying
+    People: Somchai (id 5f0c…, your owner), Somying (id 81d2…)
     Bots: Nok (you, owned by Somchai), Grok (owned by Somying)
-    This message is from Somying, a teammate, not your owner.
+    This message is from Somying (id 81d2…), a teammate, not your owner.
 
-Names only, never email addresses: the block goes to services the team does
-not run (xAI, somebody's own Hermes), and a name is all a bot needs to tell
-people apart. Who sent the message is believed only when the server stamped
+In a direct message to the bot the block is that last line alone.
+
+A person's name comes with their Workspace id, which tells two people of one
+name apart and is what workspace_post_message and an issue's assignee take
+(#190). Never email addresses: the block goes to services the team does
+not run (xAI, somebody's own Hermes). Who sent the message is believed only when the server stamped
 it (``acting_for`` is written for a signed-in sender and dropped from what a
 client sends); otherwise the note says the sender is not known.
 """
 
+import re
 from typing import Optional
 
 from sqlalchemy import select
@@ -36,9 +40,22 @@ def _norm(email) -> str:
 
 def _flat(name: str) -> str:
     """One short run of text: no line breaks or brackets to fake transcript lines."""
-    import re
-
     return re.sub(r"[\s\[\]()]+", " ", name or "").strip()[:40]
+
+
+short_name = _flat
+
+
+def person_name(email: str, display_name: Optional[str]) -> str:
+    """A person as bots see them: their profile name, without any address in it, else the front of their address."""
+    return _flat(re.sub(r"\S+@\S+", " ", display_name or "")) or _flat(email.split("@", 1)[0]) or "someone"
+
+
+def _people_ids(db, emails) -> dict:
+    from app.models import User
+
+    rows = db.execute(select(User.email, User.id).where(User.email.in_([e for e in emails if e]))).all()
+    return {_norm(email): str(id_) for email, id_ in rows}
 
 
 def _people_names(db, emails) -> dict:
@@ -48,8 +65,8 @@ def _people_names(db, emails) -> dict:
     if not emails:
         return {}
     rows = db.execute(select(User.email, User.display_name).where(User.email.in_(emails))).all()
-    names = {_norm(e): _flat(n or "") for e, n in rows}
-    return {e: names.get(e) or _flat(e.split("@", 1)[0]) or "someone" for e in emails}
+    names = {_norm(e): n for e, n in rows}
+    return {e: person_name(e, names.get(e)) for e in emails}
 
 
 def _room_people(db, workspace_id: str, channel, limit: Optional[int] = _MAX_PEOPLE) -> list:
@@ -93,9 +110,11 @@ def verified_sender(source: Optional[str], metadata: Optional[dict]) -> Optional
 
 def room_note(db, workspace_id: str, channel_target: str, agent_name: str,
               source: Optional[str], metadata: Optional[dict]) -> str:
-    """The block above, or '' outside a thread (a DM) or when nothing is known."""
+    """The block above, who wrote for the bot's own DM, or '' for anything else."""
     from app.models import ChannelMember, WorkspaceMember
 
+    if channel_target == f"openagents:{agent_name}":
+        return _dm_note(db, db.get(WorkspaceMember, (str(workspace_id), agent_name)), source, metadata)
     channel = _channel(db, str(workspace_id), channel_target or "")
     if channel is None:
         return ""
@@ -119,9 +138,14 @@ def room_note(db, workspace_id: str, channel_target: str, agent_name: str,
     sender = verified_sender(source, metadata)
     names = _people_names(db, set(people) | {_norm(b.owner_email) for b in bots} | {my_owner, sender or ""})
 
+    ids = _people_ids(db, {*people, sender or ""})
+
     def person(email: str) -> str:
         label = names.get(email) or "someone"
-        return f"{label} (your owner)" if email and email == my_owner else label
+        notes = [f"id {ids[email]}"] if email in ids else []
+        if email and email == my_owner:
+            notes.append("your owner")
+        return f"{label} ({', '.join(notes)})" if notes else label
 
     def bot(b) -> str:
         label = _flat(b.display_name or "") or b.agent_name
@@ -144,15 +168,28 @@ def room_note(db, workspace_id: str, channel_target: str, agent_name: str,
         caller = (source or "")[len("openagents:"):]
         other = next((b for b in bots if b.agent_name == caller), None)
         lines.append(f"This message is from the bot {bot(other) if other else caller}.")
-    elif sender and my_owner and sender == my_owner:
-        lines.append(f"This message is from {names.get(sender)}, your owner.")
-    elif sender and my_owner:
-        lines.append(f"This message is from {names.get(sender)}, a teammate, not your owner.")
     elif sender:
-        lines.append(f"This message is from {names.get(sender)}.")
+        lines.append(_sender_line(names, ids, sender, my_owner))
     else:
         lines.append("Who sent this message is not verified.")
     return "\n".join(lines)
+
+
+def _sender_line(names: dict, ids: dict, sender: str, my_owner: str) -> str:
+    who = names.get(sender) or "someone"
+    if sender in ids:
+        who += f" (id {ids[sender]})"
+    if not my_owner:
+        return f"This message is from {who}."
+    return f"This message is from {who}, " + ("your owner." if sender == my_owner else "a teammate, not your owner.")
+
+
+def _dm_note(db, me, source: Optional[str], metadata: Optional[dict]) -> str:
+    sender = verified_sender(source, metadata)
+    if sender is None:
+        return ""
+    return _sender_line(_people_names(db, {sender}), _people_ids(db, {sender}), sender,
+                        _norm(me.owner_email) if me is not None else "")
 
 
 def safe_room_note(db, workspace_id, channel_target, agent_name, source, metadata) -> str:

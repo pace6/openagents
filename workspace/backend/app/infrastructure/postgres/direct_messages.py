@@ -12,12 +12,19 @@ from app.business.conversations import Message
 from app.business.notifications import NotificationStaging
 from app.business.sharing import HeldCardCredentialRefused
 from app.infrastructure.postgres.conversations import _scope_state
-from app.models import User, Workspace
+from app.models import CloudAgentConfig, User, Workspace, WorkspaceMember
 from app.services.agent_sessions import validate_session
 from app.services.dm_loop_guard import should_quiet
 from app.services.guest_identity import is_guest_source
 from app.services.message_identity import human_sender_email
 from app.infrastructure.postgres.held_work import gate_direct_requests
+
+
+def runs_here(db, workspace_id, name):
+    return db.scalar(select(CloudAgentConfig.id).where(
+        CloudAgentConfig.workspace_id == workspace_id, CloudAgentConfig.agent_name == name,
+        CloudAgentConfig.status == "active",
+    )) is not None
 
 
 class PostgresDirectMessageContext:
@@ -29,6 +36,12 @@ class PostgresDirectMessageContext:
         # Only the server runtime entry can vouch for this sender. An HTTP
         # event may claim the same address or metadata without being its run.
         return _scope_state.get().runtime_sender == message.source
+
+    def answer_wakes(self, name):
+        store = _scope_state.get().store
+        member = store.db.get(WorkspaceMember, (store.workspace_id, name))
+        return bool(member is not None and not member.request_approver_email
+                    and runs_here(store.db, store.workspace_id, name))
 
     def notification_effect(self, message):
         return _scope_state.get().direct_effects.notification_effect(message)

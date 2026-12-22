@@ -5,12 +5,13 @@ from dataclasses import replace
 import pytest
 
 from app.business.bot_posts import (
-    BotAnswerTarget, BotFreeContext, BotPosts, BotPostReceipt, BotPostRefused,
+    BotAnswerTarget, BotFreeContext, BotPosts, BotPostReceipt, BotPostRefused, DirectOutcome,
 )
 from app.business.bot_room_reads import BotRoomReads
 from app.business.bot_tools import (
-    BotChoiceRefused, BotRoomName, BotToolAccess, BotToolActor, ConnectorAccess, ConnectorBotMembership,
-    RunBotMembership, bot_tool_mention_targets, calls_all_bots, choose_owned_bot, choose_posting_room,
+    AmbiguousPeerName, BotChoiceRefused, BotPeer, BotRoomName, BotToolAccess, BotToolActor, ConnectorAccess, ConnectorBotMembership,
+    RunBotMembership, bot_tool_mention_targets, calls_all_bots, choose_owned_bot, choose_peer,
+    choose_posting_room, UnknownPeer,
 )
 from app.business.conversations import LatestHistory, Message, Page, RoomHistory
 from app.business.reactions import ReactionChange, plan_reaction, wakes_reaction_author
@@ -99,6 +100,13 @@ def message(key, *, room="sales", source="human:mia@example.test", timestamp=123
                    timestamp, {"content": key}, {}, "channel")
 
 
+MIA = BotPeer("u-1", "Mia", "human:mia@example.test")
+OTHER_MIA = BotPeer("u-2", "Mia", "human:mia2@example.test")
+SOM = BotPeer("u-3", "Som", "human:som@example.test")
+GOLF = BotPeer("golf", "Golf", "openagents:golf", True)
+PEERS = (MIA, OTHER_MIA, SOM, GOLF)
+
+
 class MemoryBotPosting:
     def __init__(self, effects):
         self.effects = effects
@@ -108,9 +116,21 @@ class MemoryBotPosting:
         self.assistant_notes = {}
         self.used_keys = set()
         self.refusal = None
+        self.outcome = None
+        self.since = 0
+        self.held = frozenset()
 
     def joined_rooms(self, bot):
         return (SALES,) if bot == BOT else ()
+
+    def people(self, bot):
+        return PEERS if bot == BOT else ()
+
+    def named_since(self, bot):
+        return self.since
+
+    def held_messages(self, bot, other):
+        return self.held
 
     def members(self, room):
         return (BOT.agent_name, "golf", "another") if room == SALES else ()
@@ -135,6 +155,7 @@ class MemoryBotPosting:
             raise self.refusal
         self.receipts.append((delivery, reply))
         self.effects.append("deliver")
+        return self.outcome
 
 
 @pytest.fixture
@@ -179,7 +200,7 @@ def test_free_context_refuses_another_bots_assistant_note_by_room_or_message(pos
 
     assert posts.free_context(other, room, "", needs_room=True) == BotPostReceipt("Room no longer exists.", True)
     assert posts.free_context(other, "", note.id, needs_room=True) == BotPostReceipt(
-        "No message with that id in a room you are in.", True,
+        "No message with that id in a room you are in or in your direct messages.", True,
     )
     assert effects == ["commit", "commit"]
 
@@ -232,7 +253,7 @@ async def test_free_context_touches_contact_before_an_empty_reply_is_refused(pos
     ports.messages.messages["wake"] = wake = message("wake")
     ports.messages.messages["private"] = message("private", room="not-joined")
     refused = posts.free_context(BOT, "", "private", needs_room=True)
-    assert refused == BotPostReceipt("No message with that id in a room you are in.", True)
+    assert refused == BotPostReceipt("No message with that id in a room you are in or in your direct messages.", True)
     assert effects == ["commit"]
 
     context = posts.free_context(BOT, "", wake.id, needs_room=True)
@@ -333,3 +354,100 @@ def test_bot_room_search_keeps_its_requesters_room_scope_across_batches():
         (("sales", "lunch"), ("quasar", "journal"), 0, 1),
         (("sales", "lunch"), ("quasar", "journal"), 1, 1),
     ]
+
+
+@pytest.mark.parametrize(("wanted", "found"), [
+    ("u-2", OTHER_MIA), ("som", SOM), ("@golf", GOLF), ("Golf", GOLF),
+    ("Mia", AmbiguousPeerName((MIA, OTHER_MIA))), ("mia@example.test", UnknownPeer("mia@example.test")),
+])
+def test_a_peer_is_named_by_id_or_by_a_name_nobody_else_has(wanted, found):
+    assert choose_peer(PEERS, wanted) == found
+
+
+def test_a_person_named_as_a_bots_handle_makes_only_the_bare_name_ambiguous():
+    person = BotPeer("u-4", "golf", "human:g@example.test")
+    assert choose_peer((*PEERS, person), "@golf") == GOLF
+    assert choose_peer((*PEERS, person), "golf") == AmbiguousPeerName((GOLF, person))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("wanted", "peer", "label"), [
+    ("Som", SOM, "Som (id u-3)"), ("@golf", GOLF, "Golf (bot, id @golf)"),
+])
+async def test_a_bot_starts_a_direct_message_with_a_person_or_a_bot(posting, wanted, peer, label):
+    posts, ports, effects, _ = posting
+
+    receipt = await posts.post(BOT, "", "Hello", None, "k", "wake", person=wanted, depth=2)
+
+    assert receipt == BotPostReceipt(f"Posted in your direct chat with {label}.")
+    ((sent, is_reply),) = ports.receipts
+    # The wake may be a room's message, so the DM does not answer it.
+    assert sent.target == BotAnswerTarget("openagents:dot", peer.address, None, 2)
+    assert (sent.targets, sent.room_mentions, sent.retry_key, is_reply) == (None, False, "k", False)
+    assert effects == ["deliver", ("contact", BOT), "commit"]
+
+
+@pytest.mark.asyncio
+async def test_a_shared_name_is_refused_with_the_ids_and_posts_nothing(posting):
+    posts, ports, effects, _ = posting
+    assert await posts.post(BOT, "", "Hello", None, "", None, person="mia") == BotPostReceipt(
+        "More than one has that name: Mia (id u-1), Mia (id u-2). Use the id.", True)
+    assert (await posts.post(BOT, "sales", "Hello", None, "", None, person="Som")).error
+    assert ports.receipts == []
+    assert effects == ["commit", "commit"]
+
+
+@pytest.mark.asyncio
+async def test_a_bot_answers_a_direct_message_without_a_wake(posting):
+    posts, ports, _, _ = posting
+    asked = replace(message("dm", source=SOM.address), target="openagents:dot", visibility="direct")
+    ports.messages.messages["dm"] = asked
+
+    context = posts.free_context(BOT, "", "dm", needs_room=True)
+    assert context == BotFreeContext("openagents:dot", SOM.address, asked)
+    assert await posts.reply(BOT, BotAnswerTarget(context.address, context.asker, "dm", 0), "Done", None) == (
+        BotPostReceipt("Posted in the thread."))
+    assert posts.free_context(BOT, "", "", needs_room=True, person="Som") == BotFreeContext(
+        "openagents:dot", SOM.address, peer=SOM)
+
+
+@pytest.mark.parametrize(("source", "target"), [
+    (SOM.address, "openagents:golf"),             # another bot's DM
+    ("human:owner@example.test", SOM.address),    # its owner's DM with a person
+    ("human:left@example.test", "openagents:dot"),  # somebody who left
+])
+def test_a_direct_message_that_is_not_the_bots_does_not_open(posting, source, target):
+    posts, ports, effects, _ = posting
+    ports.messages.messages["dm"] = replace(message("dm", source=source), target=target)
+    assert posts.free_context(BOT, "", "dm", needs_room=True).error
+    assert effects == ["commit"]
+
+
+def test_an_earlier_bots_a_held_and_an_unusable_bots_message_do_not_open(posting):
+    posts, ports, _, _ = posting
+
+    def said(key, source, timestamp):
+        ports.messages.messages[key] = replace(message(key, source=source, timestamp=timestamp),
+                                               target="openagents:dot", visibility="direct")
+        return posts.free_context(BOT, "", key, needs_room=True)
+
+    ports.since, ports.held = 100, frozenset({"held"})
+    assert said("before", SOM.address, 99).error
+    assert "not been approved" in said("held", SOM.address, 123).text
+    assert said("private", "openagents:secret", 123).error
+    assert said("ours", GOLF.address, 123).since == 100
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("outcome", "says", "error"), [
+    (DirectOutcome.DELIVERED, "Posted in your direct chat with Golf (bot, id @golf).", False),
+    (DirectOutcome.QUIETED, "It did not wake Golf: you two", False),
+    (DirectOutcome.RUN_LIMIT, "It did not wake Golf: this chain", False),
+    (DirectOutcome.HELD, "waits for a person's approval", False),
+    (DirectOutcome.NOT_POSTED, "Not posted", True),
+])
+async def test_the_receipt_says_when_a_direct_message_woke_nobody(posting, outcome, says, error):
+    posts, ports, _, _ = posting
+    ports.outcome = outcome
+    receipt = await posts.post(BOT, "", "Hello", None, "", None, person="@golf")
+    assert says in receipt.text and receipt.error is error

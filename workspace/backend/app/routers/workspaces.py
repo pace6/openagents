@@ -828,6 +828,9 @@ def update_member(
         if not (_viewer.machine or role_at_least(_role, "admin") or _is_owner or _claim):
             return json_response(ResponseCode.FORBIDDEN, "Only the agent's owner or an admin may change this")
         if body.owner_email is not None:
+            if body.owner_email.strip() and not member.owner_email:
+                # Claimed: what people wrote to the bot before is not the claimer's to read (#190).
+                member.joined_at = datetime.now(timezone.utc)
             member.owner_email = body.owner_email.strip().lower() or None
         if body.purpose is not None:
             member.purpose = body.purpose.strip() or None

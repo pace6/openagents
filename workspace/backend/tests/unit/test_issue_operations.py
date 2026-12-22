@@ -580,7 +580,7 @@ def test_bot_issue_create_explains_an_unknown_assignee_without_writing(ports):
         operations.bot_open_issue("agent-alpha", "human:author@test", BotIssueDraft("Refused", "", "", wanted, False, ""))
 
     assert str(refused.value) == (
-        f'"{wanted}" is not a person of this team. Use "asker", a team member\'s email, or leave assignee out.'
+        f'"{wanted}" is not a person of this team. Use "asker", a team member\'s id (workspace_list_people) or email, or leave assignee out.'
     )
     assert not (issues.issues or issues.records or signals.signals or work.committed)
 
@@ -594,7 +594,7 @@ def test_bot_issue_create_explains_an_unknown_assignee_without_writing(ports):
                  'No board is named "\u0e44\u0e21\u0e48\u0e21\u0e35". List the boards, or call again with create_board true.',
                  id="unknown-board"),
     pytest.param(1, {"assignee": "absent@issue.test"}, "invalid",
-                 '"absent@issue.test" is not a person of this team. Use "asker", a team member\'s email, or "none".',
+                 '"absent@issue.test" is not a person of this team. Use "asker", a team member\'s id (workspace_list_people) or email, or "none".',
                  id="unknown-assignee"),
 ])
 def test_bot_issue_update_refuses_invalid_changes_without_writing(ports, number, change, reason, message):

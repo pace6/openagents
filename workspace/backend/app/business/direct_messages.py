@@ -11,6 +11,9 @@ from app.business.shared_facts import Agents, Messages
 
 
 NO_RESPONSE = "__no_response__"
+# Set by the bot post runtime on a DM a bot starts itself (#190). Read only for a hosted sender, which an HTTP
+# post cannot claim to be.
+STARTS_DIRECT = "starts_direct"
 SESSION_REVOKED = "session_revoked: another client is now running as this agent"
 COMPLETED_STATUS_KINDS = frozenset({"completed", "complete", "succeeded", "success", "finished"})
 FAILED_STATUS_KINDS = frozenset({"failed", "error", "errored", "cancelled", "canceled"})
@@ -82,6 +85,13 @@ class DirectMessageContext(Protocol):
         HTTP event that claims the same address does not count.
         """
 
+    # [DRIVEN-PORT]: DirectMessageContext.answer_wakes(name)
+    def answer_wakes(self, name: str) -> bool:
+        """Concept: the sender facts and the request gate of a direct message.
+        Contract: reports whether a bot's answer wakes the agent: it runs on this server (an active hosted
+        configuration) and no person approves the requests it gets. No lock.
+        """
+
     # [DRIVEN-PORT]: DirectMessageContext.session_revoked(message)
     def session_revoked(self, message: Message) -> bool:
         """Concept: the sender facts and the request gate of a direct message.
@@ -151,10 +161,11 @@ class DirectMessagePort(Protocol):
         publishes the message after the commit. It returns the saved message with its notices. With `key`
         it claims the delivery key, and a retry returns the saved message; a retry with a different
         message is refused as a delivery conflict. A reply may cite a message posted between the same two
-        addresses outside a room. A DM one agent sends to another starts no bot that the Workspace runs; a
-        connector agent finds it when it reads its inbox, until the loop guard quiets two agents that keep
-        messaging each other with no person in between. It refuses an agent's message on a revoked session and a
-        reply to a message that is not of this conversation (DirectMessageRejected). A hosted sender's post
+        addresses outside a room. A DM one agent sends to another names it as the recipient, which wakes it,
+        until the loop guard quiets two agents that keep messaging each other with no person in between. An
+        answer by a hosted sender to an agent the Workspace does not run, or whose requests a person approves,
+        is saved without waking it. It
+        refuses an agent's message on a revoked session and a reply to a message that is not of this conversation (DirectMessageRejected). A hosted sender's post
         on a revoked session is saved with the session error marked on it.
         Not guaranteed: notification and publication after the commit.
         """
@@ -256,7 +267,11 @@ class DirectMessages:
         agent = source.startswith("openagents:")
         person = source.startswith("human:")
 
-        if hosted_sender and target.startswith("openagents:"):
+        if hosted_sender and target.startswith("openagents:") and not metadata.get(STARTS_DIRECT) \
+                and not self.context.answer_wakes(target.removeprefix("openagents:")):
+            # An answer to a connector agent waits in its inbox. A new message wakes any bot, and an answer
+            # goes back to the hosted bot that asked; the run depth and the loop guard end the exchange. A bot
+            # whose requests a person approves finds it in the chat: an answer neither asks nor skips approval.
             metadata["target_agents"] = [NO_RESPONSE]
         if agent and self.context.session_revoked(message):
             metadata["session_error"] = "session_revoked"

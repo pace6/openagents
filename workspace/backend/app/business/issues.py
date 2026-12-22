@@ -340,10 +340,11 @@ class Issues(Protocol):
         Contract: writes the given ranks only to cards still in that lane, preserving their activity times.
         """
 
-    # [DRIVEN-PORT]: Issues.participant(email)
-    def participant(self, email: str) -> PersonRecord | None:
+    # [DRIVEN-PORT]: Issues.participant(person)
+    def participant(self, person: str) -> PersonRecord | None:
         """Concept: an issue, its rank, its room links and its comments.
-        Contract: finds a person who belongs to the Workspace by email, whatever its letter case, or None.
+        Contract: finds a person who belongs to the Workspace by email, whatever its letter case, or by their
+        user id, or None.
         """
 
     # [DRIVEN-PORT]: Issues.agent_author(agent)
@@ -553,6 +554,14 @@ class IssuesPort(Protocol):
         """Use case: I4.1.
         Concept: the Workspace's issue boards.
         Contract: returns the stored boards in creation order. It opens no unit of work.
+        """
+
+    # [DRIVING-PORT]: IssuesPort.person_address(person)
+    def person_address(self, person: str) -> str | None:
+        """Use case: I4.1.
+        Concept: a person an issue may be given to.
+        Contract: returns the address (`human:<email>`) of the Workspace member with this user id or email,
+        or None. It opens no unit of work.
         """
 
     # [DRIVING-PORT]: IssuesPort.board_version(board)
@@ -823,6 +832,10 @@ class IssueOperations:
     def board_catalog(self):
         return self.boards.list()
 
+    def person_address(self, person):
+        member = self.issues.participant(person)
+        return f"human:{member.email.lower()}" if member is not None else None
+
     def list_boards(self):
         counts = self.issues.active_counts()
         return self.boards.list(), counts
@@ -1038,15 +1051,14 @@ class IssueOperations:
 
 
     def _bot_assignee(self, wanted, asker, alternative):
-        email = asker.removeprefix("human:") if wanted.casefold() == "asker" and asker.startswith("human:") else wanted.removeprefix("human:")
+        person = asker.removeprefix("human:") if wanted.casefold() == "asker" and asker.startswith("human:") else wanted.removeprefix("human:")
         try:
-            if "@" in email:
-                return self._assignee(f"human:{email}")
+            return self._assignee(f"human:{person}")
         except IssueRejected:
             pass
         raise IssueRejected(
             "invalid",
-            f'"{wanted}" is not a person of this team. Use "asker", a team member\'s email, or {alternative}.',
+            f'"{wanted}" is not a person of this team. Use "asker", a team member\'s id (workspace_list_people) or email, or {alternative}.',
         )
 
     def _bot_board(self, name):

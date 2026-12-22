@@ -403,9 +403,11 @@ _INSTRUCTIONS = (
     "workspace_manage_files (delete is trash, undone by restore). To send a picture or a file with a post, give "
     "workspace_post_reply or workspace_post_message files (file_ids or paths in Files; save a new one with "
     "workspace_upload_file first). When the message needs what the team wrote down, "
-    "workspace_search_knowledge and workspace_read_knowledge with the same reference; asked to write something down for the team, workspace_create_knowledge (create_folder true puts it in a folder that is not there yet), or workspace_update_knowledge for an entry that already covers it (workspace_delete_knowledge only when asked to delete one). Asked to file work, workspace_create_issue (workspace_list_boards for the boards); asked what issues there are, workspace_list_issues; asked to close, move, reassign or rename one or to rewrite its description, workspace_update_issue; asked to add to one or note something on it, workspace_comment_issue (workspace_read_issue reads one in full). Asked to post something new in a room (not an answer to an event), workspace_post_message (workspace_list_rooms for your rooms). "
+    "workspace_search_knowledge and workspace_read_knowledge with the same reference; asked to write something down for the team, workspace_create_knowledge (create_folder true puts it in a folder that is not there yet), or workspace_update_knowledge for an entry that already covers it (workspace_delete_knowledge only when asked to delete one). Asked to file work, workspace_create_issue (workspace_list_boards for the boards); asked what issues there are, workspace_list_issues; asked to close, move, reassign or rename one or to rewrite its description, workspace_update_issue; asked to add to one or note something on it, workspace_comment_issue (workspace_read_issue reads one in full). To post something new (not an answer to an event), workspace_post_message (workspace_list_rooms for your rooms). "
+    f"{reply_rule.START} "
     "Working without an event (on your own, or when a reference has expired), the same tools take your @name "
-    "(bot) and a room, or a message id from workspace_read_room, instead of a reference."
+    "(bot) and a room, or a message id from workspace_read_room, instead of a reference. Your own direct "
+    "messages need no wake either: workspace_read_thread with person reads one, workspace_post_message writes in it."
 )
 
 def _bot(db, link: Link, params: dict):
