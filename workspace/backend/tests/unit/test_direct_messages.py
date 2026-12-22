@@ -79,6 +79,7 @@ class MemoryContext:
     def __init__(self):
         self.quiet = False
         self.runtime_sender = None
+        self.hosted_agents = set()
         self.revoked = False
         self.agents = MemoryAgents()
         self.is_guest_person = False
@@ -96,6 +97,9 @@ class MemoryContext:
 
     def display_name(self, message):
         return self.name
+
+    def answer_wakes(self, name):
+        return name in self.hosted_agents
 
     def quiet_agent_pair(self, source, target):
         return self.quiet
@@ -221,6 +225,27 @@ def test_send_refuses_a_citation_from_another_dm(ports):
         asyncio.run(operations(ports).send_message(message(payload={"reply_to": "other"})))
     assert work.saved == {"other": original}
     assert not work.committed_effects
+
+
+@pytest.mark.parametrize("starts, recipient_hosted, quiet, expected_targets", [
+    (True, False, False, ["peer"]),
+    (False, True, False, ["peer"]),
+    (True, True, True, ["__no_response__"]),
+    (False, False, False, ["__no_response__"]),
+])
+def test_a_hosted_bots_dm_wakes_a_bot_it_writes_to_first_or_that_runs_here(
+    ports, starts, recipient_hosted, quiet, expected_targets,
+):
+    _, _, context, _ = ports
+    context.quiet = quiet
+    context.runtime_sender = "openagents:sender"
+    context.hosted_agents = {"peer"} if recipient_hosted else set()
+    request = message(source="openagents:sender", target="openagents:peer",
+                      metadata={"starts_direct": True} if starts else {})
+
+    posted = asyncio.run(operations(ports).send_message(request)).message
+
+    assert posted.metadata["target_agents"] == expected_targets
 
 
 @pytest.mark.parametrize("hosted, quiet, expected_targets", [

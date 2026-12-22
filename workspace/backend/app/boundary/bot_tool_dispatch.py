@@ -2,7 +2,7 @@
 
 Signed HTTP tools, hosted MCP, Grok and Dots keep their own credential checks and wire replies. A wake
 reference that fails verification is refused; it does not fall back to a free context. A tool call made
-with a hosted run's reference records no provider contact.
+with a hosted run's reference records no provider contact, except a new post of the bot's own.
 """
 
 import asyncio
@@ -106,7 +106,8 @@ def _read_thread(db, cfg, fields, args):
     page = Page.open(args, *scope, snapshot=int(time.time() * 1000) + 1, scope_modes=scope_modes)
     reaction = fields.get("r") if isinstance(fields.get("r"), str) else ""
     with conversation_reads(db, cfg.workspace_id) as reads:
-        thread = reads.plan_bot_thread(target, source, page.snapshot, fields.get("e"), reaction, until_id)
+        thread = reads.plan_bot_thread(target, source, page.snapshot, fields.get("e"), reaction, until_id,
+                                       fields.get("since") or 0)
     trigger, history = thread.addressed, thread.history
     if until_id is not None:
         page = page.with_resolved_scope(*scope, "newer-only" if history.after is not None else "full")

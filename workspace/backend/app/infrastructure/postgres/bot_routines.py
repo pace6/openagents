@@ -1,6 +1,7 @@
 """Bot routine storage in the request's session (business/bot_routines.py)."""
 
 import uuid
+from datetime import datetime, timezone
 
 from sqlalchemy import delete, select
 
@@ -24,6 +25,10 @@ BOT_AGENT_TYPE = "bot:linked"
 # (services/changbot_agent.py, ERAWANOPS_PROVIDER), and the member's description, as when the key is pasted
 # into its card (routers/cloud_agents.py).
 ANSWER_PROVIDERS = {"eops_": ("erawanops", "Erawan agent (answers a room of Erawan operators)")}
+
+
+def _aware(at):
+    return at if at.tzinfo else at.replace(tzinfo=timezone.utc)
 
 
 def answer_provider(key):
@@ -284,7 +289,12 @@ class PostgresBotWorkspace:
         member = self.db.get(WorkspaceMember, (workspace, agent_name))
         return None if member is None else (member.owner_email or "").strip().lower()
 
-    def add_bot(self, workspace, agent_name, display_name, owner_email):
+    def joined_after(self, workspace, agent_name, at):
+        member = self.db.get(WorkspaceMember, (workspace, agent_name))
+        joined = member.joined_at if member is not None else None
+        return joined is not None and _aware(joined) > _aware(at)
+
+    def add_bot(self, workspace, agent_name, display_name, owner_email, *, anew_at=None):
         member = self.db.get(WorkspaceMember, (workspace, agent_name))
         if member is None:
             self.db.add(WorkspaceMember(workspace_id=workspace, agent_name=agent_name, display_name=display_name,
@@ -294,9 +304,12 @@ class PostgresBotWorkspace:
             # An agent somebody removed: the name is free again, and the pairing makes it anew.
             member.display_name, member.owner_email = display_name, owner_email
             member.agent_type, member.status, member.last_heartbeat = BOT_AGENT_TYPE, "online", None
+            member.joined_at = datetime.now(timezone.utc)
         else:
             # A bot reconnecting (Erawan OPS was a cloud agent before) keeps its kind and settings.
             member.display_name = display_name
+            if anew_at is not None:
+                member.joined_at = anew_at
         self.db.flush()
 
     def set_online(self, workspace, agent_name, online):

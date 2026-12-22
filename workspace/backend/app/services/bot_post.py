@@ -15,6 +15,10 @@ A new post wakes only the bots it @-names; the router does not pick one, so
 a bot's report does not set the room's other bots talking. @bots (or @บอท)
 names every other bot in the room and no person (Pixel Team #53).
 
+The same tool writes to one person or bot directly (#190): a bot may start a
+conversation, as a person may, with anyone it may use. People are named by
+their Workspace id or by a name nobody else has, never by email.
+
 A post, new or a reply, may carry files from Files (Pixel Team #66;
 Boundary checks which readers can open the file).
 """
@@ -39,9 +43,24 @@ TOOLS = [
         },
     },
     {
+        "name": "workspace_list_people",
+        "description": (
+            "Everyone you can write to directly: the team's people with their Workspace ids, and the bots you may "
+            "use by @name. The person argument of workspace_post_message and an issue's assignee take these ids."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bot": {"type": "string", "description": "Your @name in the team. Optional when the person has one bot of your kind."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "workspace_post_message",
         "description": (
-            "Post a message under your name in a room you are in. Use workspace_post_reply to answer in the original thread. "
+            "Post a message under your name in a room you are in, or directly to one person or bot (person), at any "
+            "time, asked or not. Name a room or a person, not both. Use workspace_post_reply to answer in the original thread. "
             "Limit: 16,000 characters. Split longer posts or attach a file. "
             "When a wake is answered in another room, pass its reference here. "
             "Send the same key again if you retry, so the message is posted once."
@@ -51,6 +70,7 @@ TOOLS = [
             "properties": {
                 "bot": {"type": "string", "description": "Your @name in the team. Optional when the person has one bot of your kind."},
                 "room": {"type": "string", "description": "The room's title (\"Bug Report\" or \"#Bug Report\") or name, from workspace_list_rooms."},
+                "person": {"type": "string", "description": "For a direct message: the person's id or the bot's @name, from workspace_list_people. A name works when only one has it."},
                 "reference": {"type": "string", "description": "The wake's reference when this post answers it from another room."},
                 "text": {"type": "string", "description": (
                     "The message, in Markdown. @name a bot or person to call them; @bots calls every other bot "
@@ -59,13 +79,13 @@ TOOLS = [
                 "files": bot_files.ATTACH,
                 "key": {"type": "string", "description": "Any id you choose for this one message; the same key again is not posted twice."},
             },
-            "required": ["room"],
+            "required": [],
             "additionalProperties": False,
         },
     },
 ]
 
-TOOLS[0] = schemas(TOOLS[:1])[0]
+TOOLS[:2] = schemas(TOOLS[:2])
 NAMES = {t["name"] for t in TOOLS}
 
 

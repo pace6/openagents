@@ -33,6 +33,13 @@ _REASONS = "answering a question, reporting a result or that you are stuck, or c
 _BOTS = f"When a bot addresses you, reply only when there is a reason to: {_REASONS}. Never acknowledge or thank a bot."
 _OTHER_ROOM = "To answer in another Workspace room, use workspace_post_message with the same wake reference."
 
+# A bot starts things itself, as a person does (#190).
+START = (
+    "You may also act on your own, without being asked: at any time post in a room you are in or write directly to "
+    "anyone in the team, a person or a bot, with workspace_post_message (room, or person with an id from "
+    "workspace_list_people). Do it when it is useful to them."
+)
+
 # The MCP server's instructions to the bot (grokbot_agent, dots_agent).
 SERVER = (
     f"{_PEOPLE} {_BOTS} Otherwise post nothing. Use workspace_post_reply with the same reference "

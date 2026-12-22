@@ -42,7 +42,7 @@ import re
 import socket
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import urlsplit
@@ -482,9 +482,11 @@ _INSTRUCTIONS = (
     "workspace_manage_files (delete is trash, undone by restore). To send a picture or a file with a post, "
     "give workspace_post_reply or workspace_post_message files (file_ids or paths in Files; save a new one "
     "with workspace_upload_file first). When the message needs what the team "
-    "wrote down, workspace_search_knowledge and workspace_read_knowledge with the same reference; asked to write something down for the team, workspace_create_knowledge (create_folder true puts it in a folder that is not there yet), or workspace_update_knowledge for an entry that already covers it (workspace_delete_knowledge only when asked to delete one). Asked to file work, workspace_create_issue (workspace_list_boards for the boards); asked what issues there are, workspace_list_issues; asked to close, move, reassign or rename one or to rewrite its description, workspace_update_issue; asked to add to one or note something on it, workspace_comment_issue (workspace_read_issue reads one in full). Asked to post something new in a room (not an answer to a wake), workspace_post_message (workspace_list_rooms for your rooms). "
+    "wrote down, workspace_search_knowledge and workspace_read_knowledge with the same reference; asked to write something down for the team, workspace_create_knowledge (create_folder true puts it in a folder that is not there yet), or workspace_update_knowledge for an entry that already covers it (workspace_delete_knowledge only when asked to delete one). Asked to file work, workspace_create_issue (workspace_list_boards for the boards); asked what issues there are, workspace_list_issues; asked to close, move, reassign or rename one or to rewrite its description, workspace_update_issue; asked to add to one or note something on it, workspace_comment_issue (workspace_read_issue reads one in full). To post something new (not an answer to a wake), workspace_post_message (workspace_list_rooms for your rooms). "
+    f"{reply_rule.START} "
     "Working without a wake (on your own, or when a reference has expired), the same tools take your @name "
-    "(bot) and a room, or a message id from workspace_read_room, instead of a reference."
+    "(bot) and a room, or a message id from workspace_read_room, instead of a reference. Your own direct "
+    "messages need no wake either: workspace_read_thread with person reads one, workspace_post_message writes in it."
 )
 
 def _rpc_result(msg_id, result: dict) -> dict:
@@ -511,6 +513,14 @@ def _reference(db, link: Link, reference):
     return cfg, fields
 
 
+def _held_row(row, agent_name: str):
+    """A DM a person has not approved: its writer sees that it waits, the bot it is for does not see it."""
+    note = "(Waiting for a person's approval, or refused.)"
+    if row.source == f"openagents:{agent_name}":
+        return replace(row, payload={**row.payload, "content": f"{row.payload.get('content') or ''} {note}"})
+    return replace(row, payload={k: v for k, v in row.payload.items() if k != "attachments"} | {"content": note})
+
+
 def thread_text(db, cfg, fields: dict, page, trigger, *, reaction: str, files_note: str, notes,
                 history) -> str:
     """Render the thread history with the context supplied by the tool entry."""
@@ -519,6 +529,7 @@ def thread_text(db, cfg, fields: dict, page, trigger, *, reaction: str, files_no
     from app.services.bot_paging import Document, batches
     from app.services.bot_rooms import message_line
 
+    held = fields.get("held") or ()
     introduction = []
     if reaction:
         introduction.append(f"A reaction to your message:\n{reaction}")
@@ -535,7 +546,13 @@ def thread_text(db, cfg, fields: dict, page, trigger, *, reaction: str, files_no
              "(workspace_list_boards names the boards). If your tools have no workspace_create_issue, "
              "say that your owner has to refresh the plugin's tools (or add it again), so you get it.")
     tail += "\n\n" + reply_rule.thread_end(same, bool(reaction))
-    header = f"You are @{cfg.agent_name} in this Workspace thread. History is oldest first on this page."
+    where = "this Workspace thread"
+    if fields.get("p"):
+        # Read by naming the other side: no message asked for anything, so there is none to answer.
+        where = f"your direct chat with {fields['n']}"
+        tail = (f"To write here: workspace_post_message with {same}. Nothing here needs an answer unless it asks "
+                "for one. Everything above is for you only.")
+    header = f"You are @{cfg.agent_name} in {where}. History is oldest first on this page."
     if history.missing_until_id and not page.continued:
         header = f"until_id is not a message in this thread; this is the full page.\n{header}"
 
@@ -551,7 +568,7 @@ def thread_text(db, cfg, fields: dict, page, trigger, *, reaction: str, files_no
         def items():
             yield from introduction[page.offset:]
             for row in batches(read_batch, max(0, page.offset - len(introduction))):
-                yield message_line(row)
+                yield message_line(_held_row(row, cfg.agent_name) if row.id in held else row)
 
         return page.render(items(), header=header, remaining="older messages", reverse=True, tail=tail)
 
@@ -560,8 +577,12 @@ def pass_back(cfg, fields: dict) -> str:
     """What the bot passes to its next tool call for the same room and message."""
     if not fields.get("free"):
         return "this same reference"
+    # A paired bot's token names it, so its tools take no bot argument.
+    me = "" if fields.get("own_token") else f'bot "{cfg.agent_name}" and '
+    if fields.get("p"):
+        return f'{me}person "{fields["p"]}"'
     said = f'message "{fields["e"]}"' if fields.get("e") else f'room "{fields["c"].removeprefix("channel/")}"'
-    return f'bot "{cfg.agent_name}" and {said}'
+    return me + said
 
 
 

@@ -862,7 +862,7 @@ def test_six_bot_issue_tools_translate_each_transport_to_memory_operations(issue
     assert bot_tool(transport, "workspace_update_issue", {"number": 1, "assignee": "asker"}) == (
         True, "#1 already is that way; nothing changed.",
     )
-    prefix = '"absent@issue.test" is not a person of this team. Use "asker", a team member\'s email, '
+    prefix = '"absent@issue.test" is not a person of this team. Use "asker", a team member\'s id (workspace_list_people) or email, '
     for tool, args, ending in (
         ("workspace_update_issue", {"number": 1}, 'or "none".'),
         ("workspace_create_issue", {"title": "Invalid assignee"}, "or leave assignee out."),

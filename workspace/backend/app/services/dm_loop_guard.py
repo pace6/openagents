@@ -4,8 +4,9 @@ Channels route agent messages through the LLM router, which prefers to stop.
 Direct messages between two agents bypass it, so two agents acknowledging each
 other ("收到。" ↔ "收到。") can talk forever: one workspace reached 100k DMs/day.
 
-When the last AGENT_DM_LOOP_LIMIT chat DMs between two agents happened with no
-person messaging either of them since, the next DM is still stored and shown,
+When the last AGENT_DM_LOOP_LIMIT chat DMs between two agents happened within a
+day (a daily report nobody answers is no loop) with no person messaging either
+of them since, the next DM is still stored and shown,
 but it no longer wakes the recipient (target_agents = ["__no_response__"],
 which every connector version honours). A person messaging either agent — a DM
 or routing them in a thread — resets the count.
@@ -13,14 +14,15 @@ or routing them in a thread — resets the count.
 from app.services.event_store import (
     EventMatch, EventStore, ExactTarget, Latest, Order, POSTED, Projection, Service, Since, StartsWith, Visibility, WorkspaceEvents,
 )
+import time
 from typing import Optional
-
 
 
 # Agents send several status/thinking DMs per chat reply; read this many rows
 # per direction to find the last N chats.
 _SCAN_PER_DIRECTION = 300
 _HUMAN_SCAN = 500
+_WINDOW_MS = 24 * 3600 * 1000
 
 
 def _is_chat(payload) -> bool:
@@ -63,7 +65,7 @@ def should_quiet(db, workspace_id: str, source: str, target: str, limit: Optiona
         + _recent_chat_timestamps(db, workspace_id, target, source, limit),
         reverse=True,
     )[:limit]
-    if len(stamps) < limit:
+    if len(stamps) < limit or stamps[-1] < int(time.time() * 1000) - _WINDOW_MS:
         return False
     agents = (source[len("openagents:"):], target[len("openagents:"):])
     return not _person_reached(db, workspace_id, agents, stamps[-1])

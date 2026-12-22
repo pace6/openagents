@@ -3,7 +3,7 @@
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 
-from app.business.bot_posts import BotAnswerTarget, BotPostPort, BotPostReceipt, room_label
+from app.business.bot_posts import BotAnswerTarget, BotPostPort, BotPostReceipt, peer_label, room_label
 from app.business.bot_tools import BotChoiceRefused, BotToolActor, choose_owned_bot
 from app.services import grokbot_agent as grok
 from app.services.bot_paging import InvalidCursor, Page
@@ -60,9 +60,18 @@ def resolve_context(db, link, provider, name, args, by_reference):
     bot = _owner_bot(db, link, provider, args.get("bot"))
     if isinstance(bot, BotPostReceipt):
         return bot
+    return resolve_free_context(db, bot, name, args)
+
+
+def resolve_free_context(db, bot: BotToolActor, name: str, args: dict):
+    """The bot with the room, message or DM its call names, or a refusal."""
+    person = _string(args.get("person"))
+    if person and name != "workspace_read_thread":
+        return BotPostReceipt("person works with workspace_read_thread and workspace_post_message. To write to "
+                              "someone, use workspace_post_message.", True)
     posts, open_scope = _binding
     with open_scope(db, bot.workspace_id):
-        context = posts.free_context(bot, _string(args.get("room")), _string(args.get("message")),
+        context = posts.free_context(bot, _string(args.get("room")), _string(args.get("message")), person=person,
                                      needs_room=name in {"workspace_read_thread", "workspace_post_reply",
                                                         "workspace_request_approval"})
     if isinstance(context, BotPostReceipt):
@@ -70,12 +79,16 @@ def resolve_context(db, link, provider, name, args, by_reference):
     fields = {"a": bot.id, "c": context.address, "s": context.asker, "d": 0, "free": True}
     if context.message is not None:
         fields.update(e=context.message.id, ts=context.message.timestamp)
+    if context.address.startswith("openagents:"):
+        fields.update(since=context.since, held=context.held)
+    if context.peer is not None:
+        fields.update(p=("@" if context.peer.bot else "") + context.peer.id, n=peer_label(context.peer))
     return bot, fields
 
 
 async def call_free_post_tool(db, name, link, provider, args, by_reference) -> dict:
     reference = args.get("reference") if name == "workspace_post_message" else None
-    message_id = None
+    message_id, depth = None, 0
     if reference:
         found = by_reference(db, link, reference)
         if not found:
@@ -86,11 +99,19 @@ async def call_free_post_tool(db, name, link, provider, args, by_reference) -> d
         if wanted and _name(wanted) != bot.agent_name.lower():
             return grok._tool_text("This wake reference belongs to a different bot.", error=True)
         message_id = fields.get("e")
+        if _string(args.get("person")):
+            # Bots that write to each other directly carry the run's depth, which ends the chain. A mention in
+            # a room starts a new request (depth 0), as it did.
+            depth = int(fields.get("d") or 0)
     else:
         bot = _owner_bot(db, link, provider, args.get("bot"))
         if isinstance(bot, BotPostReceipt):
             return _result(bot)
+    return await run_post_tool(db, name, bot, args, message_id=message_id, depth=depth)
 
+
+async def run_post_tool(db, name: str, bot: BotToolActor, args: dict, *, message_id=None, depth: int = 0) -> dict:
+    """One of bot_post.TOOLS for a bot whose credential the entry has checked."""
     posts, open_scope = _binding
     with open_scope(db, bot.workspace_id):
         if name == "workspace_list_rooms":
@@ -102,8 +123,18 @@ async def call_free_post_tool(db, name, link, provider, args, by_reference) -> d
             return grok._tool_text(page.render(("- " + room_label(room) for room in rooms[page.offset:]),
                                    header="Your rooms:", remaining="rooms",
                                    empty="You are in no room yet. Someone in the team adds you to one."))
+        if name == "workspace_list_people":
+            people = posts.list_people(bot)
+            try:
+                page = Page.open(args, "people-list", bot.workspace_id, bot.agent_name)
+            except InvalidCursor as exc:
+                return grok._tool_text(str(exc), error=True)
+            return grok._tool_text(page.render(("- " + peer_label(peer) for peer in people[page.offset:]),
+                                   header="Who you can write to:", remaining="people",
+                                   empty="There is no one else in the team yet."))
         return _result(await posts.post(bot, _string(args.get("room")), _string(args.get("text")), args.get("files"),
-                                        _string(args.get("key")), message_id))
+                                        _string(args.get("key")), message_id, person=_string(args.get("person")),
+                                        depth=depth))
 
 
 async def reply_to_tool_message(db, bot: BotToolActor, fields: dict, args: dict) -> dict:

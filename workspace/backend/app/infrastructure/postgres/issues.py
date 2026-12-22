@@ -215,10 +215,17 @@ class PostgresIssues:
             [{"card_id": key, "rank": rank} for key, rank in positions],
         )
 
-    def participant(self, email):
+    def participant(self, person):
         db, workspace = _db()
+        if "@" in person:
+            match = func.lower(User.email) == person.lower()
+        else:
+            try:
+                match = User.id == str(uuid.UUID(person))
+            except ValueError:
+                return None
         return db.execute(select(User).join(WorkspaceMembership).where(
-            WorkspaceMembership.workspace_id == workspace, func.lower(User.email) == email.lower(),
+            WorkspaceMembership.workspace_id == workspace, match,
         )).scalar_one_or_none()
 
     def agent_author(self, agent):

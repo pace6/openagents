@@ -239,6 +239,14 @@ class WorkspaceMember(Base):
         Index("idx_workspace_members_owner", "workspace_id", "owner_email"),
     )
 
+    @validates("owner_email")
+    def _start_anew_for_another_owner(self, _key, owner):
+        # A bot reads its own direct messages from joined_at on (#190), so another owner's start here.
+        before = (self.owner_email or "").strip().lower()
+        if before and before != (owner or "").strip().lower():
+            self.joined_at = _now()
+        return owner
+
 
 class AgentService(Base):
     """A separately shared offering backed by an owner's private agent."""

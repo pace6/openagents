@@ -11,7 +11,7 @@ belongs to the bot's owner, the person who may rename or delete it, as if
 they had made it. The board is named; an unknown name makes it, when the
 call asks to. "Team issues", the workspace's own board, is always there.
 An issue may go to a person of the team: the one who called the bot
-("asker", the wake's source) or one named by email, told as the web tells
+("asker", the wake's source) or one named by Workspace id or email, told as the web tells
 an assignee.
 
 Like the thread tools, each call carries the wake's reference, so the tools
@@ -51,7 +51,7 @@ TOOLS = [
                 "board": {"type": "string", "description": "Only this board's issues, by name."},
                 "status": {"type": "string", "enum": ["active", "open", "in_progress", "paused", "verifying", "closed", "all"],
                            "description": "\"active\" (open, in progress and verifying) unless asked otherwise."},
-                "assignee": {"type": "string", "description": "\"asker\" for the person who called you, a team member's email, or \"none\" for no one."},
+                "assignee": {"type": "string", "description": "\"asker\" for the person who called you, a team member's id (workspace_list_people) or email, or \"none\" for no one."},
                 "limit": {"type": "integer", "description": "How many, 20 unless asked; at most 50."},
             },
             "required": ["reference"],
@@ -72,7 +72,7 @@ TOOLS = [
                 "status": {"type": "string", "enum": ["open", "in_progress", "paused", "verifying", "closed"]},
                 "board": {"type": "string", "description": "Move it to this board, by name (\"Team issues\" for the team's own)."},
                 "create_board": {"type": "boolean", "description": "Make the board when no board has this name."},
-                "assignee": {"type": "string", "description": "\"asker\" for the person who called you, a team member's email, or \"none\"."},
+                "assignee": {"type": "string", "description": "\"asker\" for the person who called you, a team member's id (workspace_list_people) or email, or \"none\"."},
                 "title": {"type": "string", "description": "A new title."},
                 "description": {"type": "string", "description": (
                     "A new description, in Markdown. It replaces the whole text: read the issue first "
@@ -128,7 +128,7 @@ TOOLS = [
                 "description": {"type": "string", "description": "What is to be done, in Markdown."},
                 "board": {"type": "string", "description": "The board's name; leave out for \"Team issues\"."},
                 "create_board": {"type": "boolean", "description": "Make the board when no board has this name."},
-                "assignee": {"type": "string", "description": "Who it goes to: \"asker\" for the person who called you, or a team member's email. Leave out for no one."},
+                "assignee": {"type": "string", "description": "Who it goes to: \"asker\" for the person who called you, or a team member's id (workspace_list_people) or email. Leave out for no one."},
             },
             "required": ["reference", "title"],
             "additionalProperties": False,
@@ -172,6 +172,7 @@ def run_reference(cfg, channel_target: str, source: str, event_id: Optional[str]
 
 def mcp_note() -> str:
     """The lines a run carries when its bot reaches us over /v1/mcp/bot (routers/bot_mcp.py)."""
+    from app.services.reply_rule import START
     return (
         "[Workspace tools] Your MCP server \"workspace\" acts for this message in this room. "
         "workspace_post_reply posts your answer here, with text and files (file_ids or paths in Files): "
@@ -187,7 +188,8 @@ def mcp_note() -> str:
         "workspace_search_knowledge, workspace_read_knowledge, and when asked to write something down, "
         "workspace_create_knowledge or workspace_update_knowledge (workspace_delete_knowledge only when asked). "
         "Issues: workspace_list_boards, workspace_list_issues, workspace_create_issue, workspace_update_issue, "
-        "workspace_read_issue, workspace_comment_issue; say an issue's number (#12) in your reply. Before "
+        "workspace_read_issue, workspace_comment_issue; say an issue's number (#12) in your reply. "
+        f"{START} Your answer to this message still goes with workspace_post_reply or as your final answer. Before "
         "anything consequential (spending, sending anything outside the team, deleting, deploying, running "
         "commands) ask instead of refusing: workspace_request_approval; if it answers PENDING, tell the room "
         "you asked and end your turn. Never curl or script the Workspace's URL: use these tools."

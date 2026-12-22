@@ -84,3 +84,10 @@ def test_end_to_end_the_looping_dm_is_stored_but_wakes_nobody(client, db, worksp
     }, headers={'X-Workspace-Token': workspace['token']})
     stored = db.get(EventRecord, response.json()['data']['id'])
     assert stored.metadata_['target_agents'] == ['beta'] and 'loop_guard' not in stored.metadata_
+
+
+def test_a_daily_message_nobody_answers_is_no_loop(db, workspace):
+    day, now = 24 * 3600 * 1000, int(time.time() * 1000)
+    for i in range(25):
+        add(db, workspace, A, B, now - i * day)
+    assert not should_quiet(db, workspace['id'], A, B, limit=20)

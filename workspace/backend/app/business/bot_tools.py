@@ -176,6 +176,42 @@ class RoomNotJoined:
     wanted: str
 
 
+@dataclass(frozen=True)
+class BotPeer:
+    """Someone a bot may write to directly: a person, by their Workspace id, or a bot, by its @name."""
+    id: str
+    name: str
+    address: str
+    bot: bool = False
+
+
+@dataclass(frozen=True)
+class AmbiguousPeerName:
+    peers: tuple[BotPeer, ...]
+
+
+@dataclass(frozen=True)
+class UnknownPeer:
+    wanted: str
+
+
+def choose_peer(peers: Sequence[BotPeer], wanted: str) -> BotPeer | AmbiguousPeerName | UnknownPeer:
+    """An id names one peer. A name does only when nobody else has it: a message meant for one Mia must not
+    reach the other, so the bot is told the ids instead."""
+    wanted = wanted.strip()
+    key = wanted.removeprefix("@").casefold()
+    person = next((peer for peer in peers if not peer.bot and peer.id.casefold() == key), None)
+    if person is not None:
+        return person
+    handle = [peer for peer in peers if peer.bot and peer.id.casefold() == key]
+    if wanted.startswith("@") and handle:
+        return handle[0]
+    found = handle + [peer for peer in peers if peer not in handle and peer.name.casefold() == key]
+    if len(found) == 1:
+        return found[0]
+    return AmbiguousPeerName(tuple(found)) if found else UnknownPeer(wanted)
+
+
 SelectableRoom = TypeVar("SelectableRoom", bound=BotRoomName | Room)
 
 

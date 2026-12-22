@@ -473,10 +473,17 @@ class BotWorkspace(Protocol):
         """Concept: an agent in the Workspace. Contract: the email of whoever owns the agent, "" for an agent
         nobody owns, None when the Workspace has no such agent."""
 
-    # [DRIVEN-PORT]: BotWorkspace.add_bot(workspace, agent_name, display_name, owner_email)
-    def add_bot(self, workspace: str, agent_name: str, display_name: str, owner_email: str) -> None:
+    # [DRIVEN-PORT]: BotWorkspace.joined_after(workspace, agent_name, at)
+    def joined_after(self, workspace: str, agent_name: str, at: datetime) -> bool:
+        """Concept: an agent in the Workspace. Contract: whether the agent there now joined, or went to another
+        owner, after that time; False when the Workspace has no such agent."""
+
+    # [DRIVEN-PORT]: BotWorkspace.add_bot(workspace, agent_name, display_name, owner_email, *, anew_at)
+    def add_bot(self, workspace: str, agent_name: str, display_name: str, owner_email: str, *,
+                anew_at: datetime | None = None) -> None:
         """Concept: an agent in the Workspace. Contract: stages the bot as an agent of the Workspace owned
-        by owner_email, or updates the display name of one that is there. The caller owns commit."""
+        by owner_email, or updates the display name of one that is there. A new bot counts as joining
+        now, and with `anew_at` one that is there as joining then; its own direct messages start there. The caller owns commit."""
 
     # [DRIVEN-PORT]: BotWorkspace.set_online(workspace, agent_name, online)
     def set_online(self, workspace: str, agent_name: str, online: bool) -> None:
@@ -993,7 +1000,8 @@ class BotRoutineOperations:
             problem = self.answer_check(answer_key)
             if problem:
                 raise BotRoutineRejected(400, f"the bot's answer key was refused: {problem}", "answer_key_refused")
-        self.workspace.add_bot(code.workspace, name, display, owner)
+        anew = self._another_owners(code, earlier, name, owner)
+        self.workspace.add_bot(code.workspace, name, display, owner, anew_at=now if anew else None)
         self.workspace.set_answering(code.workspace, name, answer_key, True)
         self.workspace.set_online(code.workspace, name, True)
         if first_room:
@@ -1003,6 +1011,18 @@ class BotRoutineOperations:
         self.store.save_link(link, token_hash(token))
         self.store.redeem_code(code.code, name, now)
         return Redeemed(token, link, self.workspace.room(code.workspace, first_room) if first_room else None)
+
+    def _another_owners(self, code: PairingCode, earlier: BotLink | None, name: str, owner: str) -> bool:
+        """Whether the name was another owner's bot until now: its direct messages are not this bot's. The
+        agent's own owner may differ for good from the link's (add_bot keeps it), so it counts only without a
+        link, or when the agent changed hands after the link was made."""
+        differs = self.workspace.agent_owner(code.workspace, name) not in (None, owner)
+        if earlier is None:
+            return differs
+        if code.reconnect_agent:
+            return False
+        return earlier.owner_email != owner or (
+            differs and self.workspace.joined_after(code.workspace, name, earlier.created_at))
 
     def bot(self, token: str | None) -> BotLink:
         link = self.store.link_by_token(token_hash(token)) if is_bot_token(token) else None
