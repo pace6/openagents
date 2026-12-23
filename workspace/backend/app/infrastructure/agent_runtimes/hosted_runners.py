@@ -1,9 +1,11 @@
-"""Today's hosted runners and error post behind business/hosted_runs.py."""
+"""The adapters of HostedRunners and HostedErrors (business/driven_ports.py), over today's runner code in services."""
 
 import asyncio
 import logging
 
-from app.business.hosted_runs import Cancelled, Completed, Failed, NotPollable
+from app.business.hosted_run import Cancelled, Completed, Failed, NoAnswer, NotPollable, Unconfirmed
+from app.infrastructure.agent_runtimes.ai_models import ModelAnswerTimedOut
+from app.infrastructure.agent_runtimes.bot_call import AgentRunError, AnswerTimedOut
 from app.infrastructure.postgres.conversations import _scope_state
 
 logger = logging.getLogger(__name__)
@@ -12,7 +14,7 @@ logger = logging.getLogger(__name__)
 class CloudRunners:
     async def run(self, config, item, on_started, on_finished):
         from app.services import cloud_agent
-        from app.services.hermes_agent import AgentRunError, RunHooks
+        from app.services.hermes_agent import RunHooks
 
         db = _scope_state.get().store.db
         try:
@@ -20,6 +22,10 @@ class CloudRunners:
                                              hooks=RunHooks(on_started, on_finished))
         except asyncio.CancelledError:
             return Cancelled()
+        except AnswerTimedOut as exc:
+            logger.warning("cloud_agent: no answer in time from %s (%s/%s) for %s", config.agent, config.provider,
+                           config.model, item.id)
+            return NoAnswer() if isinstance(exc, ModelAnswerTimedOut) else Unconfirmed()
         except Exception as exc:
             logger.exception("cloud_agent: failed to invoke %s (%s/%s)", config.agent, config.provider, config.model)
             return Failed(str(exc), isinstance(exc, AgentRunError))
@@ -40,3 +46,8 @@ class CloudErrors:
         from app.services import cloud_agent
 
         await cloud_agent._post_error_message(item.workspace, item.trigger, agent, text)
+
+    async def post_unconfirmed(self, item, agent, text):
+        from app.services import cloud_agent
+
+        await cloud_agent._post_error_message(item.workspace, item.trigger, agent, text, label="")

@@ -1,16 +1,19 @@
-"""Adapter contracts of hosted runs (business/hosted_runs.py): presence, run records, the Hermes runner."""
+"""Adapter contracts of hosted runs (business/hosted_runs.py, business/driven_ports.py): presence, run records, the Hermes runner."""
 
 import asyncio
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
+import httpx
 import pytest
 from sqlalchemy import select
 
-from app.business.hosted_runs import HostedConfig, RunRecord
+from app.business.hosted_run import HostedConfig, RunRecord
 from app.database import SessionLocal
-from app.infrastructure.hosted_runners import CloudRunners
+from app.infrastructure.agent_runtimes import bot_call
+from app.infrastructure.agent_runtimes.bot_call import AnswerTimedOut
+from app.infrastructure.agent_runtimes.hosted_runners import CloudRunners
 from app.infrastructure.postgres.conversations import open_read_scope
 from app.infrastructure.postgres.hosted_runs import HOLDER, PostgresHostedPresence, PostgresRunRecords
 from app.models import Channel, CloudAgentConfig, EventRecord, PendingBotRun, WorkspaceMember
@@ -114,6 +117,35 @@ def test_a_picked_up_run_posts_its_answer_or_the_interrupted_line_once(workspace
     assert (reply.metadata_ or {}).get("in_reply_to") == "evt-1"
 
 
+@pytest.mark.parametrize("problem, tries, error, said", [
+    (503, 4, RuntimeError, r"Hermes refused the run \(HTTP 503\)"),
+    (429, 1, RuntimeError, r"Hermes refused the run \(HTTP 429\)"),
+    (500, 1, RuntimeError, r"Hermes refused the run \(HTTP 500\)"),
+    (httpx.ConnectTimeout(""), 4, RuntimeError, r"could not reach Hermes \(ConnectTimeout\)"),
+    (httpx.ReadError(""), 1, RuntimeError, r"could not reach Hermes \(ReadError\)"),
+    (httpx.ReadTimeout(""), 1, AnswerTimedOut, None),
+], ids=["503", "429", "500", "no-connection", "cut-off", "not-confirmed"])
+def test_a_run_start_is_sent_again_only_when_the_far_side_cannot_have_taken_it(monkeypatch, problem, tries, error,
+                                                                              said):
+    """The start shared by Hermes, Pixel Bot and Erawan OPS, with one Idempotency-Key for every try."""
+    keys = []
+
+    def receive(request):
+        keys.append(request.headers["Idempotency-Key"])
+        if isinstance(problem, Exception):
+            raise problem
+        return httpx.Response(problem)
+
+    make_client = httpx.AsyncClient
+    monkeypatch.setattr(hermes_agent.httpx, "AsyncClient",
+                        lambda **kwargs: make_client(transport=httpx.MockTransport(receive), **kwargs))
+    monkeypatch.setattr(bot_call, "compute_wait", lambda retry, rule: 0)
+    target = hermes_agent.RunTarget(root="https://gw.test/v1", api_key="k")
+    with pytest.raises(error, match=said):
+        asyncio.run(hermes_agent._run(target, "hi", "sk", "evt-9", []))
+    assert keys == ["openagents-evt-9"] * tries
+
+
 def test_a_run_starts_once_per_trigger_and_says_when_the_far_side_took_it(monkeypatch):
     """The Hermes runner starts a run with Idempotency-Key openagents-<trigger id> and awaits on_started with its id."""
     starts, started = [], []
@@ -123,6 +155,9 @@ def test_a_run_starts_once_per_trigger_and_says_when_the_far_side_took_it(monkey
 
         def json(self):
             return {"run_id": "r1"}
+
+        def raise_for_status(self):
+            pass
 
     class Client:
         def __init__(self, *a, **k):

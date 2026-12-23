@@ -42,6 +42,8 @@ from typing import AsyncIterator, Optional
 import httpx
 
 from app.config import config
+from app.infrastructure.agent_runtimes.bot_call import BOT_RULE, CONNECT_LIMIT, AgentRunError, Callee
+from app.infrastructure.agent_runtimes.hermes import start_run
 from app.services.event_store import (
     EventMatch,
     EventStore,
@@ -66,11 +68,6 @@ _STREAM_IDLE = float(os.environ.get("HERMES_STREAM_IDLE_SECONDS", "120"))
 _CONTEXT_CHARS = int(os.environ.get("HERMES_CONTEXT_CHARS", "12000"))
 
 _TERMINAL = {"completed", "failed", "cancelled"}
-
-
-class AgentRunError(RuntimeError):
-    """A refusal or failure worded by the agent's side for the people in the
-    room, shown in the thread as it is (app/services/cloud_agent.py)."""
 
 
 @dataclass
@@ -121,11 +118,13 @@ class RunTarget:
     run_mcp: Optional[dict] = None
     # Awaited with the run id once the far side took the run (RunHooks.started).
     on_started: Optional[object] = None
+    # The bot this run is of, for the log.
+    bot: Optional[str] = None
 
 
 @dataclass(frozen=True)
 class RunHooks:
-    """The hosted run's frame (business/hosted_runs.py): `started` is awaited with
+    """The hosted run's frame (business/use_cases/run_hosted.py): `started` is awaited with
     the run id once the far side took the run; `finished` is called when the run
     ends, before its answer is posted."""
     started: Callable[[str], Awaitable[None]]
@@ -269,6 +268,7 @@ async def invoke_run_agent(db, workspace_id: str, event_data: dict, cloud_config
     # Recorded while it runs, so another server picks it up if this one stops
     # in a deploy (business/hosted_runs.py, Pixel Team #43).
     trigger_id = event_data.get("id")
+    target.bot = agent_name
     if hooks is not None:
         target.on_started = hooks.started
     try:
@@ -448,7 +448,7 @@ async def _run(target: RunTarget, text: str, session_key: str,
     """Start a run and follow it to the end; the answer text, or raise."""
     headers = _headers(target, session_key)
     deadline = time.monotonic() + _RUN_TIMEOUT
-    async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as http:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=CONNECT_LIMIT)) as http:
         start_headers = dict(headers)
         if idempotency_key:
             # A retried trigger never starts a second run.
@@ -464,11 +464,16 @@ async def _run(target: RunTarget, text: str, session_key: str,
             body["context"] = target.run_context
         if target.run_mcp:
             body["mcp"] = target.run_mcp
-        r = await http.post(f"{target.root}/runs", headers=start_headers, json=body)
-        if r.status_code not in (200, 201, 202):
+        try:
+            r = await start_run(http, target.root, start_headers, body, Callee(target.bot, target.label, None), BOT_RULE)
+        except httpx.HTTPStatusError as exc:
             if target.own_errors:
-                raise AgentRunError(_reason(r))
-            raise RuntimeError(f"{target.label} refused the run (HTTP {r.status_code}): {_reason(r)}")
+                raise AgentRunError(_reason(exc.response)) from exc
+            raise RuntimeError(f"{target.label} refused the run (HTTP {exc.response.status_code}): "
+                               f"{_reason(exc.response)}") from exc
+        except httpx.HTTPError as exc:
+            # Some httpx errors have no text of their own.
+            raise RuntimeError(f"could not reach {target.label} ({exc.__class__.__name__})") from exc
         run_id = (r.json() or {}).get("run_id")
         if not run_id:
             raise RuntimeError(f"{target.label} did not return a run id")

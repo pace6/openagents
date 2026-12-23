@@ -380,7 +380,8 @@ def bind_read_ports():
     bind_agent_lifecycle(AgentLifecycle(work, lifecycle, rooms), open_read_scope)
     from app.boundary import hosted_runs as hosted_run_entries
     from app.business.hosted_runs import HostedRuns
-    from app.infrastructure.hosted_runners import CloudErrors, CloudRunners
+    from app.business.use_cases.run_hosted import RunHosted
+    from app.infrastructure.agent_runtimes.hosted_runners import CloudErrors, CloudRunners
     from app.infrastructure.postgres.hosted_runs import PostgresHostedConfigs, PostgresHostedPresence, PostgresRunRecords
 
     from app.services import cloud_agent as hosted_runtime
@@ -405,10 +406,11 @@ def bind_read_ports():
                enabled=lambda: bool(config.GLANCE_LLM_API_KEY), clock=time.time),
         open_read_scope,
     )
-    hosted_runs = HostedRuns(work, hosted_configs, CloudRunners(), PostgresHostedPresence(), PostgresRunRecords(),
-                             CloudErrors(), lifecycle, hosted_runtime._submit_resume)
+    runners, presence, run_records = CloudRunners(), PostgresHostedPresence(), PostgresRunRecords()
+    run_hosted = RunHosted(work, hosted_configs, runners, presence, run_records, CloudErrors(), lifecycle)
+    hosted_runs = HostedRuns(hosted_configs, runners, presence, run_records, hosted_runtime._submit_resume)
     hosted_run_entries.bind_hosted_runs(hosted_runs)
-    hosted_runtime.bind_hosted_runs(hosted_runs, open_read_scope)
+    hosted_runtime.bind_hosted_runs(run_hosted, hosted_runs, open_read_scope)
     bind_agent_stream(AgentStreamGate(lifecycle))
     from app.infrastructure.postgres.rooms import PostgresRoomDirectory, PostgresRoomIcons
 

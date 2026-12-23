@@ -39,7 +39,6 @@ import json
 import logging
 import os
 import re
-import socket
 import threading
 import time
 from dataclasses import dataclass, replace
@@ -47,12 +46,14 @@ from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import urlsplit
 
-import httpx
 from sqlalchemy import and_, func, select
 
 from app.config import config
+from app.infrastructure.agent_runtimes.bot_call import (
+    BOT_RULE, ONE_TRY, AgentRunError, AnswerTimedOut, Callee, RetryRule,
+)
+from app.infrastructure.agent_runtimes.grokbot import wake_routine
 from app.services import bot_files
-from app.services.hermes_agent import AgentRunError
 
 logger = logging.getLogger(__name__)
 
@@ -76,7 +77,7 @@ _CHALLENGE_AGE = 15 * 60
 # only in the routine itself, never its host, so any public https address is
 # taken; the room POSTs the owner's own key there and nothing more. An
 # address inside this server's network never is (check_webhook_url, and
-# _public_address at wake time). GROKBOT_WEBHOOK_HOSTS, when set, narrows it
+# wake_routine at wake time). GROKBOT_WEBHOOK_HOSTS, when set, narrows it
 # to those hosts once Grok Bot's real one is known.
 _WEBHOOK_HOSTS = {
     h.strip().lower()
@@ -226,20 +227,6 @@ def _public_name(host: str) -> bool:
         return True
 
 
-async def _resolve(host: str) -> set:
-    infos = await asyncio.get_running_loop().getaddrinfo(host, 443, type=socket.SOCK_STREAM)
-    return {info[4][0] for info in infos}
-
-
-async def _public_address(host: str) -> bool:
-    """True when every address ``host`` resolves to is a public one."""
-    try:
-        addrs = await _resolve(host)
-    except OSError:
-        return False
-    return bool(addrs) and all(ipaddress.ip_address(a.split("%")[0]).is_global for a in addrs)
-
-
 def check_webhook_key(key: str) -> Optional[str]:
     key = (key or "").strip()
     if not key or len(key) > 16384 or not re.fullmatch(r"[\x21-\x7e]+", key):
@@ -247,53 +234,27 @@ def check_webhook_key(key: str) -> Optional[str]:
     return None
 
 
-def _refusal(r: httpx.Response) -> str:
-    try:
-        data = r.json()
-        said = str(data.get("error") or data.get("message") or "") if isinstance(data, dict) else ""
-    except ValueError:
-        said = r.text[:200]
-    lowered = said.lower()
-    if r.status_code in (401, 403):
-        return "Grok Bot refused the routine key. Paste the routine's Webhook key again in Connect Agent."
-    if r.status_code == 404:
-        return "Grok Bot no longer knows this routine webhook. Paste the current one in Connect Agent."
-    if "disabled" in lowered:
-        return "Grok Bot's routine is switched off. Turn it on in Grok Bot, then ask again."
-    if "rate limit" in lowered:
-        return "Grok Bot has started too many routine runs for now. Ask again in a little while."
-    return f"Grok Bot's routine webhook answered HTTP {r.status_code}" + (f": {said[:200]}" if said else "")
-
-
-async def _wake(webhook_url: str, webhook_key: str, body: dict) -> None:
-    """POST one wake to the routine; raise AgentRunError if it is not taken."""
+async def _wake(webhook_url: str, webhook_key: str, body: dict, rule: RetryRule = BOT_RULE) -> None:
+    """Hand one wake to the routine. Raises AgentRunError if it is not taken, and
+    AnswerTimedOut if the routine did not say in time."""
     if not (webhook_url or "").strip() or not (webhook_key or "").strip():
         raise AgentRunError(NOT_SET_UP)
     problem = check_webhook_url(webhook_url)
     if problem:
         raise AgentRunError(problem)
-    if not _WEBHOOK_HOSTS and not await _public_address(urlsplit(webhook_url.strip()).hostname or ""):
-        raise AgentRunError("Could not reach Grok Bot's routine webhook (its address isn't a public one).")
-    try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(15.0), follow_redirects=False) as http:
-            r = await http.post(
-                webhook_url.strip(),
-                headers={"Authorization": f"Bearer {webhook_key.strip()}"},
-                json=body,
-            )
-    except httpx.HTTPError as exc:
-        raise AgentRunError(f"Could not reach Grok Bot's routine webhook ({exc.__class__.__name__}).")
-    # 200 means the run was started, not that it finished.
-    if not 200 <= r.status_code < 300:
-        raise AgentRunError(_refusal(r))
+    callee = Callee(body.get("agent"), GROKBOT_PROVIDER, None)
+    await wake_routine(webhook_url.strip(), webhook_key.strip(), body, callee, rule, any_host=bool(_WEBHOOK_HOSTS))
 
 
 async def send_verify(cfg) -> None:
     """Wake the routine with a challenge it must hand back over MCP."""
     challenge = _sign("grokbot-verify", {"a": cfg.id, "t": int(time.time())})
-    await _wake(cfg.base_url, cfg.api_key, {
-        "schema": WAKE_SCHEMA, "kind": "verify", "agent": cfg.agent_name, "challenge": challenge,
-    })
+    try:
+        await _wake(cfg.base_url, cfg.api_key, {
+            "schema": WAKE_SCHEMA, "kind": "verify", "agent": cfg.agent_name, "challenge": challenge,
+        }, ONE_TRY)
+    except AnswerTimedOut as exc:
+        raise AgentRunError("Could not reach Grok Bot's routine webhook (ReadTimeout).") from exc
 
 
 async def invoke_grokbot_agent(db, workspace_id: str, event_data: dict, cloud_config, depth: int) -> None:

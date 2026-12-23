@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete, select, update
 
-from app.business.hosted_runs import HostedConfig, RunRecord
+from app.business.hosted_run import HostedConfig, RunRecord
 from app.database import SessionLocal
 from app.infrastructure.postgres.conversations import _scope_state
 from app.models import CloudAgentConfig, PendingBotRun, WorkspaceMember

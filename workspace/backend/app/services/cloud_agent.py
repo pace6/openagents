@@ -145,10 +145,12 @@ def _run_cloud_invocation(workspace_id: str, event_data: dict) -> None:
         _in_cloud_worker.reset(token)
 
 
-def bind_hosted_runs(operations, open_scope):
-    """The hosted-run operations (business/hosted_runs.py) and the unit of work each target runs in."""
-    global _hosted_runs, _open_hosted_scope
-    _hosted_runs = operations
+def bind_hosted_runs(run_hosted, hosted_runs, open_scope):
+    """Running a target (business/use_cases/run_hosted.py), picking up a run (business/hosted_runs.py),
+    and the unit of work each runs in."""
+    global _run_hosted, _hosted_runs, _open_hosted_scope
+    _run_hosted = run_hosted
+    _hosted_runs = hosted_runs
     _open_hosted_scope = open_scope
 
 
@@ -171,12 +173,12 @@ async def _invoke_cloud_agents(workspace_id: str, event_data: dict) -> None:
 async def _invoke_target(workspace_id: str, event_data: dict, agent_name: str, depth: int) -> None:
     # Each target owns its transaction while other targets may be running,
     # in a unit of work bound to the item's Workspace.
-    from app.business.hosted_runs import HostedItem
+    from app.business.hosted_run import HostedItem
 
     db = SessionLocal()
     try:
         with _open_hosted_scope(db, workspace_id):
-            await _hosted_runs.run_hosted(HostedItem(workspace_id, event_data, depth), agent_name)
+            await _run_hosted.run_hosted(HostedItem(workspace_id, event_data, depth), agent_name)
     finally:
         db.close()
 
@@ -334,6 +336,7 @@ async def _invoke_chat_agent(
         system_prompt=system_prompt,
         max_tokens=max_tokens,
         base_url=base_url,
+        bot=agent_name,
     )
 
     await _post_response(
@@ -479,6 +482,7 @@ async def _invoke_assistant_agent(
             system_prompt=system_prompt,
             max_tokens=max_tokens,
             base_url=base_url,
+            bot=agent_name,
         )
         finish = msg.pop("finish_reason", None)
 
@@ -586,6 +590,7 @@ async def _invoke_image_agent(
         model=cloud_config.model,
         prompt=prompt,
         base_url=cloud_config.base_url,
+        bot=agent_name,
     )
 
     file_id = await _upload_image(
@@ -644,6 +649,7 @@ async def _invoke_audio_agent(
         provider=cloud_config.provider,
         model=cloud_config.model,
         text=text,
+        bot=agent_name,
     )
 
     file_id = await _upload_image(
@@ -910,6 +916,7 @@ async def _compose_image_prompt(
             system_prompt=system_prompt,
             max_tokens=1200,
             base_url=config.ROUTER_LLM_BASE_URL or None,
+            bot=agent_name,
         )
         composed = (composed or "").strip()
         if composed:
@@ -1175,8 +1182,10 @@ async def _post_error_message(
     event_data: dict,
     agent_name: str,
     error_text: str,
+    label: str = "[Error] ",
 ) -> None:
-    """Post an error message to the channel on behalf of the cloud agent.
+    """Post an error message to the channel on behalf of the cloud agent,
+    ``label`` before its text.
 
     Opens its own short-lived DB session so a stale connection from a
     long-running API call cannot prevent the error from reaching the user.
@@ -1188,7 +1197,7 @@ async def _post_error_message(
             workspace_id,
             event_data.get("target", ""),
             agent_name,
-            f"[Error] {error_text}",
+            f"{label}{error_text}",
             depth=0,
             status_kind="failed", in_reply_to=event_data.get("id"),
         trigger_source=event_data.get("source"),

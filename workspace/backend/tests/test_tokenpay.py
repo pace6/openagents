@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+from app.infrastructure.agent_runtimes import ai_models
 from app.services import cloud_providers, model_probe, tokenpay
 from tests.test_visibility import people  # noqa: F401  (fixture)
 
@@ -150,7 +151,7 @@ def test_cloud_provider_calls_use_configured_endpoint_and_selected_model(monkeyp
         async def close(self):
             pass
 
-    monkeypatch.setattr(cloud_providers, "AsyncOpenAI", Client)
+    monkeypatch.setattr(ai_models, "AsyncOpenAI", Client)
     assert asyncio.run(cloud_providers.chat_completion(KEY, "tokenpay", "chat", [{"role": "user", "content": "hi"}])) == "ok"
     assert seen["base_url"] == tokenpay.BASE_URL
     assert seen["api_key"] == KEY

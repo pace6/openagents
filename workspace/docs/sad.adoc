@@ -67,7 +67,7 @@ package "Infrastructure" as I {
   [Agent runtime adapters\n(agent network, cloud, hosted\nand Workspace-run bots)] as Rt
 }
 
-B --> BL : calls driving ports
+B --> BL : calls the driving port
 I ..> BL : implements driven ports
 
 legend right
@@ -755,10 +755,11 @@ Payments have no use case of their own: a hosted agent that needs a purchase is 
 [[21-the-backend-today]]
 === 2.1 The backend today
 
-The backend is one Python service (FastAPI, SQLAlchemy, PostgreSQL, Redis). Workspace uses the three tiers for conversation reads, posting, and the event paths below. The remaining route and service code is being moved module by module.
+The backend is one Python service (FastAPI, SQLAlchemy, PostgreSQL, Redis). Workspace uses the three tiers for conversation reads, posting, and the event paths below. The remaining route and service code moves in small steps, as 2.2 says.
 
 * *HTTP route modules* (59, about 400 endpoints) hold business rules and call the database directly.
 * *Service modules* (93) mix business rules, database access and calls to outside services.
+* *Business Logic files* each hold the operations, the types and the ports of one subject together, such as `business/hosted++_++runs.py`. The run of a hosted agent on a message is split as 2.2 says: `business/hosted++_++run.py`, `business/driven++_++ports.py` and `business/use++_++cases/run++_++hosted.py`. The driving port is not one facade yet: each of the files with driving-port functions declares its own driving port, or several.
 * *Workspace event entries* authorize requests in Boundary and call the corresponding message, agent lifecycle, room lifecycle, command, browser presence or compatibility operation. File, Knowledge and Browser feature entries record their changes through their own ports. Imported histories, guest copies and forks append history without posting it.
 * *The event store* (++#++132) gathers the reads of the events table in one class: messages, inbox pages, projections, counters, summaries, stream heads and search, some across Redis and PostgreSQL. It is an adapter without a port: callers import it directly and receive database rows, dictionaries and projections.
 * *Work after a write:* connector wakes and stream-head invalidation run from database session commit hooks, for every writer, not only routes. A route schedules push and cloud-bot runs as background tasks after its commit. The agent control producer published its full event after a flush, before its caller committed; since ++#++148 it does so after the commit.
@@ -784,8 +785,10 @@ package "app" {
     [services] as Svc
   }
   package "business" #D6EAF8 {
-    [one package per module of 1.1\n(workspace, room, dm, inbox, watch, glance,\nbridges, hosted runs, issues, files, knowledge,\nbrowser, sharing, tasks, routine, approval,\nnotifications)\noperations, domain types, port interfaces] as Mod
-    [(shared)\nthe driven ports no single module owns] as Shared
+    [driving_port] as Driving
+    [use_cases\n(one module per use-case operation)] as Uc
+    [one module per concept\nthat several operations use] as Concepts
+    [driven_ports] as Driven
   }
   package "infrastructure" {
     [postgres] as Pg
@@ -801,23 +804,25 @@ package "app" {
   [startup (main)] as Main
 }
 
-Http --> Mod
-Mcp --> Mod
-Net --> Mod
-Jobs --> Mod
-Svc --> Mod
-Pg ..> Mod : implements ports
-Pg ..> Shared : implements ports
-Rd ..> Mod : implements ports
-Fs ..> Mod : implements ports
-Br ..> Mod : implements ports
-Web ..> Mod : implements ports
-Id ..> Mod : implements ports
-Cp ..> Mod : implements ports
-Push ..> Shared : implements ports
-Rt ..> Shared : implements ports
+Http --> Driving
+Mcp --> Driving
+Net --> Driving
+Jobs --> Driving
+Svc --> Driving
+Driving --> Uc
+Uc --> Concepts
+Uc --> Driven
+Pg ..> Driven : implements ports
+Rd ..> Driven : implements ports
+Fs ..> Driven : implements ports
+Br ..> Driven : implements ports
+Web ..> Driven : implements ports
+Id ..> Driven : implements ports
+Cp ..> Driven : implements ports
+Push ..> Driven : implements ports
+Rt ..> Driven : implements ports
 Main --> Pg : binds
-Main --> Mod : binds
+Main --> Driving : binds
 
 legend right
   Light blue: Business Logic
@@ -830,7 +835,9 @@ endlegend
 * *business* imports nothing from *boundary* or *infrastructure*, nor any database, web or messaging library.
 * *Domain types live in business* as plain classes, one type per state (Article 9). *The table classes stay in infrastructure* as row classes, and each adapter converts between rows and domain types. Mapping domain types straight to their tables was considered and rejected: today's rows do not match the domain types, one type per state. Nearly every table the modules use holds several states or shapes of its concept in one row: a live file and a trashed one share storage-only fields, an issue changes its status column in place, and a knowledge entry is split across a details table and a body table with legacy fields.
 * *Domain types come gradually* (decided by Rux). A business type may keep the shape of today's row or request where turning it into a domain type would make a slice too large; each later change moves it closer to the domain.
-* *A port interface* is a Python protocol in its module's package.
+* *The modules of business* are split by role, as "From Use Cases to Ports" in Software Design says. A module of 1.1 says which concept owns an operation; it is not a Python package.
+* *A port interface* is a Python protocol.
+* *Code moves in small steps* (decided by Rux). A change moves the code it touches to the place that 2.2 and 2.3 give it, and leaves the rest of the file where it is.
 * *The UnitOfWork adapter* owns the database session and runs the after-commit work.
 
 [[23-where-todays-code-goes]]
@@ -848,7 +855,8 @@ endlegend
 |Timer loop and sweeps started at startup |Lifespan mounts the trigger from `boundary/jobs`. It calls the due-pass operation. That operation coordinates Timer staging, Routine claims and fires, Watch expiry and separate Approval expiry in order. Routine owns eligibility and backoff. The trigger runs provider reclaim, maintenance, onboarding and the browser sweep at their scheduled cycles.
 |Incoming integration webhooks, Erawan builder intake |`boundary/services`
 |Outgoing relay to chat platforms, Erawan builder progress callbacks |`infrastructure/chat++_++platforms` and an Erawan adapter, implementing ports their operations declare
-|Business rules in service modules and in the database model module |`business/++<++module++>++`
+|Business rules in service modules and in the database model module |`business/use++_++cases`, or the module of the concept when several operations use the rule
+|Business Logic files that hold operations, types and ports together |Operations to `business/use++_++cases`, driven ports to `business/driven++_++ports`, driving-port functions to `business/driving++_++port`, and the types that several operations use to the module of their concept
 |The event store |Split by read: message and inbox reads become the Messages and Inbox adapters in `infrastructure/postgres`; projections, counters, summaries, stream heads and search become adapters of the ports whose operations use them
 |Redis state: assistant notes, virtual views, stream and head caches, permission cache |`infrastructure/redis`
 |Commit hooks and post-commit background tasks (connector wakes, stream-head and cache invalidation, push, cloud-bot runs) |Effects registered with the UnitOfWork's `after++_++commit`, run by its adapter
@@ -856,7 +864,9 @@ endlegend
 |Other database access in service and route modules |`infrastructure/postgres`, as the adapters of the modules' ports
 |The database model module's table mappings |`infrastructure/postgres`, as row classes
 |Push and email clients |`infrastructure/push++_++email`, as the Notifications and InviteEmail adapters
-|Cloud, hosted and Workspace-run bot runners, their run ledger, and delivery to the agent network |`infrastructure/agent++_++runtimes`, as the Delivery adapter
+|Cloud, hosted and Workspace-run bot runners |`infrastructure/agent++_++runtimes`, as the HostedRunners adapter
+|The run ledger of the hosted runs |`infrastructure/postgres`, as the RunRecords adapter
+|Delivery to the agent network |`infrastructure/agent++_++runtimes`, as the Delivery adapter
 |Browser provider and control |`infrastructure/browser`
 |Image search, URL fetch, link previews |`infrastructure/web`
 |Sign-in providers and sessions, OAuth, hosted-agent provisioning |`infrastructure/identity`, and hosted-agent provisioning in `infrastructure/agent++_++runtimes`

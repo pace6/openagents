@@ -161,6 +161,8 @@ def _platform_run(monkeypatch, workspace, db, token, ops=False, target="channel/
         status_code = 202
         def json(self):
             return {"run_id": "r1"}
+        def raise_for_status(self):
+            pass
 
     class Client:
         def __init__(self, *a, **k):

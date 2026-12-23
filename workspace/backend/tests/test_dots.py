@@ -17,7 +17,11 @@ import pytest
 from sqlalchemy import select
 
 from app.config import config
+from app.infrastructure.agent_runtimes import bot_call
+from app.infrastructure.agent_runtimes import dots as dots_calls
+from app.infrastructure.agent_runtimes.bot_call import AnswerTimedOut
 from app.models import CloudAgentConfig, EventRecord, WorkspaceMember
+from app.net_security import UnsafeURLError
 from app.services import cloud_agent
 from app.services import dots_agent as dots
 from app.services import grokbot_agent as grok
@@ -62,7 +66,7 @@ class FakeChatGPT:
         self.posts.append({"url": url, "secret": secret, "sub": sub_id, "id": msg_id, "body": sent})
         if sent.get("type") == "verification":
             return httpx.Response(200, json={"challenge": sent["challenge"] if self.echo else "nope"})
-        return httpx.Response(self.status)
+        return httpx.Response(self.status, request=httpx.Request("POST", url))
 
     @property
     def events(self):
@@ -72,7 +76,7 @@ class FakeChatGPT:
 @pytest.fixture
 def chatgpt(monkeypatch):
     fake = FakeChatGPT()
-    monkeypatch.setattr(dots, "_post", fake)
+    monkeypatch.setattr(dots_calls, "post_event", fake)
     return fake
 
 
@@ -217,7 +221,7 @@ def test_subscribing_proves_the_callback_then_stores_it(client, workspace, chatg
 
 
 def test_a_callback_that_does_not_echo_is_refused(client, workspace, monkeypatch):
-    monkeypatch.setattr(dots, "_post", FakeChatGPT(echo=False))
+    monkeypatch.setattr(dots_calls, "post_event", FakeChatGPT(echo=False))
     _add_dot(client, workspace)
     key = _key(_setup(client, workspace))
     error = _subscribe(client, key)["error"]
@@ -392,7 +396,7 @@ def test_a_delivered_dot_reaction_does_not_wait_or_post(client, workspace, chatg
 @pytest.mark.parametrize("reaction", [False, True], ids=["message", "reaction"])
 def test_dot_delivery_refusal_fails_with_the_rooms_wording(client, workspace, chatgpt, db, monkeypatch, reaction):
     """The dot runner: a refused delivery fails with the room's wording and posts nothing itself; the hosted
-    run posts it as is for a message and nothing for a reaction (tests/unit/test_hosted_runs.py)."""
+    run posts it as is for a message and nothing for a reaction (tests/unit/test_run_hosted.py)."""
     _add_dot(client, workspace)
     _subscribe(client, _key(_setup(client, workspace)))
     chatgpt.status = 403
@@ -406,6 +410,77 @@ def test_dot_delivery_refusal_fails_with_the_rooms_wording(client, workspace, ch
 
     assert len(chatgpt.events) == 1
     assert _posts(db) == []
+
+
+def _failing_callback(monkeypatch, problem):
+    """ChatGPT's callback answering with ``problem`` (a status or an httpx error); returns the event ids it was sent."""
+    sent = []
+
+    async def post(url, _secret, _sub_id, event_id, _body):
+        sent.append(event_id)
+        if isinstance(problem, Exception):
+            raise problem
+        return httpx.Response(problem, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(dots_calls, "post_event", post)
+    monkeypatch.setattr(bot_call, "compute_wait", lambda retry, rule: 0)
+    return sent
+
+
+@pytest.mark.parametrize("problem, tries, error, said", [
+    (429, 4, AgentRunError, "HTTP 429"),
+    (503, 4, AgentRunError, "HTTP 503"),
+    (500, 1, AgentRunError, "HTTP 500"),
+    (502, 1, AgentRunError, "HTTP 502"),
+    (504, 1, AgentRunError, "HTTP 504"),
+    (httpx.ConnectError("refused"), 4, AgentRunError, "no answer from ChatGPT"),
+    (httpx.ReadError("cut"), 1, AgentRunError, "no answer from ChatGPT"),
+    (httpx.ReadTimeout("slow"), 1, AnswerTimedOut, None),
+], ids=["429", "503", "500", "502", "504", "no-connection", "cut-off", "not-confirmed"])
+def test_a_dot_event_is_sent_again_only_when_chatgpt_cannot_have_taken_it(client, workspace, chatgpt, db, monkeypatch,
+                                                                          problem, tries, error, said):
+    _add_dot(client, workspace)
+    _subscribe(client, _key(_setup(client, workspace)))
+    sent = _failing_callback(monkeypatch, problem)
+    with pytest.raises(error, match=said):
+        asyncio.run(dots.invoke_dots_agent(db, workspace["id"], _trigger(db, workspace), _cfg(db), 0))
+    # The same event id each time, so ChatGPT can tell a repeat.
+    assert len(sent) == tries and len(set(sent)) == 1
+
+
+@pytest.mark.parametrize("problem, said", [
+    (503, "HTTP 503"), (httpx.ConnectError("refused"), "no answer from ChatGPT"),
+    (httpx.ReadTimeout("slow"), "no answer from ChatGPT"),
+], ids=["503", "no-connection", "no-answer"])
+def test_the_test_button_tries_once(client, workspace, chatgpt, db, monkeypatch, problem, said):
+    _add_dot(client, workspace)
+    _subscribe(client, _key(_setup(client, workspace)))
+    sent = _failing_callback(monkeypatch, problem)
+    with pytest.raises(AgentRunError, match=said):
+        asyncio.run(dots.send_verify(db, _cfg(db)))
+    assert len(sent) == 1
+
+
+def test_a_message_to_a_gone_subscription_drops_it(client, workspace, chatgpt, db, monkeypatch):
+    _add_dot(client, workspace)
+    _subscribe(client, _key(_setup(client, workspace)))
+    sent = _failing_callback(monkeypatch, 410)
+    with pytest.raises(AgentRunError, match="isn't subscribed"):
+        asyncio.run(dots.invoke_dots_agent(db, workspace["id"], _trigger(db, workspace), _cfg(db), 0))
+    assert len(sent) == 1
+    assert _setup(client, workspace)["subscribed"] is False
+
+
+@pytest.mark.parametrize("code, error", [
+    ("DNS_RESOLUTION_FAILED", httpx.ConnectError), ("BLOCKED_PRIVATE_ADDRESS", AgentRunError),
+])
+def test_a_callback_name_that_does_not_resolve_is_a_failed_connection(monkeypatch, code, error):
+    async def refused(_url):
+        raise UnsafeURLError(code, "no")
+
+    monkeypatch.setattr(dots_calls, "validate_public_url", refused)
+    with pytest.raises(error):
+        asyncio.run(dots_calls.post_event(CALLBACK, SECRET, "sub_1", "evt_1", b"{}"))
 
 
 @pytest.mark.postgres  # the wait's database probe reads the JSONB in_reply_to of the bot's posts
@@ -489,7 +564,7 @@ def test_a_gone_subscription_is_dropped(client, workspace, chatgpt, db):
 
 def test_signature_is_standard_webhooks():
     body = b'{"a":1}'
-    sig = dots._signature(SECRET, "evt_1", 1700000000, body)
+    sig = dots_calls.sign_event(SECRET, "evt_1", 1700000000, body)
     expected = base64.b64encode(
         hmac.new(b"k" * 32, b"evt_1.1700000000." + body, hashlib.sha256).digest()
     ).decode()

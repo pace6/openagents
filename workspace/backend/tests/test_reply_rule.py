@@ -201,9 +201,9 @@ def test_no_reply_inside_a_sentence_is_a_reply(db, workspace, monkeypatch):
 ])
 def test_an_empty_answer_for_any_other_reason_is_a_failed_run(db, workspace, monkeypatch, answers, said):
     """HostedRunners.run: the assistant's empty answer that did not stop is a failure, not shown as is;
-    run_hosted frames and posts it (tests/unit/test_hosted_runs.py)."""
-    from app.business.hosted_runs import Failed, HostedConfig, HostedItem
-    from app.infrastructure.hosted_runners import CloudRunners
+    run_hosted frames and posts it (tests/unit/test_run_hosted.py)."""
+    from app.business.hosted_run import Failed, HostedConfig, HostedItem
+    from app.infrastructure.agent_runtimes.hosted_runners import CloudRunners
     from app.infrastructure.postgres.conversations import open_read_scope
 
     _assistant(monkeypatch, answers, max_iters=2)

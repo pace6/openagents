@@ -13,6 +13,7 @@ import time
 
 import httpx
 
+from app.infrastructure.agent_runtimes.bot_call import ONE_TRY
 from app.services.cloud_providers import chat_completion, list_models_live, providers_catalog
 
 
@@ -37,6 +38,7 @@ async def probe(provider: str, api_key: str, base_url: str | None, model: str | 
                     model=model,
                     messages=[{"role": "user", "content": "Reply with exactly: ok"}],
                     base_url=base_url,
+                    rule=ONE_TRY,
                 ),
                 timeout=45,
             )

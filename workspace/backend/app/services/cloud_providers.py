@@ -1,17 +1,19 @@
 # -*- coding: utf-8 -*-
 """
-Cloud agent provider registry and API client.
-
-All supported providers expose OpenAI-compatible APIs, so the implementation
-uses the openai library with a per-provider base_url.
+Cloud agent provider registry, and the calls to a provider's models: where the
+provider is reached and with which key. The calls themselves are in
+app/infrastructure/agent_runtimes/ai_models.py.
 """
 
-import base64
 import logging
 from dataclasses import dataclass, field
 from typing import Optional
 
-from openai import AsyncOpenAI
+from app.infrastructure.agent_runtimes import ai_models
+from app.infrastructure.agent_runtimes.ai_models import (
+    ANTHROPIC_COMPAT, ModelEndpoint, anthropic_endpoint, anthropic_headers,
+)
+from app.infrastructure.agent_runtimes.bot_call import RATE_LIMITED_RULE, RetryRule
 
 logger = logging.getLogger(__name__)
 
@@ -339,13 +341,6 @@ def get_provider(name: str) -> Optional[ProviderInfo]:
     return PROVIDERS.get(name)
 
 
-# "custom-anthropic" = Anthropic wire format at a user-supplied base URL
-# (relays, proxies, Anthropic-compatible gateways). Not in the PROVIDERS
-# catalog on purpose: it's a Model-access credential kind, not a cloud-agent
-# provider card. Dispatch treats it exactly like "anthropic".
-ANTHROPIC_COMPAT = "custom-anthropic"
-
-
 def validate_provider_model(provider: str, model: str) -> Optional[ModelInfo]:
     if provider in ("custom", ANTHROPIC_COMPAT):
         return ModelInfo(model, "chat", model)
@@ -394,9 +389,9 @@ async def list_models_live(provider: str, api_key: str, base_url: Optional[str] 
         return await list_models(api_key)
 
     if provider in ("anthropic", ANTHROPIC_COMPAT):
-        models_url = _anthropic_endpoint(base_url).replace("/messages", "/models?limit=100")
+        models_url = anthropic_endpoint(base_url).replace("/messages", "/models?limit=100")
         async with httpx.AsyncClient(timeout=20) as http:
-            r = await http.get(models_url, headers=_anthropic_headers(api_key, base_url))
+            r = await http.get(models_url, headers=anthropic_headers(api_key, base_url))
             r.raise_for_status()
             data = r.json().get("data", [])
             return [
@@ -438,18 +433,13 @@ async def _refresh_google_token(refresh_token: str) -> str:
         return r.json()["access_token"]
 
 
-def _make_client(api_key: str, provider: str, base_url_override: Optional[str] = None, timeout: float = 120) -> AsyncOpenAI:
-    kwargs: dict = {"api_key": api_key, "timeout": timeout}
-    if base_url_override:
-        base_url = base_url_override.rstrip("/")
-        if not base_url.endswith("/v1"):
-            base_url = base_url + "/v1"
-        kwargs["base_url"] = base_url
-    else:
-        prov = PROVIDERS.get(provider)
-        if prov and prov.base_url:
-            kwargs["base_url"] = prov.base_url
-    return AsyncOpenAI(**kwargs)
+def _openai_address(provider: str, base_url: Optional[str]) -> Optional[str]:
+    """Where a provider with an API like OpenAI's is reached; None for OpenAI itself."""
+    if base_url:
+        address = base_url.rstrip("/")
+        return address if address.endswith("/v1") else address + "/v1"
+    prov = PROVIDERS.get(provider)
+    return prov.base_url if prov else None
 
 
 async def chat_completion(
@@ -460,41 +450,20 @@ async def chat_completion(
     system_prompt: Optional[str] = None,
     max_tokens: Optional[int] = None,
     base_url: Optional[str] = None,
+    bot: Optional[str] = None,
+    rule: RetryRule = RATE_LIMITED_RULE,
 ) -> str:
-    """Call a chat completion API and return the text response."""
+    """Call a chat completion API and return the text response. ``bot`` is the
+    agent the call is for, named in the log."""
     if provider in ("anthropic", ANTHROPIC_COMPAT):
-        return await _anthropic_chat(api_key, model, messages, system_prompt, max_tokens, base_url=base_url)
-    if provider == "perplexity":
-        return await _perplexity_chat(api_key, model, messages, system_prompt, max_tokens)
-    if provider == "manus":
-        return await _manus_chat(api_key, messages, system_prompt)
-
-    effective_key = api_key
-    if base_url and base_url.startswith("oauth_refresh:"):
-        refresh_token = base_url[len("oauth_refresh:"):]
-        effective_key = await _refresh_google_token(refresh_token)
-        base_url = None
-
-    client = _make_client(effective_key, provider, base_url_override=base_url)
-
-    api_messages = []
-    if system_prompt:
-        api_messages.append({"role": "system", "content": system_prompt})
-    api_messages.extend(messages)
-
-    kwargs: dict = {"model": model, "messages": api_messages}
-    if max_tokens:
-        kwargs["max_tokens"] = max_tokens
-
-    try:
-        response = await client.chat.completions.create(**kwargs)
-        msg = response.choices[0].message
-        text = msg.content or ""
-        if not text and hasattr(msg, "reasoning") and msg.reasoning:
-            text = msg.reasoning
-        return text
-    finally:
-        await client.close()
+        address = base_url
+    else:
+        if base_url and base_url.startswith("oauth_refresh:"):
+            api_key = await _refresh_google_token(base_url[len("oauth_refresh:"):])
+            base_url = None
+        address = _openai_address(provider, base_url)
+    endpoint = ModelEndpoint(provider, model, api_key, address)
+    return await ai_models.complete_chat(endpoint, messages, system_prompt, max_tokens, bot, rule)
 
 
 async def chat_completion_tools(
@@ -506,6 +475,8 @@ async def chat_completion_tools(
     system_prompt: Optional[str] = None,
     max_tokens: Optional[int] = None,
     base_url: Optional[str] = None,
+    bot: Optional[str] = None,
+    rule: RetryRule = RATE_LIMITED_RULE,
 ) -> dict:
     """OpenAI-compatible chat completion WITH function/tool calling.
 
@@ -519,168 +490,8 @@ async def chat_completion_tools(
     "tool_calls", "content_filter", ...): an empty answer is no reply only
     after "stop". The caller drops the key before re-appending the turn.
     """
-    client = _make_client(api_key, provider, base_url_override=base_url)
-
-    api_messages: list[dict] = []
-    if system_prompt:
-        api_messages.append({"role": "system", "content": system_prompt})
-    api_messages.extend(messages)
-
-    kwargs: dict = {"model": model, "messages": api_messages}
-    if tools:
-        kwargs["tools"] = tools
-        kwargs["tool_choice"] = "auto"
-    if max_tokens:
-        kwargs["max_tokens"] = max_tokens
-
-    try:
-        response = await client.chat.completions.create(**kwargs)
-        choice = response.choices[0]
-        msg = choice.message
-        result: dict = {"role": "assistant", "content": msg.content or "", "finish_reason": choice.finish_reason}
-        tool_calls = getattr(msg, "tool_calls", None)
-        if tool_calls:
-            result["tool_calls"] = [
-                {
-                    "id": tc.id,
-                    "type": "function",
-                    "function": {
-                        "name": tc.function.name,
-                        "arguments": tc.function.arguments or "{}",
-                    },
-                }
-                for tc in tool_calls
-            ]
-        return result
-    finally:
-        await client.close()
-
-
-def _anthropic_endpoint(base_url: Optional[str]) -> str:
-    """Messages endpoint for the native API or an Anthropic-compatible relay.
-
-    Relays are configured with their base (e.g. https://relay.example/v1);
-    tolerate a base given with or without the trailing /v1.
-    """
-    base = (base_url or "https://api.anthropic.com/v1").rstrip("/")
-    if not base.endswith("/v1"):
-        base += "/v1"
-    return f"{base}/messages"
-
-
-def _anthropic_headers(api_key: str, base_url: Optional[str]) -> dict:
-    headers = {
-        "x-api-key": api_key,
-        "anthropic-version": "2023-06-01",
-        "content-type": "application/json",
-    }
-    if base_url:
-        # Anthropic-compatible relays commonly authenticate with a Bearer
-        # token instead of x-api-key — send both so either style works.
-        headers["Authorization"] = f"Bearer {api_key}"
-    return headers
-
-
-async def _anthropic_chat(
-    api_key: str, model: str, messages: list[dict],
-    system_prompt: Optional[str] = None, max_tokens: Optional[int] = None,
-    base_url: Optional[str] = None,
-) -> str:
-    """Call the Anthropic /v1/messages API (native, or a compatible relay)."""
-    import httpx
-
-    # A rolling history window can start with an assistant message, which
-    # the Anthropic API rejects (the first message must have role "user").
-    api_messages = list(messages)
-    while api_messages and api_messages[0].get("role") != "user":
-        api_messages.pop(0)
-
-    body: dict = {
-        "model": model,
-        "messages": api_messages,
-        "max_tokens": max_tokens or 4096,
-    }
-    if system_prompt:
-        body["system"] = system_prompt
-
-    async with httpx.AsyncClient(timeout=120) as http:
-        r = await http.post(_anthropic_endpoint(base_url), headers=_anthropic_headers(api_key, base_url), json=body)
-        r.raise_for_status()
-        data = r.json()
-        content_blocks = data.get("content", [])
-        return "".join(b.get("text", "") for b in content_blocks if b.get("type") == "text")
-
-
-async def _perplexity_chat(
-    api_key: str, model: str, messages: list[dict],
-    system_prompt: Optional[str] = None, max_tokens: Optional[int] = None,
-) -> str:
-    """Call Perplexity's chat completions API (OpenAI-like but at their own URL)."""
-    import httpx
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
-    api_messages = []
-    if system_prompt:
-        api_messages.append({"role": "system", "content": system_prompt})
-    api_messages.extend(messages)
-
-    body: dict = {"model": model, "messages": api_messages}
-    if max_tokens:
-        body["max_tokens"] = max_tokens
-
-    async with httpx.AsyncClient(timeout=120) as http:
-        r = await http.post("https://api.perplexity.ai/chat/completions", headers=headers, json=body)
-        r.raise_for_status()
-        data = r.json()
-        content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
-        citations = data.get("citations", [])
-        if citations:
-            content += "\n\n**Sources:**\n" + "\n".join(f"- {c}" for c in citations[:5])
-        return content
-
-
-async def _manus_chat(
-    api_key: str, messages: list[dict],
-    system_prompt: Optional[str] = None,
-) -> str:
-    """Call Manus API — create a task, poll for completion, return result."""
-    import httpx
-    import asyncio
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
-    prompt = messages[-1].get("content", "") if messages else ""
-    if system_prompt:
-        prompt = f"{system_prompt}\n\n{prompt}"
-
-    async with httpx.AsyncClient(timeout=300) as http:
-        r = await http.post(
-            "https://api.manus.im/v2/tasks",
-            headers=headers,
-            json={"prompt": prompt},
-        )
-        r.raise_for_status()
-        task = r.json()
-        task_id = task.get("task_id") or task.get("id")
-        if not task_id:
-            return task.get("result", {}).get("text", str(task))
-
-        for _ in range(90):
-            await asyncio.sleep(5)
-            r = await http.get(f"https://api.manus.im/v2/tasks/{task_id}", headers=headers)
-            r.raise_for_status()
-            data = r.json()
-            status = data.get("status", "")
-            if status in ("completed", "done", "finished"):
-                result = data.get("result", {})
-                return result.get("text", "") or result.get("content", "") or str(result)
-            if status in ("failed", "error", "cancelled"):
-                return f"[Manus task {status}]: {data.get('error', 'Unknown error')}"
-
-        return "[Manus task timed out after 7.5 minutes]"
+    endpoint = ModelEndpoint(provider, model, api_key, _openai_address(provider, base_url))
+    return await ai_models.complete_chat_with_tools(endpoint, messages, tools, system_prompt, max_tokens, bot, rule)
 
 
 async def image_generation(
@@ -689,48 +500,12 @@ async def image_generation(
     model: str,
     prompt: str,
     base_url: Optional[str] = None,
+    bot: Optional[str] = None,
+    rule: RetryRule = RATE_LIMITED_RULE,
 ) -> tuple[bytes, str]:
     """Call an image generation API. Returns (image_bytes, format)."""
-    if provider == "stability":
-        return await _stability_image(api_key, model, prompt)
-    if provider == "replicate":
-        return await _replicate_image(api_key, model, prompt)
-    if provider == "fal":
-        return await _fal_image(api_key, model, prompt)
-
-    client = _make_client(api_key, provider, base_url_override=base_url)
-
-    try:
-        kwargs: dict = {"model": model, "prompt": prompt, "n": 1}
-        if provider == "sensenova":
-            kwargs["size"] = "2048x2048"
-        elif model == "dall-e-3":
-            kwargs["size"] = "1024x1024"
-            kwargs["response_format"] = "b64_json"
-        elif model == "gpt-image-1":
-            kwargs["size"] = "1024x1024"
-
-        response = await client.images.generate(**kwargs)
-
-        if not response.data:
-            raise ValueError(f"Image API returned empty result for prompt: {prompt[:60]}")
-
-        item = response.data[0]
-
-        if hasattr(item, "b64_json") and item.b64_json:
-            image_bytes = base64.b64decode(item.b64_json)
-            return image_bytes, "png"
-
-        if hasattr(item, "url") and item.url:
-            import httpx
-            async with httpx.AsyncClient(timeout=60) as http:
-                r = await http.get(item.url)
-                r.raise_for_status()
-                return r.content, "png"
-
-        raise ValueError("No image data in response")
-    finally:
-        await client.close()
+    endpoint = ModelEndpoint(provider, model, api_key, _openai_address(provider, base_url))
+    return await ai_models.generate_image(endpoint, prompt, bot, rule)
 
 
 async def audio_generation(
@@ -738,106 +513,9 @@ async def audio_generation(
     provider: str,
     model: str,
     text: str,
+    bot: Optional[str] = None,
+    rule: RetryRule = RATE_LIMITED_RULE,
 ) -> tuple[bytes, str]:
     """Call a text-to-speech API. Returns (audio_bytes, format)."""
-    if provider == "elevenlabs":
-        return await _elevenlabs_tts(api_key, model, text)
-    raise ValueError(f"Audio generation not supported for provider: {provider}")
-
-
-# ---------------------------------------------------------------------------
-# Media platform adapters
-# ---------------------------------------------------------------------------
-
-async def _stability_image(api_key: str, model: str, prompt: str) -> tuple[bytes, str]:
-    """Call Stability AI's image generation API."""
-    import httpx
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Accept": "image/*",
-    }
-    if model.startswith("stable-image"):
-        url = f"https://api.stability.ai/v2beta/stable-image/generate/{model.replace('stable-image-', '')}"
-    else:
-        url = f"https://api.stability.ai/v2beta/stable-image/generate/sd3"
-
-    async with httpx.AsyncClient(timeout=120) as http:
-        r = await http.post(url, headers=headers, data={"prompt": prompt, "model": model, "output_format": "png"})
-        r.raise_for_status()
-        return r.content, "png"
-
-
-async def _replicate_image(api_key: str, model: str, prompt: str) -> tuple[bytes, str]:
-    """Call Replicate's prediction API and poll for result."""
-    import httpx
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
-    async with httpx.AsyncClient(timeout=300) as http:
-        r = await http.post(
-            "https://api.replicate.com/v1/predictions",
-            headers=headers,
-            json={"model": model, "input": {"prompt": prompt}},
-        )
-        r.raise_for_status()
-        prediction = r.json()
-
-        poll_url = prediction.get("urls", {}).get("get", f"https://api.replicate.com/v1/predictions/{prediction['id']}")
-        import asyncio
-        for _ in range(60):
-            await asyncio.sleep(2)
-            r = await http.get(poll_url, headers=headers)
-            r.raise_for_status()
-            data = r.json()
-            if data["status"] == "succeeded":
-                output = data.get("output")
-                image_url = output[0] if isinstance(output, list) else output
-                img_r = await http.get(image_url)
-                img_r.raise_for_status()
-                return img_r.content, "png"
-            if data["status"] == "failed":
-                raise ValueError(f"Replicate prediction failed: {data.get('error')}")
-
-        raise ValueError("Replicate prediction timed out")
-
-
-async def _fal_image(api_key: str, model: str, prompt: str) -> tuple[bytes, str]:
-    """Call fal.ai's image generation API."""
-    import httpx
-    headers = {
-        "Authorization": f"Key {api_key}",
-        "Content-Type": "application/json",
-    }
-    async with httpx.AsyncClient(timeout=120) as http:
-        r = await http.post(
-            f"https://fal.run/{model}",
-            headers=headers,
-            json={"prompt": prompt},
-        )
-        r.raise_for_status()
-        data = r.json()
-        images = data.get("images", [])
-        if not images:
-            raise ValueError("No images in fal.ai response")
-        image_url = images[0].get("url", "")
-        img_r = await http.get(image_url)
-        img_r.raise_for_status()
-        return img_r.content, "png"
-
-
-async def _elevenlabs_tts(api_key: str, model: str, text: str) -> tuple[bytes, str]:
-    """Call ElevenLabs text-to-speech API."""
-    import httpx
-    headers = {
-        "xi-api-key": api_key,
-        "Content-Type": "application/json",
-    }
-    async with httpx.AsyncClient(timeout=60) as http:
-        r = await http.post(
-            "https://api.elevenlabs.io/v1/text-to-speech/21m00Tcm4TlvDq8ikWAM",
-            headers=headers,
-            json={"text": text, "model_id": model},
-        )
-        r.raise_for_status()
-        return r.content, "mp3"
+    endpoint = ModelEndpoint(provider, model, api_key, _openai_address(provider, None))
+    return await ai_models.generate_audio(endpoint, text, bot, rule)

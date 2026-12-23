@@ -84,31 +84,31 @@ BOT_TOOL_ADAPTER_EDGE_EXCEPTIONS = {
         "Workflow, or Agent runtimes (P23–P25) when bot_post_runtime stops importing cloud_agent, whichever comes first",
 }
 ADAPTER_EDGE_EXCEPTIONS.update(BOT_TOOL_ADAPTER_EDGE_EXCEPTIONS)
-# The hosted runner adapter is today's runner code (business/hosted_runs.py); it reaches the same terminal edges.
+# The hosted runner adapter is today's runner code (business/driven_ports.py); it reaches the same terminal edges.
 HOSTED_RUNNER_ADAPTER_EDGE_EXCEPTIONS = {
-    ("app.infrastructure.hosted_runners", "app.services.cloud_agent",
+    ("app.infrastructure.agent_runtimes.hosted_runners", "app.services.cloud_agent",
      ("app.services.grokbot_agent", "app.boundary.conversations")): "Agent runtimes (P23–P25).",
-    ("app.infrastructure.hosted_runners", "app.services.cloud_agent",
+    ("app.infrastructure.agent_runtimes.hosted_runners", "app.services.cloud_agent",
      ("app.services.hermes_agent", "app.boundary.conversations")): "Agent runtimes (P23–P25).",
-    ("app.infrastructure.hosted_runners", "app.services.cloud_agent",
+    ("app.infrastructure.agent_runtimes.hosted_runners", "app.services.cloud_agent",
      ("app.services.hermes_agent", "app.routers.bot_mcp")): "Agent runtimes (P23–P25).",
-    ("app.infrastructure.hosted_runners", "app.services.cloud_agent",
+    ("app.infrastructure.agent_runtimes.hosted_runners", "app.services.cloud_agent",
      ("app.services.message_attachments", "app.boundary.files")): "Agent runtimes (P23–P25).",
-    ("app.infrastructure.hosted_runners", "app.services.cloud_agent",
+    ("app.infrastructure.agent_runtimes.hosted_runners", "app.services.cloud_agent",
      ("app.services.yumi", "app.main")): "Agent runtimes (P23–P25).",
-    ("app.infrastructure.hosted_runners", "app.services.cloud_agent",
+    ("app.infrastructure.agent_runtimes.hosted_runners", "app.services.cloud_agent",
      ("app.services.workflow", "app.boundary.knowledge")): "Agent runtimes (P23–P25).",
-    ("app.infrastructure.hosted_runners", "app.services.hermes_agent",
+    ("app.infrastructure.agent_runtimes.hosted_runners", "app.services.hermes_agent",
      ("app.services.grokbot_agent", "app.boundary.conversations")): "Agent runtimes (P23–P25).",
-    ("app.infrastructure.hosted_runners", "app.services.hermes_agent",
+    ("app.infrastructure.agent_runtimes.hosted_runners", "app.services.hermes_agent",
      ("app.services.hermes_agent", "app.boundary.conversations")): "Agent runtimes (P23–P25).",
-    ("app.infrastructure.hosted_runners", "app.services.hermes_agent",
+    ("app.infrastructure.agent_runtimes.hosted_runners", "app.services.hermes_agent",
      ("app.services.hermes_agent", "app.routers.bot_mcp")): "Agent runtimes (P23–P25).",
-    ("app.infrastructure.hosted_runners", "app.services.hermes_agent",
+    ("app.infrastructure.agent_runtimes.hosted_runners", "app.services.hermes_agent",
      ("app.services.message_attachments", "app.boundary.files")): "Agent runtimes (P23–P25).",
-    ("app.infrastructure.hosted_runners", "app.services.hermes_agent",
+    ("app.infrastructure.agent_runtimes.hosted_runners", "app.services.hermes_agent",
      ("app.services.yumi", "app.main")): "Agent runtimes (P23–P25).",
-    ("app.infrastructure.hosted_runners", "app.services.hermes_agent",
+    ("app.infrastructure.agent_runtimes.hosted_runners", "app.services.hermes_agent",
      ("app.services.workflow", "app.boundary.knowledge")): "Agent runtimes (P23–P25).",
 }
 ADAPTER_EDGE_EXCEPTIONS.update(HOSTED_RUNNER_ADAPTER_EDGE_EXCEPTIONS)
@@ -118,6 +118,18 @@ LEGACY_ADAPTER_IMPORTS = {
         "Stage notification rows in legacy producers' sessions. Removal owner: Workflow.",
     ("app.services.badge", "app.infrastructure.postgres.notifications"):
         "Read the Notifications badge in the APNs fanout session. Removal owner: push delivery, not yet in a slice.",
+    # The runners not yet split into tiers make their outside calls here (#191).
+    ("app.services.cloud_providers", "app.infrastructure.agent_runtimes"): "Agent runtimes (P23–P25).",
+    ("app.services.cloud_providers", "app.infrastructure.agent_runtimes.ai_models"): "Agent runtimes (P23–P25).",
+    ("app.services.cloud_providers", "app.infrastructure.agent_runtimes.bot_call"): "Agent runtimes (P23–P25).",
+    ("app.services.dots_agent", "app.infrastructure.agent_runtimes"): "Agent runtimes (P23–P25).",
+    ("app.services.dots_agent", "app.infrastructure.agent_runtimes.bot_call"): "Agent runtimes (P23–P25).",
+    ("app.services.dots_agent", "app.infrastructure.agent_runtimes.dots"): "Agent runtimes (P23–P25).",
+    ("app.services.grokbot_agent", "app.infrastructure.agent_runtimes.bot_call"): "Agent runtimes (P23–P25).",
+    ("app.services.grokbot_agent", "app.infrastructure.agent_runtimes.grokbot"): "Agent runtimes (P23–P25).",
+    ("app.services.hermes_agent", "app.infrastructure.agent_runtimes.bot_call"): "Agent runtimes (P23–P25).",
+    ("app.services.hermes_agent", "app.infrastructure.agent_runtimes.hermes"): "Agent runtimes (P23–P25).",
+    ("app.services.model_probe", "app.infrastructure.agent_runtimes.bot_call"): "Agent runtimes (P23–P25).",
 }
 # These imports are permitted by the tier rules and tracked until their owners move them.
 TEMPORARY_IMPORTS = {

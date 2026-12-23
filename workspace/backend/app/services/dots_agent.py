@@ -40,15 +40,17 @@ import time
 import uuid
 from datetime import datetime, timezone
 from typing import Optional
-from urllib.parse import urlsplit
 
 import httpx
 
 from app.config import config
+from app.infrastructure.agent_runtimes import dots as dots_calls
+from app.infrastructure.agent_runtimes.bot_call import (
+    ONE_TRY, RATE_LIMITED_RULE, AgentRunError, AnswerTimedOut, Callee, RetryRule,
+)
 from app.services import bot_files
 from app.services import grokbot_agent as grok
 from app.services.grokbot_agent import Link, _rpc_error, _rpc_result, _sign, _tool_text, _unsign
-from app.services.hermes_agent import AgentRunError
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +69,7 @@ NOT_SET_UP = (
     "The dot isn't subscribed yet. In the dot's chat, paste the subscribe message from "
     "its setup, then ask again."
 )
+NO_ANSWER = "ChatGPT did not take the message for the dot (no answer from ChatGPT)."
 
 
 # ---------------------------------------------------------------------------
@@ -128,30 +131,6 @@ def _clear(db, cfg) -> None:
     db.commit()
 
 
-def _secret_key(secret) -> Optional[bytes]:
-    """The signing key a whsec_ secret carries, if it is 24-64 random bytes."""
-    import base64
-
-    if not isinstance(secret, str) or not secret.startswith("whsec_"):
-        return None
-    try:
-        raw = base64.b64decode(secret[6:], validate=True)
-    except ValueError:
-        return None
-    return raw if 24 <= len(raw) <= 64 else None
-
-
-def _check_callback(url) -> Optional[str]:
-    if not isinstance(url, str) or not url or len(url) > 2048:
-        return "delivery.url is required"
-    parts = urlsplit(url)
-    if parts.scheme != "https" or parts.username or parts.password or parts.fragment or not parts.hostname:
-        return "delivery.url must be a plain https:// URL"
-    if parts.port not in (None, 443):
-        return "delivery.url must use port 443"
-    return None
-
-
 def _subscription_id(link: Link, url: str, bot: str) -> str:
     identity = json.dumps([link.workspace_id, link.owner, url, EVENT_NAME, {"bot": bot}],
                           separators=(",", ":"), sort_keys=True)
@@ -162,40 +141,6 @@ def _subscription_id(link: Link, url: str, bot: str) -> str:
 # Sending to the callback
 # ---------------------------------------------------------------------------
 
-def _signature(secret: str, msg_id: str, ts: int, body: bytes) -> str:
-    import base64
-    import hmac
-
-    key = _secret_key(secret) or b""
-    mac = hmac.new(key, f"{msg_id}.{ts}.".encode() + body, hashlib.sha256).digest()
-    return "v1," + base64.b64encode(mac).decode()
-
-
-async def _post(url: str, secret: str, sub_id: str, msg_id: str, body: bytes) -> httpx.Response:
-    """One signed POST to a callback, connected to the address it was checked at."""
-    from app.net_security import UnsafeURLError, _PinnedTransport, validate_public_url
-
-    problem = _check_callback(url)
-    if problem:
-        raise AgentRunError(problem)
-    try:
-        pinned = await validate_public_url(url)
-    except UnsafeURLError as exc:
-        raise AgentRunError(f"The dot's callback address is not allowed ({exc}).")
-    ts = int(time.time())
-    async with httpx.AsyncClient(
-        transport=_PinnedTransport(pinned, trust_env=False),
-        follow_redirects=False, trust_env=False, timeout=httpx.Timeout(10.0),
-    ) as http:
-        return await http.post(url, content=body, headers={
-            "Content-Type": "application/json",
-            "webhook-id": msg_id,
-            "webhook-timestamp": str(ts),
-            "webhook-signature": _signature(secret, msg_id, ts, body),
-            "X-MCP-Subscription-Id": sub_id,
-        })
-
-
 async def _verify_callback(url: str, secret: str, sub_id: str) -> Optional[str]:
     """None once the callback echoed a fresh challenge, else why not."""
     import hmac
@@ -203,7 +148,7 @@ async def _verify_callback(url: str, secret: str, sub_id: str) -> Optional[str]:
     challenge = uuid.uuid4().hex + uuid.uuid4().hex
     body = json.dumps({"type": "verification", "challenge": challenge}, separators=(",", ":")).encode()
     try:
-        r = await _post(url, secret, sub_id, f"msg_verification_{uuid.uuid4().hex}", body)
+        r = await dots_calls.post_event(url, secret, sub_id, f"msg_verification_{uuid.uuid4().hex}", body)
     except (AgentRunError, httpx.HTTPError) as exc:
         logger.info("dots: callback verification failed: %s", exc.__class__.__name__)
         return "timeout" if isinstance(exc, httpx.TimeoutException) else "unreachable"
@@ -218,8 +163,9 @@ async def _verify_callback(url: str, secret: str, sub_id: str) -> Optional[str]:
     return None
 
 
-async def _deliver(db, cfg, data: dict) -> None:
-    """POST one message.created event to the dot; raise AgentRunError if not taken."""
+async def _deliver(db, cfg, data: dict, rule: RetryRule = RATE_LIMITED_RULE) -> None:
+    """Hand one message.created event to the dot. Raises AgentRunError if it is not
+    taken, and AnswerTimedOut if ChatGPT did not say in time."""
     sub = subscription(cfg)
     if sub is None:
         raise AgentRunError(NOT_SET_UP)
@@ -233,34 +179,29 @@ async def _deliver(db, cfg, data: dict) -> None:
     }, separators=(",", ":"), ensure_ascii=False).encode()
     if len(body) > _EVENT_BYTES:
         raise AgentRunError("The message is too long to hand to the dot.")
-    status = None
-    for attempt in range(3):
-        try:
-            r = await _post(sub["url"], sub["secret"], sub["id"] or "", event_id, body)
-            status = r.status_code
-        except httpx.HTTPError:
-            status = None
-        if status is not None and 200 <= status < 300:
-            return
+    callee = Callee(cfg.agent_name, DOTS_PROVIDER, None)
+    # Release the DB connection for the length of the tries and of the caller's wait.
+    db.rollback()
+    try:
+        await dots_calls.send_event(sub["url"], sub["secret"], sub["id"] or "", event_id, body, callee, rule)
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code
         if status == 410:
             # ChatGPT no longer has this subscription.
             _clear(db, cfg)
-            raise AgentRunError(NOT_SET_UP)
-        if status is not None and status != 429 and status < 500:
-            break
-        if attempt < 2:
-            import asyncio
-            await asyncio.sleep(0.5 * (2 ** attempt))
-    raise AgentRunError(
-        "ChatGPT did not take the message for the dot"
-        + (f" (HTTP {status})." if status else " (no answer from ChatGPT).")
-    )
+            raise AgentRunError(NOT_SET_UP) from exc
+        raise AgentRunError(f"ChatGPT did not take the message for the dot (HTTP {status}).") from exc
+    except httpx.HTTPError as exc:
+        raise AgentRunError(NO_ANSWER) from exc
 
 
 async def send_verify(db, cfg) -> None:
     """Hand the dot a challenge it must give back with workspace_ack."""
     challenge = _sign("dots-verify", {"a": cfg.id, "t": int(time.time())})
-    await _deliver(db, cfg, {"kind": "verify", "bot": cfg.agent_name, "challenge": challenge})
+    try:
+        await _deliver(db, cfg, {"kind": "verify", "bot": cfg.agent_name, "challenge": challenge}, ONE_TRY)
+    except AnswerTimedOut as exc:
+        raise AgentRunError(NO_ANSWER) from exc
 
 
 async def invoke_dots_agent(db, workspace_id: str, event_data: dict, cloud_config, depth: int) -> None:
@@ -295,8 +236,6 @@ async def invoke_dots_agent(db, workspace_id: str, event_data: dict, cloud_confi
     }
     logger.info("dots_agent: waking %s on %s in %s", agent_name, event_data.get("id"), target)
     await _deliver(db, cloud_config, data)
-    # Release the DB connection for the length of the wait.
-    db.rollback()
     if reaction:
         return  # it may rightly leave a reaction unanswered: nothing to wait for
     if not await grok._wait_for_wake(workspace_id, agent_name, fields):
@@ -433,7 +372,8 @@ async def _subscribe(db, link: Link, msg_id, params: dict) -> dict:
     if delivery.get("mode") != "webhook":
         return _rpc_error(msg_id, -32602, "Only webhook delivery is supported")
     url, secret = delivery.get("url"), delivery.get("secret")
-    problem = _check_callback(url) or (None if _secret_key(secret) else "delivery.secret must be whsec_ and 24-64 base64 bytes")
+    problem = dots_calls.check_callback(url) or (
+        None if dots_calls.decode_secret(secret) else "delivery.secret must be whsec_ and 24-64 base64 bytes")
     if problem:
         return _rpc_error(msg_id, -32602, problem)
     ttl = params.get("ttlMs")

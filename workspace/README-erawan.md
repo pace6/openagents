@@ -313,6 +313,34 @@ close its run with one short line and repeat none of it: a Grok routine's last
 message is the notification its owner gets. The routine and subscribe prompts
 say the same, for owners who paste them again.
 
+## When a call to a bot fails
+
+Pixel Team #191. This covers the calls that hand a message to a Grok Bot, a
+ChatGPT dot, a Hermes, a Pixel Bot or Erawan OPS, and those that hand a prompt
+to an AI model: chat, images, audio and Yumi
+(`infrastructure/agent_runtimes/bot_call.py`).
+
+- No connection could be made within 10 seconds (a name that does not resolve
+  included), or the other side answered 503: the call is made again up to three
+  times, after 1, 2 and 4 seconds, each plus up to a quarter at random. A dot's
+  and an AI model's is also made again on 429. The room is told only when the
+  last try fails.
+- The message was sent and no answer came in time (15 s for a Grok Bot, 10 s
+  for a dot, 30 s for a Hermes, a Pixel Bot or Erawan OPS): it is not sent
+  again, since the bot may be working on it. The room reads "The bot received
+  the message but hasn't confirmed it yet." A Grok Bot's or a dot's later reply
+  is posted as usual. The run id of a Hermes, a Pixel Bot or Erawan OPS never
+  arrived, so the Workspace cannot fetch that run's answer.
+- An AI model was sent the prompt and did not answer in time: it is not asked
+  again, and the room reads "The AI model didn't answer in time."
+- Anything else (any other status, a connection cut part-way) is an error in
+  the room at once.
+
+A reaction posts none of these lines. Every 429 is logged as a warning that
+starts "bot_call: HTTP 429", with the bot, the provider, the model and the try.
+A setup test (Grok Bot, a dot, a model key) tries once. Agents that connect to
+the Workspace themselves are not covered.
+
 ## Bots start actions themselves
 
 Pixel Team #190 (Ruxo, 2026-12-22): "Bots can talk to anyone in the workspace.

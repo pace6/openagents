@@ -6,8 +6,12 @@ import uuid
 import httpx
 import pytest
 from sqlalchemy import select
+from sqlalchemy.orm import sessionmaker
 
 from app.config import config
+from app.infrastructure.agent_runtimes import bot_call
+from app.infrastructure.agent_runtimes import grokbot as grok_calls
+from app.infrastructure.agent_runtimes.bot_call import AnswerTimedOut
 from app.models import CloudAgentConfig, EventRecord, WorkspaceMember
 from app.services import grokbot_agent as grok
 from app.services.hermes_agent import AgentRunError
@@ -219,7 +223,7 @@ def test_a_routine_webhook_on_any_public_host_is_taken(client, workspace, monkey
     # xAI's docs never name the "POST to" host, so none is assumed.
     _add_grok(client, workspace)
 
-    async def fake_wake(url, key, body):
+    async def fake_wake(url, key, body, rule):
         return None
 
     monkeypatch.setattr(grok, "_wake", fake_wake)
@@ -234,7 +238,7 @@ def test_a_wake_never_goes_to_a_name_that_resolves_inside(monkeypatch, addrs):
     async def fake_resolve(host):
         return set(addrs)
 
-    monkeypatch.setattr(grok, "_resolve", fake_resolve)
+    monkeypatch.setattr(grok_calls, "_resolve", fake_resolve)
     with pytest.raises(AgentRunError, match="isn't a public one"):
         asyncio.run(grok._wake("https://sneaky.example/hook", "crsr_abc", {}))
 
@@ -243,7 +247,7 @@ def test_saving_the_routine_wakes_it_with_a_challenge_it_can_hand_back(client, w
     _add_grok(client, workspace)
     sent = []
 
-    async def fake_wake(url, key, body):
+    async def fake_wake(url, key, body, rule):
         sent.append((url, key, body))
 
     monkeypatch.setattr(grok, "_wake", fake_wake)
@@ -266,7 +270,7 @@ def test_saving_the_routine_wakes_it_with_a_challenge_it_can_hand_back(client, w
 def test_a_refused_test_says_why(client, workspace, monkeypatch):
     _add_grok(client, workspace)
 
-    async def refused(url, key, body):
+    async def refused(url, key, body, rule):
         raise AgentRunError("Grok Bot refused the routine key.")
 
     monkeypatch.setattr(grok, "_wake", refused)
@@ -350,7 +354,7 @@ def test_somebody_elses_key_cannot_use_a_reference(client, workspace, db, monkey
 @pytest.mark.parametrize("status", [200, 403], ids=["delivered-without-read-or-reply", "refused"])
 def test_grok_fails_only_when_delivery_is_refused(client, workspace, db, monkeypatch, caplog, status):
     """The Grok runner: a taken wake with no read or reply by the deadline posts nothing; a refused one
-    fails with the room's wording, which the hosted run posts as is (tests/unit/test_hosted_runs.py)."""
+    fails with the room's wording, which the hosted run posts as is (tests/unit/test_run_hosted.py)."""
     _add_grok(client, workspace)
     cfg = _route(db, "grok")
     event = _trigger(db, workspace)
@@ -365,9 +369,13 @@ def test_grok_fails_only_when_delivery_is_refused(client, workspace, db, monkeyp
         sent.append(request.url)
         return httpx.Response(status)
 
+    async def public(_host):
+        return {"93.184.216.34"}
+
     make_client = httpx.AsyncClient
     transport = httpx.MockTransport(receive)
-    monkeypatch.setattr(grok.httpx, "AsyncClient", lambda **kwargs: make_client(transport=transport, **kwargs))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: make_client(transport=transport, **kwargs))
+    monkeypatch.setattr(grok_calls, "_resolve", public)
     monkeypatch.setattr(grok, "_REPLY_TIMEOUT", 0)
 
     run = grok.invoke_grokbot_agent(db, workspace["id"], event, cfg, 0)
@@ -381,6 +389,105 @@ def test_grok_fails_only_when_delivery_is_refused(client, workspace, db, monkeyp
     assert sent == [httpx.URL(WEBHOOK)]
     assert [post for post in db.scalars(room_posts) if post.id not in before] == []
     assert ("no read or reply" in caplog.text) is (status == 200)
+
+
+def _webhook(monkeypatch, answer, resolve=None):
+    """Grok's webhook answering with ``answer`` (a status or an httpx error); returns what it was sent."""
+    sent = []
+
+    def receive(request):
+        sent.append(request.url)
+        if isinstance(answer, Exception):
+            raise answer
+        return httpx.Response(answer)
+
+    async def public(_host):
+        return {"93.184.216.34"}
+
+    make_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient",
+                        lambda **kwargs: make_client(transport=httpx.MockTransport(receive), **kwargs))
+    monkeypatch.setattr(grok_calls, "_resolve", resolve or public)
+    monkeypatch.setattr(bot_call, "compute_wait", lambda retry, rule: 0)
+    return sent
+
+
+@pytest.mark.parametrize("answer, tries, error, said", [
+    (503, 4, AgentRunError, "HTTP 503"),
+    (httpx.ConnectError("refused"), 4, AgentRunError, r"Could not reach Grok Bot's routine webhook \(ConnectError\)"),
+    (429, 1, AgentRunError, "HTTP 429"),
+    (500, 1, AgentRunError, "HTTP 500"),
+    (httpx.ReadError("cut"), 1, AgentRunError, r"Could not reach Grok Bot's routine webhook \(ReadError\)"),
+    (httpx.ReadTimeout("slow"), 1, AnswerTimedOut, None),
+], ids=["503", "no-connection", "429", "500", "cut-off", "not-confirmed"])
+def test_a_wake_is_sent_again_only_when_grok_cannot_have_taken_it(monkeypatch, answer, tries, error, said):
+    sent = _webhook(monkeypatch, answer)
+    with pytest.raises(error, match=said):
+        asyncio.run(grok._wake(WEBHOOK, "crsr_abc", {}))
+    assert len(sent) == tries
+
+
+@pytest.mark.parametrize("answer, said", [
+    (503, "HTTP 503"), (httpx.ConnectError("refused"), "ConnectError"), (httpx.ReadTimeout("slow"), "ReadTimeout"),
+], ids=["503", "no-connection", "no-answer"])
+def test_the_setup_test_tries_once(client, workspace, monkeypatch, answer, said):
+    _add_grok(client, workspace)
+    sent = _webhook(monkeypatch, answer)
+    r = client.put("/v1/grokbot/grok/routine", headers=_headers(workspace), json={
+        "network": workspace["id"], "webhook_url": WEBHOOK, "webhook_key": "crsr_abc",
+    })
+    assert said in r.json()["data"]["testProblem"]
+    assert len(sent) == 1
+
+
+def test_a_webhook_whose_name_does_not_resolve_is_looked_up_again(monkeypatch):
+    lookups = []
+
+    async def resolve(host):
+        lookups.append(host)
+        if len(lookups) < 3:
+            raise OSError("no such host")
+        return {"93.184.216.34"}
+
+    sent = _webhook(monkeypatch, 200, resolve)
+    asyncio.run(grok._wake(WEBHOOK, "crsr_abc", {}))
+    assert len(lookups) == 3 and len(sent) == 1
+
+
+def test_an_unconfirmed_wake_is_said_in_the_room_and_a_later_reply_still_arrives(client, workspace, db, monkeypatch):
+    """The Grok runner's outcome, the line it puts in the room, and the bot's own answer after it."""
+    from app.business.hosted_run import HostedConfig, HostedItem, Unconfirmed
+    from app.infrastructure.agent_runtimes.hosted_runners import CloudErrors, CloudRunners
+    from app.infrastructure.postgres.conversations import open_read_scope
+    from app.services import cloud_agent
+
+    monkeypatch.setattr(cloud_agent, "SessionLocal", sessionmaker(bind=db.get_bind()))
+    _add_grok(client, workspace)
+    cfg = _route(db, "grok")
+    _webhook(monkeypatch, httpx.ReadTimeout("slow"))
+    references = []
+    sign = grok._sign
+    monkeypatch.setattr(grok, "_sign", lambda purpose, fields: references.append(sign(purpose, fields)) or references[-1])
+    item = HostedItem(workspace["id"], _trigger(db, workspace), 0)
+
+    async def started(_run_id):
+        pass
+
+    with open_read_scope(db, workspace["id"]):
+        outcome = asyncio.run(CloudRunners().run(HostedConfig("grok", "grokbot", "grokbot", cfg), item, started,
+                                                 lambda: None))
+    assert outcome == Unconfirmed()
+    asyncio.run(CloudErrors().post_unconfirmed(item, "grok", "Not confirmed yet."))
+
+    reference = references[0]
+    monkeypatch.setattr(grok, "_sign", sign)
+    key = _setup(client, workspace)["connectionKey"]
+    late = _call(client, key, "workspace_post_reply", {"reference": reference, "text": "Here it is."})
+    assert late["isError"] is False
+    db.expire_all()
+    posts = db.scalars(select(EventRecord).where(EventRecord.source == "openagents:grok",
+                                                 EventRecord.target == CHANNEL)).all()
+    assert {p.payload["content"] for p in posts} == {"Not confirmed yet.", "Here it is."}
 
 
 @pytest.mark.postgres  # the wait's database probe reads the JSONB in_reply_to of the bot's posts
@@ -437,9 +544,9 @@ def test_routine_refusals_are_worded_for_the_room():
     def r(code, body):
         return httpx.Response(code, json=body)
 
-    assert "switched off" in grok._refusal(r(400, {"success": False, "error": "Automation abc is disabled"}))
-    assert "too many" in grok._refusal(r(400, {"error": "Automation run rate limit exceeded"}))
-    assert "routine key" in grok._refusal(r(401, {"code": "error", "message": "Invalid API key"}))
+    assert "switched off" in grok_calls._refusal(r(400, {"success": False, "error": "Automation abc is disabled"}))
+    assert "too many" in grok_calls._refusal(r(400, {"error": "Automation run rate limit exceeded"}))
+    assert "routine key" in grok_calls._refusal(r(401, {"code": "error", "message": "Invalid API key"}))
 
 
 # ---------------------------------------------------------------------------
