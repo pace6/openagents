@@ -466,6 +466,21 @@ class IssueApprovalStaging(Protocol):
         """
 
 
+class ApprovalWithdrawalStaging(Protocol):
+    def find_held_cards(self, workspace: str, room: str, message_id: str) -> tuple[tuple[str, str], ...]:
+        """Returns the request id and the card's message id of each waiting request that holds this message's
+        work back from an agent, read in the caller's unit of work. No lock: `end_request` checks again.
+        """
+
+    def end_request(self, workspace: str, approval_id: str, card_id: str) -> None:
+        """Ends the waiting request whose card is the message `card_id`, as expired by the system, and tells
+        its agent in the room without repeating the request. It takes the decision lock, so a decision made at
+        the same moment either counts or is refused. A request already decided, or whose card is another
+        message, is left as it is. The writes join the caller's unit of work; the caller owns commit and
+        rollback. It does not ensure that the room accepts the notice, and wakes no hosted agent.
+        """
+
+
 class ApprovalMessages(Protocol):
     # [DRIVEN-PORT]: ApprovalMessages.prepare(workspace, draft)
     def prepare(self, workspace: ApprovalWorkspace, draft: ApprovalMessage) -> Message:
@@ -632,6 +647,48 @@ class IssueApprovalRecords:
     def expire_room_approvals(self, workspace, rooms, when):
         for approval in self.approvals.in_rooms(workspace, rooms):
             self.staging.update(approval, _expiry(when))
+
+
+class ApprovalWithdrawals:
+    def __init__(self, approvals: Approvals, staging: ApprovalStaging, subjects: ApprovalSubjects,
+                 access: ApprovalAccess, messages: ApprovalMessages):
+        self.approvals = approvals
+        self.staging = staging
+        self.subjects = subjects
+        self.access = access
+        self.messages = messages
+
+    def find_held_cards(self, workspace, room, message_id):
+        return tuple((row.id, row.request_event_id) for row in self.approvals.in_rooms(workspace, (room,))
+                     if row.kind in HELD_WORK and row.request_event_id
+                     and (row.policy_requirements or {}).get("trigger_event_id") == message_id)
+
+    def end_request(self, workspace, approval_id, card_id):
+        row = self.approvals.lock(workspace, approval_id)
+        if row is None or row.request_event_id != card_id or row.status != STATUS_PENDING:
+            return
+        self.staging.update(row, _expiry(_now()))
+        self.staging.flush()
+        home = self.subjects.workspace(workspace)
+        if home is not None:
+            self.tell_room(home, row)
+
+    def tell_room(self, home, row):
+        """Says in the room that the request ended, in none of its words: the card was deleted with them. The
+        bot that asked is woken as for a decision. Held work names the bot it was kept from, which never saw
+        the request, so nobody is woken for it."""
+        asked = None if row.kind in HELD_WORK else row.requested_by
+        content = (f"@{asked} ⌛ Not approved: your owner deleted this request, so do not do it." if asked
+                   else "⌛ Not approved: the request was deleted, so this work will not start.")
+        notice = self.messages.prepare(home, ApprovalMessage("system:approvals", row.channel_name, {
+            "content": content, "message_type": "chat", "mentions": [asked] if asked else [],
+            "approval": {**serialize(row), "action": "", "details": None, "note": None, "policy_requirements": None},
+        }, row.id, (asked,) if asked else ()))
+        allowed = authorized_message(notice, self.access.message_credential(home))
+        if allowed is None:
+            self.messages.refused(home)
+            return
+        asyncio.run(self.messages.stage(home, allowed, pinned=asked))
 
 
 class ApprovalOperations:

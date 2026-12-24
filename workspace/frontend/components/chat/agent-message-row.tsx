@@ -20,7 +20,7 @@ import { MarkdownContent } from './markdown-content';
 import { MessageAttachments, type MessageAttachment } from './message-attachments';
 import { LinkPreviewCard } from './link-preview-card';
 import { CompletionAudience } from './message-audience';
-import { MessageReactions } from './message-reactions';
+import { MessageMenu, MessageReactions, RecallMessageButton } from './message-reactions';
 import { AssistantChips, AssistantNote, useAssistantReceipts } from './assistant-note';
 import { useReactionPress } from './use-reaction-press';
 import { ReplyCitation, type ReplyCitationData } from './reply-citation';
@@ -48,14 +48,17 @@ export interface AgentMessageRowProps {
   allowAssistantNote?: boolean;
   /** Ask this agent to rewrite the message and save it to shared knowledge. */
   onSaveKnowledge?: (message: WorkspaceMessage) => void;
+  /** Given only when the viewer owns the bot and may delete this message. */
+  onDelete?: (message: WorkspaceMessage) => Promise<void>;
 }
 
 // Full-bleed, no bubble — ChatGPT's assistant turn. The avatar and name stay:
 // a thread can have several agents, so the author still has to be readable.
-export function AgentMessageRow({ message, agents, agent, agentNames, agentLabels, humanNames, selfMention, timestamp, attachments, approval, handoff, displayContent, yumiWelcome, isLast, fallbackLabel, onSuggestion, onReply, onSaveKnowledge, allowAssistantNote }: AgentMessageRowProps) {
+export function AgentMessageRow({ message, agents, agent, agentNames, agentLabels, humanNames, selfMention, timestamp, attachments, approval, handoff, displayContent, yumiWelcome, isLast, fallbackLabel, onSuggestion, onReply, onSaveKnowledge, onDelete, allowAssistantNote }: AgentMessageRowProps) {
   const { receipts, onSent } = useAssistantReceipts(message.metadata.assistant_agents);
   const t = useT();
-  const reactionPress = useReactionPress(message.messageId, !approval && message.messageType === 'chat');
+  const recalled = !!message.metadata.recalled;
+  const reactionPress = useReactionPress(message.messageId, !approval && !recalled && message.messageType === 'chat');
   const review = message.metadata?.review_handoff as { reviewers?: string[]; blocked?: string[] } | undefined;
   const attachedIds = attachments.map(item => item.fileId);
   const acentaWelcome = message.metadata?.acenta_welcome === true && /^acenta-[a-f0-9]{8}$/i.test(message.senderName);
@@ -79,7 +82,9 @@ export function AgentMessageRow({ message, agents, agent, agentNames, agentLabel
         </MessageHeader>
         <Bubble variant="ghost" className="w-full">
           <BubbleContent className="w-full overflow-visible">
-            {approval ? (
+            {recalled ? (
+              <p className="text-xs text-muted-foreground italic">{t('messageReply.recalled')}</p>
+            ) : approval ? (
               <ApprovalCard approval={approval} />
             ) : handoff ? (
               <>
@@ -97,7 +102,7 @@ export function AgentMessageRow({ message, agents, agent, agentNames, agentLabel
               </>
             )}
 
-            {!approval && <CompletionAudience message={message} agents={agents} />}
+            {!approval && !recalled && <CompletionAudience message={message} agents={agents} />}
 
             {review && <div className="mt-2 text-xs text-muted-foreground" role="status">
               {Array.isArray(review.reviewers) && review.reviewers.length > 0 && <p>{t('reviewHandoff.sent', { agents: review.reviewers.map(name => agentLabels[name] || name).join(', ') })}</p>}
@@ -107,7 +112,7 @@ export function AgentMessageRow({ message, agents, agent, agentNames, agentLabel
             {/* Tap-to-ask chips (e.g. Yumi's seeded welcome), as shadcn AI
                 Elements Suggestion: one row that scrolls sideways. Only on the
                 trailing message: once the user replies, the moment is over. */}
-            {isLast && yumiWelcome && (
+            {isLast && yumiWelcome && !recalled && (
               <>
                 <YumiAgentLocation />
                 {onSuggestion && (
@@ -134,7 +139,9 @@ export function AgentMessageRow({ message, agents, agent, agentNames, agentLabel
         </Bubble>
         <AssistantChips value={receipts} />
         {/* The same hover menu and reactions as a person's message, with the bot's own actions in it. */}
-        {!approval && <MessageReactions messageId={message.messageId} onReply={onReply ? () => onReply(message) : undefined}>
+        {approval && !recalled && onDelete && <MessageMenu><RecallMessageButton bot onRecall={() => onDelete(message)} /></MessageMenu>}
+        {!approval && !recalled && <MessageReactions messageId={message.messageId} onReply={onReply ? () => onReply(message) : undefined}
+          onDelete={onDelete ? () => onDelete(message) : undefined}>
           {allowAssistantNote && <AssistantNote messageId={message.messageId} onSent={onSent} />}
           {onSaveKnowledge && !handoff && displayContent.trim() && (
             <WithTooltip label={t('reactions.saveKnowledge')}>

@@ -19,8 +19,9 @@ def bounded(value, limit=12000):
 
 
 def can_advance_completion(payload, metadata, response_mode):
-    # Only final, correlated chat replies can start a continuation.
-    return ((payload or {}).get('message_type', 'chat') == 'chat'
+    # Only final, correlated chat replies can start a continuation; a deleted one has nothing to hand on.
+    return (not metadata.get('recalled')
+            and (payload or {}).get('message_type', 'chat') == 'chat'
             and metadata.get('status_kind') == 'completed' and bool(metadata.get('in_reply_to'))
             and response_mode != 'passive')
 

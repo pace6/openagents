@@ -126,6 +126,7 @@ Group "people" --> "*" Person
 |===
 |ฟีเจอร์ |แนวคิดที่แตะ
 |คุยในห้อง (โพสต์ @ ตอบ reaction ถอนข้อความ อ่านแล้ว) |Room, Message, Participant
+|เจ้าของบอทลบข้อความที่บอทตัวเองโพสต์ในห้อง |Message, Bot, Person, Room
 |บอทเลือกว่าใครตอบ (routing) และส่งงานต่อหลังคำตอบ |Room, Message, Bot (ยังไม่ตัดสินว่าเข้ากับ Vision ดู Vision หัวข้อฟีเจอร์ที่ยังไม่ชัด)
 |แจ้งคนเมื่อมีข้อความหรือถูก @ (notice, push) |Message, Person, Room
 |แชตส่วนตัว |Direct chat, Message, Participant

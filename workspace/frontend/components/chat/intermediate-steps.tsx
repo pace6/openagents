@@ -11,6 +11,7 @@ import {
 } from '@/components/ui/trace';
 import { AgentAvatar } from '@/components/agents/agent-avatar';
 import { agentLabel } from '@/lib/helpers';
+import { RecallMessageButton } from './message-reactions';
 import { WorkingBubble } from './working-bubble';
 import { StepItem } from './step-item';
 import type { Todo } from './todo-queue';
@@ -25,9 +26,15 @@ interface IntermediateStepsProps {
   steps: WorkspaceMessage[];
   agents?: WorkspaceAgent[];
   isActive?: boolean;
+  /** Whether the viewer owns the bot that posted a step, and so may delete it. */
+  canDelete?: (step: WorkspaceMessage) => boolean;
+  onDelete?: (steps: WorkspaceMessage[]) => Promise<void>;
+  /** Held by the list: deleting the first step changes the group's key, and it must not fold up. */
+  open?: boolean;
+  onOpenChange?: (open: boolean, steps: WorkspaceMessage[]) => void;
 }
 
-export const IntermediateSteps = memo(function IntermediateSteps({ steps, agents, isActive = false }: IntermediateStepsProps) {
+export const IntermediateSteps = memo(function IntermediateSteps({ steps, agents, isActive = false, canDelete, onDelete, open = false, onOpenChange }: IntermediateStepsProps) {
   const t = useT();
   if (steps.length === 0) return null;
   const hasTerminalStatus = steps.some(isTerminalStatus);
@@ -37,6 +44,7 @@ export const IntermediateSteps = memo(function IntermediateSteps({ steps, agents
   const lastStep = steps[steps.length - 1];
   const rows = steps.filter((step) => !isPlaceholderThinking(step));
   if (rows.length === 0 && !active) return null;
+  const held = onOpenChange ? { open, onOpenChange: (next: boolean) => onOpenChange(next, steps) } : { open: undefined };
 
   // A task message is a full snapshot. Keep only the latest per author,
   // including when other agents spoke between two snapshots.
@@ -98,7 +106,7 @@ export const IntermediateSteps = memo(function IntermediateSteps({ steps, agents
     <div>
       {detailRows.length > 0 && (
         <div className="py-2 pl-11">
-          <TraceCollapsible>
+          <TraceCollapsible {...held}>
             <TraceCollapsibleTrigger className="gap-2 rounded-lg px-2 py-1.5 text-xs hover:bg-muted/60">
               <TraceIcon>
                 {active ? <LoaderCircle className="animate-spin motion-reduce:animate-none" /> : <Activity />}
@@ -123,7 +131,20 @@ export const IntermediateSteps = memo(function IntermediateSteps({ steps, agents
                     </div>
                   )}
                   <Trace>
-                    {group.steps.map(step => <StepItem key={step.messageId} message={step} running={active && (step === latestAction || step === latestTodos.get(lastStep.senderName))} />)}
+                    {group.steps.map(step => {
+                      const item = <StepItem key={step.messageId} message={step} running={active && (step === latestAction || step === latestTodos.get(lastStep.senderName))} />;
+                      if (!onDelete || !canDelete?.(step)) return item;
+                      // Only the newest task list shows; the older ones go with it, or the last would take its place.
+                      const targets = step.messageType === 'todos'
+                        ? rows.filter(row => row.messageType === 'todos' && row.senderName === step.senderName) : [step];
+                      return (
+                        <div key={step.messageId} data-step className="group/step flex items-start gap-1">
+                          <div className="min-w-0 flex-1">{item}</div>
+                          <RecallMessageButton bot onRecall={() => onDelete(targets)}
+                            className="shrink-0 opacity-0 group-hover/step:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100" />
+                        </div>
+                      );
+                    })}
                   </Trace>
                 </div>
               ))}

@@ -980,7 +980,36 @@ each other.
 The web gives a bot's message the same hover menu as a person's (add a
 reaction, Reply, copy link) and shows its reactions on the same 15-second
 poll; the bot's own actions (save to knowledge, ask to share, copy text) sit
-in that menu too, and Recall stays on a person's own message (Pixel Team #64).
+in that menu too. Recall is for a person's own message (Pixel Team #64);
+Delete is for a message of the viewer's own bot (below).
+
+## Deleting a bot's message
+
+A bot's owner can delete anything their bot posted in a room (#192):
+`DELETE /v1/events/{id}?network=`, answering `{message_id, deleted: true}`.
+Every kind counts: an answer, an error line, an approval card, a step of its
+progress. Only the signed-in owner may (an admin who does not own the bot
+gets 403, and so does everyone for a bot with no owner), only in a room they
+can see, never in a direct chat (409).
+
+It is a recall in another person's name: everything the bot wrote in it goes, the
+quotes of it in replies go, and open screens hear `workspace.message.recalled`.
+The message also records `metadata.recalled_by`. A message shows as recalled;
+a step leaves no line. Deleting twice is a success.
+
+- The card of a request nobody has decided takes the request with it: it
+  expires and the bot is told in the room. For work held before it reached a
+  bot, the room is told and no bot is woken. A decided one keeps its decision.
+- The bot's work goes on, and files it posted stay in Files. A deleted answer
+  is not handed on to another bot.
+- Deleting a message that is held for approval ends each request still waiting
+  on it and deletes the request's card, so its text is not posted later.
+- Copies made before stay: a push already sent, the notification in the inbox,
+  a forked room, the hidden message that handed the bot's text to another bot,
+  a relayed chat, and the votes and the decision on a request, which are other
+  people's messages and repeat what it asked for.
+- A bot often posts its answer as `thinking` first. The web and the iPhone app
+  delete that step with the answer; the server and the Android app do not.
 
 ## A person's message with no @
 

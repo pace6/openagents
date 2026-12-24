@@ -5,6 +5,7 @@ import { beforeEach, afterEach, expect, it, vi } from 'vitest';
 vi.mock('@/lib/i18n', () => ({ useT: () => (key: string) => key }));
 vi.mock('./agent-message-access', () => ({ AgentMessageAccessProvider: ({ children }: any) => children }));
 vi.mock('./message-reactions', () => ({ MessageReactionsProvider: ({ children }: any) => children }));
+vi.mock('@/lib/workspace-context', () => ({ useWorkspace: () => ({ currentUser: { id: 'ann@example.com', isAuthenticated: true } }) }));
 vi.mock('./chat-message', () => ({ ChatMessage: () => null }));
 vi.mock('./intermediate-steps', () => ({ IntermediateSteps: () => null }));
 vi.mock('./thinking-message', () => ({ ThinkingMessage: () => null }));

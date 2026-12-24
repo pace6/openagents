@@ -28,6 +28,7 @@ interface ChatMessageProps {
   onMentionPerson?: (email: string) => void;
   onReply?: (message: WorkspaceMessage) => void;
   onSaveKnowledge?: (message: WorkspaceMessage) => void;
+  /** Take back a person's message, or delete one of the viewer's own bot's. */
   onRecall?: (message: WorkspaceMessage) => Promise<void>;
   allowAssistantNote?: boolean;
   /** OpenAgents Share: where a guest's held request stands (decisions seen in the thread). */
@@ -108,6 +109,7 @@ export const ChatMessage = memo(function ChatMessage({ message, agents = [], fal
       onSuggestion={onSuggestion}
       onReply={onReply}
       onSaveKnowledge={onSaveKnowledge}
+      onDelete={onRecall}
     />
   );
 });

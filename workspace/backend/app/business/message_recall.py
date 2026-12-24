@@ -1,12 +1,11 @@
 """Withdraw an unassigned message and redact the excerpts that cite it."""
 
 from collections.abc import Callable
-from dataclasses import dataclass, replace
 from typing import Protocol
-from uuid import uuid4
 
 from app.business.access import Principal
-from app.business.conversations import LINK_PREVIEW, LINK_PREVIEW_PENDING, ConversationMessages, Message, UnitOfWork
+from app.business.conversations import ConversationMessages, UnitOfWork
+from app.business.message_withdrawal import MessageWithdrawals, Recalled, withdraw_message
 from app.business.shared_facts import Access, Rooms
 
 
@@ -14,11 +13,6 @@ class RecallRefused(ValueError):
     def __init__(self, status: int, message: str):
         super().__init__(message)
         self.status = status
-
-
-@dataclass(frozen=True)
-class Recalled:
-    message_id: str
 
 
 class RecallFacts(Protocol):
@@ -48,13 +42,13 @@ class MessageRecallPort(Protocol):
 
 class MessageRecall:
     def __init__(self, work: UnitOfWork, messages: ConversationMessages, rooms: Rooms, access: Access, facts: RecallFacts,
-                 publish: Callable[[Message], None], clock: Callable[[], int]):
+                 withdrawals: MessageWithdrawals, clock: Callable[[], int]):
         self.work = work
         self.messages = messages
         self.rooms = rooms
         self.access = access
         self.facts = facts
-        self.publish = publish
+        self.withdrawals = withdrawals
         self.clock = clock
 
     def recall_message(self, viewer: Principal, message_id: str) -> Recalled:
@@ -81,32 +75,10 @@ class MessageRecall:
                 raise RecallRefused(409, "Messages assigned to an agent cannot be recalled")
             if self.facts.work_started(original.id):
                 raise RecallRefused(409, "This message has already started agent work")
-            metadata.update(recalled=True, recalled_at=self.clock())
-            for key in ("reply_to", LINK_PREVIEW_PENDING, LINK_PREVIEW):
-                metadata.pop(key, None)
-            if choice:
-                metadata["routing_choice"] = {**choice, "status": "dismissed"}
-            payload = {key: value for key, value in (original.payload or {}).items()
-                       if key not in ("content", "attachments", "reply_to")}
-            payload["content"] = ""
-            self.messages.rewrite((replace(original, payload=payload, metadata=metadata),))
-            replies = tuple(
-                replace(reply, metadata={**reply.metadata, "reply_to": {
-                    **reply.metadata["reply_to"], "content": "", "recalled": True,
-                }})
-                for reply in self.messages.citing(original.id)
-            )
-            if replies:
-                self.messages.rewrite(replies)
-            notice = Message(
-                str(uuid4()), original.network_id, "workspace.message.recalled", original.source, original.target,
-                self.clock(), {"message_type": "recall", "recalled_message_id": original.id},
-                {"target_agents": ["__no_response__"]}, original.visibility,
-            )
-            self.messages.append_history(notice)
-            self.work.after_commit(lambda: self.publish(notice))
+            recalled = self.withdrawals.save_withdrawal(
+                withdraw_message(original, self.messages.citing(original.id), original.source, self.clock()))
             self.work.commit()
-            return Recalled(original.id)
+            return recalled
         except Exception:
             self.work.rollback()
             raise

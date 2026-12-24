@@ -19,10 +19,10 @@ from app.services.event_store import ExactTarget, MessageIds, RowConsistency
 from app.services.thread_collaboration import instruction_blocks
 
 
-def _stored_reply(answer):
+def _stored_reply(answer, consistency=RowConsistency.REFRESH):
     store = _scope_state.get().store
     reply = store.get_events(
-        MessageIds((answer.id,), ExactTarget(answer.target)), RowConsistency.REFRESH,
+        MessageIds((answer.id,), ExactTarget(answer.target)), consistency,
     ).get(answer.id)
     if reply is None:
         return None
@@ -58,7 +58,8 @@ class PostgresRoomCompletion:
 
     async def apply(self, answer, decision, plan):
         db = _scope_state.get().store.db
-        saved = _stored_reply(answer)
+        # Locked, or a deletion between this read and the write below would be undone.
+        saved = _stored_reply(answer, RowConsistency.FOR_UPDATE_REFRESH)
         if saved is None:
             return None
         reply, workspace, channel = saved

@@ -1978,6 +1978,11 @@ class WorkspaceApi {
     return this.request(`/v1/events/${encodeURIComponent(messageId)}/recall?network=${encodeURIComponent(this.requireWorkspace())}`, { method: 'POST' });
   }
 
+  /** Delete a message your own bot posted in a room, whatever its kind (#192). */
+  async deleteBotMessage(messageId: string): Promise<{ message_id: string; deleted: boolean }> {
+    return this.request(`/v1/events/${encodeURIComponent(messageId)}?network=${encodeURIComponent(this.requireWorkspace())}`, { method: 'DELETE' });
+  }
+
   async assistantCandidates(messageId: string): Promise<{ bots: { name: string; display_name: string }[] }> {
     return this.request(`/v1/events/${encodeURIComponent(messageId)}/assistant?network=${encodeURIComponent(this.requireWorkspace())}`);
   }

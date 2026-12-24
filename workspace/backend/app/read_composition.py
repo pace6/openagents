@@ -50,7 +50,8 @@ from app.business.agent_consent import AgentConsent
 from app.business.agent_sharing import AgentSharing
 from app.business.access import DecisionActor
 from app.business.approvals import (
-    ApprovalExpiryPort, ApprovalOperations, ApprovalRecord, ApprovalWorkspace, IssueApprovalRecords,
+    ApprovalExpiryPort, ApprovalOperations, ApprovalRecord, ApprovalWithdrawals, ApprovalWorkspace,
+    IssueApprovalRecords,
 )
 from app.business.bot_posts import BotPosts
 from app.business.bot_room_reads import BotRoomReads
@@ -60,6 +61,8 @@ from app.business.assistant_answers import AssistantAnswers
 from app.business.assistant_notes import AssistantNoteOperations
 from app.business.conversations import AppendedMessage, ConversationReads, Message
 from app.business.message_recall import MessageRecall
+from app.business.message_withdrawal import MessageWithdrawals
+from app.business.use_cases.delete_bot_message import DeleteBotMessage
 from app.business.sharing import HeldWork, StarterAccess
 from app.business.services import ServiceAgreements
 from app.business.reactions import Reactions
@@ -429,8 +432,6 @@ def bind_read_ports():
         RoomAgentWork(work, commands, PostgresStopHistory()),
         open_read_scope,
     )
-    bind_message_recall(MessageRecall(work, messages, rooms, PostgresAccess(), PostgresRecallFacts(),
-                                     publish_recall, lambda: int(time.time() * 1000)), open_read_scope)
     assistant_notes = PostgresAssistantNotes(work)
     bind_assistant_notes(
         AssistantNoteOperations(
@@ -536,9 +537,11 @@ def bind_read_ports():
     bind_agent_consent(consent, open_read_scope)
     bind_agent_sharing(AgentSharing(work, PostgresSharingMemberships(), PostgresSharingGrants(), PostgresSharingInvites(),
                                    notification_staging, rooms, agents, access), open_read_scope)
+    approval_subjects = PostgresApprovalSubjects()
+    approval_messages = PostgresApprovalMessages(posts, open_room_post_scope, schedule_parent_post)
     approval_operations = ApprovalOperations(
         work, approvals, PostgresApprovalPolicies(), approval_access, ModelApprovalApplicability(),
-        PostgresApprovalSubjects(), approvals, PostgresApprovalMessages(posts, open_room_post_scope, schedule_parent_post),
+        approval_subjects, approvals, approval_messages,
         notification_staging, ApprovalDecisionStaging(held_work, consent, public_shares, public_approvals),
         config.APPROVAL_TTL_HOURS,
         workspace_access=workspace_access,
@@ -546,6 +549,14 @@ def bind_read_ports():
     bind_approvals(approval_operations, open_read_scope)
     bind_notifications(notification_operations(work, notifications, approvals, workspace_access, notification_staging),
                        open_read_scope)
+    withdrawals, now_ms = MessageWithdrawals(work, messages, publish_recall), lambda: int(time.time() * 1000)
+    bind_message_recall(
+        MessageRecall(work, messages, rooms, access, PostgresRecallFacts(), withdrawals, now_ms),
+        DeleteBotMessage(work, messages, rooms, agents, access, withdrawals,
+                         ApprovalWithdrawals(approvals, approvals, approval_subjects, approval_access, approval_messages),
+                         now_ms),
+        open_read_scope,
+    )
     issue_approvals = IssueApprovalRecords(approvals, approvals, approval_access)
     scheduled_messages = PostgresScheduledMessages(posts, open_room_post_scope, schedule_parent_post)
     timers = TimerOperations(work, PostgresTimers(), scheduled_messages)

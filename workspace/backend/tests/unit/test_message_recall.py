@@ -7,6 +7,7 @@ import pytest
 from app.business.access import Principal
 from app.business.conversations import Message
 from app.business.message_recall import MessageRecall, RecallRefused
+from app.business.message_withdrawal import MessageWithdrawals
 from tests.unit.shared_facts import MemoryAccess, MemoryMessages, MemoryRooms
 from tests.unit.test_direct_messages import MemoryWork
 from tests.unit.test_room_lifecycle import room_value
@@ -55,7 +56,8 @@ def operation(original, *replies, work_started=False):
     messages = MemoryRecallMessages(work, (original, *replies))
     published = []
     recall = MessageRecall(work, messages, MemoryRooms((room,)), access,
-                           MemoryRecallFacts((original.id,) if work_started else ()), published.append, lambda: 10)
+                           MemoryRecallFacts((original.id,) if work_started else ()),
+                           MessageWithdrawals(work, messages, published.append), lambda: 10)
     return recall, work, published
 
 

@@ -1,6 +1,6 @@
 'use client';
 
-import { applyMessageRecalls } from '@/lib/message-recall';
+import { applyMessageRecalls, canDeleteBotMessage, messagesToDelete } from '@/lib/message-recall';
 import { workspaceApi } from '@/lib/api';
 import { cn } from '@/lib/utils';
 import { MessageReactionsProvider } from './message-reactions';
@@ -11,12 +11,13 @@ import { Button } from '@/components/ui/button';
 import { Marker, MarkerContent } from '@/components/ui/marker';
 import { Spinner } from '@/components/ui/spinner';
 import { ArrowDown } from 'lucide-react';
-import { useMemo, useRef, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import type { WorkspaceMessage, WorkspaceAgent } from '@/lib/types';
+import { eventToMessage, type WorkspaceMessage, type WorkspaceAgent } from '@/lib/types';
 import { isControlMessage } from '@/lib/control-messages';
 import { requestDecisions, requestStatus, shareRequestOf } from '@/lib/share-requests';
 import { useT } from '@/lib/i18n';
+import { useWorkspace } from '@/lib/workspace-context';
 import { filterThreadSteps, groupKey, groupMessages, isTerminalStatus } from './chat-message-groups';
 import { useChatScroll } from './use-chat-scroll';
 import { useMessageTarget, useScrollToTarget } from './use-message-target';
@@ -49,6 +50,7 @@ interface ChatMessagesProps {
 
 function ChatMessagesContent({ messages, agents, agentDisplayFallback, className, scrollKey, loadOlder, hasOlder, loadingOlder, onSuggestion, onMentionPerson, onReply, onSaveKnowledge, targetSessionId, allowAssistantNote }: ChatMessagesProps) {
   const t = useT();
+  const { currentUser } = useWorkspace();
   const target = useMessageTarget(targetSessionId);
   const containerRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -60,6 +62,27 @@ function ChatMessagesContent({ messages, agents, agentDisplayFallback, className
     await workspaceApi.recallMessage(message.messageId);
     setLocallyRecalled(previous => new Set([...previous, message.messageId]));
   };
+  const canDelete = useCallback((message: WorkspaceMessage) =>
+    currentUser.isAuthenticated && canDeleteBotMessage(message, agents, currentUser.id), [agents, currentUser.isAuthenticated, currentUser.id]);
+  const deleteBotMessages = useCallback(async (targets: WorkspaceMessage[]) => {
+    for (const { messageId } of targets) {
+      await workspaceApi.deleteBotMessage(messageId);
+      setLocallyRecalled(previous => new Set([...previous, messageId]));
+    }
+  }, []);
+  const deleteBotMessage = async (message: WorkspaceMessage) => {
+    // The page may have been opened after the bot's steps, so the ones before a reply are read again.
+    const before = message.messageType === 'chat' ? await workspaceApi.pollEvents({
+      channel: message.sessionId, type: 'workspace.message', before: message.messageId, sort: 'desc', limit: 200 }) : { events: [] };
+    await deleteBotMessages(messagesToDelete(message, [...before.events.map(eventToMessage).reverse(), message]));
+  };
+  // The steps whose activity is open, by message id.
+  const [openSteps, setOpenSteps] = useState<Set<string>>(new Set());
+  const setStepsOpen = useCallback((open: boolean, steps: WorkspaceMessage[]) => setOpenSteps(previous => {
+    const next = new Set(previous);
+    for (const { messageId } of steps) if (open) next.add(messageId); else next.delete(messageId);
+    return next;
+  }), []);
   const loadingMessages = useMemo(() => visibleMessages.filter((m) => m.messageType === 'loading'), [visibleMessages]);
   // Assignment events dispatch the original request internally; they are not
   // another conversation message. Keep any actual approval cards visible.
@@ -190,7 +213,8 @@ function ChatMessagesContent({ messages, agents, agentDisplayFallback, className
                       onMentionPerson={onMentionPerson}
                       onReply={onReply}
                       onSaveKnowledge={onSaveKnowledge}
-                      onRecall={recall}
+                      onRecall={group.message.senderType !== 'agent' ? recall
+                        : canDelete(group.message) ? deleteBotMessage : undefined}
                       allowAssistantNote={allowAssistantNote}
                       shareRequestStatus={(() => { const req = shareRequestOf(group.message); return req ? requestStatus(req, shareDecisions) : undefined; })()}
                     />
@@ -199,6 +223,10 @@ function ChatMessagesContent({ messages, agents, agentDisplayFallback, className
                       steps={group.messages}
                       agents={agents}
                       isActive={index === groups.length - 1}
+                      canDelete={canDelete}
+                      onDelete={deleteBotMessages}
+                      open={group.messages.some(step => openSteps.has(step.messageId))}
+                      onOpenChange={setStepsOpen}
                     />
                   )}
                 </div>

@@ -259,6 +259,49 @@ def test_changes_during_model_call_cancel_dispatch(db, setup, monkeypatch, chang
     assert event.metadata['orchestration']['action'] == 'wait'
 
 
+@pytest.mark.parametrize('when', ['before the question', 'during the model call'])
+def test_a_deleted_answer_starts_no_next_agent(db, setup, when):
+    from app.business.conversations import Message
+    from app.business.message_withdrawal import withdraw_message
+    from app.business.room_completion import RoomCompletion
+    from app.infrastructure.postgres.conversations import PostgresMessages, PostgresUnitOfWork, open_read_scope
+    from app.infrastructure.postgres.room_completion import PostgresRoomCompletion
+
+    ws, ch, _, _ = setup
+    workspace_id, event = ws.id, completion(ws, ch, content='secret words')
+    persist(db, ws, event, 101)
+    db.commit()
+    answer = Message(event.id, str(workspace_id), event.type, event.source, event.target, 101,
+                     event.payload, dict(event.metadata), 'channel')
+
+    def remove():
+        emptied = withdraw_message(answer, (), 'human:owner@acme.test', 102).message
+        row = db.get(EventRecord, answer.id)
+        row.payload, row.metadata_ = emptied.payload, emptied.metadata
+        db.commit()
+
+    class Model:
+        async def decide(self, _context):
+            remove()
+            return {'action': 'next', 'agent': 'agent-worker', 'task': 'secret task', 'reason': 'secret reason'}
+
+    if when == 'before the question':
+        remove()
+
+    async def advance():
+        work = PostgresUnitOfWork(lambda effect: effect())
+        messages = PostgresMessages(work)
+        with open_read_scope(db, workspace_id):
+            return await RoomCompletion(work, PostgresRoomCompletion(messages, lambda *_: 'yes'), Model(),
+                                        AsyncMock()).route_completion(answer)
+
+    update = asyncio.run(advance())
+    assert update is None or update.assignment is None
+    db.expire_all()
+    assert 'secret' not in str(db.get(EventRecord, answer.id).metadata_)
+    assert db.get(EventRecord, answer.id).metadata_['recalled'] is True
+
+
 def test_cross_thread_parent_cannot_route(db, setup):
     ws, ch, root, model = setup
     root.target = 'channel/somewhere-else'; db.flush()

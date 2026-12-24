@@ -31,8 +31,10 @@ from app.boundary.event_posting import (
     prepare_event_post, scrub_if_guest_agent,
 )
 from app.boundary.poll_cache import cached_poll
+from app.boundary.message_recall import delete_bot_message as delete_workspace_bot_message
 from app.boundary.message_recall import recall_message as recall_workspace_message
 from app.business.message_recall import RecallRefused
+from app.business.use_cases.delete_bot_message import DeleteRefused
 from app.business.direct_messages import (
     COMPLETED_STATUS_KINDS, FAILED_STATUS_KINDS,
     DeliveryConflict, DirectMessageRejected, structured_status_kind,
@@ -264,6 +266,26 @@ def recall_message(
     except RecallRefused as exc:
         raise HTTPException(exc.status, str(exc)) from exc
     return success_response({"message_id": result.message_id, "recalled": True})
+
+
+@router.delete("/events/{event_id}")
+def delete_bot_message(
+    event_id: str, network: str, db: Session = Depends(get_db),
+    x_workspace_token: Optional[str] = Header(None), authorization: Optional[str] = Header(None),
+):
+    """Delete a message that the signed-in person's own bot posted in a room, whatever its kind."""
+    from fastapi import HTTPException
+    from app.boundary.access import resolve_viewer
+
+    workspace = db.execute(select(Workspace).where(_workspace_filter(network))).scalar_one_or_none()
+    if not workspace or not _verify_workspace_access(workspace, x_workspace_token, authorization):
+        raise HTTPException(403, "No access to this workspace")
+    viewer = resolve_viewer(db, workspace, x_workspace_token, authorization)
+    try:
+        result = delete_workspace_bot_message(db, str(workspace.id), viewer, event_id)
+    except DeleteRefused as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+    return success_response({"message_id": result.message_id, "deleted": True})
 
 
 

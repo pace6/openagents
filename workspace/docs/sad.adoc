@@ -183,6 +183,7 @@ Issue, task, sharing and service entries stage room creation through `stage++_++
 |*R3.1* Participant: post a message (mention, reply, attach)
 |*R3.2* Person: react to a message
 |*R3.3* Person: recall my message
+|*R3.4* Person: delete a message of my agent, whatever its kind
 |===
 *R4. Person: catch up on a room.* Why: know what was said since I last looked.
 
@@ -640,6 +641,8 @@ A web project and a live preview are each one file record that holds its content
 
 A request is an ordinary action, room, issue or service held work, direct-agent or thread-agent consent, or artifact publication. The ordinary action request takes a supported action kind, the proposed action and optional details, risk, assignee and requester. A decision is an approval or rejection with an optional note. The request kind selects which terminal staging contract applies.
 
+Deleting the card of a request nobody has decided (R3.4) expires that request in the same unit of work, under the approval lock, and tells the requesting agent. For held work, whose agent never saw the request, it tells the room and wakes no agent. Deleting the message whose work is held does the same to each waiting request and its card. A decided request keeps its decision.
+
 A consent or held-work bridge stages its current decision in the same session, under the approval lock. The artifact bridge waits for storage before flushing the decision and keeps its existing link lock and storage order. The consent bridge locks the agent before reading current ownership and room participation.
 
 *Notifications*
@@ -726,7 +729,7 @@ Every main use case the backend serves today, read from its API (59 HTTP route m
 |W9 | |(1.3) | |Browser join, heartbeat and leave
 |W10 | |(1.3) | |Open-ended event submission
 |W11 | |(1.3) | |Raw agent command submission
-|R1–R6 | |(1.3) | |Messages, mentions, replies, reactions, read state, recall a message, room brief for agents, presence and typing, link previews, pictures and pages shared in a chat, image search to find or attach a picture
+|R1–R6 | |(1.3) | |Messages, mentions, replies, reactions, read state, recall a message, delete a message of my agent, room brief for agents, presence and typing, link previews, pictures and pages shared in a chat, image search to find or attach a picture
 |R7 |Person |Branch a room's conversation privately, with its agents, to work on it independently ++*++ |Explore without the original room |Fork a room: copies its history except recalled messages and message kinds that are not forked, with replies pointing within the copy; its brief, agent members and sharing settings; no other person
 |D1–D4 | |(1.3) | |Assistant notes, watches
 |I1–I4 | |(1.3) | |Issues, boards, labels, comments, links, participants, my agent's access to an issue
